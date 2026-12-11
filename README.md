@@ -18,3 +18,5 @@ A self-hosted Windows desktop using MeshCentral and MeshAgent, with Cloudflare A
 Read [SECURITY.md](SECURITY.md) for the architecture and limitations. Keep deployment state and credentials in operator-controlled storage outside this repository. This repository documents a proposed deployment. See the [verification record](docs/verification.md) for test status.
 
 For the optional gaming and everyday desktop backend, see the [LuminalShine runbook](docs/luminalshine.md). MeshCentral remains the independent management and recovery path.
+
+The [shared-host dashboard chooser](docs/dashboard-paths.md) is staged locally. It serves the chooser at `/` and the two dashboards under separate paths.
