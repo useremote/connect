@@ -9,6 +9,7 @@ The [LuminalShine runbook](luminalshine.md#verification) records release integri
 | Locked Rust release build and Clippy with warnings denied | Passed |
 | Toggle starts the deployed MeshCentral server and Cloudflare connector | Passed. Both labels turned green, all listeners remained loopback-only, and cloudflared readiness returned HTTP 200. The signed-out public URL redirected to Cloudflare Access during the initial launcher handoff. |
 | Toggling off stops both services and keeps the launcher open | Passed. All three listeners stopped and both labels turned red. Toggling on again restored both services. |
+| Unified launcher handoff and toggle | Passed. With the six extra settings present, the launcher started MeshCentral, LuminalShine, Caddy and cloudflared. Turning off closed all five configured listeners. Turning on restored all five on loopback, the chooser served HTTPS using the expected certificate, and the public URL redirected signed-out requests to Access. |
 | Closing the window preserves a live connection | Passed. The native window hid and all three loopback listeners remained active. |
 | Quit stops the processes the launcher started | Passed with local fixtures, including a Node child process that received Ctrl+C. Live Quit was left unverified to keep the approved session available. |
 | Sign-in startup | Shortcut target verified. Actual sign-out and sign-in remain unverified. |

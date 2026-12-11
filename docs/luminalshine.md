@@ -84,6 +84,12 @@ This keeps the workaround inside the portable package. After copying, the captur
 | NVENC, audio, input and performance | NVIDIA reported an active 1920×1080 H.264 encoder session owned by the LuminalShine worker. Delivered FPS, audio, keyboard, mouse, gamepad and latency remain unverified. Use the client directly on a second device to measure frame drops, latency, jitter, bitrate and direct versus relayed transport. |
 | MeshCentral independence after streaming deployment | Unverified. Test its desktop, file transfer and terminal while streaming. Repeat after stopping only LuminalShine. |
 
+### Remote session starts and then closes
+
+An off-site attempt through the chooser initialized the encoder, negotiated H.264, and delivered a first packet from Windows Graphics Capture. ICE stayed in `connecting` until the session closed. The host recorded captured packets and zero successful pushes to libwebrtc for the reported egress window. This identifies an incomplete WebRTC peer connection after signaling and capture setup. Compare with local Play or an authorized independent client on a reachable private media path.
+
+The same attempt requested an exclusive display configuration and logged a missing virtual-display driver. Restore the physical-display values in the [loopback profile](examples/luminalshine.conf.example) when that driver is absent. Preserve the chosen encoder preset. This removes the display configuration failure while the separate off-site ICE problem remains. The tagged build configures the WebRTC host peer without ICE servers, and its ICE server environment setting supplies the browser's configuration. Verify a reachable video path before relying on WAN playback. [WebRTC host configuration](https://github.com/NortheBridge/luminalshine/blob/8be224f9c95c4ead8bdb3021486b34ed44466306/src/webrtc_stream.cpp#L3783-L3816)
+
 ## Rollback
 
 For the portable trial, stop only the LuminalShine process using its own terminal or tray, then verify its listeners closed. Restore its private configuration from backup if needed. For a future routed deployment, disable only the new streaming hostname and connector, revoke test client pairings, and remove only dedicated private ingress rules. Check MeshCentral reachability and existing Access authentication after each change. Keep Windows recovery available during any graphics or network changes.

@@ -6,7 +6,7 @@ use std::cell::{Cell, RefCell};
 use std::mem::zeroed;
 use std::ptr::{null, null_mut};
 
-use backend::{Backend, wide};
+use backend::{Backend, Readiness, wide};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -26,13 +26,18 @@ const OPEN: u32 = 102;
 const QUIT: u32 = 103;
 const ONLINE: COLORREF = 0x286618;
 const OFFLINE: COLORREF = 0x221db4;
+const SERVICES: [&str; 4] = [
+    "cloudflared",
+    "MeshCentral",
+    "LuminalShine",
+    "Caddy gateway",
+];
 
 struct State {
     backend: RefCell<Backend>,
     toggle: Cell<HWND>,
-    cloudflared: Cell<HWND>,
-    meshcentral: Cell<HWND>,
-    status: Cell<(bool, bool)>,
+    labels: [Cell<HWND>; SERVICES.len()],
+    status: Cell<Readiness>,
     tray: Cell<bool>,
     taskbar_created: u32,
     icon: HICON,
@@ -112,7 +117,7 @@ fn redraw(hwnd: HWND, state: &State) {
 fn stop(hwnd: HWND, state: &State) {
     let stopped = state.backend.borrow_mut().disconnect();
     if stopped {
-        state.status.set((false, false));
+        state.status.set(Readiness::default());
         redraw(hwnd, state);
     } else {
         quit(hwnd, state);
@@ -168,12 +173,17 @@ unsafe extern "system" fn window_proc(
             }
             WM_CTLCOLORSTATIC => {
                 let label = lparam as HWND;
-                let (cloudflared, meshcentral) = state.status.get();
-                let ready = if label == state.cloudflared.get() {
-                    cloudflared
-                } else {
-                    meshcentral
-                };
+                let status = state.status.get();
+                let ready = state
+                    .labels
+                    .iter()
+                    .zip([
+                        status.cloudflared,
+                        status.meshcentral,
+                        status.luminalshine,
+                        status.gateway,
+                    ])
+                    .any(|(control, online)| label == control.get() && online);
                 SetTextColor(wparam as HDC, if ready { ONLINE } else { OFFLINE });
                 SetBkColor(wparam as HDC, GetSysColor(COLOR_WINDOW));
                 return GetSysColorBrush(COLOR_WINDOW) as isize;
@@ -256,9 +266,8 @@ fn run() -> Result<(), String> {
                     .map_err(|error| format!("Could not set up process cleanup. {error}"))?,
             ),
             toggle: Cell::new(null_mut()),
-            cloudflared: Cell::new(null_mut()),
-            meshcentral: Cell::new(null_mut()),
-            status: Cell::new((false, false)),
+            labels: std::array::from_fn(|_| Cell::new(null_mut())),
+            status: Cell::new(Readiness::default()),
             tray: Cell::new(false),
             taskbar_created: RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()),
             icon,
@@ -268,18 +277,20 @@ fn run() -> Result<(), String> {
             left: 0,
             top: 0,
             right: 252,
-            bottom: 146,
+            bottom: 182,
         };
         AdjustWindowRect(&mut area, style, 0);
+        let width = area.right - area.left;
+        let height = area.bottom - area.top;
         let hwnd = CreateWindowExW(
             0,
             class.as_ptr(),
             wide(TITLE).as_ptr(),
             style,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            area.right - area.left,
-            area.bottom - area.top,
+            (GetSystemMetrics(SM_CXSCREEN) - width).max(0) / 2,
+            (GetSystemMetrics(SM_CYSCREEN) - height).max(0) / 2,
+            width,
+            height,
             null_mut(),
             null_mut(),
             instance,
@@ -335,9 +346,10 @@ fn run() -> Result<(), String> {
                 null(),
             )
         };
-        state.cloudflared.set(label("cloudflared", 70));
-        state.meshcentral.set(label("MeshCentral", 96));
-        for control in [button, state.cloudflared.get(), state.meshcentral.get()] {
+        for (index, (control, name)) in state.labels.iter().zip(SERVICES).enumerate() {
+            control.set(label(name, 69 + index as i32 * 24));
+        }
+        for control in std::iter::once(button).chain(state.labels.iter().map(Cell::get)) {
             SendMessageW(control, WM_SETFONT, font as usize, 0);
         }
         state.tray.set(tray(hwnd, &state, NIM_ADD));

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Extended the native launcher to manage LuminalShine and the Caddy gateway. Verified the live four-service handoff and toggle, leaving all four services online.
 - Added a locally verified chooser at `/` with `/mesh/` and `/luminal/` routes behind a loopback HTTPS gateway. Public cutover and authenticated streaming through the new paths remain pending.
 - Verified and started the LuminalShine portable release on loopback after confirming an independent recovery path. The operator confirmed browser playback and the host showed a 1080p H.264 NVENC session. Direct client tests and external access remain pending.
 

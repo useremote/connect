@@ -169,6 +169,17 @@ agent_port=8444
 metrics_port=49312
 ```
 
+For the [shared-host chooser](docs/dashboard-paths.md), add all six settings below. Keep the existing ports, credential and tunnel configuration. The launcher uses the connector token independently of the tunnel's display name.
+
+```ini
+luminal=C:\path\to\luminalshine.exe
+luminal_config=C:\path\to\sunshine.conf
+luminal_port=47990
+gateway=C:\path\to\caddy.exe
+gateway_config=C:\path\to\gateway\Caddyfile
+gateway_port=8470
+```
+
 Create `connector.yml` next to the executable with the single line `{}`. The remotely managed tunnel supplies the approved origin configuration. This file keeps the launcher from loading settings from an existing default cloudflared configuration.
 
 | Setting | Recommended value | Classification | Reason |
@@ -178,8 +189,8 @@ Create `connector.yml` next to the executable with the single line `{}`. The rem
 | Password | The tunnel connector token, entered directly by its owner | MUST | Windows stores the token for the signed-in user. Processes running as that user can read generic credentials. The launcher passes the token to cloudflared through its private child environment. |
 | Windows Startup folder (`shell:startup`) | A shortcut to `Remote Desktop.exe` | OPTIONAL | Opens the window at sign-in. The toggle explicitly starts remote access. |
 
-To switch from separately running instances, stop the tunnel in its original terminal with Ctrl+C, then stop the matching MeshCentral instance using its original console. Leave other tunnels and the Mesh Agent service alone. Click **Toggle On/Off**. MeshCentral becomes green when both configured loopback listeners accept connections. cloudflared becomes green when its loopback readiness endpoint reports a healthy edge connection. Click **Toggle On/Off** again to shut down both services and turn both labels red while keeping the launcher open. Verify the browser session through the protected hostname.
+To hand off separately running services, stop the matching cloudflared, gateway, LuminalShine and MeshCentral instances through their original launchers or terminals. Leave other tunnels and the Mesh Agent service running. Click **Toggle On/Off**. MeshCentral becomes green when both of its loopback listeners accept connections. LuminalShine and Caddy become green when their respective local listeners accept connections. The connector starts after the configured origins and gateway are ready, and becomes green when its own readiness endpoint returns HTTP 200. These indicators describe local service state. A browser stream has its own WebRTC connection. Click **Toggle On/Off** again to stop the managed services while keeping the window open.
 
-The window’s X hides it in the system tray. Select **Quit** in the tray menu to stop the launcher's tunnel and MeshCentral process tree. To undo sign-in startup, remove the launcher shortcut from `shell:startup`. To remove the saved credential, delete its entry in Windows Credential Manager and rotate the tunnel token in Cloudflare if you need to invalidate it.
+The window’s X hides it in the system tray. Select **Quit** in the tray menu to stop the managed process trees. To undo sign-in startup, remove the launcher shortcut from `shell:startup`. To remove the saved credential, delete its entry in Windows Credential Manager and rotate the tunnel token in Cloudflare if you need to invalidate it.
 
 For Flow Launcher, add a shortcut named `Remote Desktop` to the current user's Start menu Programs folder (`shell:programs`). Flow Launcher's Program plugin indexes that folder. [Flow Launcher usage tips](https://github.com/Flow-Launcher/docs/blob/main/usage-tips.md)

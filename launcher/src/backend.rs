@@ -63,6 +63,16 @@ struct Settings {
     agent_port: u16,
     metrics_port: u16,
     directory: PathBuf,
+    additional: Option<AdditionalSettings>,
+}
+
+struct AdditionalSettings {
+    luminal: PathBuf,
+    luminal_config: PathBuf,
+    luminal_port: u16,
+    gateway: PathBuf,
+    gateway_config: PathBuf,
+    gateway_port: u16,
 }
 
 impl Settings {
@@ -99,6 +109,41 @@ impl Settings {
                 .filter(|port| *port != 0)
                 .ok_or("Invalid loopback port in launcher.ini.")
         };
+        let additional_keys = [
+            "luminal",
+            "luminal_config",
+            "luminal_port",
+            "gateway",
+            "gateway_config",
+            "gateway_port",
+        ];
+        let additional = if additional_keys.iter().any(|key| values.contains_key(key)) {
+            let services = AdditionalSettings {
+                luminal: path("luminal")?,
+                luminal_config: path("luminal_config")?,
+                luminal_port: port("luminal_port")?,
+                gateway: path("gateway")?,
+                gateway_config: path("gateway_config")?,
+                gateway_port: port("gateway_port")?,
+            };
+            if ![
+                &services.luminal,
+                &services.luminal_config,
+                &services.gateway,
+                &services.gateway_config,
+            ]
+            .into_iter()
+            .all(|path| path.is_file())
+            {
+                return Err(
+                    "LuminalShine and the gateway need valid executable and configuration files."
+                        .into(),
+                );
+            }
+            Some(services)
+        } else {
+            None
+        };
         let settings = Self {
             node: path("node")?,
             meshcentral: path("meshcentral")?,
@@ -107,6 +152,7 @@ impl Settings {
             agent_port: port("agent_port")?,
             metrics_port: port("metrics_port")?,
             directory: directory.to_owned(),
+            additional,
         };
         if !settings.node.is_file()
             || !settings.cloudflared.is_file()
@@ -125,13 +171,20 @@ impl Settings {
                     .into(),
             );
         }
-        if settings.browser_port == settings.agent_port
-            || settings.browser_port == settings.metrics_port
-            || settings.agent_port == settings.metrics_port
-        {
-            return Err("The three loopback ports must be distinct.".into());
+        let mut ports = settings.ports();
+        ports.sort_unstable();
+        if ports.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err("The configured loopback ports must be distinct.".into());
         }
         Ok(settings)
+    }
+
+    fn ports(&self) -> Vec<u16> {
+        let mut ports = vec![self.browser_port, self.agent_port, self.metrics_port];
+        if let Some(services) = &self.additional {
+            ports.extend([services.luminal_port, services.gateway_port]);
+        }
+        ports
     }
 }
 
@@ -209,7 +262,7 @@ fn tunnel_ready(port: u16) -> bool {
     probe().unwrap_or(false)
 }
 
-fn connector_already_running(exe: &Path) -> io::Result<bool> {
+fn process_already_running(exe: &Path) -> io::Result<bool> {
     unsafe {
         let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if snapshot == INVALID_HANDLE_VALUE {
@@ -254,14 +307,14 @@ fn connector_already_running(exe: &Path) -> io::Result<bool> {
     }
 }
 
-struct MeshProcess {
+struct ManagedProcess {
     handle: Handle,
     id: u32,
     job: Handle,
 }
 
-impl MeshProcess {
-    fn start(settings: &Settings) -> io::Result<Self> {
+impl ManagedProcess {
+    fn start(executable: &Path, directory: &Path, command: impl AsRef<OsStr>) -> io::Result<Self> {
         let job = kill_on_close_job()?;
         let info = STARTUPINFOW {
             cb: size_of::<STARTUPINFOW>() as u32,
@@ -272,14 +325,14 @@ impl MeshProcess {
         let mut process = PROCESS_INFORMATION::default();
         let result = unsafe {
             CreateProcessW(
-                wide(&settings.node).as_ptr(),
-                wide("node ./node_modules/meshcentral").as_mut_ptr(),
+                wide(executable).as_ptr(),
+                wide(command).as_mut_ptr(),
                 null(),
                 null(),
                 0,
                 CREATE_NEW_CONSOLE | CREATE_SUSPENDED,
                 null(),
-                wide(&settings.meshcentral).as_ptr(),
+                wide(directory).as_ptr(),
                 &info,
                 &mut process,
             )
@@ -290,7 +343,7 @@ impl MeshProcess {
         let thread = Handle(process.hThread);
         let handle = Handle(process.hProcess);
         unsafe {
-            // Assign before resuming so the MeshCentral supervisor and every descendant share this job.
+            // Assign before resuming so every descendant stays in this process tree.
             if AssignProcessToJobObject(job.0, handle.0) == 0 || ResumeThread(thread.0) == u32::MAX
             {
                 let error = io::Error::last_os_error();
@@ -319,6 +372,35 @@ impl MeshProcess {
             }
         }
     }
+
+    fn terminate(&self) {
+        unsafe { TerminateJobObject(self.job.0, 1) };
+    }
+}
+
+fn start_configured_process(
+    executable: &Path,
+    configuration: &Path,
+    prefix: &str,
+    suffix: &str,
+) -> io::Result<ManagedProcess> {
+    let directory = executable
+        .parent()
+        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let mut command = OsString::from(prefix);
+    command.push(" \"");
+    command.push(configuration);
+    command.push("\"");
+    command.push(suffix);
+    ManagedProcess::start(executable, directory, command)
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct Readiness {
+    pub cloudflared: bool,
+    pub meshcentral: bool,
+    pub luminalshine: bool,
+    pub gateway: bool,
 }
 
 pub struct Backend {
@@ -328,7 +410,9 @@ pub struct Backend {
 
 struct Running {
     settings: Settings,
-    mesh: MeshProcess,
+    mesh: ManagedProcess,
+    luminal: Option<ManagedProcess>,
+    gateway: Option<ManagedProcess>,
     tunnel: Option<Child>,
     started: Instant,
     connected_once: bool,
@@ -348,23 +432,51 @@ impl Backend {
             return Ok(());
         }
         let settings = Settings::load()?;
-        if connector_already_running(&settings.cloudflared)
+        if process_already_running(&settings.cloudflared)
             .map_err(|_| "Cannot check for an existing cloudflared process.")?
         {
             return Err("This cloudflared is already running outside the launcher. Stop it in its original terminal before connecting here.".into());
         }
-        if listening(settings.browser_port)
-            || listening(settings.agent_port)
-            || listening(settings.metrics_port)
-        {
-            return Err("A configured port is already in use. Stop the existing MeshCentral instance or resolve the port conflict before connecting here.".into());
+        if settings.ports().into_iter().any(listening) {
+            return Err("A configured port is already in use. Stop the existing instance or resolve the port conflict before connecting here.".into());
+        }
+        if let Some(services) = &settings.additional {
+            for (name, executable) in [
+                ("LuminalShine", &services.luminal),
+                ("Caddy", &services.gateway),
+            ] {
+                if process_already_running(executable).map_err(|error| {
+                    format!("Cannot check for an existing {name} process. {error}")
+                })? {
+                    return Err(format!("{name} is already running outside the launcher."));
+                }
+            }
         }
         drop(Credential::read()?);
-        let mesh = MeshProcess::start(&settings)
-            .map_err(|e| format!("MeshCentral could not start. {e}"))?;
+        let mesh = ManagedProcess::start(
+            &settings.node,
+            &settings.meshcentral,
+            "node ./node_modules/meshcentral",
+        )
+        .map_err(|e| format!("MeshCentral could not start. {e}"))?;
+        let luminal = settings
+            .additional
+            .as_ref()
+            .map(|services| {
+                start_configured_process(
+                    &services.luminal,
+                    &services.luminal_config,
+                    "luminalshine",
+                    "",
+                )
+            })
+            .transpose()
+            .map_err(|e| format!("LuminalShine could not start. {e}"))?;
         self.running = Some(Running {
             settings,
             mesh,
+            luminal,
+            gateway: None,
             tunnel: None,
             started: Instant::now(),
             connected_once: false,
@@ -376,9 +488,9 @@ impl Backend {
         self.running.is_some()
     }
 
-    pub fn poll(&mut self) -> Result<(bool, bool), String> {
+    pub fn poll(&mut self) -> Result<Readiness, String> {
         let Some(running) = self.running.as_mut() else {
-            return Ok((false, false));
+            return Ok(Readiness::default());
         };
         if !running.mesh.alive() {
             return Err(
@@ -387,22 +499,43 @@ impl Backend {
         }
         let mesh_ready =
             listening(running.settings.browser_port) && listening(running.settings.agent_port);
-        if mesh_ready && running.tunnel.is_none() {
+        let mut status = Readiness {
+            meshcentral: mesh_ready,
+            ..Readiness::default()
+        };
+        if let Some(services) = &running.settings.additional {
+            status.luminalshine = running.luminal.as_ref().is_some_and(ManagedProcess::alive)
+                && listening(services.luminal_port);
+            if mesh_ready && status.luminalshine && running.gateway.is_none() {
+                running.gateway = Some(
+                    start_configured_process(
+                        &services.gateway,
+                        &services.gateway_config,
+                        "caddy run --config",
+                        " --adapter caddyfile",
+                    )
+                    .map_err(|e| format!("The dashboard gateway could not start. {e}"))?,
+                );
+            }
+            status.gateway = running.gateway.as_ref().is_some_and(ManagedProcess::alive)
+                && listening(services.gateway_port);
+        }
+        let origins_ready = mesh_ready && (running.settings.additional.is_none() || status.gateway);
+        if origins_ready && running.tunnel.is_none() {
             running.tunnel = Some(start_tunnel(&running.settings)?);
             running.started = Instant::now();
         }
-        let mut cloud_ready = false;
         if let Some(tunnel) = running.tunnel.as_mut() {
             if !matches!(tunnel.try_wait(), Ok(None)) {
                 return Err("cloudflared exited. Check the saved tunnel credential and the connector installation.".into());
             }
-            cloud_ready = tunnel_ready(running.settings.metrics_port);
+            status.cloudflared = tunnel_ready(running.settings.metrics_port);
         }
-        running.connected_once |= mesh_ready && cloud_ready;
+        running.connected_once |= origins_ready && status.cloudflared;
         if !running.connected_once && running.started.elapsed() > START_TIMEOUT {
-            return Err("Startup timed out. Check the MeshCentral configuration and tunnel connection before retrying.".into());
+            return Err("Startup timed out. Check the local services and tunnel connection before retrying.".into());
         }
-        Ok((cloud_ready, mesh_ready))
+        Ok(status)
     }
 
     pub fn disconnect(&mut self) -> bool {
@@ -413,12 +546,19 @@ impl Backend {
             let _ = tunnel.kill();
             let _ = tunnel.wait();
         }
-        running.mesh.interrupt();
+        let processes = [&running.gateway, &running.luminal]
+            .into_iter()
+            .flatten()
+            .chain([&running.mesh]);
+        for process in processes.clone() {
+            process.interrupt();
+        }
         if self.wait_for_children_to_stop(Duration::from_secs(6)) {
             return true;
         }
-        // Stop only the managed MeshCentral tree if it did not respond to Ctrl+C.
-        unsafe { TerminateJobObject(running.mesh.job.0, 1) };
+        for process in processes {
+            process.terminate();
+        }
         self.wait_for_children_to_stop(Duration::from_secs(2))
     }
 
