@@ -18,6 +18,35 @@
 	}
 }
 
+(moonlight_origin) {
+	@moonlight_webrtc path /moonlight/api/host/stream/webrtc /moonlight/api/host/stream/webrtc/*
+	respond @moonlight_webrtc 404
+
+	@moonlight_wrong_origin {
+		path /moonlight/api/*
+		not method GET HEAD OPTIONS
+		not header Origin {$MOONLIGHT_BROWSER_ORIGIN:https://localhost:8470}
+	}
+	respond @moonlight_wrong_origin 403
+
+	@moonlight_wrong_socket_origin {
+		path /moonlight/api/host/stream/web_socket
+		not header Origin {$MOONLIGHT_BROWSER_ORIGIN:https://localhost:8470}
+	}
+	respond @moonlight_wrong_socket_origin 403
+
+	reverse_proxy http://127.0.0.1:8472 {
+		header_up Cookie "(^|;[ \t]*)(__Host-sunshine_(session|refresh)|xid(\.sig)?|CF_Authorization)=[^;]*" ""
+		header_up -Cf-Access-Jwt-Assertion
+		header_down Cache-Control "no-store"
+		header_down X-Frame-Options "DENY"
+		stream_timeout 15m
+		transport http {
+			versions 1.1
+		}
+	}
+}
+
 https://:{$DASHBOARD_GATEWAY_PORT:8470} {
 	bind 127.0.0.1
 	tls "{$GATEWAY_CERT}" "{$GATEWAY_KEY}"
@@ -39,6 +68,11 @@ https://:{$DASHBOARD_GATEWAY_PORT:8470} {
 
 		redir /mesh /mesh/ 308
 		redir /luminal /luminal/ 308
+		redir /moonlight /moonlight/ 308
+
+		handle /moonlight/* {
+			import moonlight_origin
+		}
 
 		handle_path /mesh/* {
 			import mesh_origin

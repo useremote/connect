@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Added Moonlight Web Stream to the chooser, activated its gateway route, and verified that Cloudflare Access challenges signed-out browser and WebSocket requests.
 - Built Moonlight Web Stream from pinned source and verified its loopback login page and signed-out API and WebSocket denials. Local pairing and playback remain pending.
 - Extended the native launcher to manage LuminalShine and the Caddy gateway. Verified the live four-service handoff and toggle, leaving all four services online.
 - Added a locally verified chooser at `/` with `/mesh/` and `/luminal/` routes behind a loopback HTTPS gateway. Public cutover and authenticated streaming through the new paths remain pending.

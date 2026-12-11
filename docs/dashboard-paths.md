@@ -1,12 +1,25 @@
-# One hostname for both dashboards
+# One hostname for the remote desktop dashboards
 
 | Path | Destination |
 | --- | --- |
-| `/` | A two-link chooser for MeshCentral and LuminalShine |
+| `/` | A chooser for MeshCentral, LuminalShine, and Moonlight Web Stream |
 | `/mesh/` | Existing MeshCentral HTTPS origin |
 | `/luminal/` | LuminalShine web interface and prefixed API |
+| `/moonlight/` | Moonlight Web Stream and its WebSocket API |
 
-The [Caddy configuration](../frontend/Caddyfile) uses a separate loopback HTTPS gateway. Existing MeshCentral paths continue through the original origin so older links and relays can be tested during cutover. LuminalShine's API and client are routed under `/luminal/`. The adapter prepares a separate copy from the pinned release ZIP and leaves the installed package in place. Caddy filters each app's known session cookies before forwarding to the other app. Both paths still share a browser origin and should be available to the same trusted operators. Keep Cloudflare Access and both native application sign-ins enabled.
+The [Caddy configuration](../frontend/Caddyfile) uses a separate loopback HTTPS gateway. Existing MeshCentral paths continue through the original origin so older links and relays can be tested during cutover. LuminalShine's API and client are routed under `/luminal/`. The adapter prepares a separate copy from the pinned release ZIP and leaves the installed package in place. The applications share a browser origin and should be available to the same trusted operators. Keep Cloudflare Access and each application's own sign-in enabled.
+
+## Moonlight Web Stream
+
+The bridge route is `/moonlight/`. It preserves the prefix when proxying to the bridge's HTTP/1 loopback listener on port 8472. Follow the [bridge setup](luminalshine.md#moonlight-web-stream-loopback-trial) to create the account and pair with LuminalShine locally. Disable `web_server.first_login_create_admin` before activating the route and use **Settings → Data Transport → Web Sockets** from an authorized client.
+
+| Setting | Classification | Value and reason |
+| --- | --- | --- |
+| `MOONLIGHT_BROWSER_ORIGIN` | MUST | Exact external HTTPS origin without a trailing slash. Caddy checks it on WebSocket upgrades and requests that can change bridge state. |
+| `stream_timeout` | MUST | `15m` caps each proxied stream. A stream already open at logout can remain open until that cap. Close the player when finished. |
+| `/moonlight/api/host/stream/webrtc` | MUST | Block this handler and its subpaths at the gateway. The routed bridge uses WebSockets without a separate UDP media path. |
+
+The isolated gateway served the chooser and bridge assets, blocked WebRTC, rejected cross-origin WebSocket and login requests, and returned HTTP 401 for signed-out same-origin host-list and upgrade requests. After activation, the gateway served the chooser and bridge and continued to reject unauthenticated WebSocket requests. The external chooser, bridge pages, host-list API, and WebSocket upgrade redirected signed-out requests to Cloudflare Access. External authenticated playback and open-stream expiry still require verification. Restore the gateway and chooser backups and restart the gateway to remove the new route. [Caddy stream timeouts](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy#streaming)
 
 ## Local staging
 
