@@ -1,0 +1,17 @@
+# First-start loopback profile for LuminalShine 26.12.0.
+# Use only when local recovery is available. Keep the active file outside Git.
+address_family = ipv4
+bind_address = 127.0.0.1
+origin_web_ui_allowed = pc
+upnp = disabled
+lan_encryption_mode = 2
+wan_encryption_mode = 2
+virtual_display_mode = disabled
+dd_configuration_option = disabled
+dd_activate_virtual_display = false
+install_steam_audio_drivers = false
+session_monitor = false
+update_check_interval = 0
+encoder = nvenc
+nvenc_preset = 1
+nvenc_twopass = quarter_res

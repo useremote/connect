@@ -1,0 +1,67 @@
+# LuminalShine alongside MeshCentral
+
+LuminalShine provides the built-in browser Play client and native Moonlight streaming. MeshCentral retains file transfer, terminal, device management, and recovery desktop. The two backends use separate configuration, processes and routes. LuminalShine's browser and Moonlight modes share capture resources, and Moonlight can preempt the browser stream. [Upstream architecture](https://appdocs.northebridge.com/projects/luminalshine/en/latest/architecture.html)
+
+## Obtain and verify the Windows package
+
+1. Download the official x64 portable ZIP and `SHA256SUMS`. For 26.12.0, the expected ZIP SHA-256 is `3ca6cfdb2c9f95f123bf607293372cbf7de223a8f8aab32a3b2326b9807c053d`. Match it against both the release listing and the manifest before extraction. The release commit is `8be224f9c95c4ead8bdb3021486b34ed44466306`, which GitHub reports as verified. [Release and checksums](https://github.com/NortheBridge/luminalshine/releases/tag/26.12.0)
+2. Extract into a dedicated per-user directory outside Git. Check the Authenticode signatures on the host and helper executables. The reviewed ZIP contains eight valid, timestamped NortheBridge Foundation executables including `luminalshine.exe` at version 26.12.0. Replace the whole package during an upgrade.
+
+   ```powershell
+   Get-FileHash -LiteralPath .\LuminalShine_x64-portable.zip -Algorithm SHA256
+   Expand-Archive -LiteralPath .\LuminalShine_x64-portable.zip -DestinationPath .\portable
+   Get-ChildItem .\portable -Filter *.exe -File -Recurse |
+       ForEach-Object { Get-AuthenticodeSignature -LiteralPath $_.FullName } |
+       Select-Object Path, Status, SignerCertificate, TimeStamperCertificate
+   ```
+
+3. Review current upstream advisories. Both published CVEs (CVE-2026-32253 and CVE-2026-50544) list 26.05.0-rc4 as fixed. The crash-diagnostics and pairing availability advisories list 26.11.0 as fixed. The deployed candidate's bundled `libwebrtc.dll` matched the DLL in the checksum-pinned `luminalshine-m150.1` dependency ZIP. The host binary identifies OpenSSL 4.1.1, the December 1 security release. A complete versioned inventory for statically linked dependencies including FFmpeg, and their advisory coverage, remains unverified. Recheck before exposure. [LuminalShine advisories](https://github.com/NortheBridge/luminalshine/security/advisories) [Pinned build dependency](https://github.com/NortheBridge/luminalshine/blob/8be224f9c95c4ead8bdb3021486b34ed44466306/cmake/dependencies/webrtc.cmake) [OpenSSL advisories](https://openssl-library.org/news/vulnerabilities/)
+
+## First local test
+
+1. Have physical console access or a tested recovery path independent of Windows graphics and the current remote session. Use the portable build under a standard account. Initial D3D11/NVENC probing can ask the display helper to reset the Windows graphics stack on a health-check failure. The virtual-display settings below leave that startup path reachable. Leave the MSI, Windows service scripts, firewall scripts, and bundled display and gamepad drivers unused during the trial. [Tagged startup code](https://github.com/NortheBridge/luminalshine/blob/8be224f9c95c4ead8bdb3021486b34ed44466306/src/main.cpp#L869-L933)
+2. Back up any existing LuminalShine configuration and Windows display settings before testing. Keep the backup private and out of Git. Store editable runtime configuration, credentials, paired-client state, certificates and logs in the separate deployment directory. Copy the [loopback example](examples/luminalshine.conf.example) to a private `sunshine.conf`. From the portable directory, run `.\luminalshine.exe "<private-config-directory>\sunshine.conf"` in a non-elevated terminal when recovery is available.
+3. Check TCP and UDP endpoints belonging to the host and its children, before and during a stream. Treat unexpected listeners as a failed isolation check and stop the trial. Windows mDNS registration runs separately from the bind setting in this release. Review discovery on a trusted network. Verify the origin certificate before first use. Open `https://localhost:47990` and create the administrator login locally at first-run setup before any external routing. Use a unique password. Keep the normal Windows firewall protections in place.
+
+| Setting | Recommended value | Classification | Reason |
+| --- | --- | --- | --- |
+| `bind_address`, `address_family` | `127.0.0.1`, `ipv4` for first start | MUST | Restrict documented host listeners for the local trial. Check all actual listeners and WebRTC candidates. |
+| `origin_web_ui_allowed` | `pc` | MUST | Keep the management UI local, including requests proxied by a colocated authenticated connector. Recheck this control after any bind change. |
+| `upnp` | `disabled` | MUST | Prevent automatic router mappings. Keep manual public port forwards absent as well. |
+| `lan_encryption_mode`, `wan_encryption_mode` | `2` (Forced) for each | MUST | Require encryption for native Moonlight connections. Test with a current client. |
+| `virtual_display_mode`, `dd_configuration_option`, `dd_activate_virtual_display` | `disabled`, `disabled`, `false` | MUST for first test | Use the physical output and avoid session-driven display changes. Do not override these options in individual apps or clients. |
+| `install_steam_audio_drivers` | `false` | MUST for first test | Use the existing audio output for stereo and avoid driver changes. |
+| `session_monitor` | `false` | MUST | Disable the optional local metrics sidecar feed and history. Use browser and Moonlight client statistics. |
+| `update_check_interval` | `0` | SHOULD | Disable periodic external checks. Review releases and advisories manually before use and on a regular schedule. |
+| `encoder`, `nvenc_preset`, `nvenc_twopass` | `nvenc`, `1` (P1), `quarter_res` | SHOULD | Start with low encoding latency and tighter bitrate control. Confirm NVENC in the host log. |
+| Browser Play and Moonlight quality | 1920×1080, 60 FPS initially, 20–30 Mbps, H.264 SDR; then test 120 and 144 FPS at 30–45 Mbps | SHOULD | Change one setting at a time. Use HEVC if both ends handle it with hardware acceleration. Align stream FPS with physical and client display refresh. If the client or path drops frames, prefer the highest stable setting. |
+| AV1 and HDR | Only where host and client explicitly support them | OPTIONAL | Ampere GeForce NVENC supports H.264 and HEVC encoding. Leave AV1 encoding disabled on that generation. |
+| Public native ports, blanket inbound firewall rules, long-lived TURN credentials | Disabled or absent | AVOID | Maintain a private data path and avoid publishing reusable credentials. |
+
+[Configuration reference](https://appdocs.northebridge.com/projects/luminalshine/en/latest/configuration.html) · [NVIDIA codec support](https://developer.nvidia.com/video-encode-and-decode-gpu-support-matrix-new)
+
+## External connectivity after the local test
+
+- **Browser.** Use a dedicated streaming hostname, connector and Access application. Require the existing owner identity allowlist, passkeys, and short sessions. Protect the whole hostname and use connector-side Access audience validation and verified origin TLS. Keep the MeshCentral hostname, policies, route and connector untouched. The built-in Play client shares its origin with the native Web UI and authenticated API, so grant this hostname only to trusted operators. Verify the signed-out homepage and API redirects and test native login, revoked identity, logout and a stream held through Access expiration. Keep the application private until those checks pass.
+- **Media.** A published HTTPS Tunnel carries signaling and the UI. Browser WebRTC needs a separate reachable ICE media path. Test direct UDP over a trusted LAN first, then use a privately enrolled Cloudflare Mesh client pair for off-site clients already allowed to use it. The Cloudflare One Client is required on those devices. If a client must stay browser-only with no private network client, WAN playback is pending a compatible, authenticated ICE path within the zero-cost budget. Leave `SUNSHINE_WEBRTC_ICE_SERVERS` unset for first testing. The tagged API returns configured ICE-server data to the browser. Any later TURN design needs short-lived scoped client credentials, separate server-held keys, host compatibility and a verified zero-cost arrangement. [Tunnel protocols](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/routing-to-tunnel/protocols/) [ICE configuration source](https://github.com/NortheBridge/luminalshine/blob/8be224f9c95c4ead8bdb3021486b34ed44466306/src/confighttp.cpp#L344-L360) [TURN credential model](https://developers.cloudflare.com/realtime/turn/generate-credentials/)
+- **Moonlight.** Cloudflare Mesh supports private client-to-client networking on the Free plan, including a Windows host participating as an enrolled device. After local recovery is available, verify owner-only, passkey-backed enrollment and a split tunnel that avoids changing the existing MeshCentral path. Limit network policy and Windows firewall ingress to the approved peer, private interface and actually needed ports. Use the private host IP and pair inside Mission Control with the PIN shown by Moonlight. Moonlight pairing is a separate authorization layer. Recheck that the web UI is inaccessible from the private peer and that any hosted signaling proxy and private native listeners can coexist before publishing either route. Verify ICE separately from Moonlight TCP and UDP. [Cloudflare Mesh platform](https://developers.cloudflare.com/mesh/platform/) [Device-to-device setup](https://developers.cloudflare.com/mesh/guides/connect-client-devices/) [Moonlight pairing](https://appdocs.northebridge.com/projects/luminalshine/en/latest/quick_start.html)
+
+## Verification
+
+| Check | Result and acceptance |
+| --- | --- |
+| Official release, archive and signer | Passed. Verified GitHub commit, ZIP SHA-256 and all eight executable signatures and timestamps. |
+| Dependency and advisory review | Partial. Verified the pinned WebRTC DLL byte-for-byte and found the expected OpenSSL version. Reviewed the four published project advisories and their patched versions. Complete static dependency inventory and vulnerability coverage remain unverified. |
+| MeshCentral baseline | Passed for loopback binding, connector readiness HTTP 200, and an unauthenticated external HTTP 302 to Access. The active desktop was operator-reported. |
+| LuminalShine startup and isolation | Unverified. Staged and extracted only. No host, service, driver, or route was activated. |
+| Authenticated browser stream and Moonlight | Unverified. Test independently from a second device and off-site after network controls are approved. |
+| NVENC, audio, input and performance | Unverified. In each client, test stereo audio, keyboard and mouse, and record negotiated codec, delivered FPS, frame drops, latency, jitter, bitrate, and direct versus relayed transport where available. Check the host log for NVENC. Gamepad remains unverified without an existing supported driver. |
+| MeshCentral independence after streaming deployment | Unverified. Test its desktop, file transfer and terminal while streaming. Repeat after stopping only LuminalShine. |
+
+## Rollback
+
+For the portable trial, stop only the LuminalShine process using its own terminal or tray, then verify its listeners closed. Restore its private configuration from backup if needed. For a future routed deployment, disable only the new streaming hostname and connector, revoke test client pairings, and remove only dedicated private ingress rules. Check MeshCentral reachability and existing Access authentication after each change. Keep Windows recovery available during any graphics or network changes.
+
+## Future integration
+
+Use separate authenticated backend origins and treat video streaming and management as separate capabilities. Keep native backend authorization and protect all control and signaling APIs. Verify media rights and session termination independently of the frontend. Keep origin credentials, TURN keys and pairing material server-side.
