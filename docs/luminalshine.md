@@ -54,7 +54,7 @@ libstdc++-6.dll
 libwinpthread-1.dll
 ```
 
-This keeps the workaround inside the portable package. After copying, the capture helper reached its expected argument check, and LuminalShine restarted with the existing account and loopback TLS origin. MeshCentral and cloudflared kept running. A successful authenticated video stream still needs testing. Recheck the package layout when updating. [Windows DLL search order](https://learn.microsoft.com/en-us/windows/win32/dlls/dynamic-link-library-search-order)
+This keeps the workaround inside the portable package. After copying, the capture helper reached its expected argument check, and LuminalShine restarted with the existing account and loopback TLS origin. MeshCentral and cloudflared kept running, and the operator confirmed browser playback. Recheck the package layout when updating. [Windows DLL search order](https://learn.microsoft.com/en-us/windows/win32/dlls/dynamic-link-library-search-order)
 
 ## External connectivity after the local test
 
@@ -70,8 +70,8 @@ This keeps the workaround inside the portable package. After copying, the captur
 | Dependency and advisory review | Partial. Verified the pinned WebRTC DLL byte-for-byte and found the expected OpenSSL version. Reviewed the four published project advisories and their patched versions. Complete static dependency inventory and vulnerability coverage remain unverified. |
 | MeshCentral baseline and startup continuity | Passed for loopback binding, connector readiness HTTP 200, and an unauthenticated external HTTP 302 to Access. The same MeshCentral and connector processes stayed running through the LuminalShine launch. The active desktop was operator-reported. |
 | LuminalShine startup and idle isolation | Passed. The unelevated portable process opened four IPv4 loopback TCP listeners and no observed UDP sockets at idle. The first-run page returned HTTP 200 over HTTPS with the generated origin public key pinned, and protected configuration and WebRTC session-list APIs rejected unauthenticated requests. Streaming-time socket isolation remains unverified. |
-| Authenticated browser stream and Moonlight | Unverified. Test independently from a second device and off-site after network controls are approved. |
-| NVENC, audio, input and performance | Unverified. In each client, test stereo audio, keyboard and mouse, and record negotiated codec, delivered FPS, frame drops, latency, jitter, bitrate, and direct versus relayed transport where available. Check the host log for NVENC. Gamepad remains unverified without an existing supported driver. |
+| Authenticated browser stream and Moonlight | Browser playback passed by operator report in a browser running on the host and viewed through MeshCentral. Moonlight and independent client playback remain unverified. |
+| NVENC, audio, input and performance | NVIDIA reported an active 1920×1080 H.264 encoder session owned by the LuminalShine worker. Delivered FPS, audio, keyboard, mouse, gamepad and latency remain unverified. Use the client directly on a second device to measure frame drops, latency, jitter, bitrate and direct versus relayed transport. |
 | MeshCentral independence after streaming deployment | Unverified. Test its desktop, file transfer and terminal while streaming. Repeat after stopping only LuminalShine. |
 
 ## Rollback
