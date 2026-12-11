@@ -23,6 +23,6 @@ Check the package signer and dependencies, startup display recovery, TCP and UDP
 - [x] Inventory the host and record MeshCentral's baseline.
 - [x] Verify the upstream release, review published advisories, and extract the portable build without running it.
 - [x] Document the local profile, external route design, and rollback.
-- [ ] With a verified recovery path available, back up deployment state and trial the portable process on loopback.
+- [x] Confirm independent recovery availability and trial the portable process on loopback. The host had no prior LuminalShine installation or configuration to back up.
 - [ ] Verify authenticated local browser and Moonlight streaming, NVENC, input, audio, and performance.
 - [ ] Prepare and approve independent Cloudflare routes and private media policies. Test denial, encrypted transport, authenticated off-site playback and MeshCentral continuity.

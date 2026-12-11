@@ -40,5 +40,7 @@ connector.yml
 sunshine.conf
 sunshine_state.json
 sunshine_credentials.json
+luminalshine_state.json
+luminalshine_credentials.json
 apps.json
 credentials/

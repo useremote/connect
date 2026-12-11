@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Staged the verified LuminalShine portable release and documented a loopback configuration, a separate Access and private UDP design, and rollback. First launch is pending a recovery path because the startup GPU probe can request a Windows graphics reset.
+- Verified and started the LuminalShine portable release on loopback after confirming an independent recovery path. First-run account setup, streaming and external access remain pending.
 
 - Added a native Rust Windows launcher with loopback readiness checks and a system tray Quit action. Verified the handoff from the initial foreground connector and added sign-in and Start menu shortcuts.
 - Added **Toggle On/Off** and verified that it starts and stops both services while the launcher stays open.
