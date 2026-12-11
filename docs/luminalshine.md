@@ -41,6 +41,21 @@ LuminalShine provides the built-in browser Play client and native Moonlight stre
 
 [Configuration reference](https://appdocs.northebridge.com/projects/luminalshine/en/latest/configuration.html) · [NVIDIA codec support](https://developer.nvidia.com/video-encode-and-decode-gpu-support-matrix-new)
 
+### Portable capture helper cannot find `libicuuc78.dll`
+
+The 26.12.0 ZIP places the capture helper under `tools` and its runtime DLLs one directory above it. On the verified Windows host, this caused the helper to exit with `0xC0000135` before it could start. Stop only LuminalShine and its workers, then copy the following six files from the verified archive's application directory into its own `tools` directory. Verify that the copies match the official archive.
+
+```text
+libgcc_s_seh-1.dll
+libicudt78.dll
+libicuin78.dll
+libicuuc78.dll
+libstdc++-6.dll
+libwinpthread-1.dll
+```
+
+This keeps the workaround inside the portable package. After copying, the capture helper reached its expected argument check, and LuminalShine restarted with the existing account and loopback TLS origin. MeshCentral and cloudflared kept running. A successful authenticated video stream still needs testing. Recheck the package layout when updating. [Windows DLL search order](https://learn.microsoft.com/en-us/windows/win32/dlls/dynamic-link-library-search-order)
+
 ## External connectivity after the local test
 
 - **Browser.** Use a dedicated streaming hostname, connector and Access application. Require the existing owner identity allowlist, passkeys, and short sessions. Protect the whole hostname and use connector-side Access audience validation and verified origin TLS. Keep the MeshCentral hostname, policies, route and connector untouched. The built-in Play client shares its origin with the native Web UI and authenticated API, so grant this hostname only to trusted operators. Verify the signed-out homepage and API redirects and test native login, revoked identity, logout and a stream held through Access expiration. Keep the application private until those checks pass.
