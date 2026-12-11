@@ -92,7 +92,54 @@ The same attempt requested an exclusive display configuration and logged a missi
 
 The later logs show two different results after restoring the physical-display configuration. One session reached ICE connected and pushed approximately 1,800 packets in each 30-second interval. Another captured its first packet but stayed in ICE connecting until it closed. The working capture was on the primary Windows display. If the viewer is on the same display it captures, the preview can repeat browser UI inside the video. Turn off **Input** and leave fullscreen for a same-device picture check. Verify keyboard and mouse from a separate authorized client to avoid feeding inputs back into the same desktop.
 
-Moonlight Web Stream is a candidate for a separate browser client while retaining LuminalShine as the capture host. Its **Web Sockets** transport carries video over the existing HTTPS connection. The v3.0.2 official Windows archive matched the GitHub release digest, but the executable was unsigned and its lockfile matches published advisories, including an affected Actix HTTP dependency. The reviewed December 8 source revision updates Actix but still has advisory matches in its lockfile. Neither build was run or placed behind the live tunnel. A patched, verified build and operator-approved local pairing are pending. [WebSocket transport](https://github.com/MrCreativ3001/moonlight-web-stream#using-websocket-transport) [RustSec advisory](https://rustsec.org/advisories/RUSTSEC-2026-0446.html)
+### Moonlight Web Stream loopback trial
+
+The bridge is a separate browser client and talks to LuminalShine as a native Moonlight client on the same PC. Set **Data Transport** to **Web Sockets** in the browser client. This carries stream data over the browser's existing HTTP connection and avoids a separate ICE media path. Use HTTPS/WSS for any future routed deployment. Start the trial with H.264, 1080p at 60 FPS, and 10–15 Mbps. Confirm frames and audio before increasing quality. TCP packet loss can stall audio and video together. [Upstream WebSocket transport](https://github.com/MrCreativ3001/moonlight-web-stream#using-websocket-transport) [Cloudflare WebSockets](https://developers.cloudflare.com/network/websockets/)
+
+The v3.0.2 Windows archive matched the GitHub release digest. Its unsigned executable and advisories in its lockfile ruled it out for the trial. The staged source is commit `c4949f3ec4376e0b0b36402dda5c31f605e647f9`. This revision updates Actix Web, Actix HTTP, and Actix Files. The trial also updates `url` to 2.5.9 and `form_urlencoded` to 1.2.3. Review remaining advisories before considering external routing. The single-host HTTP trial avoids the affected HTTP/2 body handling path by using Actix's plain HTTP/1 listener. [Pinned source](https://github.com/MrCreativ3001/moonlight-web-stream/tree/c4949f3ec4376e0b0b36402dda5c31f605e647f9) [Actix advisory](https://rustsec.org/advisories/RUSTSEC-2026-0446.html) [HTTP/2 advisory](https://rustsec.org/advisories/RUSTSEC-2026-0258.html)
+
+Build from the pinned source in a scratch directory with Node 26, the upstream Rust 1.100.0 Windows GNU toolchain and `wasm32-unknown-unknown` target, MSYS2 UCRT64 GCC, and wasm-bindgen CLI 0.2.128. Use a short scratch `CARGO_TARGET_DIR` for the browser bindings build to avoid GNU tools' Windows path length limits. Set `CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER` to the verified GCC executable for the build shell. The commands used for staging are below. Check the resulting lockfile versions and re-run advisory scans before reusing a build.
+
+```powershell
+cargo update -p url --precise 2.5.9
+npm.cmd ci --ignore-scripts --no-audit
+npm.cmd audit fix --ignore-scripts --no-fund
+cargo fetch --locked
+cargo build --release --locked --offline -j2
+cargo test --release --locked --offline -j2 export_bindings
+npm.cmd run build-moonlight-common
+node .\node_modules\webpack\bin\webpack.js --mode=production
+```
+
+The npm lockfile updates for this trial were `cross-spawn` 7.1.2, `fast-uri` 3.1.9, `serialize-javascript` 7.1.5, and `terser` 5.51.4. The backend lockfile scan still reports `bincode`, `cookie`, `h2`, and `rsa`. The generated WebAssembly lockfile reports `basic-toml` and `rsa`. Build-time matches in the npm and Rust tooling need separate review. Keep the toolchain and package caches separate from the serving directory. [MSYS2 build environment](https://www.msys2.org/docs/environments/)
+
+Copy the [bridge example](examples/moonlight-web-loopback.json.example) to `server/config.json` in a private trial directory alongside the locally built server executable and its `static/` assets. Keep the directory out of Git. The bridge's `server/data.json` can contain account state, session tokens, and Moonlight pairing keys once used. Launch `.\web-server.exe run` from the trial directory as a standard user. The test URL is `http://127.0.0.1:8472/moonlight/`. Skip public ingress during local testing.
+
+| Setting | Recommended value | Classification | Reason |
+| --- | --- | --- | --- |
+| `web_server.bind_address` | `127.0.0.1:8472` or a free loopback port | MUST | Keep traffic on the host. Verify the actual listener. |
+| `web_server.certificate` | `null` for the loopback HTTP/1 trial | MUST for this trial | The trial uses cleartext only on loopback. A future external HTTPS proxy needs a separate review and an HTTP/1-only bridge hop. |
+| `web_server.url_path_prefix` | `/moonlight` | MUST for this route | Scope application paths and the login cookie. Open the browser URL with a trailing slash. |
+| `web_server.session_cookie_secure`, `web_server.session_cookie_expiration` | `true`, 900 seconds | MUST, SHOULD respectively | Use a Secure, HttpOnly, SameSite=Strict session cookie and a short login window. Test browser acceptance and verify an open stream closes on logout and expiry before external use. |
+| `web_server.first_login_create_admin` | `false` except during supervised localhost initialization | MUST | With this flag enabled, the first successful login can create the administrator. Disable it immediately after local onboarding. |
+| `web_server.first_login_assign_global_hosts` | `false` | SHOULD | Prevent claiming existing global hosts during initial setup. |
+| `web_server.forwarded_header` | `null` | MUST | Preserve the bridge's own account authentication. Keep Cloudflare Access as an independent gate if later deployed. |
+| `webrtc.ice_servers`, `webrtc.include_loopback_candidates` | `[]`, `false` | SHOULD | Use the WebSocket transport without external ICE services for this trial. |
+| Bridge host and port | `127.0.0.1:47989` for default LuminalShine ports | MUST for this topology | Pair with the local LuminalShine host through its native browser UI. Keep the pairing PIN and stored client keys private. |
+
+Before publishing any route, verify valid Cloudflare Access and bridge authentication, deny unauthorized HTTP and WebSocket requests, check origin and session enforcement, and confirm video, audio, and input from an independent authorized client. The upstream WebSocket handler authenticates at upgrade and checks permissions before starting the stream. The active stream loop has no periodic session revalidation. Treat forced termination of an active stream on expiry or logout as unverified and require a server-side limit before relying on short sessions over the tunnel. [WebSocket stream handler](https://github.com/MrCreativ3001/moonlight-web-stream/blob/c4949f3ec4376e0b0b36402dda5c31f605e647f9/src/api/stream/web_socket/mod.rs)
+
+Stop only the bridge process to roll back the trial. If the device was paired, remove its pairing in LuminalShine. Back up or remove only the dedicated private trial files.
+
+| Trial check | Result |
+| --- | --- |
+| Native server and browser builds | Passed. The pinned Windows source compiled, 56 API binding export tests passed, and the WebAssembly and production browser assets built. Webpack reported bundle size warnings. |
+| Listener and browser page | Passed. One IPv4 loopback TCP listener, no idle UDP socket, and Chromium rendered the login form in a secure context and advertised H.264 decoding support. |
+| Unauthenticated requests | Passed. The host list, authentication check and WebSocket upgrade returned HTTP 401. The unprefixed host list returned HTTP 404. |
+| Existing services | Passed for the original MeshCentral loopback listener and the tunnel connector readiness endpoint. There are no bridge changes in the live gateway, launcher, or Access policy. |
+| Client secret scan | Gitleaks reported no findings in the staged browser assets it scanned. Account configuration and client pairing material remain in private server-side storage. |
+| Owner onboarding and streaming | Unverified. Create the bridge account during supervised loopback setup and pair with LuminalShine. Test video, audio, input and stream statistics on a separate authorized client. |
+| External Access, active-stream expiry and Chromebook playback | Unverified. The bridge trial has no external route. |
 
 ## Rollback
 
