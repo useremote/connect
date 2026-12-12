@@ -5,7 +5,10 @@
 // Until a backend is connected, every action rejects with NotConnectedError and the UI says so.
 // Nothing pretends to succeed.
 
-import type { BackupSettings, ConnectPhase, DeviceSettings, DeviceType, GuestLink, Me, Role, ServerSettings } from "./types";
+import type { BackupSettings, ConnectPhase, DeviceSettings, DeviceType, GuestLink, Me, Role, ServerSettings, SignInMethods, SsoConfig } from "./types";
+
+/** A password sign-in may need the authenticator code next; single sign-on leaves the page. */
+export type SignInResult = Me | "needs-code" | "redirecting";
 
 export interface GuestLinkRequest {
   deviceId: string;
@@ -52,9 +55,27 @@ export interface Backend {
   deletePasskey(id: string): Promise<void>;
   /** Called once at startup. Resolve with the signed-in user if a session already exists, or null. */
   restoreSession(): Promise<Me | null>;
-  /** Resolve with the signed-in user, or reject with a message to show. */
-  signIn(method: "passkey" | "password" | "sso", email: string, password?: string): Promise<Me>;
+  /** Resolve with the signed-in user, "needs-code" for the authenticator step, or reject with a message to show. */
+  signIn(method: "passkey" | "password" | "sso", email: string, password?: string): Promise<SignInResult>;
+  /** The six-digit authenticator code after a password. */
+  verifyCode(code: string): Promise<Me>;
   signOut(): Promise<void>;
+  /** For the signed-out page: whether an account exists yet, and which sign-in methods are set up. Ask after restoreSession(). */
+  authStatus(): Promise<{ setupNeeded: boolean; methods: SignInMethods }>;
+  /** Create the account with a passkey, or with a password when one is given, then sign in. */
+  createAccount(name: string, email: string, password?: string): Promise<Me>;
+  updateProfile(name: string, email: string): Promise<Me>;
+  // The methods below update `passkeys` and `authSettings` through hydrate().
+  /** Create another passkey, or a security key, for the signed-in owner. An empty name gets a dated one. */
+  addPasskey(name: string, kind: "passkey" | "key"): Promise<void>;
+  /** Leave `current` empty when no password is set yet. */
+  changePassword(current: string, next: string): Promise<void>;
+  /** Authenticator app setup, step 1: the QR code (a data: URL) and the key to type in. */
+  startAuthenticator(): Promise<{ qr: string; secret: string }>;
+  confirmAuthenticator(code: string): Promise<void>;
+  disableAuthenticator(): Promise<void>;
+  saveSso(config: SsoConfig): Promise<void>;
+  disableSso(): Promise<void>;
 
   // server
   saveServer(settings: ServerSettings): Promise<void>;
@@ -72,7 +93,7 @@ export class NotConnectedError extends Error {
   }
 }
 
-const notConnected = new Proxy({} as Backend, {
+export const notConnected = new Proxy({} as Backend, {
   get: (_t, key) =>
     key === "mountStream"
       ? () => undefined
@@ -82,9 +103,11 @@ const notConnected = new Proxy({} as Backend, {
 });
 
 export let backend: Backend = notConnected;
+/** True once devices and streaming are connected, not just sign-in. */
 export let backendConnected = false;
 
-export function connectBackend(impl: Backend) {
+/** Pass `authOnly` while only sign-in is real, so device and stream screens keep saying nothing is connected. */
+export function connectBackend(impl: Backend, { authOnly = false } = {}) {
   backend = impl;
-  backendConnected = true;
+  backendConnected = !authOnly;
 }

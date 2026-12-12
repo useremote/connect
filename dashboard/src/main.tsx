@@ -15,6 +15,8 @@ import { DevicesPage } from "./pages/devices";
 import { DeviceOverviewPage, DeviceSettingsPage } from "./pages/device";
 import { ConnectPage } from "./pages/connect";
 import { SignInPage } from "./pages/sign-in";
+import { connectBackend } from "./lib/backend";
+import { remoteBackend } from "./lib/remote-backend";
 
 // Page code loads on demand, then the rest prefetches when the browser is idle so later visits never flash blank.
 const load = {
@@ -103,8 +105,8 @@ function App() {
   );
 }
 
-// Real data: implement Backend (src/lib/backend.ts), then before render:
-//   connectBackend(myBackend);
-//   hydrate(await loadFromYourServices());   // call hydrate() again whenever data changes
+// Sign-in runs against Remote's auth API (server/app.ts). Other actions say "No backend is connected yet"
+// until they are wired in remote-backend.ts. Load real data with hydrate() from store.ts.
+connectBackend(remoteBackend, { authOnly: true });
 render(<App />, document.getElementById("root")!);
 actions.restoreSession();

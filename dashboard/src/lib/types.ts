@@ -121,7 +121,8 @@ export interface HistoryEntry {
 export interface Passkey {
   id: string;
   name: string;
-  kind: "pc" | "phone" | "manager";
+  /** "key" is a security key; the rest are passkeys. */
+  kind: "pc" | "phone" | "manager" | "key";
   added: string;
   lastUsed: string;
 }
@@ -247,3 +248,26 @@ export const defaultDeviceSettings: DeviceSettings = { resolution: "Match window
 
 export const defaultBackupSettings = { auto: true, schedule: "Daily at 03:00", keep: "Last 14", location: "" };
 export type BackupSettings = typeof defaultBackupSettings;
+
+/** Which ways of signing in exist, as the signed-out sign-in page needs to know. */
+export interface SignInMethods {
+  passkey: boolean;
+  password: boolean;
+  sso: boolean;
+}
+
+/** What Account > Authentication shows besides the passkey list. Dates are ISO strings. */
+export interface AuthSettings {
+  password: { changedAt: string } | null;
+  totp: { enabledAt: string } | null;
+  sso: { issuer: string; clientId: string; linked: boolean } | null;
+  /** The redirect URI to give the identity provider. */
+  redirectUri: string;
+}
+
+export interface SsoConfig {
+  issuer: string;
+  clientId: string;
+  /** Empty keeps the saved secret. */
+  clientSecret: string;
+}

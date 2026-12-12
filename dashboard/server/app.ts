@@ -1,0 +1,103 @@
+// Remote's HTTP server: the sign-in API (auth.ts, oidc.ts) and the built dashboard, on one origin.
+// Every /api request outside auth.ts's public routes needs a valid Remote session, so passing
+// Cloudflare Access alone unlocks nothing.
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { readFile, stat } from "node:fs/promises";
+import { extname, join, normalize, sep } from "node:path";
+import { config } from "./config.ts";
+import { HttpError, checkSameOrigin, cookies, send, type Routes } from "./http.ts";
+import { protectedRoutes, publicRoutes } from "./auth.ts";
+import { callback as ssoCallback } from "./oidc.ts";
+import { load, sessionIsValid } from "./store.ts";
+
+function findRoute(routes: Routes, method: string, path: string) {
+  for (const [key, handler] of Object.entries(routes)) {
+    const [m, pattern] = key.split(" ") as [string, string];
+    if (m !== method) continue;
+    const want = pattern.split("/");
+    const got = path.split("/");
+    if (want.length !== got.length) continue;
+    const params: Record<string, string> = {};
+    if (want.every((seg, i) => (seg.startsWith(":") ? ((params[seg.slice(1)] = got[i]!), got[i] !== "") : seg === got[i]))) return { handler, params };
+  }
+  return null;
+}
+
+async function api(req: IncomingMessage, res: ServerResponse, path: string, url: URL) {
+  const method = req.method ?? "GET";
+  if (method !== "GET" && method !== "HEAD") checkSameOrigin(req);
+  const open = findRoute(publicRoutes, method, path);
+  if (open) return open.handler(req, res, open.params, url);
+  if (!load().owner || !sessionIsValid(cookies(req)[config.sessionCookie])) throw new HttpError(401, "Sign in to Remote first.");
+  const route = findRoute(protectedRoutes, method, path);
+  if (!route) throw new HttpError(404, "Not found.");
+  return route.handler(req, res, route.params, url);
+}
+
+// ---------- static files ----------
+
+const types: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".woff2": "font/woff2",
+  ".txt": "text/plain; charset=utf-8",
+};
+
+const csp =
+  "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; media-src 'self' blob:; base-uri 'none'; form-action 'self'; object-src 'none'; frame-ancestors 'none'";
+
+async function file(res: ServerResponse, path: string, cache: string, head: boolean) {
+  const body = await readFile(path);
+  res.statusCode = 200;
+  res.setHeader("Content-Type", types[extname(path)] ?? "application/octet-stream");
+  res.setHeader("Cache-Control", cache);
+  res.end(head ? undefined : body);
+}
+
+async function staticFile(req: IncomingMessage, res: ServerResponse, path: string, dev: boolean) {
+  if (req.method !== "GET" && req.method !== "HEAD") throw new HttpError(405, "Not allowed.");
+  const head = req.method === "HEAD";
+  if (path.startsWith("/assets/")) {
+    const full = normalize(join(config.dist, path));
+    if (!full.startsWith(join(config.dist, "assets") + sep)) throw new HttpError(404, "Not found.");
+    const found = await stat(full).catch(() => null);
+    if (!found?.isFile()) throw new HttpError(404, "Not found.");
+    return file(res, full, dev ? "no-cache" : "public, max-age=31536000, immutable", head);
+  }
+  // Every other path is a page of the single-page app. It shows only sign-in until a session exists.
+  return file(res, join(config.dist, "index.html"), "no-cache", head);
+}
+
+export function createApp({ dev = false } = {}): Server {
+  return createServer(async (req, res) => {
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Referrer-Policy", "no-referrer");
+    res.setHeader("X-Frame-Options", "DENY");
+    res.setHeader("Content-Security-Policy", csp);
+    let path: string;
+    let url: URL;
+    try {
+      url = new URL(req.url ?? "/", config.origin);
+      path = decodeURIComponent(url.pathname);
+    } catch {
+      return send(res, 400, { error: "Bad address." });
+    }
+    try {
+      if (path === "/api" || path.startsWith("/api/")) await api(req, res, path, url);
+      else if (path === "/auth/oidc/callback" && req.method === "GET") await ssoCallback(req, res, url);
+      else await staticFile(req, res, path, dev);
+    } catch (e) {
+      if (res.headersSent) return res.destroy();
+      if (e instanceof HttpError) return send(res, e.status, { error: e.message });
+      console.error(e);
+      send(res, 500, { error: "Something went wrong on the server." });
+    }
+  });
+}
+
+export function startServer({ dev = false } = {}): Promise<Server> {
+  const server = createApp({ dev });
+  return new Promise((resolve) => server.listen(config.port, config.host, () => resolve(server)));
+}

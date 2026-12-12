@@ -1,24 +1,17 @@
 # Remote
 
-A self-hosted Windows desktop using MeshCentral and MeshAgent, with Cloudflare Access and Tunnel as the browser entry point. The initial deployment uses MeshCentral's built-in web interface. The Windows machine hosts both MeshCentral and the managed session.
+[remote.mattmir.com](https://remote.mattmir.com/) serves MoonlightWeb at the root through the existing Cloudflare Access application. MoonlightWeb captures the Windows desktop using its built-in native host. The old gateway, chooser and launcher are in [old](old/).
 
-## Prerequisites
+## Source build
 
-- A supported Windows PC you administer and a standard Windows user session for daily use.
-- A patched Node.js LTS release supported by MeshCentral, npm, and a browser with WebAuthn support.
-- A Cloudflare-managed domain, a Zero Trust account, and an identity method suitable for passkey or security-key authentication.
-- Local access to the Windows console for enrollment, elevation, and recovery.
+The deployment uses [MoonlightWeb v0.5.0](https://github.com/linckosz/moonlight-web/tree/v0.5.0) at commit `9c9f8f9839a7e866ff913edf607801f6d9c045c6`, with its pinned submodules. Build on Windows with Visual Studio 2022 C++ Build Tools, the Windows SDK, CMake, Ninja and Qt 6.11.2 MSVC x64 with Qt WebSockets. See the [upstream build instructions](https://github.com/linckosz/moonlight-web/blob/v0.5.0/CONTRIBUTING.md).
 
-## Quick start
+From the upstream checkout, apply [moonlightweb-loopback.patch](moonlightweb-loopback.patch) to bind the origin's web listeners to IPv4 loopback. Set `QTDIR` to the Qt kit, add its `bin` to `PATH`, set `MW_LAN_ONLY=1`, then run `backend\build_msvc.bat`. To stage a portable application, run `cmake --install build --prefix dist --component app` followed by `windeployqt --release dist\MoonlightWeb.exe`. Copy Qt's `plugins\tls\qopensslbackend.dll` into `dist\tls` as in the [upstream release workflow](https://github.com/linckosz/moonlight-web/blob/v0.5.0/.github/workflows/release.yml).
 
-1. Review the releases and installation gates in [SETUP.md](SETUP.md). Start with loopback-only validation.
-2. Test the native desktop, Secure Desktop, display power behavior, and privilege boundaries.
-3. Prepare Access and the tunnel, then follow the approval and verification gates in [docs/verification.md](docs/verification.md).
+## Gateway
 
-Read [SECURITY.md](SECURITY.md) for the architecture and limitations. Keep deployment state and credentials in operator-controlled storage outside this repository. This repository documents a proposed deployment. See the [verification record](docs/verification.md) for test status.
+Start the compiled application in the signed-in Windows session with the [example settings](moonlightweb-settings.json.example) copied to a private settings file passed via `--config`. Use `https://localhost:8472/admin` for local administration. MoonlightWeb pairs remote browsers with its own access PIN after Cloudflare Access.
 
-For the optional gaming and everyday desktop backend, see the [LuminalShine runbook](docs/luminalshine.md). MeshCentral remains the independent management and recovery path.
+Run [Caddyfile](Caddyfile) with `GATEWAY_CERT` and `GATEWAY_KEY` set to the existing gateway certificate and key. Set `MOONLIGHT_ORIGIN_CERT` to the MoonlightWeb local certificate at `%APPDATA%\MoonlightWeb\MoonlightWeb\cert\local-cert.pem`. Caddy listens on `127.0.0.1:8470` and verifies MoonlightWeb's HTTPS origin. The Cloudflare Tunnel verifies the gateway certificate and validates Access for the hostname. The stream uses WebSockets through the tunnel.
 
-The [shared-host dashboard chooser](docs/dashboard-paths.md) is staged locally. It serves the chooser at `/` and the two dashboards under separate paths.
-
-The [Remote dashboard](dashboard/README.md) is a separate web app. Its sign-in flow and device management screens require a real backend adapter before they can be used with a host.
+On the deployment PC, the **Remote MoonlightWeb** scheduled task starts the compiled host, gateway and connector at Windows sign-in. Its files are under `%LOCALAPPDATA%\MoonlightWeb Standalone`.

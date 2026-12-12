@@ -1,0 +1,11 @@
+{
+  "domain": "remote.mattmir.com",
+  "http_port": 8471,
+  "https_port": 8472,
+  "native_host_enabled": true,
+  "transport_mode": "wss",
+  "internet_access_enabled": false,
+  "upnp_enabled": false,
+  "session_metrics_enabled": false,
+  "update_relay_enabled": false
+}

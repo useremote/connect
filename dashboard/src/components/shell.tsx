@@ -1,8 +1,10 @@
-import { useEffect, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { Badge } from "@cloudflare/kumo/components/badge";
 import { Breadcrumbs } from "@cloudflare/kumo/components/breadcrumbs";
 import { Button } from "@cloudflare/kumo/components/button";
+import { Dialog } from "@cloudflare/kumo/components/dialog";
 import { DropdownMenu } from "@cloudflare/kumo/components/dropdown";
+import { Input } from "@cloudflare/kumo/components/input";
 import { Sidebar } from "@cloudflare/kumo/components/sidebar";
 import { Tooltip } from "@cloudflare/kumo/components/tooltip";
 import {
@@ -14,13 +16,14 @@ import {
   KeyIcon,
   MagnifyingGlassIcon,
   MonitorIcon,
+  PencilSimpleIcon,
   SignOutIcon,
   UsersIcon,
 } from "@phosphor-icons/react";
 import { navigate, useLocation } from "../lib/router";
 import { actions, setState, useStore } from "../lib/store";
 import { deviceIcon } from "../lib/icons";
-import { Avatar, cx } from "./common";
+import { Avatar, cx, req } from "./common";
 
 export type Crumb = { label: string; href?: string };
 
@@ -54,44 +57,100 @@ function SearchTrigger() {
   );
 }
 
+function EditProfileDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (open: boolean) => void }) {
+  return (
+    <Dialog.Root open={open} onOpenChange={onOpenChange}>
+      <Dialog size="base" className="p-8">
+        <ProfileForm onDone={() => onOpenChange(false)} />
+      </Dialog>
+    </Dialog.Root>
+  );
+}
+
+/** Mounts each time the dialog opens, so it always starts from the saved profile. */
+function ProfileForm({ onDone }: { onDone: () => void }) {
+  const me = useStore((s) => s.me);
+  // Password sign-in uses the email, so it's required once a password is set.
+  const emailRequired = useStore((s) => !!s.authSettings?.password);
+  const [name, setName] = useState(me?.name ?? "");
+  const [email, setEmail] = useState(me?.email ?? "");
+  const [saving, setSaving] = useState(false);
+  return (
+    <form
+      className="grid gap-6"
+      onSubmit={async (e) => {
+        e.preventDefault();
+        setSaving(true);
+        const saved = await actions.updateProfile(name.trim(), email.trim());
+        setSaving(false);
+        if (saved) onDone();
+      }}
+    >
+      <div className="grid gap-1.5">
+        <Dialog.Title className="text-lg font-semibold">Edit profile</Dialog.Title>
+        <Dialog.Description className="text-base text-kumo-subtle">How you appear in Remote.</Dialog.Description>
+      </div>
+      <div className="grid gap-4">
+        <Input label={req("Name")} autoComplete="name" value={name} onChange={(e) => setName(e.currentTarget.value)} maxLength={80} required autoFocus />
+        <Input label={emailRequired ? req("Email") : "Email"} required={emailRequired || undefined} type="email" autoComplete="email" value={email} onChange={(e) => setEmail(e.currentTarget.value)} maxLength={254} />
+      </div>
+      <div className="flex justify-end gap-2">
+        <Button type="button" onClick={onDone}>
+          Cancel
+        </Button>
+        <Button type="submit" variant="primary" loading={saving} disabled={!name.trim()}>
+          Save
+        </Button>
+      </div>
+    </form>
+  );
+}
+
 function AccountMenu() {
   const me = useStore((s) => s.me);
+  const [editing, setEditing] = useState(false);
   return (
-    <DropdownMenu>
-      <DropdownMenu.Trigger
-        render={
-          <button
-            type="button"
-            className="flex h-9 min-w-0 flex-1 items-center gap-2.5 rounded-lg px-2 text-left text-[13px] leading-[19px] font-medium text-kumo-default hover:bg-kumo-tint focus-visible:ring-2 focus-visible:ring-kumo-brand focus-visible:outline-none"
-            aria-label="Account menu"
-          >
+    <>
+      <EditProfileDialog open={editing} onOpenChange={setEditing} />
+      <DropdownMenu>
+        <DropdownMenu.Trigger
+          render={
+            <button
+              type="button"
+              className="flex h-9 min-w-0 flex-1 items-center gap-2.5 rounded-lg px-2 text-left text-[13px] leading-[19px] font-medium text-kumo-default hover:bg-kumo-tint focus-visible:ring-2 focus-visible:ring-kumo-brand focus-visible:outline-none"
+              aria-label="Account menu"
+            >
+              <Avatar initials={me?.initials ?? "?"} />
+              <span className="flex-1 truncate">{me?.name ?? "Account"}</span>
+              <CaretUpIcon size={16} className="text-kumo-subtle" />
+            </button>
+          }
+        />
+        <DropdownMenu.Content side="top" align="start" className="w-60">
+          <div className="flex items-center gap-2.5 px-2 py-2">
             <Avatar initials={me?.initials ?? "?"} />
-            <span className="flex-1 truncate">{me?.name ?? "Account"}</span>
-            <CaretUpIcon size={16} className="text-kumo-subtle" />
-          </button>
-        }
-      />
-      <DropdownMenu.Content side="top" align="start" className="w-60">
-        <div className="flex items-center gap-2.5 px-2 py-2">
-          <Avatar initials={me?.initials ?? "?"} />
-          <div className="grid min-w-0 gap-0.5">
-            <span className="truncate text-base text-kumo-default">{me?.email ?? "Not signed in"}</span>
-            {me && (
-              <span>
-                <Badge variant={me.role === "Admin" ? "info" : "secondary"}>{me.role}</Badge>
-              </span>
-            )}
+            <div className="grid min-w-0 gap-0.5">
+              <span className="truncate text-base text-kumo-default">{me ? me.email || me.name : "Not signed in"}</span>
+              {me && (
+                <span>
+                  <Badge variant={me.role === "Admin" ? "info" : "secondary"}>{me.role}</Badge>
+                </span>
+              )}
+            </div>
           </div>
-        </div>
-        <DropdownMenu.Separator />
-        <DropdownMenu.Item icon={<KeyIcon />} onClick={() => navigate("/account/authentication")}>
-          Authentication
-        </DropdownMenu.Item>
-        <DropdownMenu.Item icon={<SignOutIcon />} onClick={() => actions.signOut()}>
-          Sign out
-        </DropdownMenu.Item>
-      </DropdownMenu.Content>
-    </DropdownMenu>
+          <DropdownMenu.Separator />
+          <DropdownMenu.Item icon={<PencilSimpleIcon />} onClick={() => setEditing(true)}>
+            Edit profile
+          </DropdownMenu.Item>
+          <DropdownMenu.Item icon={<KeyIcon />} onClick={() => navigate("/account/authentication")}>
+            Authentication
+          </DropdownMenu.Item>
+          <DropdownMenu.Item icon={<SignOutIcon />} onClick={() => actions.signOut()}>
+            Sign out
+          </DropdownMenu.Item>
+        </DropdownMenu.Content>
+      </DropdownMenu>
+    </>
   );
 }
 

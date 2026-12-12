@@ -8,6 +8,9 @@ import {
   defaultServerSettings,
   defaultSessionSettings,
   type AuditEvent,
+  type AuthSettings,
+  type SignInMethods,
+  type SsoConfig,
   type Backup,
   type BackupSettings,
   type Device,
@@ -44,6 +47,12 @@ export interface State {
   /** False until the startup session check finishes, so the sign-in page never flashes for a signed-in user. */
   authReady: boolean;
   me: Me | null;
+  /** No account exists yet: the sign-in page opens in create-account mode. */
+  setupNeeded: boolean;
+  /** Which sign-in methods are set up, for the signed-out page. */
+  signInMethods: SignInMethods;
+  /** Password, authenticator app and single sign-on, for Account > Authentication. */
+  authSettings: AuthSettings | null;
   devices: Device[];
   sessions: Session[];
   users: User[];
@@ -68,7 +77,7 @@ export interface State {
 }
 
 /** The parts of state that come from the backend. */
-export type ServerData = Omit<State, "authReady" | "dialog" | "paletteOpen" | "endedBanner" | "sessionSettings">;
+export type ServerData = Omit<State, "authReady" | "setupNeeded" | "signInMethods" | "dialog" | "paletteOpen" | "endedBanner" | "sessionSettings">;
 
 // Pins and per-device stream preferences are this browser's choices, so they live in localStorage.
 const PINS = "remote.pins";
@@ -86,6 +95,9 @@ const pins = new Set<string>(readPreference<string[]>(PINS, "relay.pins", []));
 let state: State = {
   authReady: false,
   me: null,
+  setupNeeded: false,
+  signInMethods: { passkey: false, password: false, sso: false },
+  authSettings: null,
   devices: [],
   sessions: [],
   users: [],
@@ -216,16 +228,40 @@ export const actions = {
     let me: Me | null = null;
     try {
       me = await backend.restoreSession();
+      if (!me) await actions.refreshAuthStatus();
     } catch (e) {
       failed("Couldn't check your sign-in", e);
     }
     setState({ me, authReady: true });
   },
 
-  async signIn(method: "passkey" | "password" | "sso", email: string, password?: string) {
+  /** For the signed-out page: is there an account yet, and which methods are set up. */
+  async refreshAuthStatus() {
     try {
-      const me = await backend.signIn(method, email, password);
-      setState({ me });
+      const { setupNeeded, methods } = await backend.authStatus();
+      setState({ setupNeeded, signInMethods: methods });
+    } catch {
+      // Without a backend the page still shows every method; each one explains itself on use.
+    }
+  },
+
+  /** Resolves to "ok", "code" when the authenticator code is needed next, or false. */
+  async signIn(method: "passkey" | "password" | "sso", email: string, password?: string): Promise<"ok" | "code" | false> {
+    try {
+      const result = await backend.signIn(method, email, password);
+      if (result === "needs-code") return "code";
+      if (result === "redirecting") return "ok";
+      setState({ me: result });
+      return "ok";
+    } catch (e) {
+      failed("Couldn't sign in", e);
+      return false;
+    }
+  },
+
+  async verifyCode(code: string) {
+    try {
+      setState({ me: await backend.verifyCode(code) });
       return true;
     } catch (e) {
       failed("Couldn't sign in", e);
@@ -233,8 +269,56 @@ export const actions = {
     }
   },
 
+  async createAccount(name: string, email: string, password?: string) {
+    try {
+      const me = await backend.createAccount(name, email, password);
+      setState({ me, setupNeeded: false });
+      return true;
+    } catch (e) {
+      failed("Couldn't create your account", e);
+      return false;
+    }
+  },
+
+  async updateProfile(name: string, email: string) {
+    try {
+      const me = await backend.updateProfile(name, email);
+      setState({ me });
+      toasts.add({ title: "Profile saved", timeout: 3000 });
+      return true;
+    } catch (e) {
+      failed("Couldn't save your profile", e);
+      return false;
+    }
+  },
+
+  addPasskey: (name: string, kind: "passkey" | "key") =>
+    kind === "key"
+      ? run(() => backend.addPasskey(name, kind), "Couldn't add the security key", "Security key added")
+      : run(() => backend.addPasskey(name, kind), "Couldn't add the passkey", "Passkey added"),
+
+  changePassword: (current: string, next: string) =>
+    run(() => backend.changePassword(current, next), "Couldn't save the password", current ? "Password updated" : "Password set"),
+
+  async startAuthenticator() {
+    try {
+      return await backend.startAuthenticator();
+    } catch (e) {
+      failed("Couldn't set up the authenticator app", e);
+      return null;
+    }
+  },
+
+  confirmAuthenticator: (code: string) => run(() => backend.confirmAuthenticator(code), "Couldn't turn on the authenticator app", "Authenticator app is on"),
+  disableAuthenticator: () => run(() => backend.disableAuthenticator(), "Couldn't turn off the authenticator app", "Authenticator app is off"),
+  saveSso: (config: SsoConfig) => run(() => backend.saveSso(config), "Couldn't save single sign-on", "Single sign-on saved"),
+  disableSso: () => run(() => backend.disableSso(), "Couldn't turn off single sign-on", "Single sign-on is off"),
+
   async signOut() {
-    if (await run(() => backend.signOut(), "Couldn't sign out")) setState({ me: null, paletteOpen: false, dialog: { kind: null, payload: {} } });
+    if (await run(() => backend.signOut(), "Couldn't sign out")) {
+      setState({ me: null, paletteOpen: false, dialog: { kind: null, payload: {} }, authSettings: null });
+      void actions.refreshAuthStatus();
+    }
   },
 
   togglePin(id: string) {

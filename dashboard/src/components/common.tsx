@@ -15,6 +15,19 @@ export function cx(...c: (string | false | null | undefined)[]) {
 
 const statusLabel: Record<DeviceStatus, string> = { online: "Online", connected: "Connected", offline: "Offline" };
 
+/** A field label with a red asterisk. Pair it with `required` on the input, which tells screen readers. */
+export function req(label: string) {
+  // One span, so Kumo's label spacing doesn't push the asterisk away from the text.
+  return (
+    <span>
+      {label}
+      <span aria-hidden className="ml-0.5 text-kumo-danger">
+        *
+      </span>
+    </span>
+  );
+}
+
 export function StatusBadge({ status }: { status: DeviceStatus }) {
   const variant = status === "online" ? "success" : status === "connected" ? "warning" : "neutral";
   return (

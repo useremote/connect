@@ -1,0 +1,78 @@
+// Small HTTP helpers shared by the auth routes.
+import type { IncomingMessage, ServerResponse } from "node:http";
+import { config } from "./config.ts";
+
+export class HttpError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+export type Handler = (req: IncomingMessage, res: ServerResponse, params: Record<string, string>, url: URL) => Promise<void>;
+export type Routes = Record<string, Handler>;
+
+export function cookies(req: IncomingMessage): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const part of (req.headers.cookie ?? "").split(";")) {
+    const i = part.indexOf("=");
+    if (i > 0) out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
+  }
+  return out;
+}
+
+/** Every cookie is __Host-, Secure and HttpOnly. Only the single sign-on round trip needs SameSite=Lax. */
+export function cookie(name: string, value: string, maxAgeSeconds: number, sameSite: "Strict" | "Lax" = "Strict") {
+  return `${name}=${value}; Path=/; Max-Age=${Math.round(maxAgeSeconds)}; Secure; HttpOnly; SameSite=${sameSite}`;
+}
+
+export function send(res: ServerResponse, status: number, body?: unknown, setCookies: string[] = []) {
+  res.statusCode = status;
+  res.setHeader("Cache-Control", "no-store");
+  if (setCookies.length) res.setHeader("Set-Cookie", setCookies);
+  if (body === undefined) return void res.end();
+  res.setHeader("Content-Type", "application/json; charset=utf-8");
+  res.end(JSON.stringify(body));
+}
+
+export function redirect(res: ServerResponse, location: string, setCookies: string[] = []) {
+  res.statusCode = 302;
+  res.setHeader("Cache-Control", "no-store");
+  res.setHeader("Location", location);
+  if (setCookies.length) res.setHeader("Set-Cookie", setCookies);
+  res.end();
+}
+
+export async function jsonBody<T>(req: IncomingMessage): Promise<Partial<T>> {
+  if (!(req.headers["content-type"] ?? "").startsWith("application/json")) throw new HttpError(415, "Send JSON.");
+  let size = 0;
+  const chunks: Buffer[] = [];
+  for await (const chunk of req) {
+    size += (chunk as Buffer).length;
+    if (size > 64 * 1024) throw new HttpError(413, "Request too large.");
+    chunks.push(chunk as Buffer);
+  }
+  try {
+    const value: unknown = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    return value && typeof value === "object" ? (value as Partial<T>) : {};
+  } catch {
+    throw new HttpError(400, "That request wasn't valid JSON.");
+  }
+}
+
+/** State-changing requests must come from Remote's own pages. SameSite=Strict cookies back this up. */
+export function checkSameOrigin(req: IncomingMessage) {
+  const site = req.headers["sec-fetch-site"];
+  if (req.headers.origin !== config.origin || (site && site !== "same-origin")) {
+    throw new HttpError(403, "This request didn't come from Remote.");
+  }
+}
+
+export const text = (value: unknown) => (typeof value === "string" ? value.trim() : "");
+
+/** A path inside Remote to return to after signing in, or /devices. */
+export function safeNext(value: unknown) {
+  const next = typeof value === "string" ? value : "";
+  return next.startsWith("/") && !next.startsWith("//") && !next.startsWith("/\\") && !next.startsWith("/sign-in") ? next : "/devices";
+}

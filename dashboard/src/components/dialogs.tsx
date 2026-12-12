@@ -20,7 +20,7 @@ import type { Device, DeviceType } from "../lib/types";
 import { navigate } from "../lib/router";
 import { actions, closeDialog, deviceById, openDialog, useStore } from "../lib/store";
 import { deviceIcons } from "../lib/icons";
-import { ConfirmDialog, CopyButton, cx } from "./common";
+import { ConfirmDialog, CopyButton, cx, req } from "./common";
 
 // ---------- the More menu used in rows and the device header ----------
 
@@ -178,7 +178,7 @@ function EditDeviceDialog() {
             if (device && (await actions.editDevice(device.id, name, type))) closeDialog();
           }}
         >
-          <Input label="Name" value={name} onChange={(e) => setName(e.currentTarget.value)} required maxLength={60} />
+          <Input label={req("Name")} value={name} onChange={(e) => setName(e.currentTarget.value)} required maxLength={60} />
           <div className="grid gap-1.5">
             <span id="icon-label" className="text-base font-medium text-kumo-default">
               Icon
@@ -350,9 +350,9 @@ function AddDeviceDialog() {
             if (ok) closeDialog();
           }}
         >
-          <Input label="Device name" placeholder="Living room PC" value={name} onChange={(e) => setName(e.currentTarget.value)} required />
+          <Input label={req("Device name")} placeholder="Living room PC" value={name} onChange={(e) => setName(e.currentTarget.value)} required />
           <Input
-            label="Pairing code"
+            label={req("Pairing code")}
             placeholder="000-000"
             value={code}
             onChange={(e) => setCode(e.currentTarget.value)}
@@ -401,7 +401,7 @@ function InviteDialog() {
             if (ok) closeDialog();
           }}
         >
-          <Input label="Email" type="email" placeholder="name@example.com" value={email} onChange={(e) => setEmail(e.currentTarget.value)} required />
+          <Input label={req("Email")} type="email" placeholder="name@example.com" value={email} onChange={(e) => setEmail(e.currentTarget.value)} required />
           <div className="grid grid-cols-2 gap-3">
             <Select label="Role" value={role} onValueChange={(v) => setRole(v as string)} items={{ Admin: "Admin", User: "User", "Temporary user": "Temporary user", Guest: "Guest" }} />
             <Select label="Access expires" value={expiry} onValueChange={(v) => setExpiry(v as string)} items={{ Never: "Never", "In 24 hours": "In 24 hours", "In 7 days": "In 7 days", "In 30 days": "In 30 days" }} />

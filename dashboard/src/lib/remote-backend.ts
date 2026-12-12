@@ -1,0 +1,189 @@
+// Remote's own sign-in, against the same-origin auth API in server/auth.ts: passkeys, security keys,
+// passwords with an optional authenticator app, and single sign-on. The session lives in a Secure,
+// HttpOnly cookie the page never sees. Everything else (devices, sessions, streaming) is not
+// connected yet and still says so.
+import { startAuthentication, startRegistration } from "@simplewebauthn/browser";
+import { notConnected, type Backend } from "./backend";
+import { hydrate } from "./store";
+import type { AuthSettings, Me, Passkey, SignInMethods } from "./types";
+
+type RegistrationOptions = Parameters<typeof startRegistration>[0]["optionsJSON"];
+type AuthenticationOptions = Parameters<typeof startAuthentication>[0]["optionsJSON"];
+interface ServerCredential {
+  id: string;
+  name: string;
+  kind: Passkey["kind"];
+  createdAt: string;
+  lastUsedAt: string | null;
+}
+type ServerSettings = AuthSettings & { passkeys: ServerCredential[] };
+
+async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
+  const res = await fetch(path, {
+    method,
+    credentials: "same-origin",
+    headers: body === undefined ? {} : { "Content-Type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  if (res.status === 204) return undefined as T;
+  const data = await res.json().catch(() => null);
+  if (!res.ok) throw new Error(data?.error ?? `The server answered ${res.status}.`);
+  return data as T;
+}
+
+/** The browser's own wording for a closed or timed-out prompt is unhelpful, so say it plainly. */
+async function prompt<T>(start: () => Promise<T>): Promise<T> {
+  try {
+    return await start();
+  } catch (e) {
+    const name = (e as { name?: string; cause?: { name?: string } })?.cause?.name ?? (e as { name?: string })?.name;
+    if (name === "NotAllowedError" || name === "AbortError") throw new Error("The prompt was closed or timed out.");
+    if (name === "InvalidStateError") throw new Error("This passkey or key is already added to Remote.");
+    throw e instanceof Error ? e : new Error(String(e));
+  }
+}
+
+const pad = (n: number) => String(n).padStart(2, "0");
+/** "Passkey 12-12-2026 14:05", in this browser's time zone. */
+function datedName(kind: "passkey" | "key", d = new Date()) {
+  return `${kind === "key" ? "Security key" : "Passkey"} ${pad(d.getMonth() + 1)}-${pad(d.getDate())}-${d.getFullYear()} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+const dateFormat = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", year: "numeric" });
+const timeFormat = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
+function when(iso: string | null) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  return new Date().toDateString() === d.toDateString() ? `today, ${timeFormat.format(d)}` : dateFormat.format(d);
+}
+
+function show({ passkeys, ...authSettings }: ServerSettings) {
+  hydrate({
+    passkeys: passkeys.map((p) => ({ id: p.id, name: p.name, kind: p.kind, added: when(p.createdAt), lastUsed: when(p.lastUsedAt) })),
+    authSettings,
+  });
+}
+
+/** After any sign-in, load what Account > Authentication shows. */
+async function signedIn(me: Me) {
+  show(await call<ServerSettings>("GET", "/api/auth/settings"));
+  return me;
+}
+
+let status: { setupNeeded: boolean; methods: SignInMethods } = { setupNeeded: false, methods: { passkey: false, password: false, sso: false } };
+
+async function register(path: string, body: unknown, kind: "passkey" | "key", name = "") {
+  const optionsJSON = await call<RegistrationOptions>("POST", `${path}/options`, body);
+  const response = await prompt(() => startRegistration({ optionsJSON }));
+  return { response, passkeyName: name || datedName(kind) };
+}
+
+type AuthPart = Pick<
+  Backend,
+  | "restoreSession"
+  | "authStatus"
+  | "signIn"
+  | "verifyCode"
+  | "signOut"
+  | "createAccount"
+  | "updateProfile"
+  | "addPasskey"
+  | "renamePasskey"
+  | "deletePasskey"
+  | "changePassword"
+  | "startAuthenticator"
+  | "confirmAuthenticator"
+  | "disableAuthenticator"
+  | "saveSso"
+  | "disableSso"
+>;
+
+const auth: AuthPart = {
+  async restoreSession() {
+    const session = await call<{ me: Me | null; setupNeeded: boolean; methods: SignInMethods }>("GET", "/api/auth/session");
+    status = { setupNeeded: session.setupNeeded, methods: session.methods };
+    return session.me && signedIn(session.me);
+  },
+
+  async authStatus() {
+    const session = await call<{ setupNeeded: boolean; methods: SignInMethods }>("GET", "/api/auth/session");
+    status = { setupNeeded: session.setupNeeded, methods: session.methods };
+    return status;
+  },
+
+  async signIn(method, email, password) {
+    if (method === "sso") {
+      if (!status.methods.sso) throw new Error("Single sign-on isn't set up yet. Sign in another way, then configure it in Account > Authentication.");
+      const next = new URLSearchParams(window.location.search).get("next") ?? "";
+      window.location.assign(`/api/auth/sso/start?next=${encodeURIComponent(next)}`);
+      return "redirecting";
+    }
+    if (method === "password") {
+      const result = await call<{ me?: Me; needsCode?: boolean }>("POST", "/api/auth/login/password", { email, password });
+      return result.needsCode ? "needs-code" : signedIn(result.me!);
+    }
+    const optionsJSON = await call<AuthenticationOptions>("POST", "/api/auth/login/options", {});
+    const response = await prompt(() => startAuthentication({ optionsJSON }));
+    return signedIn((await call<{ me: Me }>("POST", "/api/auth/login/verify", response)).me);
+  },
+
+  async verifyCode(code) {
+    return signedIn((await call<{ me: Me }>("POST", "/api/auth/login/code", { code })).me);
+  },
+
+  async signOut() {
+    await call<void>("POST", "/api/auth/logout", {});
+    hydrate({ passkeys: [] });
+  },
+
+  async createAccount(name, email, password) {
+    if (password !== undefined) return signedIn((await call<{ me: Me }>("POST", "/api/auth/setup/password", { name, email, password })).me);
+    const body = await register("/api/auth/setup", { name, email }, "passkey");
+    return signedIn((await call<{ me: Me }>("POST", "/api/auth/setup/verify", body)).me);
+  },
+
+  async updateProfile(name, email) {
+    return (await call<{ me: Me }>("PATCH", "/api/profile", { name, email })).me;
+  },
+
+  async addPasskey(name, kind) {
+    const body = await register("/api/passkeys", { kind, name }, kind, name);
+    show(await call<ServerSettings>("POST", "/api/passkeys/verify", body));
+  },
+
+  async renamePasskey(id, name) {
+    await call<void>("PATCH", `/api/passkeys/${encodeURIComponent(id)}`, { name });
+  },
+
+  async deletePasskey(id) {
+    await call<void>("DELETE", `/api/passkeys/${encodeURIComponent(id)}`);
+  },
+
+  async changePassword(current, next) {
+    show(await call<ServerSettings>("PUT", "/api/password", { current, next }));
+  },
+
+  async startAuthenticator() {
+    return call<{ qr: string; secret: string }>("POST", "/api/totp/setup", {});
+  },
+
+  async confirmAuthenticator(code) {
+    show(await call<ServerSettings>("POST", "/api/totp/verify", { code }));
+  },
+
+  async disableAuthenticator() {
+    show(await call<ServerSettings>("DELETE", "/api/totp"));
+  },
+
+  async saveSso(config) {
+    show(await call<ServerSettings>("PUT", "/api/sso", config));
+  },
+
+  async disableSso() {
+    show(await call<ServerSettings>("DELETE", "/api/sso"));
+  },
+};
+
+export const remoteBackend = new Proxy(auth as Backend, {
+  get: (target, key: keyof Backend) => (key in target ? target[key] : notConnected[key]),
+});

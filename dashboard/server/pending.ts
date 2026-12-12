@@ -1,0 +1,70 @@
+// Short-lived sign-in state (passkey challenges, the code step after a password, authenticator setup),
+// kept in memory and tied to one browser by the __Host-remote_ceremony cookie.
+import { randomBytes } from "node:crypto";
+import type { IncomingMessage } from "node:http";
+import { config } from "./config.ts";
+import { HttpError, cookie, cookies } from "./http.ts";
+import type { Owner } from "./store.ts";
+
+export interface Pending {
+  kind: "login" | "first" | "add" | "code" | "totp-setup";
+  expiresAt: number;
+  /** WebAuthn challenge. */
+  challenge?: string;
+  /** For creating the first account: the owner it will create. */
+  owner?: Owner;
+  /** For adding a credential: "passkey" or "key", and its name. */
+  credentialKind?: "passkey" | "key";
+  name?: string;
+  /** For authenticator setup: the new secret. */
+  secret?: string;
+  /** Wrong codes so far. */
+  attempts?: number;
+}
+
+const pending = new Map<string, Pending>();
+const MAX_ATTEMPTS = 5;
+
+export const clearPending = cookie(config.ceremonyCookie, "", 0);
+
+export function startPending(p: Omit<Pending, "expiresAt">): string {
+  const now = Date.now();
+  for (const [id, old] of pending) if (old.expiresAt <= now) pending.delete(id);
+  const id = randomBytes(24).toString("base64url");
+  pending.set(id, { ...p, expiresAt: now + config.ceremonyMs });
+  return cookie(config.ceremonyCookie, id, config.ceremonyMs / 1000);
+}
+
+function find(req: IncomingMessage, kind: Pending["kind"]): [string, Pending] {
+  const id = cookies(req)[config.ceremonyCookie];
+  const p = id ? pending.get(id) : undefined;
+  if (!id || !p || p.kind !== kind || p.expiresAt <= Date.now()) {
+    if (id) pending.delete(id);
+    throw new HttpError(400, kind === "code" || kind === "totp-setup" ? "That step expired. Start again." : "The passkey prompt expired. Try again.");
+  }
+  return [id, p];
+}
+
+/** Use the state once. */
+export function takePending(req: IncomingMessage, kind: Pending["kind"]): Pending {
+  const [id, p] = find(req, kind);
+  pending.delete(id);
+  return p;
+}
+
+/** For code entry: look without using it up. Call `fail` on a wrong code; after five, the step ends. */
+export function peekPending(req: IncomingMessage, kind: Pending["kind"]) {
+  const [id, p] = find(req, kind);
+  return {
+    p,
+    done: () => pending.delete(id),
+    fail: (message: string): never => {
+      p.attempts = (p.attempts ?? 0) + 1;
+      if (p.attempts >= MAX_ATTEMPTS) {
+        pending.delete(id);
+        throw new HttpError(429, "Too many wrong codes. Start again.");
+      }
+      throw new HttpError(401, message);
+    },
+  };
+}

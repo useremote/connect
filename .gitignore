@@ -35,6 +35,8 @@ dist/
 .wrangler/
 gitleaks-report*
 launcher/target/
+app/target/
+app/gen/
 launcher.ini
 connector.yml
 sunshine.conf

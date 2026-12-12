@@ -1,6 +1,6 @@
 // Builds the Remote dashboard into dist/.
 //   node build.mjs          production build
-//   node build.mjs --serve  rebuild on change and serve on http://localhost:5173
+//   node build.mjs --serve  rebuild on change and serve the app and its auth API on http://localhost:5173
 import * as esbuild from "esbuild";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -170,6 +170,9 @@ if (!serve) {
   await writeHtml("app.js", "app.css");
   const ctx = await esbuild.context({ ...options, plugins: [trimPhosphor, rebuildCss] });
   await ctx.watch();
-  const { port } = await ctx.serve({ servedir: dist, port: Number(process.env.PORT) || 5173, fallback: join(dist, "index.html") });
-  console.log(`Remote dashboard on http://localhost:${port}`);
+  // The auth server serves dist/ too, so the pages and /api share one origin, as in production.
+  const { config } = await import("./server/config.ts");
+  const { startServer } = await import("./server/app.ts");
+  await startServer({ dev: true });
+  console.log(`Remote dashboard on ${config.origin}`);
 }
