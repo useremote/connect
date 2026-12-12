@@ -1,4 +1,4 @@
-# Browser Remote Desktop
+# Remote
 
 A self-hosted Windows desktop using MeshCentral and MeshAgent, with Cloudflare Access and Tunnel as the browser entry point. The initial deployment uses MeshCentral's built-in web interface. The Windows machine hosts both MeshCentral and the managed session.
 
@@ -20,3 +20,5 @@ Read [SECURITY.md](SECURITY.md) for the architecture and limitations. Keep deplo
 For the optional gaming and everyday desktop backend, see the [LuminalShine runbook](docs/luminalshine.md). MeshCentral remains the independent management and recovery path.
 
 The [shared-host dashboard chooser](docs/dashboard-paths.md) is staged locally. It serves the chooser at `/` and the two dashboards under separate paths.
+
+The [Remote dashboard](dashboard/README.md) is a separate web app. Its sign-in flow and device management screens require a real backend adapter before they can be used with a host.

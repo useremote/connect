@@ -1,0 +1,186 @@
+import { useEffect, type ReactNode } from "react";
+import { Badge } from "@cloudflare/kumo/components/badge";
+import { Breadcrumbs } from "@cloudflare/kumo/components/breadcrumbs";
+import { Button } from "@cloudflare/kumo/components/button";
+import { DropdownMenu } from "@cloudflare/kumo/components/dropdown";
+import { Sidebar } from "@cloudflare/kumo/components/sidebar";
+import { Tooltip } from "@cloudflare/kumo/components/tooltip";
+import {
+  CaretUpIcon,
+  CellSignalHighIcon,
+  ClockCounterClockwiseIcon,
+  DesktopIcon,
+  GearSixIcon,
+  KeyIcon,
+  MagnifyingGlassIcon,
+  MonitorIcon,
+  SignOutIcon,
+  UsersIcon,
+} from "@phosphor-icons/react";
+import { navigate, useLocation } from "../lib/router";
+import { actions, setState, useStore } from "../lib/store";
+import { deviceIcon } from "../lib/icons";
+import { Avatar, cx } from "./common";
+
+export type Crumb = { label: string; href?: string };
+
+const nav = [
+  { href: "/devices", label: "Devices", icon: DesktopIcon, match: ["/devices", "/connect", "/session"] },
+  { href: "/sessions", label: "Sessions", icon: CellSignalHighIcon, match: ["/sessions"] },
+  { href: "/users", label: "Users", icon: UsersIcon, match: ["/users"] },
+  { href: "/history", label: "History", icon: ClockCounterClockwiseIcon, match: ["/history"] },
+];
+
+export function BrandMark() {
+  return (
+    <span className="inline-flex size-6 shrink-0 items-center justify-center rounded-md bg-kumo-brand text-white" aria-hidden>
+      <MonitorIcon size={14} />
+    </span>
+  );
+}
+
+function SearchTrigger() {
+  return (
+    <button
+      type="button"
+      data-kumo-component="SearchTrigger"
+      onClick={() => setState({ paletteOpen: true })}
+      className="flex h-[34px] w-full items-center gap-2 rounded-lg bg-kumo-control pr-1.5 pl-2.5 text-left text-base text-kumo-subtle ring ring-kumo-line hover:bg-kumo-tint focus-visible:ring-2 focus-visible:ring-kumo-brand focus-visible:outline-none"
+    >
+      <MagnifyingGlassIcon size={14} />
+      <span className="flex-1">Search</span>
+      <kbd className="kbd">Ctrl K</kbd>
+    </button>
+  );
+}
+
+function AccountMenu() {
+  const me = useStore((s) => s.me);
+  return (
+    <DropdownMenu>
+      <DropdownMenu.Trigger
+        render={
+          <button
+            type="button"
+            className="flex h-9 min-w-0 flex-1 items-center gap-2.5 rounded-lg px-2 text-left text-[13px] leading-[19px] font-medium text-kumo-default hover:bg-kumo-tint focus-visible:ring-2 focus-visible:ring-kumo-brand focus-visible:outline-none"
+            aria-label="Account menu"
+          >
+            <Avatar initials={me?.initials ?? "?"} />
+            <span className="flex-1 truncate">{me?.name ?? "Account"}</span>
+            <CaretUpIcon size={16} className="text-kumo-subtle" />
+          </button>
+        }
+      />
+      <DropdownMenu.Content side="top" align="start" className="w-60">
+        <div className="flex items-center gap-2.5 px-2 py-2">
+          <Avatar initials={me?.initials ?? "?"} />
+          <div className="grid min-w-0 gap-0.5">
+            <span className="truncate text-base text-kumo-default">{me?.email ?? "Not signed in"}</span>
+            {me && (
+              <span>
+                <Badge variant={me.role === "Admin" ? "info" : "secondary"}>{me.role}</Badge>
+              </span>
+            )}
+          </div>
+        </div>
+        <DropdownMenu.Separator />
+        <DropdownMenu.Item icon={<KeyIcon />} onClick={() => navigate("/account/authentication")}>
+          Authentication
+        </DropdownMenu.Item>
+        <DropdownMenu.Item icon={<SignOutIcon />} onClick={() => actions.signOut()}>
+          Sign out
+        </DropdownMenu.Item>
+      </DropdownMenu.Content>
+    </DropdownMenu>
+  );
+}
+
+function AppSidebar() {
+  const { path } = useLocation();
+  const devices = useStore((s) => s.devices);
+  const pinned = devices.filter((d) => d.pinned);
+  const onSettings = path.startsWith("/settings");
+  return (
+    <Sidebar>
+      <Sidebar.Header className="h-[58px] border-b border-kumo-line px-4">
+        <a href="/devices" onClick={(e) => (e.preventDefault(), navigate("/devices"))} className="flex items-center gap-2.5 text-base font-semibold text-kumo-default">
+          <BrandMark />
+          Remote
+        </a>
+      </Sidebar.Header>
+      <Sidebar.Content>
+        <div className="pb-[9px]">
+          <SearchTrigger />
+        </div>
+        <Sidebar.Group>
+          <Sidebar.Menu>
+            {nav.map((n) => (
+              <Sidebar.MenuButton key={n.href} href={n.href} icon={n.icon} active={n.match.some((m) => path === m || path.startsWith(m + "/"))}>
+                {n.label}
+              </Sidebar.MenuButton>
+            ))}
+          </Sidebar.Menu>
+        </Sidebar.Group>
+        {pinned.length > 0 && (
+          <Sidebar.Group>
+            <div className="pt-4 pb-1 pl-3 text-xs font-medium text-kumo-subtle">Pinned</div>
+            <Sidebar.Menu>
+              {pinned.map((d) => (
+                <Sidebar.MenuButton key={d.id} href={`/devices/${d.id}`} icon={deviceIcon(d.type)} active={path === `/devices/${d.id}` || path === `/devices/${d.id}/settings`}>
+                  {d.name}
+                </Sidebar.MenuButton>
+              ))}
+            </Sidebar.Menu>
+          </Sidebar.Group>
+        )}
+      </Sidebar.Content>
+      <Sidebar.Footer className="border-t border-kumo-line">
+        <div className="flex w-full items-center gap-1">
+          <AccountMenu />
+          <Tooltip
+            content="Settings"
+            render={
+              <Button
+                variant="ghost"
+                shape="square"
+                aria-label="Settings"
+                aria-current={onSettings ? "page" : undefined}
+                className={cx(onSettings && "bg-kumo-tint")}
+                icon={<GearSixIcon />}
+                onClick={() => navigate("/settings")}
+              />
+            }
+          />
+        </div>
+      </Sidebar.Footer>
+    </Sidebar>
+  );
+}
+
+export function AppShell({ crumbs, children }: { crumbs: Crumb[]; children: ReactNode }) {
+  const title = crumbs[crumbs.length - 1]?.label;
+  useEffect(() => {
+    document.title = title ? `${title} | Remote` : "Remote";
+  }, [title]);
+  return (
+    <Sidebar.Provider defaultOpen mobileBreakpoint={768} className="h-svh">
+      <AppSidebar />
+      <div className="flex h-svh min-w-0 flex-1 flex-col bg-kumo-canvas">
+        <header className="flex h-[58px] shrink-0 items-center gap-2 border-b border-kumo-line px-4 md:px-8">
+          <Sidebar.Trigger className="md:hidden" />
+          <Breadcrumbs>
+            {crumbs.map((c, i) => (
+              <span key={i} className="contents">
+                {i > 0 && <Breadcrumbs.Separator />}
+                {c.href && i < crumbs.length - 1 ? <Breadcrumbs.Link href={c.href}>{c.label}</Breadcrumbs.Link> : <Breadcrumbs.Current>{c.label}</Breadcrumbs.Current>}
+              </span>
+            ))}
+          </Breadcrumbs>
+        </header>
+        <main className="min-h-0 flex-1 overflow-y-auto">
+          <div className="mx-auto grid w-full max-w-[1100px] grid-cols-[minmax(0,1fr)] gap-6 px-4 pt-6 pb-10 md:px-8">{children}</div>
+        </main>
+      </div>
+    </Sidebar.Provider>
+  );
+}

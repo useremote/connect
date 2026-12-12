@@ -1,4 +1,4 @@
-# Secure Browser-Based Remote Desktop Project
+# Remote project brief
 
 I want to establish a secure, self-hosted, browser-based remote desktop system that is portable, reproducible, and potentially suitable for public open-source distribution.
 

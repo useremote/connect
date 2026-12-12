@@ -156,7 +156,7 @@ Establish the separate TLS listener in local testing. The release source exposes
 - After any rollback, rerun binding, authorization and session tests. Keep emergency local console access available.
 ## Optional Windows launcher
 
-Build the native launcher with `cargo build --release --locked --manifest-path launcher/Cargo.toml` on Windows. Copy `launcher/target/release/remote-desktop.exe` to a directory owned by your Windows user and rename it `Remote Desktop.exe`. Keep the launcher, its settings, and Windows Credential Manager entry outside the checkout.
+Build the native launcher with `cargo build --release --locked --manifest-path launcher/Cargo.toml` on Windows. Copy `launcher/target/release/remote.exe` to a directory owned by your Windows user and rename it `Remote.exe`. Keep the launcher, its settings, and Windows Credential Manager entry outside the checkout.
 
 Create `launcher.ini` next to the executable using the paths for your existing, verified installation. The MeshCentral directory is the directory containing `node_modules` and `meshcentral-data`. Use the actual loopback ports from that installation and an unused loopback port for the cloudflared readiness endpoint.
 
@@ -184,13 +184,13 @@ Create `connector.yml` next to the executable with the single line `{}`. The rem
 
 | Setting | Recommended value | Classification | Reason |
 | --- | --- | --- | --- |
-| Credential Manager → Windows Credentials → Add a generic credential → Internet or network address | `Remote Desktop Launcher/cloudflared` | MUST | The launcher reads only this credential. |
+| Credential Manager → Windows Credentials → Add a generic credential → Internet or network address | `Remote Launcher/cloudflared` | MUST | The launcher uses this credential first and also accepts the previous credential name on existing installations. |
 | User name | `cloudflared` | OPTIONAL | This is a descriptive label. |
 | Password | The tunnel connector token, entered directly by its owner | MUST | Windows stores the token for the signed-in user. Processes running as that user can read generic credentials. The launcher passes the token to cloudflared through its private child environment. |
-| Windows Startup folder (`shell:startup`) | A shortcut to `Remote Desktop.exe` | OPTIONAL | Opens the window at sign-in. The toggle explicitly starts remote access. |
+| Windows Startup folder (`shell:startup`) | A shortcut to `Remote.exe` | OPTIONAL | Opens the window at sign-in. The toggle explicitly starts remote access. |
 
-To hand off separately running services, stop the matching cloudflared, gateway, LuminalShine and MeshCentral instances through their original launchers or terminals. Leave other tunnels and the Mesh Agent service running. Click **Toggle On/Off**. MeshCentral becomes green when both of its loopback listeners accept connections. LuminalShine and Caddy become green when their respective local listeners accept connections. The connector starts after the configured origins and gateway are ready, and becomes green when its own readiness endpoint returns HTTP 200. These indicators describe local service state. A browser stream has its own WebRTC connection. Click **Toggle On/Off** again to stop the managed services while keeping the window open.
+To hand off separately running services, stop the matching cloudflared, gateway, LuminalShine and MeshCentral instances through their original launchers or terminals. Leave other tunnels and the Mesh Agent service running. Click **Start**. MeshCentral becomes green when both of its loopback listeners accept connections. LuminalShine and Caddy become green when their respective local listeners accept connections. The connector starts after the configured origins and gateway are ready, and becomes green when its own readiness endpoint returns HTTP 200. These indicators describe local service state. A browser stream has its own WebRTC connection. Click **Stop** to stop the managed services. Closing the window leaves the launcher in the Windows notification area. Its right-click menu offers **Start** or **Stop** and **Quit**, which immediately terminates the launcher and its managed services.
 
 The window’s X hides it in the system tray. Select **Quit** in the tray menu to stop the managed process trees. To undo sign-in startup, remove the launcher shortcut from `shell:startup`. To remove the saved credential, delete its entry in Windows Credential Manager and rotate the tunnel token in Cloudflare if you need to invalidate it.
 
-For Flow Launcher, add a shortcut named `Remote Desktop` to the current user's Start menu Programs folder (`shell:programs`). Flow Launcher's Program plugin indexes that folder. [Flow Launcher usage tips](https://github.com/Flow-Launcher/docs/blob/main/usage-tips.md)
+For Flow Launcher, add a shortcut named `Remote` to the current user's Start menu Programs folder (`shell:programs`). Flow Launcher's Program plugin indexes that folder. [Flow Launcher usage tips](https://github.com/Flow-Launcher/docs/blob/main/usage-tips.md)

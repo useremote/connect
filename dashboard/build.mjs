@@ -1,0 +1,175 @@
+// Builds the Remote dashboard into dist/.
+//   node build.mjs          production build
+//   node build.mjs --serve  rebuild on change and serve on http://localhost:5173
+import * as esbuild from "esbuild";
+import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import { copyFile, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { createRequire } from "node:module";
+import { join } from "node:path";
+
+const serve = process.argv.includes("--serve");
+const root = new URL(".", import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1");
+const dist = join(root, "dist");
+const assets = join(dist, "assets");
+const require = createRequire(import.meta.url);
+
+// Kumo is written for React. Preact's compat layer runs it at a fraction of the size.
+const alias = {
+  react: "preact/compat",
+  "react-dom": "preact/compat",
+  "react-dom/client": "preact/compat/client",
+  "react/jsx-runtime": "preact/jsx-runtime",
+  "react/jsx-dev-runtime": "preact/jsx-runtime",
+};
+
+const tailwindCli = join(root, "node_modules/@tailwindcss/cli/dist/index.mjs");
+
+function run(cmd, args) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(cmd, args, { cwd: root, stdio: ["ignore", "ignore", "pipe"] });
+    let err = "";
+    child.stderr.on("data", (d) => (err += d));
+    child.on("close", (code) => (code === 0 ? resolve() : reject(new Error(err))));
+  });
+}
+
+const hash = (buf) => createHash("sha256").update(buf).digest("hex").slice(0, 10);
+
+// Tailwind only scans the Kumo files that actually ended up in the bundle, not all of Kumo's dist.
+async function buildCss(metafile) {
+  const kumo = Object.keys(metafile.inputs).filter((f) => f.includes("node_modules/@cloudflare/kumo/dist/"));
+  const input = join(root, ".tailwind-input.css");
+  await writeFile(input, ['@import "./src/app.css";', ...kumo.map((f) => `@source "./${f}";`)].join("\n"));
+  const tmp = join(assets, "app.tmp.css");
+  try {
+    await run(process.execPath, [tailwindCli, "-i", input, "-o", tmp, ...(serve ? [] : ["--minify"])]);
+  } finally {
+    await rm(input, { force: true });
+  }
+  const css = await readFile(tmp);
+  await rm(tmp);
+  const name = serve ? "app.css" : `app-${hash(css)}.css`;
+  await writeFile(join(assets, name), css);
+  return name;
+}
+
+async function writeHtml(jsName, cssName, preload = []) {
+  const html = `<!doctype html>
+<html lang="en" data-mode="dark" data-theme="kumo">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="dark">
+    <meta name="theme-color" content="#000000">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; media-src 'self' blob:; base-uri 'none'; form-action 'self'; object-src 'none'">
+    <title>Remote</title>
+    <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
+    <link rel="preload" href="/assets/inter.woff2" as="font" type="font/woff2" crossorigin>
+    <link rel="stylesheet" href="/assets/${cssName}">
+    <script type="module" src="/assets/${jsName}"></script>${preload.map((p) => `\n    <link rel="modulepreload" href="/assets/${p}">`).join("")}
+  </head>
+  <body>
+    <div id="root"></div>
+    <noscript>Remote needs JavaScript.</noscript>
+  </body>
+</html>
+`;
+  await writeFile(join(dist, "index.html"), html);
+}
+
+async function copyStatic() {
+  await copyFile(require.resolve("@fontsource-variable/inter/files/inter-latin-wght-normal.woff2"), join(assets, "inter.woff2"));
+  await copyFile(require.resolve("@fontsource-variable/inter/LICENSE"), join(assets, "inter-license.txt"));
+  await copyFile(join(root, "src/favicon.svg"), join(assets, "favicon.svg"));
+}
+
+// Phosphor ships six weights per icon. The app and Kumo only use regular, bold and fill,
+// so drop the other three at build time. This roughly halves the icon payload.
+const keepWeights = new Set(["regular", "bold", "fill"]);
+const trimPhosphor = {
+  name: "trim-phosphor-weights",
+  setup(build) {
+    build.onLoad({ filter: /@phosphor-icons[\\/]react[\\/]dist[\\/]defs[\\/].*\.es\.js$/ }, async ({ path }) => {
+      const src = await readFile(path, "utf8");
+      const marks = [...src.matchAll(/\n  \[\n    "(\w+)",/g)];
+      if (marks.length !== 6) return { contents: src, loader: "js" };
+      const end = src.lastIndexOf("\n]);");
+      let out = src.slice(0, marks[0].index);
+      marks.forEach((m, i) => {
+        if (keepWeights.has(m[1])) out += src.slice(m.index, i + 1 < marks.length ? marks[i + 1].index : end);
+      });
+      return { contents: out + src.slice(end), loader: "js" };
+    });
+  },
+};
+
+const options = {
+  entryPoints: { app: join(root, "src/main.tsx") },
+  bundle: true,
+  format: "esm",
+  target: "es2022",
+  jsx: "automatic",
+  jsxImportSource: "preact",
+  alias,
+  outdir: assets,
+  entryNames: serve ? "[name]" : "[name]-[hash]",
+  chunkNames: "chunk-[hash]",
+  splitting: true,
+  minify: !serve,
+  sourcemap: serve ? "inline" : false,
+  legalComments: "linked",
+  define: { "process.env.NODE_ENV": serve ? '"development"' : '"production"' },
+  metafile: true,
+  plugins: [trimPhosphor],
+  logLevel: "warning",
+};
+
+await rm(dist, { recursive: true, force: true });
+await mkdir(assets, { recursive: true });
+await copyStatic();
+
+if (!serve) {
+  const result = await esbuild.build(options);
+  const outputs = result.metafile.outputs;
+  const [entry, meta] = Object.entries(outputs).find(([, o]) => o.entryPoint);
+  const base = (f) => f.split("/").pop();
+  // Preload what the entry imports up front, so chunks fetch in parallel instead of in a waterfall.
+  const preload = meta.imports.filter((i) => i.kind === "import-statement").map((i) => base(i.path));
+  const css = await buildCss(result.metafile);
+  await writeHtml(base(entry), css, preload);
+  const first = [entry, ...meta.imports.filter((i) => i.kind === "import-statement").map((i) => i.path)];
+  const files = await readdir(assets);
+  for (const f of files) {
+    const buf = await readFile(join(assets, f));
+    const { gzipSync } = await import("node:zlib");
+    console.log(`${f.padEnd(28)} ${(buf.length / 1024).toFixed(1).padStart(7)} KB  ${(gzipSync(buf).length / 1024).toFixed(1).padStart(6)} KB gzip`);
+  }
+  const { gzipSync } = await import("node:zlib");
+  let raw = 0, gz = 0;
+  for (const f of [...first.map(base), css]) {
+    const buf = await readFile(join(assets, f));
+    raw += buf.length;
+    gz += gzipSync(buf).length;
+  }
+  console.log(`\nFirst load (JS and CSS): ${(raw / 1024).toFixed(1)} KB, ${(gz / 1024).toFixed(1)} KB gzip`);
+} else {
+  const rebuildCss = {
+    name: "css",
+    setup(build) {
+      build.onEnd(async (result) => {
+        if (!result.metafile) return;
+        try {
+          await buildCss(result.metafile);
+        } catch (e) {
+          console.error(e.message);
+        }
+      });
+    },
+  };
+  await writeHtml("app.js", "app.css");
+  const ctx = await esbuild.context({ ...options, plugins: [trimPhosphor, rebuildCss] });
+  await ctx.watch();
+  const { port } = await ctx.serve({ servedir: dist, port: Number(process.env.PORT) || 5173, fallback: join(dist, "index.html") });
+  console.log(`Remote dashboard on http://localhost:${port}`);
+}

@@ -1,0 +1,145 @@
+import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { CommandPalette } from "@cloudflare/kumo/components/command-palette";
+import {
+  CellSignalHighIcon,
+  ClockCounterClockwiseIcon,
+  GearSixIcon,
+  KeyIcon,
+  LinkIcon,
+  PlusIcon,
+  UserPlusIcon,
+  UsersIcon,
+} from "@phosphor-icons/react";
+import { navigate } from "../lib/router";
+import { getState, openDialog, setState, useStore } from "../lib/store";
+import { deviceIcon } from "../lib/icons";
+import { startConnect } from "../pages/connect";
+
+interface Item {
+  id: string;
+  title: string;
+  hint: string;
+  icon: ReactNode;
+  run: () => void;
+}
+interface Group {
+  id: string;
+  label: string;
+  items: Item[];
+}
+
+export function AppCommandPalette() {
+  const open = useStore((s) => s.paletteOpen);
+  const devices = useStore((s) => s.devices);
+  const [search, setSearch] = useState("");
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setState({ paletteOpen: !getState().paletteOpen });
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
+  const groups = useMemo<Group[]>(() => {
+    const Icon = (I: ReturnType<typeof deviceIcon>) => <I size={16} />;
+    const all: Group[] = [
+      {
+        id: "devices",
+        label: "Devices",
+        items: devices.map((d) => ({
+          id: d.id,
+          title: d.name,
+          hint: d.status === "connected" ? "In use" : d.status === "online" ? "Online" : "Offline, wake and connect",
+          icon: Icon(deviceIcon(d.type)),
+          run: () => startConnect(d.id),
+        })),
+      },
+      {
+        id: "pages",
+        label: "Pages",
+        items: [
+          { id: "p-sessions", title: "Sessions", hint: "Page", icon: <CellSignalHighIcon size={16} />, run: () => navigate("/sessions") },
+          { id: "p-users", title: "Users", hint: "Page", icon: <UsersIcon size={16} />, run: () => navigate("/users") },
+          { id: "p-history", title: "History", hint: "Page", icon: <ClockCounterClockwiseIcon size={16} />, run: () => navigate("/history") },
+          { id: "p-settings", title: "Settings", hint: "Page", icon: <GearSixIcon size={16} />, run: () => navigate("/settings") },
+          { id: "p-auth", title: "Authentication", hint: "Page", icon: <KeyIcon size={16} />, run: () => navigate("/account/authentication") },
+        ],
+      },
+      {
+        id: "actions",
+        label: "Actions",
+        items: [
+          { id: "a-add", title: "Add device", hint: "Action", icon: <PlusIcon size={16} />, run: () => openDialog("add-device") },
+          { id: "a-invite", title: "Invite user", hint: "Action", icon: <UserPlusIcon size={16} />, run: () => openDialog("invite") },
+          { id: "a-guest", title: "Create guest link", hint: "Action", icon: <LinkIcon size={16} />, run: () => openDialog("share") },
+        ],
+      },
+    ];
+    const q = search.trim().toLowerCase();
+    if (!q) return all;
+    return all.map((g) => ({ ...g, items: g.items.filter((i) => i.title.toLowerCase().includes(q) || i.hint.toLowerCase().includes(q)) })).filter((g) => g.items.length);
+  }, [devices, search]);
+
+  const close = () => {
+    setState({ paletteOpen: false });
+    setSearch("");
+  };
+  const select = (item: Item) => {
+    close();
+    item.run();
+  };
+
+  return (
+    <CommandPalette.Root
+      open={open}
+      onOpenChange={(o) => (o ? setState({ paletteOpen: true }) : close())}
+      items={groups}
+      value={search}
+      onValueChange={setSearch}
+      itemToStringValue={(g: Group) => g.label}
+      getSelectableItems={(gs: Group[]) => gs.flatMap((g) => g.items)}
+      onSelect={(item: Item) => select(item)}
+    >
+      <CommandPalette.Input placeholder="Search devices, pages and actions" autoComplete="off" spellCheck={false} />
+      <CommandPalette.List>
+        <CommandPalette.Results>
+          {(group: Group) => (
+            <CommandPalette.Group key={group.id} items={group.items}>
+              <CommandPalette.GroupLabel>{group.label}</CommandPalette.GroupLabel>
+              <CommandPalette.Items>
+                {(item: Item) => (
+                  <CommandPalette.Item key={item.id} value={item} onClick={() => select(item)}>
+                    <span className="flex w-full items-center gap-3">
+                      <span className="text-kumo-subtle">{item.icon}</span>
+                      <span className="flex-1">{item.title}</span>
+                      <span className="text-sm text-kumo-subtle">{item.hint}</span>
+                    </span>
+                  </CommandPalette.Item>
+                )}
+              </CommandPalette.Items>
+            </CommandPalette.Group>
+          )}
+        </CommandPalette.Results>
+        <CommandPalette.Empty>Nothing matches “{search}”.</CommandPalette.Empty>
+      </CommandPalette.List>
+      <CommandPalette.Footer>
+        <span className="flex items-center gap-2">
+          <kbd className="kbd">↑ ↓</kbd>
+          <span>Move</span>
+        </span>
+        <span className="flex items-center gap-2">
+          <kbd className="kbd">Enter</kbd>
+          <span>Open</span>
+        </span>
+        <span className="flex items-center gap-2">
+          <kbd className="kbd">Esc</kbd>
+          <span>Close</span>
+        </span>
+      </CommandPalette.Footer>
+    </CommandPalette.Root>
+  );
+}

@@ -1,4 +1,4 @@
-# Browser Remote Desktop Implementation Plan
+# Remote implementation plan
 
 > **For implementers:** Use checkbox steps to track progress.
 

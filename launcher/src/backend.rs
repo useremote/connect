@@ -17,7 +17,8 @@ use windows_sys::Win32::System::JobObjects::*;
 use windows_sys::Win32::System::Threading::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
-const CREDENTIAL_NAME: &str = "Remote Desktop Launcher/cloudflared";
+const CREDENTIAL_NAME: &str = "Remote Launcher/cloudflared";
+const LEGACY_CREDENTIAL_NAME: &str = "Remote Desktop Launcher/cloudflared";
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(150);
 const START_TIMEOUT: Duration = Duration::from_secs(45);
 
@@ -82,7 +83,7 @@ impl Settings {
             .parent()
             .ok_or("Cannot locate the launcher directory.")?;
         let file = fs::read_to_string(directory.join("launcher.ini"))
-            .map_err(|_| "Place launcher.ini next to Remote Desktop.exe.")?;
+            .map_err(|_| "Place launcher.ini next to Remote.exe.")?;
         let mut values = std::collections::HashMap::new();
         for line in file.trim_start_matches('\u{feff}').lines().map(str::trim) {
             if line.is_empty() || line.starts_with('#') {
@@ -192,20 +193,32 @@ struct Credential(*mut CREDENTIALW);
 
 impl Credential {
     fn read() -> Result<Self, String> {
+        Self::read_named(CREDENTIAL_NAME)
+            .or_else(|error| {
+                if error.raw_os_error() == Some(ERROR_NOT_FOUND as i32) {
+                    Self::read_named(LEGACY_CREDENTIAL_NAME)
+                } else {
+                    Err(error)
+                }
+            })
+            .map_err(|_| format!(
+                "Add the generic credential {} in Windows Credential Manager before connecting.",
+                CREDENTIAL_NAME
+            ))
+    }
+
+    fn read_named(name: &str) -> io::Result<Self> {
         let mut credential = null_mut();
         if unsafe {
             CredReadW(
-                wide(CREDENTIAL_NAME).as_ptr(),
+                wide(name).as_ptr(),
                 CRED_TYPE_GENERIC,
                 0,
                 &mut credential,
             )
         } == 0
         {
-            return Err(format!(
-                "Add the generic credential {} in Windows Credential Manager before connecting.",
-                CREDENTIAL_NAME
-            ));
+            return Err(io::Error::last_os_error());
         }
         Ok(Self(credential))
     }
@@ -486,6 +499,12 @@ impl Backend {
 
     pub fn active(&self) -> bool {
         self.running.is_some()
+    }
+
+    pub fn connected(&self) -> bool {
+        self.running
+            .as_ref()
+            .is_some_and(|running| running.connected_once)
     }
 
     pub fn poll(&mut self) -> Result<Readiness, String> {

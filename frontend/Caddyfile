@@ -54,11 +54,11 @@ https://:{$DASHBOARD_GATEWAY_PORT:8470} {
 	route {
 		@chooser {
 			method GET HEAD
-			path / /chooser.css
+			path / /chooser.css /inter-latin.woff2 /inter-license.txt
 		}
 		handle @chooser {
 			header {
-				Content-Security-Policy "default-src 'none'; style-src 'self'; base-uri 'none'; frame-ancestors 'none'"
+				Content-Security-Policy "default-src 'none'; style-src 'self'; font-src 'self'; base-uri 'none'; frame-ancestors 'none'"
 				Cache-Control "no-store"
 				X-Content-Type-Options "nosniff"
 			}

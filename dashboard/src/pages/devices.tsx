@@ -1,0 +1,174 @@
+import { Button } from "@cloudflare/kumo/components/button";
+import { Empty } from "@cloudflare/kumo/components/empty";
+import { Select } from "@cloudflare/kumo/components/select";
+import { Table } from "@cloudflare/kumo/components/table";
+import { ArrowUpRightIcon, DesktopIcon, PlusIcon, PowerIcon } from "@phosphor-icons/react";
+import type { Device } from "../lib/types";
+import { AppLink, navigate, useLocation } from "../lib/router";
+import { actions, openDialog, useStore } from "../lib/store";
+import { deviceIcon } from "../lib/icons";
+import { Card, CopyButton, PageHeader, PinToggle, SearchInput, StatusBadge } from "../components/common";
+import { DeviceMenu } from "../components/dialogs";
+import { AppShell } from "../components/shell";
+import { startConnect } from "./connect";
+
+export function ConnectButton({ device }: { device: Device }) {
+  const offline = device.status === "offline";
+  return (
+    <Button
+      variant={offline ? "outline" : "primary"}
+      icon={<PowerIcon />}
+      className={offline ? "!text-kumo-brand ring-kumo-brand not-disabled:hover:!text-kumo-brand not-disabled:hover:ring-kumo-brand" : undefined}
+      onClick={() => startConnect(device.id)}
+      aria-label={`Connect to ${device.name}${offline ? " (wakes it first)" : ""}`}
+    >
+      Connect
+    </Button>
+  );
+}
+
+const statusFilter: Record<string, string> = { all: "All statuses", online: "Online", connected: "Connected", offline: "Offline" };
+
+function setQuery(key: string, value: string) {
+  const url = new URL(window.location.href);
+  if (!value || value === "all") url.searchParams.delete(key);
+  else url.searchParams.set(key, value);
+  navigate(url.pathname + url.search, { replace: true });
+}
+
+export function DevicesPage() {
+  const devices = useStore((s) => s.devices);
+  const { query } = useLocation();
+  const status = query.get("status") ?? "all";
+  const q = query.get("q") ?? "";
+
+  const filtered = devices.filter(
+    (d) => (status === "all" || d.status === status) && (!q || [d.name, d.os, d.address].some((v) => v.toLowerCase().includes(q.toLowerCase()))),
+  );
+  const available = filtered.filter((d) => d.status === "online").length;
+  const connected = filtered.filter((d) => d.status === "connected").length;
+
+  return (
+    <AppShell crumbs={[{ label: "Devices" }]}>
+      <PageHeader
+        title="Devices"
+        actions={
+          <Button variant="primary" icon={<PlusIcon />} onClick={() => openDialog("add-device")}>
+            Add device
+          </Button>
+        }
+      />
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-3 text-base text-kumo-subtle">
+          <span>
+            {filtered.length} {filtered.length === 1 ? "device" : "devices"}
+          </span>
+          <span aria-hidden className="h-3 w-px bg-kumo-line" />
+          <span className="flex items-center gap-1.5">
+            <span aria-hidden className="size-1.5 rounded-full bg-kumo-success" />
+            {available} available
+          </span>
+          <span className="flex items-center gap-1.5">
+            <span aria-hidden className="size-1.5 rounded-full bg-kumo-warning" />
+            {connected} connected
+          </span>
+        </div>
+        <div className="flex w-full items-center gap-2 sm:w-auto">
+          <SearchInput label="Search devices" value={q} onChange={(v) => setQuery("q", v)} className="min-w-0 flex-1 sm:w-60 sm:flex-none" />
+          <Select aria-label="Filter by status" className="w-36 shrink-0 sm:w-40" value={status} onValueChange={(v) => setQuery("status", v as string)} items={statusFilter} />
+        </div>
+      </div>
+
+      <Card>
+        {filtered.length === 0 ? (
+          <Empty
+            size="sm"
+            icon={<DesktopIcon size={32} className="text-kumo-inactive" />}
+            title={devices.length === 0 ? "No devices yet" : "No devices match"}
+            description={devices.length === 0 ? "Add a computer to start connecting to it." : "Try another search or status."}
+            contents={
+              devices.length === 0 ? (
+                <Button variant="primary" icon={<PlusIcon />} onClick={() => openDialog("add-device")}>
+                  Add device
+                </Button>
+              ) : undefined
+            }
+            className="py-12"
+          />
+        ) : (
+          <div className="overflow-x-auto whitespace-nowrap">
+            <Table>
+              <Table.Header>
+                <Table.Row>
+                  <Table.Head>Name</Table.Head>
+                  {/* Phones keep name, status and actions in view. Status moves under the name. */}
+                  <Table.Head className="hidden sm:table-cell">Status</Table.Head>
+                  <Table.Head className="hidden lg:table-cell">Address</Table.Head>
+                  <Table.Head className="hidden xl:table-cell">Activity</Table.Head>
+                  <Table.Head>
+                    <span className="sr-only">Actions</span>
+                  </Table.Head>
+                </Table.Row>
+              </Table.Header>
+              <Table.Body>
+                {filtered.map((d) => (
+                  <DeviceRow key={d.id} device={d} />
+                ))}
+              </Table.Body>
+            </Table>
+          </div>
+        )}
+      </Card>
+    </AppShell>
+  );
+}
+
+function DeviceRow({ device: d }: { device: Device }) {
+  const Icon = deviceIcon(d.type);
+  return (
+    <Table.Row>
+      <Table.Cell>
+        <div className="flex items-center gap-3">
+          <Icon size={16} className="shrink-0 text-kumo-subtle" aria-hidden />
+          <div className="grid min-w-0">
+            <div className="flex items-center gap-1">
+              <AppLink href={`/devices/${d.id}`} className="truncate text-base font-medium text-kumo-default hover:underline focus-visible:underline focus-visible:outline-none">
+                {d.name}
+              </AppLink>
+              <PinToggle pinned={d.pinned} name={d.name} onToggle={() => actions.togglePin(d.id)} />
+            </div>
+            <span className="hidden text-base text-kumo-subtle sm:inline">{d.os}</span>
+            <span className="pt-1 sm:hidden">
+              <StatusBadge status={d.status} />
+            </span>
+          </div>
+        </div>
+      </Table.Cell>
+      <Table.Cell className="hidden sm:table-cell">
+        <StatusBadge status={d.status} />
+      </Table.Cell>
+      <Table.Cell className="hidden lg:table-cell">
+        <div className="flex items-center gap-1">
+          <span className="text-base text-kumo-default tabular-nums">{d.address}</span>
+          <CopyButton text={d.address} />
+        </div>
+      </Table.Cell>
+      <Table.Cell className="hidden xl:table-cell">
+        {d.status === "connected" ? (
+          <Button variant="ghost" size="sm" className="-ml-2 text-base font-normal !text-kumo-muted" onClick={() => navigate(`/sessions?highlight=${d.id}`)}>
+            In use
+            <ArrowUpRightIcon size={14} aria-hidden />
+          </Button>
+        ) : (
+          <span className="text-base text-kumo-subtle">Last used {d.lastUsed}</span>
+        )}
+      </Table.Cell>
+      <Table.Cell>
+        <div className="flex items-center justify-end gap-2">
+          <ConnectButton device={d} />
+          <DeviceMenu device={d} />
+        </div>
+      </Table.Cell>
+    </Table.Row>
+  );
+}

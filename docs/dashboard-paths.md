@@ -1,4 +1,4 @@
-# One hostname for the remote desktop dashboards
+# One hostname for Remote
 
 | Path | Destination |
 | --- | --- |
@@ -33,7 +33,9 @@ The isolated gateway served the chooser and bridge assets, blocked WebRTC, rejec
 3. Set the variables in the following example using absolute Windows paths written with forward slashes. Verify that the gateway port is unused and that both upstream services still listen only on loopback. [Caddy reverse proxy](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy)
 
    ```powershell
-   $env:CHOOSER_DIR = (Resolve-Path .\frontend).Path.Replace('\','/')
+   npm.cmd --prefix frontend ci
+   npm.cmd --prefix frontend run build
+   $env:CHOOSER_DIR = (Resolve-Path .\frontend\dist).Path.Replace('\','/')
    $env:LUMINAL_WEB_DIR = '<private-web-directory>'
    $env:MESH_ORIGIN_CA = '<existing-meshcentral-origin-ca>'
    $env:LUMINAL_ORIGIN_CA = '<new-luminalshine-origin-ca>'
