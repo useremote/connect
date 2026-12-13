@@ -4,7 +4,6 @@ import { Dialog } from "@cloudflare/kumo/components/dialog";
 import { DropdownMenu } from "@cloudflare/kumo/components/dropdown";
 import { Input } from "@cloudflare/kumo/components/input";
 import { InputGroup } from "@cloudflare/kumo/components/input-group";
-import { Radio } from "@cloudflare/kumo/components/radio";
 import { Select } from "@cloudflare/kumo/components/select";
 import {
   ArrowClockwiseIcon,
@@ -310,11 +309,7 @@ function AddDeviceDialog() {
   );
 }
 
-const accessChoices: { value: Access; label: string; meaning: string }[] = [
-  { value: "full", label: "Full Access", meaning: "View and control, including elevated controls such as Ctrl+Alt+Del." },
-  { value: "user", label: "User Access", meaning: "View and control with a standard keyboard and mouse." },
-  { value: "view", label: "View Only", meaning: "Watch the screen without control." },
-];
+const accessChoices: Record<Access, string> = { full: "Full Access", user: "User Access", view: "View Only" };
 
 const MAX_HOURS = 8760;
 
@@ -362,7 +357,7 @@ function InviteDialog() {
       <Dialog size="lg" className="grid gap-6 p-8">
         {link ? (
           <>
-            <DialogHeader title="Invite link ready" description={`Send it to ${email.trim()}. You can revoke their access from Users at any time.`} />
+            <DialogHeader title="Invite link ready" description={`Send it to ${email.trim()}.`} />
             <div className="flex items-center gap-2">
               <Input aria-label="Invite link" value={link} readOnly className="flex-1" onFocus={(e) => e.currentTarget.select()} />
               <CopyButton text={link} label="Copy link" />
@@ -375,7 +370,7 @@ function InviteDialog() {
           </>
         ) : (
           <>
-            <DialogHeader title="Invite user" description="They sign in with this email address to reach the device." />
+            <DialogHeader title="Invite user" />
             <form
               ref={formRef}
               id="invite"
@@ -395,20 +390,16 @@ function InviteDialog() {
                 items={Object.fromEntries(devices.map((x) => [x.id, x.name]))}
                 description={devices.length === 0 ? "Add a device first." : undefined}
               />
-              <div className="grid gap-1.5">
-                <span aria-hidden className="text-base font-medium text-kumo-default">
-                  {req("Access")}
-                </span>
-                <Radio.Group<Access> appearance="card" orientation="vertical" value={access ?? ("" as Access)} onValueChange={(v) => setAccess(v)}>
-                  <Radio.Legend className="sr-only">Access (required)</Radio.Legend>
-                  {accessChoices.map((c) => (
-                    <Radio.Item<Access> key={c.value} value={c.value} label={c.label} description={c.meaning} />
-                  ))}
-                </Radio.Group>
-              </div>
+              <Select
+                className="w-full min-w-0"
+                label={req("Access")}
+                placeholder="Choose access"
+                value={access}
+                onValueChange={(v) => setAccess(v as Access)}
+                items={accessChoices}
+              />
               <InputGroup
                 label="Access duration"
-                description={hoursValue !== undefined && !hoursBad ? `Access ends ${hoursValue} ${hoursValue === 1 ? "hour" : "hours"} after you send the invite` : "Leave empty for access that never expires"}
                 error={hoursBad ? { message: `Enter a whole number of hours from 1 to ${MAX_HOURS}.`, match: true } : undefined}
               >
                 <InputGroup.Input
