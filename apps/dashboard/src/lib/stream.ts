@@ -6,6 +6,20 @@ interface Player {
   sound(on: boolean): void;
   send(line: string): void;
   access: string;
+  /** Set by mountStream: called when a running stream drops for a reason worth reconnecting after. */
+  onDrop?: () => void;
+}
+
+// Server close codes (apps/dashboard/server/devices.ts). Host offline and network drops are retried.
+const retryable = (code: number) => code === 4012 || code === 1006 || code === 1001;
+function closeReason(code: number) {
+  switch (code) {
+    case 4003: return "You don't have access to this device.";
+    case 4009: return "Someone else is streaming this device.";
+    case 4012: return "The device is offline.";
+    case 1006: case 1001: return "The connection to the dashboard was lost.";
+    default: return "The session ended or access is no longer available.";
+  }
 }
 const players = new Map<string, Player>();
 
@@ -129,7 +143,7 @@ export async function connectStream(id: string, signal?: AbortSignal): Promise<v
     let audio: AudioDecoder | undefined, output: AudioContext | undefined;
     let codec = "";
     const timeout = setTimeout(() => finish("No video received from the host."), 20000);
-    function finish(reason?: string) {
+    function finish(reason?: string, retry = false) {
       if (closed) return;
       closed = true;
       clearTimeout(timeout);
@@ -147,7 +161,7 @@ export async function connectStream(id: string, signal?: AbortSignal): Promise<v
         notice.textContent = reason;
         canvas.replaceWith(notice);
       } else canvas.remove();
-      if (!started) reject(new Error(reason ?? "Connection cancelled."));
+      if (!started) reject(Object.assign(new Error(reason ?? "Connection cancelled."), { retry }));
     }
     const cancel = () => finish();
     const player: Player = {
@@ -191,8 +205,18 @@ export async function connectStream(id: string, signal?: AbortSignal): Promise<v
     players.set(id, player);
     signal?.addEventListener("abort", cancel, { once: true });
     socket.onopen = () => socket.send(JSON.stringify({ ...prefs, screenWidth: Math.round(innerWidth * devicePixelRatio), screenHeight: Math.round(innerHeight * devicePixelRatio), touch: navigator.maxTouchPoints > 0 }));
-    socket.onclose = () => finish("The session ended or access is no longer available.");
-    socket.onerror = () => finish("Could not open a session on this device.");
+    socket.onclose = event => {
+      const retry = retryable(event.code);
+      if (retry && started && player.onDrop && !closed) {
+        const drop = player.onDrop;
+        finish();
+        drop();
+        return;
+      }
+      finish(closeReason(event.code), retry);
+    };
+    // An error is always followed by close, which carries the reason.
+    socket.onerror = () => {};
     socket.onmessage = event => {
       if (closed) return;
       if (typeof event.data === "string") {
@@ -232,16 +256,39 @@ export async function connectStream(id: string, signal?: AbortSignal): Promise<v
   });
 }
 
+const MAX_RETRIES = 8; // about a minute with backoff
+
 export function mountStream(id: string, el: HTMLElement) {
   const controller = new AbortController();
-  let alive = true;
+  let alive = true, timer: ReturnType<typeof setTimeout> | undefined;
+  const notice = (text: string) => {
+    const p = document.createElement("p");
+    p.className = "grid h-full place-items-center text-base text-white";
+    p.role = "status";
+    p.textContent = text;
+    el.replaceChildren(p);
+  };
   const attach = () => {
     const player = players.get(id);
     if (!alive || !player) return;
+    player.onDrop = () => schedule(1);
     el.replaceChildren(player.canvas);
     player.canvas.focus();
   };
+  const schedule = (attempt: number) => {
+    if (!alive) return;
+    notice("Connection lost. Reconnecting…");
+    timer = setTimeout(() => run(attempt), Math.min(1000 * 2 ** (attempt - 1), 15000));
+  };
+  const run = (attempt: number) => {
+    if (!alive) return;
+    connectStream(id, controller.signal).then(attach, (e: Error & { retry?: boolean }) => {
+      if (!alive) return;
+      if (attempt > 0 && e.retry && attempt < MAX_RETRIES) schedule(attempt + 1);
+      else el.textContent = e.message;
+    });
+  };
   if (players.has(id)) attach();
-  else void connectStream(id, controller.signal).then(attach, e => { if (alive) el.textContent = e.message; });
-  return () => { alive = false; controller.abort(); closeStream(id); };
+  else run(0);
+  return () => { alive = false; clearTimeout(timer); controller.abort(); closeStream(id); };
 }
