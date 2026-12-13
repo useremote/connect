@@ -43,18 +43,46 @@ try {
     await page.keyboard.press("Escape");
   }
   await page.setViewportSize({ width: 1280, height: 720 });
+  let invitationBody;
+  page.on("request", r => { if (r.url().endsWith("/api/invitations") && r.method() === "POST") invitationBody = r.postDataJSON(); });
   await page.goto(origin + "/users");
   await button("Invite user").click();
   await page.getByPlaceholder("name@example.com").fill("friend@example.test");
   assert.ok(await button("Copy link").isDisabled());
-  await page.getByText("User Access", { exact: true }).click();
-  await page.getByPlaceholder("Hours").fill("2");
+  const dialog = page.getByRole("dialog");
+  for (const gone of ["Role", "Temporary User", "They must sign in with the invited email address.", "Choose what they can do on the device.", "Leave empty for ongoing access."])
+    assert.equal(await dialog.getByText(gone, { exact: true }).count(), 0, gone);
+  const accessSelect = dialog.getByRole("combobox", { name: "Access", exact: false }).last();
+  assert.match(await accessSelect.innerText(), /Choose access/);
+  const duration = dialog.getByLabel("Access duration");
+  assert.equal(await duration.getAttribute("type"), null);
+  assert.equal(await duration.getAttribute("inputmode"), "numeric");
+  await shot("invite-empty");
+  await accessSelect.click();
+  await page.getByRole("option", { name: "User Access", exact: true }).waitFor();
+  assert.deepEqual(await page.getByRole("option").allInnerTexts(), ["Full Access", "User Access", "View Only"]);
+  await shot("invite-access-open");
+  await page.getByRole("option", { name: "User Access", exact: true }).click();
+  assert.match(await accessSelect.innerText(), /User Access/);
+  assert.ok(await button("Copy link").isEnabled());
+  await duration.fill("0");
+  await dialog.getByText("Enter a whole number of hours from 1 to 8760.", { exact: true }).waitFor();
+  assert.ok(await button("Copy link").isDisabled());
+  await duration.fill("2");
+  assert.ok(await button("Copy link").isEnabled());
   await shot("invite");
   await page.setViewportSize({ width: 390, height: 844 });
   await shot("invite-mobile");
+  await accessSelect.click();
+  await page.getByRole("option", { name: "View Only", exact: true }).waitFor();
+  await shot("invite-mobile-access-open");
+  await page.getByRole("option", { name: "User Access", exact: true }).click();
   await button("Copy link").tap();
   await page.getByText("Invite link ready", { exact: true }).waitFor();
   assert.equal(load().grants[0].access, "user");
+  assert.equal(invitationBody.access, "user");
+  assert.equal(invitationBody.hours, 2);
+  assert.equal("role" in invitationBody, false);
   await page.keyboard.press("Escape");
   await page.goto(origin + "/settings");
   await page.getByLabel("Server name").first().fill("Lab");
@@ -66,7 +94,7 @@ try {
   await page.getByText("Picture", { exact: true }).first().waitFor();
   await shot("device");
   assert.deepEqual(errors, []);
-  console.log("Access choice, copied invitation, keyboard dismissal, mobile and desktop settings passed");
+  console.log("Access select, duration field, copied invitation, keyboard dismissal, mobile and desktop settings passed");
 } catch (e) {
   console.error(errors, (await page.locator("body").innerText()).replace(/#[\w-]{30,}/g, "#?").slice(-800));
   throw e;

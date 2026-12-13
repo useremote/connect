@@ -5,7 +5,6 @@ import { DropdownMenu } from "@cloudflare/kumo/components/dropdown";
 import { Input } from "@cloudflare/kumo/components/input";
 import { InputGroup } from "@cloudflare/kumo/components/input-group";
 import { Select } from "@cloudflare/kumo/components/select";
-import { Radio } from "@cloudflare/kumo/components/radio";
 import {
   ArrowClockwiseIcon,
   CheckIcon,
@@ -310,11 +309,7 @@ function AddDeviceDialog() {
   );
 }
 
-const accessChoices: { value: Access; label: string; description: string }[] = [
-  { value: "full", label: "Full Access", description: "View, control and manage this device, including elevated controls." },
-  { value: "user", label: "User Access", description: "View the screen and use a standard keyboard and mouse." },
-  { value: "view", label: "View Only", description: "Watch the screen without sending input." },
-];
+const accessChoices: Record<Access, string> = { full: "Full Access", user: "User Access", view: "View Only" };
 
 const MAX_HOURS = 8760;
 
@@ -343,7 +338,6 @@ function InviteDialog() {
   const hoursValue = trimmed === "" ? undefined : Number(trimmed);
   const hoursBad = hoursValue !== undefined && (!Number.isInteger(hoursValue) || hoursValue < 1 || hoursValue > MAX_HOURS);
   const ready = !!email.trim() && !!deviceId && !!access && !hoursBad;
-
 
   const submit = async (delivery: "email" | "copy") => {
     if (!access || !formRef.current?.reportValidity() || !ready) return;
@@ -376,7 +370,7 @@ function InviteDialog() {
           </>
         ) : (
           <>
-            <DialogHeader title="Invite user" description="They must sign in with the invited email address." />
+            <DialogHeader title="Invite user" />
             <form
               ref={formRef}
               id="invite"
@@ -396,28 +390,25 @@ function InviteDialog() {
                   items={Object.fromEntries(devices.map((x) => [x.id, x.name]))}
                   description={devices.length === 0 ? "Add a device first." : undefined}
                 />
-                <div className="grid content-start gap-2 text-base"><span className="font-medium">Role</span>
-                  <span className="flex h-9 items-center" aria-live="polite">{hoursValue !== undefined && !hoursBad ? "Temporary User" : "User"}</span>
-                </div>
+                <Select
+                  className="w-full min-w-0"
+                  label={req("Access")}
+                  placeholder="Choose access"
+                  value={access}
+                  onValueChange={(v) => setAccess(v as Access)}
+                  items={accessChoices}
+                />
+                <InputGroup label="Access duration" error={hoursBad ? { message: `Enter a whole number of hours from 1 to ${MAX_HOURS}.`, match: true } : undefined}>
+                  <InputGroup.Input
+                    inputMode="numeric"
+                    pattern="[0-9]*"
+                    autoComplete="off"
+                    value={hours}
+                    onChange={(e) => setHours(e.currentTarget.value)}
+                  />
+                  <InputGroup.Addon align="end">hours</InputGroup.Addon>
+                </InputGroup>
               </div>
-              <Radio.Group legend="Access" appearance="card" value={access ?? ""} onValueChange={(v) => setAccess(v as Access)} description={access ? undefined : "Choose what they can do on the device."}>
-                {accessChoices.map((c) => (
-                  <Radio.Item key={c.value} value={c.value} label={c.label} description={c.description} />
-                ))}
-              </Radio.Group>
-              <Input
-                label="Access duration in hours"
-                type="number"
-                inputMode="numeric"
-                min={1}
-                max={MAX_HOURS}
-                step={1}
-                placeholder="Hours"
-                value={hours}
-                onChange={(e) => setHours(e.currentTarget.value)}
-                error={hoursBad ? `Enter a whole number of hours from 1 to ${MAX_HOURS}.` : undefined}
-                description={hoursValue !== undefined && !hoursBad ? `Access ends in ${hoursValue} ${hoursValue === 1 ? "hour" : "hours"}.` : "Leave empty for ongoing access."}
-              />
             </form>
             <div className="sticky bottom-0 flex flex-wrap justify-end gap-2 border-t border-kumo-line bg-kumo-base pt-3">
               <Button onClick={closeDialog}>Cancel</Button>
