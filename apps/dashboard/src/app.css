@@ -1,0 +1,68 @@
+@import "tailwindcss" source(none);
+@import "@cloudflare/kumo/styles/tailwind";
+@import "@remote/ui/theme.css";
+
+/* Kumo sources are added by build.mjs from the files esbuild bundled. */
+@source "./";
+
+body {
+  overflow: hidden;
+}
+
+/* Kumo places toasts in a corner. Reversible confirms show an Undo toast at the bottom centre. */
+[role="region"][aria-label="Notifications"] {
+  inset-inline: 0;
+  margin-inline: auto;
+}
+
+/* App content forms its own stacking layer, so portalled dialogs and menus always sit above it. */
+#root {
+  isolation: isolate;
+}
+
+/* Session settings keeps the stream visible behind a light blur instead of the recessed tint. */
+[data-base-ui-portal]:has(> .session-settings) > [role="presentation"][class*="bg-kumo-recessed"] {
+  backdrop-filter: blur(8px);
+  opacity: 0.5;
+}
+
+.kbd {
+  @apply inline-flex h-5 items-center justify-center rounded border border-kumo-line bg-kumo-control px-1.5 text-xs font-medium text-kumo-subtle;
+}
+
+/*
+ * Sidebar insets from the Figma Sidebar component: 8px around the menu and footer, 12px above
+ * the menu. Kumo's own sidebar padding (14px and 16px) is replaced so items get their full width.
+ */
+[data-sidebar="viewport"] {
+  padding: 12px 8px !important;
+}
+[data-sidebar="footer"] {
+  /* The extra 1px on the right is the sidebar's border, which Figma draws inside its 260px. */
+  padding: 0 9px 0 8px !important;
+  gap: 4px !important;
+}
+/* Menu buttons: 10px between icon and label, icons in the default text colour, as in Figma. */
+[data-sidebar="menu-button"] > div {
+  gap: 10px !important;
+}
+[data-sidebar="menu-button"] svg {
+  color: var(--text-color-kumo-default) !important;
+  opacity: 1 !important;
+}
+/* The Figma sidebar sits on the OLED canvas, not the raised base surface. */
+aside,
+nav[data-sidebar="sidebar"],
+[data-kumo-component="Sidebar"] {
+  --sidebar-bg: var(--color-kumo-canvas) !important;
+}
+
+@keyframes indeterminate {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(300%); }
+}
+
+@keyframes esc-hold {
+  from { stroke-dashoffset: 37.7; }
+  to { stroke-dashoffset: 0; }
+}

@@ -1,0 +1,374 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+//! Remote host app. The window is drawn by the Kumo frontend in `ui/`; this side owns state.
+//!
+//! No services are managed yet, so Start reports an error, and so does pairing.
+//! The device's name and icon are saved here and sent to the dashboard once pairing exists.
+//! The update check reads the releases of the GitHub repository; installing them isn't wired up yet.
+
+use std::{fs, path::PathBuf, sync::Mutex};
+
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Manager, State};
+
+/// The icon set the dashboard offers, in the same order.
+const DEVICE_TYPES: [&str; 10] = [
+    "desktop", "laptop", "server", "mini-pc", "monitor", "tv", "console", "tablet", "phone", "vm",
+];
+/// Long enough for a descriptive name, short enough for the header and the dashboard list (which accepts up to 60).
+const NAME_LIMIT: usize = 32;
+
+/// How this computer appears in the dashboard. Saved as `device.json` in the app's config folder.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Device {
+    name: String,
+    #[serde(rename = "type")]
+    kind: String,
+    /// False until the dashboard has the latest name and icon. Pairing will send them.
+    synced: bool,
+}
+
+struct Host {
+    running: Mutex<bool>,
+    device: Mutex<Device>,
+    file: Option<PathBuf>,
+    /** Release pages from the last update check. Only these can be opened in the browser. */
+    release_urls: Mutex<Vec<String>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Status {
+    device: Device,
+    /// The name Windows uses, which Restore in the edit dialog puts back.
+    system_name: String,
+    running: bool,
+}
+
+impl Host {
+    fn load(file: Option<PathBuf>) -> Self {
+        let saved = file
+            .as_ref()
+            .and_then(|f| fs::read_to_string(f).ok())
+            .and_then(|s| serde_json::from_str::<Device>(&s).ok())
+            .filter(|d| valid_name(&d.name) && DEVICE_TYPES.contains(&d.kind.as_str()));
+        let device = saved.unwrap_or_else(|| Device {
+            name: computer_name(),
+            kind: if has_battery() { "laptop" } else { "desktop" }.into(),
+            synced: false,
+        });
+        Host { running: Mutex::new(false), device: Mutex::new(device), file, release_urls: Mutex::new(Vec::new()) }
+    }
+
+    fn status(&self) -> Status {
+        Status {
+            device: self.device.lock().unwrap().clone(),
+            system_name: computer_name(),
+            running: *self.running.lock().unwrap(),
+        }
+    }
+}
+
+fn valid_name(name: &str) -> bool {
+    let n = name.trim().chars().count();
+    n > 0 && n <= NAME_LIMIT
+}
+
+/// The computer's name as the user typed it in Windows, not the upper-case NetBIOS form.
+#[cfg(windows)]
+fn computer_name() -> String {
+    use windows_sys::Win32::System::SystemInformation::{ComputerNameDnsHostname, GetComputerNameExW};
+    let mut buf = [0u16; 256];
+    let mut len = buf.len() as u32;
+    // SAFETY: buf holds len u16s; on success len is set to the characters written.
+    let ok = unsafe { GetComputerNameExW(ComputerNameDnsHostname, buf.as_mut_ptr(), &mut len) };
+    if ok != 0 && len > 0 {
+        // Windows allows up to 63; clamp so Restore always passes the limit.
+        return String::from_utf16_lossy(&buf[..len as usize]).chars().take(NAME_LIMIT).collect();
+    }
+    std::env::var("COMPUTERNAME").unwrap_or_else(|_| "This computer".into())
+}
+
+#[cfg(not(windows))]
+fn computer_name() -> String {
+    std::env::var("HOSTNAME").unwrap_or_else(|_| "This computer".into())
+}
+
+/// A system battery means a laptop or tablet; the icon starts as Laptop then.
+#[cfg(windows)]
+fn has_battery() -> bool {
+    use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+    // SAFETY: SYSTEM_POWER_STATUS is plain data that the call fills in.
+    let mut status: SYSTEM_POWER_STATUS = unsafe { std::mem::zeroed() };
+    let ok = unsafe { GetSystemPowerStatus(&mut status) } != 0;
+    // 128 = no system battery, 255 = unknown.
+    ok && status.BatteryFlag != 128 && status.BatteryFlag != 255
+}
+
+#[cfg(not(windows))]
+fn has_battery() -> bool {
+    false
+}
+
+#[tauri::command]
+fn status(host: State<Host>) -> Status {
+    host.status()
+}
+
+#[tauri::command]
+fn start() -> Result<Status, String> {
+    // Nothing to run until services are added.
+    Err("There are no services to start yet.".into())
+}
+
+#[tauri::command]
+fn stop(host: State<Host>) -> Status {
+    *host.running.lock().unwrap() = false;
+    host.status()
+}
+
+#[tauri::command]
+fn pair() -> Result<String, String> {
+    Err("Pairing with the dashboard isn't available yet.".into())
+}
+
+#[tauri::command]
+fn edit_device(host: State<Host>, name: String, kind: String) -> Result<Status, String> {
+    let name = name.trim().to_string();
+    if !valid_name(&name) {
+        return Err(format!("Enter a name of 1 to {NAME_LIMIT} characters."));
+    }
+    if !DEVICE_TYPES.contains(&kind.as_str()) {
+        return Err("Choose one of the listed icons.".into());
+    }
+    let device = Device { name, kind, synced: false };
+    if let Some(file) = &host.file {
+        let json = serde_json::to_string_pretty(&device).map_err(|e| e.to_string())?;
+        if let Some(dir) = file.parent() {
+            fs::create_dir_all(dir).map_err(|e| format!("Couldn't save the device: {e}"))?;
+        }
+        fs::write(file, json).map_err(|e| format!("Couldn't save the device: {e}"))?;
+    }
+    *host.device.lock().unwrap() = device;
+    Ok(host.status())
+}
+
+// ---------- updates ----------
+// Same rules as packages/shared/releases.ts in the dashboard: published, stable releases whose tag holds a
+// version newer than this app's (tauri.conf.json), newest first.
+
+/// The repository whose releases are checked. REMOTE_UPDATE_REPO overrides it.
+const UPDATE_REPO: &str = "useremote/remote";
+
+#[derive(Deserialize)]
+struct GitHubRelease {
+    tag_name: String,
+    name: Option<String>,
+    body: Option<String>,
+    html_url: String,
+    published_at: Option<String>,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    prerelease: bool,
+}
+
+#[derive(Clone, Serialize, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct Release {
+    version: String,
+    name: String,
+    /// The release body, in Markdown. The window renders it as plain text.
+    notes: String,
+    url: String,
+    published_at: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ReleaseCheck {
+    current: String,
+    releases: Vec<Release>,
+}
+
+type Version = (u64, u64, u64, String);
+
+/// Finds 1.2.3 (or 1.2.3-beta.1) anywhere in a tag, so v1.2.3 and remote-1.2.3 both work.
+fn parse_version(tag: &str) -> Option<Version> {
+    let bytes = tag.as_bytes();
+    for start in 0..bytes.len() {
+        if !bytes[start].is_ascii_digit() || (start > 0 && bytes[start - 1].is_ascii_digit()) {
+            continue;
+        }
+        let rest = &tag[start..];
+        let mut parts = rest.splitn(3, '.');
+        let (Some(a), Some(b), Some(tail)) = (parts.next(), parts.next(), parts.next()) else { continue };
+        let digits = tail.bytes().take_while(u8::is_ascii_digit).count();
+        let (Ok(major), Ok(minor), Ok(patch)) = (a.parse(), b.parse(), tail[..digits].parse()) else { continue };
+        let pre = tail[digits..]
+            .strip_prefix('-')
+            .map(|p| p.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-').collect())
+            .unwrap_or_default();
+        return Some((major, minor, patch, pre));
+    }
+    None
+}
+
+fn compare_versions(a: &Version, b: &Version) -> std::cmp::Ordering {
+    use std::cmp::Ordering::*;
+    (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)).then_with(|| match (a.3.is_empty(), b.3.is_empty()) {
+        (true, true) => Equal,
+        // A pre-release sorts before the release it leads up to.
+        (true, false) => Greater,
+        (false, true) => Less,
+        (false, false) => a.3.cmp(&b.3),
+    })
+}
+
+fn newer_releases(current: &str, list: Vec<GitHubRelease>) -> Vec<Release> {
+    let Some(now) = parse_version(current) else { return Vec::new() };
+    let mut found: Vec<(Version, GitHubRelease)> = list
+        .into_iter()
+        .filter(|r| !r.draft && !r.prerelease)
+        .filter_map(|r| parse_version(&r.tag_name).map(|v| (v, r)))
+        .filter(|(v, _)| compare_versions(v, &now).is_gt())
+        .collect();
+    found.sort_by(|a, b| compare_versions(&b.0, &a.0));
+    found
+        .into_iter()
+        .map(|(v, r)| Release {
+            version: if v.3.is_empty() { format!("{}.{}.{}", v.0, v.1, v.2) } else { format!("{}.{}.{}-{}", v.0, v.1, v.2, v.3) },
+            name: r.name.filter(|n| !n.trim().is_empty()).map(|n| n.trim().to_string()).unwrap_or_else(|| r.tag_name.clone()),
+            notes: r.body.unwrap_or_default(),
+            url: r.html_url,
+            published_at: r.published_at.unwrap_or_default(),
+        })
+        .collect()
+}
+
+async fn fetch_releases(repo: &str, token: Option<&str>) -> Result<Vec<GitHubRelease>, String> {
+    let client = reqwest::Client::builder()
+        .user_agent("Remote-host")
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let mut request = client
+        .get(format!("https://api.github.com/repos/{repo}/releases?per_page=30"))
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28");
+    if let Some(token) = token {
+        request = request.bearer_auth(token);
+    }
+    let response = request.send().await.map_err(|_| "Couldn't reach GitHub to check for updates.".to_string())?;
+    let status = response.status();
+    if !status.is_success() {
+        // Same wording as checkFailure in packages/shared/releases.ts.
+        let setting = "REMOTE_UPDATE_TOKEN in this computer's environment";
+        return Err(match (status.as_u16(), token.is_some()) {
+            (404, false) => format!("The GitHub repository {repo} is private, so Remote can't read its releases. Set {setting} to a token that can read it."),
+            (404, true) => format!("GitHub couldn't find {repo}, or the token in {setting} can't read it."),
+            (401, _) => format!("GitHub didn't accept the token in {setting}."),
+            (403 | 429, _) => "GitHub is limiting requests right now. Remote tries again in a few minutes.".into(),
+            (code, _) => format!("GitHub answered {code} for {repo}."),
+        });
+    }
+    response.json().await.map_err(|e| format!("GitHub's answer wasn't readable: {e}"))
+}
+
+#[tauri::command]
+async fn check_update(app: AppHandle, host: State<'_, Host>) -> Result<ReleaseCheck, String> {
+    let current = app.package_info().version.to_string();
+    let repo = std::env::var("REMOTE_UPDATE_REPO").unwrap_or_else(|_| UPDATE_REPO.into());
+    let token = std::env::var("REMOTE_UPDATE_TOKEN").or_else(|_| std::env::var("GITHUB_TOKEN")).ok();
+    let releases = newer_releases(&current, fetch_releases(&repo, token.as_deref()).await?);
+    *host.release_urls.lock().unwrap() = releases.iter().map(|r| r.url.clone()).collect();
+    Ok(ReleaseCheck { current, releases })
+}
+
+#[tauri::command]
+fn install_update(version: String) -> Result<Status, String> {
+    // Services stop and restart around the install once it exists.
+    Err(format!("Installing updates isn't set up yet. Download Remote {version} from GitHub instead."))
+}
+
+/// Opens a release page from the last check in the default browser.
+#[tauri::command]
+fn open_release(host: State<Host>, url: String) -> Result<(), String> {
+    if !host.release_urls.lock().unwrap().contains(&url) {
+        return Err("That isn't a release from the last update check.".into());
+    }
+    #[cfg(windows)]
+    std::process::Command::new("explorer").arg(&url).spawn().map_err(|e| format!("Couldn't open the browser: {e}"))?;
+    Ok(())
+}
+
+fn main() {
+    tauri::Builder::default()
+        .setup(|app| {
+            let file = app.path().app_config_dir().ok().map(|d| d.join("device.json"));
+            app.manage(Host::load(file));
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![status, start, stop, pair, edit_device, check_update, install_update, open_release])
+        .run(tauri::generate_context!())
+        .expect("Remote could not start");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn release(tag: &str, draft: bool, prerelease: bool) -> GitHubRelease {
+        GitHubRelease {
+            tag_name: tag.into(),
+            name: None,
+            body: Some(format!("Notes for {tag}")),
+            html_url: format!("https://github.com/o/r/releases/tag/{tag}"),
+            published_at: None,
+            draft,
+            prerelease,
+        }
+    }
+
+    #[test]
+    fn reads_versions_from_tags() {
+        assert_eq!(parse_version("v1.2.3"), Some((1, 2, 3, String::new())));
+        assert_eq!(parse_version("remote-10.0.42"), Some((10, 0, 42, String::new())));
+        assert_eq!(parse_version("v2.0.0-beta.1"), Some((2, 0, 0, "beta.1".into())));
+        assert_eq!(parse_version("latest"), None);
+        assert_eq!(parse_version("v1.2"), None);
+    }
+
+    #[test]
+    fn orders_versions() {
+        let v = |s: &str| parse_version(s).unwrap();
+        assert!(compare_versions(&v("0.10.0"), &v("0.9.9")).is_gt());
+        assert!(compare_versions(&v("1.0.0"), &v("1.0.0-rc.1")).is_gt());
+        assert!(compare_versions(&v("1.0.0"), &v("1.0.0")).is_eq());
+    }
+
+    #[test]
+    fn keeps_only_newer_stable_releases_newest_first() {
+        let list = vec![
+            release("v0.1.0", false, false),
+            release("v0.3.0", false, false),
+            release("v0.2.0", false, false),
+            release("v0.4.0", true, false),
+            release("v0.5.0-beta.1", false, true),
+            release("nightly", false, false),
+        ];
+        let found = newer_releases("0.1.0", list);
+        assert_eq!(found.iter().map(|r| r.version.as_str()).collect::<Vec<_>>(), ["0.3.0", "0.2.0"]);
+        assert_eq!(found[0].name, "v0.3.0");
+    }
+
+    /// Reads a real repository's releases. `cargo test -- --ignored` with network access.
+    #[test]
+    #[ignore]
+    fn reads_github_releases() {
+        let repo = std::env::var("REMOTE_UPDATE_TEST_REPO").unwrap_or_else(|_| "tauri-apps/tauri".into());
+        let list = tauri::async_runtime::block_on(fetch_releases(&repo, None)).expect("GitHub releases");
+        assert!(!newer_releases("0.0.1", list).is_empty());
+    }
+}

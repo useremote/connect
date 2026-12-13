@@ -1,0 +1,9 @@
+{
+  "name": "@remote/ui",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./theme.css": "./theme.css",
+    "./list-motion": "./list-motion.ts"
+  }
+}

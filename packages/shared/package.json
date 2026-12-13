@@ -1,0 +1,8 @@
+{
+  "name": "@remote/shared",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./releases": "./releases.ts"
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "name": "remote",
+  "private": true,
+  "license": "MIT",
+  "workspaces": [
+    "apps/dashboard",
+    "apps/desktop/ui",
+    "packages/*"
+  ],
+  "scripts": {
+    "build": "npm run build -w apps/dashboard -w apps/desktop/ui",
+    "check": "npm run check -w apps/dashboard -w apps/desktop/ui",
+    "dashboard": "npm run dev -w apps/dashboard"
+  }
+}

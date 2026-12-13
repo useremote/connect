@@ -1,0 +1,258 @@
+import { Children, Fragment, createContext, useContext, useEffect, useState, type ReactNode } from "react";
+import { Badge } from "@cloudflare/kumo/components/badge";
+import { Button } from "@cloudflare/kumo/components/button";
+import { Dialog } from "@cloudflare/kumo/components/dialog";
+import { InputGroup } from "@cloudflare/kumo/components/input-group";
+import { LayerCard } from "@cloudflare/kumo/components/layer-card";
+import { Text } from "@cloudflare/kumo/components/text";
+import { Tooltip } from "@cloudflare/kumo/components/tooltip";
+import { CheckIcon, CopyIcon, MagnifyingGlassIcon, StarIcon } from "@phosphor-icons/react";
+import type { DeviceStatus } from "../lib/types";
+
+export function cx(...c: (string | false | null | undefined)[]) {
+  return c.filter(Boolean).join(" ");
+}
+
+const statusLabel: Record<DeviceStatus, string> = { online: "Online", connected: "Connected", offline: "Offline" };
+
+/** A field label with a red asterisk. Pair it with `required` on the input, which tells screen readers. */
+export function req(label: string) {
+  // One span, so Kumo's label spacing doesn't push the asterisk away from the text.
+  return (
+    <span>
+      {label}
+      <span aria-hidden className="ml-0.5 text-kumo-danger">
+        *
+      </span>
+    </span>
+  );
+}
+
+export function StatusBadge({ status }: { status: DeviceStatus }) {
+  const variant = status === "online" ? "success" : status === "connected" ? "warning" : "neutral";
+  return (
+    <Badge appearance="dot" variant={variant}>
+      {statusLabel[status]}
+    </Badge>
+  );
+}
+
+/** Run-on metadata separated by 1×12 px vertical rules, never dots. */
+export function Meta({ children, className }: { children: ReactNode; className?: string }) {
+  const items = Children.toArray(children).filter(Boolean);
+  return (
+    <div className={cx("flex flex-wrap items-center gap-2 text-base text-kumo-subtle", className)}>
+      {items.map((c, i) => (
+        <Fragment key={i}>
+          {i > 0 && <span aria-hidden className="h-3 w-px bg-kumo-line" />}
+          <span>{c}</span>
+        </Fragment>
+      ))}
+    </div>
+  );
+}
+
+export function PageHeader({ title, description, actions, children }: { title: ReactNode; description?: ReactNode; actions?: ReactNode; children?: ReactNode }) {
+  return (
+    <div className="flex items-start justify-between gap-4">
+      <div className="grid min-w-0 gap-1.5">
+        <Text as="h1" variant="heading" size="lg" DANGEROUS_className="text-2xl leading-8">
+          {title}
+        </Text>
+        {description && <Text variant="secondary">{description}</Text>}
+        {children}
+      </div>
+      {actions && <div className="flex shrink-0 items-center gap-2">{actions}</div>}
+    </div>
+  );
+}
+
+export function SectionHeading({ title, description, actions }: { title: string; description?: string; actions?: ReactNode }) {
+  return (
+    <div className="flex items-end justify-between gap-4">
+      <div className="grid gap-0.5">
+        <Text as="h2" variant="heading">
+          {title}
+        </Text>
+        {description && <Text variant="secondary">{description}</Text>}
+      </div>
+      {actions}
+    </div>
+  );
+}
+
+export function SearchInput({ label, value, onChange, className }: { label: string; value: string; onChange: (v: string) => void; className?: string }) {
+  return (
+    <InputGroup className={className}>
+      <InputGroup.Addon>
+        <MagnifyingGlassIcon />
+      </InputGroup.Addon>
+      <InputGroup.Input aria-label={label} placeholder={label} value={value} onChange={(e) => onChange(e.currentTarget.value)} type="search" autoComplete="off" />
+    </InputGroup>
+  );
+}
+
+/** Copy button that swaps to a green check for 1.5 s. */
+export function CopyButton({ text, label = "Copy address" }: { text: string; label?: string }) {
+  const [done, setDone] = useState(false);
+  useEffect(() => {
+    if (!done) return;
+    const t = setTimeout(() => setDone(false), 1500);
+    return () => clearTimeout(t);
+  }, [done]);
+  return (
+    <Tooltip
+      content={done ? "Copied" : label}
+      render={
+        <Button
+          variant="ghost"
+          size="sm"
+          shape="square"
+          aria-label={label}
+          icon={done ? <CheckIcon className="text-kumo-success" /> : <CopyIcon />}
+          onClick={() => {
+            navigator.clipboard?.writeText(text).catch(() => {});
+            setDone(true);
+          }}
+        />
+      }
+    />
+  );
+}
+
+export function PinToggle({ pinned, onToggle, size = "sm", name }: { pinned: boolean; onToggle: () => void; size?: "sm" | "base"; name: string }) {
+  const label = pinned ? `Unpin ${name}` : `Pin ${name} to the sidebar`;
+  return (
+    <Tooltip
+      content={pinned ? "Unpin" : "Pin to sidebar"}
+      render={
+        <Button
+          variant={size === "sm" ? "ghost" : "secondary"}
+          size={size}
+          shape="square"
+          aria-label={label}
+          aria-pressed={pinned}
+          onClick={onToggle}
+          icon={<StarIcon weight={pinned ? "fill" : "regular"} className={pinned ? "text-kumo-star" : undefined} />}
+        />
+      }
+    />
+  );
+}
+
+/** A card list. Rows added to or removed from it animate (packages/ui/list-motion.ts). */
+export function Card({ children, className }: { children: ReactNode; className?: string }) {
+  return (
+    <LayerCard data-motion-list="" className={cx("overflow-visible p-0", className)}>
+      {children}
+    </LayerCard>
+  );
+}
+
+/** Row inside a card list with hairline dividers. */
+export function Row({ children, className }: { children: ReactNode; className?: string }) {
+  return <div className={cx("flex min-h-12 items-center gap-4 border-t border-kumo-hairline px-4 py-2.5 first:border-t-0", className)}>{children}</div>;
+}
+
+export function Avatar({ initials }: { initials: string }) {
+  return (
+    <span aria-hidden className="inline-flex size-6 shrink-0 items-center justify-center rounded-full bg-kumo-tint text-xs font-medium text-kumo-default">
+      {initials}
+    </span>
+  );
+}
+
+// ---------- confirm dialog ----------
+
+export function ConfirmDialog({
+  open,
+  onOpenChange,
+  title,
+  description,
+  confirm,
+  tone = "destructive",
+  onConfirm,
+}: {
+  open: boolean;
+  onOpenChange: (o: boolean) => void;
+  title: string;
+  description: ReactNode;
+  confirm: string;
+  tone?: "destructive" | "primary";
+  onConfirm: () => void;
+}) {
+  return (
+    <Dialog.Root open={open} onOpenChange={onOpenChange}>
+      <Dialog size="base" className="grid gap-6 p-8">
+        <div className="grid gap-1.5">
+          <Dialog.Title className="text-lg font-semibold">{title}</Dialog.Title>
+          <Dialog.Description className="text-base text-kumo-subtle">{description}</Dialog.Description>
+        </div>
+        <div className="flex justify-end gap-2">
+          <Button onClick={() => onOpenChange(false)}>Cancel</Button>
+          <Button
+            variant={tone}
+            onClick={() => {
+              onConfirm();
+              onOpenChange(false);
+            }}
+          >
+            {confirm}
+          </Button>
+        </div>
+      </Dialog>
+    </Dialog.Root>
+  );
+}
+
+// ---------- settings search ----------
+// Rows register their label; sections hide when none of their rows match.
+
+const SearchContext = createContext("");
+
+export function SettingsSearchScope({ query, children }: { query: string; children: ReactNode }) {
+  return <SearchContext.Provider value={query.trim().toLowerCase()}>{children}</SearchContext.Provider>;
+}
+
+export function useSettingsMatch(...labels: (string | undefined)[]) {
+  const q = useContext(SearchContext);
+  return !q || labels.some((l) => l?.toLowerCase().includes(q));
+}
+
+export function SettingsSection({ title, labels, children }: { title: string; labels: string[]; children: ReactNode }) {
+  const q = useContext(SearchContext);
+  const sectionMatch = !q || title.toLowerCase().includes(q);
+  const anyRow = labels.some((l) => l.toLowerCase().includes(q));
+  if (!sectionMatch && !anyRow) return null;
+  return (
+    <section className="grid grid-cols-[minmax(0,1fr)] gap-2.5">
+      <Text as="h2" variant="heading">
+        {title}
+      </Text>
+      <SearchContext.Provider value={sectionMatch ? "" : q}>
+        <Card>{children}</Card>
+      </SearchContext.Provider>
+    </section>
+  );
+}
+
+export function SettingRow({ label, help, children }: { label: string; help?: string; children: ReactNode }) {
+  if (!useSettingsMatch(label, help)) return null;
+  return (
+    <Row className="min-h-12 justify-between">
+      <div className="grid min-w-0 gap-0.5">
+        <span className="text-base text-kumo-default">{label}</span>
+        {help && <span className="text-sm text-kumo-subtle">{help}</span>}
+      </div>
+      <div className="flex shrink-0 items-center gap-2">{children}</div>
+    </Row>
+  );
+}
+
+export function NoMatches({ query }: { query: string }) {
+  return (
+    <div className="rounded-lg border border-dashed border-kumo-line px-6 py-10 text-center text-base text-kumo-subtle">
+      No settings match “{query}”.
+    </div>
+  );
+}
