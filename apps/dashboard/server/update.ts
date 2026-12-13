@@ -1,8 +1,8 @@
 // Update check: compares this dashboard's version with the releases on GitHub.
 //   GET  /api/update          the releases newer than this version, newest first (empty when up to date)
 //   POST /api/update/install  installs the newest release (not available yet, and says so)
-// The page asks every 30 minutes; GitHub is asked at most that often, and failures are retried
-// after 5 minutes. A failed check reports no releases and says why, such as a private repository.
+// Cache successful checks for 30 minutes and failures for 5 minutes. The next request
+// after expiry checks GitHub again. A failed check reports no releases and explains why.
 import { config } from "./config.ts";
 import { HttpError, send, type Routes } from "./http.ts";
 import { checkFailure, newerReleases, type GitHubRelease, type ReleaseCheck } from "@remote/shared/releases";

@@ -10,11 +10,11 @@ This describes what the code does today. It is not an audit.
 - **Headers.** The server sets `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY` and a CSP with `script-src 'self'`, `style-src 'self'`, `connect-src 'self'`, `object-src 'none'` and `frame-ancestors 'none'`. The built page repeats the policy in a meta tag. There are no inline scripts or styles.
 - **Listening address.** The server listens on `127.0.0.1` unless `REMOTE_HOST` says otherwise. Put a TLS-terminating proxy in front of it. `REMOTE_ORIGIN` must be https except on localhost.
 - **Sign-in methods.** Passkeys and security keys use WebAuthn with user verification required. Passwords are at least 12 characters and hashed with scrypt. After 10 wrong passwords in 15 minutes, password sign-in pauses for the rest of that window, and a password change signs out other browsers. An authenticator app (TOTP, six digits) is asked for after the password when enabled, and codes cannot be reused. Single sign-on uses OpenID Connect authorization code flow with PKCE, state and nonce.
-- **Storage.** All account data is in one JSON file written with mode 600. Passwords and session tokens are stored as hashes. The authenticator secret and the single sign-on client secret are stored as they are, so protect the file and its backups.
+- **Storage.** The server writes account data to one JSON file with mode `0600` on POSIX systems. On Windows, use filesystem permissions to restrict access to the file and its backups. Passwords and session tokens are hashed. The authenticator secret and the single sign-on client secret are stored in plain text.
 
 ## Account recovery
 
-There is one owner account. While none exists, the sign-in page offers to create it, and the first visitor who reaches the page becomes the owner. Restrict who can reach a new deployment until the account exists. Afterwards a second account is refused.
+The dashboard supports one owner account. While none exists, the sign-in page offers setup. The first person to successfully complete setup becomes the owner. Restrict who can reach a new deployment until setup is complete.
 
 If you are locked out, run this on the server:
 

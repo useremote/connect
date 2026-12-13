@@ -36,11 +36,8 @@ jobs:
           owner: useremote
           repositories: remote-engine
       - name: Fetch both histories
-        env:
-          TOKEN: ${{ steps.app.outputs.token }}
         run: |
           git init -q engine && cd engine
-          git config credential.helper '!f() { echo username=x-access-token; echo "password=$TOKEN"; }; f'
           git remote add origin "https://github.com/$ENGINE.git"
           git remote add upstream "https://github.com/$UPSTREAM.git"
           git fetch -q --filter=blob:none origin main
@@ -48,6 +45,8 @@ jobs:
       - name: Push upstream commits to the sync branch
         id: push
         working-directory: engine
+        env:
+          APP_TOKEN: ${{ steps.app.outputs.token }}
         run: |
           ahead=$(git rev-list --count origin/main..upstream/main)
           if [ "$ahead" = 0 ]; then
@@ -56,7 +55,9 @@ jobs:
             exit 0
           fi
           # Fast-forward only. A rewritten upstream history fails here instead of being overwritten.
-          git push origin "upstream/main:refs/heads/$BRANCH"
+          git -c credential.helper= \
+            -c credential.helper='!f() { echo username=x-access-token; echo "password=$APP_TOKEN"; }; f' \
+            push origin "upstream/main:refs/heads/$BRANCH"
           echo "changed=true" >> "$GITHUB_OUTPUT"
           echo "ahead=$ahead" >> "$GITHUB_OUTPUT"
           if git merge-tree --write-tree --name-only origin/main upstream/main > conflicts.txt; then
@@ -76,7 +77,7 @@ jobs:
             echo "Brings $AHEAD upstream commit(s) from $UPSTREAM into main."
             echo
             if [ "$CONFLICTS" = true ]; then
-              echo "**This update conflicts with main.** Merge main into \`$BRANCH\` locally, resolve the conflicts, and push. The workflow does not resolve them."
+              echo "**This update conflicts with main.** Create a separate branch from \`$BRANCH\`, merge main into it, resolve the conflicts, and open a pull request from that branch. Keep \`$BRANCH\` as a copy of upstream main for future syncs."
               echo
               echo "Conflicting files:"
               echo '```'

@@ -13,14 +13,15 @@
 
 The apps share code only through the two packages. Add code to a package when both apps use it.
 
-## Data flow today
+## Data flow behind a TLS-terminating proxy
 
 ```text
-Browser ---- HTTPS ----> Dashboard server (Node)
-  page (Preact)            /api/auth/*   sign-in, owner account, passkeys
-                           /api/update   GitHub release check
-                           /           built page
-                           state: .data/auth.json
+Browser (Preact) ---- HTTPS ----> Reverse proxy ---- HTTP ----> Dashboard server (Node)
+                                                              /api/auth/*  sign-in and owner setup
+                                                              /api/passkeys/*  passkey management
+                                                              /api/update  GitHub release check
+                                                              /           built page
+                                                              state: .data/auth.json
 
 Host app window ---- Tauri IPC ----> Rust commands
                                      status, start, stop, pair, edit_device,

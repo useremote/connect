@@ -2,7 +2,7 @@
 
 ## Relationship to Moonlight Web
 
-The engine is [Moonlight Web](https://github.com/linckosz/moonlight-web) by Bruno Martin (linckosz), a Qt and C++ program that streams the PC it is installed on to a browser over WebRTC. It is GPL-3.0. Remote uses it as the streaming layer.
+The engine is [Moonlight Web](https://github.com/linckosz/moonlight-web) by Bruno Martin (linckosz), a GPL-3.0 streaming server written in Qt and C++. It streams to browsers over WebRTC or WebSockets.
 
 [useremote/remote-engine](https://github.com/useremote/remote-engine) is a public fork of it. It is currently unmodified. Remote's customizations to the engine will live on its `main` branch.
 
@@ -38,7 +38,7 @@ Neither workflow merges anything.
 
 `update-engine.yml` compares the pinned commit with `remote-engine` `main`. If they differ, it commits the new pointer to `automation/engine-update` and opens or updates a pull request that lists the old and new commits.
 
-Pull requests opened with `GITHUB_TOKEN` do not trigger CI, so both workflows authenticate as a GitHub App.
+The upstream sync uses a GitHub App to write to `remote-engine` from `remote`. The pin update also uses a GitHub App so its pull request can run CI without separate workflow approval. GitHub requires approval for certain [pull request workflow runs triggered with `GITHUB_TOKEN`](https://docs.github.com/en/actions/concepts/security/github_token#when-github_token-triggers-workflow-runs).
 
 ### Credentials setup
 
@@ -53,7 +53,7 @@ Set the variables and secrets in `useremote/remote`. One App can serve both: ins
 
 ### Updating the engine
 
-1. Review the `upstream-sync` pull request in `remote-engine`. Merge it with a merge commit, not squash or rebase, so upstream history stays intact. Resolve conflicts by hand.
+1. Review the `upstream-sync` pull request in `remote-engine`. Use a merge commit to preserve upstream history. If it conflicts, create a separate branch from `upstream-sync`, merge `main` into it, resolve the conflicts, and open a replacement pull request into `main`. Close the original pull request after the replacement merges if it is still open. Keep `upstream-sync` as a copy of upstream `main` so later runs can fast-forward it.
 2. The `update-engine` pull request then appears in this repository. Wait for CI, including the engine pin check, and merge it.
 
 Manual alternative:
@@ -68,7 +68,7 @@ The pin check in `ci.yml` fails when the pinned commit is not in the history of 
 
 ## Licensing
 
-The original Remote code is MIT licensed, see [LICENSE](../LICENSE). The engine is GPL-3.0 and stays in its own repository with its license. `deploy/moonlight-web-loopback.patch` is a one-line change to engine source that binds listeners to loopback. It is derived from the engine and is GPL-3.0, not MIT. The engine's `COPYRIGHT` file asks anyone who forks or redistributes it to keep the notice and credit the original author.
+Original Remote code is MIT licensed. The engine and the patch that binds its HTTP and HTTPS listeners to loopback are GPL-3.0. See [LICENSE](../LICENSE). The engine's `COPYRIGHT` file asks anyone who forks or redistributes it to keep the notice and credit the original author.
 
 Open question, to settle with legal review before any public distribution: shipping the engine in one installer with the host app, and having the dashboard embed the engine's stream UI, might create a combined work under the GPL, or the pieces might be separate programs that communicate over HTTP. Separate repositories and submodules do not decide this. This document makes no conclusion.
 

@@ -7,7 +7,7 @@ Remote is a self-hosted remote desktop product: a desktop host app, a web dashbo
 - `apps/dashboard` is the web dashboard: Preact UI in `src/`, Node server in `server/`.
 - `apps/desktop` is the Tauri host app: Rust in `src/`, its window UI in `ui/`.
 - `packages/ui` holds the shared theme and list motion. `packages/shared` holds shared non-UI logic (release checks). Add to a package only when both apps use the code.
-- `engine/` is a Git submodule of `useremote/remote-engine`, pinned to one commit. Do not edit files inside it and do not apply `deploy/moonlight-web-loopback.patch` unless the task is an engine task. The engine is GPL-3.0; the rest of the repository is MIT.
+- `engine/` is a Git submodule of `useremote/remote-engine`, pinned to one commit. Do not edit files inside it or apply `deploy/moonlight-web-loopback.patch` outside an engine task. The engine and the loopback patch are GPL-3.0. Original Remote code is MIT, and third-party code keeps its own license.
 - The only engine seam today is the `Backend` interface in `apps/dashboard/src/lib/backend.ts`. There is no `engine-client` package yet; create it when real engine communication code exists.
 - Deployment examples live in `deploy/`. Never commit settings, credentials, `.data/` or tunnel configuration.
 

@@ -9,12 +9,12 @@ Read from the environment in `apps/dashboard/server/config.ts`.
 | `REMOTE_ORIGIN` | `http://localhost:5173` | Address people open in the browser. Passkeys are bound to its hostname, so set it before creating one. Must be https except for `localhost` |
 | `REMOTE_PORT` | `PORT`, then the origin's port, then `5173` | Port to listen on |
 | `REMOTE_HOST` | `127.0.0.1` | Interface to listen on |
-| `REMOTE_AUTH_FILE` | `apps/dashboard/.data/auth.json` | Account, sign-in methods and sessions. Written with mode 600 and git-ignored |
+| `REMOTE_AUTH_FILE` | `apps/dashboard/.data/auth.json` | Stores the account, sign-in methods and sessions. The default path is git-ignored. See [file permissions](security.md#dashboard-server) |
 | `REMOTE_SESSION_HOURS` | `24` | Lifetime of a sign-in |
 | `REMOTE_UPDATE_REPO` | `useremote/remote` | GitHub repository whose releases the update check reads |
 | `REMOTE_UPDATE_TOKEN` | `GITHUB_TOKEN`, then none | Token that can read that repository's releases |
 
-The update check asks GitHub at most every 30 minutes, and retries a failed check after 5 minutes. It compares the `version` in `apps/dashboard/package.json` with published, stable releases. The repository is private, so without a token that can read it the check finds no releases and the page shows a warning that says why. Setting `REMOTE_UPDATE_REPO` to a repository with releases changes that. Installing from the dashboard is not implemented: `POST /api/update/install` answers 501.
+The dashboard server caches successful checks for 30 minutes and failed checks for 5 minutes. The next request after the cache expires checks GitHub again. It compares the `version` in `apps/dashboard/package.json` with published, stable releases. For a private repository, the check needs a token with read access. Without one, the dashboard displays an update warning. Set `REMOTE_UPDATE_REPO` to check another repository. `POST /api/update/install` returns 501.
 
 Serve a built dashboard behind a reverse proxy with `REMOTE_ORIGIN` set to the public address. The proxy must keep `/api` on the same origin as the pages. If it adds its own content security policy, that policy must still allow `script-src 'self'`, `style-src 'self'` and `connect-src 'self'`.
 

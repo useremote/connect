@@ -55,7 +55,7 @@ npm run build
 
 If you cloned without submodules, run `git submodule update --init --recursive`. Neither app needs the engine to build today.
 
-Start the dashboard on `http://localhost:5173` with `npm run dashboard`. The first visit creates the owner account. The host app needs Windows and the Rust toolchain, see [docs/development.md](docs/development.md).
+Start the dashboard on `http://localhost:5173` with `npm run dashboard`. Open `/sign-in` and complete setup to create the owner account. The host app needs Windows and the Rust toolchain. See [docs/development.md](docs/development.md).
 
 ## Development
 
@@ -77,7 +77,7 @@ The engine is the submodule `engine/`, pinned to one commit of [useremote/remote
 
 ## Security
 
-The dashboard requires its own sign-in on every API route, binds to loopback by default and sets a strict content security policy. The host app has no network permissions beyond the update check. Details and known limitations are in [docs/security.md](docs/security.md).
+The dashboard binds to loopback by default and sets a strict content security policy. Session checks protect the API outside the public authentication routes. The host app checks GitHub for updates. Details and known limitations are in [docs/security.md](docs/security.md).
 
 ## Documentation
 
