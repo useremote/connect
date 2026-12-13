@@ -133,6 +133,7 @@ const auth: AuthPart = {
 
   async signOut() {
     await call<void>("POST", "/api/auth/logout", {});
+    stopRefresh();
     hydrate({ passkeys: [], devices: [], users: [], sessions: [], streamStats: {} });
   },
 
@@ -194,6 +195,17 @@ const auth: AuthPart = {
 
 export async function dashboard() {
   hydrate(await call<Partial<ServerData>>("GET", "/api/dashboard"));
+  refresh ??= setInterval(() => {
+    if (document.visibilityState !== "visible") return;
+    call<Partial<ServerData>>("GET", "/api/dashboard").then(({ devices, sessions }) => hydrate({ ...(devices && { devices }), ...(sessions && { sessions }) }), () => {});
+  }, 5000);
+}
+
+/** Hosts connect and drop on their own, so device status refreshes while the page is visible. */
+let refresh: ReturnType<typeof setInterval> | undefined;
+function stopRefresh() {
+  clearInterval(refresh);
+  refresh = undefined;
 }
 
 async function change(method: string, path: string, body?: unknown) {
@@ -202,8 +214,7 @@ async function change(method: string, path: string, body?: unknown) {
 }
 
 const devices = {
-  addDevice: (name, pairingCode) => change("POST", "/api/devices", { name, pairingCode }),
-  hostConnection: () => call("GET", "/api/host-connection"),
+  addDevice: pairingCode => change("POST", "/api/devices", { pairingCode }),
   removeDevice: id => change("DELETE", "/api/devices/" + id),
   editDevice: (id, name, type) => change("PATCH", "/api/devices/" + id, { name, type }),
   saveDeviceSettings: (id, settings, name) => change("PATCH", "/api/devices/" + id, { settings, name }),

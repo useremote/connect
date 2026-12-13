@@ -7,8 +7,6 @@ import { InputGroup } from "@cloudflare/kumo/components/input-group";
 import { Select } from "@cloudflare/kumo/components/select";
 import {
   ArrowClockwiseIcon,
-  CheckIcon,
-  CopyIcon,
   DotsThreeVerticalIcon,
   FolderIcon,
   MoonIcon,
@@ -21,7 +19,6 @@ import {
 import type { Access, Device, DeviceType } from "../lib/types";
 import { navigate } from "../lib/router";
 import { actions, closeDialog, deviceById, openDialog, useStore } from "../lib/store";
-import { backend } from "../lib/backend";
 import { deviceIcons } from "../lib/icons";
 import { ConfirmDialog, CopyButton, cx, req } from "./common";
 
@@ -226,75 +223,37 @@ function EditDeviceDialog() {
 
 // ---------- add device, invite, revoke, disconnect ----------
 
-/** A read-only value with a copy button inside the field. */
-function CopyField({ label, value, secret = false }: { label: string; value: string; secret?: boolean }) {
-  const [copied, setCopied] = useState(false);
-  useLayoutEffect(() => {
-    if (!copied) return;
-    const t = setTimeout(() => setCopied(false), 1500);
-    return () => clearTimeout(t);
-  }, [copied]);
-  const name = "Copy " + label.toLowerCase();
-  return (
-    <InputGroup label={label}>
-      <InputGroup.Input type={secret ? "password" : "text"} value={value} readOnly placeholder="Loading" />
-      <InputGroup.Addon align="end">
-        <InputGroup.Button
-          icon={copied ? <CheckIcon className="text-kumo-success" /> : <CopyIcon />}
-          aria-label={name}
-          tooltip={copied ? "Copied" : name}
-          disabled={!value}
-          onClick={() => navigator.clipboard?.writeText(value).then(() => setCopied(true), () => {})}
-        />
-      </InputGroup.Addon>
-    </InputGroup>
-  );
-}
-
 function AddDeviceDialog() {
   const d = useDialog("add-device");
-  const [name, setName] = useState("");
   const [code, setCode] = useState("");
   const [busy, setBusy] = useState(false);
-  const [host, setHost] = useState<{ address: string; key: string } | null>(null);
-  const [hostError, setHostError] = useState("");
   useLayoutEffect(() => {
-    if (d.open) {
-      setName("");
-      setCode("");
-      setHostError("");
-      backend.hostConnection().then(setHost, () => setHostError("Couldn't load the host key. Close this dialog and try again."));
-    }
+    if (d.open) setCode("");
   }, [d.open]);
   return (
     <Dialog.Root open={d.open} onOpenChange={d.onOpenChange}>
       <Dialog size="lg" className="grid gap-6 p-8">
-        <DialogHeader title="Add device" description="In the Remote app on the computer, select Dashboard and paste this address and host key. Then select Start and Pair, and enter the code it shows here." />
-        <div className="grid gap-3">
-          <CopyField label="Dashboard address" value={host?.address ?? ""} />
-          <CopyField label="Host key" value={host?.key ?? ""} secret />
-          {hostError && <p role="alert" className="text-base text-kumo-danger">{hostError}</p>}
-        </div>
+        <DialogHeader title="Add device" description="Select Pair in the Remote app on the computer, then enter its code." />
         <form
           id="add-device"
           className="grid gap-4"
           onSubmit={async (e) => {
             e.preventDefault();
             setBusy(true);
-            const ok = await actions.addDevice(name.trim(), code.trim());
+            const ok = await actions.addDevice(code.trim());
             setBusy(false);
             if (ok) closeDialog();
           }}
         >
-          <Input label={req("Device name")} placeholder="Living room PC" value={name} onChange={(e) => setName(e.currentTarget.value)} required />
           <Input
             label={req("Pairing code")}
-            placeholder="000-000"
+            placeholder="XXXXX-XXXXX"
             value={code}
-            onChange={(e) => setCode(e.currentTarget.value)}
-            description="Codes expire 10 minutes after they appear."
-            inputMode="numeric"
-            pattern="[0-9]{3}-?[0-9]{3}"
+            onChange={(e) => setCode(e.currentTarget.value.toUpperCase())}
+            autoComplete="off"
+            autoCapitalize="characters"
+            spellCheck={false}
+            maxLength={13}
             required
           />
         </form>

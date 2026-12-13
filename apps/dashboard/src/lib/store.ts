@@ -132,9 +132,27 @@ export function setState(patch: Partial<State> | ((s: State) => Partial<State>))
 }
 
 /** Load real data. Pass any subset; omitted keys keep their current value. Pins from this browser are applied to devices. */
+/** The old value when the new one is equal, so forms keyed on it keep their edits across a refresh. */
+function same<T>(old: T | undefined, next: T): T {
+  return old !== undefined && JSON.stringify(old) === JSON.stringify(next) ? old : next;
+}
+
 export function hydrate(data: Partial<ServerData>) {
-  if (data.devices) data = { ...data, devices: data.devices.map((d) => ({ ...d, pinned: d.pinned || pins.has(d.id), settings: normalizeSettings(defaultDeviceSettings, d.settings) })) };
-  if (data.server) data = { ...data, server: normalizeSettings(defaultServerSettings, data.server), sessionDefaults: normalizeSettings(defaultSessionSettings, data.server) };
+  if (data.devices)
+    data = {
+      ...data,
+      devices: data.devices.map((d) => {
+        const old = state.devices.find((o) => o.id === d.id);
+        const next = { ...d, pinned: d.pinned || pins.has(d.id), settings: same(old?.settings, normalizeSettings(defaultDeviceSettings, d.settings)) };
+        return same(old, next);
+      }),
+    };
+  if (data.server)
+    data = {
+      ...data,
+      server: same(state.server, normalizeSettings(defaultServerSettings, data.server)),
+      sessionDefaults: same(state.sessionDefaults, normalizeSettings(defaultSessionSettings, data.server)),
+    };
   setState(data);
 }
 
@@ -300,7 +318,7 @@ export const actions = {
     updateDevice(id, { pinned: !d.pinned });
   },
 
-  addDevice: (name: string, code: string) => run(() => backend.addDevice(name, code), "Couldn't pair the device", "Device paired"),
+  addDevice: (code: string) => run(() => backend.addDevice(code), "Couldn't pair the device", "Device paired"),
 
   async editDevice(id: string, name: string, type: DeviceType) {
     const d = deviceById(id);

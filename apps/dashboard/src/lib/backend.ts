@@ -18,9 +18,8 @@ export interface InviteRequest {
 
 export interface Backend {
   // devices
-  addDevice(name: string, pairingCode: string): Promise<void>;
-  /** Owner only: what the host app needs to reach this dashboard. */
-  hostConnection(): Promise<{ address: string; key: string }>;
+  /** Pairs the computer showing this code. Its name and icon come from the Remote app. */
+  addDevice(pairingCode: string): Promise<void>;
   editDevice(id: string, name: string, type: DeviceType): Promise<void>;
   saveDeviceSettings(id: string, settings: DeviceSettings, name: string): Promise<void>;
   removeDevice(id: string): Promise<void>;
