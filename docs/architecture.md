@@ -20,18 +20,23 @@ Browser (Preact) ---- HTTPS ----> Reverse proxy ---- HTTP ----> Dashboard server
                                                               /api/auth/*  sign-in and owner setup
                                                               /api/passkeys/*  passkey management
                                                               /api/update  GitHub release check
+                                                              /api/devices, /api/invitations
+                                                              /api/stream/:id  viewer WebSocket
                                                               /           built page
                                                               state: .data/auth.json
 
 Host app window ---- Tauri IPC ----> Rust commands
-                                     status, start, stop, pair, edit_device,
+                                     status, start, stop, pair, edit_device, set_dashboard,
                                      check_update, install_update, open_release
-                                     state: device.json in the app config folder
+                                     state: device.json, connection.json, Credential Manager
+
+Host app ---- WSS ----> Dashboard server  /api/enroll (pairing), /api/host (device credential)
+Host app ---- pipes ----> remote-engine.exe  capture, encode, input
 
 Dashboard server, Host app ---- HTTPS ----> api.github.com (release check)
 ```
 
-The dashboard and the host app do not talk to each other. Pairing in the host app returns an error, and the dashboard's device, session and stream screens show empty states.
+The host app connects out to the dashboard over WebSocket: `/api/enroll` while pairing, then `/api/host` with its device credential. The dashboard relays frames from the host to the viewer's browser and checked input back. See [pairing](security.md#pairing-and-device-credentials).
 
 ## Trust boundaries
 

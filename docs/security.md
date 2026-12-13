@@ -28,7 +28,17 @@ It removes the owner, every sign-in method and every session. The next visitor c
 
 ## Host app
 
-The window runs under a CSP that allows only its own files and Tauri IPC (`connect-src ipc: http://ipc.localhost`). It blocks form submission, plugins and inline scripts. Its capability file grants the main window event access and the minimize, maximize, close, drag and maximized-state window commands, and nothing else. The Rust side makes one outbound request, the GitHub release check, and opens a release page only if its URL came from the last check.
+The window runs under a CSP that allows only its own files and Tauri IPC (`connect-src ipc: http://ipc.localhost`). It blocks form submission, plugins and inline scripts. Its capability file grants the main window event access and the minimize, maximize, close, drag and maximized-state window commands, and nothing else. The Rust side connects to the dashboard it is set up with and to GitHub for the release check, and opens a release page only if its URL came from the last check.
+
+## Pairing and device credentials
+
+- **Code.** Pair in the host app opens `/api/enroll` and the dashboard returns a 10-character code (Crockford base32, about 50 bits) that is valid for 10 minutes. The dashboard keeps only its SHA-256 hash. A new code, Stop or expiry ends the previous one.
+- **Redemption.** The owner enters the code in Add device. It works once. The dashboard creates the device with a random id and a 256-bit credential, sends both to the waiting app over the same socket and keeps only the credential's hash. There is no shared host key.
+- **Storage.** The host app keeps the credential in Windows Credential Manager, encrypted for the signed-in Windows user. It sends it with its device id as a bearer token to `/api/host`. Requests from browsers, which carry an `Origin` header, are refused there. A new connection for the same device replaces the old one.
+- **Removal.** Removing a device closes its host connection and its stream at once, the host app deletes its credential, and the old credential is refused from then on. The host app forgets its credential only on that close or on a 401 marked `X-Remote-Credential: revoked`, which the dashboard sends only once it has an owner. Any other refusal, such as from a proxy, is retried.
+- **Discovery.** The host app never connects to a dashboard it found by itself until the person confirms the address. Plain http is allowed only for `127.0.0.1`, and `localhost` is pinned to it. The host app always shows when someone is streaming, whatever the dashboard asks.
+- **Limits.** In any 10 minutes: 10 wrong codes per sign-in session, 30 per client address and 20 codes issued per address. At most 5 pairings wait per address and 500 in total. Behind a proxy, set `REMOTE_TRUST_PROXY=1` so these apply to the client address.
+- **Streams.** Every input line is checked against the viewer's access level before it reaches the host. View Only sends none, and Ctrl+Alt+Del needs Full Access. Revoking access, an expired grant or sign-in, or removing the device ends the stream right after the change, and within 250 ms when the change comes from outside the server.
 
 ## Deployment gateway
 
@@ -36,7 +46,8 @@ The window runs under a CSP that allows only its own files and Tauri IPC (`conne
 
 ## Known limitations
 
-- Engine integration is not implemented, so the dashboard has no access control over streams yet. Roles, guest links and invitations exist in the interface only.
+- Guest links and access without an account are disabled. An invited person signs in with the invited email address.
+- Pairing limits and failed attempts are kept in server memory, so they reset when the dashboard restarts.
 - The update checks read GitHub releases of `useremote/remote`, which is private. They find no releases unless `REMOTE_UPDATE_TOKEN` can read the repository or `REMOTE_UPDATE_REPO` points elsewhere. Neither app installs updates.
 - The dashboard supports one owner account.
 - Failed password attempts are counted across all clients in server memory, so they reset on restart and a flood of failures pauses password sign-in for everyone.

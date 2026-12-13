@@ -23,11 +23,12 @@ The host app and the dashboard exist and run on their own. They are not connecte
 | --- | --- |
 | Dashboard sign-in (passkey, password, authenticator app, OpenID Connect) | Implemented |
 | Dashboard update check against GitHub releases | Implemented, install is not |
-| Dashboard devices, sessions, streaming, users, guest links, backups | Interface and screens only. Every action reports that no backend is connected |
+| Dashboard devices, streaming, invitations and access levels | Implemented |
+| Guest links | Disabled |
 | Host app window, device name and icon, update check | Implemented |
-| Host app service control and pairing | Not implemented. Start and Stop only switch state, Pair returns an error |
-| Streaming engine integration | Not implemented. No code in this repository talks to the engine |
-| Release builds | Manual workflow that builds the host app only |
+| Host app connection, pairing by code and automatic reconnection | Implemented |
+| Streaming engine integration | Implemented, Windows only (`remote-engine.exe` from the submodule) |
+| Release builds | Manual workflow that builds the Windows installer with the engine |
 
 ## Repository layout
 
