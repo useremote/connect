@@ -35,6 +35,8 @@ Select Dashboard in the app and paste the address and host key from Add device i
 
 The check runs every 30 minutes against the `version` in `apps/desktop/tauri.conf.json`. The same private-repository behavior applies as in the dashboard. Installing is not implemented: `install_update` returns an error that says so.
 
+The installer from `npm run host -- --installer` puts `Remote.exe` and `remote-engine.exe` in one folder, which is where the app looks for the engine, so `REMOTE_ENGINE` is not needed. The settings below live outside that folder and survive installing, updating and uninstalling. See [development](development.md#windows-installer).
+
 Device name and icon are saved to `device.json` in the app config folder, `%APPDATA%\dev.remote.host\` on Windows. Restore puts the Windows computer name back. The device credential that binds a pairing is `host.key` in the same folder. Deleting it makes the computer a new, unpaired device.
 
 ## Deployment files

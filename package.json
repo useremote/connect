@@ -12,5 +12,8 @@
     "check": "npm run check -w apps/dashboard -w apps/desktop/ui",
     "dashboard": "npm run dev -w apps/dashboard",
     "host": "node apps/desktop/build-host.mjs"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "2.13.1"
   }
 }

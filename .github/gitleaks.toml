@@ -1,0 +1,10 @@
+# Used by .github/workflows/security.yml. Extends the default gitleaks rules.
+title = "remote gitleaks config"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Settings table: field names such as `key: \"hdr_enabled\"` match the generic key rule"
+targetRules = ["generic-api-key"]
+paths = ['''apps/dashboard/src/lib/settings\.ts''']

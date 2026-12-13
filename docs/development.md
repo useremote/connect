@@ -23,6 +23,7 @@ Run from the repository root unless noted.
 | Command | What it does |
 | --- | --- |
 | `npm ci` | Installs the workspaces `apps/dashboard`, `apps/desktop/ui` and `packages/*` |
+| `npm run host -- --installer` | Builds the per-user Windows installer, see [Windows installer](#windows-installer) |
 | `npm run check` | `tsc` for the dashboard page, the dashboard server and the desktop UI |
 | `npm run build` | Builds the dashboard into `apps/dashboard/dist` and the desktop UI into `apps/desktop/ui/dist` |
 | `npm run dashboard` | Runs `node build.mjs --serve`: rebuilds on change and serves the page and API on `http://localhost:5173` |
@@ -41,6 +42,29 @@ To build a host you can run, use `npm run host` from the repository root. It ini
 
 Rebuild `ui/` whenever the window contents change. A plain `cargo build` produces a debug binary at `target/debug/remote-host.exe`.
 
+### Windows installer
+
+`npm run host -- --installer` builds the engine the same way, writes the pinned engine commit to `apps/desktop/target/installer/ENGINE_COMMIT.txt`, and runs the Tauri CLI (`@tauri-apps/cli`, a root dev dependency) to produce a per-user NSIS installer:
+
+```text
+apps/desktop/target/release/bundle/nsis/Remote_<version>_x64-setup.exe
+```
+
+The version comes from `apps/desktop/tauri.conf.json`. The settings are in `bundle` there. `tauri.installer.conf.json` adds the bundled files, `remote-engine.exe` and `ENGINE_COMMIT.txt`, and is only used by this command, so `cargo check` does not need the engine built. `installer-hooks.nsh` holds the NSIS hooks.
+
+| Fact | Value |
+| --- | --- |
+| Installed program | `Remote.exe` (`mainBinaryName`), with `remote-engine.exe`, `ENGINE_COMMIT.txt` and `uninstall.exe` beside it |
+| Install scope | Current user, no administrator prompt |
+| Default folder | `%LOCALAPPDATA%\Remote`, or the folder of a previous installer-made install, which the installer remembers in `HKCU\Software\Remote\Remote` |
+| Shortcuts | Start Menu `Remote.lnk` always. A Desktop `Remote.lnk` for silent and passive installs, and on the finish page of an interactive one. `/NS` creates none |
+| Silent install | `Remote_<version>_x64-setup.exe /S`. Add `/D=<folder>` last on the command line, with no quotes, to choose the folder |
+| Uninstall | Add or remove programs, or `<folder>\uninstall.exe /S` |
+| Uninstall registry entry | `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Remote` |
+| User settings | `%APPDATA%\dev.remote.host`, never removed. The hooks turn the uninstaller's "delete app data" option off, so `/DELETEAPPDATA` and the check box do nothing |
+
+Installing a newer version over an existing one replaces the program files, the engine and `ENGINE_COMMIT.txt`, and keeps the folder, the settings and the shortcut. A copy made by hand, for example `%LOCALAPPDATA%\Programs\Remote\Remote.exe`, is not tracked by the installer. To replace it, install with `/D=%LOCALAPPDATA%\Programs\Remote`. The installer is unsigned, so Windows SmartScreen may warn on first run.
+
 ## Tests
 
 Run `node --test apps/dashboard/server/auth.test.ts` from the root to check sign-in and account recovery with temporary data and a simulated identity provider.
@@ -49,18 +73,35 @@ Rust unit tests in `apps/desktop/src/main.rs` cover version parsing, ordering an
 
 ## Continuous integration
 
-`.github/workflows/ci.yml` runs on every push to `main` and every pull request.
+The project uses three long-lived branches: `dev` for development, `main` for stable releases and `experimental` for experiments. `remote` and `remote-engine` use the same names. Both repositories run CI on pushes to those branches and on every pull request. Dependabot opens its weekly pull requests against `dev`.
+
+`.github/workflows/ci.yml`:
 
 | Job | Runner | Steps |
 | --- | --- | --- |
 | Dashboard and desktop UI | Ubuntu | `npm ci`, `npm run check`, dashboard authentication tests, `npm run build` |
 | Desktop host | Windows | `npm ci`, desktop UI build, `cargo check --locked`, `cargo test --locked` |
-| Engine submodule | Ubuntu | Recursive checkout, no missing or modified submodule, pinned commit is in the history of `remote-engine` main |
+| Engine submodule | Ubuntu | Recursive checkout, no missing or modified submodule, pinned commit is in the history of `remote-engine` `main`, `dev` or `experimental` |
 
-`.github/workflows/release.yml` is manual. It builds `remote-host.exe` from the pinned source on Windows and uploads it with `SHA256SUMS.txt` and `ENGINE_COMMIT.txt` as a workflow artifact. It attests build provenance only when the repository is public, because attestations are not available for private repositories on the current plan. It does not publish a release and does not build the engine, because the engine is not integrated yet.
+`remote-engine` is public, so the submodule needs no token.
+
+`.github/workflows/release.yml` is manual. It runs `npm run host -- --installer` on Windows Server 2022 with Visual Studio 2022 and CMake, so the engine is built from the pinned submodule and bundled into the installer. It uploads the installer, `SHA256SUMS.txt` and `ENGINE_COMMIT.txt` as the `remote-windows-installer` workflow artifact. It attests build provenance only when the repository is public, because attestations are not available for private repositories on the current plan. It does not publish a release.
 
 The two engine update workflows are described in [engine.md](engine.md#update-pipeline).
 
+### Security scans
+
+All scans use free tools. `remote` is private without GitHub Advanced Security, so CodeQL and GitHub secret scanning are not available there.
+
+| Where | Scan | Notes |
+| --- | --- | --- |
+| `remote`, `security.yml` | `npm audit --omit=dev --audit-level=high` | Fails on high or critical advisories in production dependencies, which are what the dashboard server and the bundled pages run. A second, non-blocking run covers build tools too |
+| `remote`, `security.yml` | `cargo audit` on `apps/desktop/Cargo.lock` | Fails on known vulnerabilities. Warnings such as unmaintained crates are listed only. The binary is downloaded from the RustSec release and checked against a pinned SHA-256 |
+| both, `security.yml` | `gitleaks git` over the full history | The CLI from the gitleaks release, checked against a pinned SHA-256 and the release checksum file. `gitleaks-action` is not used because it needs a license for organizations. Reviewed false positives are allowed in `.github/gitleaks.toml` |
+| `remote-engine`, `security.yml` | CodeQL for `actions` and `c-cpp` | `c-cpp` builds only the headless engine target after initializing the openh264 and opus submodules |
+| both, `dependabot.yml` | Weekly updates | npm and cargo (`remote` only), GitHub Actions and submodules, targeting `dev` |
+
+The scans also run every Monday. To run them locally, use `npm audit`, `cargo audit --file apps/desktop/Cargo.lock` and `gitleaks git --config .github/gitleaks.toml .`.
 ## Conventions
 
 UI follows the Kumo design system with real `@cloudflare/kumo` components. Theme tokens live in `packages/ui/theme.css`. UI copy avoids dot separators, bullets and dashes as text separators. Never commit settings, credentials, `.data/` or tunnel configuration.

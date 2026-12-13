@@ -3,6 +3,7 @@
   "productName": "Remote",
   "version": "0.1.0",
   "identifier": "dev.remote.host",
+  "mainBinaryName": "Remote",
   "build": {
     "frontendDist": "ui/dist"
   },
@@ -26,7 +27,18 @@
     }
   },
   "bundle": {
-    "active": false,
-    "icon": ["icons/icon.ico"]
+    "active": true,
+    "targets": ["nsis"],
+    "icon": ["icons/icon.ico"],
+    "publisher": "Remote",
+    "shortDescription": "Remote host app",
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "displayLanguageSelector": false,
+        "installerIcon": "icons/icon.ico",
+        "installerHooks": "installer-hooks.nsh"
+      }
+    }
   }
 }

@@ -1,14 +1,23 @@
 // Builds the Windows host app with the engine beside it:
 // target/release/remote-host.exe and target/release/remote-engine.exe.
 // Needs Visual Studio Build Tools with C++ and CMake, and rustup. Run `npm run host` from the repo root.
+// `npm run host -- --installer` builds a per-user NSIS installer instead, with the engine and
+// ENGINE_COMMIT.txt bundled: apps/desktop/target/release/bundle/nsis/Remote_<version>_x64-setup.exe.
 import { execFileSync, spawnSync } from "node:child_process";
-import { copyFileSync, existsSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { delimiter, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("../..", import.meta.url));
 const desktop = join(root, "apps", "desktop");
 const engineBuild = join(desktop, "target", "engine");
+const installer = process.argv.includes("--installer");
+for (const arg of process.argv.slice(2)) {
+  if (arg !== "--installer") {
+    console.error("Unknown option " + arg + ". The only option is --installer.");
+    process.exit(1);
+  }
+}
 
 function run(cmd, args, cwd = root) {
   console.log("> " + [cmd, ...args].join(" "));
@@ -53,10 +62,30 @@ if (!existsSync(engine)) {
 }
 
 run("npm", ["run", "build", "-w", "apps/desktop/ui"]);
-run("cargo", ["build", "--release", "--locked"], desktop);
-
-for (const profile of ["release", "debug"]) {
-  const dir = join(desktop, "target", profile);
-  if (existsSync(join(dir, "remote-host.exe"))) copyFileSync(engine, join(dir, "remote-engine.exe"));
+if (installer) {
+  // Tauri bundles the engine and this commit file through tauri.installer.conf.json.
+  const commit = execFileSync("git", ["rev-parse", "HEAD:engine"], { cwd: root, encoding: "utf8" }).trim();
+  mkdirSync(join(desktop, "target", "installer"), { recursive: true });
+  writeFileSync(join(desktop, "target", "installer", "ENGINE_COMMIT.txt"), commit + "\n");
+  const tauri = join(root, "node_modules", "@tauri-apps", "cli", "tauri.js");
+  if (!existsSync(tauri)) {
+    console.error("The Tauri CLI is missing. Run npm ci first.");
+    process.exit(1);
+  }
+  run(process.execPath, [tauri, "build", "--bundles", "nsis", "--config", "tauri.installer.conf.json", "--ci", "--", "--locked"], desktop);
+  const dir = join(desktop, "target", "release", "bundle", "nsis");
+  const setups = readdirSync(dir).filter((f) => f.endsWith("-setup.exe")).map((f) => join(dir, f));
+  setups.sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs);
+  if (setups.length === 0) {
+    console.error("The bundler finished without an installer in " + dir + ".");
+    process.exit(1);
+  }
+  console.log("\nBuilt installer " + setups[0] + " (engine " + commit + ").");
+} else {
+  run("cargo", ["build", "--release", "--locked"], desktop);
+  for (const profile of ["release", "debug"]) {
+    const dir = join(desktop, "target", profile);
+    if (existsSync(join(dir, "remote-host.exe"))) copyFileSync(engine, join(dir, "remote-engine.exe"));
+  }
+  console.log("\nBuilt " + join(desktop, "target", "release", "remote-host.exe") + " with remote-engine.exe beside it.");
 }
-console.log("\nBuilt " + join(desktop, "target", "release", "remote-host.exe") + " with remote-engine.exe beside it.");

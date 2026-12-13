@@ -1,8 +1,10 @@
-# Foundation for source-based releases. Manual only. It builds from the pinned source and uploads
-# the result as a workflow artifact with checksums. It does not publish a GitHub release.
+# Source-based Windows release build. Manual only. It builds the engine and the host app from the
+# pinned source, bundles them into a per-user NSIS installer and uploads the installer with
+# checksums as a workflow artifact. It does not publish a GitHub release.
 #
-# Not yet part of the build: the streaming engine. The engine is not integrated with the app, so
-# this builds the desktop host only. Extend it when the engine build is defined (see docs/engine.md).
+# The build is `npm run host -- --installer`, the same command used locally: it initializes the engine
+# submodule and its openh264 and opus submodules, builds remote-engine.exe with CMake (Visual Studio 2022)
+# and bundles it beside the app with ENGINE_COMMIT.txt.
 name: Release build
 
 on:
@@ -13,7 +15,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: windows-latest
+    runs-on: windows-2022
     permissions:
       contents: read
       id-token: write
@@ -28,27 +30,28 @@ jobs:
           node-version: 26
           cache: npm
       - run: npm ci
-      - run: npm run build -w apps/desktop/ui
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: apps/desktop
-      - run: cargo build --release --locked
-        working-directory: apps/desktop
+      - name: Build the engine and the installer
+        run: npm run host -- --installer
       - name: Collect and checksum
         shell: bash
         run: |
           mkdir out
-          cp apps/desktop/target/release/remote-host.exe out/
-          echo "$(git rev-parse HEAD:engine)" > out/ENGINE_COMMIT.txt
-          (cd out && sha256sum remote-host.exe ENGINE_COMMIT.txt > SHA256SUMS.txt)
+          cp apps/desktop/target/release/bundle/nsis/*-setup.exe out/
+          cp apps/desktop/target/installer/ENGINE_COMMIT.txt out/
+          test "$(tr -d '[:space:]' < out/ENGINE_COMMIT.txt)" = "$(git rev-parse HEAD:engine)"
+          (cd out && sha256sum *-setup.exe ENGINE_COMMIT.txt > SHA256SUMS.txt)
+          cat out/SHA256SUMS.txt
       # Build attestations need a public repository (or GitHub Enterprise Cloud).
       - name: Attest build provenance
         if: github.event.repository.private == false
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: out/remote-host.exe
+          subject-path: out/*-setup.exe
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: remote-host-windows
+          name: remote-windows-installer
           path: out/
           if-no-files-found: error

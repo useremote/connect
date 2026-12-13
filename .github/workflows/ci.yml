@@ -3,7 +3,7 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, dev, experimental]
   workflow_dispatch:
 
 permissions:
@@ -68,14 +68,19 @@ jobs:
             echo "A submodule is missing, modified or conflicted." >&2
             exit 1
           fi
-      - name: Pinned commit is on remote-engine main
+      # remote-engine is public, so no token is needed to fetch the submodule. The API token below only
+      # raises the rate limit for the branch comparisons.
+      - name: Pinned commit is on a remote-engine branch
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           sha=$(git rev-parse HEAD:engine)
-          status=$(gh api "repos/useremote/remote-engine/compare/main...$sha" --jq .status)
-          echo "engine $sha is $status relative to remote-engine main"
-          case "$status" in
-            behind|identical) ;;
-            *) echo "The pinned engine commit is not in the history of remote-engine main." >&2; exit 1 ;;
-          esac
+          for branch in main dev experimental; do
+            status=$(gh api "repos/useremote/remote-engine/compare/$branch...$sha" --jq .status 2>/dev/null || echo missing)
+            echo "engine $sha is $status relative to remote-engine $branch"
+            case "$status" in
+              behind|identical) echo "Pinned engine commit is in the history of remote-engine $branch."; exit 0 ;;
+            esac
+          done
+          echo "The pinned engine commit is not in the history of remote-engine main, dev or experimental." >&2
+          exit 1
