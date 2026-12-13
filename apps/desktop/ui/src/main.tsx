@@ -317,7 +317,7 @@ function EditDeviceDialog({
 }
 
 // ---------- updates ----------
-// The same release log as the dashboard's update dialog (dashboard/src/components/update.tsx).
+// The same release log as the dashboard's update dialog (apps/dashboard/src/components/update.tsx).
 
 const CHECK_EVERY_MS = 30 * 60 * 1000;
 const dateFormat = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", year: "numeric" });
