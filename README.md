@@ -1,17 +1,96 @@
+<img src="docs/assets/logo.svg" width="64" alt="Remote">
+
 # Remote
 
-[remote.mattmir.com](https://remote.mattmir.com/) serves MoonlightWeb at the root through the existing Cloudflare Access application. MoonlightWeb captures the Windows desktop using its built-in native host.
+Remote is a self-hosted remote desktop product. It has a host app that runs on the computer you want to reach, a web dashboard that lists devices and manages access, and a streaming engine based on [Moonlight Web](https://github.com/linckosz/moonlight-web) that carries the desktop to a browser.
 
-## Source build
+The host app and the dashboard exist and run on their own. They are not connected to the streaming engine yet.
 
-The deployment uses [MoonlightWeb v0.5.0](https://github.com/linckosz/moonlight-web/tree/v0.5.0) at commit `9c9f8f9839a7e866ff913edf607801f6d9c045c6`, with its pinned submodules. Build on Windows with Visual Studio 2022 C++ Build Tools, the Windows SDK, CMake, Ninja and Qt 6.11.2 MSVC x64 with Qt WebSockets. See the [upstream build instructions](https://github.com/linckosz/moonlight-web/blob/v0.5.0/CONTRIBUTING.md).
+## Contents
 
-From the upstream checkout, apply [moonlightweb-loopback.patch](moonlightweb-loopback.patch) to bind the origin's web listeners to IPv4 loopback. Set `QTDIR` to the Qt kit, add its `bin` to `PATH`, set `MW_LAN_ONLY=1`, then run `backend\build_msvc.bat`. To stage a portable application, run `cmake --install build --prefix dist --component app` followed by `windeployqt --release dist\MoonlightWeb.exe`. Copy Qt's `plugins\tls\qopensslbackend.dll` into `dist\tls` as in the [upstream release workflow](https://github.com/linckosz/moonlight-web/blob/v0.5.0/.github/workflows/release.yml).
+- [Status](#status)
+- [Repository layout](#repository-layout)
+- [Getting started](#getting-started)
+- [Development](#development)
+- [Streaming engine](#streaming-engine)
+- [Security](#security)
+- [Documentation](#documentation)
+- [License and attribution](#license-and-attribution)
 
-## Gateway
+## Status
 
-Start the compiled application in the signed-in Windows session with the [example settings](moonlightweb-settings.json.example) copied to a private settings file passed via `--config`. Use `https://localhost:8472/admin` for local administration. MoonlightWeb pairs remote browsers with its own access PIN after Cloudflare Access.
+| Area | State |
+| --- | --- |
+| Dashboard sign-in (passkey, password, authenticator app, OpenID Connect) | Implemented |
+| Dashboard update check against GitHub releases | Implemented, install is not |
+| Dashboard devices, sessions, streaming, users, guest links, backups | Interface and screens only. Every action reports that no backend is connected |
+| Host app window, device name and icon, update check | Implemented |
+| Host app service control and pairing | Not implemented. Start and Stop only switch state, Pair returns an error |
+| Streaming engine integration | Not implemented. No code in this repository talks to the engine |
+| Release builds | Manual workflow that builds the host app only |
 
-Run [Caddyfile](Caddyfile) with `GATEWAY_CERT` and `GATEWAY_KEY` set to the existing gateway certificate and key. Set `MOONLIGHT_ORIGIN_CERT` to the MoonlightWeb local certificate at `%APPDATA%\MoonlightWeb\MoonlightWeb\cert\local-cert.pem`. Caddy listens on `127.0.0.1:8470` and verifies MoonlightWeb's HTTPS origin. The Cloudflare Tunnel verifies the gateway certificate and validates Access for the hostname. The stream uses WebSockets through the tunnel.
+## Repository layout
 
-On the deployment PC, the **Remote MoonlightWeb** scheduled task starts the compiled host, gateway and connector at Windows sign-in. Its files are under `%LOCALAPPDATA%\MoonlightWeb Standalone`.
+```text
+apps/dashboard/   Web dashboard: Preact and Kumo UI in src/, Node server in server/
+apps/desktop/     Host app: Tauri 2, Rust in src/, window UI in ui/
+packages/ui/      @remote/ui, shared theme and list motion
+packages/shared/  @remote/shared, release version checks
+engine/           Git submodule of useremote/remote-engine (Moonlight Web fork)
+deploy/           Caddyfile, loopback patch and settings example for the engine
+docs/             Documentation
+.github/workflows CI, release build, engine update automation
+```
+
+## Getting started
+
+The engine has its own nested submodules, so clone recursively:
+
+```sh
+git clone --recurse-submodules https://github.com/useremote/remote.git
+cd remote
+npm ci
+npm run build
+```
+
+If you cloned without submodules, run `git submodule update --init --recursive`. Neither app needs the engine to build today.
+
+Start the dashboard on `http://localhost:5173` with `npm run dashboard`. The first visit creates the owner account. The host app needs Windows and the Rust toolchain, see [docs/development.md](docs/development.md).
+
+## Development
+
+Run these from the repository root with Node 26.
+
+| Command | Purpose |
+| --- | --- |
+| `npm ci` | Install all workspaces |
+| `npm run check` | Type-check the dashboard page and server and the desktop UI |
+| `npm run build` | Build both UIs |
+| `npm run dashboard` | Dashboard dev server with rebuild on change |
+| `npm run start -w apps/dashboard` | Serve a built dashboard |
+
+Host app commands, tests and CI are in [docs/development.md](docs/development.md).
+
+## Streaming engine
+
+The engine is the submodule `engine/`, pinned to one commit of [useremote/remote-engine](https://github.com/useremote/remote-engine), an unmodified fork of Moonlight Web. Integration is the next phase. Submodule usage, the update pipeline and licensing questions are in [docs/engine.md](docs/engine.md).
+
+## Security
+
+The dashboard requires its own sign-in on every API route, binds to loopback by default and sets a strict content security policy. The host app has no network permissions beyond the update check. Details and known limitations are in [docs/security.md](docs/security.md).
+
+## Documentation
+
+- [Architecture](docs/architecture.md)
+- [Development](docs/development.md)
+- [Configuration](docs/configuration.md)
+- [Streaming engine](docs/engine.md)
+- [Security](docs/security.md)
+- [Dashboard](apps/dashboard/README.md)
+- [Host app](apps/desktop/README.md)
+
+## License and attribution
+
+Original Remote code is MIT licensed, see [LICENSE](LICENSE). The engine is GPL-3.0 and stays in its own repository with its own license. `deploy/moonlight-web-loopback.patch` is derived from engine source and is GPL-3.0.
+
+Moonlight Web is written by Bruno Martin, whose copyright notice asks forks and redistributions to keep it and credit the author. Its README describes it as working with Sunshine, Apollo and other Moonlight-protocol hosts. Whether shipping the engine with the apps forms a combined work under the GPL is unresolved, see [docs/engine.md](docs/engine.md#licensing).

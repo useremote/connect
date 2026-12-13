@@ -1,5 +1,5 @@
 {
-  "domain": "remote.mattmir.com",
+  "domain": "remote.example.com",
   "http_port": 8471,
   "https_port": 8472,
   "native_host_enabled": true,

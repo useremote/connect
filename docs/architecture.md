@@ -1,0 +1,49 @@
+# Architecture
+
+## Components
+
+| Component | Path | Runs on | Role |
+| --- | --- | --- | --- |
+| Dashboard page | `apps/dashboard/src` | Browser | Preact app using `@cloudflare/kumo` through `preact/compat` |
+| Dashboard server | `apps/dashboard/server` | Node | Serves the built page and the sign-in and update API on one origin |
+| Host app | `apps/desktop` | Windows host | Tauri 2 shell. Rust in `src/` owns state and commands, `ui/` is the window |
+| Shared UI | `packages/ui` | Both UIs | `theme.css` and `list-motion.ts` |
+| Shared logic | `packages/shared` | Dashboard server and page | `releases.ts`, version comparison and release notes |
+| Streaming engine | `engine/` | Host (planned) | Moonlight Web, built and run separately |
+
+The apps share code only through the two packages. Add code to a package when both apps use it.
+
+## Data flow today
+
+```text
+Browser ---- HTTPS ----> Dashboard server (Node)
+  page (Preact)            /api/auth/*   sign-in, owner account, passkeys
+                           /api/update   GitHub release check
+                           /           built page
+                           state: .data/auth.json
+
+Host app window ---- Tauri IPC ----> Rust commands
+                                     status, start, stop, pair, edit_device,
+                                     check_update, install_update, open_release
+                                     state: device.json in the app config folder
+
+Dashboard server, Host app ---- HTTPS ----> api.github.com (release check)
+```
+
+The dashboard and the host app do not talk to each other. Pairing in the host app returns an error, and the dashboard's device, session and stream screens show empty states.
+
+## Trust boundaries
+
+1. Browser to dashboard server. Every `/api` route except the public sign-in routes requires a valid server-side session cookie. State-changing requests must come from the dashboard's own origin. See [security.md](security.md).
+2. Dashboard server to disk. Account data lives in one file, `.data/auth.json`, outside version control.
+3. Window to Rust in the host app. The window can call only the registered commands, and its CSP allows connections to Tauri IPC alone.
+4. Host to GitHub. Both apps read public release metadata and may send a token from the environment, see [configuration.md](configuration.md).
+5. Engine to the network. The engine is a separate program. [deploy/Caddyfile](../deploy/Caddyfile) shows a reverse proxy in front of it that binds to loopback.
+
+## Where the engine attaches
+
+Engine integration is not implemented. The planned seam is the `Backend` interface in `apps/dashboard/src/lib/backend.ts`. `apps/dashboard/src/lib/remote-backend.ts` implements the sign-in, account and update methods against the server API. Its device, session, stream, guest link, user, service and backup methods are stubs that report that nothing is connected, and `main.tsx` connects it with `authOnly: true` so the session page keeps showing its placeholder.
+
+The page loads real data through `hydrate()` in `src/lib/store.ts`, which accepts any subset of state, and never guesses device status. The data shapes are in `src/lib/types.ts`.
+
+When code that talks to the engine exists, it will live in a new package, `packages/engine-client`, and the dashboard's `Backend` implementation will call it. That package does not exist yet. How the engine is built, packaged and updated is covered in [engine.md](engine.md).

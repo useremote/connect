@@ -10,7 +10,7 @@ https://:{$GATEWAY_PORT:8470} {
 
 	route {
 		@legacyMoonlight {
-			host remote.mattmir.com
+			host remote.example.com
 			path /moonlight /moonlight/
 		}
 		redir @legacyMoonlight / 308
@@ -18,7 +18,7 @@ https://:{$GATEWAY_PORT:8470} {
 		@retired path /luminal /luminal/* /mesh /mesh/*
 		respond @retired 404
 
-		@remote host remote.mattmir.com
+		@remote host remote.example.com
 		handle @remote {
 			reverse_proxy https://127.0.0.1:8472 {
 				lb_try_duration 2s

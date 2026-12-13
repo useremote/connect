@@ -1,0 +1,75 @@
+# Streaming engine
+
+## Relationship to Moonlight Web
+
+The engine is [Moonlight Web](https://github.com/linckosz/moonlight-web) by Bruno Martin (linckosz), a Qt and C++ program that streams the PC it is installed on to a browser over WebRTC. It is GPL-3.0. Remote uses it as the streaming layer.
+
+[useremote/remote-engine](https://github.com/useremote/remote-engine) is a public fork of it. It is currently unmodified. Remote's customizations to the engine will live on its `main` branch.
+
+## Submodule
+
+This repository contains the fork as the submodule `engine/`, pinned to commit `27610d1d3f4897918a04917964b953da2c15a2e9` (`git describe`: `v0.5.0-144-g27610d1d`). The engine has nested submodules of its own, so use:
+
+```sh
+git clone --recurse-submodules https://github.com/useremote/remote.git
+git submodule update --init --recursive   # for an existing clone
+```
+
+Do not edit files inside `engine/` from this repository. Engine changes go to `remote-engine` first and arrive here as a new pin. Nothing in this repository builds or runs the engine yet, and no code talks to it. See [architecture.md](architecture.md#where-the-engine-attaches) for the planned seam.
+
+## Update pipeline
+
+```text
+linckosz/moonlight-web (upstream, main)
+        |  sync-upstream.yml, daily
+        v
+useremote/remote-engine
+   branch upstream-sync  --- pull request --->  main   (a person reviews and merges)
+        |  update-engine.yml, daily
+        v
+useremote/remote
+   branch automation/engine-update  --- pull request --->  main   (CI runs, a person merges)
+   moves the engine/ pointer to remote-engine main
+```
+
+Neither workflow merges anything.
+
+`sync-upstream.yml` fetches upstream `main` and `remote-engine` `main`, pushes upstream `main` to the `upstream-sync` branch as a fast-forward, and opens or updates a pull request into `main` of `remote-engine`. It never force-pushes, so rewritten upstream history makes the job fail instead of overwriting anything. When upstream conflicts with `remote-engine` `main`, it lists the conflicting files in the pull request body, and a person resolves them. It builds and runs nothing from upstream.
+
+`update-engine.yml` compares the pinned commit with `remote-engine` `main`. If they differ, it commits the new pointer to `automation/engine-update` and opens or updates a pull request that lists the old and new commits.
+
+Pull requests opened with `GITHUB_TOKEN` do not trigger CI, so both workflows authenticate as a GitHub App.
+
+### Credentials setup
+
+Both workflows are inert until configured. Each job is skipped while its variable is unset.
+
+| Workflow | App installed on | App permissions | Variable | Secret |
+| --- | --- | --- | --- | --- |
+| `sync-upstream.yml` | `useremote/remote-engine` | Contents, Pull requests, Workflows: read and write | `ENGINE_APP_ID` | `ENGINE_APP_KEY` |
+| `update-engine.yml` | `useremote/remote` | Contents, Pull requests: read and write | `REPO_APP_ID` | `REPO_APP_KEY` |
+
+Set the variables and secrets in `useremote/remote`. One App can serve both: install it on both repositories with the union of permissions and set both pairs to the same values.
+
+### Updating the engine
+
+1. Review the `upstream-sync` pull request in `remote-engine`. Merge it with a merge commit, not squash or rebase, so upstream history stays intact. Resolve conflicts by hand.
+2. The `update-engine` pull request then appears in this repository. Wait for CI, including the engine pin check, and merge it.
+
+Manual alternative:
+
+```sh
+git -C engine fetch
+git -C engine checkout <sha>
+git add engine && git commit -m "chore: update engine"
+```
+
+The pin check in `ci.yml` fails when the pinned commit is not in the history of `remote-engine` `main`.
+
+## Licensing
+
+The original Remote code is MIT licensed, see [LICENSE](../LICENSE). The engine is GPL-3.0 and stays in its own repository with its license. `deploy/moonlight-web-loopback.patch` is a one-line change to engine source that binds listeners to loopback. It is derived from the engine and is GPL-3.0, not MIT. The engine's `COPYRIGHT` file asks anyone who forks or redistributes it to keep the notice and credit the original author.
+
+Open question, to settle with legal review before any public distribution: shipping the engine in one installer with the host app, and having the dashboard embed the engine's stream UI, might create a combined work under the GPL, or the pieces might be separate programs that communicate over HTTP. Separate repositories and submodules do not decide this. This document makes no conclusion.
+
+Third-party packages keep their own licenses. The dashboard and host UI builds copy the Inter font's license file into their assets as `inter-license.txt`. `@cloudflare/kumo` (MIT) is a dependency of both UIs, and Inter (`@fontsource-variable/inter`) is OFL-1.1 licensed.
