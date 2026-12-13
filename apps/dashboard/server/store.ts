@@ -3,7 +3,7 @@
 // secret and the single sign-on client secret are stored as they are, so keep the file private.
 // The file is read on every call so `npm run reset-passkeys` can change it while the server runs.
 import { createHash, randomBytes } from "node:crypto";
-import { closeSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { HttpError } from "./http.ts";
 import { config } from "./config.ts";
@@ -41,7 +41,10 @@ export interface SsoSettings {
 export type Access = "full" | "user" | "view";
 export interface PairedDevice {
   id: string;
-  fingerprint: string;
+  /** SHA-256 of the credential issued to this device at pairing. Removing the device revokes it. */
+  credentialHash?: string;
+  /** Pairings made before per-device credentials. They cannot connect and must be paired again. */
+  fingerprint?: string;
   name: string;
   type: string;
   settings: Record<string, unknown>;
@@ -58,8 +61,6 @@ export interface Grant {
 }
 
 export interface AuthData {
-  /** Shared secret the host apps present. Generated on first use and rotated by recovery. */
-  hostKey?: string;
   devices: PairedDevice[];
   grants: Grant[];
   server: Record<string, unknown>;
@@ -80,11 +81,20 @@ const empty = (): AuthData => ({ devices: [], grants: [], server: {}, revision: 
 const newToken = () => randomBytes(32).toString("base64url");
 export const hashToken = (token: string) => createHash("sha256").update(token).digest("base64url");
 
+// Streams revalidate several times a second. Parse the file again only when it changes,
+// including writes by the reset CLI, and hand out copies so callers can mutate them.
+let cached: { key: string; data: AuthData } | undefined;
+
 export function load(): AuthData {
   try {
-    const data = JSON.parse(readFileSync(config.authFile, "utf8")) as Partial<AuthData>;
-    // Existing files predate revisions. Keep their sessions valid until an edit.
-    return { ...empty(), ...data, revision: data.revision ?? data.owner?.id ?? "" };
+    const stat = statSync(config.authFile);
+    const key = `${config.authFile}:${stat.mtimeMs}:${stat.size}:${stat.ino}`;
+    if (cached?.key !== key) {
+      const data = JSON.parse(readFileSync(config.authFile, "utf8")) as Partial<AuthData>;
+      // Existing files predate revisions. Keep their sessions valid until an edit.
+      cached = { key, data: { ...empty(), ...data, revision: data.revision ?? data.owner?.id ?? "" } };
+    }
+    return structuredClone(cached.data);
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code === "ENOENT") return empty();
     throw e;
@@ -97,6 +107,7 @@ function save(data: AuthData) {
   const tmp = `${config.authFile}.${process.pid}.tmp`;
   writeFileSync(tmp, JSON.stringify(data, null, 2), { mode: 0o600 });
   renameSync(tmp, config.authFile);
+  cached = undefined;
 }
 
 /** Read, change and write the file in one step. */
@@ -169,13 +180,6 @@ export function memberSession(email: string) {
     d.sessions[hashToken(token)] = { member: email, createdAt: Date.now(), expiresAt: Date.now() + config.sessionMs };
   });
   return token;
-}
-
-/** REMOTE_HOST_KEY overrides the generated key, which the owner copies from Add device. */
-export function hostKey(): string {
-  const fixed = process.env.REMOTE_HOST_KEY;
-  if (fixed) return fixed;
-  return load().hostKey ?? update(d => (d.hostKey ??= newToken()));
 }
 
 export function sessionIsValid(token: string | undefined, data = load()): boolean {
