@@ -12,6 +12,11 @@ path = "src/main.rs"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+tokio = { version = "1", features = ["io-util", "process", "sync", "time", "macros", "rt-multi-thread"] }
+tokio-tungstenite = { version = "0.28", features = ["native-tls"] }
+futures-util = "0.3"
+rand = "0.9"
+sha2 = "0.10"
 # custom-protocol embeds ui/dist, so a plain `cargo build` runs without a dev server.
 tauri = { version = "2", features = ["custom-protocol"] }
 serde = { version = "1", features = ["derive"] }

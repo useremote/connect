@@ -2,9 +2,8 @@
 
 //! Remote host app. The window is drawn by the Kumo frontend in `ui/`; this side owns state.
 //!
-//! No services are managed yet, so Start reports an error, and so does pairing.
-//! The device's name and icon are saved here and sent to the dashboard once pairing exists.
-//! The update check reads the releases of the GitHub repository; installing them isn't wired up yet.
+mod bridge;
+use bridge::Bridge;
 
 use std::{fs, path::PathBuf, sync::Mutex};
 
@@ -30,7 +29,7 @@ struct Device {
 }
 
 struct Host {
-    running: Mutex<bool>,
+    bridge: Mutex<Option<Bridge>>,
     device: Mutex<Device>,
     file: Option<PathBuf>,
     /** Release pages from the last update check. Only these can be opened in the browser. */
@@ -44,6 +43,8 @@ struct Status {
     /// The name Windows uses, which Restore in the edit dialog puts back.
     system_name: String,
     running: bool,
+    paired: bool,
+    streaming: bool,
 }
 
 impl Host {
@@ -58,14 +59,17 @@ impl Host {
             kind: if has_battery() { "laptop" } else { "desktop" }.into(),
             synced: false,
         });
-        Host { running: Mutex::new(false), device: Mutex::new(device), file, release_urls: Mutex::new(Vec::new()) }
+        Host { bridge: Mutex::new(None), device: Mutex::new(device), file, release_urls: Mutex::new(Vec::new()) }
     }
 
     fn status(&self) -> Status {
+        let host = self.bridge.lock().unwrap();
         Status {
             device: self.device.lock().unwrap().clone(),
             system_name: computer_name(),
-            running: *self.running.lock().unwrap(),
+            running: host.as_ref().is_some_and(Bridge::running),
+            paired: host.as_ref().is_some_and(Bridge::paired),
+            streaming: host.as_ref().is_some_and(Bridge::streaming),
         }
     }
 }
@@ -117,20 +121,24 @@ fn status(host: State<Host>) -> Status {
 }
 
 #[tauri::command]
-fn start() -> Result<Status, String> {
-    // Nothing to run until services are added.
-    Err("There are no services to start yet.".into())
+async fn start(host: State<'_, Host>) -> Result<Status, String> {
+    let dir = host.file.as_deref().and_then(|p| p.parent()).ok_or("Cannot locate host settings.")?;
+    let bridge = Bridge::start(dir).await?;
+    *host.bridge.lock().unwrap() = Some(bridge);
+    Ok(host.status())
 }
 
 #[tauri::command]
 fn stop(host: State<Host>) -> Status {
-    *host.running.lock().unwrap() = false;
+    *host.bridge.lock().unwrap() = None;
     host.status()
 }
 
 #[tauri::command]
-fn pair() -> Result<String, String> {
-    Err("Pairing with the dashboard isn't available yet.".into())
+async fn pair(host: State<'_, Host>) -> Result<String, String> {
+    let reply = host.bridge.lock().unwrap().as_ref().ok_or("Start the host first.")?.request_code()?;
+    tokio::time::timeout(std::time::Duration::from_secs(10), reply).await
+        .map_err(|_| "The dashboard timed out.")?.map_err(|_| "Could not register the code.".into())
 }
 
 #[tauri::command]
@@ -278,6 +286,10 @@ async fn fetch_releases(repo: &str, token: Option<&str>) -> Result<Vec<GitHubRel
 
 #[tauri::command]
 async fn check_update(app: AppHandle, host: State<'_, Host>) -> Result<ReleaseCheck, String> {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("REMOTE_TEST_DIR").is_some() {
+        return Ok(ReleaseCheck { current: app.package_info().version.to_string(), releases: vec![] });
+    }
     let current = app.package_info().version.to_string();
     let repo = std::env::var("REMOTE_UPDATE_REPO").unwrap_or_else(|_| UPDATE_REPO.into());
     let token = std::env::var("REMOTE_UPDATE_TOKEN").or_else(|_| std::env::var("GITHUB_TOKEN")).ok();
@@ -306,7 +318,10 @@ fn open_release(host: State<Host>, url: String) -> Result<(), String> {
 fn main() {
     tauri::Builder::default()
         .setup(|app| {
-            let file = app.path().app_config_dir().ok().map(|d| d.join("device.json"));
+            let dir = app.path().app_config_dir().ok();
+            #[cfg(debug_assertions)]
+            let dir = std::env::var_os("REMOTE_TEST_DIR").map(PathBuf::from).or(dir);
+            let file = dir.map(|d| d.join("device.json"));
             app.manage(Host::load(file));
             Ok(())
         })

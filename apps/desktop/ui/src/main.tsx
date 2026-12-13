@@ -36,7 +36,7 @@ import { parseNotes, type Inline, type Release, type ReleaseCheck } from "@remot
 /** What the Rust side reports. */
 type DeviceType = "desktop" | "laptop" | "server" | "mini-pc" | "monitor" | "tv" | "console" | "tablet" | "phone" | "vm";
 type Device = { name: string; type: DeviceType; synced: boolean };
-type Status = { device: Device; systemName: string; running: boolean };
+type Status = { device: Device; systemName: string; running: boolean; paired: boolean; streaming: boolean };
 type Problem = { title: string; message: string };
 
 const appWindow = getCurrentWindow();
@@ -125,7 +125,7 @@ function WindowButton({ label, icon, danger, onClick }: { label: string; icon: R
 }
 
 /** The window has no system title bar, so the header drags the window and holds its controls. */
-function TitleBar({ update }: { update?: ReactNode }) {
+function TitleBar({ update, paired }: { update?: ReactNode; paired: boolean }) {
   const [maximized, setMaximized] = useState(false);
   useEffect(() => {
     const sync = () => void appWindow.isMaximized().then(setMaximized);
@@ -141,7 +141,7 @@ function TitleBar({ update }: { update?: ReactNode }) {
       </span>
       <div data-tauri-drag-region className="flex-1 self-stretch" />
       <Badge appearance="dot" variant="neutral">
-        Not paired
+        {paired ? "Paired" : "Not paired"}
       </Badge>
       {update}
       <span aria-hidden className="mx-1.5 h-4 w-px bg-kumo-line" />
@@ -496,6 +496,18 @@ function useUpdates(running: boolean, onStatus: (s: Status) => void, report: (ti
 
 function App() {
   const [status, setStatus] = useState<Status | null>(null);
+  const [code, setCode] = useState("");
+  useEffect(() => {
+    if (!status?.running || status.paired) setCode("");
+    if (!status?.running) return;
+    const timer = setInterval(() => void invoke<Status>("status").then(setStatus), 1000);
+    return () => clearInterval(timer);
+  }, [status?.running, status?.paired]);
+  useEffect(() => {
+    if (!code) return;
+    const timer = setTimeout(() => setCode(""), 600000);
+    return () => clearTimeout(timer);
+  }, [code]);
   const [busy, setBusy] = useState<"power" | "pair" | null>(null);
   const [problem, setProblem] = useState<Problem>({ title: "", message: "" });
   const [problemOpen, setProblemOpen] = useState(false);
@@ -527,7 +539,7 @@ function App() {
   const pair = async () => {
     setBusy("pair");
     try {
-      await atLeast(invoke<string>("pair"));
+      setCode(await atLeast(invoke<string>("pair")));
     } catch (e) {
       report("Couldn't get a pairing code", e);
     } finally {
@@ -537,7 +549,7 @@ function App() {
 
   return (
     <div className="flex h-full flex-col">
-      <TitleBar update={updates.button} />
+      <TitleBar paired={!!status?.paired} update={updates.button} />
       <main className="grid min-h-0 flex-1 content-start gap-6 overflow-y-auto px-8 pt-6 pb-8">
         <div className="flex min-h-9 items-center gap-4">
           {status && <DeviceHeading device={status.device} onEdit={() => setEditOpen(true)} />}
@@ -554,8 +566,8 @@ function App() {
         </div>
         <Section title="Dashboard">
           <Row>
-            <span className="min-w-0 flex-1 truncate text-base font-medium text-kumo-default">Not paired</span>
-            {running ? (
+            <span className="min-w-0 flex-1 truncate text-base font-medium text-kumo-default" aria-live="polite">{status?.paired ? "Paired" : code || "Not paired"}</span>
+            {status?.paired ? null : running ? (
               <Button variant="primary" icon={<LinkIcon />} loading={busy === "pair"} onClick={pair}>
                 Pair
               </Button>
@@ -566,7 +578,7 @@ function App() {
         </Section>
         <Section title="Services">
           <Row>
-            <span className="text-base text-kumo-subtle">No services yet</span>
+            <span className="text-base text-kumo-subtle"><span role="status">{status?.streaming ? "Someone is streaming this computer" : running ? "Remote Engine ready" : "Remote Engine stopped"}</span></span>
           </Row>
         </Section>
       </main>
