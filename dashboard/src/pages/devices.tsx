@@ -110,7 +110,7 @@ export function DevicesPage() {
                   </Table.Head>
                 </Table.Row>
               </Table.Header>
-              <Table.Body>
+              <Table.Body data-motion-list="">
                 {filtered.map((d) => (
                   <DeviceRow key={d.id} device={d} />
                 ))}

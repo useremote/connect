@@ -5,7 +5,7 @@
 import { startAuthentication, startRegistration } from "@simplewebauthn/browser";
 import { notConnected, type Backend } from "./backend";
 import { hydrate } from "./store";
-import type { AuthSettings, Me, Passkey, SignInMethods } from "./types";
+import type { AuthSettings, Me, Passkey, ReleaseCheck, SignInMethods } from "./types";
 
 type RegistrationOptions = Parameters<typeof startRegistration>[0]["optionsJSON"];
 type AuthenticationOptions = Parameters<typeof startAuthentication>[0]["optionsJSON"];
@@ -96,6 +96,8 @@ type AuthPart = Pick<
   | "disableAuthenticator"
   | "saveSso"
   | "disableSso"
+  | "checkForUpdates"
+  | "installUpdate"
 >;
 
 const auth: AuthPart = {
@@ -181,6 +183,14 @@ const auth: AuthPart = {
 
   async disableSso() {
     show(await call<ServerSettings>("DELETE", "/api/sso"));
+  },
+
+  checkForUpdates() {
+    return call<ReleaseCheck>("GET", "/api/update");
+  },
+
+  async installUpdate(version) {
+    await call<void>("POST", "/api/update/install", { version });
   },
 };
 

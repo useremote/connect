@@ -1,5 +1,5 @@
 import { render } from "preact";
-import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { Fragment, useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { CSPProvider } from "@cloudflare/kumo/primitives/csp-provider";
@@ -9,27 +9,29 @@ import { Dialog } from "@cloudflare/kumo/components/dialog";
 import { InputGroup } from "@cloudflare/kumo/components/input-group";
 import { LayerCard } from "@cloudflare/kumo/components/layer-card";
 import { Text } from "@cloudflare/kumo/components/text";
+import { Tooltip, TooltipProvider } from "@cloudflare/kumo/components/tooltip";
 import {
+  ArrowCircleUpIcon,
   ArrowCounterClockwiseIcon,
   CloudIcon,
-  CopySimpleIcon,
   CpuIcon,
   DesktopIcon,
   DeviceMobileIcon,
   DeviceTabletIcon,
+  DownloadSimpleIcon,
   GameControllerIcon,
+  WarningCircleIcon,
   HardDrivesIcon,
   LaptopIcon,
   LinkIcon,
-  MinusIcon,
   MonitorIcon,
   PencilSimpleIcon,
   PowerIcon,
-  SquareIcon,
   TelevisionSimpleIcon,
-  XIcon,
   type Icon,
 } from "@phosphor-icons/react";
+import { startListMotion } from "../../../shared/list-motion";
+import { parseNotes, type Inline, type Release, type ReleaseCheck } from "../../../shared/releases";
 
 /** What the Rust side reports. */
 type DeviceType = "desktop" | "laptop" | "server" | "mini-pc" | "monitor" | "tv" | "console" | "tablet" | "phone" | "vm";
@@ -78,6 +80,33 @@ function BrandMark() {
   );
 }
 
+/**
+ * Window control glyphs drawn on a 12px grid with 1px strokes on pixel edges, so they stay crisp at this size.
+ * (Phosphor's icons are drawn on 256 units and blur when shrunk to 12px.)
+ */
+const glyph = { width: 12, height: 12, viewBox: "0 0 12 12", fill: "none", stroke: "currentColor", strokeWidth: 1, "aria-hidden": true } as const;
+const MinimizeGlyph = () => (
+  <svg {...glyph}>
+    <path d="M1 6.5h10" />
+  </svg>
+);
+const MaximizeGlyph = () => (
+  <svg {...glyph}>
+    <rect x="1.5" y="1.5" width="9" height="9" rx="1" />
+  </svg>
+);
+const RestoreGlyph = () => (
+  <svg {...glyph}>
+    <path d="M3.5 3.5v-1a1 1 0 0 1 1-1h5a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1h-1" />
+    <rect x="1.5" y="3.5" width="7" height="7" rx="1" />
+  </svg>
+);
+const CloseGlyph = () => (
+  <svg {...glyph} strokeLinecap="round">
+    <path d="M2 2l8 8M10 2l-8 8" />
+  </svg>
+);
+
 /** One size and shape for all three controls. Close turns into Kumo's destructive button only while hovered. */
 function WindowButton({ label, icon, danger, onClick }: { label: string; icon: ReactNode; danger?: boolean; onClick: () => void }) {
   const [hover, setHover] = useState(false);
@@ -96,7 +125,7 @@ function WindowButton({ label, icon, danger, onClick }: { label: string; icon: R
 }
 
 /** The window has no system title bar, so the header drags the window and holds its controls. */
-function TitleBar() {
+function TitleBar({ update }: { update?: ReactNode }) {
   const [maximized, setMaximized] = useState(false);
   useEffect(() => {
     const sync = () => void appWindow.isMaximized().then(setMaximized);
@@ -105,7 +134,7 @@ function TitleBar() {
     return () => void unlisten.then((stop) => stop());
   }, []);
   return (
-    <header data-tauri-drag-region className="flex h-14 shrink-0 items-center gap-2.5 border-b border-kumo-line pr-3 pl-6">
+    <header data-tauri-drag-region className="flex h-[58px] shrink-0 items-center gap-2.5 border-b border-kumo-line pr-3 pl-6">
       <BrandMark />
       <span data-tauri-drag-region className="text-base font-semibold text-kumo-default">
         Remote
@@ -114,16 +143,16 @@ function TitleBar() {
       <Badge appearance="dot" variant="neutral">
         Not paired
       </Badge>
+      {update}
       <span aria-hidden className="mx-1.5 h-4 w-px bg-kumo-line" />
       <div className="flex items-center gap-1">
-        <WindowButton label="Minimize" icon={<MinusIcon />} onClick={() => void appWindow.minimize()} />
+        <WindowButton label="Minimize" icon={<MinimizeGlyph />} onClick={() => void appWindow.minimize()} />
         <WindowButton
           label={maximized ? "Restore" : "Maximize"}
-          // Phosphor's box shapes read larger than its strokes at the same size; scale them to the minus's width.
-          icon={maximized ? <CopySimpleIcon className="-scale-x-90 scale-y-90" /> : <SquareIcon className="scale-90" />}
+          icon={maximized ? <RestoreGlyph /> : <MaximizeGlyph />}
           onClick={() => void appWindow.toggleMaximize()}
         />
-        <WindowButton label="Close" danger icon={<XIcon className="scale-115" />} onClick={() => void appWindow.close()} />
+        <WindowButton label="Close" danger icon={<CloseGlyph />} onClick={() => void appWindow.close()} />
       </div>
     </header>
   );
@@ -137,7 +166,10 @@ function Section({ title, children }: { title: string; children: ReactNode }) {
           {title}
         </Text>
       </div>
-      <LayerCard className="p-0">{children}</LayerCard>
+      {/* Rows added to or removed from it animate (shared/list-motion.ts). */}
+      <LayerCard data-motion-list="" className="p-0">
+        {children}
+      </LayerCard>
     </section>
   );
 }
@@ -284,6 +316,184 @@ function EditDeviceDialog({
   );
 }
 
+// ---------- updates ----------
+// The same release log as the dashboard's update dialog (dashboard/src/components/update.tsx).
+
+const CHECK_EVERY_MS = 30 * 60 * 1000;
+const dateFormat = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", year: "numeric" });
+
+function NoteText({ parts }: { parts: Inline[] }) {
+  return (
+    <>
+      {parts.map((p, i) =>
+        p.code ? (
+          <code key={i} className="rounded bg-kumo-tint px-1 py-px font-mono text-[0.9em]">
+            {p.text}
+          </code>
+        ) : (
+          <Fragment key={i}>{p.text}</Fragment>
+        ),
+      )}
+    </>
+  );
+}
+
+function Notes({ markdown }: { markdown: string }) {
+  const blocks = parseNotes(markdown);
+  if (!blocks.length) return <p className="m-0 text-base text-kumo-subtle">No notes for this release.</p>;
+  return (
+    <div className="grid gap-2 text-base text-kumo-default">
+      {blocks.map((b, i) =>
+        b.kind === "heading" ? (
+          <h4 key={i} className="m-0 pt-1 text-base font-semibold">
+            <NoteText parts={b.text} />
+          </h4>
+        ) : b.kind === "list" ? (
+          <ul key={i} className="m-0 grid list-disc gap-1 pl-5 marker:text-kumo-subtle">
+            {b.items.map((item, j) => (
+              <li key={j}>
+                <NoteText parts={item} />
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <p key={i} className="m-0">
+            <NoteText parts={b.text} />
+          </p>
+        ),
+      )}
+    </div>
+  );
+}
+
+function ReleaseLog({ releases }: { releases: Release[] }) {
+  return (
+    <div className="selectable max-h-[min(50vh,380px)] overflow-y-auto rounded-lg bg-kumo-recessed ring ring-kumo-line">
+      {releases.map((r, i) => (
+        <section key={r.version} className="grid gap-2 border-t border-kumo-hairline px-4 py-3 first:border-t-0">
+          <div className="flex flex-wrap items-center gap-2">
+            <h3 className="m-0 text-base font-semibold text-kumo-default">{r.name}</h3>
+            {i === 0 && <Badge variant="info">Latest</Badge>}
+            <span className="flex-1" />
+            {r.publishedAt && <span className="text-sm text-kumo-subtle">{dateFormat.format(new Date(r.publishedAt))}</span>}
+          </div>
+          <Notes markdown={r.notes} />
+        </section>
+      ))}
+    </div>
+  );
+}
+
+/**
+ * The update button sits right of the pairing status and shows only while GitHub has a newer release.
+ * Updating resets running services, so that asks first. With nothing running it updates straight away.
+ */
+function useUpdates(running: boolean, onStatus: (s: Status) => void, report: (title: string, error: unknown) => void) {
+  const [check, setCheck] = useState<ReleaseCheck | null>(null);
+  const [shown, setShown] = useState<Release[]>([]);
+  const [logOpen, setLogOpen] = useState(false);
+  const [confirmOpen, setConfirmOpen] = useState(false);
+  const [installing, setInstalling] = useState(false);
+
+  useEffect(() => {
+    // A failed check (offline, or a private repository without a token) shows the button, which says why.
+    const run = () => invoke<ReleaseCheck>("check_update").then(setCheck, (e) => setCheck({ current: "", releases: [], error: message(e) }));
+    void run();
+    const timer = setInterval(run, CHECK_EVERY_MS);
+    return () => clearInterval(timer);
+  }, []);
+  useEffect(() => {
+    // Keep the last list while the dialogs animate closed, even if a later check clears it.
+    if (check?.releases.length) setShown(check.releases);
+  }, [check]);
+
+  const releases = check?.releases ?? [];
+  const latest = shown[0];
+  const error = releases.length ? "" : (check?.error ?? "");
+
+  const install = async () => {
+    if (!latest) return;
+    setInstalling(true);
+    try {
+      onStatus(await atLeast(invoke<Status>("install_update", { version: latest.version })));
+    } catch (e) {
+      report("Couldn't update Remote", e);
+    } finally {
+      setInstalling(false);
+      setLogOpen(false);
+      setConfirmOpen(false);
+    }
+  };
+
+  const button = error ? (
+    <Tooltip
+      content="Couldn't check for updates"
+      render={<Button variant="ghost" shape="square" size="sm" aria-label="Couldn't check for updates" icon={<WarningCircleIcon className="text-kumo-warning" />} onClick={() => report("Couldn't check for updates", error)} />}
+    />
+  ) : releases.length > 0 ? (
+      <Tooltip
+        content={`Update to ${releases[0]!.version}`}
+        render={
+          <Button variant="ghost" shape="square" size="sm" aria-label={`Update available: ${releases[0]!.version}`} icon={<ArrowCircleUpIcon className="text-kumo-brand" />} onClick={() => setLogOpen(true)} />
+        }
+      />
+    ) : null;
+
+  const dialogs = (
+    <>
+      <Dialog.Root open={logOpen} onOpenChange={setLogOpen}>
+        <Dialog size="lg" className="grid gap-6 p-8">
+          <div className="grid gap-1.5">
+            <Dialog.Title className="text-lg font-semibold">Update available</Dialog.Title>
+            <Dialog.Description className="text-base text-kumo-subtle">
+              {latest ? `Remote ${latest.version} is out. You're on ${check?.current ?? "an older version"}.` : ""}
+            </Dialog.Description>
+          </div>
+          <ReleaseLog releases={shown} />
+          <div className="flex flex-wrap items-center gap-2">
+            {latest && (
+              <Button variant="ghost" onClick={() => void invoke("open_release", { url: latest.url }).catch((e) => report("Couldn't open GitHub", e))}>
+                View on GitHub
+              </Button>
+            )}
+            <span className="flex-1" />
+            <Button onClick={() => setLogOpen(false)}>Cancel</Button>
+            <Button
+              variant="primary"
+              icon={<DownloadSimpleIcon />}
+              loading={installing && !confirmOpen}
+              onClick={() => {
+                if (running) {
+                  setLogOpen(false);
+                  setConfirmOpen(true);
+                } else void install();
+              }}
+            >
+              Update
+            </Button>
+          </div>
+        </Dialog>
+      </Dialog.Root>
+      <Dialog.Root open={confirmOpen} onOpenChange={setConfirmOpen}>
+        <Dialog size="base" className="grid gap-6 p-8">
+          <div className="grid gap-1.5">
+            <Dialog.Title className="text-lg font-semibold">{`Update to ${latest?.version ?? "the latest version"}?`}</Dialog.Title>
+            <Dialog.Description className="text-base text-kumo-subtle">Your running services will reset while Remote updates.</Dialog.Description>
+          </div>
+          <div className="flex justify-end gap-2">
+            <Button onClick={() => setConfirmOpen(false)}>Cancel</Button>
+            <Button variant="primary" loading={installing} onClick={() => void install()}>
+              Update
+            </Button>
+          </div>
+        </Dialog>
+      </Dialog.Root>
+    </>
+  );
+
+  return { button, dialogs };
+}
+
 function App() {
   const [status, setStatus] = useState<Status | null>(null);
   const [busy, setBusy] = useState<"power" | "pair" | null>(null);
@@ -301,6 +511,7 @@ function App() {
   }, []);
 
   const running = status?.running ?? false;
+  const updates = useUpdates(running, setStatus, report);
 
   const power = async () => {
     setBusy("power");
@@ -326,7 +537,7 @@ function App() {
 
   return (
     <div className="flex h-full flex-col">
-      <TitleBar />
+      <TitleBar update={updates.button} />
       <main className="grid min-h-0 flex-1 content-start gap-6 overflow-y-auto px-8 pt-6 pb-8">
         <div className="flex min-h-9 items-center gap-4">
           {status && <DeviceHeading device={status.device} onEdit={() => setEditOpen(true)} />}
@@ -359,6 +570,7 @@ function App() {
           </Row>
         </Section>
       </main>
+      {updates.dialogs}
       <EditDeviceDialog open={editOpen} device={status?.device ?? null} systemName={status?.systemName ?? ""} onOpenChange={setEditOpen} onSaved={setStatus} />
       <Dialog.Root open={problemOpen} onOpenChange={setProblemOpen}>
         <Dialog size="base" className="grid gap-6 p-8">
@@ -375,9 +587,12 @@ function App() {
   );
 }
 
+startListMotion();
 render(
   <CSPProvider disableStyleElements>
-    <App />
+    <TooltipProvider>
+      <App />
+    </TooltipProvider>
   </CSPProvider>,
   document.getElementById("root")!,
 );

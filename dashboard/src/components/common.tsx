@@ -140,8 +140,13 @@ export function PinToggle({ pinned, onToggle, size = "sm", name }: { pinned: boo
   );
 }
 
+/** A card list. Rows added to or removed from it animate (shared/list-motion.ts). */
 export function Card({ children, className }: { children: ReactNode; className?: string }) {
-  return <LayerCard className={cx("overflow-visible p-0", className)}>{children}</LayerCard>;
+  return (
+    <LayerCard data-motion-list="" className={cx("overflow-visible p-0", className)}>
+      {children}
+    </LayerCard>
+  );
 }
 
 /** Row inside a card list with hairline dividers. */

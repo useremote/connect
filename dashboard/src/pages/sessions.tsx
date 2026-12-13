@@ -88,7 +88,7 @@ export function SessionsPage() {
                   </Table.Head>
                 </Table.Row>
               </Table.Header>
-              <Table.Body>
+              <Table.Body data-motion-list="">
                 {rows.map(({ s, d }) => {
                   const Icon = deviceIcon(d?.type ?? "desktop");
                   const lit = highlight === s.deviceId;

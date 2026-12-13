@@ -66,19 +66,19 @@ export function ConnectPage({ id }: { id: string }) {
   const DevIcon = deviceIcon(device.type);
   const content = {
     waking: {
-      icon: <SunHorizonIcon size={28} />,
+      icon: <SunHorizonIcon size={24} />,
       title: `Waking ${device.name}`,
       body: device.wakeRelay ? `Sent a wake signal through ${device.wakeRelay}. Waiting for it to come online.` : "Sent a wake signal. Waiting for it to come online.",
       timer: `${fmt(seconds)} so far`,
     },
     approval: {
-      icon: <HandIcon size={28} />,
+      icon: <HandIcon size={24} />,
       title: "Waiting for approval",
       body: `Someone at ${device.name} needs to allow this connection.`,
       timer: `${fmt(seconds)} so far`,
     },
     connecting: {
-      icon: <DevIcon size={28} />,
+      icon: <DevIcon size={24} />,
       title: `Connecting to ${device.name}`,
       body: "Starting an encrypted session…",
       timer: "",
@@ -89,7 +89,7 @@ export function ConnectPage({ id }: { id: string }) {
     return (
       <Centered>
         <span className="flex size-12 items-center justify-center rounded-xl bg-kumo-base text-kumo-danger ring ring-kumo-line" aria-hidden>
-          <WarningCircleIcon size={28} />
+          <WarningCircleIcon size={24} />
         </span>
         <div className="grid gap-1.5 text-center" role="alert">
           <Text as="h1" variant="heading">

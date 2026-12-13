@@ -1,64 +1,11 @@
 @import "tailwindcss" source(none);
 @import "@cloudflare/kumo/styles/tailwind";
+@import "../../shared/theme.css";
 
 /* Kumo sources are added by build.mjs from the files esbuild bundled. */
 @source "./";
 
-@font-face {
-  font-family: "Inter Variable";
-  src: url("/assets/inter.woff2") format("woff2");
-  font-style: normal;
-  font-weight: 100 900;
-  font-display: swap;
-}
-
-@theme {
-  /* Inter everywhere, including text Kumo or Tailwind would set in a monospace or serif face. */
-  --font-sans: "Inter Variable", ui-sans-serif, system-ui, sans-serif;
-  --font-mono: "Inter Variable", ui-sans-serif, system-ui, sans-serif;
-  --font-serif: "Inter Variable", ui-sans-serif, system-ui, sans-serif;
-  --color-kumo-muted: #d4d4d4;
-  --color-kumo-star: #facc15;
-}
-
-/* OLED palette from the Figma variables. The page is pure black; surfaces step up from it. */
-:root[data-mode="dark"] {
-  color-scheme: dark;
-  --color-kumo-canvas: #000;
-  --color-kumo-base: #0f0f0f;
-  --color-kumo-elevated: #060606;
-  --color-kumo-recessed: #0b0b0b;
-  --color-kumo-control: #18181b;
-  --color-kumo-tint: #262626;
-  --color-kumo-fill: #262626;
-  --color-kumo-hairline: #262626;
-  --color-kumo-line: #333;
-  /* Figma brand is blue for fills and text alike. Kumo's brand text defaults to Cloudflare orange. */
-  --color-kumo-brand: #056dff;
-  --text-color-kumo-brand: #056dff;
-}
-
-html,
 body {
-  background: var(--color-kumo-canvas);
-  color: var(--text-color-kumo-default);
-  font-family: var(--font-sans);
-  -webkit-font-smoothing: antialiased;
-}
-
-kbd,
-code,
-pre,
-samp,
-input,
-textarea,
-select,
-button {
-  font-family: var(--font-sans);
-}
-
-body {
-  margin: 0;
   overflow: hidden;
 }
 
@@ -118,13 +65,4 @@ nav[data-sidebar="sidebar"],
 @keyframes esc-hold {
   from { stroke-dashoffset: 37.7; }
   to { stroke-dashoffset: 0; }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  *,
-  *::before,
-  *::after {
-    animation-duration: 0.01ms !important;
-    transition-duration: 0.01ms !important;
-  }
 }

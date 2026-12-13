@@ -24,6 +24,7 @@ import { navigate, useLocation } from "../lib/router";
 import { actions, setState, useStore } from "../lib/store";
 import { deviceIcon } from "../lib/icons";
 import { Avatar, cx, req } from "./common";
+import { UpdateButton } from "./update";
 
 export type Crumb = { label: string; href?: string };
 
@@ -117,7 +118,7 @@ function AccountMenu() {
           render={
             <button
               type="button"
-              className="flex h-9 min-w-0 flex-1 items-center gap-2.5 rounded-lg px-2 text-left text-[13px] leading-[19px] font-medium text-kumo-default hover:bg-kumo-tint focus-visible:ring-2 focus-visible:ring-kumo-brand focus-visible:outline-none"
+              className="flex h-9 min-w-0 flex-1 items-center gap-2.5 rounded-lg px-2 text-left text-base font-medium text-kumo-default hover:bg-kumo-tint focus-visible:ring-2 focus-visible:ring-kumo-brand focus-visible:outline-none"
               aria-label="Account menu"
             >
               <Avatar initials={me?.initials ?? "?"} />
@@ -210,6 +211,7 @@ function AppSidebar() {
               />
             }
           />
+          <UpdateButton />
         </div>
       </Sidebar.Footer>
     </Sidebar>

@@ -138,6 +138,8 @@ export interface Service {
   restartWarning: string;
 }
 
+export type { Release, ReleaseCheck } from "../../../shared/releases";
+
 export interface UpdateInfo {
   serviceId: string;
   name: string;

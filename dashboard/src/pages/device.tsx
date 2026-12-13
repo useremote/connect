@@ -26,7 +26,7 @@ function DeviceHeader({ device, tab }: { device: Device; tab: "overview" | "sett
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div className="grid min-w-0 gap-1.5">
           <div className="flex min-w-0 items-center gap-2">
-            <Icon size={20} className="shrink-0 text-kumo-default" aria-hidden />
+            <Icon size={24} className="shrink-0 text-kumo-default" aria-hidden />
             <Text as="h1" variant="heading" size="lg" truncate DANGEROUS_className="text-2xl leading-8">
               {device.name}
             </Text>

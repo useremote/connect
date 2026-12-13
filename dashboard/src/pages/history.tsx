@@ -82,7 +82,7 @@ function SessionHistory() {
                   <Table.Head>Result</Table.Head>
                 </Table.Row>
               </Table.Header>
-              <Table.Body>
+              <Table.Body data-motion-list="">
                 {rows.map((h) => (
                   <Table.Row key={h.id}>
                     <Table.Cell>{h.device}</Table.Cell>
@@ -163,7 +163,7 @@ function Events() {
                   <Table.Head>Source</Table.Head>
                 </Table.Row>
               </Table.Header>
-              <Table.Body>
+              <Table.Body data-motion-list="">
                 {rows.map((e) => (
                   <Table.Row key={e.id}>
                     <Table.Cell>

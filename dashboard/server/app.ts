@@ -6,7 +6,8 @@ import { readFile, stat } from "node:fs/promises";
 import { extname, join, normalize, sep } from "node:path";
 import { config } from "./config.ts";
 import { HttpError, checkSameOrigin, cookies, send, type Routes } from "./http.ts";
-import { protectedRoutes, publicRoutes } from "./auth.ts";
+import { protectedRoutes as authRoutes, publicRoutes } from "./auth.ts";
+import { updateRoutes } from "./update.ts";
 import { callback as ssoCallback } from "./oidc.ts";
 import { load, sessionIsValid } from "./store.ts";
 
@@ -22,6 +23,8 @@ function findRoute(routes: Routes, method: string, path: string) {
   }
   return null;
 }
+
+const protectedRoutes: Routes = { ...authRoutes, ...updateRoutes };
 
 async function api(req: IncomingMessage, res: ServerResponse, path: string, url: URL) {
   const method = req.method ?? "GET";

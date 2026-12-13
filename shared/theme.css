@@ -1,0 +1,112 @@
+/*
+ * One look for the dashboard and the host app: the same font, palette, type and icon sizes.
+ * Each app.css imports this after Tailwind and Kumo, then adds only what is its own.
+ */
+
+@font-face {
+  font-family: "Inter Variable";
+  src: url("/assets/inter.woff2") format("woff2");
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+}
+
+@theme {
+  /* Inter everywhere, including text Kumo or Tailwind would set in a monospace or serif face. */
+  --font-sans: "Inter Variable", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "Inter Variable", ui-sans-serif, system-ui, sans-serif;
+  --font-serif: "Inter Variable", ui-sans-serif, system-ui, sans-serif;
+  --color-kumo-muted: #d4d4d4;
+  --color-kumo-star: #facc15;
+}
+
+/* OLED palette from the Figma variables. The page is pure black; surfaces step up from it. */
+:root[data-mode="dark"] {
+  color-scheme: dark;
+  --color-kumo-canvas: #000;
+  --color-kumo-base: #0f0f0f;
+  --color-kumo-elevated: #060606;
+  --color-kumo-recessed: #0b0b0b;
+  --color-kumo-control: #18181b;
+  --color-kumo-tint: #262626;
+  --color-kumo-fill: #262626;
+  --color-kumo-hairline: #262626;
+  --color-kumo-line: #333;
+  /* Figma brand is blue for fills and text alike. Kumo's brand text defaults to Cloudflare orange. */
+  --color-kumo-brand: #056dff;
+  --text-color-kumo-brand: #056dff;
+}
+
+html,
+body {
+  margin: 0;
+  background: var(--color-kumo-canvas);
+  color: var(--text-color-kumo-default);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+}
+
+kbd,
+code,
+pre,
+samp,
+input,
+textarea,
+select,
+button {
+  font-family: var(--font-sans);
+}
+
+/*
+ * Icon sizes. Phosphor icons default to 1em, which leaves an icon alone in a square button at
+ * 14px with a hairline stroke. Square buttons draw it at 16px, the size of the sidebar's nav
+ * icons (18px read too large), and 18px in large buttons. Icons beside a label stay at 1em.
+ */
+:is(button, a)[class~="size-6.5"] > svg,
+:is(button, a)[class~="size-6.5"] > span > svg {
+  width: 16px;
+  height: 16px;
+}
+:is(button, a)[class~="size-9"] > svg,
+:is(button, a)[class~="size-9"] > span > svg {
+  width: 16px;
+  height: 16px;
+}
+:is(button, a)[class~="size-10"] > svg,
+:is(button, a)[class~="size-10"] > span > svg {
+  width: 18px;
+  height: 18px;
+}
+
+/* Only a thin rounded thumb: no track, no arrow buttons. It brightens while held or hovered. */
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+  background: transparent;
+}
+::-webkit-scrollbar-track,
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+::-webkit-scrollbar-button {
+  display: none;
+}
+::-webkit-scrollbar-thumb {
+  border: 3px solid transparent;
+  border-radius: 9999px;
+  background-color: var(--color-kumo-line);
+  background-clip: padding-box;
+}
+::-webkit-scrollbar-thumb:hover,
+::-webkit-scrollbar-thumb:active {
+  background-color: #525252;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}

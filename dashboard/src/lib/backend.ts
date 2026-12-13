@@ -5,7 +5,7 @@
 // Until a backend is connected, every action rejects with NotConnectedError and the UI says so.
 // Nothing pretends to succeed.
 
-import type { BackupSettings, ConnectPhase, DeviceSettings, DeviceType, GuestLink, Me, Role, ServerSettings, SignInMethods, SsoConfig } from "./types";
+import type { BackupSettings, ConnectPhase, DeviceSettings, DeviceType, GuestLink, Me, ReleaseCheck, Role, ServerSettings, SignInMethods, SsoConfig } from "./types";
 
 /** A password sign-in may need the authenticator code next; single sign-on leaves the page. */
 export type SignInResult = Me | "needs-code" | "redirecting";
@@ -78,6 +78,10 @@ export interface Backend {
   disableSso(): Promise<void>;
 
   // server
+  /** Releases on GitHub newer than this dashboard, newest first. */
+  checkForUpdates(): Promise<ReleaseCheck>;
+  /** Install a release. The dashboard resets while it does. */
+  installUpdate(version: string): Promise<void>;
   saveServer(settings: ServerSettings): Promise<void>;
   restartService(id: string): Promise<void>;
   updateService(id: string): Promise<void>;

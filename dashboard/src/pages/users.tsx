@@ -80,7 +80,7 @@ export function UsersPage() {
                   </Table.Head>
                 </Table.Row>
               </Table.Header>
-              <Table.Body>
+              <Table.Body data-motion-list="">
                 {shown.map((u) => (
                   <Table.Row key={u.id}>
                     <Table.Cell>
@@ -136,7 +136,7 @@ export function UsersPage() {
         />
         <Card>
           {links.length === 0 ? (
-            <Empty size="sm" icon={<LinkIcon size={28} className="text-kumo-inactive" />} title="No guest links" description="Links you create show up here until they expire." className="py-10" />
+            <Empty size="sm" icon={<LinkIcon size={32} className="text-kumo-inactive" />} title="No guest links" description="Links you create show up here until they expire." className="py-10" />
           ) : (
             <div className="overflow-x-auto whitespace-nowrap">
               <Table>
@@ -152,7 +152,7 @@ export function UsersPage() {
                     </Table.Head>
                   </Table.Row>
                 </Table.Header>
-                <Table.Body>
+                <Table.Body data-motion-list="">
                   {links.map((g) => (
                     <Table.Row key={g.id}>
                       <Table.Cell>

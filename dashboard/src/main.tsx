@@ -17,6 +17,8 @@ import { ConnectPage } from "./pages/connect";
 import { SignInPage } from "./pages/sign-in";
 import { connectBackend } from "./lib/backend";
 import { remoteBackend } from "./lib/remote-backend";
+import { UpdateWatcher } from "./components/update";
+import { startListMotion } from "../../shared/list-motion";
 
 // Page code loads on demand, then the rest prefetches when the browser is idle so later visits never flash blank.
 const load = {
@@ -97,6 +99,7 @@ function App() {
             <SignedInOnly>
               <AppCommandPalette />
               <GlobalDialogs />
+              <UpdateWatcher />
             </SignedInOnly>
           </Toasty>
         </TooltipProvider>
@@ -108,5 +111,6 @@ function App() {
 // Sign-in runs against Remote's auth API (server/app.ts). Other actions say "No backend is connected yet"
 // until they are wired in remote-backend.ts. Load real data with hydrate() from store.ts.
 connectBackend(remoteBackend, { authOnly: true });
+startListMotion();
 render(<App />, document.getElementById("root")!);
 actions.restoreSession();

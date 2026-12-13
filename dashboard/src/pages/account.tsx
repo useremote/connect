@@ -15,7 +15,7 @@ const dateFormat = new Intl.DateTimeFormat(undefined, { month: "short", day: "nu
 function Method({ icon, name, detail, status, action }: { icon: ReactNode; name: string; detail: string; status?: ReactNode; action: ReactNode }) {
   return (
     <Row className="flex-wrap py-3">
-      <span aria-hidden className="flex size-8 shrink-0 items-center justify-center rounded-md bg-kumo-tint text-kumo-default">
+      <span aria-hidden className="flex size-8 shrink-0 items-center justify-center rounded-md bg-kumo-tint text-kumo-default [&>svg]:size-4">
         {icon}
       </span>
       <div className="grid min-w-48 flex-1 gap-0.5">
@@ -306,7 +306,7 @@ export function AccountPage() {
   const credentialRows = (list: Passkey[]) =>
     list.map((p) => (
       <Row key={p.id} className="pl-16">
-        <span aria-hidden className="text-kumo-subtle">
+        <span aria-hidden className="flex text-kumo-subtle [&>svg]:size-4">
           {kindIcon[p.kind] ?? <KeyIcon />}
         </span>
         <div className="grid min-w-0 flex-1 gap-0.5">

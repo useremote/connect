@@ -1,37 +1,9 @@
 @import "tailwindcss" source(none);
 @import "@cloudflare/kumo/styles/tailwind";
+@import "../../../shared/theme.css";
 
 /* Kumo sources are added by build.mjs from the files esbuild bundled. */
 @source "./";
-
-@font-face {
-  font-family: "Inter Variable";
-  src: url("/assets/inter.woff2") format("woff2");
-  font-style: normal;
-  font-weight: 100 900;
-  font-display: block;
-}
-
-@theme {
-  --font-sans: "Inter Variable", ui-sans-serif, system-ui, sans-serif;
-  --font-mono: "Inter Variable", ui-sans-serif, system-ui, sans-serif;
-}
-
-/* OLED palette from the Figma variables, the same as the dashboard. */
-:root[data-mode="dark"] {
-  color-scheme: dark;
-  --color-kumo-canvas: #000;
-  --color-kumo-base: #0f0f0f;
-  --color-kumo-elevated: #060606;
-  --color-kumo-recessed: #0b0b0b;
-  --color-kumo-control: #18181b;
-  --color-kumo-tint: #262626;
-  --color-kumo-fill: #262626;
-  --color-kumo-hairline: #262626;
-  --color-kumo-line: #333;
-  --color-kumo-brand: #056dff;
-  --text-color-kumo-brand: #056dff;
-}
 
 html,
 body,
@@ -41,56 +13,20 @@ body,
 
 html,
 body {
-  margin: 0;
   overflow: hidden;
-  background: var(--color-kumo-canvas);
-  color: var(--text-color-kumo-default);
-  font-family: var(--font-sans);
-  -webkit-font-smoothing: antialiased;
   /* A desktop window: text is not selectable like a web page. */
   user-select: none;
   cursor: default;
 }
 
-button {
-  font-family: var(--font-sans);
+/* Release notes are text people may want to copy. */
+.selectable {
+  user-select: text;
+  cursor: auto;
 }
 
 /* Dialogs blur the window behind them instead of covering it with the recessed tint. */
 [data-base-ui-portal] > [role="presentation"][class*="bg-kumo-recessed"] {
   backdrop-filter: blur(8px);
   background: rgb(0 0 0 / 0.35);
-}
-
-@media (prefers-reduced-motion: reduce) {
-  *,
-  ::before,
-  ::after {
-    transition-duration: 0s !important;
-    animation-duration: 0s !important;
-  }
-}
-
-/* Only a thin rounded thumb: no track, no arrow buttons. It brightens while held or hovered. */
-::-webkit-scrollbar {
-  width: 10px;
-  height: 10px;
-  background: transparent;
-}
-::-webkit-scrollbar-track,
-::-webkit-scrollbar-corner {
-  background: transparent;
-}
-::-webkit-scrollbar-button {
-  display: none;
-}
-::-webkit-scrollbar-thumb {
-  border: 3px solid transparent;
-  border-radius: 9999px;
-  background-color: var(--color-kumo-line);
-  background-clip: padding-box;
-}
-::-webkit-scrollbar-thumb:hover,
-::-webkit-scrollbar-thumb:active {
-  background-color: #525252;
 }

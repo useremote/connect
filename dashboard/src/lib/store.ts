@@ -20,6 +20,7 @@ import {
   type HistoryEntry,
   type Me,
   type Passkey,
+  type ReleaseCheck,
   type Role,
   type ServerSettings,
   type Service,
@@ -62,6 +63,8 @@ export interface State {
   passkeys: Passkey[];
   services: Service[];
   update: UpdateInfo | null;
+  /** Remote releases on GitHub newer than this dashboard. The update button shows while there are any. */
+  releases: ReleaseCheck | null;
   /** Detected streaming setup on the host, as label and value pairs. */
   hostInfo: [label: string, value: string][];
   backups: Backup[];
@@ -107,6 +110,7 @@ let state: State = {
   passkeys: [],
   services: [],
   update: null,
+  releases: null,
   hostInfo: [],
   backups: [],
   backupSettings: defaultBackupSettings,
@@ -456,6 +460,16 @@ export const actions = {
   },
 
   restartService: (id: string, name: string) => run(() => backend.restartService(id), `Couldn't restart ${name}`, `Restarting ${name}`),
+  /** A failed check still shows the update button, which then says what went wrong. */
+  async checkForUpdates() {
+    if (!state.me || !state.server.checkUpdates) return;
+    try {
+      setState({ releases: await backend.checkForUpdates() });
+    } catch (e) {
+      setState({ releases: { current: "", releases: [], error: e instanceof NotConnectedError ? "No backend is connected yet." : e instanceof Error ? e.message : String(e) } });
+    }
+  },
+  installUpdate: (version: string) => run(() => backend.installUpdate(version), "Couldn't update Remote", `Updating to ${version}`),
   updateService: (id: string, name: string) => run(() => backend.updateService(id), `Couldn't update ${name}`, `Updating ${name}`),
 
   async saveBackupSettings(next: BackupSettings) {

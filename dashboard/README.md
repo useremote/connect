@@ -50,6 +50,16 @@ While there's no account, `/sign-in` opens in **Create your account**: a name (a
 | `REMOTE_HOST` | `127.0.0.1` | Interface to listen on. |
 | `REMOTE_AUTH_FILE` | `.data/auth.json` | Where auth data is kept. |
 | `REMOTE_SESSION_HOURS` | `24` | How long a sign-in lasts. |
+| `REMOTE_UPDATE_REPO` | `matthmir/remote` | GitHub repository whose releases the update check reads. |
+| `REMOTE_UPDATE_TOKEN` | none | GitHub token that can read that repository's releases. Needed while the repository is private; without it the update button shows a warning that says so. |
+
+### Updates
+
+`server/update.ts` compares the `version` in `package.json` with the repository's published, stable releases (tags such as `v1.2.3`) at most every 30 minutes. While a newer release exists, an update button appears right of Settings in the sidebar. It opens every release since this version with its notes, then asks to confirm because the dashboard resets. Installing isn't wired up yet: `POST /api/update/install` answers that it isn't set up, and the page shows that message.
+
+## Shared with the host app
+
+`../shared/` holds what the dashboard and the host app (`../app/ui`) share: `theme.css` (font, OLED palette, icon sizes, scrollbars), `releases.ts` (version comparison and release notes) and `list-motion.ts`. Any element with `data-motion-list` animates rows as they are added or removed: `Card` and every `Table.Body` have it.
 
 ## Connecting real data
 

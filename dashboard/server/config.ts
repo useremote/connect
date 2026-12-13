@@ -5,6 +5,9 @@
 //   REMOTE_HOST           Interface to listen on. Default 127.0.0.1.
 //   REMOTE_AUTH_FILE      Where the owner, passkeys and sessions are stored. Default .data/auth.json.
 //   REMOTE_SESSION_HOURS  How long a sign-in lasts. Default 24.
+//   REMOTE_UPDATE_REPO    The GitHub repository whose releases the update check reads. Default matthmir/remote.
+//   REMOTE_UPDATE_TOKEN   A GitHub token that can read that repository's releases. Needed while it is private.
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join, resolve } from "node:path";
 
@@ -26,6 +29,10 @@ export const config = {
   sessionMs: (Number(process.env.REMOTE_SESSION_HOURS) || 24) * 60 * 60 * 1000,
   /** How long a passkey prompt can stay open. */
   ceremonyMs: 5 * 60 * 1000,
+  /** The version this dashboard is, from package.json. The update check compares releases with it. */
+  version: (JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as { version?: string }).version ?? "0.0.0",
+  updateRepo: process.env.REMOTE_UPDATE_REPO || "matthmir/remote",
+  updateToken: process.env.REMOTE_UPDATE_TOKEN || process.env.GITHUB_TOKEN || "",
   sessionCookie: "__Host-remote_session",
   ceremonyCookie: "__Host-remote_ceremony",
 };

@@ -1,6 +1,6 @@
 # Remote
 
-[remote.mattmir.com](https://remote.mattmir.com/) serves MoonlightWeb at the root through the existing Cloudflare Access application. MoonlightWeb captures the Windows desktop using its built-in native host. The old gateway, chooser and launcher are in [old](old/).
+[remote.mattmir.com](https://remote.mattmir.com/) serves MoonlightWeb at the root through the existing Cloudflare Access application. MoonlightWeb captures the Windows desktop using its built-in native host.
 
 ## Source build
 
