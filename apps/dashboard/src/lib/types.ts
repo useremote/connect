@@ -17,16 +17,6 @@ export interface Display {
   resolution?: string;
 }
 
-export interface DeviceSettings {
-  resolution: string;
-  frameRate: string;
-  quality: string;
-  audio: boolean;
-  clipboard: boolean;
-  shortcuts: boolean;
-  files: boolean;
-}
-
 export interface Device {
   id: string;
   name: string;
@@ -50,7 +40,10 @@ export interface Device {
   settings: DeviceSettings;
 }
 
-export type Role = "Admin" | "User" | "Temporary user" | "Guest";
+export type Role = "Admin" | "User" | "Temporary user";
+
+/** What an invited person may do: everything, everything a user does, or watching only. */
+export type Access = "full" | "user" | "view";
 
 export interface Session {
   id: string;
@@ -72,6 +65,10 @@ export interface User {
   initials: string;
   email: string;
   role: Role;
+  /** Absent for the owner and for accounts made before invitations carried access. */
+  access?: Access;
+  /** Human-readable end of a Temporary User's access, for example "In 3 days". */
+  expires?: string;
   methods: string;
   lastActive: string;
   you?: boolean;
@@ -88,21 +85,11 @@ export interface Me {
   passwordDetail?: string;
 }
 
-export interface GuestLink {
-  id: string;
-  label: string;
-  url: string;
-  deviceId: string;
-  access: "View only" | "Full control";
-  expires: string;
-  uses: string;
-}
-
 export interface AuditEvent {
   id: string;
   time: string;
   user: string;
-  tag: "Guest link" | "Session" | "Power" | "Sign-in" | "Settings" | "User";
+  tag: "Invite" | "Session" | "Power" | "Sign-in" | "Settings" | "User";
   text: string;
   target: string;
   ip: string;
@@ -171,82 +158,126 @@ export interface StreamStats {
 
 export type ConnectPhase = "waking" | "approval" | "connecting";
 
-// ---------- defaults ----------
-// Policy defaults for a new server. Fields that describe a specific installation start empty.
+// ---------- settings ----------
+// Every setting uses the key and the default of the Moonlight Web engine (linckosz/moonlight-web,
+// main), as a flat object per scope. docs/settings.md lists each key, its scope and what is
+// supported. The labels, options and limits that draw the controls live in settings.ts.
 
-export const defaultServerSettings = {
-  serverName: "",
-  publicAddress: "",
-  defQuality: "Balanced",
-  defFrameRate: "60 fps",
-  defAudio: true,
-  defResolution: "Match window",
-  defCodec: "Auto",
-  defClipboard: "Both ways",
-  defLockMouse: true,
-  defCursor: false,
-  maxSession: "No limit",
-  idleDisconnect: "After 30 min",
-  consent: "Never",
-  fileTransfer: true,
-  record: false,
-  keepRecordings: "30 days",
-  webAccess: "LAN only",
-  webrtc: true,
-  turn: "",
-  upnp: false,
-  twoStep: true,
-  approveDevices: true,
-  lockOnDisconnect: true,
-  idleTimeout: "1 hour",
-  lockout: "5 failed tries",
-  staySignedIn: "7 days",
-  passwordLength: "12 characters",
-  newAccounts: "Invite only",
-  defaultRole: "User",
-  tempExpire: "After 7 days",
-  guestExpire: "After 24 hours",
-  smtp: "",
-  emailOffline: true,
-  emailNewPlace: true,
-  webhook: "",
-  channel: "Stable",
-  checkUpdates: true,
-  keepHistory: "90 days",
+export type SettingValue = string | number | boolean;
+export type SettingScope = "global" | "device" | "session";
+
+/**
+ * Global scope: the server's `server.json`, owner only. Saved with `backend.saveServer`.
+ * The last block holds the defaults a new browser or device starts from; they also seed
+ * `defaultSessionSettings` and `defaultDeviceSettings` when saved.
+ */
+export const defaultGlobalSettings = {
+  // Server
+  instance_name: "",
+  http_port: 80,
+  https_port: 443,
+  autostart_enabled: false,
+  cert_auth_enabled: false,
+  pair_request_internet: false,
+  // Network
+  internet_access_enabled: false,
+  upnp_enabled: true,
+  ice_udp_mux: true,
+  stun_server: "",
+  transport_mode: "auto",
+  packet_marking: true,
+  auto_ip_detection: true,
+  lan_http_short_approval: true,
+  lan_http_short_hours: 8,
+  // Sessions
+  multi_session_enabled: false,
+  multi_session_level: "full",
+  viewer_mic_allowed: true,
+  stream_notifications: true,
+  virtual_display_exclusive: false,
+  remote_desktop_return: true,
+  keyboard_host_layout: false,
+  // Diagnostics
+  debug_mode: false,
+  verbose_logs: false,
+  // Defaults for new browsers and devices
+  stream_preset: "balanced",
+  stream_resolution: "auto-balanced",
+  stream_fps: 0,
+  stream_bitrate_auto: true,
+  video_enhancement: "on",
+  video_codec: "auto",
+  hdr_enabled: false,
+  chroma_444_enabled: false,
+  mute_host_audio: true,
+  gaming_mode: false,
+  show_performance_stats: false,
+  // Remote's own key: not part of the engine.
+  check_updates: true,
 };
 
-export type ServerSettings = typeof defaultServerSettings;
+export type GlobalSettings = typeof defaultGlobalSettings;
+/** What `backend.saveServer` receives. */
+export type ServerSettings = GlobalSettings;
+export const defaultServerSettings = defaultGlobalSettings;
 
+/**
+ * Device scope: how the host machine is captured and what happens on it. Kept per device and saved
+ * with `backend.saveDeviceSettings`.
+ */
+export const defaultDeviceSettings = {
+  video_codec: "auto",
+  hdr_enabled: false,
+  chroma_444_enabled: false,
+  mute_host_audio: true,
+  audio_source: "all",
+  quit_app_on_stop: false,
+  others_off: false,
+};
+
+export type DeviceSettings = typeof defaultDeviceSettings;
+
+/** Session scope: this browser's choices for one device, kept in localStorage. */
 export const defaultSessionSettings = {
-  quality: "Balanced",
-  resolution: "Match window",
-  scaling: "Fit to window",
-  frameRate: "60 fps",
-  monitor: "Primary display",
-  cursor: false,
-  hdr: false,
-  audio: true,
-  output: "Default",
-  mic: false,
-  clipboard: "Both ways",
-  fileTransfer: true,
-  mouseMode: "Absolute",
-  lockMouse: true,
-  shortcuts: true,
-  layout: "Match remote",
-  swapButtons: false,
-  reverseScroll: false,
-  gamepads: true,
-  viewOnly: false,
-  blankScreen: false,
-  blockInput: false,
-  codec: "Auto",
-  stats: false,
+  stream_preset: "balanced",
+  stream_resolution: "auto-balanced",
+  stream_height: 1080,
+  stream_custom_width: 1920,
+  stream_custom_height: 1080,
+  stream_fps: 0,
+  stream_bitrate: 20000,
+  stream_bitrate_auto: true,
+  video_enhancement: "on",
+  tearing_enabled: true,
+  show_performance_stats: false,
+  fullscreen_on_start: false,
+  hide_fs_handle: false,
+  gaming_mode: false,
+  mouse_sensitivity: 1,
+  invert_wheel: false,
+  cmd_ctrl_swap: false,
+  fullscreen_all_keys: false,
+  touch_screen: false,
+  touch_sensitivity: 2.2,
+  touch_pad_mode: "auto",
+  touch_pad_scale: 0.85,
+  touch_pad_opacity: 0.7,
+  touch_pad_vibrate: true,
+  touch_pad_outside: "mouse",
+  power_save: false,
+  mic_enabled: false,
+  mic_quality: "voice",
 };
 
 export type SessionSettings = typeof defaultSessionSettings;
 
-export const defaultDeviceSettings: DeviceSettings = { resolution: "Match window", frameRate: "60 fps", quality: "Balanced", audio: true, clipboard: true, shortcuts: false, files: true };
+/** Keep only the known keys of a stored object, with the right type, filling gaps from `defaults`. */
+export function normalizeSettings<T extends Record<string, SettingValue>>(defaults: T, raw: unknown): T {
+  const out: Record<string, SettingValue> = { ...defaults };
+  if (raw && typeof raw === "object")
+    for (const [k, v] of Object.entries(raw as Record<string, unknown>)) if (k in defaults && typeof v === typeof defaults[k]) out[k] = v as SettingValue;
+  return out as T;
+}
 
 export const defaultBackupSettings = { auto: true, schedule: "Daily at 03:00", keep: "Last 14", location: "" };
 export type BackupSettings = typeof defaultBackupSettings;

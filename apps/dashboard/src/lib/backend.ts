@@ -5,21 +5,21 @@
 // Until a backend is connected, every action rejects with NotConnectedError and the UI says so.
 // Nothing pretends to succeed.
 
-import type { BackupSettings, ConnectPhase, DeviceSettings, DeviceType, GuestLink, Me, ReleaseCheck, Role, ServerSettings, SignInMethods, SsoConfig } from "./types";
+import type { Access, BackupSettings, ConnectPhase, DeviceSettings, DeviceType, Me, ReleaseCheck, ServerSettings, SignInMethods, SsoConfig } from "./types";
 
 /** A password sign-in may need the authenticator code next; single sign-on leaves the page. */
 export type SignInResult = Me | "needs-code" | "redirecting";
 
-export interface GuestLinkRequest {
+/** An invitation. Only the owner may send one. The invited account is always a User. */
+export interface InviteRequest {
+  email: string;
+  /** The device the invited person may use. */
   deviceId: string;
-  label: string;
-  viewOnly: boolean;
-  /** "1 hour", "24 hours", "7 days" */
-  expires: string;
-  /** "Once", "5 times", "No limit" */
-  uses: string;
-  /** Someone at the device must allow each connection. */
-  askApproval: boolean;
+  access: Access;
+  /** A whole number from 1 to 8760. Set, the person is a Temporary User and loses access after that many hours. */
+  hours?: number;
+  /** "email" sends the invitation. "copy" returns the link for the owner to pass on. */
+  delivery: "email" | "copy";
 }
 
 export interface Backend {
@@ -46,11 +46,10 @@ export interface Backend {
   sendClipboard(deviceId: string): Promise<void>;
 
   // access
-  createGuestLink(req: GuestLinkRequest): Promise<GuestLink>;
-  revokeLink(id: string): Promise<void>;
-  inviteUser(email: string, role: string, expiry: string): Promise<void>;
+  /** Resolves with `url` when `delivery` is "copy". */
+  inviteUser(req: InviteRequest): Promise<{ url?: string }>;
+  /** Revokes the person's access. */
   removeUser(id: string): Promise<void>;
-  changeRole(id: string, role: Role): Promise<void>;
   renamePasskey(id: string, name: string): Promise<void>;
   deletePasskey(id: string): Promise<void>;
   /** Called once at startup. Resolve with the signed-in user if a session already exists, or null. */

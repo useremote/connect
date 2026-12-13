@@ -4,18 +4,19 @@ import { Button } from "@cloudflare/kumo/components/button";
 import { Empty } from "@cloudflare/kumo/components/empty";
 import { Input } from "@cloudflare/kumo/components/input";
 import { Meter } from "@cloudflare/kumo/components/meter";
-import { Select } from "@cloudflare/kumo/components/select";
-import { Switch } from "@cloudflare/kumo/components/switch";
 import { Tabs } from "@cloudflare/kumo/components/tabs";
 import { Text } from "@cloudflare/kumo/components/text";
 import { Tooltip } from "@cloudflare/kumo/components/tooltip";
 import { PencilSimpleIcon, SunHorizonIcon } from "@phosphor-icons/react";
-import type { Device } from "../lib/types";
+import type { Device, DeviceSettings } from "../lib/types";
+import { defaultDeviceSettings, normalizeSettings } from "../lib/types";
+import { deviceFields } from "../lib/settings";
 import { navigate } from "../lib/router";
 import { actions, openDialog, useStore } from "../lib/store";
 import { deviceIcon } from "../lib/icons";
-import { Card, CopyButton, Meta, NoMatches, PinToggle, Row, SearchInput, SettingRow, SettingsSearchScope, SettingsSection, StatusBadge } from "../components/common";
+import { Card, CopyButton, Meta, PinToggle, Row, SearchInput, SettingRow, SettingsSearchScope, SettingsSection, StatusBadge } from "../components/common";
 import { DeviceMenu } from "../components/dialogs";
+import { ScopeSettings } from "../components/scope-settings";
 import { AppShell } from "../components/shell";
 import { ConnectButton } from "./devices";
 
@@ -154,88 +155,53 @@ export function DeviceOverviewPage({ id }: { id: string }) {
   );
 }
 
-const settingLabels = {
-  general: ["Device name", "Address"],
-  display: ["Resolution", "Frame rate", "Stream quality"],
-  input: ["Play audio", "Share clipboard", "Capture system shortcuts", "Allow file transfer"],
-  danger: ["Remove from this server"],
-};
+const generalLabels = ["Device name", "Address"];
+const dangerLabels = ["Remove from this server"];
 
 export function DeviceSettingsPage({ id }: { id: string }) {
   const device = useStore((s) => s.devices.find((d) => d.id === id));
-  const [draft, setDraft] = useState(device?.settings);
+  const [draft, setDraft] = useState<DeviceSettings | undefined>(device && normalizeSettings(defaultDeviceSettings, device.settings));
   const [name, setName] = useState(device?.name ?? "");
   const [query, setQuery] = useState("");
   useEffect(() => {
-    setDraft(device?.settings);
+    setDraft(device && normalizeSettings(defaultDeviceSettings, device.settings));
     setName(device?.name ?? "");
-  }, [device?.id, device?.name]);
+  }, [device?.id, device?.name, device?.settings]);
   if (!device || !draft) return <NotFound />;
 
-  const set = <K extends keyof Device["settings"]>(k: K, v: Device["settings"][K]) => setDraft({ ...draft, [k]: v });
-  const dirty = name !== device.name || (Object.keys(draft) as (keyof Device["settings"])[]).some((k) => draft[k] !== device.settings[k]);
-  const q = query.trim().toLowerCase();
-  const all = ["General", "Display", "Input and audio", "Danger zone", ...Object.values(settingLabels).flat()];
-  const anyMatch = !q || all.some((l) => l.toLowerCase().includes(q));
-  const sel = (label: string, k: "resolution" | "frameRate" | "quality", options: string[]) => (
-    <SettingRow label={label}>
-      <Select aria-label={label} className="w-44" value={draft[k]} onValueChange={(v) => set(k, v as string)} items={Object.fromEntries(options.map((o) => [o, o]))} />
-    </SettingRow>
-  );
-  const sw = (label: string, k: "audio" | "clipboard" | "shortcuts" | "files") => (
-    <SettingRow label={label}>
-      <Switch aria-label={label} checked={draft[k]} onCheckedChange={(v) => set(k, v)} />
-    </SettingRow>
-  );
+  const saved = normalizeSettings(defaultDeviceSettings, device.settings);
+  const dirty = name !== device.name || (Object.keys(draft) as (keyof DeviceSettings)[]).some((k) => draft[k] !== saved[k]);
 
   return (
     <AppShell crumbs={[{ label: "Devices", href: "/devices" }, { label: device.name }]}>
       <DeviceHeader device={device} tab="settings" />
       <SearchInput label="Search device settings" value={query} onChange={setQuery} className="w-full max-w-80" />
       <SettingsSearchScope query={query}>
-        {anyMatch ? (
-          <div className="grid items-start gap-6 lg:grid-cols-2">
-            <div className="grid gap-6">
-              <SettingsSection title="General" labels={settingLabels.general}>
-                <SettingRow label="Device name">
-                  <Input aria-label="Device name" className="w-44" value={name} onChange={(e) => setName(e.currentTarget.value)} />
-                </SettingRow>
-                <SettingRow label="Address">
-                  <span className="text-base text-kumo-subtle tabular-nums">{device.address}</span>
-                  <CopyButton text={device.address} />
-                </SettingRow>
-              </SettingsSection>
-              <SettingsSection title="Display" labels={settingLabels.display}>
-                {sel("Resolution", "resolution", ["Match window", "1920 × 1080", "2560 × 1440", "3840 × 2160"])}
-                {sel("Frame rate", "frameRate", ["30 fps", "60 fps", "120 fps", "144 fps"])}
-                {sel("Stream quality", "quality", ["Low latency", "Balanced", "Best quality"])}
-              </SettingsSection>
-            </div>
-            <div className="grid gap-6">
-              <SettingsSection title="Input and audio" labels={settingLabels.input}>
-                {sw("Play audio", "audio")}
-                {sw("Share clipboard", "clipboard")}
-                {sw("Capture system shortcuts", "shortcuts")}
-                {sw("Allow file transfer", "files")}
-              </SettingsSection>
-              <SettingsSection title="Danger zone" labels={settingLabels.danger}>
-                <SettingRow label="Remove from this server">
-                  <Button variant="secondary-destructive" onClick={() => openDialog("remove", { deviceId: device.id })}>
-                    Remove device
-                  </Button>
-                </SettingRow>
-              </SettingsSection>
-            </div>
-          </div>
-        ) : (
-          <NoMatches query={query} />
-        )}
+        <SettingsSection title="General" labels={generalLabels}>
+          <SettingRow label="Device name">
+            <Input aria-label="Device name" className="w-56" value={name} onChange={(e) => setName(e.currentTarget.value)} />
+          </SettingRow>
+          <SettingRow label="Address">
+            <span className="text-base text-kumo-subtle tabular-nums">{device.address}</span>
+            <CopyButton text={device.address} />
+          </SettingRow>
+        </SettingsSection>
+      </SettingsSearchScope>
+      <ScopeSettings fields={deviceFields} values={draft} query={query} onChange={(k, v) => setDraft({ ...draft, [k]: v })} />
+      <SettingsSearchScope query={query}>
+        <SettingsSection title="Danger zone" labels={dangerLabels}>
+          <SettingRow label="Remove from this server">
+            <Button variant="secondary-destructive" onClick={() => openDialog("remove", { deviceId: device.id })}>
+              Remove device
+            </Button>
+          </SettingRow>
+        </SettingsSection>
       </SettingsSearchScope>
       <div className="flex justify-end gap-2">
         <Button
           disabled={!dirty}
           onClick={() => {
-            setDraft(device.settings);
+            setDraft(saved);
             setName(device.name);
           }}
         >

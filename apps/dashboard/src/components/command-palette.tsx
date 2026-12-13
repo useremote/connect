@@ -5,7 +5,6 @@ import {
   ClockCounterClockwiseIcon,
   GearSixIcon,
   KeyIcon,
-  LinkIcon,
   PlusIcon,
   UserPlusIcon,
   UsersIcon,
@@ -31,6 +30,7 @@ interface Group {
 export function AppCommandPalette() {
   const open = useStore((s) => s.paletteOpen);
   const devices = useStore((s) => s.devices);
+  const isOwner = useStore((s) => s.me?.role === "Admin");
   const [search, setSearch] = useState("");
 
   useEffect(() => {
@@ -74,15 +74,14 @@ export function AppCommandPalette() {
         label: "Actions",
         items: [
           { id: "a-add", title: "Add device", hint: "Action", icon: <PlusIcon size={16} />, run: () => openDialog("add-device") },
-          { id: "a-invite", title: "Invite user", hint: "Action", icon: <UserPlusIcon size={16} />, run: () => openDialog("invite") },
-          { id: "a-guest", title: "Create guest link", hint: "Action", icon: <LinkIcon size={16} />, run: () => openDialog("share") },
+          ...(isOwner ? [{ id: "a-invite", title: "Invite user", hint: "Action", icon: <UserPlusIcon size={16} />, run: () => openDialog("invite") }] : []),
         ],
       },
     ];
     const q = search.trim().toLowerCase();
     if (!q) return all;
     return all.map((g) => ({ ...g, items: g.items.filter((i) => i.title.toLowerCase().includes(q) || i.hint.toLowerCase().includes(q)) })).filter((g) => g.items.length);
-  }, [devices, search]);
+  }, [devices, search, isOwner]);
 
   const close = () => {
     setState({ paletteOpen: false });

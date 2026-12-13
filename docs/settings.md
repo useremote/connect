@@ -1,0 +1,158 @@
+# Settings and invitations
+
+The dashboard exposes the settings of the streaming engine under the engine's own keys. Keys, defaults and value sets were read from [linckosz/moonlight-web](https://github.com/linckosz/moonlight-web) `main` at `03354fdd` (`frontend/js/ui/SettingsView.js`, `backend/src/server/AppSettings.cpp`, `routes/SystemRoutes.cpp`). The engine has no scopes of its own: it keeps browser preferences in `localStorage` (`mw-streaming-settings`) and seeds new browsers from `server.json`. Remote splits the same keys into three scopes.
+
+## Contract
+
+Each scope is one flat object of primitive values, with the defaults and types exported from `apps/dashboard/src/lib/types.ts`. The controls, labels and limits are in `src/lib/settings.ts`.
+
+| Scope | Type and defaults | Saved by | Stored |
+| --- | --- | --- | --- |
+| Global | `GlobalSettings`, `defaultGlobalSettings` (aliases `ServerSettings`, `defaultServerSettings`) | `backend.saveServer(settings)`, owner only | `server.json` |
+| Device | `DeviceSettings`, `defaultDeviceSettings` | `backend.saveDeviceSettings(id, settings, name)` | per device, on the server |
+| Session | `SessionSettings`, `defaultSessionSettings` | `setSessionSetting` in the store | this browser, `remote.sessionSettings.v2`, per device |
+
+- `normalizeSettings(defaults, raw)` keeps known keys of the right type and fills the rest, so a backend may send partial objects. `hydrate()` applies it to `server` and to every `device.settings`.
+- `saveServer` copies every Global key that also exists in Session into `sessionDefaults`, which "Reset to defaults" restores.
+- A scope with no controls shows the popup "No settings found." The Global scope has none for anyone but the owner.
+- Numbers keep the engine's unit. `stream_bitrate` is in kbps and shown in Mbps.
+- A control stays off, with the reason as its help text, when the browser cannot use it: `touch_*` needs touch input, `tearing_enabled` needs Chromium on a computer, `mic_*` needs `getUserMedia`. A control that depends on another key (for example `stream_height` on `stream_resolution = fixed`) is off while the other value does not match.
+- The session toolbar's audio mute and display picker have no engine key. They live in component state and are not saved.
+
+## Global scope
+
+Behavior is what the engine does with the key. "UI" is whether a control exists.
+
+| Key | Default | Behavior | UI |
+| --- | --- | --- | --- |
+| `instance_name` | `""` | Name in every paired browser's header. Empty uses the computer's name. 32 characters at most | yes |
+| `http_port`, `https_port` | `80`, `443` | Listener ports. A changed HTTPS port rebinds the listener | yes |
+| `autostart_enabled` | `false` | Start at sign-in. Read from the OS login item, only where supported | yes |
+| `cert_auth_enabled` | `false` | Certificate sign-in | yes |
+| `pair_request_internet` | `false` | Pair by QR code from outside the LAN | yes |
+| `internet_access_enabled` | `false` | Internet access. Forced off in the LAN-only edition | yes |
+| `upnp_enabled` | `true` | UPnP port mapping | yes |
+| `ice_udp_mux` | `true` | One shared UDP port for streams. Applied by a restart. Default is on for Windows, Linux and macOS | yes |
+| `stun_server` | `""` | STUN server. Empty uses built-in public servers | yes |
+| `transport_mode` | `auto` | One of `auto`, `all`, `webrtc-media-udp`, `webrtc-dc-udp`, `webrtc-media-tcp`, `webrtc-dc-tcp`, `wss`. `all` is the auto chain with `wss` offered. It is not offered as a choice | yes, without `all` |
+| `packet_marking` | `true` | DSCP marking of stream packets | yes |
+| `auto_ip_detection` | `true` | Detect the host address | yes |
+| `lan_http_short_approval` | `true` | Let a TV on plain HTTP in for a while. Turning it off ends those sessions | yes |
+| `lan_http_short_hours` | `8` | Hours of that access: 2, 4, 8 or 12. Anything else is refused | yes |
+| `multi_session_enabled` | `false` | Several devices on one stream | yes |
+| `multi_session_level` | `full` | `viewer`, `gamer`, `desktop` or `full`. An unknown value reads as `viewer` | yes |
+| `viewer_mic_allowed` | `true` | Whether the host takes a viewer's microphone | yes |
+| `stream_notifications` | `true` | Tell the desktop when someone streams | yes |
+| `virtual_display_exclusive` | `false` | Turn other screens off while streaming the virtual display. Windows, once the virtual display is installed | yes |
+| `remote_desktop_return` | `true` | Lock the screen after a Remote Desktop session. Windows service only | yes |
+| `keyboard_host_layout` | `false` | Use the host's layout for the touch keyboard. Linux only | yes |
+| `debug_mode` | `false` (`true` in a dev build) | Shows debug-only options | yes |
+| `verbose_logs` | `false` | Detailed logs. Counts only where the file holds it | yes |
+| `stream_preset` | `balanced` | Preset a new browser starts from: `performance`, `balanced`, `quality`, `custom` | yes |
+| `stream_resolution` | `auto-balanced` | Resolution rule. See Session scope | yes |
+| `stream_fps` | `0` | 0 follows the screen's refresh rate | yes |
+| `stream_bitrate_auto` | `true` | Bitrate follows the resolution and HDR | yes |
+| `video_enhancement` | `on` | `on` or `off` | yes |
+| `video_codec` | `auto` | `auto`, `h264`, `hevc`, `av1` | yes |
+| `hdr_enabled`, `chroma_444_enabled` | `false` | HDR and 4:4:4 | yes |
+| `mute_host_audio` | `true` | Mute the host while streaming | yes |
+| `gaming_mode` | `false` | Pointer lock. The engine's page treats a missing key as on | yes |
+| `show_performance_stats` | `false` | Statistics overlay | yes |
+| `check_updates` | `true` | Remote's own key, not the engine's | yes |
+
+The last block above is the engine's "defaults for first visit". It reaches a browser only until that browser saves its own.
+
+### Global keys with no control
+
+| Key | Default | Why there is no control |
+| --- | --- | --- |
+| `remember_me_days` | `90` | Set in `server.json` only. The engine warns above the default until `remember_me_days_acknowledged` matches |
+| `max_allowed_frame_rate`, `max_allowed_bitrate`, `max_allowed_stream_width`, `max_allowed_stream_height` | `0` | Administrator ceilings. "No Settings control writes them." `0` is none |
+| `session_idle_timeout_minutes` | engine default | File only. `0` is never |
+| `audio_time_stretch` | `true` | File only |
+| `keyboard_mapping` | `false` | File only, experimental. Shows the Keyboard Mapping button |
+| `latency_flag_enabled` | `false` | File only. Paints a band on the host's screen at every click, so it is a measuring tool |
+| `ice_tcp_passive`, `ice_tcp_443` | `true` | File only. TCP candidates for networks without UDP. 443 is asked for when a browser needs it |
+| `native_video_pipeline` | `auto` | `auto`, `d3d11`, `d3d12`, `vaapi`, `vulkan`. Only where the machine has a choice |
+| `native_host_enabled`, `native_tuning`, `native_video_codec`, `rtp_video`, `stream_worker_enabled` | engine default | Engine internals |
+| `mic_device` | `""` | Host side microphone device |
+| `multi_session_pin` | none | Six digits. Written by the engine's multi-session page |
+| `booth_stream_pin`, `share_in_booth_mode`, `share_guests_admin_windows`, `shared_feed_enabled` | `false`, `false`, `false`, `true` | Booth and sharing features. Remote removes guest access, so they stay off |
+| `remote_admin_enabled`, `remote_admin_internet`, `admin_password` | `true`, `false` | The engine's own admin sign-in. Remote signs in through the dashboard |
+| `session_location_enabled`, `session_metrics_enabled`, `metrics_consent`, `internet_consent`, `update_relay_enabled` | `false`, `true`, none, none, `true` | Privacy and update relay choices of the engine |
+| `debug_dev_standard_ports`, `debug_ice_drop_udp`, `debug_ice_mux_refuse`, `debug_tunnel_public_address`, `keyboard_debug` | `false` | Test hooks |
+| `app_id`, `host_apps*`, `gamescope_apps`, `virtual_display_gpu`, `setup_completed`, `unique_id`, `rendezvous_*`, `tunnel`, `mux`, `media`, `domain`, `public_ip`, `lan_ip`, `cert_pem`, `cert_key`, `certificate_token`, `hmac_key`, `host_signing_key`, `provisioning_applied`, `host_session_repair_before` | none | State, identity and secrets. Never a setting, and Remote never shows them |
+
+## Device scope
+
+The engine keeps these in the browser. Remote keeps them per device because they depend on the host machine.
+
+| Key | Default | Behavior | UI |
+| --- | --- | --- | --- |
+| `video_codec` | `auto` | `auto` asks H.264 first under the Performance preset where this browser decodes it in hardware. `pyrowave` exists in the engine for Ethernet hosts and is not offered | yes |
+| `hdr_enabled` | `false` | Needs HEVC or AV1 and a screen in HDR mode. Off elsewhere | yes |
+| `chroma_444_enabled` | `false` | Needs a 4:4:4 decoder | yes |
+| `mute_host_audio` | `true` | Mutes the host. Fixed by the server while several devices share a stream | yes |
+| `audio_source` | `all` | `all`, `focused` (the app in focus), or `app:<name>.exe`. Needs the Windows 11 native host. Other values read as `all`. Per app choice is not offered | yes, without `app:` |
+| `quit_app_on_stop` | `false` | Quit the streamed app when the stream ends | yes |
+| `others_off` | engine: unset | Turn the host's other screens off. Unset follows the PC's default. Remote stores `false` | yes |
+
+## Session scope
+
+Stored in the browser, per device.
+
+| Key | Default | Behavior | UI |
+| --- | --- | --- | --- |
+| `stream_preset` | `balanced` | A preset sets `stream_resolution`, `stream_fps`, `stream_bitrate_auto`, `video_enhancement` and `video_codec`. Changing one makes it `custom` | yes |
+| `stream_resolution` | `auto-balanced` | `auto-perf`, `auto-balanced`, `auto`, `device`, `custom`, `fixed` | yes |
+| `stream_height` | `1080` | Height for `fixed`: 720, 1080, 1440 or 2160 | yes |
+| `stream_custom_width`, `stream_custom_height` | `1920`, `1080` | Size for `custom`, 360 to 4096 | yes |
+| `stream_fps` | `0` | 0 follows the screen. Choices 30, 60, 90, 120, 144 | yes |
+| `stream_bitrate` | `20000` | kbps. Used only when `stream_bitrate_auto` is false. Slider maximum 150 Mbps, lower under an administrator ceiling | yes |
+| `stream_bitrate_auto` | `true` | Follow the estimate until the slider is moved | yes |
+| `video_enhancement` | `on` | Upscale and sharpen. Not applied under Power saving | yes |
+| `tearing_enabled` | `true` on Chromium desktop, else `false` | Present on decode. Chromium on a computer only | yes |
+| `show_performance_stats` | `false` | Statistics overlay | yes |
+| `fullscreen_on_start` | `false` | Asked on the launch click | yes |
+| `hide_fs_handle` | `false` | Hide the full screen handle | yes |
+| `gaming_mode` | `false` | Pointer lock. Only where the browser supports it | yes |
+| `mouse_sensitivity` | `1` | 0.25 to 4 | yes |
+| `invert_wheel` | `false` | Per device, where a wheel can be told from a trackpad | yes |
+| `cmd_ctrl_swap` | `false` | Swap Cmd and Ctrl between a Mac and a PC | yes |
+| `fullscreen_all_keys` | `false` | Send every key in full screen | yes |
+| `touch_screen` | `false` | Direct touch instead of a trackpad. Touch devices only | yes |
+| `touch_sensitivity` | `2.2` | 0.5 to 5. Touch devices only | yes |
+| `touch_pad_mode` | `auto` | `auto`, `always`, `never` | yes |
+| `touch_pad_scale`, `touch_pad_opacity` | `0.85`, `0.7` | 0.8 to 1.4 and 0.2 to 1 | yes |
+| `touch_pad_vibrate` | `true` | Vibrate on press | yes |
+| `touch_pad_outside` | `mouse` | `mouse` or `ignore` | yes |
+| `power_save` | `false` | Lightest pipeline. Touch devices only in the engine | yes |
+| `mic_enabled` | `false` | Send this device's microphone, once the host allows it | yes |
+| `mic_quality` | `voice` | `voice` or `clean` | yes |
+
+### Session keys with no control
+
+`stream_aspect` (`auto`, debug builds only), `stream_aspect_forced`, `video_enhancement_algo` (debug builds only, `auto`), `video_worker` (hidden, `auto`), `gamepad_profile` (`auto`, debug builds only), `touch_pad_layout` and `touch_pad_style` (edited on screen), `mic_chosen`, `stream_bitrate_preset`, `stream_custom`, `power_save_backup`, `seamless_switching`, `tearing_default_v2`. They are bookkeeping or debug options. Per browser features outside the saved object are also not offered: language, controller remapping, HID passthrough, key mapping and support links.
+
+## Invitations
+
+The owner invites people from Users. Nobody else sees the button or the dialog. Guest links and role editing no longer exist.
+
+```ts
+backend.inviteUser(req: InviteRequest): Promise<{ url?: string }>
+
+interface InviteRequest {
+  email: string;
+  deviceId: string;
+  access: "full" | "user" | "view"; // Full Access, User Access, View Only. No default
+  hours?: number;                   // whole number, 1 to 8760
+  delivery: "email" | "copy";
+}
+```
+
+- The invited account is always a User. The dialog shows the role read only.
+- `access` has no default. The buttons stay off until one is chosen.
+- `hours` set makes the account a Temporary User that loses access after that many hours. Unset means access that does not end.
+- `delivery: "email"` sends the invitation. `delivery: "copy"` must resolve with `url`, which the dialog shows and copies.
+- `backend.removeUser(id)` revokes access. The Users table shows each person's access (`User.access`) and, for a Temporary User, when it ends (`User.expires`).
+- Removed from `Backend`: `createGuestLink`, `revokeLink`, `changeRole`. Removed from state: `guestLinks`. The audit tag `Guest link` is now `Invite`.

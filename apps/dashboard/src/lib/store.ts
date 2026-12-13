@@ -2,11 +2,13 @@
 // It starts empty. Real data comes in through `hydrate()`, and every change goes through `backend`.
 import { useSyncExternalStore } from "react";
 import { createKumoToastManager } from "@cloudflare/kumo/components/toast";
-import { backend, NotConnectedError, type GuestLinkRequest } from "./backend";
+import { backend, NotConnectedError, type InviteRequest } from "./backend";
 import {
   defaultBackupSettings,
+  defaultDeviceSettings,
   defaultServerSettings,
   defaultSessionSettings,
+  normalizeSettings,
   type AuditEvent,
   type AuthSettings,
   type SignInMethods,
@@ -16,12 +18,10 @@ import {
   type Device,
   type DeviceSettings,
   type DeviceType,
-  type GuestLink,
   type HistoryEntry,
   type Me,
   type Passkey,
   type ReleaseCheck,
-  type Role,
   type ServerSettings,
   type Service,
   type Session,
@@ -36,12 +36,10 @@ export type DialogKind =
   | "power"
   | "wake"
   | "remove"
-  | "share"
   | "in-use"
   | "edit-device"
   | "add-device"
   | "invite"
-  | "revoke-link"
   | "disconnect";
 
 export interface State {
@@ -57,7 +55,6 @@ export interface State {
   devices: Device[];
   sessions: Session[];
   users: User[];
-  guestLinks: GuestLink[];
   events: AuditEvent[];
   history: HistoryEntry[];
   passkeys: Passkey[];
@@ -84,7 +81,7 @@ export type ServerData = Omit<State, "authReady" | "setupNeeded" | "signInMethod
 
 // Pins and per-device stream preferences are this browser's choices, so they live in localStorage.
 const PINS = "remote.pins";
-const STREAM_PREFS = "remote.sessionSettings";
+const STREAM_PREFS = "remote.sessionSettings.v2";
 const readPreference = <T,>(key: string, legacyKey: string, fallback: T): T => {
   try {
     const value = localStorage.getItem(key) ?? localStorage.getItem(legacyKey);
@@ -93,6 +90,11 @@ const readPreference = <T,>(key: string, legacyKey: string, fallback: T): T => {
     return fallback;
   }
 };
+/** Stored per-device choices, kept only where they still name a known setting of the right type. */
+function readStreamPreferences(): Record<string, SessionSettings> {
+  const stored = readPreference<Record<string, unknown>>(STREAM_PREFS, STREAM_PREFS, {});
+  return Object.fromEntries(Object.entries(stored).map(([id, raw]) => [id, normalizeSettings(defaultSessionSettings, raw)]));
+}
 const pins = new Set<string>(readPreference<string[]>(PINS, "relay.pins", []));
 
 let state: State = {
@@ -104,7 +106,6 @@ let state: State = {
   devices: [],
   sessions: [],
   users: [],
-  guestLinks: [],
   events: [],
   history: [],
   passkeys: [],
@@ -116,7 +117,7 @@ let state: State = {
   backupSettings: defaultBackupSettings,
   server: defaultServerSettings,
   sessionDefaults: defaultSessionSettings,
-  sessionSettings: readPreference<Record<string, SessionSettings>>(STREAM_PREFS, "relay.sessionSettings", {}),
+  sessionSettings: readStreamPreferences(),
   streamStats: {},
   dialog: { kind: null, payload: {} },
   paletteOpen: false,
@@ -138,7 +139,8 @@ export function setState(patch: Partial<State> | ((s: State) => Partial<State>))
 
 /** Load real data. Pass any subset; omitted keys keep their current value. Pins from this browser are applied to devices. */
 export function hydrate(data: Partial<ServerData>) {
-  if (data.devices) data = { ...data, devices: data.devices.map((d) => ({ ...d, pinned: d.pinned || pins.has(d.id) })) };
+  if (data.devices) data = { ...data, devices: data.devices.map((d) => ({ ...d, pinned: d.pinned || pins.has(d.id), settings: normalizeSettings(defaultDeviceSettings, d.settings) })) };
+  if (data.server) data = { ...data, server: normalizeSettings(defaultServerSettings, data.server) };
   setState(data);
 }
 
@@ -386,46 +388,28 @@ export const actions = {
   sendKeys: (deviceId: string, combo: string) => run(() => backend.sendKeys(deviceId, combo), `Couldn't send ${combo}`),
   sendClipboard: (deviceId: string) => run(() => backend.sendClipboard(deviceId), "Couldn't send the clipboard"),
 
-  async createGuestLink(req: GuestLinkRequest): Promise<GuestLink | null> {
+  /** Resolves to the invitation result, or null when it failed. Email shows a toast; a copied link is for the dialog to show. */
+  async inviteUser(req: InviteRequest): Promise<{ url?: string } | null> {
     try {
-      const link = await backend.createGuestLink(req);
-      setState((s) => ({ guestLinks: [link, ...s.guestLinks] }));
-      return link;
+      const result = await backend.inviteUser(req);
+      if (req.delivery === "email") toasts.add({ title: `Invite sent to ${req.email}`, timeout: 3000 });
+      return result;
     } catch (e) {
-      failed("Couldn't create the link", e);
+      failed(req.delivery === "email" ? "Couldn't send the invite" : "Couldn't create the invite link", e);
       return null;
     }
   },
-
-  async revokeLink(id: string) {
-    if (await run(() => backend.revokeLink(id), "Couldn't revoke the link", "Link revoked")) setState((s) => ({ guestLinks: s.guestLinks.filter((g) => g.id !== id) }));
-  },
-
-  inviteUser: (email: string, role: string, expiry: string) => run(() => backend.inviteUser(email, role, expiry), "Couldn't send the invite", `Invite sent to ${email}`),
 
   removeUser(id: string) {
     const before = state.users;
     const u = state.users.find((x) => x.id === id);
     if (!u) return;
     undoable(
-      `${u.name} removed`,
+      `${u.name}'s access revoked`,
       () => setState((s) => ({ users: s.users.filter((x) => x.id !== id) })),
       () => setState({ users: before }),
       () => backend.removeUser(id),
-      `Couldn't remove ${u.name}`,
-    );
-  },
-
-  changeRole(id: string, role: Role) {
-    const before = state.users;
-    const u = state.users.find((x) => x.id === id);
-    if (!u) return;
-    undoable(
-      `${u.name} is now ${role === "Admin" ? "an admin" : role.toLowerCase()}`,
-      () => setState((s) => ({ users: s.users.map((x) => (x.id === id ? { ...x, role } : x)) })),
-      () => setState({ users: before }),
-      () => backend.changeRole(id, role),
-      `Couldn't change ${u.name}'s role`,
+      `Couldn't revoke ${u.name}'s access`,
     );
   },
 
@@ -441,20 +425,10 @@ export const actions = {
 
   async saveServer(next: ServerSettings) {
     if (!(await run(() => backend.saveServer(next), "Couldn't save the settings", "Settings saved"))) return false;
-    // Session defaults on the Settings page are the same values Reset to defaults restores.
+    // Keys that exist in both scopes are the defaults a session starts from, and what Reset restores.
     setState((s) => ({
       server: next,
-      sessionDefaults: {
-        ...s.sessionDefaults,
-        quality: next.defQuality,
-        frameRate: next.defFrameRate,
-        audio: next.defAudio,
-        resolution: next.defResolution,
-        clipboard: next.defClipboard,
-        lockMouse: next.defLockMouse,
-        cursor: next.defCursor,
-        codec: next.defCodec,
-      },
+      sessionDefaults: { ...s.sessionDefaults, ...Object.fromEntries(Object.keys(s.sessionDefaults).filter((k) => k in next).map((k) => [k, next[k as keyof ServerSettings]])) },
     }));
     return true;
   },
@@ -462,7 +436,7 @@ export const actions = {
   restartService: (id: string, name: string) => run(() => backend.restartService(id), `Couldn't restart ${name}`, `Restarting ${name}`),
   /** A failed check still shows the update button, which then says what went wrong. */
   async checkForUpdates() {
-    if (!state.me || !state.server.checkUpdates) return;
+    if (!state.me || !state.server.check_updates) return;
     try {
       setState({ releases: await backend.checkForUpdates() });
     } catch (e) {
@@ -479,7 +453,7 @@ export const actions = {
   restoreBackup: (id: string) => run(() => backend.restoreBackup(id), "Couldn't restore the backup", "Restoring the backup"),
   downloadBackup: (id: string) => run(() => backend.downloadBackup(id), "Couldn't download the backup"),
 
-  setSessionSetting(deviceId: string, key: keyof SessionSettings, value: SessionSettings[keyof SessionSettings]) {
+  setSessionSetting<K extends keyof SessionSettings>(deviceId: string, key: K, value: SessionSettings[K]) {
     setState((s) => ({ sessionSettings: { ...s.sessionSettings, [deviceId]: { ...(s.sessionSettings[deviceId] ?? s.sessionDefaults), [key]: value } } }));
   },
 

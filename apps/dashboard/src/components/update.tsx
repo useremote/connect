@@ -14,7 +14,7 @@ const dateFormat = new Intl.DateTimeFormat(undefined, { month: "short", day: "nu
 
 /** Asks the server for new releases while someone is signed in. Renders nothing. */
 export function UpdateWatcher() {
-  const checkUpdates = useStore((s) => s.server.checkUpdates);
+  const checkUpdates = useStore((s) => s.server.check_updates);
   useEffect(() => {
     void actions.checkForUpdates();
     const timer = setInterval(() => void actions.checkForUpdates(), CHECK_EVERY_MS);

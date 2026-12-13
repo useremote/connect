@@ -10,8 +10,10 @@ import { Text } from "@cloudflare/kumo/components/text";
 import { ArchiveIcon, DownloadSimpleIcon, WarningIcon } from "@phosphor-icons/react";
 import type { Backup, ServerSettings, Service } from "../lib/types";
 import { navigate } from "../lib/router";
-import { actions, toasts, useStore } from "../lib/store";
-import { Card, ConfirmDialog, NoMatches, PageHeader, Row, SearchInput, SectionHeading, SettingRow, SettingsSearchScope, SettingsSection } from "../components/common";
+import { actions, useStore } from "../lib/store";
+import { globalFields } from "../lib/settings";
+import { Card, ConfirmDialog, PageHeader, Row, SearchInput, SectionHeading, SettingRow } from "../components/common";
+import { ScopeSettings } from "../components/scope-settings";
 import { AppShell } from "../components/shell";
 
 type Tab = "general" | "health" | "backups";
@@ -38,139 +40,29 @@ export function SettingsPage({ tab }: { tab: Tab }) {
 
 // ---------- general ----------
 
-type K = keyof ServerSettings;
-type Field =
-  | { kind: "select"; key: K; label: string; options: string[] }
-  | { kind: "switch"; key: K; label: string }
-  | { kind: "input"; key: K; label: string; type?: string; placeholder?: string }
-  | { kind: "button"; label: string; button: string; run: () => void };
-
-const sel = (key: K, label: string, options: string[]): Field => ({ kind: "select", key, label, options });
-const sw = (key: K, label: string): Field => ({ kind: "switch", key, label });
-const inp = (key: K, label: string, type?: string, placeholder?: string): Field => ({ kind: "input", key, label, type, placeholder });
-
-const columns: { title: string; fields: Field[] }[][] = [
-  [
-    { title: "Server", fields: [inp("serverName", "Server name", "text", "Remote"), inp("publicAddress", "Public address", "url", "https://remote.example.com")] },
-    {
-      title: "Session defaults",
-      fields: [
-        sel("defQuality", "Stream quality", ["Low latency", "Balanced", "Best quality"]),
-        sel("defFrameRate", "Frame rate", ["30 fps", "60 fps", "90 fps", "120 fps", "144 fps", "Match display"]),
-        sw("defAudio", "Play audio"),
-        sel("defResolution", "Resolution", ["Match window", "Native", "1080p", "1440p", "4K"]),
-        sel("defCodec", "Codec", ["Auto", "AV1", "HEVC", "H.264"]),
-        sel("defClipboard", "Clipboard", ["Both ways", "To remote only", "From remote only", "Off"]),
-        sw("defLockMouse", "Lock mouse in full screen"),
-        sw("defCursor", "Show remote cursor"),
-      ],
-    },
-    {
-      title: "Sessions",
-      fields: [
-        sel("maxSession", "Maximum session length", ["No limit", "1 hour", "4 hours", "8 hours"]),
-        sel("idleDisconnect", "Disconnect when idle", ["Never", "After 15 min", "After 30 min", "After 1 hour"]),
-        sel("consent", "Ask the person at the device", ["Never", "Notify only", "Always"]),
-        sw("fileTransfer", "Allow file transfer"),
-        sw("record", "Record sessions"),
-        sel("keepRecordings", "Keep recordings for", ["7 days", "30 days", "90 days", "1 year"]),
-      ],
-    },
-    {
-      title: "Network",
-      fields: [sel("webAccess", "Web interface access", ["This PC only", "LAN only", "LAN and internet"]), sw("webrtc", "Use WebRTC when possible"), inp("turn", "TURN server", "text", "turn:host:3478"), sw("upnp", "UPnP port mapping")],
-    },
-  ],
-  [
-    {
-      title: "Security",
-      fields: [
-        sw("twoStep", "Require two-step sign-in"),
-        sw("approveDevices", "Approve new devices"),
-        sw("lockOnDisconnect", "Lock screen on disconnect"),
-        sel("idleTimeout", "Idle timeout", ["15 min", "1 hour", "8 hours", "Never"]),
-        sel("lockout", "Lock out after", ["3 failed tries", "5 failed tries", "10 failed tries"]),
-        sel("staySignedIn", "Stay signed in for", ["1 day", "7 days", "30 days"]),
-        sel("passwordLength", "Minimum password length", ["8 characters", "12 characters", "16 characters"]),
-      ],
-    },
-    {
-      title: "Users",
-      fields: [
-        sel("newAccounts", "New accounts", ["Invite only", "Anyone can sign up"]),
-        sel("defaultRole", "Default role", ["User", "Temporary user", "Guest"]),
-        sel("tempExpire", "Temporary users expire", ["After 24 hours", "After 7 days", "After 30 days"]),
-        sel("guestExpire", "Guest links expire", ["After 1 hour", "After 24 hours", "After 7 days"]),
-      ],
-    },
-    {
-      title: "Notifications",
-      fields: [inp("smtp", "SMTP server", "text", "smtp.example.com:587"), sw("emailOffline", "Email when a device goes offline"), sw("emailNewPlace", "Email on sign-in from a new place"), inp("webhook", "Webhook URL", "url", "https://example.com/hook")],
-    },
-    { title: "Updates", fields: [sel("channel", "Update channel", ["Stable", "Pre-release"]), sw("checkUpdates", "Check for updates")] },
-    {
-      title: "Data",
-      fields: [
-        sel("keepHistory", "Keep history for", ["30 days", "90 days", "1 year", "Forever"]),
-        { kind: "button", label: "Audit log", button: "Export", run: () => navigate("/history/events") },
-        { kind: "button", label: "Server configuration", button: "Back up", run: () => navigate("/settings/backups") },
-        { kind: "button", label: "API tokens", button: "Manage", run: () => toasts.add({ title: "API tokens arrive with the backend", timeout: 3000 }) },
-      ],
-    },
-  ],
-];
-
 function General() {
   const saved = useStore((s) => s.server);
+  const isOwner = useStore((s) => s.me?.role === "Admin");
   const [draft, setDraft] = useState(saved);
   const [query, setQuery] = useState("");
   useEffect(() => setDraft(saved), [saved]);
-  const dirty = (Object.keys(draft) as K[]).some((k) => draft[k] !== saved[k]);
-  const q = query.trim().toLowerCase();
-  const anyMatch = !q || columns.flat().some((s) => s.title.toLowerCase().includes(q) || s.fields.some((f) => f.label.toLowerCase().includes(q)));
-
-  const render = (f: Field) => (
-    <SettingRow key={f.label} label={f.label}>
-      {f.kind === "select" ? (
-        <Select aria-label={f.label} className="w-44" value={draft[f.key] as string} onValueChange={(v) => setDraft({ ...draft, [f.key]: v as string })} items={Object.fromEntries(f.options.map((o) => [o, o]))} />
-      ) : f.kind === "switch" ? (
-        <Switch aria-label={f.label} checked={draft[f.key] as boolean} onCheckedChange={(v) => setDraft({ ...draft, [f.key]: v })} />
-      ) : f.kind === "input" ? (
-        <Input aria-label={f.label} type={f.type ?? "text"} placeholder={f.placeholder} className="w-56" value={draft[f.key] as string} onChange={(e) => setDraft({ ...draft, [f.key]: e.currentTarget.value })} />
-      ) : (
-        <Button onClick={f.run}>{f.button}</Button>
-      )}
-    </SettingRow>
-  );
+  const dirty = (Object.keys(draft) as (keyof ServerSettings)[]).some((k) => draft[k] !== saved[k]);
+  const fields = isOwner ? globalFields : [];
 
   return (
     <>
-      <SearchInput label="Search settings" value={query} onChange={setQuery} className="w-full max-w-80" />
-      <SettingsSearchScope query={query}>
-        {anyMatch ? (
-          <div className="grid items-start gap-6 lg:grid-cols-2">
-            {columns.map((col, i) => (
-              <div key={i} className="grid gap-6">
-                {col.map((s) => (
-                  <SettingsSection key={s.title} title={s.title} labels={s.fields.map((f) => f.label)}>
-                    {s.fields.map(render)}
-                  </SettingsSection>
-                ))}
-              </div>
-            ))}
-          </div>
-        ) : (
-          <NoMatches query={query} />
-        )}
-      </SettingsSearchScope>
-      <div className="flex justify-end gap-2">
-        <Button disabled={!dirty} onClick={() => setDraft(saved)}>
-          Cancel
-        </Button>
-        <Button variant="primary" disabled={!dirty} onClick={() => actions.saveServer(draft)}>
-          Save changes
-        </Button>
-      </div>
+      {fields.length > 0 && <SearchInput label="Search settings" value={query} onChange={setQuery} className="w-full max-w-80" />}
+      <ScopeSettings fields={fields} values={draft} query={query} onChange={(k, v) => setDraft({ ...draft, [k]: v })} />
+      {fields.length > 0 && (
+        <div className="flex justify-end gap-2">
+          <Button disabled={!dirty} onClick={() => setDraft(saved)}>
+            Cancel
+          </Button>
+          <Button variant="primary" disabled={!dirty} onClick={() => actions.saveServer(draft)}>
+            Save changes
+          </Button>
+        </div>
+      )}
     </>
   );
 }

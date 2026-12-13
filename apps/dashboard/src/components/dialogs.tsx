@@ -4,19 +4,19 @@ import { Dialog } from "@cloudflare/kumo/components/dialog";
 import { DropdownMenu } from "@cloudflare/kumo/components/dropdown";
 import { Input } from "@cloudflare/kumo/components/input";
 import { Select } from "@cloudflare/kumo/components/select";
-import { Switch } from "@cloudflare/kumo/components/switch";
+import { Radio } from "@cloudflare/kumo/components/radio";
 import {
   ArrowClockwiseIcon,
   DotsThreeVerticalIcon,
   FolderIcon,
   MoonIcon,
   PowerIcon,
-  ShareNetworkIcon,
+  LinkIcon,
   SunHorizonIcon,
   TerminalWindowIcon,
   TrashIcon,
 } from "@phosphor-icons/react";
-import type { Device, DeviceType } from "../lib/types";
+import type { Access, Device, DeviceType } from "../lib/types";
 import { navigate } from "../lib/router";
 import { actions, closeDialog, deviceById, openDialog, useStore } from "../lib/store";
 import { deviceIcons } from "../lib/icons";
@@ -35,9 +35,6 @@ export function DeviceMenu({ device, trigger = "ghost" }: { device: Device; trig
         </DropdownMenu.Item>
         <DropdownMenu.Item icon={<FolderIcon />} disabled={offline} onClick={() => actions.openTool(device.id, "files")}>
           Transfer files
-        </DropdownMenu.Item>
-        <DropdownMenu.Item icon={<ShareNetworkIcon />} onClick={() => openDialog("share", { deviceId: device.id })}>
-          Share access link
         </DropdownMenu.Item>
         <DropdownMenu.Separator />
         {offline ? (
@@ -222,106 +219,6 @@ function EditDeviceDialog() {
   );
 }
 
-// ---------- share access link ----------
-
-function ShareDialog() {
-  const d = useDialog("share");
-  const devices = useStore((s) => s.devices);
-  const [deviceId, setDeviceId] = useState("");
-  const [label, setLabel] = useState("");
-  const [expires, setExpires] = useState("1 hour");
-  const [uses, setUses] = useState("Once");
-  const [viewOnly, setViewOnly] = useState(true);
-  const [ask, setAsk] = useState(true);
-  const [created, setCreated] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-  useEffect(() => {
-    if (d.open) {
-      setDeviceId(d.payload.deviceId || devices[0]?.id || "");
-      setLabel("");
-      setExpires("1 hour");
-      setUses("Once");
-      setViewOnly(true);
-      setAsk(true);
-      setCreated(null);
-    }
-  }, [d.open]);
-  const device = devices.find((x) => x.id === deviceId);
-  const name = device?.name ?? "the device";
-
-  return (
-    <Dialog.Root open={d.open} onOpenChange={d.onOpenChange}>
-      <Dialog size="lg" className="grid gap-6 p-8">
-        {created ? (
-          <>
-            <DialogHeader title="Link created" description="Send it to the person who needs access. You can revoke it from Users at any time." />
-            <div className="grid gap-2">
-              <div className="flex items-center gap-2">
-                <Input aria-label="Guest link" value={created} readOnly className="flex-1" onFocus={(e) => e.currentTarget.select()} />
-                <CopyButton text={created} label="Copy link" />
-              </div>
-              <p className="text-sm text-kumo-subtle">
-                {name}, {viewOnly ? "view only" : "full control"}
-                {ask ? ", asks for approval" : ""}. Expires in {expires}, {uses === "Once" ? "works once" : uses === "No limit" ? "no use limit" : `works ${uses.toLowerCase()}`}.
-              </p>
-            </div>
-            <Actions>
-              <Button variant="primary" onClick={closeDialog}>
-                Done
-              </Button>
-            </Actions>
-          </>
-        ) : (
-          <>
-            <DialogHeader title="Share access link" description={`Anyone with the link can connect to ${name} until it expires. They don't need an account.`} />
-            <form
-              id="share-form"
-              className="grid gap-4"
-              onSubmit={async (e) => {
-                e.preventDefault();
-                if (!device) return;
-                setBusy(true);
-                const link = await actions.createGuestLink({ deviceId: device.id, label: label.trim(), viewOnly, expires, uses, askApproval: ask });
-                setBusy(false);
-                if (link) setCreated(link.url);
-              }}
-            >
-              {!d.payload.deviceId && (
-                <Select label="Device" value={deviceId} onValueChange={(v) => setDeviceId(v as string)} items={Object.fromEntries(devices.map((x) => [x.id, x.name]))} />
-              )}
-              <Input label="Label" placeholder="For example, Support call" value={label} onChange={(e) => setLabel(e.currentTarget.value)} maxLength={60} />
-              <div className="grid grid-cols-2 gap-3">
-                <Select label="Expires after" value={expires} onValueChange={(v) => setExpires(v as string)} items={{ "15 minutes": "15 minutes", "1 hour": "1 hour", "24 hours": "24 hours", "7 days": "7 days" }} />
-                <Select label="Can be used" value={uses} onValueChange={(v) => setUses(v as string)} items={{ Once: "Once", "5 times": "5 times", "10 times": "10 times", "No limit": "No limit" }} />
-              </div>
-              <SwitchRow label="View only" help="They can watch but not control." checked={viewOnly} onChange={setViewOnly} />
-              <SwitchRow label="Ask the person at the device" help={`Someone at ${name} must allow it.`} checked={ask} onChange={setAsk} />
-            </form>
-            <Actions>
-              <Button onClick={closeDialog}>Cancel</Button>
-              <Button variant="primary" type="submit" form="share-form" loading={busy} disabled={!device}>
-                Create link
-              </Button>
-            </Actions>
-          </>
-        )}
-      </Dialog>
-    </Dialog.Root>
-  );
-}
-
-export function SwitchRow({ label, help, checked, onChange }: { label: string; help?: string; checked: boolean; onChange: (v: boolean) => void }) {
-  return (
-    <div className="flex items-center justify-between gap-3">
-      <div className="grid gap-0.5">
-        <span className="text-base font-medium text-kumo-default">{label}</span>
-        {help && <span className="text-sm text-kumo-subtle">{help}</span>}
-      </div>
-      <Switch aria-label={label} checked={checked} onCheckedChange={onChange} />
-    </div>
-  );
-}
-
 // ---------- add device, invite, revoke, disconnect ----------
 
 function AddDeviceDialog() {
@@ -373,54 +270,130 @@ function AddDeviceDialog() {
   );
 }
 
+const accessChoices: { value: Access; label: string; description: string }[] = [
+  { value: "full", label: "Full Access", description: "Everything an owner can do on the device." },
+  { value: "user", label: "User Access", description: "Use the device with the usual controls." },
+  { value: "view", label: "View Only", description: "Watch the screen without sending input." },
+];
+
+const MAX_HOURS = 8760;
+
 function InviteDialog() {
   const d = useDialog("invite");
+  const isOwner = useStore((s) => s.me?.role === "Admin");
+  const devices = useStore((s) => s.devices);
   const [email, setEmail] = useState("");
-  const [role, setRole] = useState("User");
-  const [expiry, setExpiry] = useState("Never");
-  const [busy, setBusy] = useState(false);
+  const [deviceId, setDeviceId] = useState("");
+  const [access, setAccess] = useState<Access | null>(null);
+  const [hours, setHours] = useState("");
+  const [busy, setBusy] = useState<"email" | "copy" | null>(null);
+  const [link, setLink] = useState<string | null>(null);
+  const formRef = useRef<HTMLFormElement>(null);
   useEffect(() => {
     if (d.open) {
       setEmail("");
-      setRole("User");
-      setExpiry("Never");
+      setDeviceId(d.payload.deviceId || devices[0]?.id || "");
+      setAccess(null);
+      setHours("");
+      setLink(null);
     }
   }, [d.open]);
+
+  const trimmed = hours.trim();
+  const hoursValue = trimmed === "" ? undefined : Number(trimmed);
+  const hoursBad = hoursValue !== undefined && (!Number.isInteger(hoursValue) || hoursValue < 1 || hoursValue > MAX_HOURS);
+  const ready = !!email.trim() && !!deviceId && !!access && !hoursBad;
+  const device = devices.find((x) => x.id === deviceId);
+
+  const submit = async (delivery: "email" | "copy") => {
+    if (!access || !formRef.current?.reportValidity() || !ready) return;
+    setBusy(delivery);
+    const result = await actions.inviteUser({ email: email.trim(), deviceId, access, hours: hoursValue, delivery });
+    setBusy(null);
+    if (!result) return;
+    if (delivery === "email") return closeDialog();
+    if (result.url) {
+      setLink(result.url);
+      void navigator.clipboard?.writeText(result.url).catch(() => undefined);
+    } else closeDialog();
+  };
+
   return (
-    <Dialog.Root open={d.open} onOpenChange={d.onOpenChange}>
+    <Dialog.Root open={d.open && isOwner} onOpenChange={d.onOpenChange}>
       <Dialog size="lg" className="grid gap-6 p-8">
-        <DialogHeader title="Invite user" description="They get a link to create their account and choose how to sign in." />
-        <form
-          id="invite"
-          className="grid gap-4"
-          onSubmit={async (e) => {
-            e.preventDefault();
-            setBusy(true);
-            const ok = await actions.inviteUser(email, role, expiry);
-            setBusy(false);
-            if (ok) closeDialog();
-          }}
-        >
-          <Input label={req("Email")} type="email" placeholder="name@example.com" value={email} onChange={(e) => setEmail(e.currentTarget.value)} required />
-          <div className="grid grid-cols-2 gap-3">
-            <Select label="Role" value={role} onValueChange={(v) => setRole(v as string)} items={{ Admin: "Admin", User: "User", "Temporary user": "Temporary user", Guest: "Guest" }} />
-            <Select label="Access expires" value={expiry} onValueChange={(v) => setExpiry(v as string)} items={{ Never: "Never", "In 24 hours": "In 24 hours", "In 7 days": "In 7 days", "In 30 days": "In 30 days" }} />
-          </div>
-          <p className="-mt-2 text-sm text-kumo-subtle">Temporary users and guests lose access at this time.</p>
-        </form>
-        <Actions>
-          <Button onClick={closeDialog}>Cancel</Button>
-          <Button variant="primary" type="submit" form="invite" loading={busy}>
-            Send invite
-          </Button>
-        </Actions>
+        {link ? (
+          <>
+            <DialogHeader title="Invite link ready" description={`Send it to ${email.trim()}. You can revoke their access from Users at any time.`} />
+            <div className="flex items-center gap-2">
+              <Input aria-label="Invite link" value={link} readOnly className="flex-1" onFocus={(e) => e.currentTarget.select()} />
+              <CopyButton text={link} label="Copy link" />
+            </div>
+            <Actions>
+              <Button variant="primary" onClick={closeDialog}>
+                Done
+              </Button>
+            </Actions>
+          </>
+        ) : (
+          <>
+            <DialogHeader title="Invite user" description="They get a link to create their account and choose how to sign in." />
+            <form
+              ref={formRef}
+              id="invite"
+              className="grid gap-4"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void submit("email");
+              }}
+            >
+              <Input label={req("Email")} type="email" placeholder="name@example.com" value={email} onChange={(e) => setEmail(e.currentTarget.value)} required />
+              <div className="grid grid-cols-2 gap-3">
+                <Select
+                  label={req("Device")}
+                  value={deviceId}
+                  disabled={devices.length === 0}
+                  onValueChange={(v) => setDeviceId(v as string)}
+                  items={Object.fromEntries(devices.map((x) => [x.id, x.name]))}
+                  description={devices.length === 0 ? "Add a device first." : undefined}
+                />
+                <Input label="Role" value="User" readOnly disabled />
+              </div>
+              <Radio.Group legend="Access" appearance="card" value={access ?? ""} onValueChange={(v) => setAccess(v as Access)} description={access ? undefined : "Choose what they can do on the device."}>
+                {accessChoices.map((c) => (
+                  <Radio.Item key={c.value} value={c.value} label={c.label} description={c.description} />
+                ))}
+              </Radio.Group>
+              <Input
+                label="Access ends after"
+                type="number"
+                inputMode="numeric"
+                min={1}
+                max={MAX_HOURS}
+                step={1}
+                placeholder="Hours"
+                value={hours}
+                onChange={(e) => setHours(e.currentTarget.value)}
+                error={hoursBad ? `Enter a whole number of hours from 1 to ${MAX_HOURS}.` : undefined}
+                description={hoursValue !== undefined && !hoursBad ? `They become a Temporary User on ${device?.name ?? "the device"} and lose access after ${hoursValue} ${hoursValue === 1 ? "hour" : "hours"}.` : "Optional. Leave empty for access that does not end."}
+              />
+            </form>
+            <Actions>
+              <Button onClick={closeDialog}>Cancel</Button>
+              <Button icon={<LinkIcon />} disabled={!ready} loading={busy === "copy"} onClick={() => void submit("copy")}>
+                Copy link
+              </Button>
+              <Button variant="primary" type="submit" form="invite" disabled={!ready} loading={busy === "email"}>
+                Send invite
+              </Button>
+            </Actions>
+          </>
+        )}
       </Dialog>
     </Dialog.Root>
   );
 }
 
 function SimpleConfirms() {
-  const revoke = useDialog("revoke-link");
   const disconnect = useDialog("disconnect");
   const power = useDialog("power");
   const sessions = useStore((s) => s.sessions);
@@ -441,13 +414,6 @@ function SimpleConfirms() {
         onConfirm={() => actions.power(power.payload.deviceId, sleep ? "Sleep" : "Shut down")}
       />
       <ConfirmDialog
-        {...revoke}
-        title="Revoke this link?"
-        description="It stops working right away, and anyone using it is disconnected."
-        confirm="Revoke"
-        onConfirm={() => actions.revokeLink(revoke.payload.linkId)}
-      />
-      <ConfirmDialog
         {...disconnect}
         title={`Disconnect ${ses?.user ?? "this session"}?`}
         description={`Their session on ${dev?.name ?? "the device"} ends right away. They can connect again if they still have access.`}
@@ -463,7 +429,6 @@ export function GlobalDialogs() {
     <>
       <DeviceConfirms />
       <EditDeviceDialog />
-      <ShareDialog />
       <AddDeviceDialog />
       <InviteDialog />
       <SimpleConfirms />

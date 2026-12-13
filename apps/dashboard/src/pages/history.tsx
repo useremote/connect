@@ -28,7 +28,7 @@ function HistoryTabs({ value }: { value: "sessions" | "events" }) {
 }
 
 const tagVariant: Record<AuditEvent["tag"], "secondary" | "info" | "warning"> = {
-  "Guest link": "secondary",
+  Invite: "secondary",
   Session: "info",
   Power: "warning",
   "Sign-in": "warning",
@@ -141,7 +141,7 @@ function Events() {
             className="w-36 shrink-0 sm:w-40"
             value={kind}
             onValueChange={(v) => setKind(v as string)}
-            items={{ all: "All events", Session: "Sessions", "Sign-in": "Sign-ins", Power: "Power", "Guest link": "Guest links", Settings: "Settings", User: "Users" }}
+            items={{ all: "All events", Session: "Sessions", "Sign-in": "Sign-ins", Power: "Power", Invite: "Invites", Settings: "Settings", User: "Users" }}
           />
           <Button icon={<DownloadSimpleIcon />} onClick={() => exportCsv(rows)}>
             Export CSV
