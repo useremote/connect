@@ -36,7 +36,7 @@ Neither workflow merges anything.
 
 `sync-upstream.yml` fetches upstream `main` and `remote-engine` `main`, pushes upstream `main` to the `upstream-sync` branch as a fast-forward, and opens or updates a pull request into `main` of `remote-engine`. It never force-pushes, so rewritten upstream history makes the job fail instead of overwriting anything. When upstream conflicts with `remote-engine` `main`, it lists the conflicting files in the pull request body, and a person resolves them. It builds and runs nothing from upstream.
 
-`update-engine.yml` compares the pinned commit with `remote-engine` `main`. If they differ, it commits the new pointer to `automation/engine-update` and opens or updates a pull request that lists the old and new commits.
+`update-engine.yml` compares the pinned commit with `remote-engine` `main`. It always uses the application's `main` branch as the base. If the pin needs an update, it opens or updates a pull request from `automation/engine-update`. It reuses the pending commit while the base and proposed pin stay the same.
 
 The upstream sync uses a GitHub App to write to `remote-engine` from `remote`. The pin update also uses a GitHub App so its pull request can run CI without separate workflow approval. GitHub requires approval for certain [pull request workflow runs triggered with `GITHUB_TOKEN`](https://docs.github.com/en/actions/concepts/security/github_token#when-github_token-triggers-workflow-runs).
 

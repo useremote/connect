@@ -37,6 +37,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           token: ${{ steps.app.outputs.token }}
+          ref: main
           fetch-depth: 1
       - name: Compare pinned and current engine commits
         id: compare
@@ -64,11 +65,21 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git checkout -B "$BRANCH"
+          base=$(git rev-parse HEAD)
           git update-index --cacheinfo "160000,$NEW,engine"
+          expected_tree=$(git write-tree)
+          previous=$(git ls-remote origin "refs/heads/$BRANCH" | cut -f1)
+          if [ -n "$previous" ]; then
+            git fetch -q --depth=2 origin "refs/heads/$BRANCH"
+            if [ "$(git show -s --format=%P FETCH_HEAD)" = "$base" ] &&
+               [ "$(git rev-parse FETCH_HEAD^{tree})" = "$expected_tree" ]; then
+              echo "The pending commit already matches main and the proposed pin."
+              exit 0
+            fi
+          fi
+          git checkout -B "$BRANCH"
           git commit -q -m "chore: update engine to ${NEW:0:12}" -m "Previous: $OLD" -m "New: $NEW"
-          git fetch -q origin "+refs/heads/$BRANCH:refs/remotes/origin/$BRANCH" || true
-          git push --force-with-lease origin "$BRANCH"
+          git push --force-with-lease="refs/heads/$BRANCH:$previous" origin "$BRANCH"
       - name: Open or update the pull request
         if: steps.compare.outputs.changed == 'true'
         env:
@@ -95,10 +106,12 @@ jobs:
             jq -r '.commits | reverse | .[:30][] | "\(.sha[0:9]) \(.commit.message | split("\n")[0])"' compare.json
             echo '```'
           } > body.md
-          existing=$(gh pr list --head "$BRANCH" --base main --state open --json number --jq '.[0].number // empty')
-          if [ -n "$existing" ]; then
-            gh pr edit "$existing" --body-file body.md
-          else
-            gh pr create --head "$BRANCH" --base main \
-              --title "Update engine to ${NEW:0:12}" --body-file body.md
+          title="Update engine to ${NEW:0:12}"
+          gh pr list --head "$BRANCH" --base main --state open --json number,title,body > prs.json
+          existing=$(jq -r '.[0].number // empty' prs.json)
+          if [ -z "$existing" ]; then
+            gh pr create --head "$BRANCH" --base main --title "$title" --body-file body.md
+          elif [ "$(jq -r '.[0].title' prs.json)" != "$title" ] ||
+               [ "$(jq -r '.[0].body' prs.json | tr -d '\r')" != "$(cat body.md)" ]; then
+            gh pr edit "$existing" --title "$title" --body-file body.md
           fi

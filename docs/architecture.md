@@ -8,7 +8,7 @@
 | Dashboard server | `apps/dashboard/server` | Node | Serves the built page and the sign-in and update API on one origin |
 | Host app | `apps/desktop` | Windows host | Tauri 2 shell. Rust in `src/` owns state and commands, `ui/` is the window |
 | Shared UI | `packages/ui` | Both UIs | `theme.css` and `list-motion.ts` |
-| Shared logic | `packages/shared` | Dashboard server and page | `releases.ts`, version comparison and release notes |
+| Shared logic | `packages/shared` | Dashboard server, dashboard page and desktop UI | `releases.ts`, version comparison and release notes |
 | Streaming engine | `engine/` | Host (planned) | Moonlight Web, built and run separately |
 
 The apps share code only through the two packages. Add code to a package when both apps use it.

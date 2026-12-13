@@ -63,6 +63,11 @@ jobs:
           if git merge-tree --write-tree --name-only origin/main upstream/main > conflicts.txt; then
             echo "conflicts=false" >> "$GITHUB_OUTPUT"
           else
+            status=$?
+            if [ "$status" -ne 1 ]; then
+              echo "Engine merge check failed with status $status." >&2
+              exit "$status"
+            fi
             echo "conflicts=true" >> "$GITHUB_OUTPUT"
           fi
       - name: Open or update the pull request
