@@ -67,14 +67,11 @@ The last block above is the engine's "defaults for first visit". It reaches a br
 | Key | Default | Why there is no control |
 | --- | --- | --- |
 | `remember_me_days` | `90` | Set in `server.json` only. The engine warns above the default until `remember_me_days_acknowledged` matches |
-| `max_allowed_frame_rate`, `max_allowed_bitrate`, `max_allowed_stream_width`, `max_allowed_stream_height` | `0` | Administrator ceilings. "No Settings control writes them." `0` is none |
-| `session_idle_timeout_minutes` | engine default | File only. `0` is never |
 | `audio_time_stretch` | `true` | File only |
 | `keyboard_mapping` | `false` | File only, experimental. Shows the Keyboard Mapping button |
 | `latency_flag_enabled` | `false` | File only. Paints a band on the host's screen at every click, so it is a measuring tool |
 | `ice_tcp_passive`, `ice_tcp_443` | `true` | File only. TCP candidates for networks without UDP. 443 is asked for when a browser needs it |
-| `native_video_pipeline` | `auto` | `auto`, `d3d11`, `d3d12`, `vaapi`, `vulkan`. Only where the machine has a choice |
-| `native_host_enabled`, `native_tuning`, `native_video_codec`, `rtp_video`, `stream_worker_enabled` | engine default | Engine internals |
+| `native_video_codec`, `rtp_video`, `stream_worker_enabled` | engine default | Engine internals |
 | `mic_device` | `""` | Host side microphone device |
 | `multi_session_pin` | none | Six digits. Written by the engine's multi-session page |
 | `booth_stream_pin`, `share_in_booth_mode`, `share_guests_admin_windows`, `shared_feed_enabled` | `false`, `false`, `false`, `true` | Booth and sharing features. Remote removes guest access, so they stay off |
@@ -93,7 +90,7 @@ The engine keeps these in the browser. Remote keeps them per device because they
 | `hdr_enabled` | `false` | Needs HEVC or AV1 and a screen in HDR mode. Off elsewhere | yes |
 | `chroma_444_enabled` | `false` | Needs a 4:4:4 decoder | yes |
 | `mute_host_audio` | `true` | Mutes the host. Fixed by the server while several devices share a stream | yes |
-| `audio_source` | `all` | `all`, `focused` (the app in focus), or `app:<name>.exe`. Needs the Windows 11 native host. Other values read as `all`. Per app choice is not offered | yes, without `app:` |
+| `audio_source` | `all` | `all`, `focused` (the app in focus), or `app:<name>.exe`. Needs the Windows 11 native host. Other values read as `all`. The dashboard offers One app with an executable name | yes |
 | `quit_app_on_stop` | `false` | Quit the streamed app when the stream ends | yes |
 | `others_off` | engine: unset | Turn the host's other screens off. Unset follows the PC's default. Remote stores `false` | yes |
 
@@ -130,9 +127,27 @@ Stored in the browser, per device.
 | `mic_enabled` | `false` | Send this device's microphone, once the host allows it | yes |
 | `mic_quality` | `voice` | `voice` or `clean` | yes |
 
+### Controls added for the native engine
+
+The headless engine reads these keys directly, so the dashboard shows controls for them.
+
+| Scope | Key | Default | Notes |
+| --- | --- | --- | --- |
+| Global | `native_host_enabled` | `true` | Off ends active streams |
+| Global | `session_idle_timeout_minutes` | `30` | Ends a control session after this many minutes without input. `0` is never |
+| Global | `max_allowed_frame_rate`, `max_allowed_bitrate` | `0` | Administrator ceilings. Bitrate is in Mbps. `0` is none |
+| Global | `max_allowed_stream_resolution` | `0x0` | `width x height`, each 320 to 8192 or `0` for no limit. Replaces `max_allowed_stream_width` and `max_allowed_stream_height` |
+| Device | `displayId` | `-1` | `-1` is the primary display |
+| Device | `native_video_pipeline` | `auto` | `auto`, `d3d11` or `d3d12` |
+| Device | `native_tuning` | `""` | Comma-separated `key=value` with keys `gpu`, `preset`, `tu`, `vbv`, `dpb`, `winbrc` and `nvminqp` only. Other bench keys are rejected |
+| Device | `intra_refresh` | `false` | Supported encoders only |
+| Device | `governor_floor_percent` | `20` | Lowest bitrate the governor may choose, as a percentage |
+| Session | `stream_aspect` | `auto` | Used with a fixed resolution |
+| Session | `video_enhancement_algo` | `auto` | Used while video enhancement is on |
+
 ### Session keys with no control
 
-`stream_aspect` (`auto`, debug builds only), `stream_aspect_forced`, `video_enhancement_algo` (debug builds only, `auto`), `video_worker` (hidden, `auto`), `gamepad_profile` (`auto`, debug builds only), `touch_pad_layout` and `touch_pad_style` (edited on screen), `mic_chosen`, `stream_bitrate_preset`, `stream_custom`, `power_save_backup`, `seamless_switching`, `tearing_default_v2`. They are bookkeeping or debug options. Per browser features outside the saved object are also not offered: language, controller remapping, HID passthrough, key mapping and support links.
+`stream_aspect_forced`, `video_worker` (hidden, `auto`), `gamepad_profile` (`auto`, debug builds only), `touch_pad_layout` and `touch_pad_style` (edited on screen), `mic_chosen`, `stream_bitrate_preset`, `stream_custom`, `power_save_backup`, `seamless_switching`, `tearing_default_v2`. They are bookkeeping or debug options. Per browser features outside the saved object are also not offered: language, controller remapping, HID passthrough, key mapping and support links.
 
 ## Invitations
 
