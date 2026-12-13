@@ -42,7 +42,6 @@ Behavior is what the engine does with the key. "UI" is whether a control exists.
 | `multi_session_enabled` | `false` | Several devices on one stream | yes |
 | `multi_session_level` | `full` | `viewer`, `gamer`, `desktop` or `full`. An unknown value reads as `viewer` | yes |
 | `viewer_mic_allowed` | `true` | Whether the host takes a viewer's microphone | yes |
-| `stream_notifications` | `true` | Tell the desktop when someone streams | yes |
 | `virtual_display_exclusive` | `false` | Turn other screens off while streaming the virtual display. Windows, once the virtual display is installed | yes |
 | `remote_desktop_return` | `true` | Lock the screen after a Remote Desktop session. Windows service only | yes |
 | `keyboard_host_layout` | `false` | Use the host's layout for the touch keyboard. Linux only | yes |
@@ -55,7 +54,7 @@ Behavior is what the engine does with the key. "UI" is whether a control exists.
 | `video_enhancement` | `on` | `on` or `off` | yes |
 | `video_codec` | `auto` | `auto`, `h264`, `hevc`, `av1` | yes |
 | `hdr_enabled`, `chroma_444_enabled` | `false` | HDR and 4:4:4 | yes |
-| `mute_host_audio` | `true` | Mute the host while streaming | yes |
+| `mute_host_audio` | `false` | Mute the host while streaming. Off unless turned on | yes |
 | `gaming_mode` | `false` | Pointer lock. The engine's page treats a missing key as on | yes |
 | `show_performance_stats` | `false` | Statistics overlay | yes |
 | `check_updates` | `true` | Remote's own key, not the engine's | yes |
@@ -89,7 +88,7 @@ The engine keeps these in the browser. Remote keeps them per device because they
 | `video_codec` | `auto` | `auto` asks H.264 first under the Performance preset where this browser decodes it in hardware. `pyrowave` exists in the engine for Ethernet hosts and is not offered | yes |
 | `hdr_enabled` | `false` | Needs HEVC or AV1 and a screen in HDR mode. Off elsewhere | yes |
 | `chroma_444_enabled` | `false` | Needs a 4:4:4 decoder | yes |
-| `mute_host_audio` | `true` | Mutes the host. Fixed by the server while several devices share a stream | yes |
+| `mute_host_audio` | `false` | Mutes the host. Fixed by the server while several devices share a stream | yes |
 | `audio_source` | `all` | `all`, `focused` (the app in focus), or `app:<name>.exe`. Needs the Windows 11 native host. Other values read as `all`. The dashboard offers One app with an executable name | yes |
 | `quit_app_on_stop` | `false` | Quit the streamed app when the stream ends | yes |
 | `others_off` | engine: unset | Turn the host's other screens off. Unset follows the PC's default. Remote stores `false` | yes |

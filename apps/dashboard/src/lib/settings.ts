@@ -78,7 +78,6 @@ export const globalFields: Field[] = [
     when: on("multi_session_enabled", true),
   },
   { section: "Sessions", key: "viewer_mic_allowed", label: "Allow a viewer's microphone", control: "switch" },
-  { section: "Sessions", key: "stream_notifications", label: "Tell the person at the computer when someone streams", control: "switch" },
   { section: "Sessions", key: "virtual_display_exclusive", label: "Turn off other screens on the virtual display", control: "switch" },
   { section: "Sessions", key: "remote_desktop_return", label: "Lock the screen after Remote Desktop", control: "switch" },
   { section: "Sessions", key: "keyboard_host_layout", label: "Use this computer's keyboard layout for the touch keyboard", control: "switch" },

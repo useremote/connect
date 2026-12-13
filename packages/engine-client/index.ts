@@ -45,7 +45,7 @@ export function streamConfig(server: Settings, device: Settings, viewer: Setting
     Math.min(integer(server.max_allowed_bitrate, 1, 250, 250) * 1000,
       viewer.stream_bitrate_auto === false ? integer(viewer.stream_bitrate, 1000, 150000, 20000) : auto),
     1, 1, integer(device.displayId, -1, 65535, -1), codec, Number(device.hdr_enabled === true),
-    Number(device.chroma_444_enabled === true), Number(access === "full" && device.mute_host_audio !== false),
+    Number(device.chroma_444_enabled === true), Number(access === "full" && device.mute_host_audio === true),
     typeof device.audio_source === "string" && /^(?:focused|app:[a-z0-9_.-]{1,96}\.exe)$/i.test(device.audio_source) ? device.audio_source.toLowerCase() : "all", Number(size.fitBox || ratio < 1), Number(size.allowUpscale), Number(!manual),
     Number(device.intra_refresh === true), integer(device.governor_floor_percent, 1, 100, 20),
     device.native_video_pipeline === "d3d11" ? 11 : device.native_video_pipeline === "d3d12" ? 12 : 0,
