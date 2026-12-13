@@ -1,0 +1,54 @@
+# Foundation for source-based releases. Manual only. It builds from the pinned source and uploads
+# the result as a workflow artifact with checksums. It does not publish a GitHub release.
+#
+# Not yet part of the build: the streaming engine. The engine is not integrated with the app, so
+# this builds the desktop host only. Extend it when the engine build is defined (see docs/engine.md).
+name: Release build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+          cache: npm
+      - run: npm ci
+      - run: npm run build -w apps/desktop/ui
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: apps/desktop
+      - run: cargo build --release --locked
+        working-directory: apps/desktop
+      - name: Collect and checksum
+        shell: bash
+        run: |
+          mkdir out
+          cp apps/desktop/target/release/remote-host.exe out/
+          echo "$(git rev-parse HEAD:engine)" > out/ENGINE_COMMIT.txt
+          (cd out && sha256sum remote-host.exe ENGINE_COMMIT.txt > SHA256SUMS.txt)
+      # Build attestations need a public repository (or GitHub Enterprise Cloud).
+      - name: Attest build provenance
+        if: github.event.repository.private == false
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: out/remote-host.exe
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: remote-host-windows
+          path: out/
+          if-no-files-found: error

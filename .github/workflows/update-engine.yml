@@ -1,0 +1,104 @@
+# Proposes moving the engine submodule to the current head of remote-engine main.
+# The change is a pull request in this repository, so CI runs against it. Nothing is merged
+# automatically.
+#
+# Requires a GitHub App installed on useremote/remote (Contents and Pull requests: read and
+# write), with repository variable REPO_APP_ID and secret REPO_APP_KEY. The App token is used
+# instead of GITHUB_TOKEN because pull requests opened with GITHUB_TOKEN do not trigger CI.
+# See docs/engine.md.
+name: Update engine
+
+on:
+  schedule:
+    - cron: "47 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: update-engine
+  cancel-in-progress: false
+
+jobs:
+  propose:
+    runs-on: ubuntu-latest
+    if: vars.REPO_APP_ID != ''
+    env:
+      ENGINE: useremote/remote-engine
+      BRANCH: automation/engine-update
+    steps:
+      - id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ vars.REPO_APP_ID }}
+          private-key: ${{ secrets.REPO_APP_KEY }}
+          repositories: remote
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          token: ${{ steps.app.outputs.token }}
+          fetch-depth: 1
+      - name: Compare pinned and current engine commits
+        id: compare
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: |
+          old=$(git rev-parse HEAD:engine)
+          new=$(git ls-remote "https://github.com/$ENGINE.git" refs/heads/main | cut -f1)
+          if [ -z "$new" ]; then echo "Could not read remote-engine main." >&2; exit 1; fi
+          echo "old=$old" >> "$GITHUB_OUTPUT"
+          echo "new=$new" >> "$GITHUB_OUTPUT"
+          if [ "$old" = "$new" ]; then
+            echo "Engine already pinned at $old."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+          gh api "repos/$ENGINE/compare/$old...$new" > compare.json
+          jq -r '.status' compare.json > status.txt
+      - name: Commit the new pin
+        if: steps.compare.outputs.changed == 'true'
+        env:
+          OLD: ${{ steps.compare.outputs.old }}
+          NEW: ${{ steps.compare.outputs.new }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$BRANCH"
+          git update-index --cacheinfo "160000,$NEW,engine"
+          git commit -q -m "chore: update engine to ${NEW:0:12}" -m "Previous: $OLD" -m "New: $NEW"
+          git fetch -q origin "+refs/heads/$BRANCH:refs/remotes/origin/$BRANCH" || true
+          git push --force-with-lease origin "$BRANCH"
+      - name: Open or update the pull request
+        if: steps.compare.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          OLD: ${{ steps.compare.outputs.old }}
+          NEW: ${{ steps.compare.outputs.new }}
+        run: |
+          {
+            echo "Moves the \`engine\` submodule to the current head of remote-engine main."
+            echo
+            echo "| | Commit |"
+            echo "|---|---|"
+            echo "| Pinned | \`$OLD\` |"
+            echo "| Proposed | \`$NEW\` |"
+            echo
+            echo "Comparison: https://github.com/$ENGINE/compare/$OLD...$NEW"
+            echo
+            if [ "$(cat status.txt)" != ahead ]; then
+              echo "Comparison status is \`$(cat status.txt)\`: the proposed commit is not a descendant of the pinned one."
+              echo
+            fi
+            echo "Engine commits (newest first, at most 30):"
+            echo '```'
+            jq -r '.commits | reverse | .[:30][] | "\(.sha[0:9]) \(.commit.message | split("\n")[0])"' compare.json
+            echo '```'
+          } > body.md
+          existing=$(gh pr list --head "$BRANCH" --base main --state open --json number --jq '.[0].number // empty')
+          if [ -n "$existing" ]; then
+            gh pr edit "$existing" --body-file body.md
+          else
+            gh pr create --head "$BRANCH" --base main \
+              --title "Update engine to ${NEW:0:12}" --body-file body.md
+          fi
