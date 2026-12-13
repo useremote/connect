@@ -18,6 +18,7 @@ export interface Display {
 }
 
 export interface Device {
+  access: Access;
   id: string;
   name: string;
   os: string;
@@ -40,7 +41,7 @@ export interface Device {
   settings: DeviceSettings;
 }
 
-export type Role = "Admin" | "User" | "Temporary user";
+export type Role = "Admin" | "User" | "Temporary User";
 
 /** What an invited person may do: everything, everything a user does, or watching only. */
 export type Access = "full" | "user" | "view";
@@ -135,15 +136,6 @@ export interface UpdateInfo {
   releaseNotesUrl?: string;
 }
 
-export interface Backup {
-  id: string;
-  when: string;
-  size: string;
-  kind: string;
-  /** True for the backup that matches the current setup. */
-  current?: boolean;
-}
-
 /** Live numbers for an open stream, pushed by the stream client. */
 export interface StreamStats {
   connection?: string;
@@ -174,6 +166,11 @@ export type SettingScope = "global" | "device" | "session";
 export const defaultGlobalSettings = {
   // Server
   instance_name: "",
+  session_idle_timeout_minutes: 30,
+  max_allowed_frame_rate: 0,
+  max_allowed_bitrate: 0,
+  max_allowed_stream_resolution: "0x0",
+  native_host_enabled: true,
   http_port: 80,
   https_port: 443,
   autostart_enabled: false,
@@ -226,6 +223,11 @@ export const defaultServerSettings = defaultGlobalSettings;
  * with `backend.saveDeviceSettings`.
  */
 export const defaultDeviceSettings = {
+  native_video_pipeline: "auto",
+  native_tuning: "",
+  displayId: -1,
+  intra_refresh: false,
+  governor_floor_percent: 20,
   video_codec: "auto",
   hdr_enabled: false,
   chroma_444_enabled: false,
@@ -241,6 +243,9 @@ export type DeviceSettings = typeof defaultDeviceSettings;
 export const defaultSessionSettings = {
   stream_preset: "balanced",
   stream_resolution: "auto-balanced",
+  video_enhancement_algo: "auto",
+  stream_bitrate_preset: "balanced",
+  stream_aspect: "auto",
   stream_height: 1080,
   stream_custom_width: 1920,
   stream_custom_height: 1080,
@@ -275,12 +280,9 @@ export type SessionSettings = typeof defaultSessionSettings;
 export function normalizeSettings<T extends Record<string, SettingValue>>(defaults: T, raw: unknown): T {
   const out: Record<string, SettingValue> = { ...defaults };
   if (raw && typeof raw === "object")
-    for (const [k, v] of Object.entries(raw as Record<string, unknown>)) if (k in defaults && typeof v === typeof defaults[k]) out[k] = v as SettingValue;
+    for (const [k, v] of Object.entries(raw as Record<string, unknown>)) if (Object.hasOwn(defaults, k) && typeof v === typeof defaults[k]) out[k] = v as SettingValue;
   return out as T;
 }
-
-export const defaultBackupSettings = { auto: true, schedule: "Daily at 03:00", keep: "Last 14", location: "" };
-export type BackupSettings = typeof defaultBackupSettings;
 
 /** Which ways of signing in exist, as the signed-out sign-in page needs to know. */
 export interface SignInMethods {

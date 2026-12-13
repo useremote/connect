@@ -4,9 +4,18 @@ import { Dialog } from "@cloudflare/kumo/components/dialog";
 import { Input } from "@cloudflare/kumo/components/input";
 import { Select } from "@cloudflare/kumo/components/select";
 import { Switch } from "@cloudflare/kumo/components/switch";
-import { isActive, sectionsOf, unavailable, type Field } from "../lib/settings";
+import { isActive, sectionsOf, unavailableKeys, type Field } from "../lib/settings";
 import type { SettingValue } from "../lib/types";
 import { NoMatches, SettingRow, SettingsSearchScope, SettingsSection } from "./common";
+
+/** Why the browser cannot use a control, or undefined when it can. */
+function unavailable(field: Field): string | undefined {
+  if (unavailableKeys.has(field.key)) return "Unavailable with the headless native host.";
+  if (field.needs === "touch" && !(navigator.maxTouchPoints > 0)) return "This screen has no touch input.";
+  if (field.needs === "tearing" && !(/chrome\/\d+/i.test(navigator.userAgent) && !/mobi|android|tablet/i.test(navigator.userAgent))) return "Only Chromium on a computer can do this.";
+  if (field.needs === "microphone" && !navigator.mediaDevices?.getUserMedia) return "This browser cannot open a microphone.";
+  return undefined;
+}
 
 function NumberControl({ field, value, disabled, onChange }: { field: Field; value: number; disabled: boolean; onChange: (v: number) => void }) {
   const scale = field.scale ?? 1;
@@ -44,6 +53,20 @@ function NumberControl({ field, value, disabled, onChange }: { field: Field; val
 }
 
 function Control({ field, value, disabled, onChange }: { field: Field; value: SettingValue; disabled: boolean; onChange: (v: SettingValue) => void }) {
+  if (field.key === "audio_source") {
+    const source = String(value);
+    const app = source.startsWith("app:");
+    return (
+      <div className="grid w-56 gap-2">
+        <Select aria-label="Stream sound from" value={app ? "app" : source} disabled={disabled}
+          items={{ all: "Everything", focused: "The app in focus", app: "One app" }}
+          onValueChange={v => onChange(v === "app" ? "app:" : String(v))} />
+        {app && <Input label="Executable name" placeholder="music.exe" value={source.slice(4)} maxLength={100} disabled={disabled}
+          error={/^[a-z0-9_.-]{1,96}\.exe$/i.test(source.slice(4)) ? undefined : "Enter a file name ending in .exe, such as music.exe."}
+          onChange={e => onChange("app:" + e.currentTarget.value)} />}
+      </div>
+    );
+  }
   if (field.control === "switch") return <Switch aria-label={field.label} checked={value as boolean} disabled={disabled} onCheckedChange={onChange} />;
   if (field.control === "select") {
     const options = field.options ?? [];
@@ -88,9 +111,10 @@ export function NoSettingsDialog({ open, onOpenChange }: { open: boolean; onOpen
 export function ScopeSettings({ fields, values, onChange, query, columns = 2 }: { fields: Field[]; values: Record<string, SettingValue>; onChange: (key: string, value: SettingValue) => void; query: string; columns?: 1 | 2 }) {
   const [popup, setPopup] = useState(fields.length === 0);
   useEffect(() => setPopup(fields.length === 0), [fields.length]);
-  const sections = sectionsOf(fields);
+  const sections = sectionsOf(fields.filter(field => !unavailableKeys.has(field.key)));
+  const unavailableFields = fields.filter(field => unavailableKeys.has(field.key));
   const q = query.trim().toLowerCase();
-  const anyMatch = !q || sections.some((s) => s.title.toLowerCase().includes(q) || s.fields.some((f) => `${f.label} ${f.help ?? ""}`.toLowerCase().includes(q)));
+  const anyMatch = !q || unavailableFields.some(f => f.label.toLowerCase().includes(q)) || sections.some((s) => s.title.toLowerCase().includes(q) || s.fields.some((f) => `${f.label} ${f.help ?? ""}`.toLowerCase().includes(q)));
 
   if (fields.length === 0)
     return (
@@ -123,6 +147,15 @@ export function ScopeSettings({ fields, values, onChange, query, columns = 2 }: 
           </div>
         ))}
       </div>
+      {unavailableFields.length > 0 && (
+        <details open={!!q} className="text-base text-kumo-subtle">
+          <summary className="cursor-pointer py-2 text-kumo-default">Unavailable on this host</summary>
+          <p className="mb-2">These Moonlight Web settings need services outside the native stream.</p>
+          <ul className="grid gap-1 sm:grid-cols-2">
+            {unavailableFields.filter(f => !q || f.label.toLowerCase().includes(q)).map(f => <li key={f.key}>{f.label}</li>)}
+          </ul>
+        </details>
+      )}
     </SettingsSearchScope>
   );
 }

@@ -92,7 +92,10 @@ export function SignInPage() {
         >
           {creating && <Input label={req("Name")} autoComplete="name" value={name} onChange={(e) => setName(e.currentTarget.value)} maxLength={80} required autoFocus />}
 
-          {mode !== "code" && (
+          {!creating && mode !== "code" && (
+          <Button variant="ghost" className="w-full justify-center" onClick={() => location.assign("/member")}>Sign in as an invited user</Button>
+        )}
+        {mode !== "code" && (
             <Input
               label={mode === "password" || mode === "create-password" ? req("Email") : "Email"}
               type="email"
@@ -205,6 +208,9 @@ export function SignInPage() {
           </div>
         </form>
 
+        {!creating && mode !== "code" && (
+          <Button variant="ghost" className="w-full justify-center" onClick={() => location.assign("/member")}>Sign in as an invited user</Button>
+        )}
         {mode !== "code" && (
           <Button variant="ghost" className="w-full justify-center" onClick={() => switchTo(creating ? "sign-in" : "create")}>
             {creating ? "I already have an account" : "Create an account"}

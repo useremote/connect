@@ -9,7 +9,9 @@ import { HttpError, checkSameOrigin, cookies, send, type Routes } from "./http.t
 import { protectedRoutes as authRoutes, publicRoutes } from "./auth.ts";
 import { updateRoutes } from "./update.ts";
 import { callback as ssoCallback } from "./oidc.ts";
-import { load, sessionIsValid } from "./store.ts";
+import { mountEngine, deviceRoutes, memberDevices, revalidate } from "./devices.ts";
+import { inviteRoutes, acceptRoutes, loginRoutes } from "./invites.ts";
+import { load, identity, sessionIsValid } from "./store.ts";
 
 function findRoute(routes: Routes, method: string, path: string) {
   for (const [key, handler] of Object.entries(routes)) {
@@ -24,15 +26,18 @@ function findRoute(routes: Routes, method: string, path: string) {
   return null;
 }
 
-const protectedRoutes: Routes = { ...authRoutes, ...updateRoutes };
+const common: Routes = { ...acceptRoutes, ...Object.fromEntries(Object.entries(deviceRoutes).filter(([key]) => memberDevices.has(key))) };
+const protectedRoutes: Routes = { ...authRoutes, ...updateRoutes, ...deviceRoutes, ...inviteRoutes, ...acceptRoutes };
 
 async function api(req: IncomingMessage, res: ServerResponse, path: string, url: URL) {
   const method = req.method ?? "GET";
   if (method !== "GET" && method !== "HEAD") checkSameOrigin(req);
-  const open = findRoute(publicRoutes, method, path);
+  const open = findRoute({ ...publicRoutes, ...loginRoutes }, method, path);
   if (open) return open.handler(req, res, open.params, url);
-  if (!load().owner || !sessionIsValid(cookies(req)[config.sessionCookie])) throw new HttpError(401, "Sign in to Remote first.");
-  const route = findRoute(protectedRoutes, method, path);
+  const token = cookies(req)[config.sessionCookie];
+  const data = load();
+  if (!identity(token, data)) throw new HttpError(401, "Sign in to Remote first.");
+  const route = findRoute(sessionIsValid(token, data) ? protectedRoutes : common, method, path);
   if (!route) throw new HttpError(404, "Not found.");
   return route.handler(req, res, route.params, url);
 }
@@ -74,7 +79,7 @@ async function staticFile(req: IncomingMessage, res: ServerResponse, path: strin
 }
 
 export function createApp({ dev = false } = {}): Server {
-  return createServer(async (req, res) => {
+  const server = createServer(async (req, res) => {
     res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader("Referrer-Policy", "no-referrer");
     res.setHeader("X-Frame-Options", "DENY");
@@ -88,16 +93,21 @@ export function createApp({ dev = false } = {}): Server {
       return send(res, 400, { error: "Bad address." });
     }
     try {
+      if (/^\/(?:api\/)?(?:guest|join|share|player)(?:\/|$)/i.test(path)) throw new HttpError(410, "This link is no longer supported.");
       if (path === "/api" || path.startsWith("/api/")) await api(req, res, path, url);
       else if (path === "/auth/oidc/callback" && req.method === "GET") await ssoCallback(req, res, url);
       else await staticFile(req, res, path, dev);
     } catch (e) {
       if (res.headersSent) return res.destroy();
       if (e instanceof HttpError) return send(res, e.status, { error: e.message });
-      console.error(e);
+      console.error("Request failed", e instanceof Error ? e.name : "Error");
       send(res, 500, { error: "Something went wrong on the server." });
+    } finally {
+      if (req.method !== "GET") revalidate();
     }
   });
+  mountEngine(server);
+  return server;
 }
 
 export function startServer({ dev = false } = {}): Promise<Server> {

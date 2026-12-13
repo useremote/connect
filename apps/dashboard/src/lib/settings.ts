@@ -1,7 +1,7 @@
 // What draws the settings controls. Keys and defaults come from types.ts, which follows the
 // Moonlight Web engine. docs/settings.md lists every key, including the ones with no control here.
 
-import type { SettingScope, SettingValue } from "./types";
+import type { SettingScope, SettingValue } from "./types.js";
 
 type Option = [value: string | number, label: string];
 
@@ -32,7 +32,12 @@ const fps: Option[] = [[0, "Match display"], [30, "30 fps"], [60, "60 fps"], [90
 const codec: Option[] = [["auto", "Auto"], ["h264", "H.264"], ["hevc", "HEVC"], ["av1", "AV1"]];
 
 export const globalFields: Field[] = [
-  { section: "Server", key: "instance_name", label: "Server name", help: "Shown in the header of every paired browser. Empty uses the computer's name.", control: "text", maxLength: 32, placeholder: "This computer's name" },
+  { section: "Server", key: "native_host_enabled", label: "Allow desktop streaming", help: "Turning this off ends active streams.", control: "switch" },
+  { section: "Limits", key: "session_idle_timeout_minutes", label: "Idle timeout", help: "Minutes without input before ending a control session. Zero disables the timeout.", control: "number", min: 0, max: 1440, unit: "min" },
+  { section: "Limits", key: "max_allowed_frame_rate", label: "Maximum frame rate", help: "Zero allows the display rate.", control: "number", min: 0, max: 240, unit: "fps" },
+  { section: "Limits", key: "max_allowed_bitrate", label: "Maximum bitrate", help: "Zero removes this limit.", control: "number", min: 0, max: 250, unit: "Mbps" },
+  { section: "Limits", key: "max_allowed_stream_resolution", label: "Maximum resolution", help: "Enter width x height, such as 1920x1080. Zero removes the limit for that side.", control: "text", maxLength: 11 },
+  { section: "Server", key: "instance_name", label: "Server name", help: "Shown in the header of every paired browser. Leave empty to show Remote.", control: "text", maxLength: 32, placeholder: "This computer's name" },
   { section: "Server", key: "http_port", label: "HTTP port", control: "number", min: 1, max: 65535, step: 1 },
   { section: "Server", key: "https_port", label: "HTTPS port", help: "Changing it reconnects every browser.", control: "number", min: 1, max: 65535, step: 1 },
   { section: "Server", key: "autostart_enabled", label: "Start at sign-in", help: "Start the host when you sign in to the computer.", control: "switch" },
@@ -95,6 +100,11 @@ export const globalFields: Field[] = [
 ];
 
 export const deviceFields: Field[] = [
+  { section: "Picture", key: "displayId", label: "Display ID", help: "Use -1 for the primary display.", control: "number", min: -1, max: 65535 },
+  { section: "Picture", key: "native_video_pipeline", label: "Video pipeline", control: "select", options: [["auto", "Auto"], ["d3d11", "Direct3D 11"], ["d3d12", "Direct3D 12"]] },
+  { section: "Picture", key: "native_tuning", label: "Encoder tuning", help: "Optional comma-separated overrides. Supported keys are gpu, preset, tu, vbv, dpb, winbrc and nvminqp.", placeholder: "preset=3,vbv=2", control: "text", maxLength: 160 },
+  { section: "Picture", key: "intra_refresh", label: "Intra refresh", help: "Refresh the picture over several frames on supported encoders.", control: "switch" },
+  { section: "Picture", key: "governor_floor_percent", label: "Bitrate floor", control: "number", min: 1, max: 100, unit: "%" },
   { section: "Picture", key: "video_codec", label: "Codec", control: "select", options: codec },
   { section: "Picture", key: "hdr_enabled", label: "HDR", help: "Needs a screen in HDR mode and HEVC or AV1.", control: "switch" },
   { section: "Picture", key: "chroma_444_enabled", label: "Full colour detail (4:4:4)", help: "Needs a decoder for it in this browser.", control: "switch" },
@@ -114,6 +124,7 @@ export const deviceFields: Field[] = [
 export const sessionFields: Field[] = [
   { section: "Video", key: "stream_preset", label: "Preset", control: "select", options: [["performance", "Performance"], ["balanced", "Balanced"], ["quality", "Quality"], ["custom", "Custom"]] },
   { section: "Video", key: "stream_resolution", label: "Resolution", control: "select", options: resolutionOptions() },
+  { section: "Video", key: "stream_aspect", label: "Aspect ratio", control: "select", options: ["auto", "16:9", "16:10", "21:9", "4:3", "3:2", "32:9", "5:4"].map(r => [r, r === "auto" ? "Auto" : r]), when: on("stream_resolution", "fixed") },
   { section: "Video", key: "stream_height", label: "Fixed height", control: "select", options: [[720, "720p"], [1080, "1080p"], [1440, "1440p"], [2160, "2160p"]], when: on("stream_resolution", "fixed") },
   { section: "Video", key: "stream_custom_width", label: "Custom width", control: "number", min: 360, max: 4096, step: 1, unit: "px", when: on("stream_resolution", "custom") },
   { section: "Video", key: "stream_custom_height", label: "Custom height", control: "number", min: 360, max: 4096, step: 1, unit: "px", when: on("stream_resolution", "custom") },
@@ -121,6 +132,7 @@ export const sessionFields: Field[] = [
   { section: "Video", key: "stream_bitrate_auto", label: "Choose the bitrate automatically", control: "switch" },
   { section: "Video", key: "stream_bitrate", label: "Bitrate", control: "number", min: 1, max: 150, step: 1, scale: 1000, unit: "Mbps", when: on("stream_bitrate_auto", false) },
   { section: "Video", key: "video_enhancement", label: "Video enhancement", help: "Upscale and sharpen the picture.", control: "select", options: [["on", "On"], ["off", "Off"]] },
+  { section: "Video", key: "video_enhancement_algo", label: "Enhancement algorithm", control: "select", options: [["auto", "Auto"], ["gl-mwsr", "MWSR"], ["gl-mwsr-q", "MWSR quality"], ["gl-fsr1", "FSR 1"], ["gl-nis", "NIS"], ["gl-sgsr", "SGSR"]], when: on("video_enhancement", "on") },
   { section: "Video", key: "tearing_enabled", label: "Allow tearing", help: "Show each frame as soon as it decodes. Chromium on a computer only.", control: "switch", needs: "tearing" },
   { section: "Video", key: "show_performance_stats", label: "Show performance statistics", control: "switch" },
 
@@ -159,14 +171,6 @@ function resolutionOptions(): Option[] {
 
 export const scopeFields: Record<SettingScope, Field[]> = { global: globalFields, device: deviceFields, session: sessionFields };
 
-/** Why the browser cannot use a control, or undefined when it can. */
-export function unavailable(field: Field): string | undefined {
-  if (field.needs === "touch" && !(navigator.maxTouchPoints > 0)) return "This screen has no touch input.";
-  if (field.needs === "tearing" && !(/chrome\/\d+/i.test(navigator.userAgent) && !/mobi|android|tablet/i.test(navigator.userAgent))) return "Only Chromium on a computer can do this.";
-  if (field.needs === "microphone" && !navigator.mediaDevices?.getUserMedia) return "This browser cannot open a microphone.";
-  return undefined;
-}
-
 /** Whether `field` is live given the other values of its scope. */
 export function isActive(field: Field, values: Record<string, SettingValue>): boolean {
   if (!field.when) return true;
@@ -182,4 +186,31 @@ export function sectionsOf(fields: Field[]): { title: string; fields: Field[] }[
     s.fields.push(f);
   }
   return out;
+}
+
+// These upstream controls require services absent from the native process.
+// Keep the inventory discoverable without claiming a saved change took effect.
+export const unavailableKeys = new Set([
+  "http_port", "https_port", "autostart_enabled", "cert_auth_enabled", "pair_request_internet",
+  "internet_access_enabled", "upnp_enabled", "ice_udp_mux", "stun_server", "transport_mode",
+  "packet_marking", "auto_ip_detection", "lan_http_short_approval", "lan_http_short_hours",
+  "multi_session_enabled", "multi_session_level", "viewer_mic_allowed", "virtual_display_exclusive",
+  "remote_desktop_return", "keyboard_host_layout", "debug_mode", "verbose_logs", "quit_app_on_stop",
+  "others_off", "mic_enabled", "mic_quality", "touch_pad_mode", "touch_pad_scale", "touch_pad_opacity",
+  "touch_pad_vibrate", "touch_pad_outside",
+]);
+
+export function changeSetting<T extends Record<string, SettingValue>>(current: T, key: string, value: SettingValue): T {
+  const next: Record<string, SettingValue> = { ...current, [key]: value };
+  if (key === "stream_preset" && value !== "custom") {
+    next.stream_resolution = value === "performance" ? "auto-perf" : value === "balanced" ? "auto-balanced" : "auto";
+    next.stream_fps = 0;
+    next.stream_bitrate_auto = true;
+    next.video_enhancement = value === "performance" ? "off" : "on";
+    if ("video_codec" in next) next.video_codec = "auto";
+    if ("stream_bitrate_preset" in next) next.stream_bitrate_preset = value;
+  } else if (["stream_resolution", "stream_fps", "stream_bitrate_auto", "video_enhancement", "video_codec"].includes(key) && "stream_preset" in next) {
+    next.stream_preset = "custom";
+  }
+  return next as T;
 }

@@ -239,8 +239,8 @@ export function SettingsSection({ title, labels, children }: { title: string; la
 export function SettingRow({ label, help, children }: { label: string; help?: string; children: ReactNode }) {
   if (!useSettingsMatch(label, help)) return null;
   return (
-    <Row className="min-h-12 justify-between">
-      <div className="grid min-w-0 gap-0.5">
+    <Row className="min-h-12 flex-wrap justify-between">
+      <div className="grid min-w-0 flex-1 basis-32 gap-0.5">
         <span className="text-base text-kumo-default">{label}</span>
         {help && <span className="text-sm text-kumo-subtle">{help}</span>}
       </div>

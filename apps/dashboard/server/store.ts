@@ -38,7 +38,29 @@ export interface SsoSettings {
   subject?: string;
 }
 
+export type Access = "full" | "user" | "view";
+export interface PairedDevice {
+  id: string;
+  fingerprint: string;
+  name: string;
+  type: string;
+  settings: Record<string, unknown>;
+}
+export interface Grant {
+  id: string;
+  email: string;
+  deviceId: string;
+  access: Access;
+  expiresAt: number | null;
+  inviteUntil: number;
+  digest?: string;
+  accepted?: boolean;
+}
+
 export interface AuthData {
+  devices: PairedDevice[];
+  grants: Grant[];
+  server: Record<string, unknown>;
   /** Changes on credential edits and recovery, including resets by the CLI. */
   revision: string;
   owner: Owner | null;
@@ -48,13 +70,13 @@ export interface AuthData {
   /** Authenticator app, asked for after the password. lastStep stops a code being used twice. */
   totp: { secret: string; enabledAt: string; lastStep: number } | null;
   sso: SsoSettings | null;
-  sessions: Record<string, { createdAt: number; expiresAt: number }>;
+  sessions: Record<string, { createdAt: number; expiresAt: number; member?: string }>;
 }
 
-const empty = (): AuthData => ({ revision: "", owner: null, passkeys: [], password: null, totp: null, sso: null, sessions: {} });
+const empty = (): AuthData => ({ devices: [], grants: [], server: {}, revision: "", owner: null, passkeys: [], password: null, totp: null, sso: null, sessions: {} });
 
 const newToken = () => randomBytes(32).toString("base64url");
-const hashToken = (token: string) => createHash("sha256").update(token).digest("base64url");
+export const hashToken = (token: string) => createHash("sha256").update(token).digest("base64url");
 
 export function load(): AuthData {
   try {
@@ -124,10 +146,33 @@ export function createSession(revision: string, finish?: (data: AuthData) => voi
   return token;
 }
 
+export function identity(token: string | undefined, data = load()): Owner | null {
+  if (!token || !data.owner) return null;
+  const session = data.sessions[hashToken(token)];
+  if (!session || session.expiresAt <= Date.now()) return null;
+  if (session.member === undefined) return data.owner;
+  const email = session.member;
+  if (!email || !data.grants.some(g => g.email === email && active(g))) return null;
+  return { id: hashToken(email), email, name: email };
+}
+
+export function active(g: Grant) {
+  return (g.expiresAt === null || g.expiresAt > Date.now()) && (g.accepted || g.inviteUntil > Date.now());
+}
+
+export function memberSession(email: string) {
+  const token = newToken();
+  update(d => {
+    if (!d.owner || !d.grants.some(g => g.email === email && active(g))) throw new HttpError(403, "No current invitation.");
+    d.sessions[hashToken(token)] = { member: email, createdAt: Date.now(), expiresAt: Date.now() + config.sessionMs };
+  });
+  return token;
+}
+
 export function sessionIsValid(token: string | undefined, data = load()): boolean {
   if (!token) return false;
   const s = data.sessions[hashToken(token)];
-  return !!s && s.expiresAt > Date.now();
+  return !!s && s.member === undefined && s.expiresAt > Date.now();
 }
 
 export function endSession(token: string | undefined) {

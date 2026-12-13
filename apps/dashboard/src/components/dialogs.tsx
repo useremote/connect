@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type KeyboardEvent } from "react";
+import { useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
 import { Button } from "@cloudflare/kumo/components/button";
 import { Dialog } from "@cloudflare/kumo/components/dialog";
 import { DropdownMenu } from "@cloudflare/kumo/components/dropdown";
@@ -25,6 +25,8 @@ import { ConfirmDialog, CopyButton, cx, req } from "./common";
 // ---------- the More menu used in rows and the device header ----------
 
 export function DeviceMenu({ device, trigger = "ghost" }: { device: Device; trigger?: "ghost" | "secondary" }) {
+  const owner = useStore(s => s.me?.role === "Admin");
+  if (device.access !== "full") return null;
   const offline = device.status === "offline";
   return (
     <DropdownMenu>
@@ -52,10 +54,10 @@ export function DeviceMenu({ device, trigger = "ghost" }: { device: Device; trig
         <DropdownMenu.Item icon={<PowerIcon />} disabled={offline} onClick={() => openDialog("power", { deviceId: device.id, what: "Shut down" })}>
           Shut down
         </DropdownMenu.Item>
-        <DropdownMenu.Separator />
-        <DropdownMenu.Item icon={<TrashIcon />} variant="danger" onClick={() => openDialog("remove", { deviceId: device.id })}>
+        {owner && <DropdownMenu.Separator />}
+        {owner && <DropdownMenu.Item icon={<TrashIcon />} variant="danger" onClick={() => openDialog("remove", { deviceId: device.id })}>
           Remove device
-        </DropdownMenu.Item>
+        </DropdownMenu.Item>}
       </DropdownMenu.Content>
     </DropdownMenu>
   );
@@ -146,7 +148,7 @@ function EditDeviceDialog() {
   const [name, setName] = useState("");
   const [type, setType] = useState<DeviceType>("desktop");
   const refs = useRef<(HTMLButtonElement | null)[]>([]);
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (d.open && device) {
       setName(device.name);
       setType(device.type);
@@ -226,7 +228,7 @@ function AddDeviceDialog() {
   const [name, setName] = useState("");
   const [code, setCode] = useState("");
   const [busy, setBusy] = useState(false);
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (d.open) {
       setName("");
       setCode("");
@@ -271,8 +273,8 @@ function AddDeviceDialog() {
 }
 
 const accessChoices: { value: Access; label: string; description: string }[] = [
-  { value: "full", label: "Full Access", description: "Everything an owner can do on the device." },
-  { value: "user", label: "User Access", description: "Use the device with the usual controls." },
+  { value: "full", label: "Full Access", description: "View, control and manage this device, including elevated controls." },
+  { value: "user", label: "User Access", description: "View the screen and use a standard keyboard and mouse." },
   { value: "view", label: "View Only", description: "Watch the screen without sending input." },
 ];
 
@@ -289,7 +291,7 @@ function InviteDialog() {
   const [busy, setBusy] = useState<"email" | "copy" | null>(null);
   const [link, setLink] = useState<string | null>(null);
   const formRef = useRef<HTMLFormElement>(null);
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (d.open) {
       setEmail("");
       setDeviceId(d.payload.deviceId || devices[0]?.id || "");
@@ -303,7 +305,7 @@ function InviteDialog() {
   const hoursValue = trimmed === "" ? undefined : Number(trimmed);
   const hoursBad = hoursValue !== undefined && (!Number.isInteger(hoursValue) || hoursValue < 1 || hoursValue > MAX_HOURS);
   const ready = !!email.trim() && !!deviceId && !!access && !hoursBad;
-  const device = devices.find((x) => x.id === deviceId);
+
 
   const submit = async (delivery: "email" | "copy") => {
     if (!access || !formRef.current?.reportValidity() || !ready) return;
@@ -320,7 +322,7 @@ function InviteDialog() {
 
   return (
     <Dialog.Root open={d.open && isOwner} onOpenChange={d.onOpenChange}>
-      <Dialog size="lg" className="grid gap-6 p-8">
+      <Dialog size="lg" className="grid gap-4 p-5 sm:px-6">
         {link ? (
           <>
             <DialogHeader title="Invite link ready" description={`Send it to ${email.trim()}. You can revoke their access from Users at any time.`} />
@@ -336,27 +338,29 @@ function InviteDialog() {
           </>
         ) : (
           <>
-            <DialogHeader title="Invite user" description="They get a link to create their account and choose how to sign in." />
+            <DialogHeader title="Invite user" description="They must sign in with the invited email address." />
             <form
               ref={formRef}
               id="invite"
-              className="grid gap-4"
+              className="grid gap-3"
               onSubmit={(e) => {
                 e.preventDefault();
                 void submit("email");
               }}
             >
               <Input label={req("Email")} type="email" placeholder="name@example.com" value={email} onChange={(e) => setEmail(e.currentTarget.value)} required />
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid gap-3 sm:grid-cols-2">
                 <Select
-                  label={req("Device")}
+                  className="w-full min-w-0" label={req("Device")}
                   value={deviceId}
                   disabled={devices.length === 0}
                   onValueChange={(v) => setDeviceId(v as string)}
                   items={Object.fromEntries(devices.map((x) => [x.id, x.name]))}
                   description={devices.length === 0 ? "Add a device first." : undefined}
                 />
-                <Input label="Role" value="User" readOnly disabled />
+                <div className="grid content-start gap-2 text-base"><span className="font-medium">Role</span>
+                  <span className="flex h-9 items-center" aria-live="polite">{hoursValue !== undefined && !hoursBad ? "Temporary User" : "User"}</span>
+                </div>
               </div>
               <Radio.Group legend="Access" appearance="card" value={access ?? ""} onValueChange={(v) => setAccess(v as Access)} description={access ? undefined : "Choose what they can do on the device."}>
                 {accessChoices.map((c) => (
@@ -364,7 +368,7 @@ function InviteDialog() {
                 ))}
               </Radio.Group>
               <Input
-                label="Access ends after"
+                label="Access duration in hours"
                 type="number"
                 inputMode="numeric"
                 min={1}
@@ -374,10 +378,10 @@ function InviteDialog() {
                 value={hours}
                 onChange={(e) => setHours(e.currentTarget.value)}
                 error={hoursBad ? `Enter a whole number of hours from 1 to ${MAX_HOURS}.` : undefined}
-                description={hoursValue !== undefined && !hoursBad ? `They become a Temporary User on ${device?.name ?? "the device"} and lose access after ${hoursValue} ${hoursValue === 1 ? "hour" : "hours"}.` : "Optional. Leave empty for access that does not end."}
+                description={hoursValue !== undefined && !hoursBad ? `Access ends in ${hoursValue} ${hoursValue === 1 ? "hour" : "hours"}.` : "Leave empty for ongoing access."}
               />
             </form>
-            <Actions>
+            <div className="sticky bottom-0 flex flex-wrap justify-end gap-2 border-t border-kumo-line bg-kumo-base pt-3">
               <Button onClick={closeDialog}>Cancel</Button>
               <Button icon={<LinkIcon />} disabled={!ready} loading={busy === "copy"} onClick={() => void submit("copy")}>
                 Copy link
@@ -385,7 +389,7 @@ function InviteDialog() {
               <Button variant="primary" type="submit" form="invite" disabled={!ready} loading={busy === "email"}>
                 Send invite
               </Button>
-            </Actions>
+            </div>
           </>
         )}
       </Dialog>

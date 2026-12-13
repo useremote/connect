@@ -17,5 +17,8 @@ changeCredentials(load().revision, (d) => {
   d.totp = null;
   d.sso = null;
   d.sessions = {};
+  d.devices = [];
+  d.grants = [];
+  d.server = {};
 });
 console.log(`Done. Open ${config.origin} to create the new account.`);

@@ -13,7 +13,7 @@ import { Avatar, Card, PageHeader, SearchInput, cx } from "../components/common"
 import { AppShell } from "../components/shell";
 
 export function RoleBadge({ role }: { role: Role }) {
-  const variant = role === "Admin" ? "info" : role === "Temporary user" ? "warning" : "secondary";
+  const variant = role === "Admin" ? "info" : role === "Temporary User" ? "warning" : "secondary";
   return <Badge variant={variant}>{role}</Badge>;
 }
 

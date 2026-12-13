@@ -1,11 +1,5 @@
-// The one seam between the dashboard and the real services (MeshCentral, LuminalShine,
-// Moonlight Web Stream). Implement `Backend`, then call `connectBackend(impl)` before render
-// in main.tsx. Load data with `hydrate()` from store.ts, at startup and whenever it changes.
-//
-// Until a backend is connected, every action rejects with NotConnectedError and the UI says so.
-// Nothing pretends to succeed.
-
-import type { Access, BackupSettings, ConnectPhase, DeviceSettings, DeviceType, Me, ReleaseCheck, ServerSettings, SignInMethods, SsoConfig } from "./types";
+// Dashboard boundary for the same-origin server and stream client.
+import type { Access, ConnectPhase, DeviceSettings, DeviceType, Me, ReleaseCheck, ServerSettings, SignInMethods, SsoConfig } from "./types";
 
 /** A password sign-in may need the authenticator code next; single sign-on leaves the page. */
 export type SignInResult = Me | "needs-code" | "redirecting";
@@ -84,10 +78,6 @@ export interface Backend {
   saveServer(settings: ServerSettings): Promise<void>;
   restartService(id: string): Promise<void>;
   updateService(id: string): Promise<void>;
-  saveBackupSettings(settings: BackupSettings): Promise<void>;
-  backUpNow(): Promise<void>;
-  restoreBackup(id: string): Promise<void>;
-  downloadBackup(id: string): Promise<void>;
 }
 
 export class NotConnectedError extends Error {
@@ -106,11 +96,6 @@ export const notConnected = new Proxy({} as Backend, {
 });
 
 export let backend: Backend = notConnected;
-/** True once devices and streaming are connected, not just sign-in. */
-export let backendConnected = false;
-
-/** Pass `authOnly` while only sign-in is real, so device and stream screens keep saying nothing is connected. */
-export function connectBackend(impl: Backend, { authOnly = false } = {}) {
+export function connectBackend(impl: Backend) {
   backend = impl;
-  backendConnected = !authOnly;
 }

@@ -40,7 +40,7 @@ import { clearPending, peekPending, startPending, takePending, type Pending } fr
 import { checkNewPassword, DUMMY_HASH, hashPassword, verifyPassword } from "./password.ts";
 import { accountLabel, groupSecret, newSecret, qrDataUrl, verifyCode } from "./totp.ts";
 import { discover, redirectUri, start as startSso } from "./oidc.ts";
-import { changeCredentials, createSession, requireRevision, endOtherSessions, endSession, load, sessionIsValid, update, type AuthData, type Owner, type StoredPasskey } from "./store.ts";
+import { changeCredentials, createSession, requireRevision, endOtherSessions, endSession, load, identity, sessionIsValid, update, type AuthData, type Owner, type StoredPasskey } from "./store.ts";
 
 // ---------- helpers ----------
 
@@ -154,9 +154,9 @@ const ownerExists = () => new HttpError(409, "Remote already has an account. Sig
 export const publicRoutes: Routes = {
   "GET /api/auth/session": async (req, res) => {
     const d = load();
-    const valid = d.owner && sessionIsValid(cookies(req)[config.sessionCookie]);
+    const account = identity(cookies(req)[config.sessionCookie], d);
     send(res, 200, {
-      me: valid ? me(d.owner!) : null,
+      me: account ? { ...me(account), role: account.id === d.owner?.id ? "Admin" : "User" } : null,
       setupNeeded: !d.owner,
       methods: { passkey: d.passkeys.length > 0, password: !!d.password, sso: !!d.sso },
     });

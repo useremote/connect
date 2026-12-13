@@ -37,6 +37,7 @@ function setQuery(key: string, value: string) {
 }
 
 export function DevicesPage() {
+  const owner = useStore(s => s.me?.role === "Admin");
   const devices = useStore((s) => s.devices);
   const { query } = useLocation();
   const status = query.get("status") ?? "all";
@@ -52,11 +53,11 @@ export function DevicesPage() {
     <AppShell crumbs={[{ label: "Devices" }]}>
       <PageHeader
         title="Devices"
-        actions={
+        actions={owner && (
           <Button variant="primary" icon={<PlusIcon />} onClick={() => openDialog("add-device")}>
             Add device
           </Button>
-        }
+        )}
       />
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-3 text-base text-kumo-subtle">
@@ -85,9 +86,9 @@ export function DevicesPage() {
             size="sm"
             icon={<DesktopIcon size={32} className="text-kumo-inactive" />}
             title={devices.length === 0 ? "No devices yet" : "No devices match"}
-            description={devices.length === 0 ? "Add a computer to start connecting to it." : "Try another search or status."}
+            description={devices.length === 0 ? owner ? "Add a computer to start connecting to it." : "Accept an invitation to see a device here." : "Try another search or status."}
             contents={
-              devices.length === 0 ? (
+              owner && devices.length === 0 ? (
                 <Button variant="primary" icon={<PlusIcon />} onClick={() => openDialog("add-device")}>
                   Add device
                 </Button>

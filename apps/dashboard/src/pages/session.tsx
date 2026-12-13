@@ -8,20 +8,18 @@ import { Tooltip } from "@cloudflare/kumo/components/tooltip";
 import {
   ArrowsInIcon,
   ArrowsOutIcon,
-  ClipboardTextIcon,
   DotsThreeVerticalIcon,
   GearSixIcon,
   HeartbeatIcon,
   KeyboardIcon,
-  MonitorIcon,
-  PlusIcon,
   PowerIcon,
   SpeakerHighIcon,
   SpeakerSlashIcon,
   XIcon,
 } from "@phosphor-icons/react";
-import type { Display, SessionSettings, StreamStats } from "../lib/types";
-import { backend, backendConnected } from "../lib/backend";
+import type { SessionSettings, StreamStats } from "../lib/types";
+import { playSound } from "../lib/stream";
+import { backend } from "../lib/backend";
 import { Redirect, navigate } from "../lib/router";
 import { actions, deviceById, differsFromDefaults, getState, toasts, useStore } from "../lib/store";
 import { deviceIcon } from "../lib/icons";
@@ -61,44 +59,6 @@ function SendKeysMenu({ deviceId }: { deviceId: string }) {
             </span>
           </DropdownMenu.Item>
         ))}
-        <DropdownMenu.Separator />
-        <DropdownMenu.Item icon={<ClipboardTextIcon />} onClick={() => send("the clipboard as keystrokes")}>
-          Type clipboard as keystrokes
-        </DropdownMenu.Item>
-        <DropdownMenu.Item icon={<PlusIcon />} onClick={() => toasts.add({ title: "Custom shortcuts come with the backend", timeout: 3000 })}>
-          Add a shortcut
-        </DropdownMenu.Item>
-      </DropdownMenu.Content>
-    </DropdownMenu>
-  );
-}
-
-/** Monitor choices for a device: its reported displays, then all displays and a virtual display. */
-function monitorOptions(displays: Display[] | undefined): [value: string, label: string, detail: string][] {
-  const list: [string, string, string][] = displays?.length ? displays.map((d) => [d.label, d.label, d.resolution ?? ""]) : [["Primary display", "Primary display", ""]];
-  return [...list, ["All displays", "All displays", ""]];
-}
-
-function DisplaysMenu({ displays, value, onChange }: { displays: Display[] | undefined; value: string; onChange: (v: string) => void }) {
-  return (
-    <DropdownMenu>
-      <Tooltip content="Displays" side="bottom" render={<DropdownMenu.Trigger render={<Button variant="ghost" shape="square" aria-label="Displays" icon={<MonitorIcon />} />} />} />
-      <DropdownMenu.Content align="end" className="w-64">
-        {monitorOptions(displays).map(([v, label, res]) => (
-          <DropdownMenu.Item key={v} selected={value === v} onClick={() => onChange(v)}>
-            <span className="flex w-full items-center justify-between gap-4">
-              {label}
-              <span className="text-sm text-kumo-subtle">{res}</span>
-            </span>
-          </DropdownMenu.Item>
-        ))}
-        <DropdownMenu.Separator />
-        <DropdownMenu.Item icon={<PlusIcon />} selected={value === "Virtual display"} onClick={() => onChange("Virtual display")}>
-          <span className="flex w-full items-center justify-between gap-4">
-            Virtual display
-            <span className="text-sm text-kumo-subtle">Fits window</span>
-          </span>
-        </DropdownMenu.Item>
       </DropdownMenu.Content>
     </DropdownMenu>
   );
@@ -156,7 +116,7 @@ function SessionSettingsDialog({ open, onOpenChange, deviceId, deviceName }: { o
 
   const cancel = () => {
     const snap = snapshot.current;
-    if (snap) for (const k of Object.keys(snap) as (keyof SessionSettings)[]) if (snap[k] !== getState().sessionSettings[deviceId]?.[k]) actions.setSessionSetting(deviceId, k, snap[k]);
+    if (snap) actions.restoreSessionSettings(deviceId, snap);
     onOpenChange(false);
   };
 
@@ -168,7 +128,7 @@ function SessionSettingsDialog({ open, onOpenChange, deviceId, deviceName }: { o
             <div className="grid gap-1.5">
               <Dialog.Title className="text-lg font-semibold">Session settings</Dialog.Title>
               <Dialog.Description className="text-base text-kumo-subtle">
-                {deviceName}. {differ === 0 ? "Everything matches your server defaults." : `${differ} ${differ === 1 ? "setting differs" : "settings differ"} from your server defaults.`}
+                {deviceName}. Video format changes apply on reconnect. {differ === 0 ? "Everything matches your server defaults." : `${differ} ${differ === 1 ? "setting differs" : "settings differ"} from your server defaults.`}
               </Dialog.Description>
             </div>
             <Button variant="ghost" shape="square" aria-label="Close" icon={<XIcon />} onClick={cancel} />
@@ -217,15 +177,14 @@ export function SessionPage({ id }: { id: string }) {
   const streamRef = useRef<HTMLDivElement>(null);
   const rootRef = useRef<HTMLDivElement>(null);
   const screenRef = useRef<HTMLDivElement>(null);
-  const [fullscreen, setFullscreen] = useState(false);
+  const [fullscreen, setFullscreen] = useState(!!document.fullscreenElement);
   const [locked, setLocked] = useState(false);
-  const [toolbarHidden, setToolbarHidden] = useState(false);
+  const [toolbarHidden, setToolbarHidden] = useState(!!document.fullscreenElement);
   const [hint, setHint] = useState(false);
   const [holding, setHolding] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  // Toolbar choices for this visit. The engine has no setting for them, so they are not saved.
+  // Local mute is independent of the host speaker setting.
   const [playAudio, setPlayAudio] = useState(true);
-  const [monitor, setMonitor] = useState("Primary display");
   const [confirmDisconnect, setConfirmDisconnect] = useState(false);
   const holdTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -236,7 +195,7 @@ export function SessionPage({ id }: { id: string }) {
   const lock = useCallback(async () => {
     const el = screenRef.current;
     if (!el) return;
-    if (settings.gaming_mode) {
+    if (settings.gaming_mode && device?.access !== "view") {
       try {
         await (el.requestPointerLock as (o?: { unadjustedMovement?: boolean }) => Promise<void>)({ unadjustedMovement: true });
       } catch {
@@ -248,7 +207,7 @@ export function SessionPage({ id }: { id: string }) {
       }
     }
     setToolbarHidden(true);
-  }, [settings.gaming_mode]);
+  }, [settings.gaming_mode, device?.access]);
 
   const enterFullscreen = async () => {
     try {
@@ -317,6 +276,8 @@ export function SessionPage({ id }: { id: string }) {
     };
   }, [fullscreen]);
 
+  useEffect(() => playSound(id, playAudio), [id, playAudio]);
+
   // The stream client renders into this element.
   useEffect(() => {
     if (!streamRef.current || !deviceById(id)) return;
@@ -327,7 +288,7 @@ export function SessionPage({ id }: { id: string }) {
 
   const DevIcon = deviceIcon(device.type);
   const end = async () => {
-    if (!(await actions.endOwnSession(device.id)) && backendConnected) return;
+    await actions.endOwnSession(device.id);
     exitFullscreen();
     navigate(`/devices/${device.id}`);
   };
@@ -335,6 +296,11 @@ export function SessionPage({ id }: { id: string }) {
 
   return (
     <div ref={rootRef} className="flex h-svh flex-col bg-kumo-canvas">
+      {fullscreen && toolbarHidden && !settings.hide_fs_handle && (
+        <div className="absolute left-1/2 top-0 z-20 -translate-x-1/2">
+          <Button size="sm" onClick={() => { document.exitPointerLock?.(); setToolbarHidden(false); }}>Show toolbar</Button>
+        </div>
+      )}
       {!toolbarHidden && (
         <header className="flex h-[52px] shrink-0 items-center gap-3 border-b border-kumo-line px-4">
           <DevIcon size={16} className="text-kumo-subtle" aria-hidden />
@@ -357,7 +323,7 @@ export function SessionPage({ id }: { id: string }) {
           <DropdownMenu>
             <DropdownMenu.Trigger render={<Button variant="ghost" shape="square" aria-label="Session tools" icon={<DotsThreeVerticalIcon weight="bold" />} className="sm:hidden" />} />
             <DropdownMenu.Content align="end" className="w-60">
-              <DropdownMenu.Sub>
+              {device.access === "full" && <DropdownMenu.Sub>
                 <DropdownMenu.SubTrigger icon={<KeyboardIcon />}>Send keys</DropdownMenu.SubTrigger>
                 <DropdownMenu.SubContent>
                   {keys.map(([label, combo]) => (
@@ -366,10 +332,7 @@ export function SessionPage({ id }: { id: string }) {
                     </DropdownMenu.Item>
                   ))}
                 </DropdownMenu.SubContent>
-              </DropdownMenu.Sub>
-              <DropdownMenu.Item icon={<ClipboardTextIcon />} onClick={() => actions.sendClipboard(device.id)}>
-                Send clipboard
-              </DropdownMenu.Item>
+              </DropdownMenu.Sub>}
               <DropdownMenu.Item icon={playAudio ? <SpeakerSlashIcon /> : <SpeakerHighIcon />} onClick={() => setPlayAudio(!playAudio)}>
                 {playAudio ? "Mute audio" : "Play audio"}
               </DropdownMenu.Item>
@@ -386,14 +349,12 @@ export function SessionPage({ id }: { id: string }) {
             </DropdownMenu.Content>
           </DropdownMenu>
           <div className="hidden items-center gap-1 sm:flex">
-            <SendKeysMenu deviceId={device.id} />
-            <ToolButton label="Send clipboard" icon={<ClipboardTextIcon />} onClick={() => actions.sendClipboard(device.id)} />
+            {device.access === "full" && <SendKeysMenu deviceId={device.id} />}
             <ToolButton
               label={playAudio ? "Mute audio" : "Play audio"}
               icon={playAudio ? <SpeakerHighIcon /> : <SpeakerSlashIcon />}
               onClick={() => setPlayAudio(!playAudio)}
             />
-            <DisplaysMenu displays={device.displays} value={monitor} onChange={setMonitor} />
             <ToolButton label="Statistics" icon={<HeartbeatIcon />} pressed={statsOpen} onClick={() => actions.setSessionSetting(device.id, "show_performance_stats", !statsOpen)} />
             {fullscreen ? (
               <ToolButton label="Exit full screen" icon={<ArrowsInIcon />} onClick={exitFullscreen} />
@@ -418,7 +379,7 @@ export function SessionPage({ id }: { id: string }) {
       >
         <div className="absolute top-3 left-1/2 z-10 flex -translate-x-1/2 items-center gap-2.5 rounded-full bg-kumo-base/90 py-1 pr-1 pl-3 text-sm text-kumo-default ring ring-kumo-line">
           <span className="size-2 rounded-full bg-kumo-success" aria-hidden />
-          {me ? `${me.name} is controlling this computer` : "You are controlling this computer"}
+          {device.access === "view" ? "View only" : me ? `${me.name} is controlling this computer` : "You are controlling this computer"}
           <Button size="xs" onClick={end}>
             Stop
           </Button>
@@ -442,12 +403,6 @@ export function SessionPage({ id }: { id: string }) {
         {statsOpen && <StatsPanel onClose={() => actions.setSessionSetting(device.id, "show_performance_stats", false)} stats={stats} />}
 
         <div ref={streamRef} className="absolute inset-0" />
-        {!backendConnected && (
-          <div className="flex h-full flex-col items-center justify-center gap-2 px-6 text-center">
-            <MonitorIcon size={32} className="text-kumo-subtle" aria-hidden />
-            <Text variant="secondary">No stream. Connect a backend to show the remote screen here.</Text>
-          </div>
-        )}
       </div>
 
       <SessionSettingsDialog open={settingsOpen} onOpenChange={setSettingsOpen} deviceId={device.id} deviceName={device.name} />

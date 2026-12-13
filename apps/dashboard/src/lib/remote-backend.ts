@@ -1,10 +1,7 @@
-// Remote's own sign-in, against the same-origin auth API in server/auth.ts: passkeys, security keys,
-// passwords with an optional authenticator app, and single sign-on. The session lives in a Secure,
-// HttpOnly cookie the page never sees. Everything else (devices, sessions, streaming) is not
-// connected yet and still says so.
 import { startAuthentication, startRegistration } from "@simplewebauthn/browser";
 import { notConnected, type Backend } from "./backend";
-import { hydrate } from "./store";
+import { hydrate, type ServerData } from "./store";
+import { closeStream, connectStream, mountStream, sendKeys } from "./stream";
 import type { AuthSettings, Me, Passkey, ReleaseCheck, SignInMethods } from "./types";
 
 type RegistrationOptions = Parameters<typeof startRegistration>[0]["optionsJSON"];
@@ -18,7 +15,7 @@ interface ServerCredential {
 }
 type ServerSettings = AuthSettings & { passkeys: ServerCredential[] };
 
-async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
+export async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
   const res = await fetch(path, {
     method,
     credentials: "same-origin",
@@ -66,7 +63,8 @@ function show({ passkeys, ...authSettings }: ServerSettings) {
 
 /** After any sign-in, load what Account > Authentication shows. */
 async function signedIn(me: Me) {
-  show(await call<ServerSettings>("GET", "/api/auth/settings"));
+  if (me.role === "Admin") show(await call<ServerSettings>("GET", "/api/auth/settings"));
+  await dashboard();
   return me;
 }
 
@@ -135,7 +133,7 @@ const auth: AuthPart = {
 
   async signOut() {
     await call<void>("POST", "/api/auth/logout", {});
-    hydrate({ passkeys: [] });
+    hydrate({ passkeys: [], devices: [], users: [], sessions: [], streamStats: {} });
   },
 
   async createAccount(name, email, password) {
@@ -194,6 +192,34 @@ const auth: AuthPart = {
   },
 };
 
-export const remoteBackend = new Proxy(auth as Backend, {
+export async function dashboard() {
+  hydrate(await call<Partial<ServerData>>("GET", "/api/dashboard"));
+}
+
+async function change(method: string, path: string, body?: unknown) {
+  await call(method, path, body);
+  await dashboard();
+}
+
+const devices = {
+  addDevice: (name, pairingCode) => change("POST", "/api/devices", { name, pairingCode }),
+  removeDevice: id => change("DELETE", "/api/devices/" + id),
+  editDevice: (id, name, type) => change("PATCH", "/api/devices/" + id, { name, type }),
+  saveDeviceSettings: (id, settings, name) => change("PATCH", "/api/devices/" + id, { settings, name }),
+  saveServer: settings => change("PUT", "/api/settings", settings),
+  async inviteUser(req) {
+    const result = await call<{ url?: string }>("POST", "/api/invitations", req);
+    await dashboard();
+    return result;
+  },
+  removeUser: id => change("DELETE", "/api/invitations/" + id),
+  connect: (id, phase, signal) => { phase("connecting"); return connectStream(id, signal); },
+  mountStream,
+  async endOwnSession(id) { closeStream(id); },
+  async sendKeys(id, combo) { sendKeys(id, combo); },
+  disconnect: id => change("DELETE", "/api/sessions/" + id),
+} satisfies Partial<Backend>;
+
+export const remoteBackend = new Proxy({ ...auth, ...devices } as Backend, {
   get: (target, key: keyof Backend) => (key in target ? target[key] : notConnected[key]),
 });

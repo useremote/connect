@@ -1,10 +1,10 @@
 // App state. One external store keeps the bundle free of a state library.
 // It starts empty. Real data comes in through `hydrate()`, and every change goes through `backend`.
+import { changeSetting } from "./settings";
 import { useSyncExternalStore } from "react";
 import { createKumoToastManager } from "@cloudflare/kumo/components/toast";
 import { backend, NotConnectedError, type InviteRequest } from "./backend";
 import {
-  defaultBackupSettings,
   defaultDeviceSettings,
   defaultServerSettings,
   defaultSessionSettings,
@@ -13,8 +13,6 @@ import {
   type AuthSettings,
   type SignInMethods,
   type SsoConfig,
-  type Backup,
-  type BackupSettings,
   type Device,
   type DeviceSettings,
   type DeviceType,
@@ -64,8 +62,6 @@ export interface State {
   releases: ReleaseCheck | null;
   /** Detected streaming setup on the host, as label and value pairs. */
   hostInfo: [label: string, value: string][];
-  backups: Backup[];
-  backupSettings: BackupSettings;
   server: ServerSettings;
   sessionDefaults: SessionSettings;
   sessionSettings: Record<string, SessionSettings>;
@@ -113,8 +109,6 @@ let state: State = {
   update: null,
   releases: null,
   hostInfo: [],
-  backups: [],
-  backupSettings: defaultBackupSettings,
   server: defaultServerSettings,
   sessionDefaults: defaultSessionSettings,
   sessionSettings: readStreamPreferences(),
@@ -140,7 +134,7 @@ export function setState(patch: Partial<State> | ((s: State) => Partial<State>))
 /** Load real data. Pass any subset; omitted keys keep their current value. Pins from this browser are applied to devices. */
 export function hydrate(data: Partial<ServerData>) {
   if (data.devices) data = { ...data, devices: data.devices.map((d) => ({ ...d, pinned: d.pinned || pins.has(d.id), settings: normalizeSettings(defaultDeviceSettings, d.settings) })) };
-  if (data.server) data = { ...data, server: normalizeSettings(defaultServerSettings, data.server) };
+  if (data.server) data = { ...data, server: normalizeSettings(defaultServerSettings, data.server), sessionDefaults: normalizeSettings(defaultSessionSettings, data.server) };
   setState(data);
 }
 
@@ -189,36 +183,6 @@ export async function run(call: () => Promise<unknown>, onError: string, onSucce
     failed(onError, e);
     return false;
   }
-}
-
-/**
- * The bottom-centre Undo toast for reversible changes. The change shows right away; the backend
- * call runs when the toast times out, unless Undo was pressed. If the call fails, the change reverts.
- */
-export function undoable(title: string, apply: () => void, revert: () => void, commit: () => Promise<unknown>, onError: string) {
-  apply();
-  let undone = false;
-  const timer = setTimeout(async () => {
-    if (undone) return;
-    if (!(await run(commit, onError))) revert();
-  }, 5000);
-  toasts.add({
-    title,
-    timeout: 5000,
-    actions: [
-      {
-        children: "Undo",
-        variant: "secondary",
-        size: "sm",
-        onClick: () => {
-          undone = true;
-          clearTimeout(timer);
-          revert();
-          toasts.close();
-        },
-      },
-    ],
-  });
 }
 
 function updateDevice(id: string, patch: Partial<Device>) {
@@ -354,19 +318,7 @@ export const actions = {
     return ok;
   },
 
-  removeDevice(id: string) {
-    const before = state.devices;
-    const sessionsBefore = state.sessions;
-    const d = deviceById(id);
-    if (!d) return;
-    undoable(
-      `${d.name} removed`,
-      () => setState((s) => ({ devices: s.devices.filter((x) => x.id !== id), sessions: s.sessions.filter((x) => x.deviceId !== id) })),
-      () => setState({ devices: before, sessions: sessionsBefore }),
-      () => backend.removeDevice(id),
-      `Couldn't remove ${d.name}`,
-    );
-  },
+  removeDevice: (id: string) => run(() => backend.removeDevice(id), "Couldn't remove the device", "Device removed"),
 
   restart: (id: string) => run(() => backend.restart(id), "Couldn't restart the device", `Restarting ${deviceById(id)?.name ?? "the device"}`),
   wake: (id: string) => run(() => backend.wake(id), "Couldn't send the wake signal", `Wake signal sent to ${deviceById(id)?.name ?? "the device"}`),
@@ -400,18 +352,7 @@ export const actions = {
     }
   },
 
-  removeUser(id: string) {
-    const before = state.users;
-    const u = state.users.find((x) => x.id === id);
-    if (!u) return;
-    undoable(
-      `${u.name}'s access revoked`,
-      () => setState((s) => ({ users: s.users.filter((x) => x.id !== id) })),
-      () => setState({ users: before }),
-      () => backend.removeUser(id),
-      `Couldn't revoke ${u.name}'s access`,
-    );
-  },
+  removeUser: (id: string) => run(() => backend.removeUser(id), "Couldn't revoke access", "Access revoked"),
 
   async renamePasskey(id: string, name: string) {
     if (!name.trim()) return;
@@ -446,15 +387,12 @@ export const actions = {
   installUpdate: (version: string) => run(() => backend.installUpdate(version), "Couldn't update Remote", `Updating to ${version}`),
   updateService: (id: string, name: string) => run(() => backend.updateService(id), `Couldn't update ${name}`, `Updating ${name}`),
 
-  async saveBackupSettings(next: BackupSettings) {
-    if (await run(() => backend.saveBackupSettings(next), "Couldn't save the backup settings", "Backup settings saved")) setState({ backupSettings: next });
-  },
-  backUpNow: () => run(() => backend.backUpNow(), "Couldn't start a backup", "Backup started"),
-  restoreBackup: (id: string) => run(() => backend.restoreBackup(id), "Couldn't restore the backup", "Restoring the backup"),
-  downloadBackup: (id: string) => run(() => backend.downloadBackup(id), "Couldn't download the backup"),
-
   setSessionSetting<K extends keyof SessionSettings>(deviceId: string, key: K, value: SessionSettings[K]) {
-    setState((s) => ({ sessionSettings: { ...s.sessionSettings, [deviceId]: { ...(s.sessionSettings[deviceId] ?? s.sessionDefaults), [key]: value } } }));
+    setState((s) => ({ sessionSettings: { ...s.sessionSettings, [deviceId]: changeSetting(s.sessionSettings[deviceId] ?? s.sessionDefaults, key, value) } }));
+  },
+
+  restoreSessionSettings(deviceId: string, settings: SessionSettings) {
+    setState(s => ({ sessionSettings: { ...s.sessionSettings, [deviceId]: settings } }));
   },
 
   resetSessionSettings(deviceId: string) {

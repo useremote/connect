@@ -2,21 +2,17 @@ import { useEffect, useState } from "react";
 import { Badge } from "@cloudflare/kumo/components/badge";
 import { Banner } from "@cloudflare/kumo/components/banner";
 import { Button, LinkButton } from "@cloudflare/kumo/components/button";
-import { Input } from "@cloudflare/kumo/components/input";
-import { Select } from "@cloudflare/kumo/components/select";
-import { Switch } from "@cloudflare/kumo/components/switch";
 import { Tabs } from "@cloudflare/kumo/components/tabs";
-import { Text } from "@cloudflare/kumo/components/text";
-import { ArchiveIcon, DownloadSimpleIcon, WarningIcon } from "@phosphor-icons/react";
-import type { Backup, ServerSettings, Service } from "../lib/types";
+import { DownloadSimpleIcon, WarningIcon } from "@phosphor-icons/react";
+import type { ServerSettings, Service } from "../lib/types";
 import { navigate } from "../lib/router";
 import { actions, useStore } from "../lib/store";
-import { globalFields } from "../lib/settings";
-import { Card, ConfirmDialog, PageHeader, Row, SearchInput, SectionHeading, SettingRow } from "../components/common";
+import { changeSetting, globalFields } from "../lib/settings";
+import { Card, ConfirmDialog, PageHeader, Row, SearchInput, SectionHeading } from "../components/common";
 import { ScopeSettings } from "../components/scope-settings";
 import { AppShell } from "../components/shell";
 
-type Tab = "general" | "health" | "backups";
+type Tab = "general" | "health";
 
 export function SettingsPage({ tab }: { tab: Tab }) {
   return (
@@ -29,11 +25,10 @@ export function SettingsPage({ tab }: { tab: Tab }) {
         tabs={[
           { value: "general", label: "General" },
           { value: "health", label: "Health" },
-          { value: "backups", label: "Backups" },
         ]}
         listClassName="w-full border-b border-kumo-line"
       />
-      {tab === "general" ? <General /> : tab === "health" ? <Health /> : <Backups />}
+      {tab === "general" ? <General /> : <Health />}
     </AppShell>
   );
 }
@@ -52,7 +47,7 @@ function General() {
   return (
     <>
       {fields.length > 0 && <SearchInput label="Search settings" value={query} onChange={setQuery} className="w-full max-w-80" />}
-      <ScopeSettings fields={fields} values={draft} query={query} onChange={(k, v) => setDraft({ ...draft, [k]: v })} />
+      <ScopeSettings fields={fields} values={draft} query={query} onChange={(k, v) => setDraft(changeSetting(draft, k, v))} />
       {fields.length > 0 && (
         <div className="flex justify-end gap-2">
           <Button disabled={!dirty} onClick={() => setDraft(saved)}>
@@ -160,109 +155,6 @@ function Health() {
         description="It restarts to finish, so its active sessions end."
         confirm="Update and restart"
         onConfirm={() => update && actions.updateService(update.serviceId, update.name)}
-      />
-    </>
-  );
-}
-
-// ---------- backups ----------
-
-function Backups() {
-  const saved = useStore((s) => s.backupSettings);
-  const list = useStore((s) => s.backups);
-  const [draft, setDraft] = useState(saved);
-  useEffect(() => setDraft(saved), [saved]);
-  const dirty = (Object.keys(draft) as (keyof typeof draft)[]).some((k) => draft[k] !== saved[k]);
-  const [restoring, setRestoring] = useState<Backup | null>(null);
-  const [restoreOpen, setRestoreOpen] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const latest = list[0];
-
-  return (
-    <>
-      <section className="grid grid-cols-[minmax(0,1fr)] gap-3">
-        <SectionHeading
-          title="Automatic backups"
-          description="Saves users, devices, settings and the event log."
-          actions={
-            <Button
-              variant="primary"
-              icon={<ArchiveIcon />}
-              loading={busy}
-              onClick={async () => {
-                setBusy(true);
-                await actions.backUpNow();
-                setBusy(false);
-              }}
-            >
-              Back up now
-            </Button>
-          }
-        />
-        <Card>
-          <SettingRow label="Back up automatically" help={latest ? `Last backup ${latest.when}, ${latest.size}.` : "No backups yet."}>
-            <Switch aria-label="Back up automatically" checked={draft.auto} onCheckedChange={(v) => setDraft({ ...draft, auto: v })} />
-          </SettingRow>
-          <SettingRow label="Schedule" help="When backups run.">
-            <Select aria-label="Schedule" className="w-48" disabled={!draft.auto} value={draft.schedule} onValueChange={(v) => setDraft({ ...draft, schedule: v as string })} items={{ "Daily at 03:00": "Daily at 03:00", "Weekly on Sunday": "Weekly on Sunday", "Every 6 hours": "Every 6 hours" }} />
-          </SettingRow>
-          <SettingRow label="Keep" help="Older backups are deleted.">
-            <Select aria-label="Keep" className="w-48" value={draft.keep} onValueChange={(v) => setDraft({ ...draft, keep: v as string })} items={{ "Last 7": "Last 7", "Last 14": "Last 14", "Last 30": "Last 30" }} />
-          </SettingRow>
-          <SettingRow label="Location" help="A folder or network share on this server.">
-            <Input aria-label="Location" className="w-48" placeholder="Folder path" value={draft.location} onChange={(e) => setDraft({ ...draft, location: e.currentTarget.value })} />
-          </SettingRow>
-        </Card>
-        <div className="flex justify-end gap-2">
-          <Button disabled={!dirty} onClick={() => setDraft(saved)}>
-            Cancel
-          </Button>
-          <Button variant="primary" disabled={!dirty} onClick={() => actions.saveBackupSettings(draft)}>
-            Save changes
-          </Button>
-        </div>
-      </section>
-      <section className="grid grid-cols-[minmax(0,1fr)] gap-3">
-        <SectionHeading title="Backups" />
-        <Card>
-          {list.length === 0 && <Nothing text="No backups yet." />}
-          {list.map((b) => (
-            <Row key={b.id} className="flex-wrap">
-              <Text bold DANGEROUS_className="flex-1 min-w-36">
-                {b.when}
-              </Text>
-              <span className="w-20 text-base text-kumo-subtle">{b.size}</span>
-              <span className="w-48 text-base text-kumo-subtle">{b.kind}</span>
-              <div className="flex gap-2">
-                <Button variant="ghost" icon={<DownloadSimpleIcon />} onClick={() => actions.downloadBackup(b.id)}>
-                  Download
-                </Button>
-                {b.current ? (
-                  <Button disabled title="This backup matches the current setup">
-                    Restore
-                  </Button>
-                ) : (
-                  <Button
-                    onClick={() => {
-                      setRestoring(b);
-                      setRestoreOpen(true);
-                    }}
-                  >
-                    Restore
-                  </Button>
-                )}
-              </div>
-            </Row>
-          ))}
-        </Card>
-      </section>
-      <ConfirmDialog
-        open={restoreOpen}
-        onOpenChange={setRestoreOpen}
-        title="Restore this backup?"
-        description={`Everything changes back to ${restoring?.when ?? "that backup"}. Active sessions end and the server restarts.`}
-        confirm="Restore"
-        onConfirm={() => restoring && actions.restoreBackup(restoring.id)}
       />
     </>
   );

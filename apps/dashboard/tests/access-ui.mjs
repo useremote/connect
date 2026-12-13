@@ -1,0 +1,67 @@
+// Local dashboard checks with a temporary, offline device. No external mail.
+import { chromium } from "playwright-core";
+import { once } from "node:events";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import assert from "node:assert/strict";
+
+const temp = mkdtempSync(join(tmpdir(), "remote-ui-"));
+process.env.REMOTE_AUTH_FILE = join(temp, "auth.json");
+process.env.REMOTE_ORIGIN = "http://localhost:52791";
+const { createApp } = await import("../server/app.ts");
+const { update, load } = await import("../server/store.ts");
+const server = createApp().listen(52791, "127.0.0.1");
+await once(server, "listening");
+const browser = await chromium.launch({ executablePath: process.env.REMOTE_CHROMIUM });
+const page = await browser.newPage({ reducedMotion: "reduce", hasTouch: true });
+page.setDefaultTimeout(4500);
+const origin = process.env.REMOTE_ORIGIN;
+const button = name => page.getByRole("button", { name, exact: true }).first();
+const errors = [];
+page.on("pageerror", e => errors.push(e.message));
+const shot = async name => {
+  await page.waitForTimeout(300);
+  if (process.env.REMOTE_EVIDENCE) await page.screenshot({ path: join(process.env.REMOTE_EVIDENCE, name + ".png") });
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+};
+try {
+  await page.route("**/api/update", route => route.fulfill({ json: { current: "0.1.0", releases: [] } }));
+  await page.goto(origin);
+  await page.evaluate(async () => fetch("/api/auth/setup/password", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email: "owner@example.test", name: "Owner", password: crypto.randomUUID() })
+  }).then(r => r.status));
+  update(d => d.devices.push({ id: "a".repeat(32), fingerprint: "local", type: "desktop", name: "Test desktop", settings: {} }));
+  await page.goto(origin + "/users");
+  await button("Invite user").click();
+  await page.getByPlaceholder("name@example.com").fill("friend@example.test");
+  assert.ok(await button("Copy link").isDisabled());
+  await page.getByText("User Access", { exact: true }).click();
+  await page.getByPlaceholder("Hours").fill("2");
+  await shot("invite");
+  await page.setViewportSize({ width: 390, height: 844 });
+  await shot("invite-mobile");
+  await button("Copy link").tap();
+  await page.getByText("Invite link ready", { exact: true }).waitFor();
+  assert.equal(load().grants[0].access, "user");
+  await page.keyboard.press("Escape");
+  await page.goto(origin + "/settings");
+  await page.getByLabel("Server name").first().fill("Lab");
+  await shot("global-mobile");
+  await Promise.all([page.waitForResponse(r => r.url().endsWith("/api/dashboard")), button("Save changes").click()]);
+  assert.equal(load().server.instance_name, "Lab");
+  await page.setViewportSize({ width: 1440, height: 960 });
+  await page.goto(origin + "/devices/" + "a".repeat(32) + "/settings");
+  await page.getByText("Picture", { exact: true }).first().waitFor();
+  await shot("device");
+  assert.deepEqual(errors, []);
+  console.log("Access choice, copied invitation, keyboard dismissal, mobile and desktop settings passed");
+} catch (e) {
+  console.error(errors, (await page.locator("body").innerText()).replace(/#[\w-]{30,}/g, "#?").slice(-800));
+  throw e;
+} finally {
+  await browser.close();
+  server.close();
+  rmSync(temp, { recursive: true, force: true });
+}

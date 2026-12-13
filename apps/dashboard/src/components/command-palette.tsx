@@ -73,7 +73,7 @@ export function AppCommandPalette() {
         id: "actions",
         label: "Actions",
         items: [
-          { id: "a-add", title: "Add device", hint: "Action", icon: <PlusIcon size={16} />, run: () => openDialog("add-device") },
+          ...(isOwner ? [{ id: "a-add", title: "Add device", hint: "Action", icon: <PlusIcon size={16} />, run: () => openDialog("add-device") }] : []),
           ...(isOwner ? [{ id: "a-invite", title: "Invite user", hint: "Action", icon: <UserPlusIcon size={16} />, run: () => openDialog("invite") }] : []),
         ],
       },

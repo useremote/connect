@@ -14,6 +14,7 @@ import { AppShell } from "./components/shell";
 import { DevicesPage } from "./pages/devices";
 import { DeviceOverviewPage, DeviceSettingsPage } from "./pages/device";
 import { ConnectPage } from "./pages/connect";
+import { InvitationPage } from "./pages/invitation";
 import { SignInPage } from "./pages/sign-in";
 import { connectBackend } from "./lib/backend";
 import { remoteBackend } from "./lib/remote-backend";
@@ -60,6 +61,7 @@ function Routes() {
   let m: Record<string, string> | null;
   // Nobody signed in: the sign-in page is the only page.
   if (!authReady) return null;
+  if (path === "/invitation" || path === "/member") return <InvitationPage />;
   if (!me) {
     if (path === "/sign-in") return <SignInPage />;
     const here = window.location.pathname + window.location.search;
@@ -76,7 +78,6 @@ function Routes() {
   if (path === "/history/events") return <HistoryPage tab="events" />;
   if (path === "/settings") return <SettingsPage tab="general" />;
   if (path === "/settings/health") return <SettingsPage tab="health" />;
-  if (path === "/settings/backups") return <SettingsPage tab="backups" />;
   if (path === "/account" || path === "/account/authentication") return <AccountPage />;
   if ((m = match("/connect/:id", path))) return <ConnectPage key={m.id} id={m.id} />;
   if ((m = match("/session/:id", path))) return <SessionPage key={m.id} id={m.id} />;
@@ -108,9 +109,7 @@ function App() {
   );
 }
 
-// Sign-in runs against Remote's auth API (server/app.ts). Other actions say "No backend is connected yet"
-// until they are wired in remote-backend.ts. Load real data with hydrate() from store.ts.
-connectBackend(remoteBackend, { authOnly: true });
+connectBackend(remoteBackend);
 startListMotion();
 render(<App />, document.getElementById("root")!);
 actions.restoreSession();

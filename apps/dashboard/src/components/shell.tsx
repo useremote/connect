@@ -156,6 +156,7 @@ function AccountMenu() {
 }
 
 function AppSidebar() {
+  const name = useStore(s => s.server.instance_name);
   const { path } = useLocation();
   const devices = useStore((s) => s.devices);
   const pinned = devices.filter((d) => d.pinned);
@@ -165,7 +166,7 @@ function AppSidebar() {
       <Sidebar.Header className="h-[58px] border-b border-kumo-line px-4">
         <a href="/devices" onClick={(e) => (e.preventDefault(), navigate("/devices"))} className="flex items-center gap-2.5 text-base font-semibold text-kumo-default">
           <BrandMark />
-          Remote
+          {name || "Remote"}
         </a>
       </Sidebar.Header>
       <Sidebar.Content>

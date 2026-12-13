@@ -5,7 +5,7 @@ import { HandIcon, SunHorizonIcon, WarningCircleIcon } from "@phosphor-icons/rea
 import { backend, NotConnectedError } from "../lib/backend";
 import type { ConnectPhase } from "../lib/types";
 import { navigate } from "../lib/router";
-import { deviceById, getState, isMine, openDialog, useStore } from "../lib/store";
+import { deviceById, getState, isMine, openDialog, sessionSettingsFor, useStore } from "../lib/store";
 import { deviceIcon } from "../lib/icons";
 
 /** Entry point for every Connect button and palette item. */
@@ -14,6 +14,9 @@ export function startConnect(id: string) {
   if (!d) return;
   const other = getState().sessions.find((s) => s.deviceId === id && !isMine(s));
   if (other) return openDialog("in-use", { deviceId: id });
+  if (sessionSettingsFor(id).fullscreen_on_start && document.fullscreenEnabled) {
+    void document.documentElement.requestFullscreen().catch(() => {});
+  }
   navigate(`/connect/${id}`);
 }
 

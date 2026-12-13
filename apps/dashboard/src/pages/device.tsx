@@ -14,7 +14,7 @@ import { deviceFields } from "../lib/settings";
 import { navigate } from "../lib/router";
 import { actions, openDialog, useStore } from "../lib/store";
 import { deviceIcon } from "../lib/icons";
-import { Card, CopyButton, Meta, PinToggle, Row, SearchInput, SettingRow, SettingsSearchScope, SettingsSection, StatusBadge } from "../components/common";
+import { Card, Meta, PinToggle, Row, SearchInput, SettingRow, SettingsSearchScope, SettingsSection, StatusBadge } from "../components/common";
 import { DeviceMenu } from "../components/dialogs";
 import { ScopeSettings } from "../components/scope-settings";
 import { AppShell } from "../components/shell";
@@ -31,10 +31,10 @@ function DeviceHeader({ device, tab }: { device: Device; tab: "overview" | "sett
             <Text as="h1" variant="heading" size="lg" truncate DANGEROUS_className="text-2xl leading-8">
               {device.name}
             </Text>
-            <Tooltip
+            {device.access === "full" && <Tooltip
               content="Edit name and icon"
               render={<Button variant="ghost" size="sm" shape="square" aria-label={`Edit ${device.name}`} icon={<PencilSimpleIcon />} onClick={() => openDialog("edit-device", { deviceId: device.id })} />}
-            />
+            />}
             <StatusBadge status={device.status} />
           </div>
           <Meta>
@@ -155,10 +155,11 @@ export function DeviceOverviewPage({ id }: { id: string }) {
   );
 }
 
-const generalLabels = ["Device name", "Address"];
+const generalLabels = ["Device name"];
 const dangerLabels = ["Remove from this server"];
 
 export function DeviceSettingsPage({ id }: { id: string }) {
+  const owner = useStore(s => s.me?.role === "Admin");
   const device = useStore((s) => s.devices.find((d) => d.id === id));
   const [draft, setDraft] = useState<DeviceSettings | undefined>(device && normalizeSettings(defaultDeviceSettings, device.settings));
   const [name, setName] = useState(device?.name ?? "");
@@ -169,6 +170,12 @@ export function DeviceSettingsPage({ id }: { id: string }) {
   }, [device?.id, device?.name, device?.settings]);
   if (!device || !draft) return <NotFound />;
 
+  if (device.access !== "full") return (
+    <AppShell crumbs={[{ label: "Devices", href: "/devices" }, { label: device.name }]}>
+      <DeviceHeader device={device} tab="settings" />
+      <ScopeSettings fields={[]} values={{}} query="" onChange={() => {}} />
+    </AppShell>
+  );
   const saved = normalizeSettings(defaultDeviceSettings, device.settings);
   const dirty = name !== device.name || (Object.keys(draft) as (keyof DeviceSettings)[]).some((k) => draft[k] !== saved[k]);
 
@@ -181,14 +188,10 @@ export function DeviceSettingsPage({ id }: { id: string }) {
           <SettingRow label="Device name">
             <Input aria-label="Device name" className="w-56" value={name} onChange={(e) => setName(e.currentTarget.value)} />
           </SettingRow>
-          <SettingRow label="Address">
-            <span className="text-base text-kumo-subtle tabular-nums">{device.address}</span>
-            <CopyButton text={device.address} />
-          </SettingRow>
         </SettingsSection>
       </SettingsSearchScope>
       <ScopeSettings fields={deviceFields} values={draft} query={query} onChange={(k, v) => setDraft({ ...draft, [k]: v })} />
-      <SettingsSearchScope query={query}>
+      {owner && <SettingsSearchScope query={query}>
         <SettingsSection title="Danger zone" labels={dangerLabels}>
           <SettingRow label="Remove from this server">
             <Button variant="secondary-destructive" onClick={() => openDialog("remove", { deviceId: device.id })}>
@@ -196,7 +199,7 @@ export function DeviceSettingsPage({ id }: { id: string }) {
             </Button>
           </SettingRow>
         </SettingsSection>
-      </SettingsSearchScope>
+      </SettingsSearchScope>}
       <div className="flex justify-end gap-2">
         <Button
           disabled={!dirty}

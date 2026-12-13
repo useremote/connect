@@ -1,0 +1,65 @@
+import { encoderTuning, resolutionLimit } from "@remote/engine-client";
+import { deviceFields, globalFields, sessionFields, unavailableKeys, type Field } from "../src/lib/settings.ts";
+import { defaultDeviceSettings, defaultGlobalSettings, normalizeSettings, defaultSessionSettings, type SettingValue } from "../src/lib/types.ts";
+import { HttpError } from "./http.ts";
+
+function valid(field: Field, value: unknown) {
+  switch (field.control) {
+    case "number": return typeof value === "number" && Number.isInteger(value) && value >= (field.min ?? 0) && value <= (field.max ?? 16384);
+    case "select": return (field.key === "audio_source" && typeof value === "string" && /^app:[a-z0-9_.-]{1,96}\.exe$/i.test(value)) || field.options?.some(([option]) => value === option);
+    case "switch": return typeof value === "boolean";
+    case "text": return typeof value === "string" && value.length <= (field.maxLength ?? 256);
+  }
+}
+
+// Viewer preferences are untrusted even when the dashboard supplied valid defaults.
+// Strip every host-only option before evaluating the upstream sizing helpers.
+export function viewerSettings(raw: Record<string, unknown>) {
+  const prefs = normalizeSettings(defaultSessionSettings, raw);
+  const safe: Record<string, SettingValue> = {};
+  for (const field of sessionFields) {
+    if (unavailableKeys.has(field.key)) continue;
+    const v = prefs[field.key as keyof typeof prefs];
+    if (field.control === "number" && field.scale && typeof v === "number") {
+      if (valid(field, v / field.scale)) safe[field.key] = v;
+    } else if (valid(field, v)) safe[field.key] = v;
+  }
+  safe.stream_bitrate_preset = prefs.stream_bitrate_preset;
+  safe.touch = raw.touch === true;
+  for (const key of ["screenWidth", "screenHeight"]) {
+    const value = raw[key];
+    if (typeof value === "number" && Number.isInteger(value)) safe[key] = value;
+  }
+  return safe;
+}
+
+export function checkedSettings(scope: "global" | "device", raw: unknown) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new HttpError(400, "Invalid settings.");
+  const fields = scope === "global" ? globalFields : deviceFields;
+  const defaults: Record<string, SettingValue> = scope === "global" ? defaultGlobalSettings : defaultDeviceSettings;
+  const out: Record<string, SettingValue> = {};
+  for (const [key, value] of Object.entries(raw)) {
+    const field = fields.find(f => f.key === key);
+    if (!field || !valid(field, value)) throw new HttpError(400, "Unknown or invalid setting.");
+    try {
+      if (key === "max_allowed_stream_resolution") resolutionLimit(value);
+      if (key === "native_tuning") encoderTuning(value);
+    } catch (e) {
+      throw new HttpError(400, e instanceof Error ? e.message : "Invalid settings.");
+    }
+    if (unavailableKeys.has(key)) {
+      if (value !== defaults[key]) throw new HttpError(400, "Setting unavailable with this engine.");
+      continue;
+    }
+    out[key] = value;
+  }
+  return out;
+}
+
+export function deviceDefaults(server: Record<string, unknown>) {
+  return normalizeSettings(defaultDeviceSettings, server);
+}
+
+export function publicDefaults(server: Record<string, unknown>) {
+  return { ...normalizeSettings(defaultSessionSettings, server), instance_name: server.instance_name ?? "", check_updates: false };
+}
