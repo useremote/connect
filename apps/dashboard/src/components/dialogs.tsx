@@ -4,6 +4,7 @@ import { Dialog } from "@cloudflare/kumo/components/dialog";
 import { DropdownMenu } from "@cloudflare/kumo/components/dropdown";
 import { Input } from "@cloudflare/kumo/components/input";
 import { InputGroup } from "@cloudflare/kumo/components/input-group";
+import { Radio } from "@cloudflare/kumo/components/radio";
 import { Select } from "@cloudflare/kumo/components/select";
 import {
   ArrowClockwiseIcon,
@@ -309,7 +310,11 @@ function AddDeviceDialog() {
   );
 }
 
-const accessChoices: Record<Access, string> = { full: "Full Access", user: "User Access", view: "View Only" };
+const accessChoices: { value: Access; label: string; meaning: string }[] = [
+  { value: "full", label: "Full Access", meaning: "View and control, including elevated controls such as Ctrl+Alt+Del." },
+  { value: "user", label: "User Access", meaning: "View and control with a standard keyboard and mouse." },
+  { value: "view", label: "View Only", meaning: "Watch the screen without control." },
+];
 
 const MAX_HOURS = 8760;
 
@@ -354,7 +359,7 @@ function InviteDialog() {
 
   return (
     <Dialog.Root open={d.open && isOwner} onOpenChange={d.onOpenChange}>
-      <Dialog size="lg" className="grid gap-4 p-5 sm:px-6">
+      <Dialog size="lg" className="grid gap-6 p-8">
         {link ? (
           <>
             <DialogHeader title="Invite link ready" description={`Send it to ${email.trim()}. You can revoke their access from Users at any time.`} />
@@ -370,47 +375,54 @@ function InviteDialog() {
           </>
         ) : (
           <>
-            <DialogHeader title="Invite user" />
+            <DialogHeader title="Invite user" description="They sign in with this email address to reach the device." />
             <form
               ref={formRef}
               id="invite"
-              className="grid gap-3"
+              className="grid gap-4"
               onSubmit={(e) => {
                 e.preventDefault();
                 void submit("email");
               }}
             >
               <Input label={req("Email")} type="email" placeholder="name@example.com" value={email} onChange={(e) => setEmail(e.currentTarget.value)} required />
-              <div className="grid gap-3 sm:grid-cols-2">
-                <Select
-                  className="w-full min-w-0" label={req("Device")}
-                  value={deviceId}
-                  disabled={devices.length === 0}
-                  onValueChange={(v) => setDeviceId(v as string)}
-                  items={Object.fromEntries(devices.map((x) => [x.id, x.name]))}
-                  description={devices.length === 0 ? "Add a device first." : undefined}
-                />
-                <Select
-                  className="w-full min-w-0"
-                  label={req("Access")}
-                  placeholder="Choose access"
-                  value={access}
-                  onValueChange={(v) => setAccess(v as Access)}
-                  items={accessChoices}
-                />
-                <InputGroup label="Access duration" error={hoursBad ? { message: `Enter a whole number of hours from 1 to ${MAX_HOURS}.`, match: true } : undefined}>
-                  <InputGroup.Input
-                    inputMode="numeric"
-                    pattern="[0-9]*"
-                    autoComplete="off"
-                    value={hours}
-                    onChange={(e) => setHours(e.currentTarget.value)}
-                  />
-                  <InputGroup.Addon align="end">hours</InputGroup.Addon>
-                </InputGroup>
+              <Select
+                className="w-full min-w-0"
+                label={req("Device")}
+                value={deviceId}
+                disabled={devices.length === 0}
+                onValueChange={(v) => setDeviceId(v as string)}
+                items={Object.fromEntries(devices.map((x) => [x.id, x.name]))}
+                description={devices.length === 0 ? "Add a device first." : undefined}
+              />
+              <div className="grid gap-1.5">
+                <span aria-hidden className="text-base font-medium text-kumo-default">
+                  {req("Access")}
+                </span>
+                <Radio.Group<Access> appearance="card" orientation="vertical" value={access ?? ("" as Access)} onValueChange={(v) => setAccess(v)}>
+                  <Radio.Legend className="sr-only">Access (required)</Radio.Legend>
+                  {accessChoices.map((c) => (
+                    <Radio.Item<Access> key={c.value} value={c.value} label={c.label} description={c.meaning} />
+                  ))}
+                </Radio.Group>
               </div>
+              <InputGroup
+                label="Access duration"
+                description={hoursValue !== undefined && !hoursBad ? `Access ends ${hoursValue} ${hoursValue === 1 ? "hour" : "hours"} after you send the invite` : "Leave empty for access that never expires"}
+                error={hoursBad ? { message: `Enter a whole number of hours from 1 to ${MAX_HOURS}.`, match: true } : undefined}
+              >
+                <InputGroup.Input
+                  inputMode="numeric"
+                  pattern="[0-9]*"
+                  autoComplete="off"
+                  placeholder="Never expires"
+                  value={hours}
+                  onChange={(e) => setHours(e.currentTarget.value)}
+                />
+                <InputGroup.Addon align="end">hours</InputGroup.Addon>
+              </InputGroup>
             </form>
-            <div className="sticky bottom-0 flex flex-wrap justify-end gap-2 border-t border-kumo-line bg-kumo-base pt-3">
+            <Actions>
               <Button onClick={closeDialog}>Cancel</Button>
               <Button icon={<LinkIcon />} disabled={!ready} loading={busy === "copy"} onClick={() => void submit("copy")}>
                 Copy link
@@ -418,7 +430,7 @@ function InviteDialog() {
               <Button variant="primary" type="submit" form="invite" disabled={!ready} loading={busy === "email"}>
                 Send invite
               </Button>
-            </div>
+            </Actions>
           </>
         )}
       </Dialog>
