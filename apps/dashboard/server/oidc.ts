@@ -6,7 +6,7 @@ import { createHash, randomBytes } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { config } from "./config.ts";
 import { HttpError, cookie, cookies, redirect, safeNext } from "./http.ts";
-import { createSession, load, update, type SsoSettings } from "./store.ts";
+import { createSession, load, requireRevision, type SsoSettings } from "./store.ts";
 
 export const redirectUri = `${config.origin}/auth/oidc/callback`;
 const SSO_COOKIE = "__Host-remote_sso";
@@ -55,11 +55,11 @@ export async function discover(issuer: string): Promise<Discovery> {
   return doc;
 }
 
-const flows = new Map<string, { verifier: string; nonce: string; next: string; expiresAt: number }>();
+const flows = new Map<string, { revision: string; verifier: string; nonce: string; next: string; expiresAt: number }>();
 const b64 = (bytes: Buffer) => bytes.toString("base64url");
 
 export async function start(res: ServerResponse, next: unknown) {
-  const { sso } = load();
+  const { sso, revision } = load();
   if (!sso) return redirect(res, `/sign-in?sso_error=${encodeURIComponent("Single sign-on isn't set up yet.")}`);
   const doc = await discover(sso.issuer);
   const now = Date.now();
@@ -67,7 +67,7 @@ export async function start(res: ServerResponse, next: unknown) {
   const state = b64(randomBytes(24));
   const verifier = b64(randomBytes(32));
   const nonce = b64(randomBytes(24));
-  flows.set(state, { verifier, nonce, next: safeNext(next), expiresAt: now + FLOW_MS });
+  flows.set(state, { revision, verifier, nonce, next: safeNext(next), expiresAt: now + FLOW_MS });
   const url = new URL(doc.authorization_endpoint);
   url.search = new URLSearchParams({
     response_type: "code",
@@ -121,29 +121,36 @@ export async function callback(req: IncomingMessage, res: ServerResponse, url: U
   flows.delete(state);
   if (!state || state !== cookies(req)[SSO_COOKIE] || !flow || flow.expiresAt <= Date.now()) return fail("Single sign-on expired. Try again.");
   if (url.searchParams.get("error")) return fail("Single sign-on was cancelled or refused.");
-  const { sso, owner } = load();
+  const { sso, owner, revision } = load();
+  if (flow.revision !== revision) return fail("Account settings changed. Start again.");
   if (!sso || !owner) return fail("Single sign-on isn't set up yet.");
   try {
     const doc = await discover(sso.issuer);
+    if (doc.issuer !== sso.issuer) return fail("The provider issuer changed. Check your settings.");
+    requireRevision(load(), revision);
     const c = await exchange(sso, doc, url.searchParams.get("code") ?? "", flow.verifier);
     const aud = Array.isArray(c.aud) ? c.aud : [c.aud];
     if (c.iss !== doc.issuer || !aud.includes(sso.clientId) || (aud.length > 1 && c.azp !== sso.clientId)) throw new Error("The ID token wasn't meant for Remote.");
     if (typeof c.exp !== "number" || c.exp * 1000 < Date.now() - 60_000) throw new Error("The ID token has expired.");
     if (c.nonce !== flow.nonce) throw new Error("Single sign-on expired. Try again.");
     if (typeof c.sub !== "string" || !c.sub) throw new Error("The provider didn't say who you are.");
+    const subject = c.sub;
     if (sso.subject) {
       if (c.sub !== sso.subject) throw new Error("That account isn't the one linked to Remote.");
     } else {
       const email = typeof c.email === "string" ? c.email.toLowerCase() : "";
       if (!owner.email) throw new Error("Add your email in Edit profile, then try single sign-on again.");
-      if (!email || email !== owner.email.toLowerCase() || c.email_verified === false) throw new Error("Your email at the provider doesn't match your Remote email.");
-      update((d) => {
-        if (d.sso) d.sso.subject = c.sub as string;
-      });
+      if (!email || email !== owner.email.toLowerCase() || c.email_verified !== true) throw new Error("The provider must verify your Remote email address.");
     }
+    const token = createSession(revision, (data) => {
+      if (!data.sso || (data.sso.subject && data.sso.subject !== subject)) {
+        throw new HttpError(409, "The linked account changed. Start again.");
+      }
+      data.sso.subject = subject;
+    });
+    redirect(res, flow.next, [clear, cookie(config.sessionCookie, token, config.sessionMs / 1000)]);
   } catch (e) {
+    if (e instanceof Error && "code" in e) throw e;
     return fail(e instanceof Error ? e.message : "Single sign-on failed.");
   }
-  const token = createSession();
-  redirect(res, flow.next, [clear, cookie(config.sessionCookie, token, config.sessionMs / 1000)]);
 }

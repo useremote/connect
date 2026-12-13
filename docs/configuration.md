@@ -18,7 +18,7 @@ The dashboard server caches successful checks for 30 minutes and failed checks f
 
 Serve a built dashboard behind a reverse proxy with `REMOTE_ORIGIN` set to the public address. The proxy must keep `/api` on the same origin as the pages. If it adds its own content security policy, that policy must still allow `script-src 'self'`, `style-src 'self'` and `connect-src 'self'`.
 
-Single sign-on is configured in the dashboard under Account, Authentication. The provider needs the redirect URI `<REMOTE_ORIGIN>/auth/oidc/callback`.
+Single sign-on is configured in the dashboard under Account, Authentication. The provider needs the redirect URI `<REMOTE_ORIGIN>/auth/oidc/callback`. To link the owner on first sign-in, the provider must return the owner's email and `email_verified: true` in the ID token. Enter a new client secret when changing the issuer or client ID.
 
 ## Host app
 
@@ -47,4 +47,4 @@ It redirects the legacy `/moonlight` path to `/`, answers 404 for `/luminal` and
 
 `moonlight-web-settings.json.example` is a settings file for the engine's `--config` option: HTTP on 8471, HTTPS on 8472, native host enabled, WebSocket transport, and internet access, UPnP, session metrics and the update relay turned off. Copy it to a private file and set `domain`.
 
-`moonlight-web-loopback.patch` changes the engine's HTTP and HTTPS listeners from all interfaces to loopback so that only the gateway can reach them. It applies to the engine source and is GPL-3.0, see [engine.md](engine.md#licensing). Apply it only when building the engine for this kind of deployment.
+`moonlight-web-loopback.patch` changes the engine's HTTP and HTTPS listeners from all interfaces to loopback so only processes on the same machine can reach them directly. It applies to the engine source and is GPL-3.0, see [engine.md](engine.md#licensing). Apply it only when building the engine for this kind of deployment.

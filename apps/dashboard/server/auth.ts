@@ -24,7 +24,7 @@
 //   DELETE /api/totp                 turn the authenticator app off
 //   PUT    /api/sso                  configure single sign-on
 //   DELETE /api/sso                  turn single sign-on off
-import type { ServerResponse } from "node:http";
+import type { IncomingMessage, ServerResponse } from "node:http";
 import { randomBytes } from "node:crypto";
 import {
   generateAuthenticationOptions,
@@ -40,7 +40,7 @@ import { clearPending, peekPending, startPending, takePending, type Pending } fr
 import { checkNewPassword, DUMMY_HASH, hashPassword, verifyPassword } from "./password.ts";
 import { accountLabel, groupSecret, newSecret, qrDataUrl, verifyCode } from "./totp.ts";
 import { discover, redirectUri, start as startSso } from "./oidc.ts";
-import { createSession, endOtherSessions, endSession, load, sessionIsValid, update, type AuthData, type Owner, type StoredPasskey } from "./store.ts";
+import { changeCredentials, createSession, requireRevision, endOtherSessions, endSession, load, sessionIsValid, update, type AuthData, type Owner, type StoredPasskey } from "./store.ts";
 
 // ---------- helpers ----------
 
@@ -86,9 +86,9 @@ function settings(d: AuthData) {
   };
 }
 
-function signedIn(res: ServerResponse, owner: Owner, body: Record<string, unknown> = {}) {
-  const token = createSession();
-  send(res, 200, { me: me(owner), ...body }, [cookie(config.sessionCookie, token, config.sessionMs / 1000), clearPending]);
+function signedIn(res: ServerResponse, owner: Owner, revision: string, finish?: (data: AuthData) => void) {
+  const token = createSession(revision, finish);
+  send(res, 200, { me: me(owner) }, [cookie(config.sessionCookie, token, config.sessionMs / 1000), clearPending]);
 }
 
 function registrationOptions(owner: Owner, existing: StoredPasskey[], kind: "passkey" | "key") {
@@ -163,7 +163,7 @@ export const publicRoutes: Routes = {
   },
 
   "POST /api/auth/login/options": async (_req, res) => {
-    const { owner, passkeys } = load();
+    const { owner, passkeys, revision } = load();
     if (!owner) throw noOwner();
     if (!passkeys.length) throw new HttpError(409, "No passkey is set up yet. Sign in another way, then add one in Account > Authentication.");
     const options = await generateAuthenticationOptions({
@@ -172,7 +172,7 @@ export const publicRoutes: Routes = {
       userVerification: "required",
       timeout: config.ceremonyMs,
     });
-    send(res, 200, options, [startPending({ kind: "login", challenge: options.challenge })]);
+    send(res, 200, options, [startPending({ kind: "login", revision, challenge: options.challenge })]);
   },
 
   "POST /api/auth/login/verify": async (req, res) => {
@@ -195,20 +195,18 @@ export const publicRoutes: Routes = {
       throw new HttpError(401, "Remote couldn't verify that passkey.");
     }
     if (!result.verified) throw new HttpError(401, "Remote couldn't verify that passkey.");
-    update((d) => {
-      const x = d.passkeys.find((y) => y.id === passkey.id);
-      if (x) {
-        x.counter = result.authenticationInfo.newCounter;
-        x.lastUsedAt = new Date().toISOString();
-      }
+    signedIn(res, owner, p.revision, (d) => {
+      const current = d.passkeys.find((key) => key.id === passkey.id);
+      if (!current || current.counter !== passkey.counter) throw new HttpError(409, "Passkey changed. Sign in again.");
+      current.counter = result.authenticationInfo.newCounter;
+      current.lastUsedAt = new Date().toISOString();
     });
-    signedIn(res, owner);
   },
 
   "POST /api/auth/login/password": async (req, res) => {
     const body = await jsonBody<{ email: string; password: string }>(req);
     checkRate();
-    const { owner, password, totp } = load();
+    const { owner, password, totp, revision } = load();
     const email = text(body.email).toLowerCase();
     const given = typeof body.password === "string" ? body.password : "";
     const emailMatches = !!owner?.email && owner.email.toLowerCase() === email;
@@ -217,8 +215,11 @@ export const publicRoutes: Routes = {
       failures.push(Date.now());
       throw new HttpError(401, password ? "That email and password don't match." : "Password sign-in isn't set up. Sign in with a passkey, then set a password in Account > Authentication.");
     }
-    if (totp) return send(res, 200, { needsCode: true }, [startPending({ kind: "code" })]);
-    signedIn(res, owner!);
+    if (totp) {
+      requireRevision(load(), revision);
+      return send(res, 200, { needsCode: true }, [startPending({ kind: "code", revision })]);
+    }
+    signedIn(res, owner!, revision);
   },
 
   "POST /api/auth/login/code": async (req, res) => {
@@ -229,10 +230,10 @@ export const publicRoutes: Routes = {
     const used = verifyCode(totp.secret, code, totp.lastStep);
     if (used === null) step.fail("That code isn't right. Check your authenticator app and try again.");
     step.done();
-    update((d) => {
-      if (d.totp) d.totp.lastStep = used!;
+    signedIn(res, owner, step.p.revision, (d) => {
+      if (!d.totp || d.totp.lastStep !== totp.lastStep) throw new HttpError(409, "Sign in again.");
+      d.totp.lastStep = used!;
     });
-    signedIn(res, owner);
   },
 
   "GET /api/auth/sso/start": async (_req, res, _params, url) => {
@@ -241,38 +242,41 @@ export const publicRoutes: Routes = {
 
   "POST /api/auth/setup/options": async (req, res) => {
     const details = profile(await jsonBody<{ name: string; email: string }>(req));
-    if (load().owner) throw ownerExists();
+    const account = load();
+    if (account.owner) throw ownerExists();
     const owner: Owner = { id: randomBytes(32).toString("base64url"), ...details };
     const options = await registrationOptions(owner, [], "passkey");
-    send(res, 200, options, [startPending({ kind: "first", challenge: options.challenge, owner })]);
+    send(res, 200, options, [startPending({ kind: "first", revision: account.revision, challenge: options.challenge, owner })]);
   },
 
   "POST /api/auth/setup/verify": async (req, res) => {
     const { response, passkeyName } = await jsonBody<{ response: RegistrationResponseJSON; passkeyName: string }>(req);
     const p = takePending(req, "first");
     const passkey = await verifyNew(response, { ...p, name: passkeyName });
-    const owner = update((d) => {
+    const account = changeCredentials(p.revision, (d) => {
       if (d.owner) throw ownerExists();
       d.owner = p.owner!;
       d.passkeys = [{ ...passkey, lastUsedAt: passkey.createdAt }]; // creating it is the first sign-in
       d.sessions = {};
-      return d.owner;
+      return d;
     });
-    signedIn(res, owner);
+    signedIn(res, account.owner!, account.revision);
   },
 
   "POST /api/auth/setup/password": async (req, res) => {
     const body = await jsonBody<{ name: string; email: string; password: string }>(req);
     const details = profile(body, true);
+    const current = load();
+    if (current.owner) throw ownerExists();
     const hash = await hashPassword(checkNewPassword(body.password));
-    const owner = update((d) => {
+    const account = changeCredentials(current.revision, (d) => {
       if (d.owner) throw ownerExists();
       d.owner = { id: randomBytes(32).toString("base64url"), ...details };
       d.password = { hash, changedAt: new Date().toISOString() };
       d.sessions = {};
-      return d.owner;
+      return d;
     });
-    signedIn(res, owner);
+    signedIn(res, account.owner!, account.revision);
   },
 
   "POST /api/auth/logout": async (req, res) => {
@@ -288,11 +292,20 @@ function keepsAWayIn(d: AuthData) {
   if (d.passkeys.length === 0 && !d.password) throw new HttpError(409, "This is your last way to sign in. Add a passkey or a password first.");
 }
 
+/** Recheck the session at write time, after any asynchronous verification. */
+function changeAccount<T>(req: IncomingMessage, revision: string, change: (data: AuthData, token: string) => T): T {
+  const token = cookies(req)[config.sessionCookie];
+  return changeCredentials(revision, (data) => {
+    if (!token || !sessionIsValid(token, data)) throw new HttpError(401, "Sign in again.");
+    return change(data, token);
+  });
+}
+
 export const protectedRoutes: Routes = {
   "PATCH /api/profile": async (req, res) => {
     const d0 = load();
     const details = profile(await jsonBody<{ name: string; email: string }>(req), !!d0.password);
-    const owner = update((d) => (d.owner = { ...d.owner!, ...details }));
+    const owner = changeAccount(req, d0.revision, (d) => (d.owner = { ...d.owner!, ...details }));
     send(res, 200, { me: me(owner) });
   },
 
@@ -303,16 +316,17 @@ export const protectedRoutes: Routes = {
   "POST /api/passkeys/options": async (req, res) => {
     const body = await jsonBody<{ kind: string; name: string }>(req);
     const kind = body.kind === "key" ? "key" : "passkey";
-    const { owner, passkeys } = load();
-    const options = await registrationOptions(owner!, passkeys, kind);
-    send(res, 200, options, [startPending({ kind: "add", challenge: options.challenge, credentialKind: kind, name: text(body.name) })]);
+    const { owner, passkeys, revision } = load();
+    if (!owner) throw noOwner();
+    const options = await registrationOptions(owner, passkeys, kind);
+    send(res, 200, options, [startPending({ kind: "add", revision, challenge: options.challenge, credentialKind: kind, name: text(body.name) })]);
   },
 
   "POST /api/passkeys/verify": async (req, res) => {
     const { response, passkeyName } = await jsonBody<{ response: RegistrationResponseJSON; passkeyName: string }>(req);
     const p = takePending(req, "add");
     const passkey = await verifyNew(response, { ...p, name: p.name || passkeyName });
-    const d = update((d) => {
+    const d = changeAccount(req, p.revision, (d) => {
       if (d.passkeys.some((x) => x.id === passkey.id)) throw new HttpError(409, "That passkey is already added.");
       d.passkeys.push(passkey);
       return d;
@@ -321,9 +335,12 @@ export const protectedRoutes: Routes = {
   },
 
   "PATCH /api/passkeys/:id": async (req, res, { id }) => {
+    const { revision } = load();
     const name = text((await jsonBody<{ name: string }>(req)).name);
     if (!name || name.length > 64) throw new HttpError(400, "Enter a name of up to 64 characters.");
     update((d) => {
+      requireRevision(d, revision);
+      if (!sessionIsValid(cookies(req)[config.sessionCookie], d)) throw new HttpError(401, "Sign in again.");
       const p = d.passkeys.find((x) => x.id === id);
       if (!p) throw new HttpError(404, "That passkey doesn't exist any more.");
       p.name = name;
@@ -331,8 +348,8 @@ export const protectedRoutes: Routes = {
     send(res, 204);
   },
 
-  "DELETE /api/passkeys/:id": async (_req, res, { id }) => {
-    update((d) => {
+  "DELETE /api/passkeys/:id": async (req, res, { id }) => {
+    changeAccount(req, load().revision, (d) => {
       if (!d.passkeys.some((p) => p.id === id)) throw new HttpError(404, "That passkey doesn't exist any more.");
       d.passkeys = d.passkeys.filter((p) => p.id !== id);
       keepsAWayIn(d);
@@ -342,25 +359,25 @@ export const protectedRoutes: Routes = {
 
   "PUT /api/password": async (req, res) => {
     const body = await jsonBody<{ current: string; next: string }>(req);
-    const { password, owner } = load();
-    if (!owner!.email) throw new HttpError(409, "Add your email in Edit profile first. You'll sign in with it.");
+    const { password, owner, revision } = load();
+    if (!owner?.email) throw new HttpError(409, "Add your email in Edit profile first. You'll sign in with it.");
     if (password && !(await verifyPassword(typeof body.current === "string" ? body.current : "", password.hash))) {
       throw new HttpError(401, "Your current password isn't right.");
     }
     const hash = await hashPassword(checkNewPassword(body.next));
-    const d = update((d) => {
+    const d = changeAccount(req, revision, (d, token) => {
+      endOtherSessions(d, token);
       d.password = { hash, changedAt: new Date().toISOString() };
       return d;
     });
-    endOtherSessions(cookies(req)[config.sessionCookie]); // a changed password signs out everywhere else
     send(res, 200, settings(d));
   },
 
   "POST /api/totp/setup": async (_req, res) => {
-    const { owner, password } = load();
-    if (!password) throw new HttpError(409, "Set a password first. The authenticator app adds a code after it.");
+    const { owner, password, revision } = load();
+    if (!owner || !password) throw new HttpError(409, "Set a password first. The authenticator app adds a code after it.");
     const secret = newSecret();
-    send(res, 200, { secret: groupSecret(secret), qr: await qrDataUrl(secret, accountLabel(owner!.email, owner!.name)) }, [startPending({ kind: "totp-setup", secret })]);
+    send(res, 200, { secret: groupSecret(secret), qr: await qrDataUrl(secret, accountLabel(owner.email, owner.name)) }, [startPending({ kind: "totp-setup", revision, secret })]);
   },
 
   "POST /api/totp/verify": async (req, res) => {
@@ -369,34 +386,47 @@ export const protectedRoutes: Routes = {
     const used = verifyCode(step.p.secret!, code);
     if (used === null) step.fail("That code isn't right. Check the time on your phone and try again.");
     step.done();
-    const d = update((d) => {
+    const d = changeAccount(req, step.p.revision, (d) => {
       d.totp = { secret: step.p.secret!, enabledAt: new Date().toISOString(), lastStep: used! };
       return d;
     });
     send(res, 200, settings(d), [clearPending]);
   },
 
-  "DELETE /api/totp": async (_req, res) => {
-    send(res, 200, settings(update((d) => ((d.totp = null), d))));
+  "DELETE /api/totp": async (req, res) => {
+    const data = changeAccount(req, load().revision, (d) => {
+      d.totp = null;
+      return d;
+    });
+    send(res, 200, settings(data));
   },
 
   "PUT /api/sso": async (req, res) => {
     const body = await jsonBody<{ issuer: string; clientId: string; clientSecret: string }>(req);
     const issuer = text(body.issuer);
     const clientId = text(body.clientId);
-    const clientSecret = text(body.clientSecret) || load().sso?.clientSecret || "";
-    if (!issuer || !clientId || !clientSecret) throw new HttpError(400, "Fill in the issuer URL, client ID and client secret.");
-    if (clientId.length > 256 || clientSecret.length > 1024) throw new HttpError(400, "The client ID or secret is too long.");
+    const { sso, revision } = load();
+    const suppliedSecret = text(body.clientSecret);
+    const sameClient = sso?.issuer === issuer && sso.clientId === clientId;
+    if (!issuer || !clientId) throw new HttpError(400, "Fill in the issuer URL and client ID.");
+    if (!sameClient && !suppliedSecret) throw new HttpError(400, "Enter a client secret for this issuer and client ID.");
+    if (clientId.length > 256 || suppliedSecret.length > 1024) throw new HttpError(400, "The client ID or secret is too long.");
     const doc = await discover(issuer);
-    const d = update((d) => {
-      const same = d.sso?.issuer === doc.issuer && d.sso?.clientId === clientId;
-      d.sso = { issuer: doc.issuer, clientId, clientSecret, subject: same ? d.sso?.subject : undefined };
+    const d = changeAccount(req, revision, (d) => {
+      const saved = sameClient && doc.issuer === issuer ? d.sso : null;
+      const clientSecret = suppliedSecret || saved?.clientSecret;
+      if (!clientSecret) throw new HttpError(400, "Enter a secret for the new issuer.");
+      d.sso = { issuer: doc.issuer, clientId, clientSecret, subject: saved?.subject };
       return d;
     });
     send(res, 200, settings(d));
   },
 
-  "DELETE /api/sso": async (_req, res) => {
-    send(res, 200, settings(update((d) => ((d.sso = null), d))));
+  "DELETE /api/sso": async (req, res) => {
+    const data = changeAccount(req, load().revision, (d) => {
+      d.sso = null;
+      return d;
+    });
+    send(res, 200, settings(data));
   },
 };

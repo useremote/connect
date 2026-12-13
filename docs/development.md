@@ -41,7 +41,9 @@ Rebuild `ui/` whenever the window contents change. A plain `cargo build` produce
 
 ## Tests
 
-The only automated tests are Rust unit tests in `apps/desktop/src/main.rs`. They cover version parsing, ordering and release filtering. `cargo test -- --ignored` adds a test that reads a public repository's releases over the network. It uses `tauri-apps/tauri` unless `REMOTE_UPDATE_TEST_REPO` is set. The JavaScript side is covered by type checking and the build.
+Run `node --test apps/dashboard/server/auth.test.ts` from the root to check sign-in and account recovery with temporary data and a simulated identity provider.
+
+Rust unit tests in `apps/desktop/src/main.rs` cover version parsing, ordering and release filtering. `cargo test -- --ignored` adds a test that reads a public repository's releases over the network. It uses `tauri-apps/tauri` unless `REMOTE_UPDATE_TEST_REPO` is set.
 
 ## Continuous integration
 
@@ -49,7 +51,7 @@ The only automated tests are Rust unit tests in `apps/desktop/src/main.rs`. They
 
 | Job | Runner | Steps |
 | --- | --- | --- |
-| Dashboard and desktop UI | Ubuntu | `npm ci`, `npm run check`, `npm run build` |
+| Dashboard and desktop UI | Ubuntu | `npm ci`, `npm run check`, dashboard authentication tests, `npm run build` |
 | Desktop host | Windows | `npm ci`, desktop UI build, `cargo check --locked`, `cargo test --locked` |
 | Engine submodule | Ubuntu | Recursive checkout, no missing or modified submodule, pinned commit is in the history of `remote-engine` main |
 

@@ -3,8 +3,9 @@
 // secret and the single sign-on client secret are stored as they are, so keep the file private.
 // The file is read on every call so `npm run reset-passkeys` can change it while the server runs.
 import { createHash, randomBytes } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { closeSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
+import { HttpError } from "./http.ts";
 import { config } from "./config.ts";
 
 export interface Owner {
@@ -38,6 +39,8 @@ export interface SsoSettings {
 }
 
 export interface AuthData {
+  /** Changes on credential edits and recovery, including resets by the CLI. */
+  revision: string;
   owner: Owner | null;
   /** Passkeys and security keys. */
   passkeys: StoredPasskey[];
@@ -48,14 +51,16 @@ export interface AuthData {
   sessions: Record<string, { createdAt: number; expiresAt: number }>;
 }
 
-const empty = (): AuthData => ({ owner: null, passkeys: [], password: null, totp: null, sso: null, sessions: {} });
+const empty = (): AuthData => ({ revision: "", owner: null, passkeys: [], password: null, totp: null, sso: null, sessions: {} });
 
 const newToken = () => randomBytes(32).toString("base64url");
 const hashToken = (token: string) => createHash("sha256").update(token).digest("base64url");
 
 export function load(): AuthData {
   try {
-    return { ...empty(), ...(JSON.parse(readFileSync(config.authFile, "utf8")) as Partial<AuthData>) };
+    const data = JSON.parse(readFileSync(config.authFile, "utf8")) as Partial<AuthData>;
+    // Existing files predate revisions. Keep their sessions valid until an edit.
+    return { ...empty(), ...data, revision: data.revision ?? data.owner?.id ?? "" };
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code === "ENOENT") return empty();
     throw e;
@@ -63,7 +68,6 @@ export function load(): AuthData {
 }
 
 function save(data: AuthData) {
-  mkdirSync(dirname(config.authFile), { recursive: true });
   const now = Date.now();
   for (const [hash, s] of Object.entries(data.sessions)) if (s.expiresAt <= now) delete data.sessions[hash];
   const tmp = `${config.authFile}.${process.pid}.tmp`;
@@ -73,25 +77,56 @@ function save(data: AuthData) {
 
 /** Read, change and write the file in one step. */
 export function update<T>(change: (data: AuthData) => T): T {
-  const data = load();
-  const result = change(data);
-  save(data);
-  return result;
+  // The reset CLI can run in another process. Exclude concurrent writers
+  // across the entire read, revision check and atomic rename.
+  mkdirSync(dirname(config.authFile), { recursive: true });
+  const lock = `${config.authFile}.lock`;
+  try {
+    closeSync(openSync(lock, "wx", 0o600));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+      throw new HttpError(503, "Account data is busy. Try again.");
+    }
+    throw error;
+  }
+  try {
+    const data = load();
+    const result = change(data);
+    save(data);
+    return result;
+  } finally {
+    unlinkSync(lock);
+  }
 }
 
-/** Start a session and return the token for the cookie. */
-export function createSession(): string {
+export function requireRevision(data: AuthData, revision: string) {
+  if (data.revision !== revision) throw new HttpError(409, "Account settings changed. Start again.");
+}
+
+export function changeCredentials<T>(revision: string, change: (data: AuthData) => T): T {
+  return update((data) => {
+    requireRevision(data, revision);
+    data.revision = newToken();
+    return change(data);
+  });
+}
+
+/** Validate the sign-in and record its session in the same write. */
+export function createSession(revision: string, finish?: (data: AuthData) => void): string {
   const token = newToken();
   const now = Date.now();
   update((d) => {
+    requireRevision(d, revision);
+    finish?.(d);
+    if (!d.owner) throw new HttpError(401, "Sign in again.");
     d.sessions[hashToken(token)] = { createdAt: now, expiresAt: now + config.sessionMs };
   });
   return token;
 }
 
-export function sessionIsValid(token: string | undefined): boolean {
+export function sessionIsValid(token: string | undefined, data = load()): boolean {
   if (!token) return false;
-  const s = load().sessions[hashToken(token)];
+  const s = data.sessions[hashToken(token)];
   return !!s && s.expiresAt > Date.now();
 }
 
@@ -103,9 +138,7 @@ export function endSession(token: string | undefined) {
 }
 
 /** Sign out every other browser, keeping this one. */
-export function endOtherSessions(keep: string | undefined) {
-  const kept = keep ? hashToken(keep) : "";
-  update((d) => {
-    for (const hash of Object.keys(d.sessions)) if (hash !== kept) delete d.sessions[hash];
-  });
+export function endOtherSessions(data: AuthData, keep: string) {
+  const kept = hashToken(keep);
+  for (const hash of Object.keys(data.sessions)) if (hash !== kept) delete data.sessions[hash];
 }

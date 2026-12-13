@@ -4,10 +4,11 @@ import { randomBytes } from "node:crypto";
 import type { IncomingMessage } from "node:http";
 import { config } from "./config.ts";
 import { HttpError, cookie, cookies } from "./http.ts";
-import type { Owner } from "./store.ts";
+import { load, requireRevision, type Owner } from "./store.ts";
 
 export interface Pending {
   kind: "login" | "first" | "add" | "code" | "totp-setup";
+  revision: string;
   expiresAt: number;
   /** WebAuthn challenge. */
   challenge?: string;
@@ -42,6 +43,7 @@ function find(req: IncomingMessage, kind: Pending["kind"]): [string, Pending] {
     if (id) pending.delete(id);
     throw new HttpError(400, kind === "code" || kind === "totp-setup" ? "That step expired. Start again." : "The passkey prompt expired. Try again.");
   }
+  requireRevision(load(), p.revision);
   return [id, p];
 }
 

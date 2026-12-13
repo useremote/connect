@@ -27,6 +27,7 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run check
+      - run: node --test apps/dashboard/server/auth.test.ts
       - run: npm run build
 
   desktop:

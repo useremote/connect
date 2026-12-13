@@ -2,7 +2,7 @@
 //   npm run reset-passkeys -- --yes
 // It removes the account and every sign-in method and session. The first person to complete setup becomes the owner.
 import { config } from "./config.ts";
-import { load, update } from "./store.ts";
+import { changeCredentials, load } from "./store.ts";
 
 if (!process.argv.includes("--yes")) {
   const { owner, passkeys } = load();
@@ -10,7 +10,7 @@ if (!process.argv.includes("--yes")) {
   console.log("The first person to complete setup becomes the owner. Restrict access until setup is complete. To go ahead: npm run reset-passkeys -- --yes");
   process.exit(1);
 }
-update((d) => {
+changeCredentials(load().revision, (d) => {
   d.owner = null;
   d.passkeys = [];
   d.password = null;
