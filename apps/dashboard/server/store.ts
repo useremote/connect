@@ -58,6 +58,8 @@ export interface Grant {
 }
 
 export interface AuthData {
+  /** Shared secret the host apps present. Generated on first use and rotated by recovery. */
+  hostKey?: string;
   devices: PairedDevice[];
   grants: Grant[];
   server: Record<string, unknown>;
@@ -167,6 +169,13 @@ export function memberSession(email: string) {
     d.sessions[hashToken(token)] = { member: email, createdAt: Date.now(), expiresAt: Date.now() + config.sessionMs };
   });
   return token;
+}
+
+/** REMOTE_HOST_KEY overrides the generated key, which the owner copies from Add device. */
+export function hostKey(): string {
+  const fixed = process.env.REMOTE_HOST_KEY;
+  if (fixed) return fixed;
+  return load().hostKey ?? update(d => (d.hostKey ??= newToken()));
 }
 
 export function sessionIsValid(token: string | undefined, data = load()): boolean {

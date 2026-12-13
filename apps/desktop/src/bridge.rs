@@ -55,6 +55,48 @@ fn device_secret(dir: &Path) -> Result<String, String> {
     Ok(secret)
 }
 
+/// The dashboard's host endpoint for a dashboard origin. Plain HTTP only on this computer.
+pub fn host_endpoint(origin: &str) -> Result<reqwest::Url, String> {
+    let mut url = reqwest::Url::parse(origin.trim()).map_err(|_| "Enter the dashboard address, such as https://remote.example.com.")?;
+    let scheme = match (url.scheme(), url.host_str()) {
+        ("https", Some(_)) => "wss",
+        ("http", Some("localhost" | "127.0.0.1")) => "ws",
+        _ => return Err("Use an https address. Plain http works only for localhost.".into()),
+    };
+    if url.path() != "/"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err("Enter only the dashboard address, without a path.".into());
+    }
+    url.set_scheme(scheme)
+        .map_err(|_| "Invalid dashboard address.")?;
+    url.set_path("/api/host");
+    Ok(url)
+}
+
+/// The dashboard generates base64url keys. REMOTE_HOST_KEY may also be hex.
+pub fn valid_key(key: &str) -> bool {
+    (32..=256).contains(&key.len()) && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// REMOTE_ENGINE for development builds, otherwise remote-engine.exe beside this app.
+pub fn engine_path() -> Result<PathBuf, String> {
+    let engine = match env::var_os("REMOTE_ENGINE") {
+        Some(path) => PathBuf::from(path),
+        None => env::current_exe()
+            .map_err(|_| "Cannot locate Remote.")?
+            .with_file_name(if cfg!(windows) { "remote-engine.exe" } else { "remote-engine" }),
+    };
+    if engine.is_absolute() && engine.is_file() {
+        Ok(engine)
+    } else {
+        Err(format!("Remote Engine is missing. Put remote-engine.exe in {}.", engine.parent().map_or("the app folder".into(), |p| p.display().to_string())))
+    }
+}
+
 impl Bridge {
     pub fn running(&self) -> bool {
         !self.commands.is_closed()
@@ -73,33 +115,12 @@ impl Bridge {
         Ok(rx)
     }
 
-    pub async fn start(dir: &Path) -> Result<Self, String> {
-        let engine = PathBuf::from(
-            env::var_os("REMOTE_ENGINE").ok_or("Set REMOTE_ENGINE to the engine executable.")?,
-        );
-        if !engine.is_absolute() || !engine.is_file() {
-            return Err("Cannot find the Remote engine.".into());
+    pub async fn start(dir: &Path, origin: &str, key: &str) -> Result<Self, String> {
+        let engine = engine_path()?;
+        let url = host_endpoint(origin)?;
+        if !valid_key(key) {
+            return Err("The host key is invalid. Copy it again from Add device in the dashboard.".into());
         }
-        let key = env::var("REMOTE_HOST_KEY")
-            .map_err(|_| "Set REMOTE_HOST_KEY on both the host and dashboard.")?;
-        let origin = env::var("REMOTE_ORIGIN").unwrap_or_else(|_| "http://localhost:5173".into());
-        let mut url = reqwest::Url::parse(&origin).map_err(|_| "Invalid dashboard address.")?;
-        let scheme = match (url.scheme(), url.host_str()) {
-            ("https", _) => "wss",
-            ("http", Some("localhost" | "127.0.0.1")) => "ws",
-            _ => return Err("Use HTTPS for the dashboard.".into()),
-        };
-        if url.path() != "/"
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.query().is_some()
-            || url.fragment().is_some()
-        {
-            return Err("Use only the dashboard origin.".into());
-        }
-        url.set_scheme(scheme)
-            .map_err(|_| "Invalid dashboard address.")?;
-        url.set_path("/api/host");
         let mut request = url
             .as_str()
             .into_client_request()
@@ -116,7 +137,12 @@ impl Bridge {
         let (mut socket, _) = timeout(Duration::from_secs(10), connect_async(request))
             .await
             .map_err(|_| "The dashboard timed out.")?
-            .map_err(|_| "Cannot connect. Check the dashboard address and host key.")?;
+            .map_err(|e| match e {
+                tokio_tungstenite::tungstenite::Error::Http(r) if r.status() == 403 => {
+                    "The dashboard refused the host key. Copy it again from Add device.".to_string()
+                }
+                _ => "Cannot reach the dashboard. Check the address and that the dashboard is running.".to_string(),
+            })?;
         let paired = Arc::new(AtomicBool::new(false));
         let active = paired.clone();
         let streaming = Arc::new(AtomicBool::new(false));

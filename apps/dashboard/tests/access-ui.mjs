@@ -33,6 +33,16 @@ try {
     body: JSON.stringify({ email: "owner@example.test", name: "Owner", password: crypto.randomUUID() })
   }).then(r => r.status));
   update(d => d.devices.push({ id: "a".repeat(32), fingerprint: "local", type: "desktop", name: "Test desktop", settings: {} }));
+  await page.goto(origin + "/devices");
+  for (const width of [1280, 390]) {
+    await page.setViewportSize({ width, height: 800 });
+    await button("Add device").click();
+    await page.waitForFunction(() => document.querySelector("input[type=password]")?.value);
+    assert.equal(await page.getByLabel("Dashboard address", { exact: true }).inputValue(), origin);
+    await shot("add-device-" + width);
+    await page.keyboard.press("Escape");
+  }
+  await page.setViewportSize({ width: 1280, height: 720 });
   await page.goto(origin + "/users");
   await button("Invite user").click();
   await page.getByPlaceholder("name@example.com").fill("friend@example.test");

@@ -8,7 +8,9 @@ For build commands see [development](../../docs/development.md), for settings [c
 
 ## Current behavior
 
-- The service list is empty, Start and Stop only switch state, and Pair returns an error from Rust.
+- Dashboard stores the dashboard address and host key copied from Add device. Start connects to the dashboard and opens the Dashboard dialog first if none is set. Stop disconnects and ends any stream.
+- Pair shows a one-time code for Add device. The engine, `remote-engine.exe` beside the app, runs only while someone is streaming. `src/bridge.rs` relays its frames and the viewer's allowed input.
+- Build a runnable copy with `npm run host` from the repository root.
 - The page header shows this computer's Windows name and an icon, a laptop when a battery is present and a desktop otherwise. Edit device changes both. Restore puts the Windows name back.
 - An update button appears next to the pairing status while a newer stable release exists. It lists every release since this version with its notes, and asks first when services are running. Installing returns an error that says it is not set up.
 

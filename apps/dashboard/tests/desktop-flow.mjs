@@ -1,13 +1,14 @@
-// Local Windows integration test. Build the debug Tauri host, dashboard and native
-// engine first. The browser decodes the real desktop, no video is recorded.
+// Local Windows integration test. Run `npm run host`, `cargo build` in apps/desktop and
+// `npm run build` first, so target/debug holds remote-host.exe with remote-engine.exe beside it.
+// The host gets no key or engine path from the environment: it uses the Dashboard dialog and the
+// generated key, as a person would. The browser decodes the real desktop, no video is recorded.
 import nodemailer from "nodemailer";
 import { chromium } from "playwright-core";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { randomBytes } from "node:crypto";
 import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";
 import { createServer } from "node:net";
@@ -26,9 +27,11 @@ const origin = "http://localhost:" + await freePort();
 const debug = await freePort();
 Object.assign(process.env, {
   REMOTE_ORIGIN: origin, REMOTE_TEST_DIR: temp, REMOTE_AUTH_FILE: join(temp, "auth.json"),
-  REMOTE_HOST_KEY: randomBytes(32).toString("hex"), REMOTE_HOST: "127.0.0.1", REMOTE_PORT: new URL(origin).port,
+  REMOTE_HOST: "127.0.0.1", REMOTE_PORT: new URL(origin).port,
 });
-assert.ok(process.env.REMOTE_ENGINE);
+delete process.env.REMOTE_HOST_KEY;
+delete process.env.REMOTE_ENGINE;
+assert.ok(existsSync(binary.replace("remote-host.exe", "remote-engine.exe")), "Run npm run host first");
 process.env.REMOTE_SMTP_URL = "smtp://localhost";
 process.env.REMOTE_MAIL_FROM = "remote@example.test";
 let mail = "";
@@ -55,9 +58,6 @@ try {
   app = webview.contexts()[0].pages().find(p => p.url().includes("tauri.localhost"));
   assert.ok(app, "Tauri webview not found");
   app.setDefaultTimeout(8000);
-  await button(app, "Start").click();
-  await button(app, "Pair").waitFor();
-  console.log("Desktop connected");
   browser = await chromium.launch({ headless: true, executablePath: process.env.REMOTE_CHROMIUM });
   page = await browser.newPage({ viewport: { width: 1280, height: 800 }, reducedMotion: "reduce" });
   page.setDefaultTimeout(8000);
@@ -70,6 +70,25 @@ try {
   })).status);
   assert.equal(status, 200);
   await page.goto(origin + "/devices");
+  await button(page, "Add device").click();
+  const keyField = page.getByLabel("Host key", { exact: true });
+  await page.waitForFunction(() => document.querySelector("input[type=password]")?.value);
+  const connection = { address: await page.getByLabel("Dashboard address", { exact: true }).inputValue(), key: await keyField.inputValue() };
+  assert.equal(connection.address, origin);
+  assert.ok(connection.key.length >= 32);
+  await page.keyboard.press("Escape");
+  await button(app, "Start").click();
+  await app.getByLabel("Dashboard address", { exact: false }).fill(connection.address);
+  await app.getByLabel("Host key", { exact: false }).fill("wrong-key-" + "x".repeat(32));
+  await button(app, "Save").click();
+  await app.getByText("The dashboard refused the host key", { exact: false }).waitFor();
+  await button(app, "Close").click();
+  await button(app, "Change").click();
+  await app.getByLabel("Host key", { exact: false }).fill(connection.key);
+  await button(app, "Save").click();
+  await button(app, "Start").click();
+  await button(app, "Pair").waitFor();
+  console.log("Desktop connected through the Dashboard dialog");
   for (let i = 1; i <= 3; i++) {
     const name = "Test computer " + i;
     await button(app, "Pair").click();

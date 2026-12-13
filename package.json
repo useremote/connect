@@ -10,6 +10,7 @@
   "scripts": {
     "build": "npm run build -w apps/dashboard -w apps/desktop/ui",
     "check": "npm run check -w apps/dashboard -w apps/desktop/ui",
-    "dashboard": "npm run dev -w apps/dashboard"
+    "dashboard": "npm run dev -w apps/dashboard",
+    "host": "node apps/desktop/build-host.mjs"
   }
 }

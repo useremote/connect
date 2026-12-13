@@ -214,3 +214,23 @@ test("engine boundary rejects injected, binary-equivalent and elevated commands"
   for (const bad of ["100x100", "1920x1080x1", "-1"]) assert.throws(() => resolutionLimit(bad));
   assert.deepEqual(resolutionLimit("1921x0"), [1920, 0]);
 });
+
+test("the host key is owner-only, generated once and replaced by the environment", async () => {
+  const { hostKey } = await import("./store.ts");
+  const res = await api("/api/host-connection");
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), { address: origin, key });
+  assert.equal((await api("/api/host-connection", "GET", undefined, "")).status, 401);
+  delete process.env.REMOTE_HOST_KEY;
+  try {
+    const generated = hostKey();
+    assert.ok(generated.length >= 32 && generated !== key);
+    assert.equal(hostKey(), generated);
+    assert.equal(JSON.parse(readFileSync(file, "utf8")).hostKey, generated);
+    const host = new WebSocket(ws + "/api/host", { headers: { authorization: "Bearer " + key, "x-remote-device": "a".repeat(64) } });
+    const [error] = await once(host, "error");
+    assert.match(String(error), /403/);
+  } finally {
+    process.env.REMOTE_HOST_KEY = key;
+  }
+});

@@ -37,6 +37,8 @@ cargo test --locked
 cargo build --release --locked   # target/release/remote-host.exe
 ```
 
+To build a host you can run, use `npm run host` from the repository root. It initializes the engine submodule, builds `remote-engine.exe` with CMake into `apps/desktop/target/engine`, builds the window UI and the release app, and copies the engine beside `remote-host.exe` (and beside a debug build, if one exists). Start the dashboard with `npm run dashboard`, then open the app, select Start and paste the address and host key from Add device.
+
 Rebuild `ui/` whenever the window contents change. A plain `cargo build` produces a debug binary at `target/debug/remote-host.exe`.
 
 ## Tests

@@ -6,6 +6,7 @@ import { CSPProvider } from "@cloudflare/kumo/primitives/csp-provider";
 import { Badge } from "@cloudflare/kumo/components/badge";
 import { Button } from "@cloudflare/kumo/components/button";
 import { Dialog } from "@cloudflare/kumo/components/dialog";
+import { Input } from "@cloudflare/kumo/components/input";
 import { InputGroup } from "@cloudflare/kumo/components/input-group";
 import { LayerCard } from "@cloudflare/kumo/components/layer-card";
 import { Text } from "@cloudflare/kumo/components/text";
@@ -36,7 +37,7 @@ import { parseNotes, type Inline, type Release, type ReleaseCheck } from "@remot
 /** What the Rust side reports. */
 type DeviceType = "desktop" | "laptop" | "server" | "mini-pc" | "monitor" | "tv" | "console" | "tablet" | "phone" | "vm";
 type Device = { name: string; type: DeviceType; synced: boolean };
-type Status = { device: Device; systemName: string; running: boolean; paired: boolean; streaming: boolean };
+type Status = { device: Device; systemName: string; running: boolean; paired: boolean; streaming: boolean; dashboard: string | null; dashboardFixed: boolean };
 type Problem = { title: string; message: string };
 
 const appWindow = getCurrentWindow();
@@ -201,6 +202,66 @@ function req(label: string) {
         *
       </span>
     </span>
+  );
+}
+
+/** The dashboard address and host key, both copied from Add device in the dashboard. */
+function DashboardDialog({ open, saved, onOpenChange, onSaved }: { open: boolean; saved: string | null; onOpenChange: (open: boolean) => void; onSaved: (s: Status) => void }) {
+  const [address, setAddress] = useState("");
+  const [key, setKey] = useState("");
+  const [error, setError] = useState("");
+  const [saving, setSaving] = useState(false);
+  useEffect(() => {
+    if (open) {
+      setAddress(saved ?? "");
+      setKey("");
+      setError("");
+    }
+  }, [open]);
+  const keep = !!saved && address.trim().replace(/\/+$/, "") === saved;
+  return (
+    <Dialog.Root open={open} onOpenChange={onOpenChange}>
+      <Dialog size="lg" className="grid gap-6 p-8">
+        <div className="grid gap-1.5">
+          <Dialog.Title className="text-lg font-semibold">Dashboard</Dialog.Title>
+          <Dialog.Description className="text-base text-kumo-subtle">In the dashboard, open Add device and copy the address and host key shown there.</Dialog.Description>
+        </div>
+        <form
+          id="dashboard"
+          className="grid gap-4"
+          onSubmit={async (e) => {
+            e.preventDefault();
+            setSaving(true);
+            try {
+              onSaved(await invoke<Status>("set_dashboard", { address, key }));
+              onOpenChange(false);
+            } catch (err) {
+              setError(message(err));
+            } finally {
+              setSaving(false);
+            }
+          }}
+        >
+          <Input label={req("Dashboard address")} type="url" placeholder="https://remote.example.com" value={address} onChange={(e) => setAddress(e.currentTarget.value)} required autoComplete="off" />
+          <Input
+            label={keep ? "Host key" : req("Host key")}
+            type="password"
+            value={key}
+            onChange={(e) => setKey(e.currentTarget.value)}
+            required={!keep}
+            autoComplete="off"
+            description={keep ? "Leave empty to keep the saved key." : undefined}
+            error={error || undefined}
+          />
+        </form>
+        <div className="flex justify-end gap-2">
+          <Button onClick={() => onOpenChange(false)}>Cancel</Button>
+          <Button variant="primary" type="submit" form="dashboard" loading={saving}>
+            Save
+          </Button>
+        </div>
+      </Dialog>
+    </Dialog.Root>
   );
 }
 
@@ -512,6 +573,8 @@ function App() {
   const [problem, setProblem] = useState<Problem>({ title: "", message: "" });
   const [problemOpen, setProblemOpen] = useState(false);
   const [editOpen, setEditOpen] = useState(false);
+  const [dashboardOpen, setDashboardOpen] = useState(false);
+  const [startAfterSave, setStartAfterSave] = useState(false);
 
   const report = (title: string, error: unknown) => {
     setProblem({ title, message: message(error) });
@@ -526,6 +589,11 @@ function App() {
   const updates = useUpdates(running, setStatus, report);
 
   const power = async () => {
+    if (!running && !status?.dashboard) {
+      setStartAfterSave(true);
+      setDashboardOpen(true);
+      return;
+    }
     setBusy("power");
     try {
       setStatus(await atLeast(invoke<Status>(running ? "stop" : "start")));
@@ -566,6 +634,18 @@ function App() {
         </div>
         <Section title="Dashboard">
           <Row>
+            <span className="min-w-0 flex-1 truncate text-base text-kumo-default">{status?.dashboard ?? <span className="text-kumo-subtle">No dashboard set</span>}</span>
+            {status && !status.dashboardFixed && (
+              <Tooltip content="Stop Remote to change the dashboard" disabled={!running} render={
+                <span>
+                  <Button disabled={running} onClick={() => { setStartAfterSave(false); setDashboardOpen(true); }}>
+                    {status.dashboard ? "Change" : "Set dashboard"}
+                  </Button>
+                </span>
+              } />
+            )}
+          </Row>
+          <Row>
             <span className="min-w-0 flex-1 truncate text-base font-medium text-kumo-default" aria-live="polite">{status?.paired ? "Paired" : code || "Not paired"}</span>
             {status?.paired ? null : running ? (
               <Button variant="primary" icon={<LinkIcon />} loading={busy === "pair"} onClick={pair}>
@@ -583,6 +663,19 @@ function App() {
         </Section>
       </main>
       {updates.dialogs}
+      <DashboardDialog
+        open={dashboardOpen}
+        saved={status?.dashboard ?? null}
+        onOpenChange={setDashboardOpen}
+        onSaved={(s) => {
+          setStatus(s);
+          if (startAfterSave) {
+            setStartAfterSave(false);
+            setBusy("power");
+            atLeast(invoke<Status>("start")).then(setStatus, (e) => report("Couldn't start", e)).finally(() => setBusy(null));
+          }
+        }}
+      />
       <EditDeviceDialog open={editOpen} device={status?.device ?? null} systemName={status?.systemName ?? ""} onOpenChange={setEditOpen} onSaved={setStatus} />
       <Dialog.Root open={problemOpen} onOpenChange={setProblemOpen}>
         <Dialog size="base" className="grid gap-6 p-8">

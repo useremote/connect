@@ -28,8 +28,17 @@ struct Device {
     synced: bool,
 }
 
+/// Where the host connects. Saved as `connection.json` beside `device.json`.
+/// REMOTE_HOST_KEY (with REMOTE_ORIGIN) replaces it, which the integration test uses.
+#[derive(Clone, Serialize, Deserialize)]
+struct Connection {
+    origin: String,
+    key: String,
+}
+
 struct Host {
     bridge: Mutex<Option<Bridge>>,
+    connection: Mutex<Option<Connection>>,
     device: Mutex<Device>,
     file: Option<PathBuf>,
     /** Release pages from the last update check. Only these can be opened in the browser. */
@@ -45,6 +54,15 @@ struct Status {
     running: bool,
     paired: bool,
     streaming: bool,
+    /// The dashboard origin, or None until one is set.
+    dashboard: Option<String>,
+    /// True when the environment sets the dashboard, so the app cannot change it.
+    dashboard_fixed: bool,
+}
+
+fn env_connection() -> Option<Connection> {
+    let key = std::env::var("REMOTE_HOST_KEY").ok()?;
+    Some(Connection { origin: std::env::var("REMOTE_ORIGIN").unwrap_or_else(|_| "http://localhost:5173".into()), key })
 }
 
 impl Host {
@@ -59,7 +77,19 @@ impl Host {
             kind: if has_battery() { "laptop" } else { "desktop" }.into(),
             synced: false,
         });
-        Host { bridge: Mutex::new(None), device: Mutex::new(device), file, release_urls: Mutex::new(Vec::new()) }
+        let connection = env_connection().or_else(|| {
+            let path = file.as_ref()?.with_file_name("connection.json");
+            serde_json::from_str::<Connection>(&fs::read_to_string(path).ok()?)
+                .ok()
+                .filter(|c| bridge::host_endpoint(&c.origin).is_ok() && bridge::valid_key(&c.key))
+        });
+        Host {
+            bridge: Mutex::new(None),
+            connection: Mutex::new(connection),
+            device: Mutex::new(device),
+            file,
+            release_urls: Mutex::new(Vec::new()),
+        }
     }
 
     fn status(&self) -> Status {
@@ -70,6 +100,8 @@ impl Host {
             running: host.as_ref().is_some_and(Bridge::running),
             paired: host.as_ref().is_some_and(Bridge::paired),
             streaming: host.as_ref().is_some_and(Bridge::streaming),
+            dashboard: self.connection.lock().unwrap().as_ref().map(|c| c.origin.clone()),
+            dashboard_fixed: env_connection().is_some(),
         }
     }
 }
@@ -123,7 +155,8 @@ fn status(host: State<Host>) -> Status {
 #[tauri::command]
 async fn start(host: State<'_, Host>) -> Result<Status, String> {
     let dir = host.file.as_deref().and_then(|p| p.parent()).ok_or("Cannot locate host settings.")?;
-    let bridge = Bridge::start(dir).await?;
+    let connection = host.connection.lock().unwrap().clone().ok_or("Connect to a dashboard first.")?;
+    let bridge = Bridge::start(dir, &connection.origin, &connection.key).await?;
     *host.bridge.lock().unwrap() = Some(bridge);
     Ok(host.status())
 }
@@ -159,6 +192,36 @@ fn edit_device(host: State<Host>, name: String, kind: String) -> Result<Status, 
         fs::write(file, json).map_err(|e| format!("Couldn't save the device: {e}"))?;
     }
     *host.device.lock().unwrap() = device;
+    Ok(host.status())
+}
+
+/// Saves the dashboard address and host key. An empty key keeps the saved one for the same address.
+#[tauri::command]
+fn set_dashboard(host: State<Host>, address: String, key: String) -> Result<Status, String> {
+    if env_connection().is_some() {
+        return Err("REMOTE_HOST_KEY sets the dashboard for this session.".into());
+    }
+    if host.bridge.lock().unwrap().as_ref().is_some_and(Bridge::running) {
+        return Err("Stop Remote before changing the dashboard.".into());
+    }
+    bridge::host_endpoint(&address)?;
+    let origin = reqwest::Url::parse(address.trim()).map_err(|e| e.to_string())?.origin().ascii_serialization();
+    let key = key.trim().to_string();
+    let saved = host.connection.lock().unwrap().clone();
+    let key = match saved {
+        Some(c) if key.is_empty() && c.origin == origin => c.key,
+        _ if key.is_empty() => return Err("Paste the host key from Add device in the dashboard.".into()),
+        _ if !bridge::valid_key(&key) => return Err("That host key is not valid. Copy it again from Add device.".into()),
+        _ => key,
+    };
+    let connection = Connection { origin, key };
+    let file = host.file.as_ref().ok_or("Cannot locate host settings.")?.with_file_name("connection.json");
+    if let Some(dir) = file.parent() {
+        fs::create_dir_all(dir).map_err(|e| format!("Couldn't save the dashboard: {e}"))?;
+    }
+    fs::write(&file, serde_json::to_string_pretty(&connection).map_err(|e| e.to_string())?)
+        .map_err(|e| format!("Couldn't save the dashboard: {e}"))?;
+    *host.connection.lock().unwrap() = Some(connection);
     Ok(host.status())
 }
 
@@ -325,7 +388,7 @@ fn main() {
             app.manage(Host::load(file));
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![status, start, stop, pair, edit_device, check_update, install_update, open_release])
+        .invoke_handler(tauri::generate_handler![status, start, stop, pair, edit_device, set_dashboard, check_update, install_update, open_release])
         .run(tauri::generate_context!())
         .expect("Remote could not start");
 }

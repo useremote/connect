@@ -20,5 +20,6 @@ changeCredentials(load().revision, (d) => {
   d.devices = [];
   d.grants = [];
   d.server = {};
+  delete d.hostKey;
 });
 console.log(`Done. Open ${config.origin} to create the new account.`);

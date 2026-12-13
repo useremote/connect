@@ -11,6 +11,8 @@ Read from the environment in `apps/dashboard/server/config.ts`.
 | `REMOTE_HOST` | `127.0.0.1` | Interface to listen on |
 | `REMOTE_AUTH_FILE` | `apps/dashboard/.data/auth.json` | Stores the account, sign-in methods and sessions. The default path is git-ignored. See [file permissions](security.md#dashboard-server) |
 | `REMOTE_SESSION_HOURS` | `24` | Lifetime of a sign-in |
+| `REMOTE_HOST_KEY` | generated | Key the host apps present. Without it the dashboard generates one, stores it in the auth file and shows it to the owner in Add device. Recovery with `reset-passkeys` replaces the generated key |
+| `REMOTE_SMTP_URL`, `REMOTE_MAIL_FROM` | none | Mail server and sender for invitations and member sign-in codes. Without them, invitations can only be copied and invited people cannot sign in |
 | `REMOTE_UPDATE_REPO` | `useremote/remote` | GitHub repository whose releases the update check reads |
 | `REMOTE_UPDATE_TOKEN` | `GITHUB_TOKEN`, then none | Token that can read that repository's releases |
 
@@ -26,10 +28,14 @@ Single sign-on is configured in the dashboard under Account, Authentication. The
 | --- | --- | --- |
 | `REMOTE_UPDATE_REPO` | `useremote/remote` | GitHub repository whose releases the update check reads |
 | `REMOTE_UPDATE_TOKEN` | `GITHUB_TOKEN`, then none | Token that can read that repository's releases |
+| `REMOTE_ENGINE` | `remote-engine.exe` beside the app | Absolute path of the engine, for development |
+| `REMOTE_HOST_KEY`, `REMOTE_ORIGIN` | none, `http://localhost:5173` | Set both to fix the dashboard for one run. The Dashboard dialog is then unavailable. The integration test uses this |
+
+Select Dashboard in the app and paste the address and host key from Add device in the dashboard. They are saved to `connection.json` in the app config folder. An http address is accepted only for `localhost` and `127.0.0.1`.
 
 The check runs every 30 minutes against the `version` in `apps/desktop/tauri.conf.json`. The same private-repository behavior applies as in the dashboard. Installing is not implemented: `install_update` returns an error that says so.
 
-Device name and icon are saved to `device.json` in the app config folder, `%APPDATA%\dev.remote.host\` on Windows. Restore puts the Windows computer name back. The `synced` flag stays false until pairing exists.
+Device name and icon are saved to `device.json` in the app config folder, `%APPDATA%\dev.remote.host\` on Windows. Restore puts the Windows computer name back. The device credential that binds a pairing is `host.key` in the same folder. Deleting it makes the computer a new, unpaired device.
 
 ## Deployment files
 

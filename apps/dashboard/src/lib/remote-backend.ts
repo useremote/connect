@@ -203,6 +203,7 @@ async function change(method: string, path: string, body?: unknown) {
 
 const devices = {
   addDevice: (name, pairingCode) => change("POST", "/api/devices", { name, pairingCode }),
+  hostConnection: () => call("GET", "/api/host-connection"),
   removeDevice: id => change("DELETE", "/api/devices/" + id),
   editDevice: (id, name, type) => change("PATCH", "/api/devices/" + id, { name, type }),
   saveDeviceSettings: (id, settings, name) => change("PATCH", "/api/devices/" + id, { settings, name }),

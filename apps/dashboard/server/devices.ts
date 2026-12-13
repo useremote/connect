@@ -4,7 +4,7 @@ import { WebSocket, WebSocketServer } from "ws";
 import { allowedInput, streamConfig } from "@remote/engine-client";
 import { config } from "./config.ts";
 import { checkSameOrigin, cookies, HttpError, jsonBody, send, text, type Routes } from "./http.ts";
-import { active, hashToken, identity, load, update, type Access, type AuthData } from "./store.ts";
+import { active, hashToken, hostKey, identity, load, update, type Access, type AuthData } from "./store.ts";
 import { checkedSettings, deviceDefaults, publicDefaults, viewerSettings } from "./settings.ts";
 import { pruneSessions } from "./invites.ts";
 
@@ -139,7 +139,7 @@ export function mountEngine(server: Server) {
     try {
       const url = req.url ?? "";
       if (url === "/api/host") {
-        const key = process.env.REMOTE_HOST_KEY;
+        const key = hostKey();
         const secret = req.headers["x-remote-device"];
         const auth = req.headers.authorization ?? "";
         if (req.headers.origin || !key || key.length < 32 || typeof secret !== "string" || !/^[a-f0-9]{64}$/.test(secret) ||
@@ -247,6 +247,11 @@ export const deviceRoutes: Routes = {
       host.socket.send(JSON.stringify({ op: "ready" }));
     }
     send(res, 204);
+  },
+  "GET /api/host-connection": async (req, res) => {
+    const d = load();
+    if (!d.owner || identity(session(req), d)?.id !== d.owner.id) throw denied();
+    send(res, 200, { address: config.origin, key: hostKey() });
   },
   "PUT /api/settings": async (req, res) => {
     const settings = await jsonBody<Record<string, unknown>>(req);
