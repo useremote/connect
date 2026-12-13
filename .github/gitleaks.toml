@@ -8,3 +8,10 @@ useDefault = true
 description = "Settings table: field names such as `key: \"hdr_enabled\"` match the generic key rule"
 targetRules = ["generic-api-key"]
 paths = ['''apps/dashboard/src/lib/settings\.ts''']
+
+[[allowlists]]
+description = "RFC 6455 sample WebSocket key used by raw upgrade tests"
+condition = "AND"
+targetRules = ["generic-api-key"]
+regexes = ['''dGhlIHNhbXBsZSBub25jZQ==''']
+paths = ['''apps/dashboard/server/access\.test\.ts''']
