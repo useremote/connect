@@ -37,9 +37,14 @@ try {
   for (const width of [1280, 390]) {
     await page.setViewportSize({ width, height: 800 });
     await button("Add device").click();
-    await page.waitForFunction(() => document.querySelector("input[type=password]")?.value);
-    assert.equal(await page.getByLabel("Dashboard address", { exact: true }).inputValue(), origin);
+    const add = page.getByRole("dialog");
+    assert.equal(await add.getByRole("textbox").count(), 1, "the pairing code is the only field");
+    await add.getByLabel("Pairing code", { exact: false }).fill("abcde fghjk");
+    assert.equal(await add.getByLabel("Pairing code", { exact: false }).inputValue(), "ABCDE FGHJK");
+    for (const gone of ["Dashboard address", "Host key"]) assert.equal(await add.getByText(gone).count(), 0, gone);
     await shot("add-device-" + width);
+    await add.getByRole("button", { name: "Pair device" }).click();
+    await page.getByText("Invalid or expired pairing code.").first().waitFor();
     await page.keyboard.press("Escape");
   }
   await page.setViewportSize({ width: 1280, height: 720 });
