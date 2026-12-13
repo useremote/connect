@@ -15,8 +15,6 @@ tauri-build = { version = "2", features = [] }
 tokio = { version = "1", features = ["io-util", "process", "sync", "time", "macros", "rt-multi-thread"] }
 tokio-tungstenite = { version = "0.28", features = ["native-tls"] }
 futures-util = "0.3"
-rand = "0.9"
-sha2 = "0.10"
 # custom-protocol embeds ui/dist, so a plain `cargo build` runs without a dev server.
 tauri = { version = "2", features = ["custom-protocol"] }
 serde = { version = "1", features = ["derive"] }
@@ -25,4 +23,4 @@ serde_json = "1"
 reqwest = { version = "0.13", default-features = false, features = ["native-tls", "json"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_System_SystemInformation", "Win32_System_Power"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Credentials", "Win32_System_SystemInformation", "Win32_System_Power"] }

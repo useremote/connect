@@ -1,7 +1,7 @@
 ; Hooks for the Tauri NSIS installer, see bundle.windows.nsis.installerHooks in tauri.conf.json.
 
 !macro NSIS_HOOK_PREUNINSTALL
-  ; The uninstaller can delete %APPDATA%\dev.remote.host (connection, device name and host key) when
+  ; The uninstaller can delete %APPDATA%\dev.remote.host (dashboard address and device name; the pairing credential is in Credential Manager) when
   ; the "delete app data" box is ticked or /DELETEAPPDATA is passed. This installer never does that:
   ; the box is forced off here, so removing the app keeps the pairing and a reinstall reconnects.
   StrCpy $DeleteAppDataCheckboxState 0
