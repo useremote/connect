@@ -25,9 +25,10 @@ const ws = base.replace("http:", "ws:");
 update(d => { d.owner = { id: "owner", name: "Owner", email: "owner@example.test" }; });
 const owner = "__Host-remote_session=" + createSession(load().revision);
 const inbox = new Map<string, string>();
-mock.method(nodemailer, "createTransport", () => ({
-  async sendMail(mail: { to: { address: string }; text: string }) { inbox.set(mail.to.address, mail.text); },
-}));
+type Mail = { to: { address: string }; text: string };
+const deliverToInbox = async (mail: Mail) => { inbox.set(mail.to.address, mail.text); };
+let mailer = deliverToInbox;
+mock.method(nodemailer, "createTransport", () => ({ sendMail: (mail: Mail) => mailer(mail) }));
 const realNow = Date.now;
 let offset = 0;
 Date.now = () => realNow() + offset;
@@ -42,10 +43,22 @@ function api(path: string, method = "GET", body?: object, cookie = owner) {
   return fetch(base + path, { method, headers: { origin, cookie, "content-type": "application/json" }, body: JSON.stringify(body) });
 }
 
+async function waitFor(check: () => boolean) {
+  for (let i = 0; i < 200 && !check(); i++) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.ok(check());
+}
+
+/** Asks for a sign-in code. The code is mailed after the reply, so wait for it to arrive. */
+async function requestCode(email: string, token?: string) {
+  inbox.delete(email);
+  const response = await api("/api/member/code", "POST", { email, token }, "");
+  assert.equal(response.status, 200);
+  await waitFor(() => inbox.has(email));
+  return { id: (await response.json() as { id: string }).id, code: inbox.get(email)!.match(/\d{8}/)![0] };
+}
+
 async function member(email: string) {
-  const { id } = await (await api("/api/member/code", "POST", { email }, "")).json() as { id: string };
-  const code = inbox.get(email)?.match(/\d{8}/)?.[0];
-  assert.ok(code);
+  const { id, code } = await requestCode(email);
   const response = await api("/api/member/sign-in", "POST", { id, code }, "");
   assert.equal(response.status, 204);
   assert.equal((await api("/api/member/sign-in", "POST", { id, code }, "")).status, 403);
@@ -74,7 +87,9 @@ function hostSocket(deviceId: string, credential: string, headers: Record<string
 
 async function connectHost(deviceId: string, credential: string) {
   const host = hostSocket(deviceId, credential);
-  assert.equal((await receive(host)).op, "paired");
+  const hello = await receive(host);
+  assert.equal(hello.op, "paired");
+  assert.equal(hello.protocol, 1, "the dashboard tells hosts its bridge protocol");
   return host;
 }
 
@@ -229,7 +244,11 @@ test("mail-bound invitations, member isolation, live expiry and revocation", { t
   const token = new URL((await (await invite(email, "user")).json() as { url: string }).url).hash.slice(1);
   const signed = await member(email);
   offset += 3600001;
-  assert.equal((await api("/api/invitations/accept", "POST", { token }, signed)).status, 401);
+  assert.equal((await api("/api/invitations/accept", "POST", { token }, signed)).status, 204, "time before acceptance does not consume granted hours");
+  const expires = load().grants.find(g => g.email === email)!.expiresAt!;
+  assert.ok(expires > Date.now() + 3599000);
+  update(d => { d.grants.find(g => g.email === email)!.expiresAt = Date.now() - 1; });
+  await refused(id, signed);
   for (const path of ["/guest/token", "/join/token", "/share/old", "/api/guest/token", "/api/share/old"]) {
     assert.equal((await api(path)).status, 410);
   }
@@ -269,7 +288,7 @@ test("the heartbeat keeps answering hosts and viewers and closes silent ones", {
   assert.equal(a.host.readyState, WebSocket.OPEN);
   assert.equal(viewer.readyState, WebSocket.OPEN);
   const listed = await (await api("/api/dashboard", "GET", undefined)).json() as { devices: { id: string; status: string }[] };
-  assert.equal(listed.devices.find(d => d.id === a.id)?.status, "online");
+  assert.equal(listed.devices.find(d => d.id === a.id)?.status, "connected");
   const toHost = receive(a.host);
   viewer.send("move 1 2");
   assert.equal((await toHost).line, "move 1 2");
@@ -371,4 +390,198 @@ test("engine boundary rejects injected, binary-equivalent and elevated commands"
   for (const bad of ["preset=9", "gpu=1,gpu=2", "rc=cbr", "preset=3 x"]) assert.throws(() => encoderTuning(bad));
   for (const bad of ["100x100", "1920x1080x1", "-1"]) assert.throws(() => resolutionLimit(bad));
   assert.deepEqual(resolutionLimit("1921x0"), [1920, 0]);
+});
+
+test("unaddressed links bind once after email verification and need explicit owner approval", async () => {
+  const { host, id, credential } = await pair("Studio");
+  const email = "recipient@example.test";
+  const create = async () => {
+    const response = await api("/api/invitations", "POST", { deviceId: id, access: "view", delivery: "copy", hours: 2 });
+    assert.equal(response.status, 201);
+    return new URL((await response.json() as {url: string}).url).hash.slice(1);
+  };
+  const token = await create();
+  const challenge = await requestCode(email, token);
+  const code = challenge.code;
+  assert.equal(load().grants.at(-1)!.email, "");
+  const signIn = await api("/api/member/sign-in", "POST", { id: challenge.id, code }, "");
+  assert.equal(signIn.status, 200);
+  const signed = signIn.headers.get("set-cookie")!.split(";")[0]!;
+  const grant = load().grants.at(-1)!;
+  assert.equal(grant.email, email);
+  assert.ok(!grant.digest && grant.pendingApproval && !grant.accepted);
+  await refused(id, signed);
+  assert.equal((await api("/api/invitations/accept", "POST", { token }, signed)).status, 403);
+  const approve = "/api/invitations/" + grant.id + "/approve";
+  assert.equal((await api(approve, "POST", { email }, signed)).status, 404);
+  assert.equal((await api(approve, "POST", { email: "other@example.test" })).status, 403);
+  assert.equal((await api(approve, "POST", { email })).status, 204);
+  assert.equal((await api(approve, "POST", { email })).status, 403);
+  host.send(JSON.stringify({ op: "health", enabled: true, cpu: 24, memory: 55, uptime: 100,
+    monitors: [{ id: 0, name: "First" }, { id: 1, name: "Second" }] }));
+  const viewer = await open(host, id, signed, "view");
+  const ack = receive(viewer), change = receive(host);
+  viewer.send("display 1");
+  const forwarded = await change;
+  assert.equal(forwarded.line, "display 1");
+  host.send(Buffer.concat([Buffer.from(forwarded.id, "hex"), Buffer.from([4, 0, 0, 0, 1])]));
+  assert.equal((await ack).displayId, 1);
+  const snapshot = async (cookie = owner) => (await api("/api/dashboard", "GET", undefined, cookie)).json() as Promise<{
+    sessions: {id: string}[]; events: {tag: string}[]; users: {you?: boolean}[]; history: {id: string; result: string; ended: string}[];
+    devices: {id: string; health?: {cpu?: number}}[];
+  }>;
+  const current = await snapshot();
+  assert.ok(current.users[0]?.you);
+  assert.equal(current.devices.find(x => x.id === id)?.health?.cpu, 24);
+  const session = (await snapshot(signed)).sessions[0]!;
+  const closed = once(viewer, "close");
+  assert.equal((await api("/api/sessions/" + session.id, "DELETE")).status, 204);
+  assert.equal((await closed)[0], 4001);
+  const after = await snapshot();
+  const ended = after.history.find(h => h.id === session.id)!;
+  assert.ok(ended.ended && ended.result === "Ended by administrator");
+  for (const tag of ["Sign-in", "Invite", "Pairing", "User", "Session", "Device"]) assert.ok(after.events.some(e => e.tag === tag));
+  assert.equal((await snapshot(signed)).events.length, 0);
+  for (const secret of [token, credential, code, signed]) assert.ok(!JSON.stringify(after.events).includes(secret));
+  const expired = await create();
+  update(d => { d.grants.at(-1)!.inviteUntil = Date.now() - 1; });
+  assert.equal((await api("/api/invitations/accept", "POST", { token: expired }, signed)).status, 403);
+  const gone = once(host, "close");
+  host.send("unpair");
+  assert.equal((await gone)[0], 4401);
+  await refused(id, signed);
+  await rejected(hostSocket(id, credential), /401/);
+  assert.ok((await snapshot()).history.some(h => h.id === session.id));
+});
+
+test("users list one row per person, the owner for everyone, and real host and viewer details", async () => {
+  const first = await pair("Desk"), second = await pair("Den");
+  const email = "grouped@example.test";
+  update(d => {
+    for (const [i, deviceId] of [first.id, second.id].entries())
+      d.grants.push({ id: "grouped" + i, email, deviceId, access: i ? "view" : "user", expiresAt: null, inviteUntil: Date.now() + 60_000, accepted: true });
+  });
+  const signed = await member(email);
+  type Row = { id: string; name: string; email?: string; methods?: string; you?: boolean; role: string; lastActive?: string;
+    status?: string; grants?: { id: string; device?: string; access: string; status: string }[] };
+  type Snapshot = { users: Row[]; devices: { id: string; os: string; host: string; health?: { uptime: number; engineUptime?: number; appUptime?: number } }[];
+    sessions: { client: string; ip: string }[]; history: { id: string; client: string }[] };
+  const snapshot = async (cookie = owner) => (await api("/api/dashboard", "GET", undefined, cookie)).json() as Promise<Snapshot>;
+
+  const all = await snapshot();
+  assert.ok(all.users[0]!.you && all.users[0]!.email && all.users[0]!.methods !== undefined);
+  const rows = all.users.filter(u => u.email === email);
+  assert.equal(rows.length, 1, "one row however many devices");
+  assert.deepEqual(rows[0]!.grants!.map(g => [g.device, g.access, g.status]), [["Desk", "user", "Active"], ["Den", "view", "Active"]]);
+  assert.ok(Number.isFinite(Date.parse(rows[0]!.lastActive!)), "last sign-in time, not a fixed label");
+
+  const mine = await snapshot(signed);
+  assert.deepEqual(mine.users[0], { id: "owner", name: "Owner", initials: "O", role: "Admin", you: false }, "the owner without private fields");
+  assert.deepEqual(mine.users.slice(1).map(u => [u.email, u.you, u.grants?.length]), [[email, true, 2]]);
+
+  // Nothing is invented before the host reports it.
+  assert.deepEqual([all.devices.find(x => x.id === first.id)!.os, all.devices.find(x => x.id === first.id)!.host], ["", ""]);
+  first.host.send(JSON.stringify({ op: "health", enabled: true, uptime: 900, engineUptime: 60, appUptime: 120, os: "Windows 11 Pro 24H2",
+    version: "0.1.0", monitors: [] }));
+  second.host.send(JSON.stringify({ op: "health", enabled: false, uptime: 900, engineUptime: 60, os: "x".repeat(101), monitors: [] }));
+  const viewer = new WebSocket(ws + "/api/stream/" + first.id, { headers: { origin, cookie: signed,
+    "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36 Edg/140.0.0.0" } });
+  const start = receive(first.host);
+  await once(viewer, "open");
+  viewer.send("{}");
+  assert.equal((await start).op, "start");
+  const live = await snapshot();
+  const desk = live.devices.find(x => x.id === first.id)!, den = live.devices.find(x => x.id === second.id)!;
+  assert.deepEqual([desk.os, desk.host, desk.health?.uptime, desk.health?.engineUptime, desk.health?.appUptime],
+    ["Windows 11 Pro 24H2", "Remote 0.1.0", 900, 60, 120]);
+  assert.deepEqual([den.os, den.host, den.health?.engineUptime], ["", "", undefined], "oversized or stopped values are dropped");
+  assert.equal(live.sessions[0]!.client, "Edge on Windows");
+  assert.match(live.sessions[0]!.ip, /127\.0\.0\.1/);
+  const closed = once(viewer, "close");
+  viewer.close();
+  await closed;
+  await new Promise(resolve => setTimeout(resolve, 100));
+  assert.ok((await snapshot()).history.some(h => h.client === "Edge on Windows"));
+  for (const { host } of [first, second]) host.close();
+});
+
+test("sign-in code requests answer alike for invited and unknown addresses, and mail failures stay on the server", async (t) => {
+  const { host, id } = await pair("Uniform");
+  const invited = "uniform@example.test", unknown = "unknown@example.test";
+  update(d => { d.grants.push({ id: "uniform", email: invited, deviceId: id, access: "view", expiresAt: null, inviteUntil: Date.now() + 60_000, accepted: true }); });
+  const ask = (email: string) => api("/api/member/code", "POST", { email }, "");
+  const shape = async (response: Response) => {
+    const body = await response.json() as Record<string, string>;
+    return [response.status, response.headers.get("content-type"), Object.keys(body), body.id?.length];
+  };
+  try {
+    // The reply never waits for mail: a delivery that hangs holds nothing up.
+    let finish = () => {};
+    mailer = mail => new Promise<void>(resolve => { finish = () => { inbox.set(mail.to.address, mail.text); resolve(); }; });
+    inbox.delete(invited);
+    const [a, b] = await Promise.all([ask(invited), ask(unknown)]);
+    assert.deepEqual(await shape(a), await shape(b));
+    assert.equal(inbox.has(invited), false, "answered before the mail went out");
+    finish();
+    assert.match(inbox.get(invited)!, /\d{8}/);
+    assert.equal(inbox.has(unknown), false);
+
+    // A failed delivery gets the same answer and is logged by its error code only.
+    const errors = t.mock.method(console, "error", () => {});
+    mailer = async () => { throw Object.assign(new Error(`Invalid login for ${invited} at smtp://user:hunter2@mail.example.test`), { code: "EAUTH" }); };
+    offset += 60_001;
+    const failed = await ask(invited);
+    const [failedShape, unknownShape] = [await shape(failed.clone()), await shape(await ask(unknown))];
+    assert.deepEqual(failedShape, unknownShape);
+    await waitFor(() => errors.mock.callCount() > 0);
+    const logged = JSON.stringify(errors.mock.calls.map(call => call.arguments));
+    assert.match(logged, /EAUTH/);
+    for (const secret of [invited, "hunter2", "smtp://"]) assert.ok(!logged.includes(secret), "no address or server URL in the log");
+    // The unsent code is gone, and the person can ask again at once.
+    const { id: challenge } = await failed.json() as { id: string };
+    assert.equal((await api("/api/member/sign-in", "POST", { id: challenge, code: "00000000" }, "")).status, 403);
+    mailer = deliverToInbox;
+    assert.ok((await requestCode(invited)).code);
+
+    // Without mail, every address gets the same 503.
+    const smtp = process.env.REMOTE_SMTP_URL;
+    delete process.env.REMOTE_SMTP_URL;
+    try {
+      const [x, y] = await Promise.all([ask(invited), ask(unknown)]);
+      assert.equal(x.status, 503);
+      assert.deepEqual([x.status, await x.json()], [y.status, await y.json()]);
+    } finally {
+      process.env.REMOTE_SMTP_URL = smtp;
+    }
+  } finally {
+    mailer = deliverToInbox;
+    update(d => { d.grants = d.grants.filter(g => g.id !== "uniform"); });
+    host.terminate();
+    await api("/api/devices/" + id, "DELETE");
+  }
+});
+
+test("only the owner can read or start the update check", async (t) => {
+  const realFetch = globalThis.fetch;
+  const github = t.mock.method(globalThis, "fetch", (input: string | URL | Request, init?: RequestInit) =>
+    String(input).startsWith("https://api.github.com/") ? Promise.resolve(Response.json([])) : realFetch(input, init));
+  const toGitHub = () => github.mock.calls.filter(call => String(call.arguments[0]).startsWith("https://api.github.com/")).length;
+  const { host, id } = await pair("Updates");
+  const email = "updates@example.test";
+  update(d => { d.grants.push({ id: "updates", email, deviceId: id, access: "full", expiresAt: null, inviteUntil: Date.now() + 60_000, accepted: true }); });
+  try {
+    const signed = await member(email);
+    assert.equal((await api("/api/update", "GET", undefined, signed)).status, 404);
+    assert.equal((await api("/api/update/check", "POST", {}, signed)).status, 404);
+    assert.equal(toGitHub(), 0, "a member never makes the dashboard ask GitHub");
+    const owned = await api("/api/update");
+    assert.equal(owned.status, 200);
+    assert.ok(Array.isArray((await owned.json() as { releases: unknown[] }).releases));
+    assert.equal((await api("/api/update/check", "POST", {})).status, 200);
+    assert.ok(toGitHub() >= 1);
+  } finally {
+    update(d => { d.grants = d.grants.filter(g => g.id !== "updates"); });
+    host.terminate();
+    await api("/api/devices/" + id, "DELETE");
+  }
 });
