@@ -138,3 +138,31 @@ test("SSO binds a verified email once and isolates credentials by issuer and cli
   assert.match((await signIn({}))!, /^\/sign-in/);
   assert.equal(Object.keys(load().sessions).length, count);
 });
+
+test("sign-ins, refused attempts and sign-outs are logged with the address, after the session is saved", async () => {
+  type Event = { user: string; tag: string; text: string; ip: string };
+  const events = async () => ((await (await request("/api/dashboard")).json()) as { events: Event[] }).events;
+  const tried = "someone@example.test";
+  assert.equal((await request("/api/auth/login/password", "POST", { email: tried, password: "not it" }, "")).status, 401);
+  assert.equal((await request("/api/auth/login/password", "POST", { email, password: "wrong " + password }, "")).status, 401);
+  const lock = authFile + ".lock";
+  writeFileSync(lock, "");
+  try {
+    assert.equal((await request("/api/auth/login/password", "POST", { email, password }, "")).status, 503);
+  } finally {
+    rmSync(lock);
+  }
+  const signIn = await request("/api/auth/login/password", "POST", { email, password }, "");
+  assert.equal(signIn.status, 200);
+  assert.equal((await request("/api/auth/logout", "POST", {}, firstCookie(signIn))).status, 204);
+  const log = await events();
+  const signIns = log.filter(e => e.text === "Owner signed in");
+  // Setup and one successful password sign-in. The attempt that couldn't be saved isn't one.
+  assert.equal(signIns.length, 2);
+  const failed = log.filter(e => e.text === "Password sign-in failed");
+  assert.deepEqual(failed.map(e => e.user).sort(), [email, tried].sort());
+  assert.ok(log.some(e => e.text === "Signed out" && e.user === "Owner"));
+  for (const e of [...signIns, ...failed]) assert.match(e.ip, /127\.0\.0\.1/);
+  assert.ok(!JSON.stringify(log).includes(password), "no password reaches the log");
+  assert.ok(log.every(e => e.tag === "Sign-in"));
+});

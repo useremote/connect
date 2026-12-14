@@ -1,0 +1,289 @@
+// Keep historical data out of the authentication file, which is read for live authorization.
+// Never accept request bodies, URLs, headers, codes or authentication tokens as log fields.
+import { DatabaseSync } from "node:sqlite";
+import { closeSync, fstatSync, mkdirSync, openSync } from "node:fs";
+import { isIPv6 } from "node:net";
+import { dirname } from "node:path";
+import { randomUUID } from "node:crypto";
+import type { IncomingMessage } from "node:http";
+import { config } from "./config.ts";
+
+/** The peer address. Behind a reverse proxy set REMOTE_TRUST_PROXY=1 to use the last X-Forwarded-For hop. */
+export function clientAddress(req: IncomingMessage) {
+  const forwarded = req.headers["x-forwarded-for"];
+  if (process.env.REMOTE_TRUST_PROXY === "1" && typeof forwarded === "string") {
+    const last = forwarded.split(",").at(-1)?.trim();
+    if (last) return last;
+  }
+  return req.socket.remoteAddress ?? "unknown";
+}
+
+/** A short browser and system name from a User-Agent, such as "Edge on Windows". Empty when unrecognized. */
+export function clientName(userAgent: unknown) {
+  if (typeof userAgent !== "string" || userAgent.length > 1024) return "";
+  const browser = [["Edg/", "Edge"], ["EdgiOS/", "Edge"], ["OPR/", "Opera"], ["Firefox/", "Firefox"], ["FxiOS/", "Firefox"], ["CriOS/", "Chrome"],
+    ["Chrome/", "Chrome"], ["Version/", "Safari"]].find(([token]) => userAgent.includes(token!))?.[1];
+  const system = [[/Windows/, "Windows"], [/iPhone|iPad|iPod/, "iOS"], [/Android/, "Android"], [/CrOS/, "ChromeOS"],
+    [/Macintosh|Mac OS X/, "macOS"], [/Linux/, "Linux"]].find(([pattern]) => (pattern as RegExp).test(userAgent))?.[1] as string | undefined;
+  return browser && system ? `${browser} on ${system}` : browser ?? system ?? "";
+}
+
+type Category = "Session" | "Device" | "Pairing" | "Sign-in" | "Settings" | "Invite" | "User";
+const path = config.authFile + ".activity.sqlite";
+
+/** Every text failedSignIn records, for journals written before refused sign-ins were marked. */
+const FAILURE_TEXTS = ["Passkey sign-in failed", "Password sign-in failed", "Authenticator code refused", "Member sign-in code refused"];
+
+function setup(db: DatabaseSync) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS activity (
+      id TEXT PRIMARY KEY, owner TEXT, time TEXT, user TEXT, tag TEXT, text TEXT, target TEXT, ip TEXT, deviceId TEXT,
+      failure INTEGER NOT NULL DEFAULT 0, network TEXT
+    );
+    CREATE TABLE IF NOT EXISTS streams (
+      id TEXT PRIMARY KEY, owner TEXT, userId TEXT, user TEXT, device TEXT, started INTEGER, ended INTEGER, result TEXT, client TEXT
+    );
+  `);
+  const has = (table: string, column: string) => !!db.prepare(`SELECT 1 FROM pragma_table_info('${table}') WHERE name=?`).get(column);
+  // Adds a column and fills it in, in one transaction that another dashboard process starting at once waits for.
+  const migrate = (table: string, column: string, work: () => void) => {
+    if (has(table, column)) return;
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      if (!has(table, column)) work();
+      db.exec("COMMIT");
+    } catch (e) {
+      db.exec("ROLLBACK");
+      throw e;
+    }
+  };
+  // Journals from before the client column.
+  if (!has("streams", "client")) db.exec("ALTER TABLE streams ADD COLUMN client TEXT");
+  // Journals from before refused sign-ins were kept apart: add the mark and set it on the ones already recorded.
+  migrate("activity", "failure", () => {
+    db.exec("ALTER TABLE activity ADD COLUMN failure INTEGER NOT NULL DEFAULT 0");
+    db.prepare(`UPDATE activity SET failure=1 WHERE tag='Sign-in' AND text IN (${FAILURE_TEXTS.map(() => "?").join(",")})`).run(...FAILURE_TEXTS);
+  });
+  // Journals from before refused sign-ins were grouped by network: add the network of the ones already recorded.
+  migrate("activity", "network", () => {
+    db.exec("ALTER TABLE activity ADD COLUMN network TEXT");
+    const set = db.prepare("UPDATE activity SET network=? WHERE rowid=?");
+    for (const row of db.prepare("SELECT rowid AS row, ip FROM activity WHERE failure=1").all()) set.run(failureNetwork(String(row.ip ?? "")), row.row);
+  });
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS owner_activity ON activity(owner, time);
+    CREATE INDEX IF NOT EXISTS owner_streams ON streams(owner, started);
+    CREATE INDEX IF NOT EXISTS device_activity ON activity(owner, deviceId, time);
+    CREATE INDEX IF NOT EXISTS failure_activity ON activity(owner, failure, time);
+    CREATE INDEX IF NOT EXISTS failure_network ON activity(failure, network, time);
+  `);
+}
+
+// The schema is set up once for each journal file, not on every call. A file replaced while the server runs
+// (deleted, restored from a backup) has a different identity and is set up again.
+let prepared = "";
+
+// Each call opens its own connection and closes it, so the file is never held open between calls: a backup,
+// a restore or a test's cleanup can replace or delete it. Waits up to 2 seconds for another connection's lock.
+function journal<T>(work: (db: DatabaseSync) => T): T {
+  mkdirSync(dirname(path), { recursive: true });
+  const fd = openSync(path, "a", 0o600);
+  let file: string;
+  try {
+    const stat = fstatSync(fd);
+    file = `${stat.dev}:${stat.ino}:${stat.birthtimeMs}`;
+  } finally { closeSync(fd); }
+  const db = new DatabaseSync(path);
+  try {
+    db.exec("PRAGMA busy_timeout = 2000");
+    if (prepared !== file) {
+      setup(db);
+      prepared = file;
+    }
+    return work(db);
+  } finally { db.close(); }
+}
+
+/**
+ * Limits on refused sign-ins, so guessing cannot fill the journal, bury other events or hide another address's
+ * refused sign-ins. Tests lower them.
+ * - perClient: recorded per client address in each window. An IPv6 /64 counts as one address.
+ * - perNetwork: recorded per IPv6 /48 in each window, across all its /64s. An IPv4 address is its own network.
+ *   Past either limit, further attempts are counted in one row per address or network and window, whose text
+ *   says how many were not recorded one by one.
+ * - clients: addresses and networks tracked at once. Past it, new ones share one allowance and one such count.
+ * - keepMs, keepRows: refused sign-ins older than keepMs are deleted. Past keepRows, the networks with the most
+ *   rows lose their oldest first, so one network cannot push out another's. Nothing else in the journal is pruned.
+ * - shown: refused sign-ins in the owner's event list, listed apart from the 500 other events and chosen the same
+ *   way: the newest of each network, then the next newest of each, and so on.
+ */
+export const failureLimits = { perClient: 10, perNetwork: 20, windowMs: 10 * 60_000, clients: 1000, keepMs: 30 * 86400_000, keepRows: 5000, shown: 100 };
+const PRUNE_EVERY_MS = 3600_000;
+// Counts of attempts not recorded are written when they start, then at most once a second and whenever the owner
+// reads the list, so a flood costs few writes.
+const COUNT_EVERY_MS = 1000;
+let pruned = 0;
+
+// Refused sign-ins in turn: the newest of every network, then the next newest of every network, and so on.
+const IN_TURN = "ROW_NUMBER() OVER (PARTITION BY network ORDER BY time DESC, rowid DESC)";
+
+function prune(db: DatabaseSync, now: number) {
+  pruned = now;
+  db.prepare("DELETE FROM activity WHERE failure=1 AND time < ?").run(new Date(now - failureLimits.keepMs).toISOString());
+  const { rows } = db.prepare("SELECT COUNT(*) AS rows FROM activity WHERE failure=1").get() as { rows: number };
+  if (rows > failureLimits.keepRows) db.prepare(`DELETE FROM activity WHERE rowid IN (SELECT row FROM (
+      SELECT rowid AS row, time, ${IN_TURN} AS turn FROM activity WHERE failure=1)
+    ORDER BY turn, time DESC, row DESC LIMIT -1 OFFSET ?)`).run(failureLimits.keepRows);
+}
+
+/** Inserts an event. A refused sign-in is given with the network it is kept and listed by. */
+function record(owner: string, user: string, tag: Category, text: string, target: string, deviceId: string, ip: string, network?: string) {
+  journal(db => {
+    const now = Date.now();
+    db.prepare("INSERT INTO activity (id,owner,time,user,tag,text,target,ip,deviceId,failure,network) VALUES (?,?,?,?,?,?,?,?,?,?,?)")
+      .run(randomUUID(), owner, new Date(now).toISOString(), user, tag, text, target, ip, deviceId, network === undefined ? 0 : 1, network ?? null);
+    if (network !== undefined || now - pruned >= PRUNE_EVERY_MS) prune(db, now);
+  });
+}
+
+// A logging failure must never prevent revocation or disconnect. Call it after the change it records is saved.
+export function activity(owner: string, user: string, tag: Category, text: string, target = "", deviceId = "", ip = "") {
+  try {
+    record(owner, user, tag, text, target, deviceId, ip);
+  } catch { console.error("Unable to record Remote activity."); }
+}
+
+/** An IPv4 address, also one mapped into IPv6, or the network of the first `groups` groups of an IPv6 address. */
+function prefix(ip: string, groups: number) {
+  const mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i.exec(ip);
+  if (mapped) return mapped[1]!;
+  if (!isIPv6(ip)) return ip || "unknown";
+  const [head = "", tail] = ip.split("%")[0]!.toLowerCase().split("::");
+  const left = head ? head.split(":") : [];
+  const right = tail ? tail.split(":") : [];
+  const all = tail === undefined ? left : [...left, ...Array<string>(Math.max(0, 8 - left.length - right.length)).fill("0"), ...right];
+  const kept = all.slice(0, groups).map(g => (parseInt(g, 16) || 0).toString(16));
+  // The short form, such as 2001:db8::/48.
+  return new URL(`http://[${[...kept, ...Array<string>(8 - groups).fill("0")].join(":")}]`).hostname.slice(1, -1) + "/" + groups * 16;
+}
+
+/** The address refused sign-ins are counted against: an IPv4 address, or the /64 network of an IPv6 address. */
+export const failureClient = (ip: string) => prefix(ip, 4);
+/** The network refused sign-ins are also capped, kept and listed by: an IPv4 address, or the /48 of an IPv6 address. */
+export const failureNetwork = (ip: string) => prefix(ip, 3);
+
+/** Attempts past a limit in one window, kept as one row whose count goes up as more arrive. */
+type Count = { id: string; owner: string; user: string; ip: string; network: string; from: string; count: number; time: number; written: boolean };
+type Allowance = { until: number; count: number; over?: Count };
+const allowances = new Map<string, Allowance>();
+let shared: Allowance = { until: 0, count: 0 };
+// Counts changed since the last write. A new count is written at once, so these belong to allowances that
+// existed then: never more than failureLimits.clients + 1.
+const unwritten = new Set<Count>();
+let countsWritten = 0;
+
+/** The allowance of an address or network in this window, or undefined while too many are tracked. */
+function allowance(key: string, now: number) {
+  const found = allowances.get(key);
+  if (found && found.until > now) return found;
+  allowances.delete(key);
+  if (allowances.size >= failureLimits.clients) for (const [k, item] of allowances) if (item.until <= now) allowances.delete(k);
+  if (allowances.size >= failureLimits.clients) return undefined;
+  const fresh = { until: now + failureLimits.windowMs, count: 0 };
+  allowances.set(key, fresh);
+  return fresh;
+}
+
+function writeCounts(db: DatabaseSync) {
+  const insert = db.prepare(`INSERT INTO activity (id,owner,time,user,tag,text,target,ip,deviceId,failure,network)
+    VALUES (?,?,?,?,'Sign-in',?,'',?,'',1,?) ON CONFLICT(id) DO UPDATE SET time=excluded.time, user=excluded.user, text=excluded.text`);
+  let added = false;
+  for (const c of unwritten) {
+    const n = `${c.count} further refused sign-in${c.count === 1 ? "" : "s"}`;
+    insert.run(c.id, c.owner, new Date(c.time).toISOString(), c.user, c.from ? `${n} from ${c.from} not recorded` : `Too many addresses: ${n} from new addresses not recorded`, c.ip, c.network);
+    added ||= !c.written;
+    c.written = true;
+  }
+  unwritten.clear();
+  if (added) prune(db, Date.now());
+}
+
+/** Counts an attempt past a limit. `from` is empty for addresses past the tracking limit. */
+function over(a: Allowance, now: number, count: Pick<Count, "owner" | "user" | "ip" | "network" | "from">) {
+  const c = a.over ??= { id: randomUUID(), ...count, count: 0, time: now, written: false };
+  c.count++;
+  c.time = now;
+  if (c.user !== count.user) c.user = "Several accounts";
+  unwritten.add(c);
+  if (c.written && now >= countsWritten && now - countsWritten < COUNT_EVERY_MS) return;
+  countsWritten = now;
+  journal(writeCounts);
+}
+
+/** Records a refused sign-in. `who` is the account identifier that was tried, never a password, code or token. Never throws. */
+export function failedSignIn(owner: string, who: string, text: string, ip = "") {
+  try {
+    const now = Date.now();
+    const user = who.slice(0, 254) || "Unknown";
+    const client = failureClient(ip), network = failureNetwork(ip);
+    // An IPv6 /48 is checked first and as a whole. Once its allowance is used up its /64s are not looked at,
+    // so rotating through them adds no rows and does not fill the table of addresses.
+    const checks: [key: string, limit: number, from: string][] = client === network ? [[client, failureLimits.perClient, "this address"]]
+      : [[network, failureLimits.perNetwork, "this network"], [client, failureLimits.perClient, "this address"]];
+    const used: Allowance[] = [];
+    for (const [key, limit, from] of checks) {
+      const own = allowance(key, now);
+      if (!own && shared.until <= now) shared = { until: now + failureLimits.windowMs, count: 0 };
+      const a = own ?? shared;
+      if (used.includes(a)) continue;
+      if (a.count >= (own ? limit : failureLimits.perClient)) {
+        return over(a, now, own ? { owner, user, ip: key, network, from } : { owner, user, ip: "", network: "", from: "" });
+      }
+      used.push(a);
+    }
+    for (const a of used) a.count++;
+    record(owner, user, "Sign-in", text, "", "", ip, network);
+  } catch { console.error("Unable to record Remote activity."); }
+}
+
+export function beginStream(owner: string, id: string, userId: string, user: string, device: string, started: number, client = "") {
+  journal(db => db.prepare("INSERT INTO streams (id,owner,userId,user,device,started,client) VALUES (?,?,?,?,?,?,?)").run(id, owner, userId, user, device, started, client));
+}
+
+export function finishStream(id: string, reason: string) {
+  try {
+    journal(db => db.prepare("UPDATE streams SET ended=?, result=? WHERE id=? AND ended IS NULL").run(Date.now(), reason, id));
+  } catch { console.error("Unable to record stream end."); }
+}
+
+export function recoverStreams() {
+  journal(db => db.prepare("UPDATE streams SET ended=?, result='Dashboard restarted (end estimated)' WHERE ended IS NULL").run(Date.now()));
+}
+
+export function records(owner: string, member?: string) {
+  return journal(db => {
+    // The owner reads exact counts of attempts that were not recorded.
+    if (unwritten.size) writeCounts(db);
+    const rows = db.prepare(`SELECT id,user,device,started,ended,result,client FROM streams WHERE owner=? AND ended IS NOT NULL
+      AND (? IS NULL OR userId=?) ORDER BY started DESC LIMIT 500`).all(owner, member ?? null, member ?? null);
+    const history = rows.map(row => {
+      const seconds = Math.max(0, Math.floor((Number(row.ended) - Number(row.started)) / 1000));
+      return { ...row, client: row.client ?? "", started: new Date(Number(row.started)).toISOString(), ended: new Date(Number(row.ended)).toISOString(),
+        duration: Math.floor(seconds / 3600) + "h " + Math.floor(seconds / 60) % 60 + "m " + seconds % 60 + "s" };
+    });
+    // Refused sign-ins are listed apart, so a flood of them cannot push other events out of the list, and in
+    // turn by network, so one network's flood cannot push out another's.
+    const events = member ? [] : [
+      ...db.prepare("SELECT id,time,user,tag,text,target,ip,deviceId FROM activity WHERE owner=? AND failure=0 ORDER BY time DESC, rowid DESC LIMIT 500").all(owner),
+      ...db.prepare(`SELECT id,time,user,tag,text,target,ip,deviceId FROM (
+          SELECT id,time,user,tag,text,target,ip,deviceId, rowid AS row, ${IN_TURN} AS turn FROM activity WHERE owner=? AND failure=1)
+        ORDER BY turn, time DESC, row DESC LIMIT ?`).all(owner, failureLimits.shown),
+    ].sort((a, b) => String(b.time).localeCompare(String(a.time)));
+    const seen = db.prepare("SELECT deviceId, MAX(time) AS time FROM activity WHERE owner=? AND tag='Device' AND text IN ('Connected','Disconnected') GROUP BY deviceId").all(owner);
+    // The most recent sign-in of each person: the owner by event, members by email.
+    const signIns = db.prepare(`SELECT CASE WHEN text='Owner signed in' THEN '' ELSE user END AS who, MAX(time) AS time FROM activity
+      WHERE owner=? AND tag='Sign-in' AND text IN ('Owner signed in','Member signed in') GROUP BY who`).all(owner);
+    return { history, events, lastSeen: new Map(seen.map(row => [row.deviceId, row.time])),
+      lastSignIn: new Map(signIns.map(row => [String(row.who), String(row.time)])) };
+  });
+}

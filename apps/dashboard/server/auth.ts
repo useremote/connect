@@ -40,6 +40,7 @@ import { clearPending, peekPending, startPending, takePending, type Pending } fr
 import { checkNewPassword, DUMMY_HASH, hashPassword, verifyPassword } from "./password.ts";
 import { accountLabel, groupSecret, newSecret, qrDataUrl, verifyCode } from "./totp.ts";
 import { discover, redirectUri, start as startSso } from "./oidc.ts";
+import { clientAddress, failedSignIn } from "./activity.ts";
 import { changeCredentials, createSession, requireRevision, endOtherSessions, endSession, load, identity, sessionIsValid, update, type AuthData, type Owner, type StoredPasskey } from "./store.ts";
 
 // ---------- helpers ----------
@@ -86,8 +87,8 @@ function settings(d: AuthData) {
   };
 }
 
-function signedIn(res: ServerResponse, owner: Owner, revision: string, finish?: (data: AuthData) => void) {
-  const token = createSession(revision, finish);
+function signedIn(req: IncomingMessage, res: ServerResponse, owner: Owner, revision: string, finish?: (data: AuthData) => void) {
+  const token = createSession(revision, finish, clientAddress(req));
   send(res, 200, { me: me(owner) }, [cookie(config.sessionCookie, token, config.sessionMs / 1000), clearPending]);
 }
 
@@ -180,7 +181,11 @@ export const publicRoutes: Routes = {
     const p = takePending(req, "login");
     const { owner, passkeys } = load();
     const passkey = passkeys.find((x) => x.id === response.id);
-    if (!owner || !passkey) throw new HttpError(401, "That passkey isn't registered with Remote.");
+    const refuse = (message: string) => {
+      if (owner) failedSignIn(owner.id, "Passkey", "Passkey sign-in failed", clientAddress(req));
+      return new HttpError(401, message);
+    };
+    if (!owner || !passkey) throw refuse("That passkey isn't registered with Remote.");
     let result;
     try {
       result = await verifyAuthenticationResponse({
@@ -192,10 +197,10 @@ export const publicRoutes: Routes = {
         credential: { id: passkey.id, publicKey: Buffer.from(passkey.publicKey, "base64url"), counter: passkey.counter, transports: passkey.transports },
       });
     } catch {
-      throw new HttpError(401, "Remote couldn't verify that passkey.");
+      throw refuse("Remote couldn't verify that passkey.");
     }
-    if (!result.verified) throw new HttpError(401, "Remote couldn't verify that passkey.");
-    signedIn(res, owner, p.revision, (d) => {
+    if (!result.verified) throw refuse("Remote couldn't verify that passkey.");
+    signedIn(req, res, owner, p.revision, (d) => {
       const current = d.passkeys.find((key) => key.id === passkey.id);
       if (!current || current.counter !== passkey.counter) throw new HttpError(409, "Passkey changed. Sign in again.");
       current.counter = result.authenticationInfo.newCounter;
@@ -213,13 +218,15 @@ export const publicRoutes: Routes = {
     const ok = (await verifyPassword(given, password && emailMatches ? password.hash : DUMMY_HASH)) && !!password && emailMatches;
     if (!ok) {
       failures.push(Date.now());
+      // Only the email that was tried is kept, never the password.
+      if (owner) failedSignIn(owner.id, email, "Password sign-in failed", clientAddress(req));
       throw new HttpError(401, password ? "That email and password don't match." : "Password sign-in isn't set up. Sign in with a passkey, then set a password in Account > Authentication.");
     }
     if (totp) {
       requireRevision(load(), revision);
       return send(res, 200, { needsCode: true }, [startPending({ kind: "code", revision })]);
     }
-    signedIn(res, owner!, revision);
+    signedIn(req, res, owner!, revision);
   },
 
   "POST /api/auth/login/code": async (req, res) => {
@@ -228,9 +235,12 @@ export const publicRoutes: Routes = {
     const { owner, totp } = load();
     if (!owner || !totp) throw new HttpError(409, "The authenticator app was turned off. Sign in again.");
     const used = verifyCode(totp.secret, code, totp.lastStep);
-    if (used === null) step.fail("That code isn't right. Check your authenticator app and try again.");
+    if (used === null) {
+      failedSignIn(owner.id, owner.email || owner.name, "Authenticator code refused", clientAddress(req));
+      step.fail("That code isn't right. Check your authenticator app and try again.");
+    }
     step.done();
-    signedIn(res, owner, step.p.revision, (d) => {
+    signedIn(req, res, owner, step.p.revision, (d) => {
       if (!d.totp || d.totp.lastStep !== totp.lastStep) throw new HttpError(409, "Sign in again.");
       d.totp.lastStep = used!;
     });
@@ -260,7 +270,7 @@ export const publicRoutes: Routes = {
       d.sessions = {};
       return d;
     });
-    signedIn(res, account.owner!, account.revision);
+    signedIn(req, res, account.owner!, account.revision);
   },
 
   "POST /api/auth/setup/password": async (req, res) => {
@@ -276,11 +286,11 @@ export const publicRoutes: Routes = {
       d.sessions = {};
       return d;
     });
-    signedIn(res, account.owner!, account.revision);
+    signedIn(req, res, account.owner!, account.revision);
   },
 
   "POST /api/auth/logout": async (req, res) => {
-    endSession(cookies(req)[config.sessionCookie]);
+    endSession(cookies(req)[config.sessionCookie], clientAddress(req));
     send(res, 204, undefined, [cookie(config.sessionCookie, "", 0)]);
   },
 };

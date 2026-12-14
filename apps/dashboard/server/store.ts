@@ -1,3 +1,4 @@
+import { activity } from "./activity.ts";
 // The owner, their sign-in methods and active sessions, in one JSON file (mode 600).
 // Passwords are stored as scrypt hashes and session tokens as SHA-256 hashes. The authenticator
 // secret and the single sign-on client secret are stored as they are, so keep the file private.
@@ -58,6 +59,8 @@ export interface Grant {
   inviteUntil: number;
   digest?: string;
   accepted?: boolean;
+  pendingApproval?: boolean;
+  hours?: number;
 }
 
 export interface AuthData {
@@ -146,16 +149,18 @@ export function changeCredentials<T>(revision: string, change: (data: AuthData) 
   });
 }
 
-/** Validate the sign-in and record its session in the same write. */
-export function createSession(revision: string, finish?: (data: AuthData) => void): string {
+/** Validate the sign-in and record its session in the same write. The sign-in is logged once saved. */
+export function createSession(revision: string, finish?: (data: AuthData) => void, ip = ""): string {
   const token = newToken();
   const now = Date.now();
-  update((d) => {
+  const owner = update((d) => {
     requireRevision(d, revision);
     finish?.(d);
     if (!d.owner) throw new HttpError(401, "Sign in again.");
     d.sessions[hashToken(token)] = { createdAt: now, expiresAt: now + config.sessionMs };
+    return d.owner;
   });
+  activity(owner.id, owner.name, "Sign-in", "Owner signed in", "", "", ip);
   return token;
 }
 
@@ -173,12 +178,15 @@ export function active(g: Grant) {
   return (g.expiresAt === null || g.expiresAt > Date.now()) && (g.accepted || g.inviteUntil > Date.now());
 }
 
-export function memberSession(email: string) {
+export function memberSession(email: string, claim?: (d: AuthData) => void, ip = "") {
   const token = newToken();
-  update(d => {
+  const owner = update(d => {
+    claim?.(d);
     if (!d.owner || !d.grants.some(g => g.email === email && active(g))) throw new HttpError(403, "No current invitation.");
     d.sessions[hashToken(token)] = { member: email, createdAt: Date.now(), expiresAt: Date.now() + config.sessionMs };
+    return d.owner;
   });
+  activity(owner.id, email, "Sign-in", "Member signed in", "", "", ip);
   return token;
 }
 
@@ -188,11 +196,14 @@ export function sessionIsValid(token: string | undefined, data = load()): boolea
   return !!s && s.member === undefined && s.expiresAt > Date.now();
 }
 
-export function endSession(token: string | undefined) {
+export function endSession(token: string | undefined, ip = "") {
   if (!token) return;
-  update((d) => {
+  const ended = update((d) => {
+    const person = identity(token, d);
     delete d.sessions[hashToken(token)];
+    return person && d.owner ? { owner: d.owner.id, name: person.name } : null;
   });
+  if (ended) activity(ended.owner, ended.name, "Sign-in", "Signed out", "", "", ip);
 }
 
 /** Sign out every other browser, keeping this one. */

@@ -1,3 +1,4 @@
+import { activity, clientAddress } from "./activity.ts";
 // Remote's HTTP server: the sign-in API (auth.ts, oidc.ts) and the built dashboard, on one origin.
 // Every /api request outside auth.ts's public routes needs a valid Remote session, so passing
 // Cloudflare Access alone unlocks nothing.
@@ -26,6 +27,8 @@ function findRoute(routes: Routes, method: string, path: string) {
   return null;
 }
 
+// What invited members may call. The update check is the owner's: members would only learn the server's version
+// and errors from it, and could force checks against GitHub's rate limit.
 const common: Routes = { ...acceptRoutes, ...Object.fromEntries(Object.entries(deviceRoutes).filter(([key]) => memberDevices.has(key))) };
 const protectedRoutes: Routes = { ...authRoutes, ...updateRoutes, ...deviceRoutes, ...inviteRoutes, ...acceptRoutes };
 
@@ -39,7 +42,15 @@ async function api(req: IncomingMessage, res: ServerResponse, path: string, url:
   if (!identity(token, data)) throw new HttpError(401, "Sign in to Remote first.");
   const route = findRoute(sessionIsValid(token, data) ? protectedRoutes : common, method, path);
   if (!route) throw new HttpError(404, "Not found.");
-  return route.handler(req, res, route.params, url);
+  await route.handler(req, res, route.params, url);
+  // The handler has saved its change by now: record it with the address it came from.
+  if (method !== "GET" && res.statusCode < 300 && data.owner && sessionIsValid(token, data)) {
+    const ip = clientAddress(req);
+    if (path === "/api/profile") activity(data.owner.id, data.owner.name, "User", "Profile updated", "", "", ip);
+    if (path === "/api/settings") activity(data.owner.id, data.owner.name, "Settings", "Global settings updated", "", "", ip);
+    if (/^\/api\/(passkeys|password|totp|sso)(\/|$)/.test(path) && !path.endsWith("/options") && !path.endsWith("/setup"))
+      activity(data.owner.id, data.owner.name, "Sign-in", "Sign-in settings changed", "", "", ip);
+  }
 }
 
 // ---------- static files ----------
