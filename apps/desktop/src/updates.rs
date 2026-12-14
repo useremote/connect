@@ -204,3 +204,73 @@ fn signed_metadata_and_file_integrity() {
     let file = File {name:"setup".into(),size:2,sha256:format!("{:x}",Sha256::digest(b"ok"))};
     assert!(check(&file,b"ok") && !check(&file,b"no"));
 }
+
+/// A manifest and signature made by the release flow itself (.github/release-manifest.mjs: buildManifest, then
+/// signManifest with Node's Ed25519) for the PKCS #8 key whose seed is 32 bytes of 0x11.
+#[test]
+fn node_signed_manifest_verifies_strictly() {
+    use ed25519_dalek::{Signer, SigningKey, Verifier};
+    const KEY: &str = "0EqyMnQrtKs6E2i9RhXk5tAiSrcaAWuvhSCjMsl3hzc=";
+    const SIG: &str = "rJ2MCbHRNeEmeSH3PJhv/2ilWFWNslWaAViSpmQqnbLKuNKa29PSe8XOD27NJaV3rLTG0xvF6xgfj69AOHTJAw==";
+    let bytes = concat!(
+        "{\n",
+        "  \"schema\": 1,\n",
+        "  \"product\": \"remote\",\n",
+        "  \"channel\": \"stable\",\n",
+        "  \"version\": \"1.2.3\",\n",
+        "  \"commit\": \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\n",
+        "  \"engineCommit\": \"cccccccccccccccccccccccccccccccccccccccc\",\n",
+        "  \"protocol\": 1,\n",
+        "  \"files\": [\n",
+        "    {\n",
+        "      \"name\": \"Remote_1.2.3_x64-setup.exe\",\n",
+        "      \"size\": 9,\n",
+        "      \"sha256\": \"9c0d294c05fc1d88d698034609bb81c0c69196327594e4c69d2915c80fd9850c\"\n",
+        "    },\n",
+        "    {\n",
+        "      \"name\": \"ENGINE_COMMIT.txt\",\n",
+        "      \"size\": 41,\n",
+        "      \"sha256\": \"b2c54548ef9312fb099460e8a556a56f4bbd5fa422100b89f8364a8ad07ce996\"\n",
+        "    }\n",
+        "  ]\n",
+        "}\n",
+    ).as_bytes();
+    let accept = |bytes: &[u8], sig: &[u8], key: &str| authenticate(bytes, sig, key, "1.2.3").map(|m| (m.protocol, m.files.len()));
+    assert_eq!(accept(bytes, format!("{SIG}\n").as_bytes(), KEY), Some((1, 2)), "Node's signature file verifies");
+    // Ed25519 is deterministic: the same seed gives the same key and the same signature here.
+    let signing = SigningKey::from_bytes(&[0x11; 32]);
+    let context = |bytes: &[u8]| [b"remote-release-manifest-v1\n".as_slice(), bytes].concat();
+    assert_eq!(STANDARD.encode(signing.verifying_key().as_bytes()), KEY);
+    assert_eq!(STANDARD.encode(signing.sign(&context(bytes)).to_bytes()), SIG);
+    // Any flipped signature bit, or one more signed byte that still parses as the same JSON, is rejected.
+    let raw = STANDARD.decode(SIG).unwrap();
+    for i in [0, 31, 32, 63] {
+        let mut s = raw.clone();
+        s[i] ^= 1;
+        assert_eq!(accept(bytes, STANDARD.encode(&s).as_bytes(), KEY), None, "signature byte {i}");
+    }
+    let spaced = [bytes, b" "].concat();
+    assert!(serde_json::from_slice::<serde_json::Value>(&spaced).is_ok());
+    assert_eq!(accept(&spaced, SIG.as_bytes(), KEY), None, "signed bytes");
+    // The signature covers the context prefix: one over the bare manifest is not accepted.
+    assert_eq!(accept(bytes, STANDARD.encode(signing.sign(bytes).to_bytes()).as_bytes(), KEY), None, "context");
+    // Non-canonical s (s + l, the group order added) is rejected.
+    const L: [u8; 32] = [0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde, 0x14,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10];
+    let mut high = raw.clone();
+    let mut carry = 0u16;
+    for (b, l) in high[32..].iter_mut().zip(L) { let v = *b as u16 + l as u16 + carry; *b = v as u8; carry = v >> 8; }
+    assert_eq!(carry, 0);
+    assert_eq!(accept(bytes, STANDARD.encode(&high).as_bytes(), KEY), None, "non-canonical s");
+    // A small-order (weak) key: the identity point with R = identity and s = 0 passes the lax check for any
+    // message, and the strict check refuses it.
+    let mut weak = [0u8; 32];
+    weak[0] = 1;
+    let forged = [weak, [0; 32]].concat();
+    assert!(VerifyingKey::from_bytes(&weak).unwrap().verify(&context(bytes), &Signature::from_slice(&forged).unwrap()).is_ok());
+    assert_eq!(accept(bytes, STANDARD.encode(&forged).as_bytes(), &STANDARD.encode(weak)), None, "weak key");
+    // Keys that are not 32 bytes, or not a curve point, are rejected.
+    assert_eq!(accept(bytes, SIG.as_bytes(), &STANDARD.encode(&STANDARD.decode(KEY).unwrap()[..31])), None, "short key");
+    let off_curve = (2u8..).map(|y| { let mut k = [0u8; 32]; k[0] = y; k }).find(|k| VerifyingKey::from_bytes(k).is_err()).unwrap();
+    assert_eq!(accept(bytes, SIG.as_bytes(), &STANDARD.encode(off_curve)), None, "off-curve key");
+}
