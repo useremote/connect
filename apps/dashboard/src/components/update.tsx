@@ -1,18 +1,37 @@
 import { Fragment, useEffect, useState } from "react";
 import { Badge } from "@cloudflare/kumo/components/badge";
+import { Banner } from "@cloudflare/kumo/components/banner";
 import { Button, LinkButton } from "@cloudflare/kumo/components/button";
 import { Dialog } from "@cloudflare/kumo/components/dialog";
 import { Tooltip } from "@cloudflare/kumo/components/tooltip";
-import { ArrowCircleUpIcon, DownloadSimpleIcon, WarningCircleIcon } from "@phosphor-icons/react";
+import { ArrowCircleUpIcon, ArrowClockwiseIcon, WarningCircleIcon } from "@phosphor-icons/react";
 import { parseNotes, type Inline } from "@remote/shared/releases";
-import { actions, useStore } from "../lib/store";
-import type { Release } from "../lib/types";
-import { ConfirmDialog } from "./common";
+import { call } from "../lib/remote-backend";
+import { actions, setState, useStore } from "../lib/store";
+import type { Release, ReleaseCheck } from "../lib/types";
 
+const DEPLOY_STEPS = "Deploy the new release tag, then restart the dashboard server.";
 const CHECK_EVERY_MS = 30 * 60 * 1000;
 const dateFormat = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", year: "numeric" });
+const timeFormat = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
 
-/** Asks the server for new releases while someone is signed in. Renders nothing. */
+/** "Today, 2:05 PM" or "Dec 12, 2026, 2:05 PM". */
+function checkedWhen(ms: number | undefined) {
+  if (!ms) return "Not yet";
+  const d = new Date(ms);
+  return d.toDateString() === new Date().toDateString() ? `Today, ${timeFormat.format(d)}` : `${dateFormat.format(d)}, ${timeFormat.format(d)}`;
+}
+
+/** Asks GitHub again now, whether or not automatic checks are on. The server limits how often. */
+async function refreshUpdates() {
+  try {
+    setState({ releases: await call<ReleaseCheck>("POST", "/api/update/check") });
+  } catch (e) {
+    setState((s) => ({ releases: { current: s.releases?.current ?? "", releases: [], checkedAt: Date.now(), error: e instanceof Error ? e.message : String(e) } }));
+  }
+}
+
+/** Asks the server for new releases while the owner is signed in (actions.checkForUpdates skips members). Renders nothing. */
 export function UpdateWatcher() {
   const checkUpdates = useStore((s) => s.server.check_updates);
   useEffect(() => {
@@ -86,59 +105,78 @@ export function ReleaseLog({ releases }: { releases: Release[] }) {
   );
 }
 
-/** Sits beside Settings in the sidebar footer while a newer release exists, or while the check is failing. */
+/**
+ * Always sits beside Settings in the sidebar footer. Its icon says whether a release is out or the check is failing.
+ * The dashboard runs from the owner's deployment and cannot replace itself, so a newer release is shown as
+ * information with the steps to update the deployment, never as an install action.
+ */
 export function UpdateButton() {
   const check = useStore((s) => s.releases);
-  const [logOpen, setLogOpen] = useState(false);
-  const [confirmOpen, setConfirmOpen] = useState(false);
-  const [errorOpen, setErrorOpen] = useState(false);
+  const [open, setOpen] = useState(false);
+  const [checking, setChecking] = useState(false);
   const releases = check?.releases ?? [];
-  const error = releases.length ? "" : (check?.error ?? "");
-  const [shownError, setShownError] = useState(error);
-  useEffect(() => {
-    if (error) setShownError(error);
-  }, [error]);
-  // Keep the last release while the dialogs animate closed, even if a later check clears the list.
+  const error = check?.error ?? "";
+  // Keep the last release while the dialog animates closed, even if a later check clears the list.
   const [shown, setShown] = useState<Release[]>(releases);
   useEffect(() => {
-    if (releases.length) setShown(releases);
+    setShown(releases);
   }, [check]);
   const latest = shown[0];
+  // The server also sets `blocked` to say the dashboard cannot install itself; only a missing key means releases go unverified.
+  const noKey = !!check?.blocked?.includes("signing key");
+
+  const refresh = async () => {
+    setChecking(true);
+    await refreshUpdates();
+    setChecking(false);
+  };
+  const openDialog = () => {
+    setOpen(true);
+    if (!releases.length && !checking) void refresh();
+  };
+
+  const [label, icon] = releases.length
+    ? [`Update available: ${releases[0]!.version}`, <ArrowCircleUpIcon />]
+    : error
+      ? ["Couldn't check for updates", <WarningCircleIcon className="text-kumo-warning" />]
+      : ["Check for updates", <ArrowClockwiseIcon />];
+
   return (
     <>
-      {releases.length > 0 ? (
-        <Tooltip
-          content={`Update to ${releases[0]!.version}`}
-          render={<Button variant="ghost" shape="square" aria-label={`Update available: ${releases[0]!.version}`} icon={<ArrowCircleUpIcon className="text-kumo-brand" />} onClick={() => setLogOpen(true)} />}
-        />
-      ) : (
-        error && (
-          <Tooltip
-            content="Couldn't check for updates"
-            render={<Button variant="ghost" shape="square" aria-label="Couldn't check for updates" icon={<WarningCircleIcon className="text-kumo-warning" />} onClick={() => setErrorOpen(true)} />}
-          />
-        )
-      )}
-      <Dialog.Root open={errorOpen} onOpenChange={setErrorOpen}>
-        <Dialog size="base" className="grid gap-6 p-8">
-          <div className="grid gap-1.5">
-            <Dialog.Title className="text-lg font-semibold">Couldn't check for updates</Dialog.Title>
-            <Dialog.Description className="text-base text-kumo-subtle">{shownError}</Dialog.Description>
-          </div>
-          <div className="flex justify-end gap-2">
-            <Button onClick={() => setErrorOpen(false)}>Close</Button>
-          </div>
-        </Dialog>
-      </Dialog.Root>
-      <Dialog.Root open={logOpen} onOpenChange={setLogOpen}>
+      <Tooltip content={label} render={<Button variant="ghost" shape="square" aria-label={label} icon={icon} onClick={openDialog} />} />
+      <Dialog.Root open={open} onOpenChange={setOpen}>
         <Dialog size="lg" className="grid gap-6 p-8">
-          <div className="grid gap-1.5">
-            <Dialog.Title className="text-lg font-semibold">Update available</Dialog.Title>
-            <Dialog.Description className="text-base text-kumo-subtle">
-              {latest ? `Remote ${latest.version} is out. You're on ${check?.current ?? "an older version"}.` : ""}
-            </Dialog.Description>
+          <div className="flex items-start gap-3">
+            <div className="grid flex-1 gap-1.5">
+              <Dialog.Title className="text-lg font-semibold">{latest ? "New version available" : "Updates"}</Dialog.Title>
+              <Dialog.Description className="text-base text-kumo-subtle">
+                {latest ? `Remote ${latest.version} is out. Your dashboard is on ${check?.current || "an unknown version"}.` : error ? "The last check didn't finish." : check ? "No verified update is available." : "Checking GitHub for releases."}
+              </Dialog.Description>
+            </div>
+            <Tooltip
+              content="Check now"
+              render={<Button variant="ghost" shape="square" aria-label="Check for updates now" icon={<ArrowClockwiseIcon />} loading={checking} onClick={() => void refresh()} />}
+            />
           </div>
-          <ReleaseLog releases={shown} />
+          <dl className="m-0 grid grid-cols-[auto_1fr] gap-x-6 gap-y-1.5 text-base">
+            <dt className="text-kumo-subtle">Installed</dt>
+            <dd className="m-0 text-kumo-default">{check?.current || "Unknown"}</dd>
+            <dt className="text-kumo-subtle">Latest</dt>
+            <dd className="m-0 text-kumo-default">{latest?.version ?? (check && !error && !noKey ? check.current : "Unknown")}</dd>
+            <dt className="text-kumo-subtle">Channel</dt>
+            <dd className="m-0 text-kumo-default">{check?.channel === "stable" || !check?.channel ? "Stable" : check.channel}</dd>
+            <dt className="text-kumo-subtle">Last checked</dt>
+            <dd className="m-0 text-kumo-default">{checking ? "Checking now" : checkedWhen(check?.checkedAt)}</dd>
+          </dl>
+          {error && <Banner variant="error" size="sm" title="Couldn't check for updates" description={error} />}
+          {!error && latest && (
+            <div className="grid gap-1 rounded-lg bg-kumo-recessed px-4 py-3 text-base ring ring-kumo-line">
+              <h3 className="m-0 text-base font-semibold text-kumo-default">Update the deployment</h3>
+              <p className="m-0 text-kumo-subtle">{`${DEPLOY_STEPS} Remote can't install ${latest.version} from this page.`}</p>
+            </div>
+          )}
+          {!error && !latest && noKey && <Banner variant="alert" size="sm" title="Releases can't be verified" description={check?.blocked} />}
+          {shown.length > 0 && <ReleaseLog releases={shown} />}
           <div className="flex flex-wrap items-center gap-2">
             {latest && (
               <LinkButton variant="ghost" href={latest.url} external>
@@ -146,29 +184,10 @@ export function UpdateButton() {
               </LinkButton>
             )}
             <span className="flex-1" />
-            <Button onClick={() => setLogOpen(false)}>Cancel</Button>
-            <Button
-              variant="primary"
-              icon={<DownloadSimpleIcon />}
-              onClick={() => {
-                setLogOpen(false);
-                setConfirmOpen(true);
-              }}
-            >
-              Update
-            </Button>
+            <Button onClick={() => setOpen(false)}>Close</Button>
           </div>
         </Dialog>
       </Dialog.Root>
-      <ConfirmDialog
-        open={confirmOpen}
-        onOpenChange={setConfirmOpen}
-        title={`Update to ${latest?.version ?? "the latest version"}?`}
-        description="The dashboard will reset while Remote updates."
-        confirm="Update"
-        tone="primary"
-        onConfirm={() => latest && void actions.installUpdate(latest.version)}
-      />
     </>
   );
 }

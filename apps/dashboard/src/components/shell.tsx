@@ -161,6 +161,8 @@ function AppSidebar() {
   const devices = useStore((s) => s.devices);
   const pinned = devices.filter((d) => d.pinned);
   const onSettings = path.startsWith("/settings");
+  // The update check is the owner's. The server refuses it for members.
+  const isOwner = useStore((s) => s.me?.role === "Admin");
   return (
     <Sidebar>
       <Sidebar.Header className="h-[58px] border-b border-kumo-line px-4">
@@ -212,7 +214,7 @@ function AppSidebar() {
               />
             }
           />
-          <UpdateButton />
+          {isOwner && <UpdateButton />}
         </div>
       </Sidebar.Footer>
     </Sidebar>
