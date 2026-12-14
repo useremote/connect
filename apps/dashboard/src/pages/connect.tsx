@@ -1,19 +1,24 @@
 import { useEffect, useState } from "react";
 import { Button } from "@cloudflare/kumo/components/button";
 import { Text } from "@cloudflare/kumo/components/text";
-import { HandIcon, SunHorizonIcon, WarningCircleIcon } from "@phosphor-icons/react";
+import { HandIcon, WarningCircleIcon } from "@phosphor-icons/react";
 import { backend, NotConnectedError } from "../lib/backend";
-import type { ConnectPhase } from "../lib/types";
+import type { ConnectPhase, Device } from "../lib/types";
 import { navigate } from "../lib/router";
-import { deviceById, getState, isMine, openDialog, sessionSettingsFor, useStore } from "../lib/store";
+import { deviceById, sessionSettingsFor, useStore } from "../lib/store";
 import { deviceIcon } from "../lib/icons";
+
+export function connectUnavailable(device: Device) {
+  if (device.status === "offline") return "This device is offline.";
+  if (device.health?.enabled === false) return "Start the engine on this computer first.";
+  if (device.status === "connected") return "This device already has an active session.";
+  return undefined;
+}
 
 /** Entry point for every Connect button and palette item. */
 export function startConnect(id: string) {
-  const d = deviceById(id);
-  if (!d) return;
-  const other = getState().sessions.find((s) => s.deviceId === id && !isMine(s));
-  if (other) return openDialog("in-use", { deviceId: id });
+  const device = deviceById(id);
+  if (!device || connectUnavailable(device)) return;
   if (sessionSettingsFor(id).fullscreen_on_start && document.fullscreenEnabled) {
     void document.documentElement.requestFullscreen().catch(() => {});
   }
@@ -24,7 +29,7 @@ const fmt = (s: number) => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "
 
 export function ConnectPage({ id }: { id: string }) {
   const device = useStore((s) => s.devices.find((d) => d.id === id));
-  const [phase, setPhase] = useState<ConnectPhase>(() => (device?.status === "offline" ? "waking" : "connecting"));
+  const [phase, setPhase] = useState<ConnectPhase>("connecting");
   const [error, setError] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
   const [seconds, setSeconds] = useState(0);
@@ -35,8 +40,15 @@ export function ConnectPage({ id }: { id: string }) {
 
   // The backend drives the phases. This page only shows them.
   useEffect(() => {
-    if (!deviceById(id)) return;
+    const current = deviceById(id);
+    if (!current) return;
+    const unavailable = connectUnavailable(current);
+    if (unavailable) {
+      setError(unavailable);
+      return;
+    }
     const ctrl = new AbortController();
+    setPhase("connecting");
     setError(null);
     backend
       .connect(id, setPhase, ctrl.signal)
@@ -67,26 +79,20 @@ export function ConnectPage({ id }: { id: string }) {
   }
 
   const DevIcon = deviceIcon(device.type);
-  const content = {
-    waking: {
-      icon: <SunHorizonIcon size={24} />,
-      title: `Waking ${device.name}`,
-      body: device.wakeRelay ? `Sent a wake signal through ${device.wakeRelay}. Waiting for it to come online.` : "Sent a wake signal. Waiting for it to come online.",
-      timer: `${fmt(seconds)} so far`,
-    },
-    approval: {
+  const unavailable = connectUnavailable(device);
+  const content = phase === "approval"
+    ? {
       icon: <HandIcon size={24} />,
       title: "Waiting for approval",
       body: `Someone at ${device.name} needs to allow this connection.`,
       timer: `${fmt(seconds)} so far`,
-    },
-    connecting: {
+    }
+    : {
       icon: <DevIcon size={24} />,
       title: `Connecting to ${device.name}`,
       body: "Starting an encrypted session…",
       timer: "",
-    },
-  }[phase];
+    };
 
   if (error) {
     return (
@@ -102,7 +108,7 @@ export function ConnectPage({ id }: { id: string }) {
         </div>
         <div className="flex gap-2">
           <Button onClick={() => navigate(`/devices/${device.id}`)}>Back</Button>
-          <Button variant="primary" onClick={() => setAttempt((a) => a + 1)}>
+          <Button variant="primary" disabled={!!unavailable} title={unavailable} onClick={() => setAttempt((a) => a + 1)}>
             Try again
           </Button>
         </div>
@@ -126,7 +132,7 @@ export function ConnectPage({ id }: { id: string }) {
         <span className="h-5 text-base text-kumo-subtle tabular-nums">{content.timer}</span>
       </div>
       <div className="h-1.5 w-60 overflow-hidden rounded-full bg-kumo-fill" aria-hidden>
-        <div className="h-full w-1/3 animate-[indeterminate_1.2s_ease-in-out_infinite] rounded-full bg-kumo-brand" />
+        <div className="h-full w-1/3 rounded-full bg-kumo-brand motion-safe:animate-[indeterminate_1.2s_ease-in-out_infinite]" />
       </div>
       <Button onClick={() => navigate(`/devices/${device.id}`)}>Cancel</Button>
     </Centered>

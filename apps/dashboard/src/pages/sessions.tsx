@@ -28,7 +28,7 @@ export function SessionsPage() {
 
   useEffect(() => {
     if (!highlight) return;
-    rowRef.current?.scrollIntoView({ block: "center", behavior: "smooth" });
+    rowRef.current?.scrollIntoView({ block: "center", behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth" });
     const clear = () => {
       setHighlight(null);
       navigate("/sessions", { replace: true });
@@ -82,7 +82,7 @@ export function SessionsPage() {
                   <Table.Head className="hidden sm:table-cell">User</Table.Head>
                   <Table.Head className="hidden xl:table-cell">Client</Table.Head>
                   <Table.Head className="hidden lg:table-cell">Duration</Table.Head>
-                  <Table.Head className="hidden xl:table-cell">Latency</Table.Head>
+                  <Table.Head className="hidden xl:table-cell">Access</Table.Head>
                   <Table.Head>
                     <span className="sr-only">Actions</span>
                   </Table.Head>
@@ -99,7 +99,7 @@ export function SessionsPage() {
                           <Icon size={16} className="text-kumo-subtle" aria-hidden />
                           <div className="grid">
                             <span className="text-base text-kumo-default">{d?.name}</span>
-                            <span className="hidden text-base text-kumo-subtle sm:inline">{d?.os}</span>
+                            {d?.os && <span className="hidden text-base text-kumo-subtle sm:inline">{d.os}</span>}
                             <span className="text-base text-kumo-subtle sm:hidden">{s.user}</span>
                           </div>
                         </div>
@@ -115,18 +115,18 @@ export function SessionsPage() {
                       </Table.Cell>
                       <Table.Cell className="hidden xl:table-cell">
                         <div className="grid">
-                          <span className="text-base text-kumo-default">{s.client}</span>
-                          <span className="text-base text-kumo-subtle tabular-nums">{s.ip}</span>
+                          {s.client && <span className="text-base text-kumo-default">{s.client}</span>}
+                          {s.ip && <span className="text-base text-kumo-subtle tabular-nums">{s.ip}</span>}
                         </div>
                       </Table.Cell>
                       <Table.Cell className="hidden lg:table-cell">
                         <div className="grid">
                           <span className="text-base text-kumo-default">{s.minutes} min</span>
-                          <span className="text-base text-kumo-subtle">Since {s.since}</span>
+                          <span className="text-base text-kumo-subtle">Since {new Date(s.since).toLocaleString()}</span>
                         </div>
                       </Table.Cell>
                       <Table.Cell className="hidden xl:table-cell">
-                        <span className="text-base text-kumo-subtle tabular-nums">{s.latency} ms</span>
+                        <span className="text-base text-kumo-subtle tabular-nums">{{full: "Full Access", user: "User Access", view: "View Only"}[s.access]}</span>
                       </Table.Cell>
                       <Table.Cell>
                         <div className="flex justify-end">

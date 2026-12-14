@@ -30,7 +30,8 @@ function HistoryTabs({ value }: { value: "sessions" | "events" }) {
 const tagVariant: Record<AuditEvent["tag"], "secondary" | "info" | "warning"> = {
   Invite: "secondary",
   Session: "info",
-  Power: "warning",
+  Device: "secondary",
+  Pairing: "warning",
   "Sign-in": "warning",
   Settings: "secondary",
   User: "secondary",
@@ -77,6 +78,7 @@ function SessionHistory() {
                   <Table.Head>Device</Table.Head>
                   <Table.Head>User</Table.Head>
                   <Table.Head>Started</Table.Head>
+                  <Table.Head>Ended</Table.Head>
                   <Table.Head>Duration</Table.Head>
                   <Table.Head>Client</Table.Head>
                   <Table.Head>Result</Table.Head>
@@ -88,14 +90,15 @@ function SessionHistory() {
                     <Table.Cell>{h.device}</Table.Cell>
                     <Table.Cell>{h.user}</Table.Cell>
                     <Table.Cell>
-                      <span className="text-kumo-subtle">{h.started}</span>
+                      <span className="text-kumo-subtle">{new Date(h.started).toLocaleString()}</span>
                     </Table.Cell>
+                    <Table.Cell>{new Date(h.ended).toLocaleString()}</Table.Cell>
                     <Table.Cell>{h.duration}</Table.Cell>
                     <Table.Cell>
                       <span className="text-kumo-subtle">{h.client}</span>
                     </Table.Cell>
                     <Table.Cell>
-                      <Badge appearance="dot" variant={h.result === "Connected" ? "warning" : "neutral"}>
+                      <Badge appearance="dot" variant="neutral">
                         {h.result}
                       </Badge>
                     </Table.Cell>
@@ -111,7 +114,7 @@ function SessionHistory() {
 }
 
 function exportCsv(rows: AuditEvent[]) {
-  const esc = (v: string) => `"${v.replace(/"/g, '""')}"`;
+  const esc = (v: string) => `"${v.replace(/^(?=\s*[=+@-])/, "'").replace(/"/g, '""')}"`;
   const csv = [["Time", "User", "Event", "Details", "Target", "Source IP"], ...rows.map((e) => [e.time, e.user, e.tag, e.text, e.target, e.ip])]
     .map((r) => r.map(esc).join(","))
     .join("\n");
@@ -141,7 +144,7 @@ function Events() {
             className="w-36 shrink-0 sm:w-40"
             value={kind}
             onValueChange={(v) => setKind(v as string)}
-            items={{ all: "All events", Session: "Sessions", "Sign-in": "Sign-ins", Power: "Power", Invite: "Invites", Settings: "Settings", User: "Users" }}
+            items={{ all: "All events", Session: "Sessions", "Sign-in": "Sign-ins", Device: "Devices", Pairing: "Pairing", Invite: "Invites", Settings: "Settings", User: "Users" }}
           />
           <Button icon={<DownloadSimpleIcon />} onClick={() => exportCsv(rows)}>
             Export CSV
@@ -167,7 +170,7 @@ function Events() {
                 {rows.map((e) => (
                   <Table.Row key={e.id}>
                     <Table.Cell>
-                      <span className="whitespace-nowrap text-kumo-subtle">{e.time}</span>
+                      <span className="whitespace-nowrap text-kumo-subtle">{new Date(e.time).toLocaleString()}</span>
                     </Table.Cell>
                     <Table.Cell>{e.user}</Table.Cell>
                     <Table.Cell>

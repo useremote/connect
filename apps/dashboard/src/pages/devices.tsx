@@ -7,27 +7,28 @@ import type { Device } from "../lib/types";
 import { AppLink, navigate, useLocation } from "../lib/router";
 import { actions, openDialog, useStore } from "../lib/store";
 import { deviceIcon } from "../lib/icons";
-import { Card, CopyButton, PageHeader, PinToggle, SearchInput, StatusBadge } from "../components/common";
+import { Card, CopyButton, DashboardRefreshButton, LocalTimestamp, PageHeader, PinToggle, SearchInput, StatusBadge, statusLabel } from "../components/common";
 import { DeviceMenu } from "../components/dialogs";
 import { AppShell } from "../components/shell";
-import { startConnect } from "./connect";
+import { connectUnavailable, startConnect } from "./connect";
 
 export function ConnectButton({ device }: { device: Device }) {
-  const offline = device.status === "offline";
+  const reason = connectUnavailable(device);
   return (
     <Button
-      variant={offline ? "outline" : "primary"}
+      variant={reason ? "secondary" : "primary"}
       icon={<PowerIcon />}
-      className={offline ? "!text-kumo-brand ring-kumo-brand not-disabled:hover:!text-kumo-brand not-disabled:hover:ring-kumo-brand" : undefined}
+      disabled={!!reason}
+      title={reason}
       onClick={() => startConnect(device.id)}
-      aria-label={`Connect to ${device.name}${offline ? " (wakes it first)" : ""}`}
+      aria-label={`Connect to ${device.name}`}
     >
       Connect
     </Button>
   );
 }
 
-const statusFilter: Record<string, string> = { all: "All statuses", online: "Online", connected: "Connected", offline: "Offline" };
+const statusFilter: Record<string, string> = { all: "All statuses", ...statusLabel };
 
 function setQuery(key: string, value: string) {
   const url = new URL(window.location.href);
@@ -48,16 +49,23 @@ export function DevicesPage() {
   );
   const available = filtered.filter((d) => d.status === "online").length;
   const connected = filtered.filter((d) => d.status === "connected").length;
+  const showAddress = filtered.some((d) => d.address);
+  const showActivity = filtered.some((d) => d.status === "connected" || Number.isFinite(Date.parse(d.lastUsed)));
 
   return (
     <AppShell crumbs={[{ label: "Devices" }]}>
       <PageHeader
         title="Devices"
-        actions={owner && (
-          <Button variant="primary" icon={<PlusIcon />} onClick={() => openDialog("add-device")}>
-            Add device
-          </Button>
-        )}
+        actions={
+          <>
+            <DashboardRefreshButton />
+            {owner && (
+              <Button variant="primary" icon={<PlusIcon />} onClick={() => openDialog("add-device")}>
+                Add device
+              </Button>
+            )}
+          </>
+        }
       />
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-3 text-base text-kumo-subtle">
@@ -104,8 +112,8 @@ export function DevicesPage() {
                   <Table.Head>Name</Table.Head>
                   {/* Phones keep name, status and actions in view. Status moves under the name. */}
                   <Table.Head className="hidden sm:table-cell">Status</Table.Head>
-                  <Table.Head className="hidden lg:table-cell">Address</Table.Head>
-                  <Table.Head className="hidden xl:table-cell">Activity</Table.Head>
+                  {showAddress && <Table.Head className="hidden lg:table-cell">Address</Table.Head>}
+                  {showActivity && <Table.Head className="hidden xl:table-cell">Activity</Table.Head>}
                   <Table.Head>
                     <span className="sr-only">Actions</span>
                   </Table.Head>
@@ -113,7 +121,7 @@ export function DevicesPage() {
               </Table.Header>
               <Table.Body data-motion-list="">
                 {filtered.map((d) => (
-                  <DeviceRow key={d.id} device={d} />
+                  <DeviceRow key={d.id} device={d} showAddress={showAddress} showActivity={showActivity} />
                 ))}
               </Table.Body>
             </Table>
@@ -124,7 +132,7 @@ export function DevicesPage() {
   );
 }
 
-function DeviceRow({ device: d }: { device: Device }) {
+function DeviceRow({ device: d, showAddress, showActivity }: { device: Device; showAddress: boolean; showActivity: boolean }) {
   const Icon = deviceIcon(d.type);
   return (
     <Table.Row>
@@ -138,7 +146,7 @@ function DeviceRow({ device: d }: { device: Device }) {
               </AppLink>
               <PinToggle pinned={d.pinned} name={d.name} onToggle={() => actions.togglePin(d.id)} />
             </div>
-            <span className="hidden text-base text-kumo-subtle sm:inline">{d.os}</span>
+            {d.os && <span className="hidden text-base text-kumo-subtle sm:inline">{d.os}</span>}
             <span className="pt-1 sm:hidden">
               <StatusBadge status={d.status} />
             </span>
@@ -148,22 +156,28 @@ function DeviceRow({ device: d }: { device: Device }) {
       <Table.Cell className="hidden sm:table-cell">
         <StatusBadge status={d.status} />
       </Table.Cell>
-      <Table.Cell className="hidden lg:table-cell">
-        <div className="flex items-center gap-1">
-          <span className="text-base text-kumo-default tabular-nums">{d.address}</span>
-          <CopyButton text={d.address} />
-        </div>
-      </Table.Cell>
-      <Table.Cell className="hidden xl:table-cell">
-        {d.status === "connected" ? (
-          <Button variant="ghost" size="sm" className="-ml-2 text-base font-normal !text-kumo-muted" onClick={() => navigate(`/sessions?highlight=${d.id}`)}>
-            In use
-            <ArrowUpRightIcon size={14} aria-hidden />
-          </Button>
-        ) : (
-          <span className="text-base text-kumo-subtle">Last used {d.lastUsed}</span>
-        )}
-      </Table.Cell>
+      {showAddress && (
+        <Table.Cell className="hidden lg:table-cell">
+          {d.address && (
+            <div className="flex items-center gap-1">
+              <span className="text-base text-kumo-default tabular-nums">{d.address}</span>
+              <CopyButton text={d.address} />
+            </div>
+          )}
+        </Table.Cell>
+      )}
+      {showActivity && (
+        <Table.Cell className="hidden xl:table-cell">
+          {d.status === "connected" ? (
+            <Button variant="ghost" size="sm" className="-ml-2 text-base font-normal !text-kumo-muted" onClick={() => navigate(`/sessions?highlight=${d.id}`)}>
+              In use
+              <ArrowUpRightIcon size={14} aria-hidden />
+            </Button>
+          ) : Number.isFinite(Date.parse(d.lastUsed)) ? (
+            <span className="text-base text-kumo-subtle">Last seen <LocalTimestamp timestamp={d.lastUsed} /></span>
+          ) : null}
+        </Table.Cell>
+      )}
       <Table.Cell>
         <div className="flex items-center justify-end gap-2">
           <ConnectButton device={d} />

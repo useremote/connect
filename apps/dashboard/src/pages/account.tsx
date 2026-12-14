@@ -110,7 +110,7 @@ function PasswordForm({ hasPassword, onDone }: { hasPassword: boolean; onDone: (
       busy={busy}
       onCancel={onDone}
       onSubmit={async () => {
-        if (next !== again) return toasts.add({ title: "The new passwords don't match", timeout: 4000 });
+        if (next !== again) return toasts.add({ title: "The new passwords don't match", timeout: 5000 });
         setBusy(true);
         const ok = await actions.changePassword(hasPassword ? current : "", next);
         setBusy(false);

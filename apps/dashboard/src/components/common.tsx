@@ -1,6 +1,6 @@
 import { Children, Fragment, createContext, useContext, useEffect, useState, type ReactNode } from "react";
 import { Badge } from "@cloudflare/kumo/components/badge";
-import { Button } from "@cloudflare/kumo/components/button";
+import { Button, RefreshButton } from "@cloudflare/kumo/components/button";
 import { Dialog } from "@cloudflare/kumo/components/dialog";
 import { InputGroup } from "@cloudflare/kumo/components/input-group";
 import { LayerCard } from "@cloudflare/kumo/components/layer-card";
@@ -8,12 +8,13 @@ import { Text } from "@cloudflare/kumo/components/text";
 import { Tooltip } from "@cloudflare/kumo/components/tooltip";
 import { CheckIcon, CopyIcon, MagnifyingGlassIcon, StarIcon } from "@phosphor-icons/react";
 import type { DeviceStatus } from "../lib/types";
+import { actions, failed } from "../lib/store";
 
 export function cx(...c: (string | false | null | undefined)[]) {
   return c.filter(Boolean).join(" ");
 }
 
-const statusLabel: Record<DeviceStatus, string> = { online: "Online", connected: "Connected", offline: "Offline" };
+export const statusLabel: Record<DeviceStatus, string> = { online: "Online", connected: "Connected", offline: "Offline" };
 
 /** A field label with a red asterisk. Pair it with `required` on the input, which tells screen readers. */
 export function req(label: string) {
@@ -34,6 +35,38 @@ export function StatusBadge({ status }: { status: DeviceStatus }) {
     <Badge appearance="dot" variant={variant}>
       {statusLabel[status]}
     </Badge>
+  );
+}
+
+const timestampFormat = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
+
+export function LocalTimestamp({ timestamp }: { timestamp: string }) {
+  return <time dateTime={timestamp}>{timestampFormat.format(new Date(timestamp))}</time>;
+}
+
+export function DashboardRefreshButton() {
+  const [refreshing, setRefreshing] = useState(false);
+
+  async function refresh() {
+    setRefreshing(true);
+    try {
+      await actions.refreshDashboard();
+    } catch (error) {
+      failed("Couldn't refresh devices", error);
+    } finally {
+      setRefreshing(false);
+    }
+  }
+
+  return (
+    <RefreshButton
+      variant="secondary"
+      aria-label="Refresh devices"
+      title={refreshing ? "Refreshing devices" : "Refresh devices"}
+      disabled={refreshing}
+      aria-busy={refreshing}
+      onClick={refresh}
+    />
   );
 }
 

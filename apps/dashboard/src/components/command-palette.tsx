@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { CommandPalette } from "@cloudflare/kumo/components/command-palette";
+import { Tooltip } from "@cloudflare/kumo/components/tooltip";
 import {
   CellSignalHighIcon,
   ClockCounterClockwiseIcon,
@@ -12,12 +13,14 @@ import {
 import { navigate } from "../lib/router";
 import { getState, openDialog, setState, useStore } from "../lib/store";
 import { deviceIcon } from "../lib/icons";
-import { startConnect } from "../pages/connect";
+import { connectUnavailable, startConnect } from "../pages/connect";
+import { statusLabel } from "./common";
 
 interface Item {
   id: string;
   title: string;
   hint: string;
+  unavailable?: string;
   icon: ReactNode;
   run: () => void;
 }
@@ -53,7 +56,8 @@ export function AppCommandPalette() {
         items: devices.map((d) => ({
           id: d.id,
           title: d.name,
-          hint: d.status === "connected" ? "In use" : d.status === "online" ? "Online" : "Offline, wake and connect",
+          hint: statusLabel[d.status],
+          unavailable: connectUnavailable(d),
           icon: Icon(deviceIcon(d.type)),
           run: () => startConnect(d.id),
         })),
@@ -88,6 +92,7 @@ export function AppCommandPalette() {
     setSearch("");
   };
   const select = (item: Item) => {
+    if (item.unavailable) return;
     close();
     item.run();
   };
@@ -110,15 +115,20 @@ export function AppCommandPalette() {
             <CommandPalette.Group key={group.id} items={group.items}>
               <CommandPalette.GroupLabel>{group.label}</CommandPalette.GroupLabel>
               <CommandPalette.Items>
-                {(item: Item) => (
-                  <CommandPalette.Item key={item.id} value={item} onClick={() => select(item)}>
+                {(item: Item) => {
+                  const label = (
                     <span className="flex w-full items-center gap-3">
                       <span className="text-kumo-subtle">{item.icon}</span>
                       <span className="flex-1">{item.title}</span>
                       <span className="text-sm text-kumo-subtle">{item.hint}</span>
                     </span>
-                  </CommandPalette.Item>
-                )}
+                  );
+                  return (
+                    <CommandPalette.Item key={item.id} value={item} disabled={!!item.unavailable} onClick={() => select(item)}>
+                      {item.unavailable ? <Tooltip content={item.unavailable} render={label} /> : label}
+                    </CommandPalette.Item>
+                  );
+                }}
               </CommandPalette.Items>
             </CommandPalette.Group>
           )}

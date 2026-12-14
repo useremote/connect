@@ -6,7 +6,7 @@ export type SignInResult = Me | "needs-code" | "redirecting";
 
 /** An invitation. Only the owner may send one. The invited account is always a User. */
 export interface InviteRequest {
-  email: string;
+  email?: string;
   /** The device the invited person may use. */
   deviceId: string;
   access: Access;
@@ -23,26 +23,22 @@ export interface Backend {
   editDevice(id: string, name: string, type: DeviceType): Promise<void>;
   saveDeviceSettings(id: string, settings: DeviceSettings, name: string): Promise<void>;
   removeDevice(id: string): Promise<void>;
-  restart(id: string): Promise<void>;
-  wake(id: string): Promise<void>;
-  power(id: string, action: "Sleep" | "Shut down"): Promise<void>;
-  /** Opens a terminal or file transfer for a device, usually in MeshCentral. */
-  openTool(id: string, tool: "terminal" | "files"): Promise<void>;
+  refreshDashboard(): Promise<void>;
 
   // sessions
-  /** Resolves when the stream is ready. Call `onPhase` as it moves through waking, approval and connecting. */
+  /** Resolves when the stream is ready. Call `onPhase` as it moves through approval and connecting. */
   connect(deviceId: string, onPhase: (phase: ConnectPhase) => void, signal: AbortSignal): Promise<void>;
   endOwnSession(deviceId: string): Promise<void>;
   disconnect(sessionId: string): Promise<void>;
-  takeOver(deviceId: string): Promise<void>;
   /** Mounts the remote stream into `el` and returns a cleanup function. */
   mountStream(deviceId: string, el: HTMLElement): (() => void) | void;
   sendKeys(deviceId: string, combo: string): Promise<void>;
-  sendClipboard(deviceId: string): Promise<void>;
 
   // access
   /** Resolves with `url` when `delivery` is "copy". */
-  inviteUser(req: InviteRequest): Promise<{ url?: string }>;
+  inviteUser(req: InviteRequest): Promise<{ url?: string; emailAvailable?: boolean }>;
+  emailInvite(url: string, email: string): Promise<void>;
+  approveInvite(id: string, email: string): Promise<void>;
   /** Revokes the person's access. */
   removeUser(id: string): Promise<void>;
   renamePasskey(id: string, name: string): Promise<void>;
@@ -72,13 +68,9 @@ export interface Backend {
   disableSso(): Promise<void>;
 
   // server
-  /** Releases on GitHub newer than this dashboard, newest first. */
+  /** Releases on GitHub newer than this dashboard, newest first. The dashboard cannot install them; its owner updates the deployment. */
   checkForUpdates(): Promise<ReleaseCheck>;
-  /** Install a release. The dashboard resets while it does. */
-  installUpdate(version: string): Promise<void>;
   saveServer(settings: ServerSettings): Promise<void>;
-  restartService(id: string): Promise<void>;
-  updateService(id: string): Promise<void>;
 }
 
 export class NotConnectedError extends Error {

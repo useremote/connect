@@ -1,6 +1,6 @@
 import { startAuthentication, startRegistration } from "@simplewebauthn/browser";
 import { notConnected, type Backend } from "./backend";
-import { hydrate, type ServerData } from "./store";
+import { hydrate, setState, type ServerData } from "./store";
 import { closeStream, connectStream, mountStream, sendKeys } from "./stream";
 import type { AuthSettings, Me, Passkey, ReleaseCheck, SignInMethods } from "./types";
 
@@ -95,7 +95,6 @@ type AuthPart = Pick<
   | "saveSso"
   | "disableSso"
   | "checkForUpdates"
-  | "installUpdate"
 >;
 
 const auth: AuthPart = {
@@ -134,7 +133,7 @@ const auth: AuthPart = {
   async signOut() {
     await call<void>("POST", "/api/auth/logout", {});
     stopRefresh();
-    hydrate({ passkeys: [], devices: [], users: [], sessions: [], streamStats: {} });
+    hydrate({ passkeys: [], devices: [], users: [], sessions: [], history: [], events: [], streamStats: {}, releases: null });
   },
 
   async createAccount(name, email, password) {
@@ -187,23 +186,39 @@ const auth: AuthPart = {
   checkForUpdates() {
     return call<ReleaseCheck>("GET", "/api/update");
   },
-
-  async installUpdate(version) {
-    await call<void>("POST", "/api/update/install", { version });
-  },
 };
 
+let refresh: ReturnType<typeof setInterval> | undefined;
+let generation = 0;
+let polling = false;
 export async function dashboard() {
-  hydrate(await call<Partial<ServerData>>("GET", "/api/dashboard"));
-  refresh ??= setInterval(() => {
-    if (document.visibilityState !== "visible") return;
-    call<Partial<ServerData>>("GET", "/api/dashboard").then(({ devices, sessions }) => hydrate({ ...(devices && { devices }), ...(sessions && { sessions }) }), () => {});
+  const request = ++generation;
+  const data = await call<Partial<ServerData>>("GET", "/api/dashboard");
+  if (request !== generation) return;
+  hydrate(data);
+  refresh ??= setInterval(async () => {
+    if (document.visibilityState !== "visible" || polling) return;
+    const id = generation;
+    polling = true;
+    try {
+      const response = await fetch("/api/dashboard", { cache: "no-store", signal: AbortSignal.timeout(8000) });
+      if (id !== generation) return;
+      if (response.status === 401) {
+        stopRefresh();
+        setState({ me: null, authSettings: null, dialog: { kind: null, payload: {} }, devices: [], users: [],
+          history: [], events: [], sessions: [], releases: null, passkeys: [], streamStats: {}, hostInfo: [], services: [] });
+        return;
+      }
+      if (!response.ok) return;
+      const fresh = await response.json() as Partial<ServerData>;
+      if (id === generation) hydrate(fresh);
+    } catch { /* Keep the last snapshot during a transient outage. */ }
+    finally { polling = false; }
   }, 5000);
 }
 
-/** Hosts connect and drop on their own, so device status refreshes while the page is visible. */
-let refresh: ReturnType<typeof setInterval> | undefined;
 function stopRefresh() {
+  ++generation;
   clearInterval(refresh);
   refresh = undefined;
 }
@@ -214,13 +229,16 @@ async function change(method: string, path: string, body?: unknown) {
 }
 
 const devices = {
+  refreshDashboard: dashboard,
+  approveInvite: (id, email) => change("POST", "/api/invitations/" + id + "/approve", { email }),
+  emailInvite: (url, email) => change("POST", "/api/invitations/email", { token: new URL(url).hash.slice(1), email }),
   addDevice: pairingCode => change("POST", "/api/devices", { pairingCode }),
   removeDevice: id => change("DELETE", "/api/devices/" + id),
   editDevice: (id, name, type) => change("PATCH", "/api/devices/" + id, { name, type }),
   saveDeviceSettings: (id, settings, name) => change("PATCH", "/api/devices/" + id, { settings, name }),
   saveServer: settings => change("PUT", "/api/settings", settings),
   async inviteUser(req) {
-    const result = await call<{ url?: string }>("POST", "/api/invitations", req);
+    const result = await call<{ url?: string; emailAvailable?: boolean }>("POST", "/api/invitations", req);
     await dashboard();
     return result;
   },

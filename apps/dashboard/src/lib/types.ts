@@ -5,10 +5,15 @@ export type DeviceType = "desktop" | "laptop" | "server" | "mini-pc" | "monitor"
 export type DeviceStatus = "online" | "connected" | "offline";
 
 export interface Health {
-  cpu: number;
-  memory: [used: number, total: number];
-  disk: [used: number, total: number, unit: string];
-  gpu?: { load: number; note: string };
+  enabled: boolean;
+  /** Seconds since the host computer started. */
+  uptime?: number;
+  /** Seconds since the engine was started, only while it runs. */
+  engineUptime?: number;
+  /** Seconds since the Remote host app started. */
+  appUptime?: number;
+  cpu?: number;
+  memory?: number;
 }
 
 export interface Display {
@@ -32,8 +37,6 @@ export interface Device {
   pinned: boolean;
   path: "Direct" | "Relayed";
   needsApproval?: boolean;
-  /** Name of the device that relays Wake-on-LAN for this one, if any. */
-  wakeRelay?: string;
   health?: Health;
   details: [label: string, value: string, tone?: "warning"][];
   activity: [text: string, when: string][];
@@ -57,22 +60,30 @@ export interface Session {
   ip: string;
   minutes: number;
   since: string;
-  latency: number;
+  access: Access;
 }
 
 export interface User {
   id: string;
   name: string;
   initials: string;
-  email: string;
+  /** Hidden from members when the row is the owner. */
+  email?: string;
   role: Role;
   /** Absent for the owner and for accounts made before invitations carried access. */
   access?: Access;
   /** Human-readable end of a Temporary User's access, for example "In 3 days". */
   expires?: string;
-  methods: string;
-  lastActive: string;
+  methods?: string;
+  /** ISO time of the last sign-in, when known. */
+  lastActive?: string;
   you?: boolean;
+  status?: string;
+  grants?: { id: string; deviceId: string; device?: string; access: Access; expires?: string; hours?: number; inviteUntil?: string; pendingApproval?: boolean; status: string }[];
+  pendingApproval?: boolean;
+  device?: string;
+  inviteUntil?: string;
+  hours?: number;
 }
 
 /** The signed-in user. */
@@ -90,7 +101,7 @@ export interface AuditEvent {
   id: string;
   time: string;
   user: string;
-  tag: "Invite" | "Session" | "Power" | "Sign-in" | "Settings" | "User";
+  tag: "Invite" | "Session" | "Device" | "Pairing" | "Sign-in" | "Settings" | "User";
   text: string;
   target: string;
   ip: string;
@@ -103,7 +114,8 @@ export interface HistoryEntry {
   started: string;
   duration: string;
   client: string;
-  result: "Connected" | "Ended" | "Ended by admin";
+  ended: string;
+  result: string;
 }
 
 export interface Passkey {
@@ -148,7 +160,7 @@ export interface StreamStats {
   decoder?: string;
 }
 
-export type ConnectPhase = "waking" | "approval" | "connecting";
+export type ConnectPhase = "approval" | "connecting";
 
 // ---------- settings ----------
 // Every setting uses the key and the default of the Moonlight Web engine (linckosz/moonlight-web,

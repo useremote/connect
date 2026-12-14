@@ -17,7 +17,7 @@ function useSsoError() {
     const params = new URLSearchParams(window.location.search);
     const error = params.get("sso_error");
     if (!error) return;
-    toasts.add({ title: "Couldn't sign in", description: error, timeout: 6000 });
+    toasts.add({ title: "Couldn't sign in", description: error, timeout: 0 });
     params.delete("sso_error");
     const rest = params.toString();
     history.replaceState(history.state, "", window.location.pathname + (rest ? `?${rest}` : ""));
@@ -58,7 +58,7 @@ export function SignInPage() {
     if (mode === "password") return signIn("password");
     if (mode === "code") return go("code", () => actions.verifyCode(code));
     if (mode === "create") return go("create", () => actions.createAccount(name.trim(), email.trim()));
-    if (password !== confirm) return toasts.add({ title: "The passwords don't match", timeout: 4000 });
+    if (password !== confirm) return toasts.add({ title: "The passwords don't match", timeout: 5000 });
     return go("create", () => actions.createAccount(name.trim(), email.trim(), password));
   };
 

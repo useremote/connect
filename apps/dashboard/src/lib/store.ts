@@ -25,16 +25,11 @@ import {
   type Session,
   type SessionSettings,
   type StreamStats,
-  type UpdateInfo,
   type User,
 } from "./types";
 
 export type DialogKind =
-  | "restart"
-  | "power"
-  | "wake"
   | "remove"
-  | "in-use"
   | "edit-device"
   | "add-device"
   | "invite"
@@ -57,7 +52,6 @@ export interface State {
   history: HistoryEntry[];
   passkeys: Passkey[];
   services: Service[];
-  update: UpdateInfo | null;
   /** Remote releases on GitHub newer than this dashboard. The update button shows while there are any. */
   releases: ReleaseCheck | null;
   /** Detected streaming setup on the host, as label and value pairs. */
@@ -106,7 +100,6 @@ let state: State = {
   history: [],
   passkeys: [],
   services: [],
-  update: null,
   releases: null,
   hostInfo: [],
   server: defaultServerSettings,
@@ -187,7 +180,7 @@ export function failed(title: string, err: unknown) {
   toasts.add({
     title,
     description: err instanceof NotConnectedError ? "No backend is connected yet." : err instanceof Error ? err.message : String(err),
-    timeout: 5000,
+    timeout: 0,
   });
 }
 
@@ -195,7 +188,7 @@ export function failed(title: string, err: unknown) {
 export async function run(call: () => Promise<unknown>, onError: string, onSuccess?: string): Promise<boolean> {
   try {
     await call();
-    if (onSuccess) toasts.add({ title: onSuccess, timeout: 3000 });
+    if (onSuccess) toasts.add({ title: onSuccess, timeout: 5000 });
     return true;
   } catch (e) {
     failed(onError, e);
@@ -272,7 +265,7 @@ export const actions = {
     try {
       const me = await backend.updateProfile(name, email);
       setState({ me });
-      toasts.add({ title: "Profile saved", timeout: 3000 });
+      toasts.add({ title: "Profile saved", timeout: 5000 });
       return true;
     } catch (e) {
       failed("Couldn't save your profile", e);
@@ -338,11 +331,11 @@ export const actions = {
 
   removeDevice: (id: string) => run(() => backend.removeDevice(id), "Couldn't remove the device", "Device removed"),
 
-  restart: (id: string) => run(() => backend.restart(id), "Couldn't restart the device", `Restarting ${deviceById(id)?.name ?? "the device"}`),
-  wake: (id: string) => run(() => backend.wake(id), "Couldn't send the wake signal", `Wake signal sent to ${deviceById(id)?.name ?? "the device"}`),
-  power: (id: string, what: "Sleep" | "Shut down") =>
-    run(() => backend.power(id, what), what === "Sleep" ? "Couldn't put the device to sleep" : "Couldn't shut down the device", what === "Sleep" ? "Going to sleep" : "Shutting down"),
-  openTool: (id: string, tool: "terminal" | "files") => run(() => backend.openTool(id, tool), tool === "terminal" ? "Couldn't open a terminal" : "Couldn't open file transfer"),
+  async refreshDashboard() {
+    await run(() => backend.refreshDashboard(), "Couldn't refresh devices");
+  },
+  emailInvite: (url: string, email: string) => run(() => backend.emailInvite(url, email), "Couldn't send the invitation", "Invitation sent"),
+  approveInvite: (id: string, email: string) => run(() => backend.approveInvite(id, email), "Couldn't approve access", "Access approved"),
 
   async disconnect(sessionId: string) {
     const ses = state.sessions.find((s) => s.id === sessionId);
@@ -354,15 +347,13 @@ export const actions = {
   },
 
   endOwnSession: (deviceId: string) => run(() => backend.endOwnSession(deviceId), "Couldn't end the session"),
-  takeOver: (deviceId: string) => run(() => backend.takeOver(deviceId), "Couldn't take over the session"),
   sendKeys: (deviceId: string, combo: string) => run(() => backend.sendKeys(deviceId, combo), `Couldn't send ${combo}`),
-  sendClipboard: (deviceId: string) => run(() => backend.sendClipboard(deviceId), "Couldn't send the clipboard"),
 
   /** Resolves to the invitation result, or null when it failed. Email shows a toast; a copied link is for the dialog to show. */
-  async inviteUser(req: InviteRequest): Promise<{ url?: string } | null> {
+  async inviteUser(req: InviteRequest): Promise<{ url?: string; emailAvailable?: boolean } | null> {
     try {
       const result = await backend.inviteUser(req);
-      if (req.delivery === "email") toasts.add({ title: `Invite sent to ${req.email}`, timeout: 3000 });
+      if (req.delivery === "email") toasts.add({ title: `Invite sent to ${req.email}`, timeout: 5000 });
       return result;
     } catch (e) {
       failed(req.delivery === "email" ? "Couldn't send the invite" : "Couldn't create the invite link", e);
@@ -392,18 +383,15 @@ export const actions = {
     return true;
   },
 
-  restartService: (id: string, name: string) => run(() => backend.restartService(id), `Couldn't restart ${name}`, `Restarting ${name}`),
   /** A failed check still shows the update button, which then says what went wrong. */
   async checkForUpdates() {
-    if (!state.me || !state.server.check_updates) return;
+    if (state.me?.role !== "Admin" || !state.server.check_updates) return;
     try {
       setState({ releases: await backend.checkForUpdates() });
     } catch (e) {
       setState({ releases: { current: "", releases: [], error: e instanceof NotConnectedError ? "No backend is connected yet." : e instanceof Error ? e.message : String(e) } });
     }
   },
-  installUpdate: (version: string) => run(() => backend.installUpdate(version), "Couldn't update Remote", `Updating to ${version}`),
-  updateService: (id: string, name: string) => run(() => backend.updateService(id), `Couldn't update ${name}`, `Updating ${name}`),
 
   setSessionSetting<K extends keyof SessionSettings>(deviceId: string, key: K, value: SessionSettings[K]) {
     setState((s) => ({ sessionSettings: { ...s.sessionSettings, [deviceId]: changeSetting(s.sessionSettings[deviceId] ?? s.sessionDefaults, key, value) } }));
