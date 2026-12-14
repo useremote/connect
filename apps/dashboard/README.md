@@ -8,7 +8,7 @@ For commands see [development](../../docs/development.md), for environment varia
 
 ```text
 build.mjs         esbuild and Tailwind v4 build, --serve for development
-server/           main, app, http, store, auth, oidc, password, totp, pending, reset, update
+server/           main, app, http, store, auth, activity, devices, invites, oidc, password, totp, pending, reset, settings, update, update-trust
 src/lib/          backend (interface), remote-backend, store, router, types
 src/pages/        sign-in, devices, device, sessions, session, history, users, settings, account, connect
 src/components/   shell, dialogs, command palette, update
@@ -24,7 +24,7 @@ While no account exists, `/sign-in` offers Create your account with a passkey or
 
 The app ships with no data, and every screen shows an empty state until data is loaded.
 
-1. Load data with `hydrate()` from `src/lib/store.ts`. It takes any subset of state, such as `me`, `devices`, `sessions`, `users`, `guestLinks`, `events`, `history`, `services`, `update`, `hostInfo`, `backups` and `server`. Device status always comes from here.
+1. Load data with `hydrate()` from `src/lib/store.ts`. It takes any subset of state, such as `me`, `devices`, `sessions`, `users`, `guestLinks`, `events`, `history`, `services`, `releases`, `hostInfo`, `backups` and `server`. Device status always comes from here.
 2. Implement `Backend` from `src/lib/backend.ts` and pass it to `connectBackend()` in `src/main.tsx`. `src/lib/remote-backend.ts` implements sign-in, account and update calls and reports that nothing is connected for the rest. It is connected with `authOnly: true`. Drop that option once devices and streaming are implemented, so the session page stops showing its placeholder.
 3. Stream statistics go into `streamStats[deviceId]` through `hydrate()`.
 

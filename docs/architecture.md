@@ -19,14 +19,15 @@ The apps share code only through the two packages. Add code to a package when bo
 Browser (Preact) ---- HTTPS ----> Reverse proxy ---- HTTP ----> Dashboard server (Node)
                                                               /api/auth/*  sign-in and owner setup
                                                               /api/passkeys/*  passkey management
-                                                              /api/update  GitHub release check
+                                                              /api/update  GitHub release check, owner only
                                                               /api/devices, /api/invitations
                                                               /api/stream/:id  viewer WebSocket
                                                               /           built page
-                                                              state: .data/auth.json
+                                                              state: .data/auth.json, activity journal beside it
 
 Host app window ---- Tauri IPC ----> Rust commands
-                                     status, start, stop, pair, edit_device, set_dashboard,
+                                     status, start, stop, pair, unpair, edit_device, set_dashboard,
+                                     set_startup, export_diagnostics,
                                      check_update, install_update, open_release
                                      state: device.json, connection.json, Credential Manager
 
@@ -36,7 +37,7 @@ Host app ---- pipes ----> remote-engine.exe  capture, encode, input
 Dashboard server, Host app ---- HTTPS ----> api.github.com (release check)
 ```
 
-The host app connects out to the dashboard over WebSocket: `/api/enroll` while pairing, then `/api/host` with its device credential. The dashboard relays frames from the host to the viewer's browser and checked input back. See [pairing](security.md#pairing-and-device-credentials).
+The host app connects out to the dashboard over WebSocket: `/api/enroll` while pairing, then `/api/host` with its device credential. The dashboard relays frames from the host to the viewer's browser and checked input back. See [pairing](security.md#pairing-and-device-credentials). Each heartbeat carries a health report: whether capture is on, host uptime, engine and app uptime while they run, CPU and memory load, the monitors, and the OS name and Remote version. The dashboard shows the fields a host reports and hides the rest.
 
 ## Trust boundaries
 

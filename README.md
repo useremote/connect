@@ -4,7 +4,7 @@
 
 Remote is a self-hosted remote desktop product. It has a host app that runs on the computer you want to reach, a web dashboard that lists devices and manages access, and a streaming engine based on [Moonlight Web](https://github.com/linckosz/moonlight-web) that carries the desktop to a browser.
 
-The host app and the dashboard exist and run on their own. They are not connected to the streaming engine yet.
+The Windows host launches the headless engine for each authorized stream. The dashboard relays video, audio and permitted input over authenticated WebSockets.
 
 ## Contents
 
@@ -22,13 +22,13 @@ The host app and the dashboard exist and run on their own. They are not connecte
 | Area | State |
 | --- | --- |
 | Dashboard sign-in (passkey, password, authenticator app, OpenID Connect) | Implemented |
-| Dashboard update check against GitHub releases | Implemented, install is not |
+| Dashboard release check against signed GitHub releases | Implemented. The owner updates the deployment, the dashboard cannot install itself |
 | Dashboard devices, streaming, invitations and access levels | Implemented |
 | Guest links | Disabled |
-| Host app window, device name and icon, update check | Implemented |
+| Host app window, device name and icon, health, verified update install | Implemented |
 | Host app connection, pairing by code and automatic reconnection | Implemented |
 | Streaming engine integration | Implemented, Windows only (`remote-engine.exe` from the submodule) |
-| Release builds | Manual workflow that builds the Windows installer with the engine |
+| Release builds | Manual workflow that builds the Windows installer with the engine and signs the manifest on `main` |
 
 ## Repository layout
 
@@ -54,7 +54,7 @@ npm ci
 npm run build
 ```
 
-If you cloned without submodules, run `git submodule update --init --recursive`. Neither app needs the engine to build today.
+If you cloned without submodules, run `git submodule update --init --recursive`. Building the host installer also builds the pinned engine.
 
 Start the dashboard on `http://localhost:5173` with `npm run dashboard`. Open `/sign-in` and complete setup to create the owner account. The host app needs Windows and the Rust toolchain. See [docs/development.md](docs/development.md).
 

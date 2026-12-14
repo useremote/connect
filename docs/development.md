@@ -85,7 +85,7 @@ The project uses three long-lived branches: `dev` for development, `main` for st
 
 `remote-engine` is public, so the submodule needs no token.
 
-`.github/workflows/release.yml` is manual. It runs `npm run host -- --installer` on Windows Server 2022 with Visual Studio 2022 and CMake, so the engine is built from the pinned submodule and bundled into the installer. It uploads the installer, `SHA256SUMS.txt` and `ENGINE_COMMIT.txt` as the `remote-windows-installer` workflow artifact. It attests build provenance only when the repository is public, because attestations are not available for private repositories on the current plan. It does not publish a release.
+`.github/workflows/release.yml` is manual. It runs `npm run host -- --installer` on Windows Server 2022 with Visual Studio 2022 and CMake, so the engine is built from the pinned submodule and bundled into the installer. It uploads the installer, `SHA256SUMS.txt`, `ENGINE_COMMIT.txt` and an unsigned `remote-release.json` as the `remote-windows-installer` workflow artifact. For `main`, a second job in the `release` environment signs the manifest and replaces the artifact with the signed copy. See [release signing](security.md#release-signing). It attests build provenance only when the repository is public, because attestations are not available for private repositories on the current plan. It does not publish a release.
 
 The two engine update workflows are described in [engine.md](engine.md#update-pipeline).
 

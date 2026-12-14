@@ -17,7 +17,7 @@ Each scope is one flat object of primitive values, with the defaults and types e
 - A scope with no controls shows the popup "No settings found." The Global scope has none for anyone but the owner.
 - Numbers keep the engine's unit. `stream_bitrate` is in kbps and shown in Mbps.
 - A control stays off, with the reason as its help text, when the browser cannot use it: `touch_*` needs touch input, `tearing_enabled` needs Chromium on a computer, `mic_*` needs `getUserMedia`. A control that depends on another key (for example `stream_height` on `stream_resolution = fixed`) is off while the other value does not match.
-- The session toolbar's audio mute and display picker have no engine key. They live in component state and are not saved.
+- The session toolbar's audio mute has no engine key. It lives in component state and is not saved. A session streams one monitor. The toolbar's Select monitor menu switches it live without reconnecting and is off when the host reports fewer than two. There is no all-monitors view.
 
 ## Global scope
 
@@ -136,7 +136,7 @@ The headless engine reads these keys directly, so the dashboard shows controls f
 | Global | `session_idle_timeout_minutes` | `30` | Ends a control session after this many minutes without input. `0` is never |
 | Global | `max_allowed_frame_rate`, `max_allowed_bitrate` | `0` | Administrator ceilings. Bitrate is in Mbps. `0` is none |
 | Global | `max_allowed_stream_resolution` | `0x0` | `width x height`, each 320 to 8192 or `0` for no limit. Replaces `max_allowed_stream_width` and `max_allowed_stream_height` |
-| Device | `displayId` | `-1` | `-1` is the primary display |
+| Device | `displayId` | `-1` | `-1` is the primary display. The session toolbar can switch a live session to another monitor |
 | Device | `native_video_pipeline` | `auto` | `auto`, `d3d11` or `d3d12` |
 | Device | `native_tuning` | `""` | Comma-separated `key=value` with keys `gpu`, `preset`, `tu`, `vbv`, `dpb`, `winbrc` and `nvminqp` only. Other bench keys are rejected |
 | Device | `intra_refresh` | `false` | Supported encoders only |
