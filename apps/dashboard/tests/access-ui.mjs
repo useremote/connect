@@ -20,6 +20,11 @@ const origin = process.env.REMOTE_ORIGIN;
 const button = name => page.getByRole("button", { name, exact: true }).first();
 const errors = [];
 page.on("pageerror", e => errors.push(e.message));
+// Console errors and update requests, collected only while the page plays a member.
+let asMember = false;
+const memberConsole = [], memberUpdateCalls = [];
+page.on("console", m => { if (asMember && m.type() === "error") memberConsole.push(m.text()); });
+page.on("request", r => { if (asMember && /^\/api\/update(\/|$)/.test(new URL(r.url()).pathname)) memberUpdateCalls.push(r.method() + " " + r.url()); });
 const shot = async name => {
   await page.waitForTimeout(300);
   if (process.env.REMOTE_EVIDENCE) await page.screenshot({ path: join(process.env.REMOTE_EVIDENCE, name + ".png") });
@@ -38,7 +43,7 @@ try {
     await page.setViewportSize({ width, height: 800 });
     await button("Add device").click();
     const add = page.getByRole("dialog");
-    assert.equal(await add.getByRole("textbox").count(), 1, "the pairing code is the only field");
+    assert.equal(await add.locator("input:not([readonly])").count(), 1, "the pairing code is the only field");
     await add.getByLabel("Pairing code", { exact: false }).fill("abcde fghjk");
     assert.equal(await add.getByLabel("Pairing code", { exact: false }).inputValue(), "ABCDE FGHJK");
     for (const gone of ["Dashboard address", "Host key"]) assert.equal(await add.getByText(gone).count(), 0, gone);
@@ -52,50 +57,45 @@ try {
   page.on("request", r => { if (r.url().endsWith("/api/invitations") && r.method() === "POST") invitationBody = r.postDataJSON(); });
   await page.goto(origin + "/users");
   await button("Invite user").click();
-  await page.getByPlaceholder("name@example.com").fill("friend@example.test");
-  assert.ok(await button("Copy link").isDisabled());
   const dialog = page.getByRole("dialog");
-  for (const gone of ["Role", "Temporary User", "They must sign in with the invited email address.", "Choose what they can do on the device.", "Leave empty for ongoing access."])
-    assert.equal(await dialog.getByText(gone, { exact: true }).count(), 0, gone);
-  const accessSelect = dialog.getByRole("combobox", { name: "Access", exact: false }).last();
+  await dialog.waitFor();
+  assert.equal(await dialog.getByPlaceholder("name@example.com").count(), 0, "no email in the first step");
+  assert.ok(await button("Create invite").isDisabled());
+  const accessSelect = dialog.getByRole("combobox", { name: "Access", exact: false }).first();
+  const labels = await dialog.locator("label, [id$='-label']").allInnerTexts();
+  assert.match(labels[0] ?? "", /Access/, "Access comes first");
   assert.match(await accessSelect.innerText(), /Choose access/);
   const duration = dialog.getByLabel("Access duration");
-  assert.equal(await duration.getAttribute("type"), null);
   assert.equal(await duration.getAttribute("inputmode"), "numeric");
-  assert.equal(await duration.getAttribute("placeholder"), "Never expires");
-  for (const sub of ["They sign in with this email address to reach the device.", "Leave empty for access that never expires", "View and control, including elevated controls such as Ctrl+Alt+Del."])
-    assert.equal(await dialog.getByText(sub).count(), 0, sub);
+  await dialog.getByText("Leave empty for no expiration.", { exact: false }).waitFor();
   await shot("invite-empty");
   await accessSelect.click();
   await page.getByRole("option", { name: "User Access", exact: true }).waitFor();
   assert.deepEqual(await page.getByRole("option").allInnerTexts(), ["Full Access", "User Access", "View Only"]);
   await shot("invite-access-open");
   await page.getByRole("option", { name: "User Access", exact: true }).click();
-  assert.match(await accessSelect.innerText(), /User Access/);
-  assert.ok(await button("Copy link").isEnabled());
+  assert.ok(await button("Create invite").isEnabled());
   await duration.fill("0");
   await dialog.getByText("Enter a whole number of hours from 1 to 8760.", { exact: true }).waitFor();
-  assert.ok(await button("Copy link").isDisabled());
+  assert.ok(await button("Create invite").isDisabled());
   await shot("invite-duration-error");
   await duration.fill("2");
-  assert.ok(await button("Copy link").isEnabled());
   await shot("invite");
   await page.setViewportSize({ width: 390, height: 844 });
   await shot("invite-mobile");
-  await duration.fill("0");
-  await shot("invite-mobile-duration-error");
-  await duration.fill("2");
-  await accessSelect.click();
-  await page.getByRole("option", { name: "View Only", exact: true }).waitFor();
-  await shot("invite-mobile-access-open");
-  await page.getByRole("option", { name: "User Access", exact: true }).click();
-  await button("Copy link").tap();
+  await button("Create invite").tap();
   await page.getByText("Invite link ready", { exact: true }).waitFor();
+  assert.equal(await dialog.getByPlaceholder("name@example.com").count(), 0, "email stays hidden until requested");
+  await dialog.getByText("7 days", { exact: false }).waitFor();
   await shot("invite-mobile-link-ready");
   assert.equal(load().grants[0].access, "user");
   assert.equal(invitationBody.access, "user");
   assert.equal(invitationBody.hours, 2);
+  assert.equal("email" in invitationBody && invitationBody.email !== undefined, false);
   assert.equal("role" in invitationBody, false);
+  await button("Send email").tap();
+  await dialog.getByPlaceholder("name@example.com").waitFor();
+  await shot("invite-mobile-email");
   await page.keyboard.press("Escape");
   await dialog.waitFor({ state: "hidden" });
   for (const width of [1280, 390]) {
@@ -103,29 +103,29 @@ try {
     await button("Invite user").click();
     await dialog.waitFor();
     await shot("invite-start-" + width);
-    await dialog.getByPlaceholder("name@example.com").fill(`friend${width}@example.test`);
-    await dialog.getByPlaceholder("name@example.com").focus();
-    const order = [];
-    for (let i = 0; i < 5; i++) {
-      await page.keyboard.press("Tab");
-      order.push(await page.evaluate(() => document.activeElement?.getAttribute("role") || document.activeElement?.tagName));
-    }
-    console.log("tab order after Email:", order.join(" > "));
-    await dialog.getByRole("combobox", { name: "Access", exact: false }).last().click();
+    await dialog.getByRole("combobox", { name: "Access", exact: false }).first().click();
     await page.getByRole("option", { name: "View Only", exact: true }).waitFor();
     await shot("invite-select-open-" + width);
     await page.getByRole("option", { name: "View Only", exact: true }).click();
     await dialog.getByLabel("Access duration").fill("24");
     await shot("invite-filled-" + width);
-    await button("Send invite").scrollIntoViewIfNeeded();
-    assert.ok(await button("Send invite").isVisible());
-    await button("Copy link").click();
+    await button("Create invite").scrollIntoViewIfNeeded();
+    assert.ok(await button("Create invite").isVisible());
+    await button("Create invite").click();
     await page.getByText("Invite link ready", { exact: true }).waitFor();
+    assert.ok(await button("Copy link").isVisible());
     await shot("invite-link-ready-" + width);
+    await button("Send email").click();
+    await dialog.getByPlaceholder("name@example.com").fill(`friend${width}@example.test`);
+    const send = button("Send");
+    await send.scrollIntoViewIfNeeded();
+    // Disabled with an explanation when the server can't send mail, enabled otherwise.
+    if (await send.isDisabled()) await dialog.getByText("Email isn't set up on this server.", { exact: false }).waitFor();
+    await shot("invite-email-" + width);
     await page.keyboard.press("Escape");
     await dialog.waitFor({ state: "hidden" });
   }
-  await page.goto(origin + "/settings");
+  await page.goto(origin + "/settings", { waitUntil: "networkidle" });
   await page.getByLabel("Server name").first().fill("Lab");
   await shot("global-mobile");
   await Promise.all([page.waitForResponse(r => r.url().endsWith("/api/dashboard")), button("Save changes").click()]);
@@ -134,8 +134,77 @@ try {
   await page.goto(origin + "/devices/" + "a".repeat(32) + "/settings");
   await page.getByText("Picture", { exact: true }).first().waitFor();
   await shot("device");
+  // Update dialog: a newer release the dashboard cannot install is information only.
+  const id = "a".repeat(32);
+  const newer = { version: "0.2.0", name: "Remote 0.2.0", notes: "## Changes\n- Faster pairing", url: "https://github.com/example/remote/releases/tag/v0.2.0", publishedAt: "2026-12-01T00:00:00Z", verified: true };
+  const reply = releases => route => route.fulfill({ json: { current: "0.1.0", channel: "stable", checkedAt: Date.now(), releases, blocked: "Update the deployment to the new release tag and restart the dashboard server." } });
+  for (const width of [1280, 390]) {
+    await page.setViewportSize({ width, height: 800 });
+    for (const [name, releases] of [["none", []], ["newer", [newer]]]) {
+      await page.unroute("**/api/update");
+      await page.unroute("**/api/update/check");
+      await page.route("**/api/update", reply(releases));
+      await page.route("**/api/update/check", reply(releases));
+      await page.goto(origin + "/devices");
+      const trigger = page.getByRole("button", { name: releases.length ? "Update available: 0.2.0" : "Check for updates", exact: true });
+      // The sidebar is a drawer on narrow screens; its trigger sits in the top bar.
+      await page.getByText("Test desktop").first().waitFor();
+      if (width < 768) await page.mouse.click(32, 29);
+      await trigger.click();
+      const updates = page.getByRole("dialog");
+      await updates.waitFor();
+      await updates.getByText("Installed", { exact: true }).waitFor();
+      assert.equal(await updates.getByRole("button", { name: "Update", exact: true }).count(), 0, "no install action");
+      assert.equal(await updates.getByText("Settings and devices stay").count(), 0);
+      assert.equal(await updates.getByText("Update the deployment", { exact: true }).count(), releases.length);
+      assert.equal(await updates.getByRole("link", { name: "View on GitHub" }).count(), releases.length);
+      await shot(`update-${name}-${width}`);
+      await page.keyboard.press("Escape");
+      await updates.waitFor({ state: "hidden" });
+    }
+    // Features Remote lacks stay disabled and explain themselves on hover and focus.
+    await page.goto(origin + "/devices/" + id);
+    await button("More actions for Test desktop").click();
+    const terminal = page.getByRole("menuitem", { name: "Open terminal" });
+    await terminal.locator("xpath=..").hover();
+    await page.getByText("Not available yet in Remote.", { exact: true }).waitFor();
+    await shot("disabled-tooltip-" + width);
+    await page.keyboard.press("Escape");
+    await page.goto(origin + "/settings/health");
+    const restart = page.getByRole("button", { name: "Restart", exact: true });
+    assert.ok(await restart.isDisabled());
+    await restart.locator("xpath=..").focus();
+    await page.getByText("Not available yet in Remote.", { exact: false }).waitFor();
+    await shot("disabled-restart-" + width);
+  }
+  // Rename belongs to the owner. A full-access member sees no pencil and no name field.
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto(origin + "/devices/" + id);
+  await page.getByRole("button", { name: "Edit Test desktop" }).waitFor();
+  await shot("device-owner");
+  await page.route("**/api/auth/session", async route => {
+    const res = await route.fetch();
+    const body = await res.json();
+    await route.fulfill({ response: res, json: { ...body, me: { ...body.me, role: "User" } } });
+  });
+  asMember = true;
+  await page.goto(origin + "/devices/" + id);
+  await page.getByRole("heading", { name: "Test desktop" }).waitFor();
+  assert.equal(await page.getByRole("button", { name: "Edit Test desktop" }).count(), 0, "member cannot rename");
+  // The update check is the owner's: no button, and the page never asks the server.
+  await page.getByRole("button", { name: "Settings", exact: true }).waitFor();
+  assert.equal(await page.getByRole("button", { name: /^(Check for updates|Update available)/ }).count(), 0, "member sees no update button");
+  await shot("device-member");
+  await page.goto(origin + "/devices/" + id + "/settings");
+  await page.getByText("Picture", { exact: true }).first().waitFor();
+  assert.equal(await page.getByLabel("Device name").count(), 0, "member has no name field");
+  await shot("device-settings-member");
+  asMember = false;
+  assert.deepEqual(memberUpdateCalls, [], "a member's page makes no update requests");
+  assert.deepEqual(memberConsole, [], "no console errors as a member");
+  await page.unroute("**/api/auth/session");
   assert.deepEqual(errors, []);
-  console.log("Access select, duration field, copied invitation, keyboard dismissal, mobile and desktop settings passed");
+  console.log("Two step invite, access select, duration field, copied invitation, keyboard dismissal, mobile and desktop settings passed");
 } catch (e) {
   console.error(errors, (await page.locator("body").innerText()).replace(/#[\w-]{30,}/g, "#?").slice(-800));
   throw e;

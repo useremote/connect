@@ -1,7 +1,6 @@
 // Local Windows integration test against the real desktop. Build first (`npm run host`, then `npm run build`),
 // or point REMOTE_HOST_EXE at an installed Remote.exe with remote-engine.exe beside it.
-// The host gets no address or credential from the environment. If port 5173 is free the dashboard runs there and
-// the host finds it on Start; otherwise the test types the address into the Dashboard dialog, as a person would.
+// The host gets no address or credential from the environment. It imports setup from Add device on an isolated port.
 // The browser decodes the real desktop. Input moves the real cursor. No video is recorded.
 import nodemailer from "nodemailer";
 import { chromium } from "playwright-core";
@@ -37,8 +36,7 @@ async function freePort(port = 0) {
     listener.close();
   }
 }
-const discover = (await freePort(5173)) === 5173;
-const origin = "http://localhost:" + (discover ? 5173 : await freePort());
+const origin = "http://localhost:" + await freePort();
 const debug = await freePort();
 // The host pins localhost to 127.0.0.1, where the dashboard listens.
 const hostOrigin = origin.replace("localhost", "127.0.0.1");
@@ -157,38 +155,37 @@ try {
   assert.equal(status, 200);
   await page.goto(origin + "/devices");
 
-  // Start asks for the dashboard once. One running on this computer is filled in but used only after Save.
-  await button(app, "Start").click();
-  const address = app.getByLabel("Dashboard address", { exact: false });
-  if (discover) await app.waitForFunction(() => document.querySelector("input[type=url]")?.value);
-  else await address.fill(origin);
-  assert.equal(await address.inputValue(), discover ? hostOrigin : origin);
-  await button(app, "Save").click();
+  await button(page, "Add device").click();
+  const setup = await page.getByLabel("Dashboard setup").inputValue();
+  await page.keyboard.press("Escape");
+  assert.equal(setup, "remote-setup:" + origin);
+  await button(app, "Set up").click();
+  await app.getByLabel("Setup string", { exact: false }).fill(setup);
+  await button(app, "Continue").click();
+  await button(app, "Trust and save").click();
   await button(app, "Pair").waitFor();
   await app.getByText(hostOrigin, { exact: true }).waitFor();
-  console.log(discover ? "Desktop offered the dashboard it found, used after Save" : "Desktop set up through the Dashboard dialog");
+  assert.ok(await button(app, "Start").isDisabled());
 
-  // A replaced code is dead at once, and Stop clears a code nobody entered.
   await button(app, "Pair").click();
   const first = await showCode();
-  await button(app, "New code").click();
+  await button(app, "Regenerate").click();
   await app.getByText(first, { exact: true }).waitFor({ state: "detached" });
   const stale = await page.evaluate(async code => (await fetch("/api/devices", { method: "POST",
     headers: { "Content-Type": "application/json" }, body: JSON.stringify({ pairingCode: code }) })).status, first);
   assert.equal(stale, 400);
-  await button(app, "Stop").click();
-  await app.getByText(CODE).waitFor({ state: "detached" });
-  await button(app, "Start").click();
-  await button(app, "Pair").waitFor();
-  console.log("Replaced and abandoned codes are refused and clear");
+  console.log("Replaced pairing code refused");
 
   for (let i = 1; i <= ROUNDS; i++) {
-    await button(app, "Pair").click();
+    if (i > 1) await button(app, "Pair").click();
     const code = await showCode();
     await button(page, "Add device").click();
     await page.getByLabel("Pairing code", { exact: false }).first().fill(code.toLowerCase().replace("-", " "));
     await button(page, "Pair device").click();
     await app.getByRole("main").getByText("Connected", { exact: true }).waitFor();
+    await button(app, "Start").click();
+    await button(app, "Stop").waitFor();
+    if (process.env.REMOTE_EVIDENCE) await app.screenshot({ path: join(process.env.REMOTE_EVIDENCE, "host.png") });
     const device = await page.evaluate(async () => (await (await fetch("/api/dashboard")).json()).devices[0]);
     const name = device.name;
     await button(page, "Connect to " + name).waitFor();
@@ -196,7 +193,7 @@ try {
     assert.equal(credential?.deviceId, device.id, "Credential Manager holds this device's credential");
     assert.equal(credential.credential.length, 43);
     assert.equal(JSON.stringify(device).includes(credential.credential), false);
-    console.log(i, "paired with", code, "credential in Credential Manager");
+    console.log(i, "paired, credential in Credential Manager");
 
     await button(page, "Connect to " + name).click();
     const canvas = page.locator("canvas");
@@ -205,6 +202,19 @@ try {
     assert.ok(dims[0] >= 320 && dims[1] >= 240);
     console.log(i, "decoded", await canvas.getAttribute("data-decoded-size"));
     if (i === 1) {
+      if (device.displays?.length > 1) {
+        const before = await page.evaluate(async () => (await (await fetch("/api/dashboard")).json()).sessions[0].id);
+        const size = await canvas.getAttribute("data-decoded-size");
+        await button(page, "Select monitor").click();
+        await page.getByRole("menuitem", { name: device.displays[1].label }).click();
+        await page.waitForFunction(old => document.querySelector("canvas")?.dataset.decodedSize !== old, size);
+        await delay(700);
+        await button(page, "Select monitor").click();
+        await page.getByRole("menuitem", { name: device.displays[0].label }).click();
+        await page.waitForFunction(old => document.querySelector("canvas")?.dataset.decodedSize === old, size);
+        assert.equal(await page.evaluate(async () => (await (await fetch("/api/dashboard")).json()).sessions[0].id), before);
+        console.log("Two physical monitors decoded within one session");
+      }
       await restartServer();
       await app.getByRole("main").getByText("Reconnecting", { exact: true }).waitFor().catch(() => {});
       await app.getByRole("main").getByText("Connected", { exact: true }).waitFor({ timeout: 40000 });
@@ -222,7 +232,7 @@ try {
     await button(page, "Stop").click();
     await page.waitForURL("**/devices/" + device.id);
 
-    const access = ["view", "user", "full"][(i - 1) % 3];
+    const access = process.env.REMOTE_TEST_ACCESS || ["view", "user", "full"][(i - 1) % 3];
     const email = access + "@example.test";
     const invite = await page.evaluate(async ({ email, access, deviceId }) => {
       const res = await fetch("/api/invitations", { method: "POST", headers: { "Content-Type": "application/json" },
@@ -252,12 +262,19 @@ try {
 
     // Standard input: the pointer over the stream puts the real cursor on the same spot, except with View Only.
     // The target differs each round and from wherever a person left the mouse.
-    const box = await view.boundingBox();
+    // Map to the visible picture. The canvas can include letterboxing at the top or sides.
+    const box = await view.evaluate(canvas => {
+      const rect = canvas.getBoundingClientRect();
+      const scale = Math.min(rect.width / canvas.width, rect.height / canvas.height);
+      const width = canvas.width * scale, height = canvas.height * scale;
+      return { x: rect.x + (rect.width - width) / 2, y: rect.y + (rect.height - height) / 2, width, height };
+    });
     const target = { x: 0.35 + 0.1 * i, y: 0.3 + 0.15 * i };
     await member.mouse.move(box.x + box.width * 0.2, box.y + box.height * 0.2);
     await member.mouse.move(box.x + box.width * target.x, box.y + box.height * target.y, { steps: 4 });
     await delay(300);
     const after = cursor();
+    if (process.env.REMOTE_DEBUG) console.log({ box, target, after, size: await view.getAttribute("data-decoded-size") });
     const onTarget = Math.abs(after.x - target.x) < 0.01 && Math.abs(after.y - target.y) < 0.01;
     assert.equal(onTarget, access !== "view", `cursor at ${after.text} for target ${target.x},${target.y} with ${access}`);
     assert.ok(await view.isVisible());
@@ -292,9 +309,16 @@ try {
     await member.close();
 
     await page.goto(origin + "/devices");
-    await button(page, "More actions for " + name).click();
+    await button(app, "Stop").click();
+    await button(app, "Start").waitFor();
+    if (i === 2) {
+      await button(app, "Unpair").click();
+      await app.getByRole("dialog").getByRole("button", { name: "Unpair", exact: true }).click();
+    } else {
+      await button(page, "More actions for " + name).click();
     await page.getByRole("menuitem", { name: "Remove device" }).click();
-    await button(page, "Remove device").click();
+      await button(page, "Remove device").click();
+    }
     await button(page, "Connect to " + name).waitFor({ state: "detached" });
     await app.getByRole("main").getByText("Not paired", { exact: true }).waitFor();
     assert.equal(storedCredential(), "", "the host forgets a removed device's credential");
@@ -325,6 +349,8 @@ try {
   host.kill();
   for (let i = 0; i < 50 && host.exitCode == null; i++) await delay(100);
   server.close();
+  // Never leave the host's test credential behind, even when a round failed. Only this run's own entry is deleted.
+  try { execFileSync("cmdkey", [`/delete:"${release ? "Remote host/" : "Remote host test/"}${hostOrigin}"`], { stdio: "ignore", windowsVerbatimArguments: true }); } catch { /* not found */ }
   if (release) {
     rmSync(realConnection, { force: true });
     if (savedConnection) copyFileSync(savedConnection, realConnection);
