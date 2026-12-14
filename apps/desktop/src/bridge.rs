@@ -20,7 +20,7 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     process::Command,
-    sync::{Notify, mpsc},
+    sync::{Notify, mpsc, oneshot},
     time::{sleep, timeout},
 };
 use tokio_tungstenite::{
@@ -32,6 +32,9 @@ use tokio_tungstenite::{
 const REPLACED: u16 = 4000;
 const REMOVED: u16 = 4401;
 const CODE_EXPIRED: u16 = 4408;
+/// The version of the /api/host protocol this app speaks. Keep it equal to BRIDGE_PROTOCOL in
+/// packages/shared/releases.ts; a test checks.
+pub const BRIDGE_PROTOCOL: u32 = 1;
 /// The dashboard pings every 15 s. Silence this long means the link is gone.
 const SILENCE: Duration = Duration::from_secs(45);
 
@@ -83,6 +86,22 @@ pub struct LinkState {
     pub connected: bool,
     pub paired: bool,
     pub streaming: bool,
+    pub viewer: Option<String>,
+    pub access: Option<String>,
+    pub running: bool,
+    /// Seconds since the engine was started here. None while it is stopped.
+    pub engine_uptime: Option<u64>,
+    #[serde(skip)]
+    running_since: Option<Instant>,
+    /// The protocol the dashboard last said it speaks, for the update check. None until it connects.
+    #[serde(skip)]
+    pub dashboard_protocol: Option<u32>,
+    #[serde(skip)]
+    pub events: std::collections::VecDeque<(u64, &'static str)>,
+    #[serde(skip)]
+    control: Option<mpsc::UnboundedSender<Control>>,
+    #[serde(skip)]
+    removing: bool,
     pub code: Option<String>,
     pub code_expires_in: Option<u64>,
     pub problem: Option<String>,
@@ -91,16 +110,51 @@ pub struct LinkState {
 }
 
 impl LinkState {
-    /// The state shown while Remote is stopped.
-    pub fn idle(paired: bool) -> Self {
-        Self { paired, ..Default::default() }
+    fn record(&mut self, event: &'static str) {
+        if self.events.len() >= 128 { self.events.pop_front(); }
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        self.events.push_back((now.as_secs(), event));
     }
+
+    fn set_running(&mut self, on: bool) {
+        self.running = on;
+        self.running_since = if on { self.running_since.or_else(|| Some(Instant::now())) } else { None };
+    }
+
+    fn engine_seconds(&self) -> Option<u64> {
+        self.running_since.filter(|_| self.running).map(|t| t.elapsed().as_secs())
+    }
+
+    fn clear_stream(&mut self) {
+        self.streaming = false;
+        self.viewer = None;
+        self.access = None;
+    }
+}
+
+enum Control {
+    Enabled(bool),
+    Unpair(oneshot::Sender<()>),
 }
 
 type Shared = Arc<Mutex<LinkState>>;
 
 fn set(state: &Shared, change: impl FnOnce(&mut LinkState)) {
-    change(&mut state.lock().unwrap());
+    let mut s = state.lock().unwrap();
+    let (connected, paired, streaming) = (s.connected, s.paired, s.streaming);
+    change(&mut s);
+    if paired != s.paired {
+        let event = if s.paired { "paired" } else { "unpaired" };
+        s.record(event);
+    }
+    if connected != s.connected {
+        let event = if s.connected { "dashboard connected" } else { "dashboard disconnected" };
+        s.record(event);
+    }
+    if streaming != s.streaming {
+        let event = if s.streaming { "capture started" } else { "capture ended" };
+        s.record(event);
+    }
 }
 
 pub struct Bridge {
@@ -108,13 +162,13 @@ pub struct Bridge {
     state: Shared,
     wake: Arc<Notify>,
     supervisor: tauri::async_runtime::JoinHandle<()>,
-    enrollment: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
+    enrollment: tokio::sync::Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
 }
 
 impl Drop for Bridge {
     fn drop(&mut self) {
         self.supervisor.abort();
-        if let Some(task) = self.enrollment.lock().unwrap().take() {
+        if let Some(task) = self.enrollment.get_mut().take() {
             task.abort();
         }
     }
@@ -123,11 +177,11 @@ impl Drop for Bridge {
 impl Bridge {
     pub fn start(origin: &str) -> Result<Self, String> {
         endpoint(origin, "/api/host")?;
-        let engine = engine_path()?;
+
         let state: Shared = Arc::new(Mutex::new(LinkState { paired: credstore::load(origin).is_some(), ..Default::default() }));
         let wake = Arc::new(Notify::new());
-        let supervisor = tauri::async_runtime::spawn(supervise(origin.to_owned(), engine, state.clone(), wake.clone()));
-        Ok(Self { origin: origin.to_owned(), state, wake, supervisor, enrollment: Mutex::new(None) })
+        let supervisor = tauri::async_runtime::spawn(supervise(origin.to_owned(), state.clone(), wake.clone()));
+        Ok(Self { origin: origin.to_owned(), state, wake, supervisor, enrollment: tokio::sync::Mutex::new(None) })
     }
 
     pub fn state(&self) -> LinkState {
@@ -137,17 +191,81 @@ impl Bridge {
             s.code_until = None;
         }
         let mut view = s.clone();
-        view.code_expires_in = s.code_until.map(|u| u.saturating_duration_since(Instant::now()).as_secs());
+        view.engine_uptime = s.engine_seconds();
+        view.code_expires_in = s.code_until.map(|u| u.saturating_duration_since(Instant::now()).as_millis().div_ceil(1000) as u64);
         view
+    }
+
+    pub fn enable(&self, enabled: bool) -> Result<(), String> {
+        let mut s = self.state.lock().unwrap();
+        if enabled {
+            if !s.connected || s.removing {
+                return Err("Wait for the dashboard to confirm pairing before starting.".into());
+            }
+            engine_path()?;
+        }
+        if let Some(tx) = &s.control {
+            if tx.send(Control::Enabled(enabled)).is_err() && enabled {
+                return Err("Dashboard disconnected.".into());
+            }
+        }
+        s.record(if enabled { "engine enabled" } else { "engine disabled" });
+        s.set_running(enabled);
+        if !enabled { s.clear_stream(); }
+        Ok(())
+    }
+
+    pub async fn unpair(&self) -> Result<(), String> {
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut s = self.state.lock().unwrap();
+            if s.removing { return Err("Unpairing is already in progress.".into()); }
+            s.control.as_ref().ok_or("Reconnect to the dashboard before unpairing.")?
+                .send(Control::Unpair(tx)).map_err(|_| "Dashboard disconnected.")?;
+            s.record("unpair requested");
+            s.removing = true;
+            s.set_running(false);
+            s.clear_stream();
+        }
+        rx.await.map_err(|_| "The dashboard did not confirm removal. Reconnect and try again.".to_string())
+    }
+
+    /// Unpairs without the dashboard, while it can't be reached: this computer forgets its credential. The
+    /// dashboard keeps listing the device until it is removed there, and nobody holds the credential any more.
+    /// Stops this bridge: start a new one for the same dashboard afterwards.
+    pub fn forget(&self) -> Result<(), String> {
+        {
+            let s = self.state.lock().unwrap();
+            if s.connected || s.removing {
+                return Err("The dashboard is connected. Use Unpair so it removes this computer too.".into());
+            }
+        }
+        self.supervisor.abort();
+        if !credstore::delete(&self.origin) {
+            return Err("Windows could not clear the saved credential.".into());
+        }
+        set(&self.state, |s| {
+            s.record("forgotten while offline");
+            s.paired = false;
+            s.set_running(false);
+            s.clear_stream();
+            s.control = None;
+            s.problem = None;
+        });
+        Ok(())
     }
 
     /// Asks the dashboard for a new one-time code. A previous code stops working.
     pub async fn pair(&self, name: &str, kind: &str) -> Result<String, String> {
+        // Serialize regeneration and wait for the old socket to close before
+        // opening its replacement. A completed enrollment may have won the race.
+        let mut enrollment = self.enrollment.lock().await;
+        if let Some(task) = enrollment.take() {
+            task.abort();
+            let _ = task.await;
+        }
         if credstore::load(&self.origin).is_some() {
             return Err("This computer is already paired. Remove it in the dashboard to pair again.".into());
-        }
-        if let Some(task) = self.enrollment.lock().unwrap().take() {
-            task.abort();
         }
         set(&self.state, |s| { s.code = None; s.code_until = None; s.problem = None; });
         let url = endpoint(&self.origin, "/api/enroll")?;
@@ -162,8 +280,9 @@ impl Bridge {
             .send(Message::text(json!({ "op": "enroll", "name": name, "type": kind }).to_string()))
             .await
             .map_err(|_| "The dashboard closed the connection.")?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         let reply = loop {
-            match timeout(Duration::from_secs(10), socket.next()).await {
+            match tokio::time::timeout_at(deadline, socket.next()).await {
                 Ok(Some(Ok(Message::Text(text)))) => break serde_json::from_str::<Value>(&text).unwrap_or_default(),
                 Ok(Some(Ok(Message::Ping(_)))) => continue,
                 Ok(Some(Ok(Message::Close(_)))) => return Err("Too many pairing codes were requested. Try again in a few minutes.".into()),
@@ -173,11 +292,15 @@ impl Bridge {
         let (Some(code), Some(seconds)) = (reply["code"].as_str(), reply["expiresIn"].as_u64()) else {
             return Err("The dashboard did not send a code.".into());
         };
+        if seconds == 0 || Instant::now().checked_add(Duration::from_secs(seconds)).is_none() {
+            return Err("Invalid pairing code lifetime.".into());
+        }
         let code = code.to_owned();
         set(&self.state, |s| { s.code = Some(code.clone()); s.code_until = Some(Instant::now() + Duration::from_secs(seconds)); });
         let (origin, state, wake) = (self.origin.clone(), self.state.clone(), self.wake.clone());
         let task = tauri::async_runtime::spawn(async move {
-            let outcome = await_enrollment(&mut socket, &origin).await;
+            let outcome = timeout(Duration::from_secs(seconds), await_enrollment(&mut socket, &origin))
+                .await.unwrap_or_else(|_| Err("The code expired. Select Pair for a new one.".into()));
             set(&state, |s| {
                 s.code = None;
                 s.code_until = None;
@@ -190,7 +313,7 @@ impl Bridge {
                 wake.notify_one();
             }
         });
-        *self.enrollment.lock().unwrap() = Some(task);
+        *enrollment = Some(task);
         Ok(code)
     }
 }
@@ -229,34 +352,40 @@ where
 }
 
 enum Ended {
-    Revoked,
+    Revoked(Option<oneshot::Sender<()>>),
     Replaced,
     Dropped(&'static str),
 }
 
 /// Keeps the host connected while Remote runs: reconnects with backoff, forgets a revoked credential.
-async fn supervise(origin: String, engine: PathBuf, state: Shared, wake: Arc<Notify>) {
+async fn supervise(origin: String, state: Shared, wake: Arc<Notify>) {
     let mut backoff = 1u64;
     loop {
         let Some(credential) = credstore::load(&origin) else {
-            set(&state, |s| { s.paired = false; s.connected = false; s.streaming = false; });
+            set(&state, |s| { s.paired = false; s.connected = false; s.control = None; s.removing = false; s.clear_stream(); });
             wake.notified().await;
             continue;
         };
         set(&state, |s| s.paired = true);
         let started = Instant::now();
-        let ended = session(&origin, &credential, &engine, &state).await;
-        set(&state, |s| { s.connected = false; s.streaming = false; });
+        let ended = session(&origin, &credential, &state).await;
+        set(&state, |s| { s.connected = false; s.control = None; s.removing = false; s.clear_stream(); });
         match ended {
-            Ended::Revoked => {
-                credstore::delete(&origin);
+            Ended::Revoked(ack) => {
+                let deleted = credstore::delete(&origin);
                 set(&state, |s| {
                     s.paired = false;
-                    s.problem = Some("This computer was removed from the dashboard. Select Pair to add it again.".into());
+                    s.set_running(false);
+                    s.problem = ack.is_none().then(|| "This computer was removed from the dashboard. Select Pair to add it again.".into());
                 });
+                if let Some(ack) = ack { let _ = ack.send(()); }
+                if !deleted {
+                    set(&state, |s| s.problem = Some("Removed from the dashboard. Could not clear the saved credential. Retrying...".into()));
+                    sleep(Duration::from_secs(10)).await;
+                }
             }
             Ended::Replaced => {
-                set(&state, |s| s.problem = Some("Another Remote app connected as this computer. Stop and start Remote to take over.".into()));
+                set(&state, |s| s.problem = Some("Another Remote app connected as this computer. Reopen Remote to take over.".into()));
                 wake.notified().await;
             }
             Ended::Dropped(problem) => {
@@ -274,11 +403,30 @@ async fn supervise(origin: String, engine: PathBuf, state: Shared, wake: Arc<Not
     }
 }
 
-async fn session(origin: &str, credential: &DeviceCredential, engine: &Path, state: &Shared) -> Ended {
+/// `uptime` is the computer's. The engine's is sent only while it runs; `os` only when Windows names itself.
+fn health(enabled: bool, state: &Shared) -> Message {
+    let mut report = json!(crate::platform::stats());
+    report["op"] = json!("health");
+    report["enabled"] = json!(enabled);
+    report["appUptime"] = json!(crate::platform::app_uptime());
+    report["version"] = json!(env!("CARGO_PKG_VERSION"));
+    if let Some(seconds) = enabled.then(|| state.lock().unwrap().engine_seconds()).flatten() {
+        report["engineUptime"] = json!(seconds);
+    }
+    if let Some(os) = crate::platform::os_name() {
+        report["os"] = json!(os);
+    }
+    let mut monitors = crate::platform::monitors();
+    monitors.truncate(64); // dashboard protocol limit
+    report["monitors"] = json!(monitors);
+    Message::text(report.to_string())
+}
+
+async fn session(origin: &str, credential: &DeviceCredential, state: &Shared) -> Ended {
     let Ok(url) = endpoint(origin, "/api/host") else { return Ended::Dropped("Invalid dashboard address.") };
     let Ok(mut request) = url.as_str().into_client_request() else { return Ended::Dropped("Invalid dashboard address.") };
     let (Ok(auth), Ok(id)) = (format!("Bearer {}", credential.credential).parse(), credential.device_id.parse()) else {
-        return Ended::Revoked;
+        return Ended::Revoked(None);
     };
     request.headers_mut().insert("Authorization", auth);
     request.headers_mut().insert("X-Remote-Device", id);
@@ -287,30 +435,63 @@ async fn session(origin: &str, credential: &DeviceCredential, engine: &Path, sta
         // Only the dashboard's explicit answer means the device was removed. Any other refusal (a proxy, a
         // dashboard started with the wrong account file) is retried and the credential is kept.
         Ok(Err(tungstenite::Error::Http(r)))
-            if r.status() == 401 && r.headers().get("x-remote-credential").is_some_and(|v| v == "revoked") => return Ended::Revoked,
+            if r.status() == 401 && r.headers().get("x-remote-credential").is_some_and(|v| v == "revoked") => return Ended::Revoked(None),
         Ok(Err(tungstenite::Error::Http(_))) => return Ended::Dropped("The dashboard refused the connection. Retrying…"),
         _ => return Ended::Dropped("Cannot reach the dashboard. Reconnecting…"),
     };
-    set(state, |s| { s.connected = true; s.problem = None; });
+    let (tx, mut commands) = mpsc::unbounded_channel();
+    let mut validated = false;
+    let mut enabled = false;
+    let mut removal = None;
+    let mut heartbeat = tokio::time::interval(Duration::from_secs(5));
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // Outbound frames and health reports must never reset the inbound watchdog.
+    let mut deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let mut process: Option<Engine> = None;
     let (out, mut frames) = mpsc::channel::<(String, Option<Vec<u8>>)>(4);
     loop {
         let reply = tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => return Ended::Dropped("Dashboard timed out. Reconnecting..."),
+            Some(command) = commands.recv() => {
+                match command {
+                    Control::Enabled(on) => {
+                        enabled = on;
+                        if !on {
+                            if let Some(p) = process.take() {
+                                let ended = Message::text(format!("ended {}", p.id));
+                                drop(p);
+                                if !matches!(timeout(Duration::from_secs(5), socket.send(ended)).await, Ok(Ok(()))) {
+                                    return Ended::Dropped("Dashboard disconnected.");
+                                }
+                            }
+                        }
+                        health(enabled, state)
+                    }
+                    Control::Unpair(ack) => {
+                        process = None;
+                        removal = Some(ack);
+                        deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+                        Message::text("unpair")
+                    }
+                }
+            }
+            _ = heartbeat.tick(), if validated && removal.is_none() => health(enabled, state),
             Some((id, frame)) = frames.recv() => {
                 if process.as_ref().is_none_or(|p| p.id != id) { continue; }
                 if let Some(bytes) = frame { Message::binary(bytes) }
-                else { process = None; set(state, |s| s.streaming = false); Message::text(format!("ended {id}")) }
+                else { process = None; set(state, LinkState::clear_stream); Message::text(format!("ended {id}")) }
             }
-            msg = timeout(SILENCE, socket.next()) => {
+            msg = socket.next() => {
+                if validated && removal.is_none() { deadline = tokio::time::Instant::now() + SILENCE; }
                 let msg = match msg {
-                    Ok(Some(Ok(msg))) => msg,
+                    Some(Ok(msg)) => msg,
                     _ => return Ended::Dropped("Lost the connection to the dashboard. Reconnecting…"),
                 };
                 match msg {
-                    Message::Ping(_) => { if socket.flush().await.is_err() { return Ended::Dropped("Lost the connection to the dashboard. Reconnecting…"); } continue; }
+                    Message::Ping(_) => { if !matches!(timeout(Duration::from_secs(5), socket.flush()).await, Ok(Ok(()))) { return Ended::Dropped("Lost the connection to the dashboard. Reconnecting…"); } continue; }
                     Message::Close(frame) => {
                         return match frame.map(|f| u16::from(f.code)) {
-                            Some(REMOVED) => Ended::Revoked,
+                            Some(REMOVED) => Ended::Revoked(removal),
                             Some(REPLACED) => Ended::Replaced,
                             _ => Ended::Dropped("The dashboard closed the connection. Reconnecting…"),
                         };
@@ -319,15 +500,38 @@ async fn session(origin: &str, credential: &DeviceCredential, engine: &Path, sta
                         let Ok(data) = serde_json::from_str::<Value>(&raw) else { continue; };
                         let id = data["id"].as_str().unwrap_or_default();
                         match data["op"].as_str() {
+                            Some("paired") if !validated => {
+                                validated = true;
+                                deadline = tokio::time::Instant::now() + SILENCE;
+                                // Dashboards from before the field speak protocol 1.
+                                let protocol = data["protocol"].as_u64().map_or(Some(1), |p| u32::try_from(p).ok());
+                                set(state, |s| {
+                                    s.dashboard_protocol = protocol;
+                                    s.connected = true;
+                                    s.problem = None;
+                                    s.control = Some(tx.clone());
+                                    enabled = s.running;
+                                });
+                                heartbeat.reset();
+                                health(enabled, state)
+                            }
                             Some("start") => {
-                                if process.is_some() {
+                                if !validated || !enabled || removal.is_some() || process.is_some() || !state.lock().unwrap().running {
                                     Message::text(format!("ended {id}"))
                                 } else {
                                     let access = data["access"].as_str().unwrap_or_default();
                                     let options = data["options"].as_str().unwrap_or_default();
-                                    process = Engine::launch(engine, id, access, options, out.clone()).await;
+                                    if let Ok(engine) = engine_path() {
+                                        process = Engine::launch(&engine, id, access, options, out.clone()).await;
+                                    }
                                     // Always shown here, whatever the dashboard asks: the person at this computer must know.
-                                    set(state, |s| s.streaming = process.is_some());
+                                    set(state, |s| {
+                                        if process.is_some() && s.running {
+                                            s.streaming = true;
+                                            s.viewer = data["viewer"].as_str().map(str::to_owned);
+                                            s.access = Some(access.to_owned());
+                                        }
+                                    });
                                     if process.is_some() { continue; }
                                     Message::text(format!("ended {id}"))
                                 }
@@ -335,16 +539,16 @@ async fn session(origin: &str, credential: &DeviceCredential, engine: &Path, sta
                             Some("stop") => {
                                 if process.as_ref().is_some_and(|p| p.id == id) {
                                     process = None;
-                                    set(state, |s| s.streaming = false);
+                                    set(state, LinkState::clear_stream);
                                 }
                                 continue;
                             }
                             Some("input") => {
                                 if let Some(p) = process.as_mut().filter(|p| p.id == id) {
                                     let Some(line) = data["line"].as_str() else { continue; };
-                                    if line.len() > 64 || line.contains(['\n', '\r']) || p.input.write_all(format!("{line}\n").as_bytes()).await.is_err() {
+                                    if line.len() > 64 || line.contains(['\n', '\r']) || !matches!(timeout(Duration::from_secs(1), p.input.write_all(format!("{line}\n").as_bytes())).await, Ok(Ok(()))) {
                                         process = None;
-                                        set(state, |s| s.streaming = false);
+                                        set(state, LinkState::clear_stream);
                                         Message::text(format!("ended {id}"))
                                     } else { continue; }
                                 } else { continue; }
@@ -392,6 +596,7 @@ impl Engine {
         if !matches!(access, "full" | "user" | "view")
             || id.len() != 32
             || !id.is_ascii()
+            || options.len() > 1024
             || options.contains(['\r', '\n'])
         {
             return None;
@@ -439,5 +644,219 @@ impl Engine {
             input,
             child: Some(child),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio_tungstenite::tungstenite::{
+        handshake::server::{Request, Response},
+        protocol::CloseFrame,
+    };
+
+    #[test]
+    fn protocol_matches_the_dashboard_package() {
+        let shared = include_str!("../../../packages/shared/releases.ts");
+        assert!(shared.contains(&format!("export const BRIDGE_PROTOCOL = {BRIDGE_PROTOCOL};")));
+    }
+
+    #[test]
+    fn engine_uptime_counts_only_while_running() {
+        let mut s = LinkState::default();
+        assert_eq!(s.engine_seconds(), None);
+        s.set_running(true);
+        assert_eq!(s.engine_seconds(), Some(0));
+        s.running_since = Some(Instant::now() - Duration::from_secs(90));
+        s.set_running(true);
+        assert_eq!(s.engine_seconds(), Some(90), "starting again keeps the clock");
+        s.set_running(false);
+        assert_eq!(s.engine_seconds(), None);
+    }
+
+    #[tokio::test]
+    async fn offline_unpair_forgets_locally_and_stops_the_bridge() {
+        // A port nobody listens on: the bridge stays disconnected.
+        let origin = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", listener.local_addr().unwrap())
+        };
+        let bridge = Bridge::start(&origin).unwrap();
+        set(&bridge.state, |s| { s.paired = true; s.set_running(true); });
+        assert!(bridge.unpair().await.is_err(), "the online path still needs the dashboard");
+        bridge.forget().unwrap();
+        let s = bridge.state();
+        assert!(!s.paired && !s.running && s.engine_uptime.is_none());
+        assert!(credstore::load(&origin).is_none());
+        set(&bridge.state, |s| s.connected = true);
+        assert!(bridge.forget().is_err(), "a connected dashboard removes the device itself");
+    }
+
+    #[tokio::test]
+    async fn regenerating_closes_previous_enrollment_and_counts_down() {
+        timeout(Duration::from_secs(8), async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let bridge = Bridge::start(&origin).unwrap();
+            assert!(bridge.enable(true).is_err());
+            assert!(bridge.unpair().await.is_err());
+            let listener = &listener;
+            let serve_code = |code: &'static str| async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut server = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let hello = server.next().await.unwrap().unwrap();
+                let request: Value = serde_json::from_str(hello.to_text().unwrap()).unwrap();
+                assert_eq!(request["op"], "enroll");
+                server
+                    .send(Message::text(
+                        json!({"op":"code", "code":code,"expiresIn":2}).to_string(),
+                    ))
+                    .await
+                    .unwrap();
+                server
+            };
+            let (one, mut first) =
+                tokio::join!(bridge.pair("Test", "desktop"), serve_code("AAAAA-AAAAA"));
+            assert_eq!(one.unwrap(), "AAAAA-AAAAA");
+            assert_eq!(bridge.state().code_expires_in, Some(2));
+            let (two, _second) =
+                tokio::join!(bridge.pair("Test", "desktop"), serve_code("BBBBB-BBBBB"));
+            assert_eq!(two.unwrap(), "BBBBB-BBBBB");
+            assert!(!matches!(first.next().await, Some(Ok(Message::Text(_)))));
+            assert_eq!(bridge.state().code.as_deref(), Some("BBBBB-BBBBB"));
+            sleep(Duration::from_millis(2100)).await;
+            assert!(bridge.state().code.is_none());
+            assert!(bridge.state().code_expires_in.is_none());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn disabled_host_distinguishes_revocation_from_transport_failure() {
+        for close in [REMOVED, 1011] {
+            timeout(Duration::from_secs(5), async {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let origin = format!("http://{}", listener.local_addr().unwrap());
+                let task = tokio::spawn(async move {
+                    let credential = DeviceCredential {
+                        device_id: "a".repeat(32),
+                        credential: "b".repeat(43),
+                    };
+                    session(&origin, &credential, &Shared::default()).await
+                });
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut server = tokio_tungstenite::accept_async(stream).await.unwrap();
+                server
+                    .send(Message::text(r#"{"op":"paired"}"#))
+                    .await
+                    .unwrap();
+                let report = server.next().await.unwrap().unwrap();
+                assert_eq!(
+                    serde_json::from_str::<Value>(report.to_text().unwrap()).unwrap()["enabled"],
+                    false
+                );
+                server
+                    .close(Some(CloseFrame {
+                        code: close.into(),
+                        reason: "".into(),
+                    }))
+                    .await
+                    .unwrap();
+                let ended = task.await.unwrap();
+                if close == REMOVED {
+                    assert!(matches!(ended, Ended::Revoked(None)));
+                } else {
+                    assert!(matches!(ended, Ended::Dropped(_)));
+                }
+            })
+            .await
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn control_survives_stop_and_requires_removal_ack() {
+        timeout(Duration::from_secs(15), async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let state = Shared::default();
+            let shared = state.clone();
+            let task = tokio::spawn(async move {
+                let credential = DeviceCredential {
+                    device_id: "a".repeat(32),
+                    credential: "b".repeat(43),
+                };
+                session(&origin, &credential, &shared).await
+            });
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut server =
+                tokio_tungstenite::accept_hdr_async(stream, |req: &Request, resp: Response| {
+                    assert_eq!(req.uri().path(), "/api/host");
+                    assert_eq!(
+                        req.headers()["Authorization"],
+                        format!("Bearer {}", "b".repeat(43))
+                    );
+                    assert_eq!(req.headers()["X-Remote-Device"], "a".repeat(32));
+                    Ok(resp)
+                })
+                .await
+                .unwrap();
+            assert!(!state.lock().unwrap().connected);
+            server
+                .send(Message::text(r#"{"op":"paired","protocol":2}"#))
+                .await
+                .unwrap();
+            let report = |m: Message, expected: bool| {
+                let json: Value = serde_json::from_str(m.to_text().unwrap()).unwrap();
+                assert_eq!(json["op"], "health");
+                assert_eq!(json["enabled"], expected);
+                assert!(json["uptime"].is_u64() && json["monitors"].is_array());
+                assert!(json["appUptime"].is_u64());
+                assert_eq!(json["version"], env!("CARGO_PKG_VERSION"));
+                // Started through the control channel only: the window never started the engine, so no engine uptime.
+                assert!(json.get("engineUptime").is_none());
+            };
+            report(server.next().await.unwrap().unwrap(), false);
+            assert_eq!(state.lock().unwrap().dashboard_protocol, Some(2));
+            let control = state.lock().unwrap().control.clone().unwrap();
+            control.send(Control::Enabled(true)).unwrap();
+            report(server.next().await.unwrap().unwrap(), true);
+            control.send(Control::Enabled(false)).unwrap();
+            report(server.next().await.unwrap().unwrap(), false);
+            server
+                .send(Message::text(r#"{"op":"start","id":"blocked"}"#))
+                .await
+                .unwrap();
+            assert_eq!(
+                server.next().await.unwrap().unwrap(),
+                Message::text("ended blocked")
+            );
+            report(server.next().await.unwrap().unwrap(), false);
+            let (tx, mut rx) = oneshot::channel();
+            control.send(Control::Unpair(tx)).unwrap();
+            assert_eq!(
+                server.next().await.unwrap().unwrap(),
+                Message::text("unpair")
+            );
+            assert!(matches!(
+                rx.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+            server
+                .close(Some(CloseFrame {
+                    code: REMOVED.into(),
+                    reason: "".into(),
+                }))
+                .await
+                .unwrap();
+            let Ended::Revoked(Some(ack)) = task.await.unwrap() else {
+                panic!("missing confirmation")
+            };
+            ack.send(()).unwrap();
+            rx.await.unwrap();
+        })
+        .await
+        .unwrap();
     }
 }

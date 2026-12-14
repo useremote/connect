@@ -39,8 +39,8 @@ pub fn save(origin: &str, credential: &DeviceCredential) -> Result<(), String> {
     imp::write(&target(origin), &bytes)
 }
 
-pub fn delete(origin: &str) {
-    imp::delete(&target(origin));
+pub fn delete(origin: &str) -> bool {
+    imp::delete(&target(origin))
 }
 
 #[cfg(windows)]
@@ -88,10 +88,11 @@ mod imp {
         if ok == 0 { Err("Windows could not save the device credential.".into()) } else { Ok(()) }
     }
 
-    pub fn delete(target: &str) {
+    pub fn delete(target: &str) -> bool {
+        use windows_sys::Win32::Foundation::{ERROR_NOT_FOUND, GetLastError};
         let name = wide(target);
         // SAFETY: name is NUL-terminated.
-        unsafe { CredDeleteW(name.as_ptr(), CRED_TYPE_GENERIC, 0) };
+        unsafe { CredDeleteW(name.as_ptr(), CRED_TYPE_GENERIC, 0) != 0 || GetLastError() == ERROR_NOT_FOUND }
     }
 }
 
@@ -117,9 +118,11 @@ mod imp {
         f.write_all(blob).map_err(|e| e.to_string())
     }
 
-    pub fn delete(target: &str) {
-        if let Some(p) = path(target) {
-            let _ = fs::remove_file(p);
+    pub fn delete(target: &str) -> bool {
+        let Some(p) = path(target) else { return false };
+        match fs::remove_file(p) {
+            Ok(()) => true,
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
         }
     }
 }

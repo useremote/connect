@@ -4,6 +4,8 @@
 //!
 mod bridge;
 mod credstore;
+mod platform;
+mod updates;
 use bridge::Bridge;
 
 use std::{fs, path::PathBuf, sync::{Arc, Mutex}};
@@ -41,8 +43,7 @@ struct Host {
     connection: Mutex<Option<Connection>>,
     device: Mutex<Device>,
     file: Option<PathBuf>,
-    /** Release pages from the last update check. Only these can be opened in the browser. */
-    release_urls: Mutex<Vec<String>>,
+    verified: Mutex<Vec<updates::Installer>>,
 }
 
 #[derive(Serialize)]
@@ -51,7 +52,12 @@ struct Status {
     device: Device,
     /// The name Windows uses, which Restore in the edit dialog puts back.
     system_name: String,
-    running: bool,
+    #[serde(flatten)]
+    stats: platform::Stats,
+    /// Seconds since this app started. `uptime` (in stats) is the computer's; the engine's is in link.
+    app_uptime: u64,
+    startup: bool,
+    engine_version: Option<String>,
     #[serde(flatten)]
     link: bridge::LinkState,
     /// The dashboard origin, or None until one is set or found.
@@ -70,13 +76,11 @@ fn normalize(address: &str) -> Result<String, String> {
     Ok(bridge::pin_loopback(address)?.origin().ascii_serialization())
 }
 
-/// A dashboard running on this computer, offered for the person to confirm. Never used without that:
-/// any local program could answer on this port.
-async fn find_local() -> Option<String> {
-    let client = reqwest::Client::builder().timeout(std::time::Duration::from_millis(800)).build().ok()?;
-    let origin = "http://127.0.0.1:5173";
-    let body = client.get(format!("{origin}/api/auth/session")).send().await.ok()?.json::<serde_json::Value>().await.ok()?;
-    (body.get("setupNeeded").is_some() && body.get("methods").is_some()).then(|| origin.to_owned())
+fn engine_version() -> Option<String> {
+    let marker = bridge::engine_path().ok()?.with_file_name("ENGINE_COMMIT.txt");
+    let raw = fs::read_to_string(marker).ok()?;
+    let commit = raw.trim();
+    (commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit())).then(|| commit.to_owned())
 }
 
 impl Host {
@@ -107,27 +111,33 @@ impl Host {
             }
             Some(saved)
         });
+        let connection = connection.or_else(|| {
+            let origin = normalize(option_env!("REMOTE_DEFAULT_DASHBOARD")?).ok()?;
+            Some(Connection { origin })
+        });
+        // Revalidate saved credentials even when local capture is disabled.
+        let bridge = connection.as_ref().and_then(|c| Bridge::start(&c.origin).ok()).map(Arc::new);
         Host {
-            bridge: Mutex::new(None),
+            bridge: Mutex::new(bridge),
             connection: Mutex::new(connection),
             device: Mutex::new(device),
             file,
-            release_urls: Mutex::new(Vec::new()),
+            verified: Mutex::new(Vec::new()),
         }
     }
 
     fn status(&self) -> Status {
         let host = self.bridge.lock().unwrap();
         let dashboard = self.connection.lock().unwrap().as_ref().map(|c| c.origin.clone());
-        let link = match (host.as_ref(), dashboard.as_deref()) {
-            (Some(b), _) => b.state(),
-            (None, Some(origin)) => bridge::LinkState::idle(credstore::load(origin).is_some()),
-            _ => Default::default(),
-        };
+        let link = host.as_ref().map(|b| b.state()).unwrap_or_default();
+        drop(host);
         Status {
             device: self.device.lock().unwrap().clone(),
             system_name: computer_name(),
-            running: host.is_some(),
+            stats: platform::stats(),
+            app_uptime: platform::app_uptime(),
+            startup: platform::startup(),
+            engine_version: engine_version(),
             link,
             dashboard,
             dashboard_fixed: fixed_origin().is_some(),
@@ -194,33 +204,84 @@ fn status(host: State<Host>) -> Status {
 
 #[tauri::command]
 async fn start(host: State<'_, Host>) -> Result<Status, String> {
-    let known = host.connection.lock().unwrap().clone();
-    // A dashboard address built into this copy of the app is trusted like a saved one.
-    let built_in = option_env!("REMOTE_DEFAULT_DASHBOARD").and_then(|o| normalize(o).ok());
-    let connection = match (known, built_in) {
-        (Some(c), _) => c,
-        (None, Some(origin)) => {
-            host.save_connection(Connection { origin: origin.clone() })?;
-            Connection { origin }
-        }
-        (None, None) => return Err("Set the dashboard address first.".into()),
-    };
-    let bridge = Bridge::start(&connection.origin)?;
-    *host.bridge.lock().unwrap() = Some(Arc::new(bridge));
+    host.bridge.lock().unwrap().as_ref().ok_or("Pair this computer first.")?.enable(true)?;
     Ok(host.status())
 }
 
-/// Stopping drops the link: the engine and any stream end at once.
 #[tauri::command]
-fn stop(host: State<Host>) -> Status {
-    *host.bridge.lock().unwrap() = None;
-    host.status()
+fn stop(host: State<Host>) -> Result<Status, String> {
+    if let Some(bridge) = host.bridge.lock().unwrap().as_ref() {
+        bridge.enable(false)?;
+    }
+    Ok(host.status())
+}
+
+#[tauri::command]
+async fn unpair(host: State<'_, Host>) -> Result<Status, String> {
+    let bridge = host.bridge.lock().unwrap().clone().ok_or("This computer isn't paired.")?;
+    bridge.unpair().await?;
+    Ok(host.status())
+}
+
+/// Unpairs while the dashboard can't be reached: this computer forgets its credential and starts over with
+/// the same dashboard address. The dashboard lists the device until it is removed there.
+#[tauri::command]
+fn forget_pairing(host: State<Host>) -> Result<Status, String> {
+    let result = {
+        let mut slot = host.bridge.lock().unwrap();
+        let bridge = slot.clone().ok_or("This computer isn't paired.")?;
+        let state = bridge.state();
+        if !state.paired {
+            return Err("This computer isn't paired.".into());
+        }
+        if state.connected {
+            return Err("The dashboard is connected. Use Unpair so it removes this computer too.".into());
+        }
+        let result = bridge.forget();
+        // Start a fresh bridge for the same dashboard: it finds no credential and waits to be paired.
+        let origin = host.connection.lock().unwrap().as_ref().map(|c| c.origin.clone());
+        *slot = origin.and_then(|o| Bridge::start(&o).ok()).map(Arc::new);
+        result
+    };
+    result?;
+    Ok(host.status())
+}
+
+#[tauri::command]
+fn set_startup(host: State<Host>, enabled: bool) -> Result<Status, String> {
+    platform::set_startup(enabled)?;
+    Ok(host.status())
+}
+
+// Deliberately allowlist scalar fields. Never include dashboard, device or viewer
+// identities, codes, raw error messages, environment variables or credentials.
+fn diagnostics(s: &Status) -> serde_json::Value {
+    serde_json::json!({
+        "version": env!("CARGO_PKG_VERSION"), "engineVersion": s.engine_version,
+        "os": std::env::consts::OS, "architecture": std::env::consts::ARCH,
+        "startup": s.startup, "running": s.link.running, "paired": s.link.paired,
+        "connected": s.link.connected, "streaming": s.link.streaming, "health": s.stats,
+        "appUptime": s.app_uptime, "engineUptime": s.link.engine_uptime,
+        "events": s.link.events,
+    })
+}
+
+#[tauri::command]
+fn export_diagnostics(host: State<Host>) -> Result<String, String> {
+    use std::io::Write;
+    let dir = host.file.as_ref().and_then(|p| p.parent()).ok_or("Cannot locate host settings.")?;
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let path = dir.join(format!("Remote-diagnostics-{stamp}.json"));
+    let data = serde_json::to_vec_pretty(&diagnostics(&host.status())).map_err(|e| e.to_string())?;
+    fs::File::create_new(&path).and_then(|mut f| f.write_all(&data)).map_err(|e| e.to_string())?;
+    Ok(path.display().to_string())
 }
 
 /// Shows a new one-time code. Entering it in the dashboard's Add device pairs this computer.
 #[tauri::command]
 async fn pair(host: State<'_, Host>) -> Result<Status, String> {
-    let bridge = host.bridge.lock().unwrap().clone().ok_or("Start Remote first.")?;
+    let bridge = host.bridge.lock().unwrap().clone().ok_or("Copy setup from the dashboard first.")?;
     let device = host.device.lock().unwrap().clone();
     bridge.pair(&device.name, &device.kind).await?;
     Ok(host.status())
@@ -247,22 +308,25 @@ fn edit_device(host: State<Host>, name: String, kind: String) -> Result<Status, 
     Ok(host.status())
 }
 
-/// A dashboard found on this computer, to fill in the Dashboard dialog.
-#[tauri::command]
-async fn suggest_dashboard() -> Option<String> {
-    find_local().await
-}
-
-/// Saves the dashboard address. Pairing with it is a separate step.
+/// The UI confirms the remote-setup: string and passes its decoded origin.
 #[tauri::command]
 fn set_dashboard(host: State<Host>, address: String) -> Result<Status, String> {
     if fixed_origin().is_some() {
         return Err("REMOTE_ORIGIN sets the dashboard for this session.".into());
     }
-    if host.bridge.lock().unwrap().is_some() {
-        return Err("Stop Remote before changing the dashboard.".into());
+    let origin = normalize(&address)?;
+    if reqwest::Url::parse(&address).ok().is_none_or(|u| u.origin().ascii_serialization() != address) {
+        return Err("Copy a valid setup string from the dashboard.".into());
     }
-    host.save_connection(Connection { origin: normalize(&address)? })?;
+    {
+        let mut bridge = host.bridge.lock().unwrap();
+        if bridge.as_ref().is_some_and(|b| b.state().paired) {
+            return Err("Unpair this computer before changing dashboards.".into());
+        }
+        let next = Bridge::start(&origin)?;
+        host.save_connection(Connection { origin })?;
+        *bridge = Some(Arc::new(next));
+    }
     Ok(host.status())
 }
 
@@ -275,6 +339,8 @@ const UPDATE_REPO: &str = "useremote/remote";
 
 #[derive(Deserialize)]
 struct GitHubRelease {
+    #[serde(default)]
+    assets: Vec<updates::Asset>,
     tag_name: String,
     name: Option<String>,
     body: Option<String>,
@@ -302,6 +368,8 @@ struct Release {
 struct ReleaseCheck {
     current: String,
     releases: Vec<Release>,
+    installable: bool,
+    blocked: Option<String>,
 }
 
 type Version = (u64, u64, u64, String);
@@ -343,7 +411,11 @@ fn newer_releases(current: &str, list: Vec<GitHubRelease>) -> Vec<Release> {
     let mut found: Vec<(Version, GitHubRelease)> = list
         .into_iter()
         .filter(|r| !r.draft && !r.prerelease)
-        .filter_map(|r| parse_version(&r.tag_name).map(|v| (v, r)))
+        .filter_map(|r| {
+            let v = parse_version(&r.tag_name)?;
+            let plain = format!("{}.{}.{}", v.0, v.1, v.2);
+            (v.3.is_empty() && r.tag_name.strip_prefix('v').unwrap_or(&r.tag_name) == plain).then_some((v, r))
+        })
         .filter(|(v, _)| compare_versions(v, &now).is_gt())
         .collect();
     found.sort_by(|a, b| compare_versions(&b.0, &a.0));
@@ -390,28 +462,64 @@ async fn fetch_releases(repo: &str, token: Option<&str>) -> Result<Vec<GitHubRel
 
 #[tauri::command]
 async fn check_update(app: AppHandle, host: State<'_, Host>) -> Result<ReleaseCheck, String> {
-    #[cfg(debug_assertions)]
-    if std::env::var_os("REMOTE_TEST_DIR").is_some() {
-        return Ok(ReleaseCheck { current: app.package_info().version.to_string(), releases: vec![] });
-    }
     let current = app.package_info().version.to_string();
     let repo = std::env::var("REMOTE_UPDATE_REPO").unwrap_or_else(|_| UPDATE_REPO.into());
     let token = std::env::var("REMOTE_UPDATE_TOKEN").or_else(|_| std::env::var("GITHUB_TOKEN")).ok();
-    let releases = newer_releases(&current, fetch_releases(&repo, token.as_deref()).await?);
-    *host.release_urls.lock().unwrap() = releases.iter().map(|r| r.url.clone()).collect();
-    Ok(ReleaseCheck { current, releases })
+    let list = fetch_releases(&repo, token.as_deref()).await?;
+    // Offer only releases the dashboard can serve. Until it has connected, keep this app's own protocol.
+    let dashboard = host.bridge.lock().unwrap().as_ref().and_then(|b| b.state().dashboard_protocol);
+    let protocol = dashboard.unwrap_or(bridge::BRIDGE_PROTOCOL);
+    let mut incompatible = false;
+    let mut valid = Vec::new();
+    let mut installers = Vec::new();
+    let key = option_env!("REMOTE_RELEASE_PUBLIC_KEY").filter(|s| !s.is_empty());
+    if let Some(key) = key {
+        for release in list.into_iter().filter(|r| !r.draft && !r.prerelease) {
+            let Some(version) = parse_version(&release.tag_name) else { continue };
+            let plain = format!("{}.{}.{}", version.0, version.1, version.2);
+            if release.tag_name.strip_prefix('v').unwrap_or(&release.tag_name) != plain ||
+                !parse_version(&current).is_some_and(|now| compare_versions(&version, &now).is_gt()) { continue; }
+            if let Ok(installer) = updates::verify(&repo, &release, &plain, key, token.as_deref()).await {
+                if installer.protocol != protocol {
+                    incompatible = true;
+                    continue;
+                }
+                installers.push(installer);
+                valid.push(release);
+            }
+        }
+    }
+    let releases = newer_releases(&current, valid);
+    *host.verified.lock().unwrap() = installers;
+    let blocked = if key.is_none() {
+        Some("No release signing key is configured.".into())
+    } else if releases.is_empty() && incompatible {
+        Some(if dashboard.is_some() { "A newer Remote needs a different dashboard version. Update the dashboard first." }
+            else { "A newer Remote needs a different dashboard version. Connect to the dashboard to check it." }.into())
+    } else { None };
+    Ok(ReleaseCheck { current, installable: !releases.is_empty(), releases, blocked })
 }
 
 #[tauri::command]
-fn install_update(version: String) -> Result<Status, String> {
-    // Services stop and restart around the install once it exists.
-    Err(format!("Installing updates isn't set up yet. Download Remote {version} from GitHub instead."))
+async fn install_update(version: String, app: AppHandle, host: State<'_, Host>) -> Result<Status, String> {
+    let installer = host.verified.lock().unwrap().iter().find(|i| i.version == version)
+        .cloned().ok_or("Check for a verified update first.")?;
+    let token = std::env::var("REMOTE_UPDATE_TOKEN").or_else(|_| std::env::var("GITHUB_TOKEN")).ok();
+    let (dir, file) = installer.download(token.as_deref()).await?;
+    if host.status().link.streaming { return Err("End the active session before updating.".into()); }
+    std::process::Command::new(&file).current_dir(dir.path())
+        .env_remove("REMOTE_UPDATE_TOKEN").env_remove("GITHUB_TOKEN")
+        .spawn().map_err(|_| "Windows could not launch the verified installer.")?;
+    // The installer needs the application closed. Keep its verified executable available after exit.
+    let _ = dir.keep();
+    app.exit(0);
+    Ok(host.status())
 }
 
 /// Opens a release page from the last check in the default browser.
 #[tauri::command]
 fn open_release(host: State<Host>, url: String) -> Result<(), String> {
-    if !host.release_urls.lock().unwrap().contains(&url) {
+    if !host.verified.lock().unwrap().iter().any(|i| i.page == url) {
         return Err("That isn't a release from the last update check.".into());
     }
     #[cfg(windows)]
@@ -420,6 +528,8 @@ fn open_release(host: State<Host>, url: String) -> Result<(), String> {
 }
 
 fn main() {
+    platform::mark_started();
+    std::thread::spawn(updates::clean_stale);
     tauri::Builder::default()
         .setup(|app| {
             let dir = app.path().app_config_dir().ok();
@@ -430,7 +540,7 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![status, start, stop, pair, edit_device, set_dashboard,
-            suggest_dashboard, check_update, install_update, open_release])
+            unpair, forget_pairing, set_startup, export_diagnostics, check_update, install_update, open_release])
         .run(tauri::generate_context!())
         .expect("Remote could not start");
 }
@@ -439,8 +549,31 @@ fn main() {
 mod tests {
     use super::*;
 
+    #[test]
+    fn diagnostics_exclude_private_fields() {
+        let mut link = bridge::LinkState::default();
+        link.code = Some("private-code".into());
+        link.viewer = Some("private-viewer".into());
+        link.problem = Some("private-problem".into());
+        let status = Status {
+            device: Device { name: "private-device".into(), kind: "desktop".into(), synced: false },
+            system_name: "private-name".into(), stats: platform::Stats::default(), app_uptime: 0,
+            startup: false, engine_version: None, link,
+            dashboard: Some("https://private-host".into()), dashboard_fixed: false,
+        };
+        let report = diagnostics(&status);
+        assert!(!report.to_string().contains("private"));
+        assert_eq!(report["running"], false);
+        let ui = serde_json::to_value(status).unwrap();
+        assert_eq!(ui["viewer"], "private-viewer");
+        assert_eq!(ui["running"], false);
+        assert_eq!(ui["uptime"], 0);
+        assert!(ui.get("engineVersion").is_some());
+    }
+
     fn release(tag: &str, draft: bool, prerelease: bool) -> GitHubRelease {
         GitHubRelease {
+            assets: vec![],
             tag_name: tag.into(),
             name: None,
             body: Some(format!("Notes for {tag}")),
@@ -489,6 +622,6 @@ mod tests {
     fn reads_github_releases() {
         let repo = std::env::var("REMOTE_UPDATE_TEST_REPO").unwrap_or_else(|_| "tauri-apps/tauri".into());
         let list = tauri::async_runtime::block_on(fetch_releases(&repo, None)).expect("GitHub releases");
-        assert!(!newer_releases("0.0.1", list).is_empty());
+        assert!(!list.is_empty());
     }
 }

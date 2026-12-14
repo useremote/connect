@@ -12,6 +12,10 @@ path = "src/main.rs"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+base64 = "0.22"
+ed25519-dalek = "2.2"
+sha2 = "0.10"
+tempfile = "3"
 tokio = { version = "1", features = ["io-util", "process", "sync", "time", "macros", "rt-multi-thread"] }
 tokio-tungstenite = { version = "0.28", features = ["native-tls"] }
 futures-util = "0.3"
@@ -23,4 +27,5 @@ serde_json = "1"
 reqwest = { version = "0.13", default-features = false, features = ["native-tls", "json"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Credentials", "Win32_System_SystemInformation", "Win32_System_Power"] }
+windows = { version = "0.62", features = ["Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Credentials", "Win32_System_SystemInformation", "Win32_System_Power", "Win32_System_Threading", "Win32_System_Registry"] }

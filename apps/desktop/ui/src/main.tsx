@@ -1,5 +1,6 @@
 import { render } from "preact";
 import { Fragment, useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { getVersion } from "@tauri-apps/api/app";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { CSPProvider } from "@cloudflare/kumo/primitives/csp-provider";
@@ -9,11 +10,20 @@ import { Dialog } from "@cloudflare/kumo/components/dialog";
 import { Input } from "@cloudflare/kumo/components/input";
 import { InputGroup } from "@cloudflare/kumo/components/input-group";
 import { LayerCard } from "@cloudflare/kumo/components/layer-card";
+import { Meter } from "@cloudflare/kumo/components/meter";
+import { Switch } from "@cloudflare/kumo/components/switch";
+import { Toasty, createKumoToastManager } from "@cloudflare/kumo/components/toast";
 import { Text } from "@cloudflare/kumo/components/text";
 import { Tooltip, TooltipProvider } from "@cloudflare/kumo/components/tooltip";
 import {
   ArrowCircleUpIcon,
   ArrowCounterClockwiseIcon,
+  ArrowsClockwiseIcon,
+  CheckCircleIcon,
+  CheckIcon,
+  CopyIcon,
+  FileArrowDownIcon,
+  LinkBreakIcon,
   CloudIcon,
   CpuIcon,
   DesktopIcon,
@@ -44,15 +54,34 @@ type Status = {
   connected: boolean;
   paired: boolean;
   streaming: boolean;
+  /** Seconds since Windows started. */
+  uptime: number;
+  /** Seconds since this app started. */
+  appUptime: number;
+  /** Seconds since the engine was started. Missing while it is stopped. */
+  engineUptime?: number | null;
+  /** System CPU and memory use in percent. Missing when the host can't read them. */
+  cpu?: number;
+  memory?: number;
+  /** Who is streaming, and what they may do. */
+  viewer?: string;
+  access?: string;
+  /** Whether Remote starts with Windows. */
+  startup: boolean;
+  engineVersion?: string;
   code: string | null;
   codeExpiresIn: number | null;
   problem: string | null;
   dashboard: string | null;
   dashboardFixed: boolean;
 };
-type Problem = { title: string; message: string };
 
 const appWindow = getCurrentWindow();
+
+/** Ordinary notices go after 5 seconds, as in the dashboard. Failures stay until closed. */
+const toasts = createKumoToastManager();
+const tell = (title: string, description?: string) => toasts.add({ title, description, timeout: 5000 });
+const fail = (title: string, error: unknown) => toasts.add({ title, description: message(error), variant: "error", timeout: 0 });
 
 /** The same icon set, order and labels as the dashboard's Edit device dialog. */
 const deviceIcons: { type: DeviceType; label: string; icon: Icon }[] = [
@@ -138,7 +167,7 @@ function WindowButton({ label, icon, danger, onClick }: { label: string; icon: R
 }
 
 /** The window has no system title bar, so the header drags the window and holds its controls. */
-function TitleBar({ update, paired }: { update?: ReactNode; paired: boolean }) {
+function TitleBar({ paired }: { paired: boolean }) {
   const [maximized, setMaximized] = useState(false);
   useEffect(() => {
     const sync = () => void appWindow.isMaximized().then(setMaximized);
@@ -156,7 +185,6 @@ function TitleBar({ update, paired }: { update?: ReactNode; paired: boolean }) {
       <Badge appearance="dot" variant="neutral">
         {paired ? "Paired" : "Not paired"}
       </Badge>
-      {update}
       <span aria-hidden className="mx-1.5 h-4 w-px bg-kumo-line" />
       <div className="flex items-center gap-1">
         <WindowButton label="Minimize" icon={<MinimizeGlyph />} onClick={() => void appWindow.minimize()} />
@@ -217,82 +245,199 @@ function req(label: string) {
   );
 }
 
-/** The dashboard's address. Pairing then needs only the code this app shows. */
+// ---------- dashboard setup ----------
+// The Add device dialog in the dashboard gives out "remote-setup:" plus its canonical origin. Pasting that string
+// replaces typing an address. The origin it carries is shown for a trust decision before anything is saved.
+
+const SETUP_PREFIX = "remote-setup:";
+
+/** The origin a setup string carries, or why the string can't be used. */
+function parseSetup(input: string): { origin: string } | { error: string } {
+  const text = input.trim();
+  if (!text.startsWith(SETUP_PREFIX)) return { error: `Paste the setup string from Add device. It starts with ${SETUP_PREFIX}` };
+  let url: URL;
+  try {
+    url = new URL(text.slice(SETUP_PREFIX.length));
+  } catch {
+    return { error: "The setup string doesn't hold a valid address. Copy it again from Add device." };
+  }
+  if (url.protocol !== "https:" && url.protocol !== "http:") return { error: "The setup string must hold an http or https address." };
+  if (url.username || url.password || url.search || url.hash || url.pathname !== "/") return { error: "The setup string must hold only the dashboard's origin. Copy it again from Add device." };
+  return { origin: url.origin };
+}
+
+/**
+ * Pairing needs only the code this app shows once the dashboard is known. The saved dashboard stays untouched until the
+ * origin in a pasted setup string is confirmed.
+ */
 function DashboardDialog({ open, saved, onOpenChange, onSaved }: { open: boolean; saved: string | null; onOpenChange: (open: boolean) => void; onSaved: (s: Status) => void }) {
-  const [address, setAddress] = useState("");
+  const [text, setText] = useState("");
   const [error, setError] = useState("");
+  const [origin, setOrigin] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   useEffect(() => {
     if (!open) return;
-    setAddress(saved ?? "");
+    setText("");
     setError("");
-    // A dashboard running on this computer is offered, never used until Save.
-    if (!saved) void invoke<string | null>("suggest_dashboard").then((found) => found && setAddress((a) => a || found));
+    setOrigin(null);
   }, [open]);
+
+  const save = async () => {
+    if (!origin) return;
+    setSaving(true);
+    try {
+      onSaved(await invoke<Status>("set_dashboard", { address: origin }));
+      onOpenChange(false);
+    } catch (err) {
+      setError(message(err));
+      setOrigin(null);
+    } finally {
+      setSaving(false);
+    }
+  };
+
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
       <Dialog size="lg" className="grid gap-6 p-8">
-        <div className="grid gap-1.5">
-          <Dialog.Title className="text-lg font-semibold">Dashboard</Dialog.Title>
-          <Dialog.Description className="text-base text-kumo-subtle">The address you open the Remote dashboard at.</Dialog.Description>
-        </div>
-        <form
-          id="dashboard"
-          className="grid gap-4"
-          onSubmit={async (e) => {
-            e.preventDefault();
-            setSaving(true);
-            try {
-              onSaved(await invoke<Status>("set_dashboard", { address }));
-              onOpenChange(false);
-            } catch (err) {
-              setError(message(err));
-            } finally {
-              setSaving(false);
-            }
-          }}
-        >
-          <Input
-            label={req("Dashboard address")}
-            type="url"
-            placeholder="https://remote.example.com"
-            value={address}
-            onChange={(e) => setAddress(e.currentTarget.value)}
-            required
-            autoComplete="off"
-            error={error || undefined}
-          />
-        </form>
-        <div className="flex justify-end gap-2">
-          <Button onClick={() => onOpenChange(false)}>Cancel</Button>
-          <Button variant="primary" type="submit" form="dashboard" loading={saving}>
-            Save
-          </Button>
-        </div>
+        {origin ? (
+          <>
+            <div className="grid gap-1.5">
+              <Dialog.Title className="text-lg font-semibold">Trust this dashboard?</Dialog.Title>
+              <Dialog.Description className="text-base text-kumo-subtle">
+                After you pair and start Remote, this dashboard can view and control your computer. Continue only if you trust its owner and recognize this address.
+              </Dialog.Description>
+            </div>
+            <div className="selectable rounded-lg bg-kumo-recessed px-4 py-3 ring ring-kumo-line">
+              <span className="font-mono text-base break-all text-kumo-default">{origin}</span>
+            </div>
+            {saved && saved !== origin && <p className="m-0 text-base text-kumo-subtle">It replaces {saved}.</p>}
+            <div className="flex justify-end gap-2">
+              <Button onClick={() => setOrigin(null)}>Back</Button>
+              <Button variant="primary" loading={saving} onClick={() => void save()}>
+                Trust and save
+              </Button>
+            </div>
+          </>
+        ) : (
+          <>
+            <div className="grid gap-1.5">
+              <Dialog.Title className="text-lg font-semibold">Dashboard</Dialog.Title>
+              <Dialog.Description className="text-base text-kumo-subtle">Copy the setup string from Add device in your dashboard and paste it here.</Dialog.Description>
+            </div>
+            <form
+              id="dashboard"
+              className="grid gap-4"
+              onSubmit={(e) => {
+                e.preventDefault();
+                const parsed = parseSetup(text);
+                if ("error" in parsed) setError(parsed.error);
+                else {
+                  setError("");
+                  setOrigin(parsed.origin);
+                }
+              }}
+            >
+              <Input
+                label={req("Setup string")}
+                placeholder={`${SETUP_PREFIX}https://remote.example.com`}
+                value={text}
+                onChange={(e) => {
+                  setText(e.currentTarget.value);
+                  setError("");
+                }}
+                required
+                autoComplete="off"
+                spellCheck={false}
+                error={error || undefined}
+              />
+            </form>
+            <div className="flex justify-end gap-2">
+              <Button onClick={() => onOpenChange(false)}>Cancel</Button>
+              <Button variant="primary" type="submit" form="dashboard">
+                Continue
+              </Button>
+            </div>
+          </>
+        )}
       </Dialog>
     </Dialog.Root>
   );
 }
 
-/** Paired and connected, paired and reconnecting, a code to enter, or not paired. */
+/** Copies text and says so. The icon turns into a check for a moment. */
+function CopyButton({ text, label, onFail }: { text: string; label: string; onFail: (title: string, error: unknown) => void }) {
+  const [copied, setCopied] = useState(false);
+  useEffect(() => {
+    if (!copied) return;
+    const timer = setTimeout(() => setCopied(false), 2000);
+    return () => clearTimeout(timer);
+  }, [copied]);
+  return (
+    <Button
+      variant="secondary"
+      icon={copied ? <CheckIcon className="text-kumo-success" /> : <CopyIcon />}
+      onClick={() =>
+        navigator.clipboard.writeText(text).then(
+          () => setCopied(true),
+          (e) => onFail("Couldn't copy", e),
+        )
+      }
+    >
+      {copied ? "Copied" : label}
+    </Button>
+  );
+}
+
+const clock = (seconds: number) => `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+
+/** Paired and connected, paired and reconnecting, a code to enter with its countdown, or not paired. */
 function PairingStatus({ status }: { status: Status | null }) {
   if (status?.paired)
     return (
       <span className="flex min-w-0 flex-1 items-center gap-2 text-base font-medium text-kumo-default" aria-live="polite">
         <span>Paired</span>
-        {status.running && <Badge variant={status.connected ? "primary" : "secondary"}>{status.connected ? "Connected" : "Reconnecting"}</Badge>}
       </span>
     );
-  if (status?.code) {
-    const left = status.codeExpiresIn ?? 0;
+  if (status?.code)
     return (
       <span className="grid min-w-0 flex-1 gap-0.5">
-        <span className="font-mono text-2xl font-semibold text-kumo-default" aria-live="polite">{status.code}</span>
-        <span className="text-base text-kumo-subtle">Enter it in Add device. Expires in {Math.floor(left / 60)}:{String(left % 60).padStart(2, "0")}</span>
+        <span className="font-mono text-2xl font-semibold text-kumo-default" aria-label={`Pairing code ${status.code.split("").join(" ")}`}>
+          {status.code}
+        </span>
+        <span role="timer" className="text-base text-kumo-subtle">
+          Enter it in Add device. Expires in {clock(status.codeExpiresIn ?? 0)}
+        </span>
       </span>
     );
-  }
-  return <span className="min-w-0 flex-1 truncate text-base font-medium text-kumo-default" aria-live="polite">Not paired</span>;
+  return (
+    <span className="min-w-0 flex-1 truncate text-base font-medium text-kumo-default" aria-live="polite">
+      Not paired
+    </span>
+  );
+}
+
+/** Removing the pairing signs this computer out of the dashboard, so it asks first. Offline, only this computer forgets it. */
+function UnpairDialog({ open, onOpenChange, busy, offline, onConfirm }: { open: boolean; onOpenChange: (open: boolean) => void; busy: boolean; offline: boolean; onConfirm: () => void }) {
+  return (
+    <Dialog.Root open={open} onOpenChange={onOpenChange}>
+      <Dialog size="base" className="grid gap-6 p-8">
+        <div className="grid gap-1.5">
+          <Dialog.Title className="text-lg font-semibold">{offline ? "Unpair without the dashboard?" : "Unpair this computer?"}</Dialog.Title>
+          <Dialog.Description className="text-base text-kumo-subtle">
+            {offline
+              ? "The dashboard can't be reached, so only this computer forgets the pairing. The dashboard still lists it until you remove it there, but it can no longer connect. Pair again with a new code to bring it back."
+              : "The dashboard will no longer be able to reach it. Pair again with a new code to bring it back."}
+          </Dialog.Description>
+        </div>
+        <div className="flex justify-end gap-2">
+          <Button onClick={() => onOpenChange(false)}>Cancel</Button>
+          <Button variant="destructive" loading={busy} onClick={onConfirm}>
+            Unpair
+          </Button>
+        </div>
+      </Dialog>
+    </Dialog.Root>
+  );
 }
 
 function EditDeviceDialog({
@@ -475,32 +620,56 @@ function ReleaseLog({ releases }: { releases: Release[] }) {
   );
 }
 
+/** The shared check, plus whether this build can install the update itself. Without it, the release is only shown. */
+type Check = ReleaseCheck & { installable?: boolean };
+
+const timeFormat = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
+
 /**
- * The update button sits right of the pairing status and shows only while GitHub has a newer release.
- * Updating resets running services, so that asks first. With nothing running it updates straight away.
+ * The Updates section is always visible: versions, the last check and a refresh button. Notes open when a newer release
+ * exists. Installing is offered only when the check says it can be done, and asks first. Nothing is installed otherwise.
  */
-function useUpdates(running: boolean, onStatus: (s: Status) => void, report: (title: string, error: unknown) => void) {
-  const [check, setCheck] = useState<ReleaseCheck | null>(null);
+function useUpdates(running: boolean, engineVersion: string | undefined, onStatus: (s: Status) => void, report: (title: string, error: unknown) => void, tell: (title: string, description?: string) => void) {
+  const [check, setCheck] = useState<Check | null>(null);
+  const [installed, setInstalled] = useState("");
+  useEffect(() => { void getVersion().then(setInstalled, () => {}); }, []);
+  const [checkedAt, setCheckedAt] = useState<Date | null>(null);
+  const [checking, setChecking] = useState(false);
   const [shown, setShown] = useState<Release[]>([]);
   const [logOpen, setLogOpen] = useState(false);
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [installing, setInstalling] = useState(false);
 
+  /** A failed check (offline, or a private repository without a token) is shown in the section, which says why. */
+  const run = async (manual: boolean) => {
+    setChecking(true);
+    let result: Check;
+    try {
+      result = await (manual ? atLeast(invoke<Check>("check_update")) : invoke<Check>("check_update"));
+    } catch (e) {
+      result = { current: "", releases: [], error: message(e) };
+    }
+    setCheck((before) => (result.error && before?.current ? { ...result, current: before.current } : result));
+    setCheckedAt(new Date());
+    setChecking(false);
+    if (!manual) return;
+    if (result.error) report("Couldn't check for updates", result.error);
+    else if (!result.releases.length) tell("No verified update is available", result.blocked);
+  };
   useEffect(() => {
-    // A failed check (offline, or a private repository without a token) shows the button, which says why.
-    const run = () => invoke<ReleaseCheck>("check_update").then(setCheck, (e) => setCheck({ current: "", releases: [], error: message(e) }));
-    void run();
-    const timer = setInterval(run, CHECK_EVERY_MS);
+    void run(false);
+    const timer = setInterval(() => void run(false), CHECK_EVERY_MS);
     return () => clearInterval(timer);
   }, []);
   useEffect(() => {
     // Keep the last list while the dialogs animate closed, even if a later check clears it.
-    if (check?.releases.length) setShown(check.releases);
+    setShown(check?.installable ? check.releases : []);
   }, [check]);
 
-  const releases = check?.releases ?? [];
+  const releases = check?.installable ? check.releases : [];
   const latest = shown[0];
   const error = releases.length ? "" : (check?.error ?? "");
+  const installable = check?.installable === true;
 
   const install = async () => {
     if (!latest) return;
@@ -516,19 +685,46 @@ function useUpdates(running: boolean, onStatus: (s: Status) => void, report: (ti
     }
   };
 
-  const button = error ? (
-    <Tooltip
-      content="Couldn't check for updates"
-      render={<Button variant="ghost" shape="square" size="sm" aria-label="Couldn't check for updates" icon={<WarningCircleIcon className="text-kumo-warning" />} onClick={() => report("Couldn't check for updates", error)} />}
-    />
-  ) : releases.length > 0 ? (
-      <Tooltip
-        content={`Update to ${releases[0]!.version}`}
-        render={
-          <Button variant="ghost" shape="square" size="sm" aria-label={`Update available: ${releases[0]!.version}`} icon={<ArrowCircleUpIcon className="text-kumo-brand" />} onClick={() => setLogOpen(true)} />
-        }
-      />
-    ) : null;
+  const state = error ? (
+    <span role="status" className="flex min-w-0 items-start gap-2 text-base text-kumo-default">
+      <span className="flex h-lh items-center">
+        <WarningCircleIcon aria-hidden className="text-kumo-warning" />
+      </span>
+      {error}
+    </span>
+  ) : releases.length ? (
+    <span role="status" className="flex items-center gap-2 text-base font-medium text-kumo-default">
+      <ArrowCircleUpIcon aria-hidden className="text-kumo-brand" />
+      {`Remote ${releases[0]!.version} is available`}
+    </span>
+  ) : check ? (
+    <span role="status" className="flex items-center gap-2 text-base font-medium text-kumo-default">
+      {check.blocked ? <WarningCircleIcon aria-hidden className="text-kumo-warning" /> : <CheckCircleIcon aria-hidden className="text-kumo-success" />}
+      {check.blocked ?? "No verified update available"}
+    </span>
+  ) : (
+    <span role="status" className="text-base text-kumo-subtle">
+      Checking
+    </span>
+  );
+
+  const section = (
+    <Section title="Updates">
+      <Fact label="Remote">{installed || check?.current || <span className="text-kumo-subtle">Unknown</span>}</Fact>
+      <Fact label="Engine">{engineVersion?.slice(0, 12) || <span className="text-kumo-subtle">Not available</span>}</Fact>
+      <Row>
+        <div className="grid min-w-0 flex-1 gap-0.5">
+          {state}
+          <span className="text-sm text-kumo-subtle">{checkedAt ? `Last checked at ${timeFormat.format(checkedAt)}` : "Not checked yet"}</span>
+        </div>
+        {releases.length > 0 && <Button onClick={() => setLogOpen(true)}>View notes</Button>}
+        <Tooltip
+          content="Check for updates"
+          render={<Button variant="secondary" shape="square" aria-label="Check for updates" icon={<ArrowsClockwiseIcon />} loading={checking} disabled={checking} onClick={() => void run(true)} />}
+        />
+      </Row>
+    </Section>
+  );
 
   const dialogs = (
     <>
@@ -537,7 +733,7 @@ function useUpdates(running: boolean, onStatus: (s: Status) => void, report: (ti
           <div className="grid gap-1.5">
             <Dialog.Title className="text-lg font-semibold">Update available</Dialog.Title>
             <Dialog.Description className="text-base text-kumo-subtle">
-              {latest ? `Remote ${latest.version} is out. You're on ${check?.current ?? "an older version"}.` : ""}
+              {latest ? `Remote ${latest.version} is out. You're on ${check?.current || "an older version"}.` : ""}
             </Dialog.Description>
           </div>
           <ReleaseLog releases={shown} />
@@ -548,20 +744,19 @@ function useUpdates(running: boolean, onStatus: (s: Status) => void, report: (ti
               </Button>
             )}
             <span className="flex-1" />
-            <Button onClick={() => setLogOpen(false)}>Cancel</Button>
-            <Button
-              variant="primary"
-              icon={<DownloadSimpleIcon />}
-              loading={installing && !confirmOpen}
-              onClick={() => {
-                if (running) {
+            <Button onClick={() => setLogOpen(false)}>{installable ? "Cancel" : "Close"}</Button>
+            {installable && (
+              <Button
+                variant="primary"
+                icon={<DownloadSimpleIcon />}
+                onClick={() => {
                   setLogOpen(false);
                   setConfirmOpen(true);
-                } else void install();
-              }}
-            >
-              Update
-            </Button>
+                }}
+              >
+                Update
+              </Button>
+            )}
           </div>
         </Dialog>
       </Dialog.Root>
@@ -569,7 +764,9 @@ function useUpdates(running: boolean, onStatus: (s: Status) => void, report: (ti
         <Dialog size="base" className="grid gap-6 p-8">
           <div className="grid gap-1.5">
             <Dialog.Title className="text-lg font-semibold">{`Update to ${latest?.version ?? "the latest version"}?`}</Dialog.Title>
-            <Dialog.Description className="text-base text-kumo-subtle">Your running services will reset while Remote updates.</Dialog.Description>
+            <Dialog.Description className="text-base text-kumo-subtle">
+              {running ? "Remote will reset while it updates." : "Remote will install the update."}
+            </Dialog.Description>
           </div>
           <div className="flex justify-end gap-2">
             <Button onClick={() => setConfirmOpen(false)}>Cancel</Button>
@@ -582,45 +779,69 @@ function useUpdates(running: boolean, onStatus: (s: Status) => void, report: (ti
     </>
   );
 
-  return { button, dialogs };
+  return { section, dialogs };
+}
+
+/** A labelled value in a section. */
+function Fact({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <Row>
+      <span className="w-32 shrink-0 text-base text-kumo-subtle">{label}</span>
+      <div className="flex min-w-0 flex-1 items-center gap-2 text-base text-kumo-default">{children}</div>
+    </Row>
+  );
+}
+
+function uptimeText(seconds: number) {
+  const s = Math.max(0, Math.floor(seconds));
+  const d = Math.floor(s / 86400);
+  const h = Math.floor((s % 86400) / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  if (d) return `${d}d ${h}h ${m}m`;
+  if (h) return `${h}h ${m}m`;
+  return m ? `${m}m ${s % 60}s` : `${s}s`;
+}
+
+const percent = (n: number) => Math.min(100, Math.max(0, Math.round(n)));
+
+/** System load as the host reports it. A reading the host can't take is said so, not drawn as zero. */
+function LoadMeter({ label, value }: { label: string; value?: number }) {
+  return value === undefined ? (
+    <div className="grid gap-1.5">
+      <span className="text-base text-kumo-default">{label}</span>
+      <span className="text-base text-kumo-subtle">Not available</span>
+    </div>
+  ) : (
+    <Meter label={label} value={percent(value)} />
+  );
 }
 
 function App() {
   const [status, setStatus] = useState<Status | null>(null);
+  const refresh = () => invoke<Status>("status").then(setStatus, () => {});
   useEffect(() => {
-    if (!status?.running) return;
-    const timer = setInterval(() => void invoke<Status>("status").then(setStatus), 1000);
+    const timer = setInterval(() => void refresh(), 1000);
     return () => clearInterval(timer);
-  }, [status?.running]);
-  const [busy, setBusy] = useState<"power" | "pair" | null>(null);
-  const [problem, setProblem] = useState<Problem>({ title: "", message: "" });
-  const [problemOpen, setProblemOpen] = useState(false);
+  }, []);
+  const [busy, setBusy] = useState<"power" | "pair" | "unpair" | "startup" | "export" | null>(null);
   const [editOpen, setEditOpen] = useState(false);
   const [dashboardOpen, setDashboardOpen] = useState(false);
-  const [startAfterSave, setStartAfterSave] = useState(false);
-
-  const report = (title: string, error: unknown) => {
-    setProblem({ title, message: message(error) });
-    setProblemOpen(true);
-  };
+  const [unpairOpen, setUnpairOpen] = useState(false);
+  const [exported, setExported] = useState<string | null>(null);
 
   useEffect(() => {
-    invoke<Status>("status").then(setStatus, (e) => report("Couldn't read this computer's status", e));
+    invoke<Status>("status").then(setStatus, (e) => fail("Couldn't read this computer's status", e));
   }, []);
 
   const running = status?.running ?? false;
-  const updates = useUpdates(running, setStatus, report);
+  const updates = useUpdates(running, status?.engineVersion, setStatus, fail, tell);
 
   const power = async () => {
     setBusy("power");
     try {
       setStatus(await atLeast(invoke<Status>(running ? "stop" : "start")));
     } catch (e) {
-      // No saved dashboard and none found on this computer: ask for its address once.
-      if (!running && !status?.dashboard) {
-        setStartAfterSave(true);
-        setDashboardOpen(true);
-      } else report(running ? "Couldn't stop" : "Couldn't start", e);
+      fail(running ? "Couldn't stop" : "Couldn't start", e);
     } finally {
       setBusy(null);
     }
@@ -631,15 +852,60 @@ function App() {
     try {
       setStatus(await atLeast(invoke<Status>("pair")));
     } catch (e) {
-      report("Couldn't get a pairing code", e);
+      fail("Couldn't get a pairing code", e);
     } finally {
       setBusy(null);
     }
   };
 
+  const unpair = async () => {
+    setBusy("unpair");
+    const offline = !status?.connected;
+    try {
+      await atLeast(invoke(offline ? "forget_pairing" : "unpair"));
+      await refresh();
+      setUnpairOpen(false);
+      tell("Unpaired", offline ? "This computer forgot the pairing. Remove it in the dashboard too." : "This computer is no longer paired with the dashboard.");
+    } catch (e) {
+      setUnpairOpen(false);
+      fail("Couldn't unpair", e);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const setStartup = async (enabled: boolean) => {
+    setBusy("startup");
+    try {
+      await invoke("set_startup", { enabled });
+      await refresh();
+      tell(enabled ? "Remote will start with Windows" : "Remote won't start with Windows");
+    } catch (e) {
+      fail("Couldn't change startup", e);
+      await refresh();
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const exportDiagnostics = async () => {
+    setBusy("export");
+    try {
+      const path = await atLeast(invoke<string>("export_diagnostics"));
+      setExported(path);
+      tell("Diagnostics exported", path);
+    } catch (e) {
+      fail("Couldn't export diagnostics", e);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const engine = !running ? "Stopped" : !status?.connected ? "Waiting for dashboard" : status.streaming ? "Streaming" : "Ready";
+
   return (
     <div className="flex h-full flex-col">
-      <TitleBar paired={!!status?.paired} update={updates.button} />
+      <TitleBar paired={!!status?.paired} />
       <main className="grid min-h-0 flex-1 content-start gap-6 overflow-y-auto px-8 pt-6 pb-8">
         <div className="flex min-h-9 items-center gap-4">
           {status && <DeviceHeading device={status.device} onEdit={() => setEditOpen(true)} />}
@@ -649,7 +915,7 @@ function App() {
                 Stop
               </Button>
             ) : (
-              <Button variant="primary" icon={<PowerIcon />} loading={busy === "power"} onClick={power}>
+              <Button variant="primary" disabled={!status.connected || !status.paired} title={!status.connected ? "Connect to a paired dashboard first" : undefined} icon={<PowerIcon />} loading={busy === "power"} onClick={power}>
                 Start
               </Button>
             ))}
@@ -658,10 +924,10 @@ function App() {
           <Row>
             <span className="min-w-0 flex-1 truncate text-base text-kumo-default">{status?.dashboard ?? <span className="text-kumo-subtle">Not set</span>}</span>
             {status && !status.dashboardFixed && (
-              <Tooltip content="Stop Remote to change the dashboard" disabled={!running} render={
+              <Tooltip content="Unpair before changing dashboards" disabled={!status.paired} render={
                 <span>
-                  <Button disabled={running} onClick={() => { setStartAfterSave(false); setDashboardOpen(true); }}>
-                    {status.dashboard ? "Change" : "Set address"}
+                  <Button disabled={status.paired} onClick={() => setDashboardOpen(true)}>
+                    {status.dashboard ? "Change" : "Set up"}
                   </Button>
                 </span>
               } />
@@ -669,12 +935,19 @@ function App() {
           </Row>
           <Row>
             <PairingStatus status={status} />
-            {status?.paired ? null : running ? (
-              <Button variant={status?.code ? "secondary" : "primary"} icon={<LinkIcon />} loading={busy === "pair"} onClick={pair}>
-                {status?.code ? "New code" : "Pair"}
+            {status?.paired ? (
+              <Button variant="destructive" icon={<LinkBreakIcon />} onClick={() => setUnpairOpen(true)}>
+                Unpair
               </Button>
+            ) : status?.dashboard ? (
+              <>
+                {status?.code && <CopyButton text={status.code} label="Copy" onFail={fail} />}
+                <Button variant={status?.code ? "secondary" : "primary"} icon={status?.code ? <ArrowsClockwiseIcon /> : <LinkIcon />} loading={busy === "pair"} onClick={pair}>
+                  {status?.code ? "Regenerate" : "Pair"}
+                </Button>
+              </>
             ) : (
-              <span className="text-base text-kumo-subtle">Start to pair</span>
+              <span className="text-base text-kumo-subtle">Set up the dashboard to pair</span>
             )}
           </Row>
           {status?.problem && (
@@ -686,38 +959,67 @@ function App() {
             </Row>
           )}
         </Section>
-        <Section title="Services">
+        <Section title="Health">
+          <Fact label="Connection">
+            {!status?.paired ? <span className="text-kumo-subtle">Not connected</span> : <Badge variant={status?.connected ? "primary" : "secondary"}>{status?.connected ? "Connected" : "Reconnecting"}</Badge>}
+          </Fact>
+          <Fact label="Engine">
+            <span role="status">{engine}</span>
+            {status?.engineVersion && <span className="text-kumo-subtle">{status.engineVersion.slice(0, 12)}</span>}
+          </Fact>
+          {running && status?.engineUptime != null && <Fact label="Engine uptime">{uptimeText(status.engineUptime)}</Fact>}
+          <Fact label="System uptime">{status ? uptimeText(status.uptime) : <span className="text-kumo-subtle">Not available</span>}</Fact>
           <Row>
-            <span className="text-base text-kumo-subtle"><span role="status">{status?.streaming ? "Someone is streaming this computer" : running ? "Remote Engine ready" : "Remote Engine stopped"}</span></span>
+            <div className="grid min-w-0 flex-1 grid-cols-2 gap-6">
+              <LoadMeter label="CPU" value={status?.cpu} />
+              <LoadMeter label="Memory" value={status?.memory} />
+            </div>
+          </Row>
+          <Fact label="Active viewer">
+            {!running ? (
+              <span className="text-kumo-subtle">Not running</span>
+            ) : status?.viewer ? (
+              <>
+                <span className="truncate">{status.viewer}</span>
+                {status.access && <Badge variant="secondary">{status.access}</Badge>}
+              </>
+            ) : status?.streaming ? (
+              "Someone is streaming this computer"
+            ) : (
+              <span className="text-kumo-subtle">No one is connected</span>
+            )}
+          </Fact>
+        </Section>
+        <Section title="This computer">
+          <Row>
+            <Switch
+              label="Start with Windows"
+              checked={status?.startup ?? false}
+              disabled={!status || busy === "startup"}
+              onCheckedChange={(enabled) => void setStartup(enabled)}
+            />
+          </Row>
+          <Row>
+            <span className="grid min-w-0 flex-1 gap-0.5">
+              <span className="text-base text-kumo-default">Diagnostics</span>
+              <span className="truncate text-sm text-kumo-subtle selectable">{exported ? `Saved to ${exported}` : "Save a report of this computer's status to a file."}</span>
+            </span>
+            <Button icon={<FileArrowDownIcon />} loading={busy === "export"} onClick={() => void exportDiagnostics()}>
+              Export
+            </Button>
           </Row>
         </Section>
+        {updates.section}
       </main>
       {updates.dialogs}
       <DashboardDialog
         open={dashboardOpen}
         saved={status?.dashboard ?? null}
         onOpenChange={setDashboardOpen}
-        onSaved={(s) => {
-          setStatus(s);
-          if (startAfterSave) {
-            setStartAfterSave(false);
-            setBusy("power");
-            atLeast(invoke<Status>("start")).then(setStatus, (e) => report("Couldn't start", e)).finally(() => setBusy(null));
-          }
-        }}
+        onSaved={setStatus}
       />
       <EditDeviceDialog open={editOpen} device={status?.device ?? null} systemName={status?.systemName ?? ""} onOpenChange={setEditOpen} onSaved={setStatus} />
-      <Dialog.Root open={problemOpen} onOpenChange={setProblemOpen}>
-        <Dialog size="base" className="grid gap-6 p-8">
-          <div className="grid gap-1.5">
-            <Dialog.Title className="text-lg font-semibold">{problem.title}</Dialog.Title>
-            <Dialog.Description className="text-base text-kumo-subtle">{problem.message}</Dialog.Description>
-          </div>
-          <div className="flex justify-end gap-2">
-            <Button onClick={() => setProblemOpen(false)}>Close</Button>
-          </div>
-        </Dialog>
-      </Dialog.Root>
+      <UnpairDialog open={unpairOpen} onOpenChange={setUnpairOpen} busy={busy === "unpair"} offline={!status?.connected} onConfirm={() => void unpair()} />
     </div>
   );
 }
@@ -726,7 +1028,9 @@ startListMotion();
 render(
   <CSPProvider disableStyleElements>
     <TooltipProvider>
-      <App />
+      <Toasty toastManager={toasts}>
+        <App />
+      </Toasty>
     </TooltipProvider>
   </CSPProvider>,
   document.getElementById("root")!,
