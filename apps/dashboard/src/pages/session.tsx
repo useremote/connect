@@ -12,13 +12,14 @@ import {
   GearSixIcon,
   HeartbeatIcon,
   KeyboardIcon,
+  MonitorIcon,
   PowerIcon,
   SpeakerHighIcon,
   SpeakerSlashIcon,
   XIcon,
 } from "@phosphor-icons/react";
 import type { SessionSettings, StreamStats } from "../lib/types";
-import { playSound } from "../lib/stream";
+import { monitorOptions, playSound, selectDisplay, type ViewerStats } from "../lib/stream";
 import { backend } from "../lib/backend";
 import { Redirect, navigate } from "../lib/router";
 import { actions, deviceById, differsFromDefaults, getState, toasts, useStore } from "../lib/store";
@@ -35,12 +36,12 @@ const keys: [string, string][] = [
   ["Screenshot", "PrtSc"],
 ];
 
-function ToolButton({ label, icon, onClick, pressed }: { label: string; icon: ReactNode; onClick?: () => void; pressed?: boolean }) {
+function ToolButton({ label, icon, onClick, pressed, disabled }: { disabled?: boolean; label: string; icon: ReactNode; onClick?: () => void; pressed?: boolean }) {
   return (
     <Tooltip
       content={label}
       side="bottom"
-      render={<Button variant="ghost" shape="square" aria-label={label} aria-pressed={pressed} icon={icon} onClick={onClick} className={cx(pressed && "bg-kumo-tint")} />}
+      render={<Button variant="ghost" shape="square" aria-label={label} disabled={disabled} aria-pressed={pressed} icon={icon} onClick={onClick} className={cx(pressed && "bg-kumo-tint")} />}
     />
   );
 }
@@ -68,24 +69,24 @@ function StatsPanel({ onClose, stats }: { onClose: () => void; stats: StreamStat
   const rows = (
     [
       ["Connection", stats?.connection],
-      ["Latency", stats?.latencyMs != null ? `${stats.latencyMs} ms` : undefined],
-      ["Bitrate", stats?.bitrate],
+      ["Dashboard RTT", stats?.latencyMs != null ? `${stats.latencyMs} ms` : undefined],
+      ["Video bitrate", stats?.bitrate],
       ["Frame rate", stats?.fps != null ? `${stats.fps} fps` : undefined],
-      ["Dropped frames", stats?.droppedFrames],
+      ["Viewer drops", stats?.droppedFrames],
       ["Resolution", stats?.resolution],
       ["Codec", stats?.codec],
       ["Decoder", stats?.decoder],
     ] as [string, string | undefined][]
   ).filter((r): r is [string, string] => !!r[1]);
   return (
-    <div className="absolute top-4 right-4 z-10 w-72 rounded-xl bg-kumo-base shadow-lg ring ring-kumo-line">
+    <div className="absolute top-4 right-4 z-10 max-h-[calc(100%-2rem)] w-72 max-w-[calc(100%-2rem)] overflow-y-auto rounded-xl bg-kumo-base shadow-lg ring ring-kumo-line">
       <div className="flex items-center justify-between border-b border-kumo-hairline py-2 pr-2 pl-4">
         <Text variant="heading" as="h2">
           Statistics
         </Text>
         <Button variant="ghost" size="sm" shape="square" aria-label="Close statistics" icon={<XIcon />} onClick={onClose} />
       </div>
-      {rows.length === 0 && <p className="px-4 py-3 text-base text-kumo-subtle">No numbers yet. They appear once the stream reports them.</p>}
+      {rows.length === 0 && <p className="px-4 py-3 text-base text-kumo-subtle">No live measurements available.</p>}
       <dl className="grid gap-1.5 px-4 py-3 text-base empty:hidden">
         {rows.map(([k, v]) => (
           <div key={k} className="flex justify-between gap-4">
@@ -172,7 +173,11 @@ function SessionSettingsDialog({ open, onOpenChange, deviceId, deviceName }: { o
 export function SessionPage({ id }: { id: string }) {
   const device = useStore((s) => s.devices.find((d) => d.id === id));
   const settings = useStore((s) => s.sessionSettings[id] ?? s.sessionDefaults);
-  const stats = useStore((s) => s.streamStats[id]);
+  const stats = useStore((s) => s.streamStats[id]) as ViewerStats | undefined;
+  const connected = stats?.phase === "Connected";
+  const access = stats?.access ?? device?.access;
+  const displays = monitorOptions(id);
+  const selected = stats?.displayId ?? device?.settings.displayId ?? -1;
   const me = useStore((s) => s.me);
   const streamRef = useRef<HTMLDivElement>(null);
   const rootRef = useRef<HTMLDivElement>(null);
@@ -195,7 +200,7 @@ export function SessionPage({ id }: { id: string }) {
   const lock = useCallback(async () => {
     const el = screenRef.current;
     if (!el) return;
-    if (settings.gaming_mode && device?.access !== "view") {
+    if (settings.gaming_mode && connected && access !== "view") {
       try {
         await (el.requestPointerLock as (o?: { unadjustedMovement?: boolean }) => Promise<void>)({ unadjustedMovement: true });
       } catch {
@@ -207,7 +212,7 @@ export function SessionPage({ id }: { id: string }) {
       }
     }
     setToolbarHidden(true);
-  }, [settings.gaming_mode, device?.access]);
+  }, [settings.gaming_mode, connected, access]);
 
   const enterFullscreen = async () => {
     try {
@@ -223,7 +228,7 @@ export function SessionPage({ id }: { id: string }) {
       }
       await lock();
     } catch {
-      toasts.add({ title: "Full screen isn't available in this browser", timeout: 3000 });
+      toasts.add({ title: "Full screen isn't available in this browser", timeout: 5000 });
     }
   };
 
@@ -276,7 +281,11 @@ export function SessionPage({ id }: { id: string }) {
     };
   }, [fullscreen]);
 
-  useEffect(() => playSound(id, playAudio), [id, playAudio]);
+  useEffect(() => playSound(id, playAudio), [id, playAudio, connected]);
+
+  useEffect(() => {
+    if (!connected && document.pointerLockElement && document.pointerLockElement === screenRef.current) document.exitPointerLock?.();
+  }, [connected]);
 
   // The stream client renders into this element.
   useEffect(() => {
@@ -308,22 +317,35 @@ export function SessionPage({ id }: { id: string }) {
             {device.name}
           </Text>
           <span className="hidden sm:contents">
-            <StatusBadge status="connected" />
+            {connected ? <StatusBadge status="connected" /> : <Badge variant="secondary">{stats?.phase ?? "Connecting"}</Badge>}
             <Badge variant="secondary">{device.path}</Badge>
           </span>
-          {stats && (
-            <Meta className="hidden lg:flex">
-              {stats.latencyMs != null && `${stats.latencyMs} ms`}
+          {connected && (
+            <Meta className="hidden xl:flex">
+              {stats.latencyMs != null && `Dashboard RTT ${stats.latencyMs} ms`}
               {stats.resolution}
               {stats.fps != null && `${stats.fps} fps`}
             </Meta>
           )}
           <span className="flex-1" />
+          {displays.length > 0 && (
+            <DropdownMenu>
+              <DropdownMenu.Trigger render={<Button variant="ghost" shape="square" aria-label="Select monitor" disabled={!connected || displays.length < 2} icon={<MonitorIcon />} />} />
+              <DropdownMenu.Content align="end" className="w-60">
+                {displays.map(display => (
+                  <DropdownMenu.Item key={display.id} selected={Number(display.id) === selected}
+                    onClick={() => selectDisplay(id, display.id)}>
+                    <span className="truncate">{display.label}</span>
+                  </DropdownMenu.Item>
+                ))}
+              </DropdownMenu.Content>
+            </DropdownMenu>
+          )}
           {/* Phones get one More menu instead of a row of tools that would not fit. */}
           <DropdownMenu>
             <DropdownMenu.Trigger render={<Button variant="ghost" shape="square" aria-label="Session tools" icon={<DotsThreeVerticalIcon weight="bold" />} className="sm:hidden" />} />
             <DropdownMenu.Content align="end" className="w-60">
-              {device.access === "full" && <DropdownMenu.Sub>
+              {connected && access === "full" && <DropdownMenu.Sub>
                 <DropdownMenu.SubTrigger icon={<KeyboardIcon />}>Send keys</DropdownMenu.SubTrigger>
                 <DropdownMenu.SubContent>
                   {keys.map(([label, combo]) => (
@@ -333,13 +355,13 @@ export function SessionPage({ id }: { id: string }) {
                   ))}
                 </DropdownMenu.SubContent>
               </DropdownMenu.Sub>}
-              <DropdownMenu.Item icon={playAudio ? <SpeakerSlashIcon /> : <SpeakerHighIcon />} onClick={() => setPlayAudio(!playAudio)}>
+              <DropdownMenu.Item disabled={!stats?.audioAvailable} icon={playAudio ? <SpeakerSlashIcon /> : <SpeakerHighIcon />} onClick={() => setPlayAudio(!playAudio)}>
                 {playAudio ? "Mute audio" : "Play audio"}
               </DropdownMenu.Item>
               <DropdownMenu.Item icon={<HeartbeatIcon />} selected={statsOpen} onClick={() => actions.setSessionSetting(device.id, "show_performance_stats", !statsOpen)}>
                 Statistics
               </DropdownMenu.Item>
-              <DropdownMenu.Item icon={fullscreen ? <ArrowsInIcon /> : <ArrowsOutIcon />} onClick={fullscreen ? exitFullscreen : enterFullscreen}>
+              <DropdownMenu.Item disabled={!fullscreen && !document.fullscreenEnabled} icon={fullscreen ? <ArrowsInIcon /> : <ArrowsOutIcon />} onClick={fullscreen ? exitFullscreen : enterFullscreen}>
                 {fullscreen ? "Exit full screen" : "Full screen"}
               </DropdownMenu.Item>
               <DropdownMenu.Separator />
@@ -349,8 +371,9 @@ export function SessionPage({ id }: { id: string }) {
             </DropdownMenu.Content>
           </DropdownMenu>
           <div className="hidden items-center gap-1 sm:flex">
-            {device.access === "full" && <SendKeysMenu deviceId={device.id} />}
+            {connected && access === "full" && <SendKeysMenu deviceId={device.id} />}
             <ToolButton
+              disabled={!stats?.audioAvailable}
               label={playAudio ? "Mute audio" : "Play audio"}
               icon={playAudio ? <SpeakerHighIcon /> : <SpeakerSlashIcon />}
               onClick={() => setPlayAudio(!playAudio)}
@@ -359,7 +382,7 @@ export function SessionPage({ id }: { id: string }) {
             {fullscreen ? (
               <ToolButton label="Exit full screen" icon={<ArrowsInIcon />} onClick={exitFullscreen} />
             ) : (
-              <ToolButton label="Full screen" icon={<ArrowsOutIcon />} onClick={enterFullscreen} />
+              <ToolButton disabled={!document.fullscreenEnabled} label="Full screen" icon={<ArrowsOutIcon />} onClick={enterFullscreen} />
             )}
             <ToolButton label="Session settings" icon={<GearSixIcon />} onClick={() => setSettingsOpen(true)} />
           </div>
@@ -372,18 +395,20 @@ export function SessionPage({ id }: { id: string }) {
 
       <div
         ref={screenRef}
-        className={cx("relative min-h-0 flex-1 overflow-hidden bg-[radial-gradient(ellipse_at_top_left,#1b1e4a_0%,#0b0b1f_45%,#000_100%)]", locked && "cursor-none")}
+        className={cx("relative z-0 min-h-0 flex-1 overflow-hidden bg-[radial-gradient(ellipse_at_top_left,#1b1e4a_0%,#0b0b1f_45%,#000_100%)]", locked && "cursor-none")}
         onClick={() => fullscreen && toolbarHidden === false && lock()}
         aria-label={`Remote screen of ${device.name}`}
         role="application"
       >
-        <div className="absolute top-3 left-1/2 z-10 flex -translate-x-1/2 items-center gap-2.5 rounded-full bg-kumo-base/90 py-1 pr-1 pl-3 text-sm text-kumo-default ring ring-kumo-line">
-          <span className="size-2 rounded-full bg-kumo-success" aria-hidden />
-          {device.access === "view" ? "View only" : me ? `${me.name} is controlling this computer` : "You are controlling this computer"}
-          <Button size="xs" onClick={end}>
-            Stop
-          </Button>
-        </div>
+        {connected && (
+          <div className="absolute top-3 left-1/2 z-10 flex -translate-x-1/2 items-center gap-2.5 rounded-full bg-kumo-base/90 py-1 pr-1 pl-3 text-sm text-kumo-default ring ring-kumo-line">
+            <span className="size-2 rounded-full bg-kumo-success" aria-hidden />
+            {access === "view" ? "View only" : me ? `${me.name} is controlling this computer` : "You are controlling this computer"}
+            <Button size="xs" onClick={end}>
+              Stop
+            </Button>
+          </div>
+        )}
 
         {hint && (
           <div className="absolute top-14 left-1/2 z-10 -translate-x-1/2 rounded-lg bg-kumo-base px-4 py-2.5 text-base text-kumo-default shadow-lg ring ring-kumo-line" role="status">
@@ -394,7 +419,7 @@ export function SessionPage({ id }: { id: string }) {
           <div className="absolute top-14 left-1/2 z-20 flex -translate-x-1/2 items-center gap-2 rounded-full bg-kumo-base px-3 py-1.5 text-sm text-kumo-default ring ring-kumo-line" role="status">
             <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden className="-rotate-90">
               <circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" strokeOpacity="0.2" strokeWidth="2" />
-              <circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" strokeWidth="2" strokeDasharray="37.7" className="animate-[esc-hold_1s_linear_forwards]" />
+              <circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" strokeWidth="2" strokeDasharray="37.7" className="motion-safe:animate-[esc-hold_1s_linear_forwards]" />
             </svg>
             Keep holding Esc
           </div>

@@ -1,4 +1,17 @@
-import { deviceById, sessionSettingsFor, setState } from "./store";
+import { deviceById, getState, sessionSettingsFor, setState } from "./store";
+import type { StreamStats } from "./types";
+
+export interface ViewerStats extends StreamStats {
+  phase: "Connecting" | "Connected" | "Reconnecting" | "Disconnected";
+  displayId?: number;
+  access?: string;
+  audioAvailable?: boolean;
+  endedReason?: string;
+}
+
+function publish(id: string, stats: ViewerStats) {
+  setState(s => ({ streamStats: { ...s.streamStats, [id]: stats } }));
+}
 
 interface Player {
   canvas: HTMLCanvasElement;
@@ -25,6 +38,16 @@ const players = new Map<string, Player>();
 
 export function closeStream(id: string) {
   players.get(id)?.close();
+}
+
+export function monitorOptions(id: string) {
+  const displays = deviceById(id)?.displays?.filter(d => /^(0|[1-9]\d?)$/.test(d.id)) ?? [];
+  return displays.length > 1 ? [{ id: "-1", label: "Primary monitor" }, ...displays] : displays;
+}
+
+export function selectDisplay(id: string, display: string) {
+  if (!monitorOptions(id).some(d => d.id === display)) return;
+  players.get(id)?.send("display " + display);
 }
 
 export function playSound(id: string, on: boolean) {
@@ -139,13 +162,39 @@ export async function connectStream(id: string, signal?: AbortSignal): Promise<v
     canvas.tabIndex = 0;
     const ctx = gpu ? null : canvas.getContext("2d", { alpha: false, desynchronized: prefs.tearing_enabled })!;
     let started = false, closed = false, enabled = true, nextAudio = 0;
-    let frames = 0, last = performance.now();
+    let frames = 0, bytesReceived = 0, dropped = 0, last = 0, drawing = false;
+    let pingAt: number | undefined, latencyMs: number | undefined;
+    let interval: ReturnType<typeof setInterval> | undefined;
+    let displayId = device?.settings.displayId;
+    let rates: StreamStats = {};
+    function report() {
+      if (!started || closed) return;
+      publish(id, {
+        phase: "Connected", connection: "WebSocket", codec, decoder: "WebCodecs",
+        resolution: canvas.dataset.decodedSize?.replace("x", " x "), ...rates,
+        droppedFrames: String(dropped), latencyMs, displayId, access: player.access, audioAvailable: !!audio,
+      });
+    }
+    function sample() {
+      const now = performance.now();
+      const elapsed = now - last;
+      rates = { fps: Math.round(frames * 1000 / elapsed), bitrate: (bytesReceived * 8 / elapsed / 1000).toFixed(2) + " Mbps" };
+      frames = bytesReceived = 0;
+      last = now;
+      if (pingAt === undefined) {
+        pingAt = now;
+        player.send("ping");
+      } else if (now - pingAt > 5000) latencyMs = undefined;
+      report();
+    }
     let audio: AudioDecoder | undefined, output: AudioContext | undefined;
     let codec = "";
-    const timeout = setTimeout(() => finish("No video received from the host."), 20000);
-    function finish(reason?: string, retry = false) {
+    const timeout = setTimeout(() => finish("No video received from the host.", true), 20000);
+    function finish(reason?: string, retry = false, code?: number) {
       if (closed) return;
       closed = true;
+      clearInterval(interval);
+      publish(id, { phase: "Disconnected", endedReason: started && !retry ? reason : undefined });
       clearTimeout(timeout);
       signal?.removeEventListener("abort", cancel);
       socket.close();
@@ -156,12 +205,12 @@ export async function connectStream(id: string, signal?: AbortSignal): Promise<v
       players.delete(id);
       if (reason && canvas.parentElement) {
         const notice = document.createElement("p");
-        notice.className = "grid h-full place-items-center text-base text-white";
+        notice.className = "grid h-full place-items-center text-sm text-white";
         notice.role = "alert";
         notice.textContent = reason;
         canvas.replaceWith(notice);
       } else canvas.remove();
-      if (!started) reject(Object.assign(new Error(reason ?? "Connection cancelled."), { retry }));
+      if (!started) reject(Object.assign(new Error(reason ?? "Connection cancelled."), { retry, code }));
     }
     const cancel = () => finish();
     const player: Player = {
@@ -172,11 +221,18 @@ export async function connectStream(id: string, signal?: AbortSignal): Promise<v
     const decoder = new VideoDecoder({
       error: () => finish("This browser could not decode the stream."),
       output(frame) {
+        // Avoid overlapping asynchronous GPU uploads. Keep decoding reference frames.
+        if (closed || drawing) {
+          dropped++;
+          frame.close();
+          return;
+        }
         const width = frame.displayWidth, height = frame.displayHeight;
         if (gpu) {
           gpu.setAlgo(algorithm());
           gpu.setOutputSize(Math.round((canvas.clientWidth || innerWidth) * devicePixelRatio), Math.round((canvas.clientHeight || innerHeight) * devicePixelRatio));
-          void gpu.draw(frame).catch(() => finish("Could not render the video frame."));
+          drawing = true;
+          void gpu.draw(frame).catch(() => finish("Could not render the video frame.")).finally(() => { drawing = false; });
         } else {
           if (canvas.width !== width || canvas.height !== height) {
             canvas.width = width;
@@ -186,16 +242,13 @@ export async function connectStream(id: string, signal?: AbortSignal): Promise<v
           frame.close();
         }
         canvas.dataset.decodedSize = width + "x" + height;
-        const now = performance.now();
-        frames++;
-        if (!started || now - last >= 1000) {
-          const stats = { connection: "WebSocket", codec, decoder: "WebCodecs", fps: started ? Math.round(frames * 1000 / (now - last)) : undefined, resolution: width + " x " + height };
-          setState(s => ({ streamStats: { ...s.streamStats, [id]: stats } }));
-          last = now;
-          frames = 0;
-        }
-        if (!started) {
+        if (started) frames++;
+        else {
           started = true;
+          last = performance.now();
+          bytesReceived = 0;
+          interval = setInterval(sample, 1000);
+          report();
           clearTimeout(timeout);
           signal?.removeEventListener("abort", cancel);
           resolve();
@@ -213,14 +266,28 @@ export async function connectStream(id: string, signal?: AbortSignal): Promise<v
         drop();
         return;
       }
-      finish(closeReason(event.code), retry);
+      finish(closeReason(event.code), retry, event.code);
     };
     // An error is always followed by close, which carries the reason.
     socket.onerror = () => {};
     socket.onmessage = event => {
       if (closed) return;
       if (typeof event.data === "string") {
-        const intro = JSON.parse(event.data);
+        let intro;
+        try { intro = JSON.parse(event.data); } catch { return finish("Invalid stream response."); }
+        if (!intro || typeof intro !== "object") return finish("Invalid stream response.");
+        if (intro.pong === true) {
+          if (pingAt !== undefined) {
+            latencyMs = Math.round(performance.now() - pingAt);
+            pingAt = undefined;
+            report();
+          }
+          return;
+        }
+        if (Number.isInteger(intro.displayId)) displayId = intro.displayId;
+        if (codec) return report();
+        if (!["view", "user", "full"].includes(intro.access) || !["h264", "hevc", "av1"].includes(intro.codec))
+          return finish("Invalid stream response.");
         player.access = intro.access;
         if (intro.access !== "view") input(id, player);
         codec = intro.codec;
@@ -229,7 +296,7 @@ export async function connectStream(id: string, signal?: AbortSignal): Promise<v
           output = new AudioContext({ latencyHint: "interactive" });
           canvas.addEventListener("pointerdown", () => void output?.resume());
           audio = new AudioDecoder({
-            error: () => { audio = undefined; },
+            error: () => { audio = undefined; report(); },
             output(data) {
               try {
                 if (!enabled || !output || output.state !== "running") return;
@@ -251,7 +318,10 @@ export async function connectStream(id: string, signal?: AbortSignal): Promise<v
       const timestamp = Math.round(performance.now() * 1000);
       const data = bytes.subarray(1);
       if (bytes[0] === 3) audio?.decode(new EncodedAudioChunk({ type: "key", timestamp, data }));
-      else decoder.decode(new EncodedVideoChunk({ type: bytes[0] === 1 ? "key" : "delta", timestamp, data }));
+      else {
+        bytesReceived += data.byteLength;
+        decoder.decode(new EncodedVideoChunk({ type: bytes[0] === 1 ? "key" : "delta", timestamp, data }));
+      }
     };
   });
 }
@@ -260,10 +330,11 @@ const MAX_RETRIES = 8; // about a minute with backoff
 
 export function mountStream(id: string, el: HTMLElement) {
   const controller = new AbortController();
+  let attached: Player | undefined;
   let alive = true, timer: ReturnType<typeof setTimeout> | undefined;
   const notice = (text: string) => {
     const p = document.createElement("p");
-    p.className = "grid h-full place-items-center text-base text-white";
+    p.className = "grid h-full place-items-center text-sm text-white";
     p.role = "status";
     p.textContent = text;
     el.replaceChildren(p);
@@ -271,24 +342,52 @@ export function mountStream(id: string, el: HTMLElement) {
   const attach = () => {
     const player = players.get(id);
     if (!alive || !player) return;
+    attached = player;
     player.onDrop = () => schedule(1);
     el.replaceChildren(player.canvas);
     player.canvas.focus();
   };
   const schedule = (attempt: number) => {
     if (!alive) return;
-    notice("Connection lost. Reconnecting…");
+    publish(id, { phase: "Reconnecting" });
+    notice("Connection lost. Reconnecting (" + attempt + " of " + MAX_RETRIES + ")");
     timer = setTimeout(() => run(attempt), Math.min(1000 * 2 ** (attempt - 1), 15000));
   };
   const run = (attempt: number) => {
     if (!alive) return;
-    connectStream(id, controller.signal).then(attach, (e: Error & { retry?: boolean }) => {
+    connectStream(id, controller.signal).then(attach, async (e: Error & { retry?: boolean; code?: number }) => {
       if (!alive) return;
-      if (attempt > 0 && e.retry && attempt < MAX_RETRIES) schedule(attempt + 1);
-      else el.textContent = e.message;
+      // Browsers expose an HTTP upgrade refusal as 1006, just like a network failure.
+      if (e.retry && e.code === 1006) {
+        try {
+          const response = await fetch("/api/dashboard", { cache: "no-store", signal: AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]) });
+          if (response.status === 401 || response.status === 403 ||
+              (response.ok && !(await response.json()).devices.some((d: { id: string }) => d.id === id))) {
+            e = new Error(closeReason(4003));
+          }
+        } catch { /* The dashboard may still be offline. */ }
+        if (!alive) return;
+      }
+      if (e.retry && attempt < MAX_RETRIES) schedule(attempt + 1);
+      else {
+        publish(id, { phase: "Disconnected" });
+        notice(e.message);
+      }
     });
   };
+  // Connect resolves before the session page mounts. Preserve a terminal close in that gap.
+  const previous = getState().streamStats[id] as ViewerStats | undefined;
   if (players.has(id)) attach();
-  else run(0);
-  return () => { alive = false; clearTimeout(timer); controller.abort(); closeStream(id); };
+  else if (previous?.endedReason) notice(previous.endedReason);
+  else {
+    publish(id, { phase: "Connecting" });
+    notice("Connecting...");
+    run(0);
+  }
+  return () => {
+    alive = false;
+    clearTimeout(timer);
+    controller.abort();
+    attached?.close();
+  };
 }
