@@ -8,7 +8,7 @@ import { Switch } from "@cloudflare/kumo/components/switch";
 import { Tooltip } from "@cloudflare/kumo/components/tooltip";
 import { ArrowCounterClockwiseIcon } from "@phosphor-icons/react";
 import { differingKeys, isActive, sectionsOf, unavailableKeys, type Field } from "../lib/settings";
-import type { SettingValue } from "../lib/types";
+import type { EncoderGpu, SettingValue } from "../lib/types";
 import { ConfirmDialog, NoMatches, SettingRow, SettingsSearchScope, SettingsSection } from "./common";
 
 /** Why the browser cannot use a control, or undefined when it can. */
@@ -55,7 +55,17 @@ function NumberControl({ field, value, disabled, onChange }: { field: Field; val
   );
 }
 
-function Control({ field, value, disabled, onChange }: { field: Field; value: SettingValue; disabled: boolean; onChange: (v: SettingValue) => void }) {
+function Control({ field, value, disabled, onChange, gpus }: { field: Field; value: SettingValue; disabled: boolean; onChange: (v: SettingValue) => void; gpus?: EncoderGpu[] }) {
+  if (field.key === "encoder_gpu") {
+    // The computer's own GPU list, as its engine reports it. Same-named cards get their rank. A saved choice the
+    // computer no longer lists stays visible, so the owner can see why Auto is used.
+    const label = (g: { name: string; number: number }) => gpus && gpus.filter(o => o.name === g.name).length > 1 ? `${g.name} (${g.number})` : g.name;
+    const items: Record<string, string> = { auto: "Auto" };
+    for (const g of gpus ?? []) items[`${g.number}:${g.name}`] = `${label(g)}, ${g.codecs.map(c => c.toUpperCase()).join(", ")}`;
+    const current = String(value);
+    if (!(current in items)) items[current] = `${current.replace(/^\d+:/, "")} (not found, Auto is used)`;
+    return <Select aria-label={field.label} className="w-56" disabled={disabled} value={current} items={items} onValueChange={v => onChange(String(v))} />;
+  }
   if (field.key === "playback_volume")
     return (
       <Slider size="sm" className="w-56" min={field.min} max={field.max} step={field.step} disabled={disabled} value={value as number}
@@ -139,7 +149,7 @@ export function NoSettingsDialog({ open, onOpenChange }: { open: boolean; onOpen
  * Every control of one scope, in sections. `values` is the flat object of the scope and `onChange`
  * receives one key at a time. A scope without fields opens the "No settings found." popup.
  */
-export function ScopeSettings({ fields, values, onChange, query, columns = 2, defaults, onResetMany }: { fields: Field[]; values: Record<string, SettingValue>; onChange: (key: string, value: SettingValue) => void; query: string; columns?: 1 | 2; defaults?: Record<string, SettingValue>; onResetMany?: (entries: Record<string, SettingValue>) => void }) {
+export function ScopeSettings({ fields, values, onChange, query, columns = 2, defaults, onResetMany, gpus }: { gpus?: EncoderGpu[]; fields: Field[]; values: Record<string, SettingValue>; onChange: (key: string, value: SettingValue) => void; query: string; columns?: 1 | 2; defaults?: Record<string, SettingValue>; onResetMany?: (entries: Record<string, SettingValue>) => void }) {
   const [resetting, setResetting] = useState<{ title: string; entries: Record<string, SettingValue> }>();
   const [popup, setPopup] = useState(fields.length === 0);
   useEffect(() => setPopup(fields.length === 0), [fields.length]);
@@ -181,7 +191,7 @@ export function ScopeSettings({ fields, values, onChange, query, columns = 2, de
                     <SettingRow key={f.key} label={f.label} help={reason ?? f.help}>
                       {defaults && <FieldReset label={f.label} differs={Object.hasOwn(defaults, f.key) && values[f.key] !== defaults[f.key]} disabled={!!reason}
                         onReset={() => (onResetMany ?? ((e: Record<string, SettingValue>) => onChange(f.key, e[f.key])))({ [f.key]: defaults[f.key] })} />}
-                      <Control field={f} value={values[f.key]} disabled={!!reason || !isActive(f, values)} onChange={(v) => onChange(f.key, v)} />
+                      <Control field={f} value={values[f.key]} gpus={gpus} disabled={!!reason || !isActive(f, values)} onChange={(v) => onChange(f.key, v)} />
                     </SettingRow>
                   );
                 })}

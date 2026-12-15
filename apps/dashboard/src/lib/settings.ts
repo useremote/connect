@@ -121,6 +121,7 @@ export const globalFields: Field[] = [
 export const deviceFields: Field[] = [
   { section: "Picture", key: "displayId", label: "Display ID", help: "Use -1 for the primary display.", control: "number", min: -1, max: 65535 },
   { section: "Picture", key: "native_video_pipeline", label: "Video pipeline", control: "select", options: [["auto", "Auto"], ["d3d11", "Direct3D 11"], ["d3d12", "Direct3D 12"]] },
+  { section: "Picture", key: "encoder_gpu", label: "Encoder GPU", help: "Which graphics card encodes the stream. Auto uses the one the display is connected to. Another card costs a copy of every frame, and Auto is used whenever the chosen card can't encode for the viewer.", control: "select", options: [["auto", "Auto"]] },
   { section: "Picture", key: "native_tuning", label: "Encoder tuning", help: "Optional comma-separated overrides. Supported keys are gpu, preset, tu, vbv, dpb, winbrc and nvminqp.", placeholder: "preset=3,vbv=2", control: "text", maxLength: 160 },
   { section: "Picture", key: "intra_refresh", label: "Intra refresh", help: "Refresh the picture over several frames on supported encoders.", control: "switch" },
   { section: "Picture", key: "governor_floor_percent", label: "Bitrate floor", control: "number", min: 1, max: 100, unit: "%" },

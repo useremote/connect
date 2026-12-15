@@ -606,7 +606,7 @@ fn probe_codecs(path: &Path) -> Option<Value> {
         return None;
     }
     let mut out = String::new();
-    std::io::Read::read_to_string(&mut std::io::Read::take(child.stdout.take()?, 4096), &mut out).ok()?;
+    std::io::Read::read_to_string(&mut std::io::Read::take(child.stdout.take()?, 8192), &mut out).ok()?;
     codec_report(out.trim())
 }
 
@@ -620,7 +620,24 @@ fn codec_report(raw: &str) -> Option<Value> {
     };
     let codecs = list("codecs")?;
     let yuv444 = list("yuv444")?;
-    Some(json!({ "codecs": codecs, "hardware": report.get("hardware")?.as_bool()?, "yuv444": yuv444, "hdr": report.get("hdr")?.as_bool()? }))
+    let mut out = json!({ "codecs": codecs, "hardware": report.get("hardware")?.as_bool()?, "yuv444": yuv444, "hdr": report.get("hdr")?.as_bool()? });
+    // The GPUs that encode, for the owner's encoder GPU choice (engine README "Encoder GPU choice"). Older engines list
+    // none, and a malformed list is dropped whole, without costing the codecs.
+    let gpus = report.get("gpus").and_then(Value::as_array).and_then(|items| {
+        (items.len() <= 8).then_some(())?;
+        items.iter().map(|gpu| {
+            let name = gpu.get("name")?.as_str()?;
+            let number = gpu.get("number")?.as_u64()?;
+            let own: Vec<&str> = gpu.get("codecs")?.as_array()?.iter().filter_map(Value::as_str).filter(|c| matches!(*c, "av1" | "hevc" | "h264")).collect();
+            let ok = !name.is_empty() && name.len() <= 128 && !name.chars().any(char::is_control) && (1..=16).contains(&number)
+                && !own.is_empty() && own.len() == gpu.get("codecs")?.as_array()?.len() && own.len() <= 3;
+            ok.then(|| json!({ "name": name, "number": number, "codecs": own }))
+        }).collect::<Option<Vec<Value>>>()
+    });
+    if let Some(gpus) = gpus {
+        out["gpus"] = Value::Array(gpus);
+    }
+    Some(out)
 }
 
 /// The engine's answer to `stats` (a type 5 record, engine README "Stream statistics", version 1), cut to the fields
@@ -1156,6 +1173,21 @@ mod tests {
         for bad in ["", "null", r#"{"codecs":["vp9"],"hardware":true,"yuv444":[],"hdr":false}"#,
             r#"{"codecs":["h264"],"hardware":"yes","yuv444":[],"hdr":false}"#, r#"{"codecs":["h264"],"hardware":true}"#] {
             assert!(codec_report(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn codec_report_passes_only_well_formed_gpus() {
+        let base = r#""codecs":["hevc","h264"],"hardware":true,"yuv444":[],"hdr":false"#;
+        let good = format!(r#"{{{base},"gpus":[{{"name":"NVIDIA GeForce RTX 3060","number":1,"codecs":["hevc","h264"],"extra":1}}]}}"#);
+        assert_eq!(codec_report(&good).unwrap()["gpus"], json!([{ "name": "NVIDIA GeForce RTX 3060", "number": 1, "codecs": ["hevc", "h264"] }]));
+        let long = "x".repeat(129);
+        for gpus in [r#"[{"name":"","number":1,"codecs":["h264"]}]"#, r#"[{"name":"A","number":0,"codecs":["h264"]}]"#,
+            r#"[{"name":"A","number":17,"codecs":["h264"]}]"#, r#"[{"name":"A","number":1,"codecs":["vp9"]}]"#,
+            r#"[{"name":"A","number":1,"codecs":[]}]"#, r#"[{"name":"A\u0007","number":1,"codecs":["h264"]}]"#, r#""x""#,
+            &format!(r#"[{{"name":"{long}","number":1,"codecs":["h264"]}}]"#)] {
+            let report = codec_report(&format!(r#"{{{base},"gpus":{gpus}}}"#)).expect("codecs survive a bad GPU list");
+            assert!(report.get("gpus").is_none(), "{gpus}");
         }
     }
 

@@ -247,7 +247,7 @@ export function DeviceSettingsPage({ id }: { id: string }) {
           </SettingRow>
         </SettingsSection>
       </SettingsSearchScope>
-      <ScopeSettings fields={deviceFields} values={draft} query={query} onChange={(k, v) => setDraft({ ...draft, [k]: v })} defaults={resetTo} onResetMany={entries => setDraft({ ...draft, ...entries })} />
+      <ScopeSettings fields={deviceFields} gpus={device.health?.codecs?.gpus} values={draft} query={query} onChange={(k, v) => setDraft({ ...draft, [k]: v })} defaults={resetTo} onResetMany={entries => setDraft({ ...draft, ...entries })} />
       <SettingsSearchScope query={query}>
         <DevicePolicySettings key={device.id} device={device} />
       </SettingsSearchScope>

@@ -1,4 +1,4 @@
-import { encoderTuning, resolutionLimit } from "@remote/engine-client";
+import { encoderTuning, readEncoderGpu, resolutionLimit } from "@remote/engine-client";
 import { deviceFields, globalFields, legacyStreamPreset, sessionFields, unavailableKeys, type Field } from "../src/lib/settings.ts";
 import { defaultDeviceSettings, defaultGlobalSettings, normalizeSettings, defaultSessionSettings, type SettingValue } from "../src/lib/types.ts";
 import { HttpError } from "./http.ts";
@@ -10,7 +10,7 @@ function valid(field: Field, value: unknown) {
       const n = value / (field.scale ?? 1);
       return Number.isInteger(n) && n >= (field.min ?? 0) && n <= (field.max ?? 16384);
     }
-    case "select": return (field.key === "audio_source" && typeof value === "string" && /^app:[a-z0-9_.-]{1,96}\.exe$/i.test(value)) || field.options?.some(([option]) => value === option);
+    case "select": return (field.key === "encoder_gpu" && readEncoderGpu(value) !== undefined) || (field.key === "audio_source" && typeof value === "string" && /^app:[a-z0-9_.-]{1,96}\.exe$/i.test(value)) || field.options?.some(([option]) => value === option);
     case "switch": return typeof value === "boolean";
     case "text": return typeof value === "string" && value.length <= (field.maxLength ?? 256);
   }

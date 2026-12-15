@@ -45,7 +45,23 @@ export const CODECS: readonly Codec[] = ["av1", "hevc", "h264"];
 const isCodec = (x: unknown): x is Codec => typeof x === "string" && (CODECS as readonly string[]).includes(x);
 
 /** What the host's engine encodes, from `remote-engine probe` in its health report. */
-export type EncoderReport = { codecs: Codec[]; hardware: boolean; yuv444: Codec[]; hdr: boolean };
+export type EncoderReport = { codecs: Codec[]; hardware: boolean; yuv444: Codec[]; hdr: boolean; gpus?: EncoderGpu[] };
+/**
+ * A GPU that can encode, as the engine's probe lists it (engines with the encoder GPU choice; older ones list none).
+ * `number` is its rank among GPUs of the same name, which is how the settings line names it.
+ */
+export type EncoderGpu = { name: string; number: number; codecs: Codec[] };
+/** Longest GPU name the settings line carries, in UTF-8 bytes (engine gpu_choice.h kGpuNameMax). */
+export const GPU_NAME_MAX = 128;
+const isGpuName = (x: unknown): x is string =>
+  typeof x === "string" && x.length > 0 && new TextEncoder().encode(x).length <= GPU_NAME_MAX && !/[\u0000-\u001f\u007f]/.test(x);
+
+/** The device setting `encoder_gpu`: "auto", or "<number>:<name>" naming a GPU from the probe. Undefined for Auto. */
+export function readEncoderGpu(raw: unknown): { number: number; name: string } | undefined {
+  if (typeof raw !== "string") return;
+  const match = /^([1-9]|1[0-6]):(.+)$/s.exec(raw);
+  return match && isGpuName(match[2]) ? { number: Number(match[1]), name: match[2] } : undefined;
+}
 /** What the viewer's browser decodes: "hardware" when it decodes in hardware and smoothly at its screen size. Absent: not at all. */
 export type DecoderReport = Partial<Record<Codec, "hardware" | "software">>;
 
@@ -55,7 +71,19 @@ export function readEncoders(raw: unknown): EncoderReport | undefined {
   const list = (x: unknown) => Array.isArray(x) && x.length <= 3 && x.every(isCodec) && new Set(x).size === x.length ? CODECS.filter(c => x.includes(c)) : undefined;
   const codecs = list(r.codecs), yuv444 = list(r.yuv444);
   if (!codecs || !yuv444 || typeof r.hardware !== "boolean" || typeof r.hdr !== "boolean") return;
-  return { codecs, hardware: r.hardware, yuv444, hdr: r.hdr };
+  const report: EncoderReport = { codecs, hardware: r.hardware, yuv444, hdr: r.hdr };
+  // A malformed GPU list costs only the choice, never the report.
+  if (Array.isArray(r.gpus) && r.gpus.length <= 8) {
+    const gpus = r.gpus.map(g => {
+      const x = (g && typeof g === "object" ? g : {}) as Record<string, unknown>;
+      const own = list(x.codecs);
+      const number = x.number;
+      return isGpuName(x.name) && typeof number === "number" && Number.isInteger(number) && number >= 1 && number <= 16 && own?.length
+        ? { name: x.name, number, codecs: own } : undefined;
+    });
+    if (gpus.every(g => g !== undefined)) report.gpus = gpus as EncoderGpu[];
+  }
+  return report;
 }
 
 export function readDecoders(raw: unknown): DecoderReport | undefined {
@@ -94,7 +122,13 @@ export function chooseCodec(setting: unknown, host?: EncoderReport, viewer?: Dec
 export function streamConfig(server: Settings, device: Settings, viewer: Settings, access: Access, codecs: { host?: EncoderReport; viewer?: DecoderReport } = {}) {
   const integer = (value: unknown, min: number, max: number, fallback: number) =>
     typeof value === "number" && Number.isInteger(value) && value >= min && value <= max ? value : fallback;
-  const codec = chooseCodec(device.video_codec, codecs.host, codecs.viewer,
+  // The owner's encoder GPU, only for an engine that lists GPUs (older engines reject the two extra fields), and only
+  // while its probe still lists it. That GPU's codecs then decide Auto, so the engine can keep the choice.
+  const wish = readEncoderGpu(device.encoder_gpu);
+  const gpu = wish && codecs.host?.gpus?.find(g => g.name === wish.name && g.number === wish.number);
+  const own = gpu ? codecs.host!.codecs.filter(c => gpu.codecs.includes(c)) : [];
+  const host = own.length ? { ...codecs.host!, codecs: own } : codecs.host;
+  const codec = chooseCodec(device.video_codec, host, codecs.viewer,
     { hdr: device.hdr_enabled === true, yuv444: device.chroma_444_enabled === true, performance: viewer.stream_preset === "performance" });
   const screen = { width: integer(viewer.screenWidth, 320, 8192, 1920), height: integer(viewer.screenHeight, 320, 8192, 1080) };
   const choice = { ...readResolutionChoice(viewer), height: integer(viewer.stream_height, 360, 4096, 1080) };
@@ -120,6 +154,8 @@ export function streamConfig(server: Settings, device: Settings, viewer: Setting
     device.native_video_pipeline === "d3d11" ? 11 : device.native_video_pipeline === "d3d12" ? 12 : 0,
     ...encoderTuning(device.native_tuning ?? ""),
   ];
+  // Fields 26 and 27: the name as hex of its UTF-8 bytes, so spaces survive the line, then its rank.
+  if (gpu) settings.push([...new TextEncoder().encode(gpu.name)].map(b => b.toString(16).padStart(2, "0")).join(""), gpu.number);
   return { codec, config: settings.join(" ") };
 }
 

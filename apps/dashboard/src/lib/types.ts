@@ -14,6 +14,15 @@ export interface Health {
   appUptime?: number;
   cpu?: number;
   memory?: number;
+  /** What the engine encodes (owner only). `gpus` lists the GPUs that encode, from engines that report them. */
+  codecs?: { gpus?: EncoderGpu[] };
+}
+
+export interface EncoderGpu {
+  name: string;
+  /** Rank among GPUs of the same name, 1 when it is the only one. */
+  number: number;
+  codecs: string[];
 }
 
 export interface Display {
@@ -292,6 +301,7 @@ export const defaultServerSettings = defaultGlobalSettings;
  */
 export const defaultDeviceSettings = {
   native_video_pipeline: "auto",
+  encoder_gpu: "auto",
   native_tuning: "",
   displayId: -1,
   intra_refresh: false,
