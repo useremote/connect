@@ -190,5 +190,8 @@ mod tests {
         let user = Permissions { elevated: false, displays: false, ..Permissions::ALL };
         assert!(user.allows_line("move 1 2") && !user.allows_line("attention") && !user.allows_line("display 0"));
         assert!(Permissions::ALL.allows_line("attention"));
+        // Native touch is input: View Only drops it, input permission lets it through.
+        assert!(!view.allows_line("touch down 0 5000 5000") && !view.allows_line("touch up 9 0 0"));
+        assert!(user.allows_line("touch down 0 5000 5000 512") && user.allows_line("touch cancel 9 0 10000"));
     }
 }

@@ -14,6 +14,7 @@ import {
   GearSixIcon,
   HeartbeatIcon,
   KeyboardIcon,
+  QuestionIcon,
   MonitorIcon,
   PowerIcon,
   SpeakerHighIcon,
@@ -29,17 +30,13 @@ import { actions, deviceById, differsFromDefaults, getState, toasts, useStore } 
 import { deviceIcon } from "../lib/icons";
 import { ConfirmDialog, Meta, SearchInput, StatusBadge, cx } from "../components/common";
 import { ScopeSettings } from "../components/scope-settings";
+import { ShortcutReferenceDialog, ShortcutSettings } from "../components/shortcut-reference";
 import { TransferMenu, TransferOverlay } from "../components/transfer";
 import { dashboardPathStatus, StreamControls, StreamStatsPanel, StreamStatus } from "../components/stream-panels";
 import { sessionFields } from "../lib/settings";
+import { combos } from "../lib/shortcuts";
 
-const keys: [string, string][] = [
-  ["Security screen", "Ctrl+Alt+Del"],
-  ["Task manager", "Ctrl+Shift+Esc"],
-  ["Switch apps", "Alt+Tab"],
-  ["Lock screen", "Win+L"],
-  ["Screenshot", "PrtSc"],
-];
+const keys: [string, string][] = combos.map(c => [c.label, c.id]);
 
 function ToolButton({ label, icon, onClick, pressed, disabled }: { disabled?: boolean; label: string; icon: ReactNode; onClick?: () => void; pressed?: boolean }) {
   return (
@@ -78,6 +75,7 @@ function SessionSettingsDialog({ open, onOpenChange, deviceId, deviceName, stats
   const [query, setQuery] = useState("");
   const [level, setLevel] = useState("basic");
   const [confirmReset, setConfirmReset] = useState(false);
+  const [referenceOpen, setReferenceOpen] = useState(false);
   const snapshot = useRef<SessionSettings | null>(null);
   useEffect(() => {
     if (open) {
@@ -117,6 +115,7 @@ function SessionSettingsDialog({ open, onOpenChange, deviceId, deviceName, stats
           <div className="min-h-0 flex-1 overflow-y-auto border-t border-kumo-hairline px-8 py-5">
             {/* A search looks through Basic and Advanced together. */}
             <ScopeSettings fields={query ? sessionFields : sessionFields.filter((f) => !!f.advanced === (level === "advanced"))} values={settings} query={query} onChange={(k, v) => actions.setSessionSetting(deviceId, k as keyof SessionSettings, v as never)} defaults={getState().sessionDefaults} onResetMany={entries => actions.restoreSessionSettings(deviceId, { ...settings, ...entries } as SessionSettings)} />
+            {(query || level === "basic") && <div className="mt-6"><ShortcutSettings deviceId={deviceId} onReference={() => setReferenceOpen(true)} /></div>}
             {!query && <PreferenceBackup deviceId={deviceId} />}
           </div>
           <div className="flex flex-wrap items-center gap-2 border-t border-kumo-hairline px-4 py-4 sm:px-8">
@@ -135,6 +134,7 @@ function SessionSettingsDialog({ open, onOpenChange, deviceId, deviceName, stats
           </div>
         </Dialog>
       </Dialog.Root>
+      <ShortcutReferenceDialog open={referenceOpen} onOpenChange={setReferenceOpen} deviceId={deviceId} />
       <ConfirmDialog
         open={confirmReset}
         onOpenChange={setConfirmReset}
@@ -173,6 +173,7 @@ export function SessionPage({ id, requestedAccess = defaultConnectAccess }: { id
   const [hint, setHint] = useState(false);
   const [holding, setHolding] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [referenceOpen, setReferenceOpen] = useState(false);
   // Local mute is independent of the host speaker setting.
   const playAudio = !settings.playback_muted;
   const setPlayAudio = (on: boolean) => actions.setSessionSetting(id, "playback_muted", !on);
@@ -267,6 +268,20 @@ export function SessionPage({ id, requestedAccess = defaultConnectAccess }: { id
     };
   }, [fullscreen]);
 
+  // ? opens the shortcut reference, but never while typing in a field, inside the picture or over a dialog.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "?" || e.ctrlKey || e.altKey || e.metaKey || e.defaultPrevented) return;
+      const t = e.target instanceof Element ? e.target : null;
+      if (t?.closest("input, textarea, select, canvas, [contenteditable], [role=textbox], [role=combobox], [role=dialog], [role=alertdialog]")) return;
+      if (document.querySelector("[role=dialog], [role=alertdialog]")) return;
+      e.preventDefault();
+      setReferenceOpen(true);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
   // Volume, mute, scaling and enhancement apply to the open stream without reconnecting.
   useEffect(() => applyViewerSettings(id), [id, settings, connected]);
 
@@ -353,6 +368,9 @@ export function SessionPage({ id, requestedAccess = defaultConnectAccess }: { id
                 {fullscreen ? "Exit full screen" : "Full screen"}
               </DropdownMenu.Item>
               <DropdownMenu.Separator />
+              <DropdownMenu.Item icon={<QuestionIcon />} onClick={() => setReferenceOpen(true)}>
+                Keyboard shortcuts
+              </DropdownMenu.Item>
               <DropdownMenu.Item icon={<GearSixIcon />} onClick={() => setSettingsOpen(true)}>
                 Session settings
               </DropdownMenu.Item>
@@ -372,6 +390,7 @@ export function SessionPage({ id, requestedAccess = defaultConnectAccess }: { id
             ) : (
               <ToolButton disabled={!document.fullscreenEnabled} label="Full screen" icon={<ArrowsOutIcon />} onClick={enterFullscreen} />
             )}
+            <ToolButton label="Keyboard shortcuts" icon={<QuestionIcon />} onClick={() => setReferenceOpen(true)} />
             <ToolButton label="Session settings" icon={<GearSixIcon />} onClick={() => setSettingsOpen(true)} />
           </div>
           <StreamControls deviceId={device.id} stats={stats} />
@@ -423,6 +442,7 @@ export function SessionPage({ id, requestedAccess = defaultConnectAccess }: { id
         <div ref={streamRef} className="absolute inset-0 flex overflow-auto" />
       </div>
 
+      <ShortcutReferenceDialog open={referenceOpen} onOpenChange={setReferenceOpen} deviceId={device.id} />
       <SessionSettingsDialog open={settingsOpen} onOpenChange={setSettingsOpen} deviceId={device.id} deviceName={device.name} stats={stats} />
       <ConfirmDialog
         open={confirmDisconnect}

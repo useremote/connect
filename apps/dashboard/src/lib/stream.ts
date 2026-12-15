@@ -1,10 +1,12 @@
 import { deviceById, getState, sessionSettingsFor, setState } from "./store";
 import type { Access, SessionSettings, StreamPermissions, StreamStats } from "./types";
 import { accessAtMost, isAccess } from "./access";
+import { bindingFor, bindingsOf, comboLines, type Binding } from "./shortcuts";
 import { transferFrame, transferMessage } from "./transfer";
 import { StreamMeter, type TelemetrySample } from "./stream-telemetry";
 import { Adapter, autoBitrateKbps, type AdaptOverrides, type Pressure } from "./stream-adapt";
-import { streamBitratePreset, STREAM_RESTART_CLOSE } from "@remote/engine-client";
+import { readEngineStats, streamBitratePreset, STREAM_RESTART_CLOSE, type EngineStats } from "@remote/engine-client";
+import { nativeTouchOn, NativeTouches, onPicture } from "./native-touch";
 
 export type ViewerPhase = "Connecting" | "Approval" | "Connected" | "Adapting" | "Reconnecting" | "Disconnected";
 
@@ -26,6 +28,9 @@ export interface ViewerStats extends StreamStats {
   /** Shown over the screen while there is no picture. */
   message?: string;
   telemetry?: TelemetrySample;
+  /** The host engine's capture and encode counters, for the owner while the stats overlay is open. Absent from
+   * engines and hosts that don't report them. */
+  engine?: EngineStats;
   /** Connect to first picture, in ms. */
   startupMs?: number;
   /** Whether this browser offers hardware decoding for the codec. Undefined until known. */
@@ -73,6 +78,8 @@ interface Player {
   apply(): void;
   access: Access;
   permissions: StreamPermissions;
+  /** Whether the computer takes native touch (the server's intro). Until it says so, fingers use mouse emulation. */
+  nativeTouch: boolean;
   /** Set by mountStream: called when a running stream drops for a reason worth reconnecting after. */
   onDrop?: () => void;
   /** Set by mountStream: called when the stream should restart with new settings. */
@@ -199,11 +206,9 @@ export function sendKeys(id: string, combo: string) {
   const p = players.get(id);
   if (!p || p.access !== "full" || !p.permissions.input || !p.permissions.elevated) throw new Error("Full Access is required.");
   if (combo === "Ctrl+Alt+Del") return p.send("attention");
-  const keys: Record<string, number[]> = { "Ctrl+Shift+Esc": [17, 16, 27], "Alt+Tab": [18, 9], "Win+L": [91, 76], PrtSc: [44] };
-  const codes = keys[combo];
-  if (!codes) throw new Error("Unknown shortcut.");
-  for (const code of codes) p.send("down " + code);
-  for (const code of codes.reverse()) p.send("up " + code);
+  const lines = comboLines(combo);
+  if (!lines) throw new Error("Unknown shortcut.");
+  for (const line of lines) p.send(line);
 }
 
 /** Where a pointer lands on the remote screen, 0 to 10000 on each axis, for the canvas's object-fit. */
@@ -229,11 +234,11 @@ function input(id: string, player: Player) {
     }
     if (!allowed() || e.keyCode < 8 || e.keyCode > 254 || e.repeat || e.isComposing) return;
     e.preventDefault();
+    let hit: Binding | undefined;
     if (e.type === "keydown" && player.access === "full" && player.permissions.elevated &&
-        !e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey && !held.size && /^F[789]$/.test(e.code) &&
-        e.code === prefs().shortcut_key && ["Alt+Tab", "Ctrl+Shift+Esc", "PrtSc"].includes(prefs().shortcut_action)) {
+        (hit = bindingFor(bindingsOf(prefs()), e, held.size))) {
       shortcuts.add(e.code);
-      sendKeys(id, prefs().shortcut_action);
+      sendKeys(id, hit.action);
       return;
     }
     const vk = prefs().cmd_ctrl_swap ? ({ 17: 91, 91: 17, 93: 17 } as Record<number, number>)[e.keyCode] ?? e.keyCode : e.keyCode;
@@ -242,7 +247,13 @@ function input(id: string, player: Player) {
     send((e.type === "keydown" ? "down " : "up ") + vk);
   };
   canvas.onkeydown = canvas.onkeyup = key;
+  // Touch input: Native touch. Each finger is a contact of the remote computer's touch screen, at the point the
+  // absolute mouse would go. A finger keeps the path it started on, whatever the setting says meanwhile.
+  const fingers = new NativeTouches(send);
+  const native = (e: PointerEvent) => e.pointerType === "touch" && (fingers.owns(e.pointerId) || nativeTouchOn(prefs().touch_input, player.nativeTouch));
+  const target = (e: PointerEvent) => pointerTarget(e.clientX, e.clientY, canvas.getBoundingClientRect(), canvas.width, canvas.height, prefs().stream_scale === "fill");
   canvas.onblur = () => {
+    fingers.cancelAll(allowed());
     if (allowed()) {
       for (const vk of held) send("up " + vk);
       for (const b of buttons) send("release " + b);
@@ -269,11 +280,19 @@ function input(id: string, player: Player) {
     x = e.clientX;
     y = e.clientY;
   };
-  canvas.onpointermove = move;
+  canvas.onpointermove = e => {
+    if (!native(e)) return move(e);
+    if (allowed()) fingers.move(e.pointerId, ...target(e), e.pressure);
+  };
   canvas.onpointerdown = e => {
     canvas.focus();
     if (!allowed()) return;
     canvas.setPointerCapture(e.pointerId);
+    if (native(e)) {
+      const cover = prefs().stream_scale === "fill";
+      const inside = onPicture(e.clientX, e.clientY, canvas.getBoundingClientRect(), canvas.width, canvas.height, cover);
+      return fingers.down(e.pointerId, ...target(e), e.pressure, inside);
+    }
     x = e.clientX;
     y = e.clientY;
     move(e);
@@ -283,9 +302,16 @@ function input(id: string, player: Player) {
     }
   };
   canvas.onpointerup = e => {
+    if (fingers.owns(e.pointerId)) {
+      if (allowed()) fingers.up(e.pointerId, ...target(e));
+      return;
+    }
     if (buttons.delete(e.button + 1) && allowed()) send("release " + (e.button + 1));
   };
-  canvas.onpointercancel = () => canvas.blur();
+  canvas.onpointercancel = e => {
+    if (!fingers.owns(e.pointerId)) return canvas.blur();
+    if (allowed()) fingers.cancel(e.pointerId);
+  };
   canvas.onwheel = e => {
     if (!allowed()) return;
     e.preventDefault();
@@ -296,6 +322,7 @@ function input(id: string, player: Player) {
     shortcuts.clear();
     held.clear();
     buttons.clear();
+    fingers.cancelAll(false);
     if (document.pointerLockElement === canvas) document.exitPointerLock?.();
   };
 }
@@ -381,6 +408,7 @@ export async function connectStream(id: string, requestedAccess: Access = "view"
     let outWidth = 0, outHeight = 0, algo = "";
     let audio: AudioDecoder | undefined, output: AudioContext | undefined, gain: GainNode | undefined, nextAudio = 0;
     let timeout = setTimeout(() => finish("No video received from the host.", true), 20000);
+    let engineStats: { stats: EngineStats; at: number } | undefined;
 
     function stats(): ViewerStats {
       const s = sessionSettingsFor(id);
@@ -392,6 +420,8 @@ export async function connectStream(id: string, requestedAccess: Access = "view"
         droppedFrames: t ? String(t.droppedTotal) : undefined, latencyMs: t?.rttMs,
         displayId, access: player.access, permissions: player.permissions, audioAvailable: !!audio && player.permissions.audio,
         telemetry: t, startupMs, hardwareDecode, network: networkHint(), applied: settingsKey,
+        // A report older than a few polls is stale: the overlay closed, the host stopped answering or the display changed.
+        engine: engineStats && performance.now() - engineStats.at < 5000 ? engineStats.stats : undefined,
         adapt: adapter && {
           enabled: s.stream_adaptive, ceilingKbps: adapter.limits.ceilingKbps, manualCeiling: !prefs.stream_bitrate_auto,
           held: adapter.describe(), pressure: adapter.pressure,
@@ -404,6 +434,8 @@ export async function connectStream(id: string, requestedAccess: Access = "view"
     function sample() {
       const now = performance.now();
       if (meter.ping(now)) player.send("ping");
+      // Host engine statistics while the overlay is open, for the owner: the server answers no one else.
+      if (sessionSettingsFor(id).show_performance_stats && getState().me?.role === "Admin") player.send("stats");
       telemetry = meter.sample(now);
       if (gpu && algorithm() !== algo) gpu.setAlgo(algo = algorithm());
       const entry = adapters.get(id);
@@ -451,7 +483,7 @@ export async function connectStream(id: string, requestedAccess: Access = "view"
     }
     const cancel = () => finish();
     const player: Player = {
-      canvas, settingsKey, access: requestedAccess, permissions: impliedPermissions("view"),
+      canvas, settingsKey, access: requestedAccess, permissions: impliedPermissions("view"), nativeTouch: false,
       close(keepPicture) {
         keep = !!keepPicture;
         finish();
@@ -638,6 +670,11 @@ export async function connectStream(id: string, requestedAccess: Access = "view"
           return;
         }
         if ("transfer" in intro) return transferMessage(id, socket, intro.transfer);
+        if ("engineStats" in intro) {
+          const read = readEngineStats(intro.engineStats);
+          if (read) engineStats = { stats: read, at: performance.now() };
+          return report();
+        }
         if (intro.pending === "approval" && !codec) {
           // The owner decides; no picture can be late until they do.
           pending = true;
@@ -666,6 +703,7 @@ export async function connectStream(id: string, requestedAccess: Access = "view"
           timeout = setTimeout(() => finish("No video received from the host.", true), 20000);
         }
         player.access = intro.access;
+        player.nativeTouch = intro.nativeTouch === true;
         onGranted?.(intro.access);
         codec = intro.codec;
         const config: VideoDecoderConfig = { codec: codecStrings[codec], optimizeForLatency: !prefs.power_save };

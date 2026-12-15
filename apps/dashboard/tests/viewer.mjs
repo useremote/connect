@@ -160,10 +160,33 @@ try {
   {
     await page.getByRole("button",{name:"Statistics", exact:true}).click();
     await page.getByText("Dropped by this browser").waitFor();
-    await page.getByText("Not reported by the host").waitFor();
+    await page.getByText("Shown to the owner only").first().waitFor();
     await page.getByText("Not reported by the browser").waitFor();
+    // Host engine statistics: only the owner asks, about once a second while the overlay is open.
+    await page.waitForTimeout(1200);
+    assert.ok(!(await sent()).includes("stats"), "only the owner polls the engine");
+    await page.evaluate(() => setState({ me: { id: "owner", name: "Owner", initials: "O", email: "o@example.test", role: "Admin" } }));
+    await page.getByText("Not reported by the host").first().waitFor();
+    await page.waitForFunction(() => ws.sent.includes("stats"));
+    await page.evaluate(() => ws.receive({ engineStats: { version: 1, displayId: 2, windowMs: 1000, captured: 3000, encoded: 3010,
+      capturedFps: 59.6, encodedFps: 60, captureMissed: 7, captureDuplicates: 0, captureTimeouts: 3, encodedRepeats: 10,
+      preEncodeDrops: 1, cadenceSkips: 1, encoderDrops: 2, encoderQueueOverflows: 4, encoderQueueDepth: 1, encodeSamples: 60,
+      encodeMsAvg: 3.24, encodeMsP95: 5.06, hostInputToEncodeMs: 21.5 } }));
+    const row = label => page.getByText(label, {exact:true}).locator("xpath=following-sibling::dd").textContent();
+    await page.getByText("3.2 ms, p95 5.1 ms").waitFor();
+    assert.equal(await row("Input to encode, host only"), "21.5 ms");
+    assert.equal(await row("Captured by the host"), "60 fps");
+    assert.equal(await row("Encoded by the host"), "60 fps");
+    assert.equal(await row("Missed by host capture"), "7");
+    assert.equal(await row("Host encoder failures"), "2");
+    assert.equal(await row("Replaced in encoder queue"), "4");
+    await page.getByText(/not end-to-end latency/).waitFor();
+    // A malformed report changes nothing; an engine that stops answering is shown as not reporting.
+    await page.evaluate(() => ws.receive({ engineStats: { version: 1, displayId: 2, encodedFps: "fast" } }));
+    assert.equal(await row("Input to encode, host only"), "21.5 ms");
     if (process.env.VIEWER_CAPTURE) await page.screenshot({path: resolve(process.env.VIEWER_CAPTURE,"viewer-stats.png")});
     await page.getByRole("button",{name:"Close statistics"}).click();
+    await page.evaluate(() => setState({ me: null }));
   }
 
   // 4005: access changed. The retry asks for no more than was granted, and the server may lower it.
@@ -297,6 +320,7 @@ try {
     await page.evaluate(all => ws.start("user", all), all);
     await page.waitForFunction(() => window.stats().phase === "Connected");
     await page.keyboard.press("Escape");
+    await page.evaluate(() => setState({ sessionSettings: { test: { ...settings(), shortcut_key: "F8", shortcut_action: "Alt+Tab" } } }));
     await page.getByRole("button", { name: "Session settings" }).click();
     const dialog = page.getByRole("dialog", { name: "Session settings" });
     await dialog.getByRole("heading", { name: "Viewer settings backup" }).waitFor();
@@ -314,8 +338,43 @@ try {
     await upload({ stream_bitrate: 12000 });
     await dialog.getByText(/Preferences imported/).waitFor();
     assert.equal(await page.evaluate(() => settings().stream_bitrate), 12000);
+    // Remote shortcuts: the old single shortcut is the first row, a repeated key is refused, the reference lists them.
+    const bindings = () => page.evaluate(() => settings().shortcut_bindings);
+    assert.equal(await bindings(), "");
+    await dialog.getByRole("button", { name: "Add a shortcut" }).click();
+    assert.equal(await bindings(), '[{"trigger":"F8","action":"Alt+Tab"},{"trigger":"F7","action":"Alt+Tab"}]');
+    await dialog.getByRole("combobox", { name: "Shortcut 2 key" }).click();
+    await page.getByRole("option", { name: "F8", exact: true }).click();
+    await dialog.getByRole("alert").getByText(/F8 is already used.*not saved/).waitFor();
+    assert.equal(await bindings(), '[{"trigger":"F8","action":"Alt+Tab"},{"trigger":"F7","action":"Alt+Tab"}]');
+    await dialog.getByRole("combobox", { name: "Shortcut 2 key" }).click();
+    await page.getByRole("option", { name: "F9", exact: true }).click();
+    assert.equal(await dialog.getByRole("alert").count(), 0);
+    assert.equal(await page.evaluate(() => settings().shortcut_key), "off");
+    await dialog.getByRole("button", { name: "Keyboard shortcut reference" }).click();
+    const reference = page.getByRole("dialog", { name: "Keyboard shortcuts" });
+    await reference.getByRole("table", { name: "Remote shortcuts" }).getByText("F9").waitFor();
+    await reference.getByRole("table", { name: "Session shortcuts" }).getByText("Hold Esc for 1 second").waitFor();
+    await reference.getByRole("button", { name: "Done" }).click();
+    await reference.waitFor({ state: "hidden" });
     await dialog.getByRole("button", { name: "Cancel" }).click();
+    assert.equal(await bindings(), "");
+    assert.equal(await page.evaluate(() => settings().shortcut_key), "F8");
     assert.equal(await page.evaluate(() => settings().stream_bitrate), 19000);
+    // ? opens the reference outside the picture; inside the picture it is typed on the computer instead.
+    await dialog.waitFor({ state: "hidden" });
+    await page.evaluate(() => document.activeElement?.blur());
+    await page.keyboard.press("?");
+    await page.getByRole("dialog", { name: "Keyboard shortcuts" }).waitFor();
+    await page.keyboard.press("Escape");
+    await page.getByRole("dialog", { name: "Keyboard shortcuts" }).waitFor({ state: "hidden" });
+    await page.getByRole("button", { name: "Keyboard shortcuts" }).click();
+    await page.getByRole("dialog", { name: "Keyboard shortcuts" }).waitFor();
+    await page.keyboard.press("Escape");
+    await page.getByRole("dialog", { name: "Keyboard shortcuts" }).waitFor({ state: "hidden" });
+    await page.locator("canvas").focus();
+    await page.keyboard.press("?");
+    assert.equal(await page.getByRole("dialog", { name: "Keyboard shortcuts" }).count(), 0);
     await page.setViewportSize({ width: 700, height: 700 });
     const disconnect = page.getByRole("button", { name: "Disconnect", exact: true });
     const disconnectBounds = await disconnect.boundingBox();

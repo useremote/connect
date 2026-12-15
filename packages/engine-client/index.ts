@@ -9,6 +9,9 @@ export type Access = "full" | "user" | "view";
 export function allowedInput(level: Access, line: string): boolean {
   if (level !== "full" && level !== "user") return false;
   if (line === "attention") return level === "full";
+  // One finger per line: touch <down|move|up|cancel> <id 0..9> <x 0..10000> <y 0..10000> [pressure 0..1024].
+  const touch = /^touch (?:down|move|up|cancel) \d (\d{1,5}) (\d{1,5})(?: (\d{1,4}))?$/.exec(line);
+  if (touch) return Number(touch[1]) <= 10000 && Number(touch[2]) <= 10000 && Number(touch[3] ?? 0) <= 1024;
   if (!/^[a-z]+ -?\d{1,5}( -?\d{1,5})?$/.test(line)) return false;
   const [op, ...args] = line.split(" ");
   const [a, b] = args.map(Number);
@@ -142,4 +145,43 @@ export function encoderTuning(raw: unknown) {
     values.set(key, value);
   }
   return Object.keys(bounds).map(k => values.get(k) ?? (k === "gpu" ? -1 : 0));
+}
+
+/**
+ * The engine's stream statistics (type 5 record, version 1; engine README "Stream statistics"). Counters are
+ * cumulative for the native session, rates and timings cover the window since the previous poll. Nullable fields are
+ * null while the engine has no observation. `hostInputToEncodeMs` is measured inside the host only: from accepting an
+ * input command to encoding the first fresh capture after it. It is not end-to-end latency.
+ */
+export type EngineStats = {
+  /** Always 1: kept so a relayed report still reads as this version to the next reader (the viewer re-checks it). */
+  version: 1; displayId: number; windowMs: number; captured: number; encoded: number; capturedFps: number; encodedFps: number;
+  captureMissed: number | null; captureDuplicates: number; captureTimeouts: number; encodedRepeats: number;
+  preEncodeDrops: number; cadenceSkips: number; encoderDrops: number; encoderQueueOverflows: number;
+  encoderQueueDepth: number; encodeSamples: number; encodeMsAvg: number | null; encodeMsP95: number | null;
+  hostInputToEncodeMs: number | null;
+};
+const STAT_NUMBERS = ["windowMs", "captured", "encoded", "capturedFps", "encodedFps", "captureDuplicates", "captureTimeouts",
+  "encodedRepeats", "preEncodeDrops", "cadenceSkips", "encoderDrops", "encoderQueueOverflows", "encoderQueueDepth", "encodeSamples"] as const;
+const STAT_NULLABLE = ["captureMissed", "encodeMsAvg", "encodeMsP95", "hostInputToEncodeMs"] as const;
+/** The longest statistics record a host may send, in bytes of JSON. */
+export const ENGINE_STATS_MAX = 2048;
+
+/** Reads a statistics report, keeping only the known fields. Undefined for another version or any malformed field. */
+export function readEngineStats(raw: unknown): EngineStats | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
+  const r = raw as Record<string, unknown>;
+  const count = (x: unknown): x is number => typeof x === "number" && Number.isFinite(x) && x >= 0 && x <= 1e12;
+  if (r.version !== 1 || !Number.isInteger(r.displayId) || (r.displayId as number) < -1 || (r.displayId as number) > 1e6) return;
+  const out: Record<string, number | null> = { version: 1, displayId: r.displayId as number };
+  for (const key of STAT_NUMBERS) {
+    if (!count(r[key])) return;
+    out[key] = r[key];
+  }
+  for (const key of STAT_NULLABLE) {
+    const value = r[key] ?? null;
+    if (value !== null && !count(value)) return;
+    out[key] = value;
+  }
+  return out as EngineStats;
 }
