@@ -1,0 +1,179 @@
+// Build both UIs first. The dashboard uses a loopback mock host and the desktop uses mocked Tauri IPC.
+import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import { once } from "node:events";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { chromium } from "playwright-core";
+import { WebSocket } from "ws";
+
+const temp = mkdtempSync(join(tmpdir(), "remote-power-ui-"));
+const port = Number(process.env.REMOTE_TEST_POWER_UI_PORT ?? 52821);
+const origin = `http://localhost:${port}`;
+process.env.REMOTE_ORIGIN = origin;
+process.env.REMOTE_AUTH_FILE = join(temp, "auth.json");
+const { createApp } = await import("../server/app.ts");
+const { createSession, hashToken, load, memberSession, update } = await import("../server/store.ts");
+const id = "b".repeat(32);
+const name = "Lab desktop";
+const credential = randomBytes(32).toString("base64url");
+update(d => {
+  d.owner = { id: "owner", name: "Owner", email: "owner@example.test" };
+  d.devices.push({ id, name, type: "desktop", credentialHash: hashToken(credential), settings: {} });
+  d.grants.push({ id: "member", deviceId: id, email: "member@example.test", access: "full", accepted: true, expiresAt: null, inviteUntil: 0 });
+});
+const ownerToken = createSession(load().revision);
+const memberToken = memberSession("member@example.test");
+const server = createApp().listen(port, "127.0.0.1");
+const requests = [];
+let browser, host;
+
+async function pageFor(width, token) {
+  const page = await browser.newPage({ viewport: { width, height: 800 }, hasTouch: width < 640, reducedMotion: "reduce" });
+  page.setDefaultTimeout(6500);
+  if (token) {
+    await page.route(`${origin}/test-cookie`, route => route.fulfill({ body: "", headers: {
+      "Set-Cookie": `__Host-remote_session=${token}; Path=/; Secure; HttpOnly; SameSite=Strict`,
+    } }));
+    await page.goto(`${origin}/test-cookie`);
+  }
+  await page.route("**/api/update**", route => route.fulfill({ json: { current: "0.1.0", releases: [] } }));
+  return page;
+}
+
+async function capture(page, name) {
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  if (process.env.REMOTE_EVIDENCE) await page.screenshot({ path: join(process.env.REMOTE_EVIDENCE, name + ".png"), animations: "disabled" });
+}
+
+async function dashboard() {
+  const page = await pageFor(1280, ownerToken);
+  await page.goto(origin + "/devices");
+  const more = page.getByRole("button", { name: `More actions for ${name}` });
+  const restart = page.getByRole("menuitem", { name: "Restart", exact: true });
+  const wake = page.getByRole("menuitem", { name: "Wake", exact: true });
+  const dialog = page.getByRole("alertdialog", { name: `Restart ${name}?` });
+  const confirm = dialog.getByRole("button", { name: "Restart", exact: true });
+  await more.focus();
+  await page.keyboard.press("ArrowDown");
+  await page.waitForFunction(() => [...document.querySelectorAll('[role="menuitem"]')].some(el => el.textContent === "Restart" && el.getAttribute("aria-disabled") !== "true"));
+  assert.equal(await wake.isDisabled(), true);
+  const reason = await wake.evaluate(el => document.getElementById(el.getAttribute("aria-describedby"))?.textContent);
+  assert.match(reason, /relay on the computer/);
+  await capture(page, "dashboard-power-menu");
+  for (let step = 0; step < 5 && !(await restart.evaluate(el => el === document.activeElement)); step++) await page.keyboard.press("ArrowDown");
+  assert.ok(await restart.evaluate(el => el === document.activeElement), "Arrow keys reach the enabled action");
+  await page.keyboard.press("Enter");
+  await dialog.waitFor();
+  assert.equal(requests.length, 0, "opening confirmation never sends a power command");
+  await capture(page, "dashboard-power-dialog");
+  await page.keyboard.press("Escape");
+  await dialog.waitFor({ state: "hidden" });
+  assert.equal(requests.length, 0);
+  assert.ok(await more.evaluate(el => el === document.activeElement), "Escape restores focus to the More actions button");
+  await more.click();
+  await restart.click();
+  await confirm.click();
+  await page.getByText(`${name} accepted the restart request`, { exact: true }).waitFor();
+  assert.deepEqual(requests.map(request => request.action), ["restart"]);
+  await page.close();
+
+  const mobile = await pageFor(390, ownerToken);
+  await mobile.goto(`${origin}/devices/${id}`);
+  await mobile.getByRole("button", { name: `More actions for ${name}` }).tap();
+  assert.equal(await mobile.getByRole("menuitem", { name: "Wake", exact: true }).isDisabled(), true);
+  await mobile.getByRole("menuitem", { name: "Restart", exact: true }).tap();
+  const mobileDialog = mobile.getByRole("alertdialog", { name: `Restart ${name}?` });
+  await mobileDialog.waitFor();
+  await capture(mobile, "dashboard-power-mobile");
+  await mobileDialog.getByRole("button", { name: "Cancel" }).tap();
+  await mobileDialog.waitFor({ state: "hidden" });
+  assert.equal(requests.length, 1);
+  await mobile.close();
+
+  const member = await pageFor(1280, memberToken);
+  await member.goto(origin + "/devices");
+  await member.getByText(name, { exact: true }).waitFor();
+  assert.equal(await member.getByRole("button", { name: `More actions for ${name}` }).count(), 0);
+  await member.close();
+}
+
+async function desktop(running, width) {
+  const page = await pageFor(width);
+  const dist = fileURLToPath(new URL("../../desktop/ui/dist/", import.meta.url));
+  await page.route("**/mock-desktop-power", route => route.fulfill({ path: join(dist, "index.html") }));
+  await page.route(/\/assets\/(app\.js|app\.css|inter\.woff2)$/, route => route.fulfill({ path: join(dist, "assets", new URL(route.request().url()).pathname.split("/").at(-1)) }));
+  await page.addInitScript(({ running, name }) => {
+    const status = {
+      device: { name, type: "desktop", synced: true }, systemName: name,
+      running, connected: running, paired: true, streaming: false, uptime: 0, appUptime: 0, startup: false,
+      startupMinimized: false, locked: false, held: false, dashboard: location.origin, dashboardFixed: false,
+      settings: { autoEngine: false, keepInTray: true, notifyViewers: true, shareHealth: false, allow: {} },
+      settingsProblem: null, powerSettings: { editable: true, allowed: [], supported: ["restart", "shutdown"] },
+    };
+    window.powerChanges = [];
+    window.__TAURI_INTERNALS__ = {
+      metadata: { currentWindow: { label: "main" } }, transformCallback: () => 1,
+      invoke: async (command, args) => {
+        if (command === "status") return structuredClone(status);
+        if (command === "set_power_permission") {
+          window.powerChanges.push(args);
+          status.powerSettings.allowed = args.enabled ? [args.action] : [];
+          return structuredClone(status);
+        }
+        if (command === "plugin:app|version") return "0.1.0";
+        if (command === "check_update") return { current: "0.1.0", releases: [] };
+        if (command === "transfer_status") return { policy: {}, effective: {}, inbox: "", active: null, recent: [] };
+        if (command === "plugin:window|is_maximized") return false;
+        if (command === "plugin:event|listen") return 1;
+        throw Error(`Unexpected desktop command ${command}`);
+      },
+    };
+  }, { running, name });
+  await page.goto(origin + "/mock-desktop-power");
+  const restart = page.getByRole("switch", { name: "Allow restart" });
+  await page.getByText("Remote power", { exact: true }).waitFor();
+  await restart.scrollIntoViewIfNeeded();
+  assert.equal(await restart.isChecked(), false, "opt-in is off by default");
+  assert.equal(await page.getByRole("switch", { name: "Allow sleep" }).isDisabled(), true);
+  if (running) {
+    assert.equal(await restart.isDisabled(), true);
+    await page.getByText(/Disconnect from the dashboard to allow an action/).waitFor();
+  } else {
+    await restart.focus();
+    await page.keyboard.press("Space");
+    await page.waitForFunction(() => window.powerChanges.length === 1);
+    assert.deepEqual(await page.evaluate(() => window.powerChanges), [{ action: "restart", enabled: true }]);
+    await page.getByRole("switch", { name: "Allow restart", checked: true }).waitFor();
+    assert.equal(await restart.isChecked(), true);
+  }
+  await capture(page, `desktop-power-${running ? "running" : "opted-in"}`);
+  await page.close();
+}
+
+try {
+  await once(server, "listening");
+  host = new WebSocket(origin.replace("http:", "ws:") + "/api/host", {
+    headers: { authorization: `Bearer ${credential}`, "x-remote-device": id },
+  });
+  host.on("message", data => {
+    const message = JSON.parse(data);
+    if (message.op !== "power") return;
+    requests.push(message);
+    host.send(JSON.stringify({ op: "power-result", id: message.id, result: "accepted" }));
+  });
+  await once(host, "message", { signal: AbortSignal.timeout(5000) });
+  host.send(JSON.stringify({ op: "health", enabled: false, uptime: 1, monitors: [], power: ["restart"] }));
+  browser = await chromium.launch({ executablePath: process.env.REMOTE_CHROMIUM });
+  await dashboard();
+  await desktop(false, 1050);
+  await desktop(true, 480);
+  console.log("Power UI verified with mock host and mock desktop IPC.");
+} finally {
+  await browser?.close();
+  host?.terminate();
+  await new Promise(resolve => server.close(resolve));
+  rmSync(temp, { recursive: true, force: true });
+}

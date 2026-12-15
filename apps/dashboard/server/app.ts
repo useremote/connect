@@ -1,3 +1,4 @@
+import { browserRoutes } from "./browsers.ts";
 import { activity, clientAddress } from "./activity.ts";
 // Remote's HTTP server: the sign-in API (auth.ts, oidc.ts) and the built dashboard, on one origin.
 // Every /api request outside auth.ts's public routes needs a valid Remote session, so passing
@@ -12,6 +13,9 @@ import { updateRoutes } from "./update.ts";
 import { callback as ssoCallback } from "./oidc.ts";
 import { mountEngine, deviceRoutes, memberDevices, revalidate } from "./devices.ts";
 import { inviteRoutes, acceptRoutes, loginRoutes } from "./invites.ts";
+import { historyRoutes } from "./history.ts";
+import { permissionRoutes } from "./permissions.ts";
+import { powerRoutes } from "./power.ts";
 import { load, identity, sessionIsValid } from "./store.ts";
 
 function findRoute(routes: Routes, method: string, path: string) {
@@ -29,8 +33,8 @@ function findRoute(routes: Routes, method: string, path: string) {
 
 // What invited members may call. The update check is the owner's: members would only learn the server's version
 // and errors from it, and could force checks against GitHub's rate limit.
-const common: Routes = { ...acceptRoutes, ...Object.fromEntries(Object.entries(deviceRoutes).filter(([key]) => memberDevices.has(key))) };
-const protectedRoutes: Routes = { ...authRoutes, ...updateRoutes, ...deviceRoutes, ...inviteRoutes, ...acceptRoutes };
+const common: Routes = { ...browserRoutes, ...acceptRoutes, ...Object.fromEntries(Object.entries(deviceRoutes).filter(([key]) => memberDevices.has(key))) };
+const protectedRoutes: Routes = { ...browserRoutes, ...authRoutes, ...updateRoutes, ...deviceRoutes, ...inviteRoutes, ...acceptRoutes, ...historyRoutes, ...permissionRoutes, ...powerRoutes };
 
 async function api(req: IncomingMessage, res: ServerResponse, path: string, url: URL) {
   const method = req.method ?? "GET";

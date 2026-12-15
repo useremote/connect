@@ -1,0 +1,224 @@
+// Restart, sleep and shut down for paired computers. The owner only, and only what the computer offers.
+//
+// The dashboard never sends a command line: a host is asked for one of three fixed actions and decides itself
+// (apps/desktop/src/power.rs). A request needs, in order:
+// - the owner's own sign-in session, never a member's;
+// - the device's current host connection, with the credential the device is registered with;
+// - an action the host offers now: it offers only what was allowed on the computer itself, and nothing under its
+//   emergency lock;
+// - a confirmation the owner gave in a dialog: a single-use intent, bound to the session, device, action and host
+//   connection, that expires;
+// - no other power request waiting for that computer, and at most a few per device in ten minutes.
+// Each request, and the host's answer or silence, is recorded in the activity log.
+// Wake is not offered: it needs a sender on the computer's own network, and Remote has no relay there.
+import { randomBytes } from "node:crypto";
+import type { IncomingMessage } from "node:http";
+import { WebSocket } from "ws";
+import { config } from "./config.ts";
+import { cookies, HttpError, jsonBody, send, text, type Routes } from "./http.ts";
+import { hashToken, identity, load, sessionIsValid, type AuthData } from "./store.ts";
+import { activity, clientAddress, powerRequested } from "./activity.ts";
+
+export const POWER_ACTIONS = ["restart", "sleep", "shutdown"] as const;
+export type PowerAction = (typeof POWER_ACTIONS)[number];
+const LABEL: Record<PowerAction, string> = { restart: "Restart", sleep: "Sleep", shutdown: "Shut down" };
+const isAction = (value: unknown): value is PowerAction => POWER_ACTIONS.includes(value as PowerAction);
+
+export const WAKE_UNAVAILABLE = "Wake needs a relay on the computer’s local network. Turn on the computer in person.";
+
+/** How long a confirmation dialog stays valid, how long the host may act on a request, and how long to wait for its answer. */
+const INTENT_MS = 120_000;
+const REQUEST_MS = 10_000;
+const ANSWER_MS = Number(process.env.REMOTE_TEST_POWER_ANSWER_MS) || REQUEST_MS;
+const MAX_INTENTS = 200;
+const PER_DEVICE = 3;
+const WINDOW_MS = 600_000;
+
+type Answer = { result: "accepted" } | { result: "refused"; reason: string } | { result: "timeout" } | { result: "disconnected" };
+type Pending = { id: string; finish: (answer: Answer) => void };
+/** One per connected host, replaced when the host reconnects. `actions` is what its last health report offered. */
+type Link = { socket: WebSocket; credentialHash: string; actions: PowerAction[]; pending?: Pending };
+type Intent = { session: string; deviceId: string; action: PowerAction; socket: WebSocket; credentialHash: string; expires: number };
+
+const links = new Map<string, Link>(); // by device id
+const intents = new Map<string, Intent>(); // by intent id
+const recent = new Map<string, number[]>(); // request times by device id
+
+/** Called by devices.ts once a host has proved its credential. */
+export function powerHost(deviceId: string, socket: WebSocket, credentialHash: string) {
+  links.get(deviceId)?.pending?.finish({ result: "disconnected" });
+  const link: Link = { socket, credentialHash, actions: [] };
+  links.set(deviceId, link);
+  socket.once("close", () => {
+    if (links.get(deviceId) === link) links.delete(deviceId);
+    link.pending?.finish({ result: "disconnected" });
+  });
+}
+
+/**
+ * Reads what a host says about power. Health reports update the actions it offers and are left to devices.ts.
+ * Returns true for a power answer, which devices.ts then ignores.
+ */
+export function powerMessage(deviceId: string, socket: WebSocket, message: string): boolean {
+  const link = links.get(deviceId);
+  if (!link || link.socket !== socket || !message.startsWith("{")) return false;
+  let m: { op?: unknown; power?: unknown; id?: unknown; result?: unknown; reason?: unknown };
+  try { m = JSON.parse(message); } catch { return false; }
+  if (m?.op === "health") {
+    link.actions = Array.isArray(m.power) && m.power.length <= POWER_ACTIONS.length ? POWER_ACTIONS.filter(a => (m.power as unknown[]).includes(a)) : [];
+    return false;
+  }
+  if (m?.op !== "power-result") return false;
+  // An answer to nothing waiting is dropped: it cannot confirm a request it doesn't match.
+  const pending = link.pending;
+  if (pending && m.id === pending.id) {
+    if (m.result === "accepted") pending.finish({ result: "accepted" });
+    else if (m.result === "refused") pending.finish({ result: "refused", reason: reasonText(m.reason) });
+  }
+  return true;
+}
+
+const reasonText = (value: unknown) =>
+  typeof value === "string" && value.trim() && value.length <= 120 && !/[\u0000-\u001f]/.test(value) ? value.trim() : "No reason given.";
+
+const denied = () => new HttpError(403, "Only the owner can do this.");
+
+/** The owner's own, unexpired, non-member session. */
+function owner(req: IncomingMessage) {
+  const d = load();
+  const token = cookies(req)[config.sessionCookie];
+  const person = identity(token, d);
+  if (!token || !d.owner || !sessionIsValid(token, d) || person?.id !== d.owner.id) throw denied();
+  return { d, token, owner: d.owner };
+}
+
+/** The device and its current, registered host connection. */
+function target(d: AuthData, deviceId: string) {
+  const device = d.devices.find(x => x.id === deviceId);
+  if (!device) throw new HttpError(404, "Device not found.");
+  if (d.server.native_host_enabled === false) throw new HttpError(409, "Hosting is turned off in settings.");
+  const link = links.get(deviceId);
+  if (!device.credentialHash || !link || link.credentialHash !== device.credentialHash || link.socket.readyState !== WebSocket.OPEN)
+    throw new HttpError(409, "The computer is offline.");
+  return { device, link };
+}
+
+/** Why an action can't be used now, for the menu. Undefined when it can. */
+function unavailable(d: AuthData, deviceId: string, action: PowerAction) {
+  try {
+    const { link } = target(d, deviceId);
+    return link.actions.includes(action) ? undefined : `${LABEL[action]} is unavailable. Check Remote power and the emergency lock on the computer.`;
+  } catch (e) {
+    return e instanceof HttpError ? e.message : "Unavailable.";
+  }
+}
+
+function prune(now: number) {
+  for (const [id, intent] of intents) if (intent.expires <= now) intents.delete(id);
+  for (const [id, times] of recent) {
+    const kept = times.filter(t => t > now - WINDOW_MS);
+    if (kept.length) recent.set(id, kept); else recent.delete(id);
+  }
+}
+
+/** Sends one request and waits for the host's answer. The host acts only after it has answered. */
+function ask(link: Link, action: PowerAction): Promise<Answer> {
+  const id = randomBytes(16).toString("hex");
+  return new Promise(resolve => {
+    const timer = setTimeout(() => finish({ result: "timeout" }), ANSWER_MS);
+    function finish(answer: Answer) {
+      if (link.pending?.id !== id) return;
+      clearTimeout(timer);
+      delete link.pending;
+      resolve(answer);
+    }
+    link.pending = { id, finish };
+    try {
+      link.socket.send(JSON.stringify({ op: "power", id, action, expiresAt: Date.now() + REQUEST_MS, ttlMs: REQUEST_MS }), err => {
+        if (err) finish({ result: "disconnected" });
+      });
+    } catch {
+      finish({ result: "disconnected" });
+    }
+  });
+}
+
+export const powerRoutes: Routes = {
+  // What the device menu may offer. Wake is never available: see WAKE_UNAVAILABLE.
+  "GET /api/devices/:id/power": async (req, res, params) => {
+    const { d } = owner(req);
+    if (!d.devices.some(x => x.id === params.id)) throw new HttpError(404, "Device not found.");
+    const actions = Object.fromEntries(POWER_ACTIONS.map(a => {
+      const reason = unavailable(d, params.id!, a);
+      return [a, reason ? { available: false, reason } : { available: true }];
+    }));
+    send(res, 200, { actions, wake: { available: false, reason: WAKE_UNAVAILABLE } });
+  },
+  // Opening the confirmation dialog. Nothing reaches the computer yet.
+  "POST /api/devices/:id/power/intents": async (req, res, params) => {
+    const body = await jsonBody<{ action: string }>(req);
+    const { d, token } = owner(req);
+    if (!isAction(body.action)) throw new HttpError(400, "Unknown action.");
+    const { link } = target(d, params.id!);
+    if (!link.actions.includes(body.action)) throw new HttpError(409, `${LABEL[body.action]} isn't allowed on this computer.`);
+    const now = Date.now();
+    prune(now);
+    if (intents.size >= MAX_INTENTS) throw new HttpError(429, "Too many open requests. Try again in a few minutes.");
+    const id = randomBytes(16).toString("hex");
+    intents.set(id, { session: hashToken(token), deviceId: params.id!, action: body.action, socket: link.socket, credentialHash: link.credentialHash, expires: now + INTENT_MS });
+    send(res, 201, { intent: id, action: body.action, expiresAt: new Date(now + INTENT_MS).toISOString() });
+  },
+  // The owner confirmed in the dialog: ask the computer and report its answer.
+  "POST /api/devices/:id/power": async (req, res, params) => {
+    const body = await jsonBody<{ intent: string; action: string; confirm: boolean }>(req);
+    const { d, token, owner: o } = owner(req);
+    const ip = clientAddress(req);
+    const now = Date.now();
+    const key = text(body.intent);
+    const intent = intents.get(key);
+    // Used up by this request whatever follows, so a confirmation is never replayed.
+    intents.delete(key);
+    const device = d.devices.find(x => x.id === params.id);
+    const audit = (message: string) => activity(o.id, o.name, "Power", message, device?.name ?? "", device?.id ?? "", ip);
+    const refuse = (status: number, message: string, reason = message): never => {
+      audit(`Power request refused: ${reason}`);
+      throw new HttpError(status, message);
+    };
+    if (!device) return refuse(404, "Device not found.");
+    if (body.confirm !== true || !isAction(body.action)) return refuse(400, "Confirm the action in the dialog first.");
+    if (!intent || intent.expires <= now || intent.session !== hashToken(token) || intent.deviceId !== device.id || intent.action !== body.action) {
+      return refuse(409, "This confirmation expired or was already used. Try again.", "confirmation expired or already used");
+    }
+    let link: Link;
+    try { ({ link } = target(d, device.id)); }
+    catch (e) {
+      if (e instanceof HttpError) return refuse(e.status, e.message);
+      throw e;
+    }
+    if (link.socket !== intent.socket || link.credentialHash !== intent.credentialHash) return refuse(409, "The computer reconnected. Try again.");
+    if (!link.actions.includes(body.action)) return refuse(409, `${LABEL[body.action]} isn't allowed on this computer.`);
+    if (link.pending) return refuse(409, "Another power request is waiting for this computer.");
+    prune(now);
+    const times = recent.get(device.id) ?? [];
+    if (times.length >= PER_DEVICE) return refuse(429, "Too many power requests for this computer. Wait ten minutes.");
+    const label = LABEL[body.action];
+    try { powerRequested(o.id, o.name, label, device.name, device.id, ip); }
+    catch { throw new HttpError(503, "The activity log is unavailable. The request was not sent."); }
+    recent.set(device.id, [...times, now]);
+    const answer = await ask(link, body.action);
+    switch (answer.result) {
+      case "accepted":
+        audit(`${label} accepted by the computer`);
+        return send(res, 200, { result: "accepted" });
+      case "refused":
+        audit(`${label} refused by the computer: ${answer.reason}`);
+        throw new HttpError(409, `The computer refused: ${answer.reason}`);
+      case "timeout":
+        audit(`${label} not answered by the computer`);
+        throw new HttpError(504, "The computer didn't acknowledge the request in time.");
+      case "disconnected":
+        audit(`${label} not answered: the computer disconnected`);
+        throw new HttpError(502, "The computer disconnected before it answered.");
+    }
+  },
+};
