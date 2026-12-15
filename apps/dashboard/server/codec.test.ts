@@ -8,7 +8,14 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { WebSocket } from "ws";
 import { chooseCodec, readDecoders, readEncoders, streamConfig, type EncoderReport } from "@remote/engine-client";
-import { viewerSettings } from "./settings.ts";
+
+const dir = mkdtempSync(join(tmpdir(), "remote-codec-"));
+const origin = "http://localhost:5173";
+Object.assign(process.env, { REMOTE_ORIGIN: origin, REMOTE_AUTH_FILE: join(dir, "auth.json"), REMOTE_TEST_HEARTBEAT_MS: "100" });
+// Imported only after REMOTE_AUTH_FILE is set: settings.ts loads the server config, which fixes the data file.
+const { viewerSettings } = await import("./settings.ts");
+const { createApp } = await import("./app.ts");
+const { load, update, createSession } = await import("./store.ts");
 
 const nvidia: EncoderReport = { codecs: ["av1", "hevc", "h264"], hardware: true, yuv444: ["hevc", "h264"], hdr: true };
 const all = { av1: "hardware", hevc: "hardware", h264: "hardware" } as const;
@@ -61,11 +68,6 @@ test("reports from hosts and viewers are checked, never passed through", () => {
     "the preset reaches the choice through the viewer's settings");
 });
 
-const dir = mkdtempSync(join(tmpdir(), "remote-codec-"));
-const origin = "http://localhost:5173";
-Object.assign(process.env, { REMOTE_ORIGIN: origin, REMOTE_AUTH_FILE: join(dir, "auth.json"), REMOTE_TEST_HEARTBEAT_MS: "100" });
-const { createApp } = await import("./app.ts");
-const { load, update, createSession } = await import("./store.ts");
 const server = createApp().listen(0, "127.0.0.1");
 await once(server, "listening");
 after(() => {
