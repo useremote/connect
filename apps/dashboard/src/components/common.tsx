@@ -252,16 +252,25 @@ export function useSettingsMatch(...labels: (string | undefined)[]) {
   return !q || labels.some((l) => l?.toLowerCase().includes(q));
 }
 
-export function SettingsSection({ title, labels, children }: { title: string; labels: string[]; children: ReactNode }) {
+export function SettingsSection({ title, labels, children, action }: { title: string; labels: string[]; children: ReactNode; action?: ReactNode }) {
   const q = useContext(SearchContext);
   const sectionMatch = !q || title.toLowerCase().includes(q);
   const anyRow = labels.some((l) => l.toLowerCase().includes(q));
   if (!sectionMatch && !anyRow) return null;
   return (
     <section className="grid grid-cols-[minmax(0,1fr)] gap-2.5">
-      <Text as="h2" variant="heading">
-        {title}
-      </Text>
+      {action ? (
+        <div className="flex items-center justify-between gap-2">
+          <Text as="h2" variant="heading">
+            {title}
+          </Text>
+          {action}
+        </div>
+      ) : (
+        <Text as="h2" variant="heading">
+          {title}
+        </Text>
+      )}
       <SearchContext.Provider value={sectionMatch ? "" : q}>
         <Card>{children}</Card>
       </SearchContext.Provider>

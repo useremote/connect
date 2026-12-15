@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { Badge } from "@cloudflare/kumo/components/badge";
 import { Button } from "@cloudflare/kumo/components/button";
 import { Tabs } from "@cloudflare/kumo/components/tabs";
-import type { ServerSettings } from "../lib/types";
+import { defaultGlobalSettings, type ServerSettings } from "../lib/types";
 import { navigate } from "../lib/router";
 import { actions, useStore } from "../lib/store";
 import { changeSetting, globalFields } from "../lib/settings";
@@ -46,7 +46,7 @@ function General() {
   return (
     <>
       {fields.length > 0 && <SearchInput label="Search settings" value={query} onChange={setQuery} className="w-full max-w-80" />}
-      <ScopeSettings fields={fields} values={draft} query={query} onChange={(k, v) => setDraft(changeSetting(draft, k, v))} />
+      <ScopeSettings fields={fields} values={draft} query={query} onChange={(k, v) => setDraft(changeSetting(draft, k, v))} defaults={defaultGlobalSettings} onResetMany={entries => setDraft({ ...draft, ...entries })} />
       {fields.length > 0 && (
         <div className="flex justify-end gap-2">
           <Button disabled={!dirty} onClick={() => setDraft(saved)}>

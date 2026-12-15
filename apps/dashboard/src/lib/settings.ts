@@ -25,11 +25,34 @@ export interface Field {
   when?: { key: string; is: SettingValue | SettingValue[] };
   /** The browser has to offer this, or the control stays off and says why. */
   needs?: "touch" | "tearing" | "microphone";
+  /** Shown under Advanced in the session settings rather than Basic. */
+  advanced?: boolean;
 }
 
 const on = (key: string, is: SettingValue | SettingValue[]) => ({ key, is });
 const fps: Option[] = [[0, "Match display"], [30, "30 fps"], [60, "60 fps"], [90, "90 fps"], [120, "120 fps"], [144, "144 fps"]];
 const codec: Option[] = [["auto", "Auto"], ["h264", "H.264"], ["hevc", "HEVC"], ["av1", "AV1"]];
+const heights: Option[] = [720, 1080, 1440, 2160].map(height => [height, `${height} px`]);
+const pictureFields: Field[] = [
+  { section: "Video", key: "stream_resolution", label: "Resolution", control: "select", options: [
+    ["auto", "Auto (fit host to viewer)"], ["device", "Match viewer"], ["fixed", "Fixed height"], ["custom", "Custom dimensions"],
+    ["auto-perf", "Auto (up to 768 px high)"], ["auto-balanced", "Auto (80% of fitted height)"],
+  ] },
+  { section: "Video", key: "stream_aspect", label: "Aspect ratio", control: "select", options: ["auto", "16:9", "16:10", "21:9", "4:3", "3:2", "32:9", "5:4"].map(r => [r, r === "auto" ? "Auto" : r]), when: on("stream_resolution", "fixed") },
+  { section: "Video", key: "stream_height", label: "Fixed height", control: "select", options: heights, when: on("stream_resolution", "fixed") },
+  { section: "Video", key: "stream_custom_width", label: "Custom width", control: "number", min: 360, max: 4096, step: 1, unit: "px", when: on("stream_resolution", "custom") },
+  { section: "Video", key: "stream_custom_height", label: "Custom height", control: "number", min: 360, max: 4096, step: 1, unit: "px", when: on("stream_resolution", "custom") },
+  { section: "Video", key: "stream_fps", label: "Frame rate", control: "select", options: fps },
+  { section: "Video", key: "stream_bitrate_auto", label: "Choose the bitrate automatically", help: "Follow the resolution. Turn off to set your own maximum.", control: "switch" },
+  { section: "Video", key: "stream_bitrate", label: "Maximum bitrate", help: "Adaptation stays at or below this limit.", control: "number", min: 1, max: 150, step: 1, scale: 1000, unit: "Mbps", when: on("stream_bitrate_auto", false) },
+  { section: "Video", key: "stream_adaptive", label: "Adapt to the connection", help: "Adjust bitrate, resolution, or frame rate when the connection or decoder falls behind. Each change briefly reconnects.", control: "switch" },
+];
+
+/** Accepted from older clients and saved settings. Individual controls are used in the UI. */
+export const legacyStreamPreset: Field = {
+  section: "Video", key: "stream_preset", label: "Preset", control: "select",
+  options: [["performance", "Performance"], ["balanced", "Balanced"], ["quality", "Quality"], ["custom", "Custom"]],
+};
 
 export const globalFields: Field[] = [
   { section: "Server", key: "native_host_enabled", label: "Allow desktop streaming", help: "Turning this off ends active streams.", control: "switch" },
@@ -82,10 +105,7 @@ export const globalFields: Field[] = [
   { section: "Sessions", key: "remote_desktop_return", label: "Lock the screen after Remote Desktop", control: "switch" },
   { section: "Sessions", key: "keyboard_host_layout", label: "Use this computer's keyboard layout for the touch keyboard", control: "switch" },
 
-  { section: "Defaults for new devices", key: "stream_preset", label: "Preset", control: "select", options: [["performance", "Performance"], ["balanced", "Balanced"], ["quality", "Quality"], ["custom", "Custom"]] },
-  { section: "Defaults for new devices", key: "stream_resolution", label: "Resolution", control: "select", options: resolutionOptions() },
-  { section: "Defaults for new devices", key: "stream_fps", label: "Frame rate", control: "select", options: fps },
-  { section: "Defaults for new devices", key: "stream_bitrate_auto", label: "Choose the bitrate automatically", control: "switch" },
+  ...pictureFields.map(field => ({ ...field, section: "Defaults for new devices" })),
   { section: "Defaults for new devices", key: "video_enhancement", label: "Video enhancement", help: "Upscale and sharpen the picture.", control: "select", options: [["on", "On"], ["off", "Off"]] },
   { section: "Defaults for new devices", key: "video_codec", label: "Codec", control: "select", options: codec },
   { section: "Defaults for new devices", key: "hdr_enabled", label: "HDR", control: "switch" },
@@ -121,52 +141,39 @@ export const deviceFields: Field[] = [
 ];
 
 export const sessionFields: Field[] = [
-  { section: "Video", key: "stream_preset", label: "Preset", control: "select", options: [["performance", "Performance"], ["balanced", "Balanced"], ["quality", "Quality"], ["custom", "Custom"]] },
-  { section: "Video", key: "stream_resolution", label: "Resolution", control: "select", options: resolutionOptions() },
-  { section: "Video", key: "stream_aspect", label: "Aspect ratio", control: "select", options: ["auto", "16:9", "16:10", "21:9", "4:3", "3:2", "32:9", "5:4"].map(r => [r, r === "auto" ? "Auto" : r]), when: on("stream_resolution", "fixed") },
-  { section: "Video", key: "stream_height", label: "Fixed height", control: "select", options: [[720, "720p"], [1080, "1080p"], [1440, "1440p"], [2160, "2160p"]], when: on("stream_resolution", "fixed") },
-  { section: "Video", key: "stream_custom_width", label: "Custom width", control: "number", min: 360, max: 4096, step: 1, unit: "px", when: on("stream_resolution", "custom") },
-  { section: "Video", key: "stream_custom_height", label: "Custom height", control: "number", min: 360, max: 4096, step: 1, unit: "px", when: on("stream_resolution", "custom") },
-  { section: "Video", key: "stream_fps", label: "Frame rate", control: "select", options: fps },
-  { section: "Video", key: "stream_bitrate_auto", label: "Choose the bitrate automatically", control: "switch" },
-  { section: "Video", key: "stream_bitrate", label: "Bitrate", control: "number", min: 1, max: 150, step: 1, scale: 1000, unit: "Mbps", when: on("stream_bitrate_auto", false) },
-  { section: "Video", key: "video_enhancement", label: "Video enhancement", help: "Upscale and sharpen the picture.", control: "select", options: [["on", "On"], ["off", "Off"]] },
-  { section: "Video", key: "video_enhancement_algo", label: "Enhancement algorithm", control: "select", options: [["auto", "Auto"], ["gl-mwsr", "MWSR"], ["gl-mwsr-q", "MWSR quality"], ["gl-fsr1", "FSR 1"], ["gl-nis", "NIS"], ["gl-sgsr", "SGSR"]], when: on("video_enhancement", "on") },
-  { section: "Video", key: "tearing_enabled", label: "Allow tearing", help: "Show each frame as soon as it decodes. Chromium on a computer only.", control: "switch", needs: "tearing" },
+  ...pictureFields.map(field => ({ ...field, advanced: field.key === "stream_aspect" })),
+  { section: "Video", key: "stream_scale", label: "Scaling", control: "select", options: [["fit", "Fit to the window"], ["fill", "Fill the window"], ["native", "Actual size"]] },
+  { section: "Video", advanced: true, key: "video_enhancement", label: "Video enhancement", help: "Upscale and sharpen the picture.", control: "select", options: [["on", "On"], ["off", "Off"]] },
+  { section: "Video", advanced: true, key: "video_enhancement_algo", label: "Enhancement algorithm", control: "select", options: [["auto", "Auto"], ["gl-mwsr", "MWSR"], ["gl-mwsr-q", "MWSR quality"], ["gl-fsr1", "FSR 1"], ["gl-nis", "NIS"], ["gl-sgsr", "SGSR"]], when: on("video_enhancement", "on") },
+  { section: "Video", advanced: true, key: "tearing_enabled", label: "Allow tearing", help: "Show each frame as soon as it decodes. Chromium on a computer only.", control: "switch", needs: "tearing" },
   { section: "Video", key: "show_performance_stats", label: "Show performance statistics", control: "switch" },
 
+  { section: "Sound", key: "playback_volume", label: "Volume", help: "In this browser. The computer's own volume is unchanged.", control: "number", min: 0, max: 100, step: 1, unit: "%" },
+  { section: "Sound", key: "playback_muted", label: "Mute in this browser", control: "switch" },
+
   { section: "Window", key: "fullscreen_on_start", label: "Start in full screen", control: "switch" },
-  { section: "Window", key: "hide_fs_handle", label: "Hide the full screen handle", control: "switch" },
-  { section: "Window", key: "power_save", label: "Power saving", help: "Use the lightest pipeline to spare the battery.", control: "switch" },
+  { section: "Window", advanced: true, key: "hide_fs_handle", label: "Hide the full screen handle", control: "switch" },
+  { section: "Window", advanced: true, key: "power_save", label: "Power saving", help: "Use the lightest pipeline to spare the battery.", control: "switch" },
 
+  { section: "Keyboard and mouse", key: "shortcut_key", label: "Remote shortcut", help: "Full Access only, while the picture has keyboard focus. Use the key without modifiers.", control: "select", options: [["off", "Off"], ["F7", "F7"], ["F8", "F8"], ["F9", "F9"]] },
+  { section: "Keyboard and mouse", key: "shortcut_action", label: "Send to host", control: "select", options: [["Alt+Tab", "Switch apps (Alt+Tab)"], ["Ctrl+Shift+Esc", "Task manager (Ctrl+Shift+Esc)"], ["PrtSc", "Screenshot (PrtSc)"]] },
   { section: "Keyboard and mouse", key: "gaming_mode", label: "Gaming mode", help: "Lock the pointer for camera control.", control: "switch" },
-  { section: "Keyboard and mouse", key: "mouse_sensitivity", label: "Mouse sensitivity", control: "number", min: 0.25, max: 4, step: 0.05, unit: "×" },
-  { section: "Keyboard and mouse", key: "invert_wheel", label: "Reverse scrolling", control: "switch" },
-  { section: "Keyboard and mouse", key: "cmd_ctrl_swap", label: "Swap Cmd and Ctrl", control: "switch" },
-  { section: "Keyboard and mouse", key: "fullscreen_all_keys", label: "Send every key in full screen", control: "switch" },
+  { section: "Keyboard and mouse", advanced: true, key: "mouse_sensitivity", label: "Mouse sensitivity", control: "number", min: 0.25, max: 4, step: 0.05, unit: "×" },
+  { section: "Keyboard and mouse", advanced: true, key: "invert_wheel", label: "Reverse scrolling", control: "switch" },
+  { section: "Keyboard and mouse", advanced: true, key: "cmd_ctrl_swap", label: "Swap Cmd and Ctrl", control: "switch" },
+  { section: "Keyboard and mouse", advanced: true, key: "fullscreen_all_keys", label: "Send every key in full screen", control: "switch" },
 
-  { section: "Touch", key: "touch_screen", label: "Direct touch", help: "Use the screen as a touch screen instead of a trackpad.", control: "switch", needs: "touch" },
-  { section: "Touch", key: "touch_sensitivity", label: "Pointer sensitivity", control: "number", min: 0.5, max: 5, step: 0.1, unit: "×", needs: "touch" },
-  { section: "Touch", key: "touch_pad_mode", label: "On-screen controller", control: "select", options: [["auto", "When a controller is needed"], ["always", "Always"], ["never", "Never"]], needs: "touch" },
-  { section: "Touch", key: "touch_pad_scale", label: "Controller size", control: "number", min: 0.8, max: 1.4, step: 0.05, unit: "×", needs: "touch" },
-  { section: "Touch", key: "touch_pad_opacity", label: "Controller opacity", control: "number", min: 0.2, max: 1, step: 0.05, needs: "touch" },
-  { section: "Touch", key: "touch_pad_vibrate", label: "Vibrate on press", control: "switch", needs: "touch" },
-  { section: "Touch", key: "touch_pad_outside", label: "Touch outside the controller", control: "select", options: [["mouse", "Moves the mouse"], ["ignore", "Does nothing"]], needs: "touch" },
+  { section: "Touch", advanced: true, key: "touch_screen", label: "Direct touch", help: "Use the screen as a touch screen instead of a trackpad.", control: "switch", needs: "touch" },
+  { section: "Touch", advanced: true, key: "touch_sensitivity", label: "Pointer sensitivity", control: "number", min: 0.5, max: 5, step: 0.1, unit: "×", needs: "touch" },
+  { section: "Touch", advanced: true, key: "touch_pad_mode", label: "On-screen controller", control: "select", options: [["auto", "When a controller is needed"], ["always", "Always"], ["never", "Never"]], needs: "touch" },
+  { section: "Touch", advanced: true, key: "touch_pad_scale", label: "Controller size", control: "number", min: 0.8, max: 1.4, step: 0.05, unit: "×", needs: "touch" },
+  { section: "Touch", advanced: true, key: "touch_pad_opacity", label: "Controller opacity", control: "number", min: 0.2, max: 1, step: 0.05, needs: "touch" },
+  { section: "Touch", advanced: true, key: "touch_pad_vibrate", label: "Vibrate on press", control: "switch", needs: "touch" },
+  { section: "Touch", advanced: true, key: "touch_pad_outside", label: "Touch outside the controller", control: "select", options: [["mouse", "Moves the mouse"], ["ignore", "Does nothing"]], needs: "touch" },
 
-  { section: "Microphone", key: "mic_enabled", label: "Send this device's microphone", control: "switch", needs: "microphone" },
-  { section: "Microphone", key: "mic_quality", label: "Microphone quality", control: "select", options: [["voice", "Voice, with cleanup"], ["clean", "Clean, at a higher bitrate"]], when: on("mic_enabled", true), needs: "microphone" },
+  { section: "Microphone", advanced: true, key: "mic_enabled", label: "Send this device's microphone", control: "switch", needs: "microphone" },
+  { section: "Microphone", advanced: true, key: "mic_quality", label: "Microphone quality", control: "select", options: [["voice", "Voice, with cleanup"], ["clean", "Clean, at a higher bitrate"]], when: on("mic_enabled", true), needs: "microphone" },
 ];
-
-function resolutionOptions(): Option[] {
-  return [
-    ["auto-perf", "Performance rule"],
-    ["auto-balanced", "Balanced rule"],
-    ["auto", "Host size, fit to this screen"],
-    ["device", "This screen"],
-    ["custom", "Custom size"],
-    ["fixed", "Fixed height"],
-  ];
-}
 
 export const scopeFields: Record<SettingScope, Field[]> = { global: globalFields, device: deviceFields, session: sessionFields };
 
@@ -198,6 +205,11 @@ export const unavailableKeys = new Set([
   "others_off", "mic_enabled", "mic_quality", "touch_pad_mode", "touch_pad_scale", "touch_pad_opacity",
   "touch_pad_vibrate", "touch_pad_outside",
 ]);
+
+/** The keys of `fields` whose value differs from `defaults`. Fields with no default are never listed. */
+export function differingKeys(fields: Field[], values: Record<string, SettingValue>, defaults: Record<string, SettingValue>): string[] {
+  return fields.filter(f => Object.hasOwn(defaults, f.key) && values[f.key] !== defaults[f.key]).map(f => f.key);
+}
 
 export function changeSetting<T extends Record<string, SettingValue>>(current: T, key: string, value: SettingValue): T {
   const next: Record<string, SettingValue> = { ...current, [key]: value };

@@ -1,11 +1,15 @@
 import { encoderTuning, resolutionLimit } from "@remote/engine-client";
-import { deviceFields, globalFields, sessionFields, unavailableKeys, type Field } from "../src/lib/settings.ts";
+import { deviceFields, globalFields, legacyStreamPreset, sessionFields, unavailableKeys, type Field } from "../src/lib/settings.ts";
 import { defaultDeviceSettings, defaultGlobalSettings, normalizeSettings, defaultSessionSettings, type SettingValue } from "../src/lib/types.ts";
 import { HttpError } from "./http.ts";
 
 function valid(field: Field, value: unknown) {
   switch (field.control) {
-    case "number": return typeof value === "number" && Number.isInteger(value) && value >= (field.min ?? 0) && value <= (field.max ?? 16384);
+    case "number": {
+      if (typeof value !== "number") return false;
+      const n = value / (field.scale ?? 1);
+      return Number.isInteger(n) && n >= (field.min ?? 0) && n <= (field.max ?? 16384);
+    }
     case "select": return (field.key === "audio_source" && typeof value === "string" && /^app:[a-z0-9_.-]{1,96}\.exe$/i.test(value)) || field.options?.some(([option]) => value === option);
     case "switch": return typeof value === "boolean";
     case "text": return typeof value === "string" && value.length <= (field.maxLength ?? 256);
@@ -17,12 +21,10 @@ function valid(field: Field, value: unknown) {
 export function viewerSettings(raw: Record<string, unknown>) {
   const prefs = normalizeSettings(defaultSessionSettings, raw);
   const safe: Record<string, SettingValue> = {};
-  for (const field of sessionFields) {
+  for (const field of [...sessionFields, legacyStreamPreset]) {
     if (unavailableKeys.has(field.key)) continue;
     const v = prefs[field.key as keyof typeof prefs];
-    if (field.control === "number" && field.scale && typeof v === "number") {
-      if (valid(field, v / field.scale)) safe[field.key] = v;
-    } else if (valid(field, v)) safe[field.key] = v;
+    if (valid(field, v)) safe[field.key] = v;
   }
   safe.stream_bitrate_preset = prefs.stream_bitrate_preset;
   safe.touch = raw.touch === true;
@@ -35,7 +37,7 @@ export function viewerSettings(raw: Record<string, unknown>) {
 
 export function checkedSettings(scope: "global" | "device", raw: unknown) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new HttpError(400, "Invalid settings.");
-  const fields = scope === "global" ? globalFields : deviceFields;
+  const fields = scope === "global" ? [...globalFields, legacyStreamPreset] : deviceFields;
   const defaults: Record<string, SettingValue> = scope === "global" ? defaultGlobalSettings : defaultDeviceSettings;
   const out: Record<string, SettingValue> = {};
   for (const [key, value] of Object.entries(raw)) {

@@ -3,10 +3,13 @@ import { Button } from "@cloudflare/kumo/components/button";
 import { Dialog } from "@cloudflare/kumo/components/dialog";
 import { Input } from "@cloudflare/kumo/components/input";
 import { Select } from "@cloudflare/kumo/components/select";
+import { Slider } from "@cloudflare/kumo/components/slider";
 import { Switch } from "@cloudflare/kumo/components/switch";
-import { isActive, sectionsOf, unavailableKeys, type Field } from "../lib/settings";
+import { Tooltip } from "@cloudflare/kumo/components/tooltip";
+import { ArrowCounterClockwiseIcon } from "@phosphor-icons/react";
+import { differingKeys, isActive, sectionsOf, unavailableKeys, type Field } from "../lib/settings";
 import type { SettingValue } from "../lib/types";
-import { NoMatches, SettingRow, SettingsSearchScope, SettingsSection } from "./common";
+import { ConfirmDialog, NoMatches, SettingRow, SettingsSearchScope, SettingsSection } from "./common";
 
 /** Why the browser cannot use a control, or undefined when it can. */
 function unavailable(field: Field): string | undefined {
@@ -23,7 +26,7 @@ function NumberControl({ field, value, disabled, onChange }: { field: Field; val
   const [text, setText] = useState(shown);
   useEffect(() => setText(shown), [shown]);
   const parsed = Number(text);
-  const whole = scale === 1 && (field.step ?? 1) >= 1;
+  const whole = (field.step ?? 1) >= 1;
   const bad = text.trim() === "" || !Number.isFinite(parsed) || parsed < (field.min ?? -Infinity) || parsed > (field.max ?? Infinity) || (whole && !Number.isInteger(parsed));
   return (
     <div className="flex items-center gap-2">
@@ -53,6 +56,12 @@ function NumberControl({ field, value, disabled, onChange }: { field: Field; val
 }
 
 function Control({ field, value, disabled, onChange }: { field: Field; value: SettingValue; disabled: boolean; onChange: (v: SettingValue) => void }) {
+  if (field.key === "playback_volume")
+    return (
+      <Slider size="sm" className="w-56" min={field.min} max={field.max} step={field.step} disabled={disabled} value={value as number}
+        format={{ style: "unit", unit: "percent", maximumFractionDigits: 0 }} getAriaLabel={() => field.label}
+        onValueChange={v => onChange(Array.isArray(v) ? v[0] : (v as number))} />
+    );
   if (field.key === "audio_source") {
     const source = String(value);
     const app = source.startsWith("app:");
@@ -85,6 +94,28 @@ function Control({ field, value, disabled, onChange }: { field: Field; value: Se
   return <Input aria-label={field.label} className="w-56" placeholder={field.placeholder} maxLength={field.maxLength} disabled={disabled} value={value as string} onChange={(e) => onChange(e.currentTarget.value)} />;
 }
 
+/** Shown only while the field differs from its default; stays out of the layout flow's way when hidden. */
+function FieldReset({ label, differs, disabled, onReset }: { label: string; differs: boolean; disabled: boolean; onReset: () => void }) {
+  return (
+    <Tooltip
+      content="Reset to default"
+      render={
+        <Button
+          variant="ghost"
+          size="sm"
+          shape="square"
+          aria-label={`Reset ${label} to default`}
+          icon={<ArrowCounterClockwiseIcon />}
+          className={differs ? undefined : "invisible"}
+          tabIndex={differs ? undefined : -1}
+          disabled={disabled || !differs}
+          onClick={onReset}
+        />
+      }
+    />
+  );
+}
+
 /** The popup for a scope that has nothing to configure. */
 export function NoSettingsDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (o: boolean) => void }) {
   return (
@@ -108,7 +139,8 @@ export function NoSettingsDialog({ open, onOpenChange }: { open: boolean; onOpen
  * Every control of one scope, in sections. `values` is the flat object of the scope and `onChange`
  * receives one key at a time. A scope without fields opens the "No settings found." popup.
  */
-export function ScopeSettings({ fields, values, onChange, query, columns = 2 }: { fields: Field[]; values: Record<string, SettingValue>; onChange: (key: string, value: SettingValue) => void; query: string; columns?: 1 | 2 }) {
+export function ScopeSettings({ fields, values, onChange, query, columns = 2, defaults, onResetMany }: { fields: Field[]; values: Record<string, SettingValue>; onChange: (key: string, value: SettingValue) => void; query: string; columns?: 1 | 2; defaults?: Record<string, SettingValue>; onResetMany?: (entries: Record<string, SettingValue>) => void }) {
+  const [resetting, setResetting] = useState<{ title: string; entries: Record<string, SettingValue> }>();
   const [popup, setPopup] = useState(fields.length === 0);
   useEffect(() => setPopup(fields.length === 0), [fields.length]);
   const sections = sectionsOf(fields.filter(field => !unavailableKeys.has(field.key)));
@@ -133,11 +165,22 @@ export function ScopeSettings({ fields, values, onChange, query, columns = 2 }: 
         {cols.map((col, i) => (
           <div key={i} className="grid content-start gap-6">
             {col.map((s) => (
-              <SettingsSection key={s.title} title={s.title} labels={s.fields.flatMap((f) => [f.label, f.help ?? ""])}>
+              <SettingsSection key={s.title} title={s.title} labels={s.fields.flatMap((f) => [f.label, f.help ?? ""])}
+                action={defaults && onResetMany ? (() => {
+                  const keys = differingKeys(s.fields.filter(f => !unavailable(f)), values, defaults);
+                  return (
+                    <Button variant="ghost" size="sm" disabled={keys.length === 0} aria-label={`Reset ${s.title} section to defaults`}
+                      onClick={() => setResetting({ title: s.title, entries: Object.fromEntries(keys.map(k => [k, defaults[k]])) })}>
+                      Reset section
+                    </Button>
+                  );
+                })() : undefined}>
                 {s.fields.map((f) => {
                   const reason = unavailable(f);
                   return (
                     <SettingRow key={f.key} label={f.label} help={reason ?? f.help}>
+                      {defaults && <FieldReset label={f.label} differs={Object.hasOwn(defaults, f.key) && values[f.key] !== defaults[f.key]} disabled={!!reason}
+                        onReset={() => (onResetMany ?? ((e: Record<string, SettingValue>) => onChange(f.key, e[f.key])))({ [f.key]: defaults[f.key] })} />}
                       <Control field={f} value={values[f.key]} disabled={!!reason || !isActive(f, values)} onChange={(v) => onChange(f.key, v)} />
                     </SettingRow>
                   );
@@ -147,6 +190,15 @@ export function ScopeSettings({ fields, values, onChange, query, columns = 2 }: 
           </div>
         ))}
       </div>
+      <ConfirmDialog
+        open={!!resetting}
+        onOpenChange={o => !o && setResetting(undefined)}
+        title={`Reset ${resetting?.title ?? ""} settings?`}
+        description={`${Object.keys(resetting?.entries ?? {}).length} setting${Object.keys(resetting?.entries ?? {}).length === 1 ? "" : "s"} in this section go back to their defaults.`}
+        confirm="Reset"
+        tone="primary"
+        onConfirm={() => resetting && onResetMany?.(resetting.entries)}
+      />
       {unavailableFields.length > 0 && (
         <details open={!!q} className="text-base text-kumo-subtle">
           <summary className="cursor-pointer py-2 text-kumo-default">Unavailable on this host</summary>

@@ -3,11 +3,13 @@
 // or set REMOTE_ENGINE_EXE to an installed remote-engine.exe. NVIDIA statistics need nvidia-smi.
 // Output: one JSON line per run, then a table.
 import { chromium } from "playwright-core";
-import { execFileSync, spawn } from "node:child_process";
+import { promisify } from "node:util";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 
 const engine = process.env.REMOTE_ENGINE_EXE || fileURLToPath(new URL("../../desktop/target/release/remote-engine.exe", import.meta.url));
+if (/headless[-_]shell/i.test(process.env.REMOTE_CHROMIUM ?? "")) throw new Error("Use a full Chromium executable so the capture target appears on the desktop.");
 const SECONDS = Number(process.env.REMOTE_BENCH_SECONDS) || 8;
 const only = process.env.REMOTE_BENCH_ONLY?.split(",");
 const all = [
@@ -23,16 +25,21 @@ const all = [
   { name: "1080p60 h264 intra refresh", w: 1920, h: 1080, fps: 60, intra: 1 },
   { name: "1080p60 h264 preset 1", w: 1920, h: 1080, fps: 60, preset: 1 },
 ];
-const runs = only ? all.filter(r => only.includes(r.name)) : all;
+const selected = only ? all.filter(r => only.includes(r.name)) : all;
+// Alternate the order for successive pairs to reduce bias from warm-up and other desktop activity.
+const reference = process.env.REMOTE_BENCH_REFERENCE;
+const runs = reference ? selected.flatMap((r, index) => (index % 2 ? ["dev", "reference"] : ["reference", "dev"])
+  .map(build => ({ ...r, build }))) : selected;
 
 // The 25 fields of the engine's settings line, see packages/engine-client.
 const settings = r => [r.w, r.h, r.fps, r.kbps ?? (r.w > 1920 ? 40000 : 20000), 0, 1, -1, r.codec ?? "h264", 0, r.yuv444 ?? 0, 0, "all",
   1, 1, 0, r.intra ?? 0, 20, r.pipeline ?? 0, -1, r.preset ?? 0, 0, 0, 0, 0, -1].join(" ") + "\n";
 
-function nvidia() {
+const runTool = promisify(execFile);
+async function nvidia() {
   try {
-    return execFileSync("nvidia-smi", ["--query-gpu=utilization.gpu,utilization.encoder,encoder.stats.averageFps,encoder.stats.averageLatency,name",
-      "--format=csv,noheader,nounits"], { encoding: "utf8" }).trim().split(", ");
+    return (await runTool("nvidia-smi", ["--query-gpu=utilization.gpu,utilization.encoder,encoder.stats.averageFps,encoder.stats.averageLatency,name",
+      "--format=csv,noheader,nounits"], { encoding: "utf8" })).stdout.trim().split(", ");
   } catch {
     return null;
   }
@@ -51,11 +58,13 @@ await page.setContent(`<body style="margin:0;background:#808080"><canvas width=3
   const c = document.querySelector("canvas").getContext("2d");
   const tile = document.createElement("canvas"); tile.width = 680; tile.height = 200;
   const t = tile.getContext("2d"), img = t.createImageData(680, 200);
-  for (let i = 0; i < img.data.length; i += 4) { const v = 96 + ((Math.random() * 64) | 0); img.data[i] = img.data[i + 1] = img.data[i + 2] = v; img.data[i + 3] = 255; }
+  let seed = 17;
+  for (let i = 0; i < img.data.length; i += 4) { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; const v = 96 + (seed >>> 26); img.data[i] = img.data[i + 1] = img.data[i + 2] = v; img.data[i + 3] = 255; }
   t.putImageData(img, 0, 0);
   let x = 0, run = false;
   const paint = () => c.drawImage(tile, -(x % 340), 0);
-  function draw() { if (run) { x += 3; paint(); } requestAnimationFrame(draw); }
+  window.paints = 0;
+  function draw() { if (run) { window.paints++; x += 3; paint(); } requestAnimationFrame(draw); }
   paint(); draw(); window.animate = on => { run = on; };
   window.shift = () => new Promise(r => { x += 37; paint(); requestAnimationFrame(() => r()); });
 </script></body>`);
@@ -63,7 +72,7 @@ await page.setContent(`<body style="margin:0;background:#808080"><canvas width=3
 const results = [];
 try {
   for (const run of runs) {
-    const child = spawn(engine, ["view"], { stdio: ["pipe", "pipe", "pipe"] });
+    const child = spawn(run.build === "reference" ? reference : engine, ["view"], { stdio: ["pipe", "pipe", "pipe"] });
     let err = "";
     child.stderr.on("data", d => { err += d; });
     let buf = Buffer.alloc(0), first = 0, keys = 0;
@@ -73,7 +82,7 @@ try {
       while (buf.length >= 4) {
         const n = buf.readUInt32BE(0);
         if (buf.length < 4 + n) break;
-        if (buf[4] !== 3) {
+        if (buf[4] === 1 || buf[4] === 2) {
           const now = performance.now();
           if (!first) first = now;
           if (buf[4] === 1) keys++;
@@ -87,39 +96,43 @@ try {
     child.stdin.write(settings(run));
     const early = await Promise.race([exited, delay(2500).then(() => null)]);
     if (early !== null || !frames.length) {
-      results.push({ name: run.name, error: (err.trim() || "exit " + early).slice(0, 160) });
+      results.push({ name: run.name, build: run.build, error: (err.trim() || "exit " + early).slice(0, 160) });
       console.log(JSON.stringify(results.at(-1)));
       child.kill();
       continue;
     }
     // Throughput: the corner window repaints every refresh.
+    await page.bringToFront();
     await page.evaluate(() => window.animate(true));
     await delay(500);
-    const cpu0 = cpuMs(child.pid), from = performance.now(), count0 = frames.length;
+    const cpu0 = cpuMs(child.pid);
+    const paints = await page.evaluate(() => window.paints);
+    const from = performance.now(), count0 = frames.length;
     const gpu = [];
     for (let s = 0; s < SECONDS; s++) {
       await delay(1000);
-      const n = nvidia();
+      const n = await nvidia();
       if (n) gpu.push(n);
     }
     const to = performance.now();
+    const repaints = await page.evaluate(() => window.paints) - paints;
     const window = frames.slice(count0).filter(([t]) => t <= to);
     const seconds = (to - from) / 1000;
     const cpu = (cpuMs(child.pid) - cpu0) / (to - from) * 100;
     const ram = memory(child.pid);
     const intervals = window.slice(1).map(([t], i) => t - window[i][0]);
-    const target = 1000 / Math.min(run.fps, 143);
+    const target = 1000 / run.fps;
     const fps = window.length / seconds;
     const result = {
-      name: run.name, firstFrameMs: Math.round(first - t0), fps: +fps.toFixed(1),
-      expectedFps: Math.min(run.fps, 143), missedPct: +Math.max(0, 100 * (1 - fps / Math.min(run.fps, 143))).toFixed(1),
+      name: run.name, build: run.build, sourceFps: +(repaints / seconds).toFixed(1), firstFrameMs: Math.round(first - t0), fps: +fps.toFixed(1),
+      expectedFps: run.fps, cadenceShortfallPct: +Math.max(0, 100 * (1 - fps / run.fps)).toFixed(1),
       lateIntervals: intervals.filter(i => i > target * 1.5).length, p99IntervalMs: +pct(intervals, 0.99).toFixed(1),
       mbps: +(window.reduce((a, [, b]) => a + b, 0) * 8 / seconds / 1e6).toFixed(1), keyframes: keys,
       cpuPctOneCore: +cpu.toFixed(1), workingSetMB: Math.round(ram / 1048576),
       gpuPct: gpu.length ? median(gpu.map(g => +g[0])) : null, nvencPct: gpu.length ? median(gpu.map(g => +g[1])) : null,
       nvencAvgLatencyUs: gpu.length ? median(gpu.map(g => +g[3])) : null, gpu: gpu[0]?.[4] ?? null,
     };
-    // Change-to-frame latency: the still texture moves once; time until the engine emits the frame that carries it.
+    // Estimated change to next large video packet. Unrelated desktop activity may trigger it. No decoding or presentation.
     if (run.latency) {
       await page.evaluate(() => window.animate(false));
       await delay(400);
@@ -135,7 +148,7 @@ try {
           await delay(1);
         }
       }
-      result.changeToFrameMs = { median: +median(samples).toFixed(1), p95: +pct(samples, 0.95).toFixed(1), samples: samples.length };
+      result.estimatedChangeToPacketMs = { median: +median(samples).toFixed(1), p95: +pct(samples, 0.95).toFixed(1), samples: samples.length };
     }
     results.push(result);
     console.log(JSON.stringify(result));
@@ -149,6 +162,6 @@ try {
   await browser.close();
 }
 console.table(results.map(r => r.error ? { name: r.name, error: r.error } : {
-  name: r.name, fps: r.fps, "missed %": r.missedPct, late: r.lateIntervals, Mbps: r.mbps, "CPU % core": r.cpuPctOneCore,
-  "GPU %": r.gpuPct, "NVENC %": r.nvencPct, "change→frame ms": r.changeToFrameMs?.median ?? "",
+  name: r.name, build: r.build, source: r.sourceFps, fps: r.fps, "shortfall %": r.cadenceShortfallPct, late: r.lateIntervals, Mbps: r.mbps, "CPU % core": r.cpuPctOneCore,
+  "GPU %": r.gpuPct, "NVENC %": r.nvencPct, "est. change to packet ms": r.estimatedChangeToPacketMs?.median ?? "",
 }));

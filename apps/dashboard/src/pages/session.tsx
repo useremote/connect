@@ -1,8 +1,10 @@
+import { PreferenceBackup } from "../components/preference-backup";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { Badge } from "@cloudflare/kumo/components/badge";
 import { Button } from "@cloudflare/kumo/components/button";
 import { Dialog } from "@cloudflare/kumo/components/dialog";
 import { DropdownMenu } from "@cloudflare/kumo/components/dropdown";
+import { Tabs } from "@cloudflare/kumo/components/tabs";
 import { Text } from "@cloudflare/kumo/components/text";
 import { Tooltip } from "@cloudflare/kumo/components/tooltip";
 import {
@@ -18,14 +20,17 @@ import {
   SpeakerSlashIcon,
   XIcon,
 } from "@phosphor-icons/react";
-import type { SessionSettings, StreamStats } from "../lib/types";
-import { monitorOptions, playSound, selectDisplay, type ViewerStats } from "../lib/stream";
+import type { Access, SessionSettings } from "../lib/types";
+import { accessLabel, defaultConnectAccess } from "../lib/access";
+import { applyViewerSettings, hasPendingStreamSettings, monitorOptions, restartStream, selectDisplay, type ViewerStats } from "../lib/stream";
 import { backend } from "../lib/backend";
 import { Redirect, navigate } from "../lib/router";
 import { actions, deviceById, differsFromDefaults, getState, toasts, useStore } from "../lib/store";
 import { deviceIcon } from "../lib/icons";
 import { ConfirmDialog, Meta, SearchInput, StatusBadge, cx } from "../components/common";
 import { ScopeSettings } from "../components/scope-settings";
+import { TransferMenu, TransferOverlay } from "../components/transfer";
+import { dashboardPathStatus, StreamControls, StreamStatsPanel, StreamStatus } from "../components/stream-panels";
 import { sessionFields } from "../lib/settings";
 
 const keys: [string, string][] = [
@@ -65,46 +70,13 @@ function SendKeysMenu({ deviceId }: { deviceId: string }) {
   );
 }
 
-function StatsPanel({ onClose, stats }: { onClose: () => void; stats: StreamStats | undefined }) {
-  const rows = (
-    [
-      ["Connection", stats?.connection],
-      ["Dashboard RTT", stats?.latencyMs != null ? `${stats.latencyMs} ms` : undefined],
-      ["Video bitrate", stats?.bitrate],
-      ["Frame rate", stats?.fps != null ? `${stats.fps} fps` : undefined],
-      ["Viewer drops", stats?.droppedFrames],
-      ["Resolution", stats?.resolution],
-      ["Codec", stats?.codec],
-      ["Decoder", stats?.decoder],
-    ] as [string, string | undefined][]
-  ).filter((r): r is [string, string] => !!r[1]);
-  return (
-    <div className="absolute top-4 right-4 z-10 max-h-[calc(100%-2rem)] w-72 max-w-[calc(100%-2rem)] overflow-y-auto rounded-xl bg-kumo-base shadow-lg ring ring-kumo-line">
-      <div className="flex items-center justify-between border-b border-kumo-hairline py-2 pr-2 pl-4">
-        <Text variant="heading" as="h2">
-          Statistics
-        </Text>
-        <Button variant="ghost" size="sm" shape="square" aria-label="Close statistics" icon={<XIcon />} onClick={onClose} />
-      </div>
-      {rows.length === 0 && <p className="px-4 py-3 text-base text-kumo-subtle">No live measurements available.</p>}
-      <dl className="grid gap-1.5 px-4 py-3 text-base empty:hidden">
-        {rows.map(([k, v]) => (
-          <div key={k} className="flex justify-between gap-4">
-            <dt className="text-kumo-subtle">{k}</dt>
-            <dd className="text-kumo-default">{v}</dd>
-          </div>
-        ))}
-      </dl>
-    </div>
-  );
-}
-
 // ---------- session settings dialog ----------
 
-function SessionSettingsDialog({ open, onOpenChange, deviceId, deviceName }: { open: boolean; onOpenChange: (o: boolean) => void; deviceId: string; deviceName: string }) {
+function SessionSettingsDialog({ open, onOpenChange, deviceId, deviceName, stats }: { open: boolean; onOpenChange: (o: boolean) => void; deviceId: string; deviceName: string; stats: ViewerStats | undefined }) {
   const settings = useStore((s) => s.sessionSettings[deviceId] ?? s.sessionDefaults);
   const defaults = useStore((s) => s.sessionDefaults);
   const [query, setQuery] = useState("");
+  const [level, setLevel] = useState("basic");
   const [confirmReset, setConfirmReset] = useState(false);
   const snapshot = useRef<SessionSettings | null>(null);
   useEffect(() => {
@@ -114,6 +86,7 @@ function SessionSettingsDialog({ open, onOpenChange, deviceId, deviceName }: { o
     }
   }, [open]);
   const differ = differsFromDefaults(settings, defaults);
+  const pending = hasPendingStreamSettings(stats, settings);
 
   const cancel = () => {
     const snap = snapshot.current;
@@ -134,21 +107,31 @@ function SessionSettingsDialog({ open, onOpenChange, deviceId, deviceName }: { o
             </div>
             <Button variant="ghost" shape="square" aria-label="Close" icon={<XIcon />} onClick={cancel} />
           </div>
-          <div className="px-8 pb-4">
-            <SearchInput label="Search session settings" value={query} onChange={setQuery} />
+          <div className="flex flex-wrap items-center gap-3 px-8 pb-4">
+            <Tabs value={query ? "" : level} onValueChange={(v) => { setLevel(v); setQuery(""); }}
+              tabs={[{ value: "basic", label: "Basic" }, { value: "advanced", label: "Advanced" }]} />
+            <div className="min-w-48 flex-1">
+              <SearchInput label="Search session settings" value={query} onChange={setQuery} />
+            </div>
           </div>
           <div className="min-h-0 flex-1 overflow-y-auto border-t border-kumo-hairline px-8 py-5">
-            <ScopeSettings fields={sessionFields} values={settings} query={query} onChange={(k, v) => actions.setSessionSetting(deviceId, k as keyof SessionSettings, v as never)} />
+            {/* A search looks through Basic and Advanced together. */}
+            <ScopeSettings fields={query ? sessionFields : sessionFields.filter((f) => !!f.advanced === (level === "advanced"))} values={settings} query={query} onChange={(k, v) => actions.setSessionSetting(deviceId, k as keyof SessionSettings, v as never)} defaults={getState().sessionDefaults} onResetMany={entries => actions.restoreSessionSettings(deviceId, { ...settings, ...entries } as SessionSettings)} />
+            {!query && <PreferenceBackup deviceId={deviceId} />}
           </div>
-          <div className="flex items-center gap-2 border-t border-kumo-hairline px-8 py-4">
+          <div className="flex flex-wrap items-center gap-2 border-t border-kumo-hairline px-4 py-4 sm:px-8">
             <Button variant="ghost" disabled={differ === 0} onClick={() => setConfirmReset(true)}>
               Reset to defaults
             </Button>
             <span className="flex-1" />
             <Button onClick={cancel}>Cancel</Button>
-            <Button variant="primary" onClick={() => onOpenChange(false)}>
-              Done
-            </Button>
+            <Button variant={pending ? "secondary" : "primary"} onClick={() => onOpenChange(false)}>Done</Button>
+            {pending && <Button variant="primary" onClick={() => {
+              onOpenChange(false);
+              restartStream(deviceId);
+            }}>
+              Apply & reconnect
+            </Button>}
           </div>
         </Dialog>
       </Dialog.Root>
@@ -170,12 +153,14 @@ function SessionSettingsDialog({ open, onOpenChange, deviceId, deviceName }: { o
 
 // ---------- page ----------
 
-export function SessionPage({ id }: { id: string }) {
+export function SessionPage({ id, requestedAccess = defaultConnectAccess }: { id: string; requestedAccess?: Access }) {
   const device = useStore((s) => s.devices.find((d) => d.id === id));
   const settings = useStore((s) => s.sessionSettings[id] ?? s.sessionDefaults);
   const stats = useStore((s) => s.streamStats[id]) as ViewerStats | undefined;
   const connected = stats?.phase === "Connected";
-  const access = stats?.access ?? device?.access;
+  const access = stats?.access;
+  const canInput = connected && stats.permissions?.input === true;
+  const canSendKeys = canInput && access === "full" && stats.permissions?.elevated === true;
   const displays = monitorOptions(id);
   const selected = stats?.displayId ?? device?.settings.displayId ?? -1;
   const me = useStore((s) => s.me);
@@ -189,7 +174,8 @@ export function SessionPage({ id }: { id: string }) {
   const [holding, setHolding] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   // Local mute is independent of the host speaker setting.
-  const [playAudio, setPlayAudio] = useState(true);
+  const playAudio = !settings.playback_muted;
+  const setPlayAudio = (on: boolean) => actions.setSessionSetting(id, "playback_muted", !on);
   const [confirmDisconnect, setConfirmDisconnect] = useState(false);
   const holdTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -200,7 +186,7 @@ export function SessionPage({ id }: { id: string }) {
   const lock = useCallback(async () => {
     const el = screenRef.current;
     if (!el) return;
-    if (settings.gaming_mode && connected && access !== "view") {
+    if (settings.gaming_mode && canInput) {
       try {
         await (el.requestPointerLock as (o?: { unadjustedMovement?: boolean }) => Promise<void>)({ unadjustedMovement: true });
       } catch {
@@ -212,7 +198,7 @@ export function SessionPage({ id }: { id: string }) {
       }
     }
     setToolbarHidden(true);
-  }, [settings.gaming_mode, connected, access]);
+  }, [settings.gaming_mode, canInput]);
 
   const enterFullscreen = async () => {
     try {
@@ -281,17 +267,18 @@ export function SessionPage({ id }: { id: string }) {
     };
   }, [fullscreen]);
 
-  useEffect(() => playSound(id, playAudio), [id, playAudio, connected]);
+  // Volume, mute, scaling and enhancement apply to the open stream without reconnecting.
+  useEffect(() => applyViewerSettings(id), [id, settings, connected]);
 
   useEffect(() => {
-    if (!connected && document.pointerLockElement && document.pointerLockElement === screenRef.current) document.exitPointerLock?.();
-  }, [connected]);
+    if (!canInput && document.pointerLockElement && document.pointerLockElement === screenRef.current) document.exitPointerLock?.();
+  }, [canInput]);
 
   // The stream client renders into this element.
   useEffect(() => {
     if (!streamRef.current || !deviceById(id)) return;
-    return backend.mountStream(id, streamRef.current) ?? undefined;
-  }, [id]);
+    return backend.mountStream(id, streamRef.current, requestedAccess) ?? undefined;
+  }, [id, requestedAccess]);
 
   if (!device) return <Redirect to="/devices" />;
 
@@ -311,18 +298,18 @@ export function SessionPage({ id }: { id: string }) {
         </div>
       )}
       {!toolbarHidden && (
-        <header className="flex h-[52px] shrink-0 items-center gap-3 border-b border-kumo-line px-4">
+        <header className="flex h-[52px] shrink-0 items-center gap-1.5 border-b border-kumo-line px-2 sm:gap-3 sm:px-4">
           <DevIcon size={16} className="text-kumo-subtle" aria-hidden />
           <Text as="h1" bold truncate DANGEROUS_className="min-w-0">
             {device.name}
           </Text>
-          <span className="hidden sm:contents">
+          <span className="hidden lg:contents">
             {connected ? <StatusBadge status="connected" /> : <Badge variant="secondary">{stats?.phase ?? "Connecting"}</Badge>}
             <Badge variant="secondary">{device.path}</Badge>
           </span>
           {connected && (
             <Meta className="hidden xl:flex">
-              {stats.latencyMs != null && `Dashboard RTT ${stats.latencyMs} ms`}
+              {stats.latencyMs != null ? `${dashboardPathStatus(stats)} (${stats.latencyMs} ms RTT)` : dashboardPathStatus(stats)}
               {stats.resolution}
               {stats.fps != null && `${stats.fps} fps`}
             </Meta>
@@ -330,7 +317,7 @@ export function SessionPage({ id }: { id: string }) {
           <span className="flex-1" />
           {displays.length > 0 && (
             <DropdownMenu>
-              <DropdownMenu.Trigger render={<Button variant="ghost" shape="square" aria-label="Select monitor" disabled={!connected || displays.length < 2} icon={<MonitorIcon />} />} />
+              <DropdownMenu.Trigger render={<Button variant="ghost" shape="square" aria-label="Select monitor" disabled={!connected || stats.permissions?.displays !== true || displays.length < 2} icon={<MonitorIcon />} />} />
               <DropdownMenu.Content align="end" className="w-60">
                 {displays.map(display => (
                   <DropdownMenu.Item key={display.id} selected={Number(display.id) === selected}
@@ -341,11 +328,12 @@ export function SessionPage({ id }: { id: string }) {
               </DropdownMenu.Content>
             </DropdownMenu>
           )}
-          {/* Phones get one More menu instead of a row of tools that would not fit. */}
+          <TransferMenu deviceId={device.id} permissions={stats?.permissions} connected={connected} />
+          {/* Compact screens group secondary tools in one menu. */}
           <DropdownMenu>
-            <DropdownMenu.Trigger render={<Button variant="ghost" shape="square" aria-label="Session tools" icon={<DotsThreeVerticalIcon weight="bold" />} className="sm:hidden" />} />
+            <DropdownMenu.Trigger render={<Button variant="ghost" shape="square" aria-label="Session tools" icon={<DotsThreeVerticalIcon weight="bold" />} className="lg:hidden" />} />
             <DropdownMenu.Content align="end" className="w-60">
-              {connected && access === "full" && <DropdownMenu.Sub>
+              {canSendKeys && <DropdownMenu.Sub>
                 <DropdownMenu.SubTrigger icon={<KeyboardIcon />}>Send keys</DropdownMenu.SubTrigger>
                 <DropdownMenu.SubContent>
                   {keys.map(([label, combo]) => (
@@ -370,8 +358,8 @@ export function SessionPage({ id }: { id: string }) {
               </DropdownMenu.Item>
             </DropdownMenu.Content>
           </DropdownMenu>
-          <div className="hidden items-center gap-1 sm:flex">
-            {connected && access === "full" && <SendKeysMenu deviceId={device.id} />}
+          <div className="hidden items-center gap-1 lg:flex">
+            {canSendKeys && <SendKeysMenu deviceId={device.id} />}
             <ToolButton
               disabled={!stats?.audioAvailable}
               label={playAudio ? "Mute audio" : "Play audio"}
@@ -386,10 +374,11 @@ export function SessionPage({ id }: { id: string }) {
             )}
             <ToolButton label="Session settings" icon={<GearSixIcon />} onClick={() => setSettingsOpen(true)} />
           </div>
-          <Button variant="destructive" icon={<PowerIcon />} onClick={() => setConfirmDisconnect(true)} className="hidden sm:inline-flex">
+          <StreamControls deviceId={device.id} stats={stats} />
+          <Button variant="destructive" icon={<PowerIcon />} onClick={() => setConfirmDisconnect(true)} className="hidden lg:inline-flex">
             Disconnect
           </Button>
-          <Button variant="destructive" shape="square" aria-label="Disconnect" icon={<PowerIcon />} onClick={() => setConfirmDisconnect(true)} className="sm:hidden" />
+          <Button variant="destructive" shape="square" aria-label="Disconnect" icon={<PowerIcon />} onClick={() => setConfirmDisconnect(true)} className="lg:hidden" />
         </header>
       )}
 
@@ -400,10 +389,11 @@ export function SessionPage({ id }: { id: string }) {
         aria-label={`Remote screen of ${device.name}`}
         role="application"
       >
-        {connected && (
-          <div className="absolute top-3 left-1/2 z-10 flex -translate-x-1/2 items-center gap-2.5 rounded-full bg-kumo-base/90 py-1 pr-1 pl-3 text-sm text-kumo-default ring ring-kumo-line">
+        {connected && access && (
+          <div className="absolute top-3 left-1/2 z-10 flex -translate-x-1/2 items-center gap-2.5 rounded-full bg-kumo-base/90 py-1 pr-1 pl-3 text-sm whitespace-nowrap text-kumo-default ring ring-kumo-line">
             <span className="size-2 rounded-full bg-kumo-success" aria-hidden />
-            {access === "view" ? "View only" : me ? `${me.name} is controlling this computer` : "You are controlling this computer"}
+            <span className="font-medium">{accessLabel[access]}</span>
+            {canInput && <span className="hidden max-w-64 truncate text-kumo-subtle md:inline">{me ? `${me.name} is controlling this computer` : "You are controlling this computer"}</span>}
             <Button size="xs" onClick={end}>
               Stop
             </Button>
@@ -425,12 +415,15 @@ export function SessionPage({ id }: { id: string }) {
           </div>
         )}
 
-        {statsOpen && <StatsPanel onClose={() => actions.setSessionSetting(device.id, "show_performance_stats", false)} stats={stats} />}
+        {statsOpen && <StreamStatsPanel onClose={() => actions.setSessionSetting(device.id, "show_performance_stats", false)} stats={stats} />}
 
-        <div ref={streamRef} className="absolute inset-0" />
+        <StreamStatus stats={stats} />
+        <TransferOverlay deviceId={device.id} deviceName={device.name} />
+        {/* Flex with auto margins centres an actual-size picture and still scrolls to every edge of a larger one. */}
+        <div ref={streamRef} className="absolute inset-0 flex overflow-auto" />
       </div>
 
-      <SessionSettingsDialog open={settingsOpen} onOpenChange={setSettingsOpen} deviceId={device.id} deviceName={device.name} />
+      <SessionSettingsDialog open={settingsOpen} onOpenChange={setSettingsOpen} deviceId={device.id} deviceName={device.name} stats={stats} />
       <ConfirmDialog
         open={confirmDisconnect}
         onOpenChange={setConfirmDisconnect}

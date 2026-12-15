@@ -1,12 +1,59 @@
 import { deviceById, getState, sessionSettingsFor, setState } from "./store";
-import type { StreamStats } from "./types";
+import type { Access, SessionSettings, StreamPermissions, StreamStats } from "./types";
+import { accessAtMost, isAccess } from "./access";
+import { transferFrame, transferMessage } from "./transfer";
+import { StreamMeter, type TelemetrySample } from "./stream-telemetry";
+import { Adapter, autoBitrateKbps, type AdaptOverrides, type Pressure } from "./stream-adapt";
+import { streamBitratePreset, STREAM_RESTART_CLOSE } from "@remote/engine-client";
+
+export type ViewerPhase = "Connecting" | "Approval" | "Connected" | "Adapting" | "Reconnecting" | "Disconnected";
+
+/** What the browser can say about its network, when it can. Chromium only. */
+export interface NetworkHint {
+  type?: string;
+  downlinkMbps?: number;
+  rttMs?: number;
+}
 
 export interface ViewerStats extends StreamStats {
-  phase: "Connecting" | "Connected" | "Reconnecting" | "Disconnected";
+  phase: ViewerPhase;
   displayId?: number;
-  access?: string;
+  /** This session's mode, as the server granted it. */
+  access?: Access;
+  permissions?: StreamPermissions;
   audioAvailable?: boolean;
   endedReason?: string;
+  /** Shown over the screen while there is no picture. */
+  message?: string;
+  telemetry?: TelemetrySample;
+  /** Connect to first picture, in ms. */
+  startupMs?: number;
+  /** Whether this browser offers hardware decoding for the codec. Undefined until known. */
+  hardwareDecode?: boolean;
+  network?: NetworkHint;
+  /** `videoKey` of the settings this stream started with. */
+  applied?: string;
+  adapt?: {
+    enabled: boolean;
+    /** The ceiling adaptation works under, in kbps. */
+    ceilingKbps: number;
+    manualCeiling: boolean;
+    /** What adaptation holds now, or undefined at full quality. */
+    held?: string;
+    pressure?: Pressure;
+  };
+}
+
+/** Active settings that take effect at startup. Inactive inputs need no restart. */
+export function videoKey(s: SessionSettings) {
+  const dimensions = s.stream_resolution === "custom" ? [s.stream_custom_width, s.stream_custom_height]
+    : s.stream_resolution === "fixed" ? [s.stream_height, s.stream_aspect] : [];
+  const bitrate = s.stream_bitrate_auto ? streamBitratePreset(s) : s.stream_bitrate;
+  return JSON.stringify([s.stream_preset === "performance", s.stream_resolution, dimensions, s.stream_fps, bitrate, s.power_save, s.tearing_enabled]);
+}
+
+export function hasPendingStreamSettings(stats: ViewerStats | undefined, settings: SessionSettings) {
+  return stats?.phase === "Connected" && (stats.applied !== videoKey(settings) || (!settings.stream_adaptive && !!stats.adapt?.held));
 }
 
 function publish(id: string, stats: ViewerStats) {
@@ -15,26 +62,113 @@ function publish(id: string, stats: ViewerStats) {
 
 interface Player {
   canvas: HTMLCanvasElement;
-  close(): void;
-  sound(on: boolean): void;
+  settingsKey: string;
+  /**
+   * `keepPicture` leaves the last frame on screen for the stream that replaces this one, and returns
+   * what to call once it has.
+   */
+  close(keepPicture?: boolean): (() => void) | void;
   send(line: string): void;
-  access: string;
+  /** Re-read playback, scaling and enhancement from the session settings. */
+  apply(): void;
+  access: Access;
+  permissions: StreamPermissions;
   /** Set by mountStream: called when a running stream drops for a reason worth reconnecting after. */
   onDrop?: () => void;
+  /** Set by mountStream: called when the stream should restart with new settings. */
+  onRestart?: (reason: "adapt" | "settings") => void;
 }
 
-// Server close codes (apps/dashboard/server/devices.ts). Host offline and network drops are retried.
-const retryable = (code: number) => code === 4012 || code === 1006 || code === 1001;
-function closeReason(code: number) {
+// Server close codes (apps/dashboard/server/devices.ts). Host offline, network drops and a lowered
+// maximum (4005, after which the server picks the mode again) are retried.
+const retryable = (code: number) => code === 4012 || code === 1006 || code === 1001 || code === 4005;
+function closeReason(code: number, pending = false) {
   switch (code) {
-    case 4003: return "You don't have access to this device.";
+    case 4001: return pending ? "The owner did not answer in time." : "The session ended or access is no longer available.";
+    case 4003: return pending ? "The owner declined this session." : "You don't have access to this device.";
+    case 4005: return "Your access changed. Reconnecting with what you may use now.";
     case 4009: return "Someone else is streaming this device.";
     case 4012: return "The device is offline.";
     case 1006: case 1001: return "The connection to the dashboard was lost.";
     default: return "The session ended or access is no longer available.";
   }
 }
+const codecNames: Record<string, string> = { h264: "H.264", hevc: "HEVC", av1: "AV1" };
+const codecStrings: Record<string, string> = { h264: "avc1.640033", hevc: "hev1.1.6.L153.B0", av1: "av01.0.12M.08" };
+/**
+ * Codecs whose decoder failed in this browser: reported as not decodable for 30 days, so an automatic codec moves on
+ * instead of failing first at every connection, as upstream does (util/CodecAuto.js). Kept per browser version.
+ */
+const FAILED_KEY = "remote.codec_failed", FAILED_MS = 30 * 86_400_000;
+function failedCodecs(): Record<string, number> {
+  try {
+    const kept = JSON.parse(localStorage.getItem(FAILED_KEY) ?? "{}")[navigator.userAgent];
+    const now = Date.now();
+    return Object.fromEntries(Object.entries(kept ?? {}).filter(([, at]) => typeof at === "number" && now >= at && now - at < FAILED_MS)) as Record<string, number>;
+  } catch {
+    return {};
+  }
+}
+function noteFailedCodec(codec: string) {
+  try {
+    localStorage.setItem(FAILED_KEY, JSON.stringify({ [navigator.userAgent]: { ...failedCodecs(), [codec]: Date.now() } }));
+  } catch { /* Not kept: the next connection finds out again. */ }
+}
+const decoderReports = new Map<string, Promise<Record<string, "hardware" | "software">>>();
+
+/**
+ * What this browser decodes, for the server's automatic codec (packages/engine-client chooseCodec). "hardware" when
+ * WebCodecs has a hardware decoder for the codec and Media Capabilities, where the browser has it, calls decoding at
+ * this size, frame rate and bitrate smooth and power efficient. "software" when it decodes the codec otherwise.
+ * Codecs it cannot decode, or that failed here, are left out. Asked once per size, and never for longer than a second.
+ */
+export function decoderReport(width: number, height: number, fps: number, kbps: number) {
+  const key = [width, height, fps, kbps].join(" ");
+  let report = decoderReports.get(key);
+  if (!report) {
+    const probe = async (name: string) => {
+      const config: VideoDecoderConfig = { codec: codecStrings[name], codedWidth: width, codedHeight: height, optimizeForLatency: true };
+      const supported = async (hardwareAcceleration: HardwareAcceleration) =>
+        !!(await VideoDecoder.isConfigSupported({ ...config, hardwareAcceleration }).catch(() => undefined))?.supported;
+      if (!(await supported("no-preference"))) return;
+      if (!(await supported("prefer-hardware"))) return "software" as const;
+      const info = await navigator.mediaCapabilities?.decodingInfo({ type: "file", video: {
+        contentType: `video/mp4; codecs="${codecStrings[name]}"`, width, height, framerate: fps, bitrate: kbps * 1000,
+      } }).catch(() => undefined);
+      return !info || (info.smooth && info.powerEfficient) ? "hardware" as const : "software" as const;
+    };
+    report = Promise.all(Object.keys(codecStrings).map(async name => [name, await probe(name)] as const))
+      .then(entries => Object.fromEntries(entries.filter(([, v]) => v)) as Record<string, "hardware" | "software">, () => ({}));
+    decoderReports.set(key, report);
+  }
+  // A browser that takes longer reports nothing this time, and the server streams H.264.
+  return Promise.race([report, new Promise<Record<string, "hardware" | "software">>(r => setTimeout(() => r({}), 1000))])
+    .then(r => { const failed = failedCodecs(); return Object.fromEntries(Object.entries(r).filter(([name]) => !(name in failed))); });
+}
+
 const players = new Map<string, Player>();
+/** Adaptation lives as long as the session page, across the reconnects it causes. */
+const adapters = new Map<string, { settingsKey: string; controller: Adapter; rttBase?: number }>();
+
+/** Permissions a server that predates them implies for a mode. */
+function impliedPermissions(access: Access): StreamPermissions {
+  return { input: access !== "view", elevated: access === "full", displays: true, clipboard: false, files: false, audio: true };
+}
+
+function readPermissions(raw: unknown, access: Access): StreamPermissions | undefined {
+  if (raw === undefined) return impliedPermissions(access);
+  if (!raw || typeof raw !== "object") return;
+  const r = raw as Record<string, unknown>;
+  const keys = ["input", "elevated", "displays", "clipboard", "files", "audio"] as const;
+  if (!keys.every(k => typeof r[k] === "boolean")) return;
+  return Object.fromEntries(keys.map(k => [k, r[k]])) as unknown as StreamPermissions;
+}
+
+function networkHint(): NetworkHint | undefined {
+  const c = (navigator as Navigator & { connection?: { effectiveType?: string; type?: string; downlink?: number; rtt?: number } }).connection;
+  if (!c) return;
+  return { type: c.type && c.type !== "unknown" ? c.type : c.effectiveType, downlinkMbps: c.downlink, rttMs: c.rtt };
+}
 
 export function closeStream(id: string) {
   players.get(id)?.close();
@@ -46,17 +180,24 @@ export function monitorOptions(id: string) {
 }
 
 export function selectDisplay(id: string, display: string) {
-  if (!monitorOptions(id).some(d => d.id === display)) return;
-  players.get(id)?.send("display " + display);
+  const p = players.get(id);
+  if (!p?.permissions.displays || !monitorOptions(id).some(d => d.id === display)) return;
+  p.send("display " + display);
 }
 
-export function playSound(id: string, on: boolean) {
-  players.get(id)?.sound(on);
+/** Apply this device's playback, scaling and enhancement settings to its open stream. */
+export function applyViewerSettings(id: string) {
+  players.get(id)?.apply();
+}
+
+/** Reconnect with the saved settings, keeping the picture on screen until the new stream starts. */
+export function restartStream(id: string) {
+  players.get(id)?.onRestart?.("settings");
 }
 
 export function sendKeys(id: string, combo: string) {
   const p = players.get(id);
-  if (!p || p.access !== "full") throw new Error("Full Access is required.");
+  if (!p || p.access !== "full" || !p.permissions.input || !p.permissions.elevated) throw new Error("Full Access is required.");
   if (combo === "Ctrl+Alt+Del") return p.send("attention");
   const keys: Record<string, number[]> = { "Ctrl+Shift+Esc": [17, 16, 27], "Alt+Tab": [18, 9], "Win+L": [91, 76], PrtSc: [44] };
   const codes = keys[combo];
@@ -65,14 +206,36 @@ export function sendKeys(id: string, combo: string) {
   for (const code of codes.reverse()) p.send("up " + code);
 }
 
+/** Where a pointer lands on the remote screen, 0 to 10000 on each axis, for the canvas's object-fit. */
+export function pointerTarget(clientX: number, clientY: number, rect: { left: number; top: number; width: number; height: number }, width: number, height: number, cover: boolean) {
+  const scale = (cover ? Math.max : Math.min)(rect.width / width, rect.height / height);
+  const coordinate = (p: number, size: number, pixels: number) => Math.round(10000 * Math.min(1, Math.max(0, .5 + (p - size / 2) / (pixels * scale))));
+  return [coordinate(clientX - rect.left, rect.width, width), coordinate(clientY - rect.top, rect.height, height)] as const;
+}
+
+/** Keyboard, mouse and touch. Every event checks the live permissions; nothing is sent once input is revoked. */
 function input(id: string, player: Player) {
   const { canvas, send } = player;
   const prefs = () => sessionSettingsFor(id);
+  const allowed = () => player.access !== "view" && player.permissions.input;
   const held = new Set<number>();
   const buttons = new Set<number>();
+  const shortcuts = new Set<string>();
   const key = (e: KeyboardEvent) => {
-    if (e.keyCode < 8 || e.keyCode > 254 || e.repeat || e.isComposing) return;
+    if (shortcuts.has(e.code)) {
+      e.preventDefault();
+      if (e.type === "keyup") shortcuts.delete(e.code);
+      return;
+    }
+    if (!allowed() || e.keyCode < 8 || e.keyCode > 254 || e.repeat || e.isComposing) return;
     e.preventDefault();
+    if (e.type === "keydown" && player.access === "full" && player.permissions.elevated &&
+        !e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey && !held.size && /^F[789]$/.test(e.code) &&
+        e.code === prefs().shortcut_key && ["Alt+Tab", "Ctrl+Shift+Esc", "PrtSc"].includes(prefs().shortcut_action)) {
+      shortcuts.add(e.code);
+      sendKeys(id, prefs().shortcut_action);
+      return;
+    }
     const vk = prefs().cmd_ctrl_swap ? ({ 17: 91, 91: 17, 93: 17 } as Record<number, number>)[e.keyCode] ?? e.keyCode : e.keyCode;
     if (e.type === "keydown") held.add(vk);
     else held.delete(vk);
@@ -80,14 +243,18 @@ function input(id: string, player: Player) {
   };
   canvas.onkeydown = canvas.onkeyup = key;
   canvas.onblur = () => {
-    for (const vk of held) send("up " + vk);
-    for (const b of buttons) send("release " + b);
+    if (allowed()) {
+      for (const vk of held) send("up " + vk);
+      for (const b of buttons) send("release " + b);
+    }
+    shortcuts.clear();
     held.clear();
     buttons.clear();
   };
-  canvas.oncontextmenu = e => e.preventDefault();
+  canvas.oncontextmenu = e => { if (allowed()) e.preventDefault(); };
   let x = 0, y = 0;
   const move = (e: PointerEvent) => {
+    if (!allowed()) return;
     const s = prefs();
     const touch = e.pointerType === "touch";
     if (document.pointerLockElement || (touch && !s.touch_screen)) {
@@ -96,11 +263,8 @@ function input(id: string, player: Player) {
       const dy = touch ? e.clientY - y : e.movementY;
       send("relative " + Math.round(dx * scale) + " " + Math.round(dy * scale));
     } else {
-      const rect = canvas.getBoundingClientRect();
-      const scale = Math.min(rect.width / canvas.width, rect.height / canvas.height);
-      const coordinate = (p: number, size: number, pixels: number) =>
-        Math.round(10000 * Math.min(1, Math.max(0, .5 + (p - size / 2) / (pixels * scale))));
-      send("move " + coordinate(e.clientX - rect.left, rect.width, canvas.width) + " " + coordinate(e.clientY - rect.top, rect.height, canvas.height));
+      const [px, py] = pointerTarget(e.clientX, e.clientY, canvas.getBoundingClientRect(), canvas.width, canvas.height, s.stream_scale === "fill");
+      send("move " + px + " " + py);
     }
     x = e.clientX;
     y = e.clientY;
@@ -108,6 +272,7 @@ function input(id: string, player: Player) {
   canvas.onpointermove = move;
   canvas.onpointerdown = e => {
     canvas.focus();
+    if (!allowed()) return;
     canvas.setPointerCapture(e.pointerId);
     x = e.clientX;
     y = e.clientY;
@@ -118,21 +283,57 @@ function input(id: string, player: Player) {
     }
   };
   canvas.onpointerup = e => {
-    if (buttons.delete(e.button + 1)) send("release " + (e.button + 1));
+    if (buttons.delete(e.button + 1) && allowed()) send("release " + (e.button + 1));
   };
   canvas.onpointercancel = () => canvas.blur();
   canvas.onwheel = e => {
+    if (!allowed()) return;
     e.preventDefault();
     send("wheel " + Math.sign(e.deltaY) * (prefs().invert_wheel ? 120 : -120));
   };
+  /** Input was revoked: forget what is held. The server refuses input now, so nothing is sent. */
+  return () => {
+    shortcuts.clear();
+    held.clear();
+    buttons.clear();
+    if (document.pointerLockElement === canvas) document.exitPointerLock?.();
+  };
 }
 
-// Resolve Connect only after an actual decoded frame. No session credentials in URLs.
-export async function connectStream(id: string, signal?: AbortSignal): Promise<void> {
+const scaleClass: Record<string, string> = {
+  fit: "block size-full touch-none object-contain",
+  fill: "block size-full touch-none object-cover",
+  native: "m-auto block shrink-0 touch-none",
+};
+
+/** The saved settings with what adaptation holds laid over them, as the server reads them. */
+function handshakePrefs(prefs: SessionSettings, overrides: AdaptOverrides) {
+  const next = { ...prefs, ...overrides };
+  if (!prefs.stream_bitrate_auto) next.stream_bitrate = Math.min(next.stream_bitrate, prefs.stream_bitrate);
+  if (overrides.stream_height && prefs.stream_resolution === "fixed") next.stream_aspect = prefs.stream_aspect;
+  return next;
+}
+
+/**
+ * Open a stream. Resolves once the first frame is decoded and drawn. No session credentials go in URLs.
+ * `requestedAccess` is the mode asked for; the server may lower it, and the intro says which it granted.
+ * `onPhase` hears "approval" while the owner has to approve and "connecting" otherwise.
+ */
+export async function connectStream(id: string, requestedAccess: Access = "view", signal?: AbortSignal,
+  onPhase?: (phase: "approval" | "connecting") => void, onGranted?: (access: Access) => void): Promise<void> {
+  const connectionStartedAt = performance.now();
   closeStream(id);
   if (!window.VideoDecoder) return Promise.reject(new Error("This browser needs WebCodecs to display the remote screen."));
+  onPhase?.("connecting");
   const prefs = sessionSettingsFor(id);
+  const settingsKey = videoKey(prefs);
+  const savedAdapter = adapters.get(id);
+  const adaptation = savedAdapter?.settingsKey === settingsKey ? savedAdapter : undefined;
   const device = deviceById(id);
+  // Asked while the renderer loads.
+  const screenWidth = Math.round(innerWidth * devicePixelRatio), screenHeight = Math.round(innerHeight * devicePixelRatio);
+  const decoding = decoderReport(screenWidth, screenHeight, prefs.stream_fps || 60,
+    prefs.stream_bitrate_auto ? autoBitrateKbps(screenWidth, screenHeight, prefs.stream_bitrate_preset) : prefs.stream_bitrate);
   const algorithm = () => {
     const settings = sessionSettingsFor(id);
     if (settings.power_save || settings.video_enhancement !== "on") return "off";
@@ -154,110 +355,266 @@ export async function connectStream(id: string, signal?: AbortSignal): Promise<v
   }
   const gpu = renderer;
   if (signal?.aborted) { gpu?.dispose(); throw new Error("Connection cancelled."); }
+  const decoders = await decoding;
+  if (signal?.aborted) { gpu?.dispose(); throw new Error("Connection cancelled."); }
+  const openedAt = performance.now();
   return new Promise((resolve, reject) => {
     const socket = new WebSocket("/api/stream/" + id);
     socket.binaryType = "arraybuffer";
-    canvas.className = "block size-full touch-none object-contain";
     canvas.setAttribute("aria-label", "Remote desktop");
     canvas.tabIndex = 0;
     const ctx = gpu ? null : canvas.getContext("2d", { alpha: false, desynchronized: prefs.tearing_enabled })!;
-    let started = false, closed = false, enabled = true, nextAudio = 0;
-    let frames = 0, bytesReceived = 0, dropped = 0, last = 0, drawing = false;
-    let pingAt: number | undefined, latencyMs: number | undefined;
+    let started = false, closed = false, pending = false, keep = false;
     let interval: ReturnType<typeof setInterval> | undefined;
     let displayId = device?.settings.displayId;
-    let rates: StreamStats = {};
+    let codec = "";
+    let decodedWidth = 0, decodedHeight = 0, startupMs: number | undefined, hardwareDecode: boolean | undefined;
+    let telemetry: TelemetrySample | undefined;
+    let meter = new StreamMeter(openedAt);
+    // The session page owns adaptation. A stream opened from the Connect page meets it once mounted.
+    let adapter: Adapter | undefined;
+    let releaseInput: (() => void) | undefined;
+    // Rendering: the newest decoded frame wins. A frame that arrives while the GPU draws replaces the one
+    // waiting, so the screen never falls behind the stream.
+    let drawing = false, waiting: VideoFrame | undefined;
+    let drawStartedAt = 0, drewFrame = false;
+    let outWidth = 0, outHeight = 0, algo = "";
+    let audio: AudioDecoder | undefined, output: AudioContext | undefined, gain: GainNode | undefined, nextAudio = 0;
+    let timeout = setTimeout(() => finish("No video received from the host.", true), 20000);
+
+    function stats(): ViewerStats {
+      const s = sessionSettingsFor(id);
+      const t = telemetry;
+      return {
+        phase: "Connected", connection: "WebSocket", codec: codecNames[codec] ?? codec, decoder: "WebCodecs",
+        resolution: decodedWidth ? `${decodedWidth} x ${decodedHeight}` : undefined,
+        fps: t?.shownFps, bitrate: t ? (t.receivedKbps / 1000).toFixed(2) + " Mbps" : undefined,
+        droppedFrames: t ? String(t.droppedTotal) : undefined, latencyMs: t?.rttMs,
+        displayId, access: player.access, permissions: player.permissions, audioAvailable: !!audio && player.permissions.audio,
+        telemetry: t, startupMs, hardwareDecode, network: networkHint(), applied: settingsKey,
+        adapt: adapter && {
+          enabled: s.stream_adaptive, ceilingKbps: adapter.limits.ceilingKbps, manualCeiling: !prefs.stream_bitrate_auto,
+          held: adapter.describe(), pressure: adapter.pressure,
+        },
+      };
+    }
     function report() {
-      if (!started || closed) return;
-      publish(id, {
-        phase: "Connected", connection: "WebSocket", codec, decoder: "WebCodecs",
-        resolution: canvas.dataset.decodedSize?.replace("x", " x "), ...rates,
-        droppedFrames: String(dropped), latencyMs, displayId, access: player.access, audioAvailable: !!audio,
-      });
+      if (started && !closed) publish(id, stats());
     }
     function sample() {
       const now = performance.now();
-      const elapsed = now - last;
-      rates = { fps: Math.round(frames * 1000 / elapsed), bitrate: (bytesReceived * 8 / elapsed / 1000).toFixed(2) + " Mbps" };
-      frames = bytesReceived = 0;
-      last = now;
-      if (pingAt === undefined) {
-        pingAt = now;
-        player.send("ping");
-      } else if (now - pingAt > 5000) latencyMs = undefined;
+      if (meter.ping(now)) player.send("ping");
+      telemetry = meter.sample(now);
+      if (gpu && algorithm() !== algo) gpu.setAlgo(algo = algorithm());
+      const entry = adapters.get(id);
+      const current = entry?.settingsKey === settingsKey ? entry.controller : undefined;
+      if (current && current !== adapter) {
+        adapter = current;
+        // A new adapter takes its limits from this stream. One that adapted keeps them, so steps up
+        // return to where the session began.
+        if (!adapter.adapted) {
+          adapter.limits = {
+            ceilingKbps: prefs.stream_bitrate_auto ? autoBitrateKbps(decodedWidth, decodedHeight, streamBitratePreset(prefs), device?.settings.hdr_enabled) : prefs.stream_bitrate,
+            baseHeight: decodedHeight, baseFps: prefs.stream_fps,
+          };
+        }
+        adapter.connected(now);
+      }
       report();
+      if (!adapter || !player.onRestart) return;
+      const saved = sessionSettingsFor(id);
+      if (document.hidden || !saved.stream_adaptive || videoKey(saved) !== settingsKey) {
+        adapter.connected(now);
+      } else if (adapter.next(telemetry, now)) {
+        player.onRestart("adapt");
+      }
     }
-    let audio: AudioDecoder | undefined, output: AudioContext | undefined;
-    let codec = "";
-    const timeout = setTimeout(() => finish("No video received from the host.", true), 20000);
     function finish(reason?: string, retry = false, code?: number) {
       if (closed) return;
       closed = true;
       clearInterval(interval);
-      publish(id, { phase: "Disconnected", endedReason: started && !retry ? reason : undefined });
+      resize.disconnect();
+      if (started && !keep) publish(id, { phase: "Disconnected", endedReason: retry ? undefined : reason, message: retry ? undefined : reason });
       clearTimeout(timeout);
       signal?.removeEventListener("abort", cancel);
-      socket.close();
+      if (keep) socket.close(STREAM_RESTART_CLOSE);
+      else socket.close();
       if (decoder.state !== "closed") decoder.close();
+      waiting?.close();
+      waiting = undefined;
       if (audio && audio.state !== "closed") audio.close();
       void output?.close();
-      gpu?.dispose();
-      players.delete(id);
-      if (reason && canvas.parentElement) {
-        const notice = document.createElement("p");
-        notice.className = "grid h-full place-items-center text-sm text-white";
-        notice.role = "alert";
-        notice.textContent = reason;
-        canvas.replaceWith(notice);
-      } else canvas.remove();
+      if (!keep) gpu?.dispose();
+      if (players.get(id) === player) players.delete(id);
+      if (!keep) canvas.remove();
       if (!started) reject(Object.assign(new Error(reason ?? "Connection cancelled."), { retry, code }));
     }
     const cancel = () => finish();
     const player: Player = {
-      canvas, close: cancel, access: "view",
-      sound(on) { enabled = on; if (on) void output?.resume(); },
+      canvas, settingsKey, access: requestedAccess, permissions: impliedPermissions("view"),
+      close(keepPicture) {
+        keep = !!keepPicture;
+        finish();
+        if (keep) return () => { gpu?.dispose(); canvas.remove(); };
+      },
       send(line) { if (socket.readyState === WebSocket.OPEN) socket.send(line); },
+      apply() {
+        const s = sessionSettingsFor(id);
+        const mode = s.stream_scale in scaleClass ? s.stream_scale : "fit";
+        canvas.className = scaleClass[mode];
+        canvas.style.width = mode === "native" && decodedWidth ? decodedWidth / devicePixelRatio + "px" : "";
+        canvas.style.height = mode === "native" && decodedHeight ? decodedHeight / devicePixelRatio + "px" : "";
+        measure();
+        if (gain && output) gain.gain.setTargetAtTime(s.playback_muted ? 0 : s.playback_volume / 100, output.currentTime, 0.015);
+        if (!s.playback_muted && player.permissions.audio) void output?.resume();
+      },
     };
-    const decoder = new VideoDecoder({
-      error: () => finish("This browser could not decode the stream."),
-      output(frame) {
-        // Avoid overlapping asynchronous GPU uploads. Keep decoding reference frames.
-        if (closed || drawing) {
-          dropped++;
-          frame.close();
-          return;
-        }
-        const width = frame.displayWidth, height = frame.displayHeight;
-        if (gpu) {
-          gpu.setAlgo(algorithm());
-          gpu.setOutputSize(Math.round((canvas.clientWidth || innerWidth) * devicePixelRatio), Math.round((canvas.clientHeight || innerHeight) * devicePixelRatio));
-          drawing = true;
-          void gpu.draw(frame).catch(() => finish("Could not render the video frame.")).finally(() => { drawing = false; });
-        } else {
-          if (canvas.width !== width || canvas.height !== height) {
-            canvas.width = width;
-            canvas.height = height;
-          }
-          ctx!.drawImage(frame, 0, 0);
-          frame.close();
-        }
-        canvas.dataset.decodedSize = width + "x" + height;
-        if (started) frames++;
-        else {
-          started = true;
-          last = performance.now();
-          bytesReceived = 0;
-          interval = setInterval(sample, 1000);
-          report();
-          clearTimeout(timeout);
-          signal?.removeEventListener("abort", cancel);
-          resolve();
-        }
+    // The GPU path draws at the size shown, read once per resize instead of once per frame.
+    function measure() {
+      if (!gpu) return;
+      const s = sessionSettingsFor(id);
+      const box = canvas.parentElement ?? canvas;
+      const w = (box.clientWidth || innerWidth) * devicePixelRatio, h = (box.clientHeight || innerHeight) * devicePixelRatio;
+      if (s.stream_scale === "native" && decodedWidth) [outWidth, outHeight] = [decodedWidth, decodedHeight];
+      else if (s.stream_scale === "fill" && decodedWidth) {
+        const k = Math.max(w / decodedWidth, h / decodedHeight);
+        [outWidth, outHeight] = [Math.round(decodedWidth * k), Math.round(decodedHeight * k)];
+      } else [outWidth, outHeight] = [Math.round(w), Math.round(h)];
+      gpu.setOutputSize(outWidth, outHeight);
+    }
+    const resize = new ResizeObserver(measure);
+    resize.observe(canvas);
+
+    function pictureDrawn(ms: number) {
+      if (closed) return;
+      meter.rendered(ms);
+      if (started) return;
+      started = true;
+      const now = performance.now();
+      startupMs = Math.round(now - connectionStartedAt);
+      meter = new StreamMeter(now, adaptation?.rttBase);
+      interval = setInterval(sample, 1000);
+      meter.ping(now);
+      player.send("ping");
+      report();
+      clearTimeout(timeout);
+      signal?.removeEventListener("abort", cancel);
+      resolve();
+    }
+
+    if (gpu) Object.assign(gpu, {
+      afterDraw() {
+        drewFrame = true;
+        pictureDrawn(performance.now() - drawStartedAt);
       },
     });
+
+    function present(frame: VideoFrame) {
+      if (closed) { frame.close(); return; }
+      if (!gpu) {
+        const t = performance.now();
+        if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
+          canvas.width = frame.displayWidth;
+          canvas.height = frame.displayHeight;
+        }
+        ctx!.drawImage(frame, 0, 0);
+        frame.close();
+        pictureDrawn(performance.now() - t);
+        return;
+      }
+      if (drawing) {
+        if (waiting) { waiting.close(); meter.drop(); }
+        waiting = frame;
+        return;
+      }
+      drawing = true;
+      drewFrame = false;
+      drawStartedAt = performance.now();
+      gpu.draw(frame).then(() => {
+        if (!closed && !drewFrame) meter.drop();
+      }, () => finish("Could not render the video frame.")).finally(() => {
+        drawing = false;
+        const next = waiting;
+        waiting = undefined;
+        if (next) present(next);
+      });
+    }
+
+    const decoder = new VideoDecoder({
+      error: () => {
+        // With an automatic codec, the server picks again without this one: H.264 at the latest. A codec that fails
+        // twice was chosen for this device, so the owner has to change it.
+        const again = codec in failedCodecs();
+        noteFailedCodec(codec);
+        if (codec !== "h264" && !again) {
+          if (started && player.onDrop) {
+            const drop = player.onDrop;
+            finish();
+            return drop();
+          }
+          return finish(`This browser could not decode the ${codecNames[codec] ?? "video"} stream.`, true);
+        }
+        finish(`This browser could not decode the ${codecNames[codec] ?? "video"} stream.${codec !== "h264" ? " Ask the owner to choose H.264 for this device." : ""}`);
+      },
+      output(frame) {
+        if (closed) { frame.close(); return; }
+        const now = performance.now();
+        meter.decoded(now - frame.timestamp / 1000);
+        const resized = frame.displayWidth !== decodedWidth || frame.displayHeight !== decodedHeight;
+        decodedWidth = frame.displayWidth;
+        decodedHeight = frame.displayHeight;
+        if (resized) {
+          canvas.dataset.decodedSize = decodedWidth + "x" + decodedHeight;
+          player.apply();
+        }
+        present(frame);
+      },
+    });
+
+    function startAudio() {
+      if (audio || !window.AudioDecoder || !player.permissions.audio) return;
+      output = new AudioContext({ latencyHint: "interactive" });
+      gain = output.createGain();
+      gain.connect(output.destination);
+      canvas.addEventListener("pointerdown", () => { if (!sessionSettingsFor(id).playback_muted) void output?.resume(); });
+      audio = new AudioDecoder({
+        error: () => { audio = undefined; report(); },
+        output(data) {
+          try {
+            const s = sessionSettingsFor(id);
+            // Muted or revoked: skip the work; the gain covers volume.
+            if (s.playback_muted || !player.permissions.audio || !output || !gain || output.state !== "running") return;
+            const buffer = output.createBuffer(data.numberOfChannels, data.numberOfFrames, data.sampleRate);
+            for (let i = 0; i < data.numberOfChannels; i++) data.copyTo(buffer.getChannelData(i), { planeIndex: i, format: "f32-planar" });
+            const node = output.createBufferSource();
+            node.buffer = buffer;
+            node.connect(gain);
+            nextAudio = Math.max(output.currentTime, nextAudio);
+            if (nextAudio - output.currentTime < .2) { node.start(nextAudio); nextAudio += buffer.duration; }
+          } finally { data.close(); }
+        },
+      });
+      audio.configure({ codec: "opus", sampleRate: 48000, numberOfChannels: 2 });
+      player.apply();
+    }
+
+    function setPermissions(next: StreamPermissions) {
+      const had = player.permissions;
+      player.permissions = next;
+      if (had.input && !next.input) releaseInput?.();
+      if (next.input && player.access !== "view" && !releaseInput) releaseInput = input(id, player);
+      if (next.audio) startAudio();
+      report();
+    }
+
     players.set(id, player);
     signal?.addEventListener("abort", cancel, { once: true });
-    socket.onopen = () => socket.send(JSON.stringify({ ...prefs, screenWidth: Math.round(innerWidth * devicePixelRatio), screenHeight: Math.round(innerHeight * devicePixelRatio), touch: navigator.maxTouchPoints > 0 }));
+    // The mode asked for travels with the settings; the server lowers it to what this person may use.
+    const held = prefs.stream_adaptive ? adaptation?.controller.overrides() : undefined;
+    socket.onopen = () => socket.send(JSON.stringify({
+      ...handshakePrefs(prefs, held ?? {}),
+      screenWidth, screenHeight, touch: navigator.maxTouchPoints > 0, access: requestedAccess, decoders,
+    }));
     socket.onclose = event => {
       const retry = retryable(event.code);
       if (retry && started && player.onDrop && !closed) {
@@ -266,7 +623,7 @@ export async function connectStream(id: string, signal?: AbortSignal): Promise<v
         drop();
         return;
       }
-      finish(closeReason(event.code), retry, event.code);
+      finish(closeReason(event.code, pending), retry, event.code);
     };
     // An error is always followed by close, which carries the reason.
     socket.onerror = () => {};
@@ -277,50 +634,56 @@ export async function connectStream(id: string, signal?: AbortSignal): Promise<v
         try { intro = JSON.parse(event.data); } catch { return finish("Invalid stream response."); }
         if (!intro || typeof intro !== "object") return finish("Invalid stream response.");
         if (intro.pong === true) {
-          if (pingAt !== undefined) {
-            latencyMs = Math.round(performance.now() - pingAt);
-            pingAt = undefined;
-            report();
-          }
+          meter.pong(performance.now(), intro.hostRttMs);
+          return;
+        }
+        if ("transfer" in intro) return transferMessage(id, socket, intro.transfer);
+        if (intro.pending === "approval" && !codec) {
+          // The owner decides; no picture can be late until they do.
+          pending = true;
+          clearTimeout(timeout);
+          onPhase?.("approval");
+          publish(id, { phase: "Approval", message: "Waiting for the owner to approve this session." });
           return;
         }
         if (Number.isInteger(intro.displayId)) displayId = intro.displayId;
-        if (codec) return report();
-        if (!["view", "user", "full"].includes(intro.access) || !["h264", "hevc", "av1"].includes(intro.codec))
-          return finish("Invalid stream response.");
-        player.access = intro.access;
-        if (intro.access !== "view") input(id, player);
-        codec = intro.codec;
-        decoder.configure({ codec: codec === "hevc" ? "hev1.1.6.L153.B0" : codec === "av1" ? "av01.0.12M.08" : "avc1.640033", optimizeForLatency: !prefs.power_save });
-        if (window.AudioDecoder) {
-          output = new AudioContext({ latencyHint: "interactive" });
-          canvas.addEventListener("pointerdown", () => void output?.resume());
-          audio = new AudioDecoder({
-            error: () => { audio = undefined; report(); },
-            output(data) {
-              try {
-                if (!enabled || !output || output.state !== "running") return;
-                const buffer = output.createBuffer(data.numberOfChannels, data.numberOfFrames, data.sampleRate);
-                for (let i = 0; i < data.numberOfChannels; i++) data.copyTo(buffer.getChannelData(i), { planeIndex: i, format: "f32-planar" });
-                const node = output.createBufferSource();
-                node.buffer = buffer;
-                node.connect(output.destination);
-                nextAudio = Math.max(output.currentTime, nextAudio);
-                if (nextAudio - output.currentTime < .2) { node.start(nextAudio); nextAudio += buffer.duration; }
-              } finally { data.close(); }
-            },
-          });
-          audio.configure({ codec: "opus", sampleRate: 48000, numberOfChannels: 2 });
+        if (codec) {
+          if ("permissions" in intro) {
+            const next = readPermissions(intro.permissions, player.access);
+            if (!next) return finish("Invalid stream response.");
+            setPermissions(next);
+          }
+          return report();
         }
+        const permissions = isAccess(intro.access) ? readPermissions(intro.permissions, intro.access) : undefined;
+        // The server never grants more than was asked for.
+        if (!isAccess(intro.access) || !accessAtMost(intro.access, requestedAccess) || !permissions || typeof intro.codec !== "string" || !Object.hasOwn(codecStrings, intro.codec))
+          return finish("Invalid stream response.");
+        if (pending) {
+          pending = false;
+          onPhase?.("connecting");
+          publish(id, { phase: "Connecting", message: "Starting the stream." });
+          timeout = setTimeout(() => finish("No video received from the host.", true), 20000);
+        }
+        player.access = intro.access;
+        onGranted?.(intro.access);
+        codec = intro.codec;
+        const config: VideoDecoderConfig = { codec: codecStrings[codec], optimizeForLatency: !prefs.power_save };
+        decoder.configure(config);
+        void VideoDecoder.isConfigSupported({ ...config, hardwareAcceleration: "prefer-hardware" })
+          .then(r => { hardwareDecode = !!r.supported; report(); }, () => {});
+        setPermissions(permissions);
         return;
       }
       const bytes = new Uint8Array(event.data);
+      if (bytes[0] === 0x11) return transferFrame(id, socket, bytes); // FRAME_DOWN, a file from the computer
       const timestamp = Math.round(performance.now() * 1000);
       const data = bytes.subarray(1);
-      if (bytes[0] === 3) audio?.decode(new EncodedAudioChunk({ type: "key", timestamp, data }));
-      else {
-        bytesReceived += data.byteLength;
+      if (bytes[0] === 3) {
+        if (audio && player.permissions.audio) audio.decode(new EncodedAudioChunk({ type: "key", timestamp, data }));
+      } else if (codec) {
         decoder.decode(new EncodedVideoChunk({ type: bytes[0] === 1 ? "key" : "delta", timestamp, data }));
+        meter.arrived(data.byteLength, timestamp / 1000, decoder.decodeQueueSize);
       }
     };
   });
@@ -328,35 +691,81 @@ export async function connectStream(id: string, signal?: AbortSignal): Promise<v
 
 const MAX_RETRIES = 8; // about a minute with backoff
 
-export function mountStream(id: string, el: HTMLElement) {
+/**
+ * Show the stream of `id` in `el`, reconnecting after drops and when adaptation or the person changes
+ * settings. Retries ask for at most the mode the server last granted.
+ */
+export function mountStream(id: string, el: HTMLElement, requestedAccess: Access = "view") {
   const controller = new AbortController();
   let attached: Player | undefined;
   let alive = true, timer: ReturnType<typeof setTimeout> | undefined;
-  const notice = (text: string) => {
-    const p = document.createElement("p");
-    p.className = "grid h-full place-items-center text-sm text-white";
-    p.role = "status";
-    p.textContent = text;
-    el.replaceChildren(p);
+  let requested = requestedAccess;
+  let restarting: "adapt" | "settings" | undefined;
+  let previousDisplay: number | undefined;
+  // The previous stream's picture, kept on screen while a restart connects.
+  let leftover: (() => void) | void;
+  const fresh = (settingsKey: string) => adapters.set(id, { settingsKey, controller: new Adapter({ ceilingKbps: 0, baseHeight: 0, baseFps: 0 }) });
+  const clear = () => {
+    el.replaceChildren();
+    leftover?.();
+    leftover = undefined;
   };
+  const status = (phase: ViewerPhase, message: string) => publish(id, { ...(getState().streamStats[id] as ViewerStats | undefined), phase, message });
   const attach = () => {
     const player = players.get(id);
     if (!alive || !player) return;
+    if (adapters.get(id)?.settingsKey !== player.settingsKey) fresh(player.settingsKey);
     attached = player;
-    player.onDrop = () => schedule(1);
+    restarting = undefined;
+    // Never ask for more than the server granted last time.
+    if (accessAtMost(player.access, requested)) requested = player.access;
+    player.onDrop = () => {
+      const adapter = adapters.get(id);
+      if (adapter) adapter.rttBase = undefined;
+      schedule(1);
+    };
+    player.onRestart = reason => {
+      if (!alive || restarting) return;
+      restarting = reason;
+      const current = getState().streamStats[id] as ViewerStats | undefined;
+      previousDisplay = current?.displayId;
+      const adapter = adapters.get(id);
+      if (reason === "settings") fresh(videoKey(sessionSettingsFor(id)));
+      else if (adapter) adapter.rttBase = current?.telemetry?.rttBaseMs;
+      status("Adapting", reason === "adapt" ? "Adjusting the stream to this connection." : "Applying your stream settings.");
+      leftover = player.close(true);
+      run(0);
+    };
+    const focusPicture = document.activeElement === document.body || el.contains(document.activeElement);
     el.replaceChildren(player.canvas);
-    player.canvas.focus();
+    leftover?.();
+    leftover = undefined;
+    player.apply();
+    if (focusPicture) player.canvas.focus();
+    const current = getState().streamStats[id] as ViewerStats | undefined;
+    if (previousDisplay !== undefined && previousDisplay !== current?.displayId) selectDisplay(id, String(previousDisplay));
+    previousDisplay = undefined;
   };
   const schedule = (attempt: number) => {
     if (!alive) return;
-    publish(id, { phase: "Reconnecting" });
-    notice("Connection lost. Reconnecting (" + attempt + " of " + MAX_RETRIES + ")");
+    clear();
+    publish(id, { phase: "Reconnecting", message: "Connection lost. Reconnecting (" + attempt + " of " + MAX_RETRIES + ")" });
     timer = setTimeout(() => run(attempt), Math.min(1000 * 2 ** (attempt - 1), 15000));
   };
   const run = (attempt: number) => {
     if (!alive) return;
-    connectStream(id, controller.signal).then(attach, async (e: Error & { retry?: boolean; code?: number }) => {
+    const settingsKey = videoKey(sessionSettingsFor(id));
+    if (adapters.get(id)?.settingsKey !== settingsKey) fresh(settingsKey);
+    connectStream(id, requested, controller.signal, phase => {
+      if (phase === "approval") clear();
+    }, access => { requested = access; }).then(attach, async (e: Error & { retry?: boolean; code?: number }) => {
       if (!alive) return;
+      // A restart can reach the server before it has let go of the stream it replaces.
+      if (restarting && e.code === 4009 && attempt < 3) {
+        timer = setTimeout(() => run(attempt + 1), 750);
+        return;
+      }
+      restarting = undefined;
       // Browsers expose an HTTP upgrade refusal as 1006, just like a network failure.
       if (e.retry && e.code === 1006) {
         try {
@@ -370,24 +779,26 @@ export function mountStream(id: string, el: HTMLElement) {
       }
       if (e.retry && attempt < MAX_RETRIES) schedule(attempt + 1);
       else {
-        publish(id, { phase: "Disconnected" });
-        notice(e.message);
+        clear();
+        publish(id, { phase: "Disconnected", endedReason: e.message, message: e.message });
       }
     });
   };
   // Connect resolves before the session page mounts. Preserve a terminal close in that gap.
   const previous = getState().streamStats[id] as ViewerStats | undefined;
   if (players.has(id)) attach();
-  else if (previous?.endedReason) notice(previous.endedReason);
+  else if (previous?.endedReason) publish(id, { phase: "Disconnected", endedReason: previous.endedReason, message: previous.endedReason });
   else {
-    publish(id, { phase: "Connecting" });
-    notice("Connecting...");
+    publish(id, { phase: "Connecting", message: "Connecting" });
     run(0);
   }
   return () => {
     alive = false;
     clearTimeout(timer);
     controller.abort();
+    adapters.delete(id);
+    leftover?.();
     attached?.close();
+    players.get(id)?.close();
   };
 }
