@@ -19,6 +19,7 @@
         "center": true,
         "decorations": false,
         "shadow": true,
+        "visible": false,
         "backgroundColor": "#000000"
       }
     ],

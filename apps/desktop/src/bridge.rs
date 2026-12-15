@@ -7,6 +7,7 @@
 //! the credential, and the host forgets it. No shared key exists, and nothing secret reaches the
 //! webview.
 use crate::credstore::{self, DeviceCredential};
+use crate::policy::Permissions;
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -20,7 +21,7 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     process::Command,
-    sync::{Notify, mpsc, oneshot},
+    sync::{Notify, mpsc, oneshot, watch},
     time::{sleep, timeout},
 };
 use tokio_tungstenite::{
@@ -87,7 +88,10 @@ pub struct LinkState {
     pub paired: bool,
     pub streaming: bool,
     pub viewer: Option<String>,
+    /// The engine access level the stream runs with, after this computer's own limits.
     pub access: Option<String>,
+    /// What the active viewer may do: the dashboard's grant narrowed by this computer's allow list.
+    pub permissions: Option<Permissions>,
     pub running: bool,
     /// Seconds since the engine was started here. None while it is stopped.
     pub engine_uptime: Option<u64>,
@@ -107,6 +111,26 @@ pub struct LinkState {
     pub problem: Option<String>,
     #[serde(skip)]
     code_until: Option<Instant>,
+    /// Start the engine when the dashboard next confirms this computer. Set at launch when Start
+    /// automatically is on; cleared by Stop, the lock and that first start.
+    #[serde(skip)]
+    pub auto_pending: bool,
+    #[serde(skip)]
+    pub policy: Policy,
+}
+
+/// This computer's own limits, which the window changes (settings.rs). The default allows nothing and shares
+/// no load details: a bridge gets the saved choices from the start.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Policy {
+    pub allow: Permissions,
+    pub share_health: bool,
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        Self { allow: Permissions::NONE, share_health: false }
+    }
 }
 
 impl LinkState {
@@ -129,6 +153,7 @@ impl LinkState {
         self.streaming = false;
         self.viewer = None;
         self.access = None;
+        self.permissions = None;
     }
 }
 
@@ -161,6 +186,8 @@ pub struct Bridge {
     origin: String,
     state: Shared,
     wake: Arc<Notify>,
+    /// True while this computer keeps the link down: Disconnect in the window, or the emergency lock.
+    hold: watch::Sender<bool>,
     supervisor: tauri::async_runtime::JoinHandle<()>,
     enrollment: tokio::sync::Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
 }
@@ -175,13 +202,58 @@ impl Drop for Bridge {
 }
 
 impl Bridge {
-    pub fn start(origin: &str) -> Result<Self, String> {
+    /// `held` starts the bridge with the link down (the lock or a disconnect), `auto` arms Start automatically.
+    pub fn start(origin: &str, policy: Policy, held: bool, auto: bool) -> Result<Self, String> {
         endpoint(origin, "/api/host")?;
 
-        let state: Shared = Arc::new(Mutex::new(LinkState { paired: credstore::load(origin).is_some(), ..Default::default() }));
+        let state: Shared = Arc::new(Mutex::new(LinkState {
+            paired: credstore::load(origin).is_some(),
+            policy,
+            auto_pending: auto && !held,
+            ..Default::default()
+        }));
         let wake = Arc::new(Notify::new());
-        let supervisor = tauri::async_runtime::spawn(supervise(origin.to_owned(), state.clone(), wake.clone()));
-        Ok(Self { origin: origin.to_owned(), state, wake, supervisor, enrollment: tokio::sync::Mutex::new(None) })
+        let (hold, held_rx) = watch::channel(held);
+        let supervisor = tauri::async_runtime::spawn(supervise(origin.to_owned(), state.clone(), wake.clone(), held_rx));
+        Ok(Self { origin: origin.to_owned(), state, wake, hold, supervisor, enrollment: tokio::sync::Mutex::new(None) })
+    }
+
+    /// Drops the link at once, ending any stream, and keeps it down until released. Releasing reconnects.
+    pub fn hold(&self, on: bool) {
+        if on {
+            set(&self.state, |s| {
+                s.auto_pending = false;
+                s.set_running(false);
+                s.clear_stream();
+                s.code = None;
+                s.code_until = None;
+            });
+        }
+        if self.hold.send_replace(on) != on {
+            set(&self.state, |s| s.record(if on { "disconnected on this computer" } else { "reconnect requested" }));
+        }
+        if !on {
+            self.wake.notify_one();
+        }
+    }
+
+    pub fn held(&self) -> bool {
+        *self.hold.borrow()
+    }
+
+    /// A running engine cannot safely change its input or audio privileges in place.
+    pub fn set_policy(&self, policy: Policy) {
+        let mut s = self.state.lock().unwrap();
+        let old = s.policy.allow;
+        let next = policy.allow;
+        let reduced = (old.input && !next.input) || (old.elevated && !next.elevated) ||
+            (old.displays && !next.displays) || (old.audio && !next.audio);
+        s.policy = policy;
+        if reduced && s.running {
+            s.set_running(false);
+            s.clear_stream();
+            if let Some(tx) = &s.control { let _ = tx.send(Control::Enabled(false)); }
+        }
     }
 
     pub fn state(&self) -> LinkState {
@@ -199,6 +271,12 @@ impl Bridge {
     pub fn enable(&self, enabled: bool) -> Result<(), String> {
         let mut s = self.state.lock().unwrap();
         if enabled {
+            if crate::settings::locked() {
+                return Err("The emergency lock is on. Unlock it on this computer first.".into());
+            }
+            if *self.hold.borrow() {
+                return Err("Reconnect to the dashboard first.".into());
+            }
             if !s.connected || s.removing {
                 return Err("Wait for the dashboard to confirm pairing before starting.".into());
             }
@@ -210,6 +288,7 @@ impl Bridge {
             }
         }
         s.record(if enabled { "engine enabled" } else { "engine disabled" });
+        s.auto_pending = false;
         s.set_running(enabled);
         if !enabled { s.clear_stream(); }
         Ok(())
@@ -264,6 +343,10 @@ impl Bridge {
             task.abort();
             let _ = task.await;
         }
+        // The window holds the bridge while the emergency lock is on, so this covers the lock too.
+        if *self.hold.borrow() {
+            return Err("Reconnect to the dashboard before pairing.".into());
+        }
         if credstore::load(&self.origin).is_some() {
             return Err("This computer is already paired. Remove it in the dashboard to pair again.".into());
         }
@@ -298,9 +381,15 @@ impl Bridge {
         let code = code.to_owned();
         set(&self.state, |s| { s.code = Some(code.clone()); s.code_until = Some(Instant::now() + Duration::from_secs(seconds)); });
         let (origin, state, wake) = (self.origin.clone(), self.state.clone(), self.wake.clone());
+        let mut held = self.hold.subscribe();
         let task = tauri::async_runtime::spawn(async move {
-            let outcome = timeout(Duration::from_secs(seconds), await_enrollment(&mut socket, &origin))
-                .await.unwrap_or_else(|_| Err("The code expired. Select Pair for a new one.".into()));
+            // Disconnect or the emergency lock abandons a pairing still waiting for its code: nothing is saved.
+            let outcome = tokio::select! {
+                biased;
+                _ = held.wait_for(|on| *on) => Err("Pairing was cancelled on this computer.".to_string()),
+                done = timeout(Duration::from_secs(seconds), await_enrollment(&mut socket, &origin)) =>
+                    done.unwrap_or_else(|_| Err("The code expired. Select Pair for a new one.".into())),
+            };
             set(&state, |s| {
                 s.code = None;
                 s.code_until = None;
@@ -337,6 +426,9 @@ where
                 if !credential.valid() {
                     return Err("The dashboard sent an invalid credential. Select Pair to try again.".into());
                 }
+                if crate::settings::locked() {
+                    return Err("Remote access is locked on this computer. Unlock it, then pair again.".into());
+                }
                 return credstore::save(origin, &credential);
             }
             Ok(Some(Ok(Message::Ping(_)))) => {
@@ -355,12 +447,28 @@ enum Ended {
     Revoked(Option<oneshot::Sender<()>>),
     Replaced,
     Dropped(&'static str),
+    /// This computer dropped the link: Disconnect or the emergency lock.
+    Held,
 }
 
 /// Keeps the host connected while Remote runs: reconnects with backoff, forgets a revoked credential.
-async fn supervise(origin: String, state: Shared, wake: Arc<Notify>) {
+async fn supervise(origin: String, state: Shared, wake: Arc<Notify>, mut hold: watch::Receiver<bool>) {
     let mut backoff = 1u64;
     loop {
+        // Held (Disconnect or the lock): no connection at all until released. The lock is checked too, so a
+        // bridge never connects while it is on, whatever its own flag says.
+        if *hold.borrow() || crate::settings::locked() {
+            set(&state, |s| { s.connected = false; s.control = None; s.removing = false; s.clear_stream(); s.set_running(false); });
+            if *hold.borrow() {
+                if hold.wait_for(|h| !*h).await.is_err() { return; }
+            } else {
+                tokio::select! {
+                    _ = sleep(Duration::from_secs(1)) => {}
+                    _ = wake.notified() => {}
+                }
+            }
+            continue;
+        }
         let Some(credential) = credstore::load(&origin) else {
             set(&state, |s| { s.paired = false; s.connected = false; s.control = None; s.removing = false; s.clear_stream(); });
             wake.notified().await;
@@ -368,7 +476,7 @@ async fn supervise(origin: String, state: Shared, wake: Arc<Notify>) {
         };
         set(&state, |s| s.paired = true);
         let started = Instant::now();
-        let ended = session(&origin, &credential, &state).await;
+        let ended = session(&origin, &credential, &state, &mut hold).await;
         set(&state, |s| { s.connected = false; s.control = None; s.removing = false; s.clear_stream(); });
         match ended {
             Ended::Revoked(ack) => {
@@ -383,6 +491,10 @@ async fn supervise(origin: String, state: Shared, wake: Arc<Notify>) {
                     set(&state, |s| s.problem = Some("Removed from the dashboard. Could not clear the saved credential. Retrying...".into()));
                     sleep(Duration::from_secs(10)).await;
                 }
+            }
+            Ended::Held => {
+                backoff = 1;
+                set(&state, |s| s.problem = None);
             }
             Ended::Replaced => {
                 set(&state, |s| s.problem = Some("Another Remote app connected as this computer. Reopen Remote to take over.".into()));
@@ -404,25 +516,105 @@ async fn supervise(origin: String, state: Shared, wake: Arc<Notify>) {
 }
 
 /// `uptime` is the computer's. The engine's is sent only while it runs; `os` only when Windows names itself.
+/// Without Share system details, only what the dashboard needs to work is sent: capture on or off, the computer's
+/// uptime (the protocol requires it), the displays to choose from and this app's version for update checks.
 fn health(enabled: bool, state: &Shared) -> Message {
-    let mut report = json!(crate::platform::stats());
+    let policy = state.lock().unwrap().policy;
+    let share = policy.share_health;
+    let stats = crate::platform::stats();
+    let mut report = if share { json!(stats) } else { json!({ "uptime": stats.uptime }) };
     report["op"] = json!("health");
     report["enabled"] = json!(enabled);
-    report["appUptime"] = json!(crate::platform::app_uptime());
+    report["localAllow"] = json!({ "input": policy.allow.input, "elevated": policy.allow.elevated,
+        "displays": policy.allow.displays, "audio": policy.allow.audio });
     report["version"] = json!(env!("CARGO_PKG_VERSION"));
-    if let Some(seconds) = enabled.then(|| state.lock().unwrap().engine_seconds()).flatten() {
-        report["engineUptime"] = json!(seconds);
+    if share {
+        report["appUptime"] = json!(crate::platform::app_uptime());
+        #[cfg(windows)]
+        { report["hardware"] = crate::platform::hardware().clone(); }
+        if let Some(seconds) = enabled.then(|| state.lock().unwrap().engine_seconds()).flatten() {
+            report["engineUptime"] = json!(seconds);
+        }
+        if let Some(os) = crate::platform::os_name() {
+            report["os"] = json!(os);
+        }
     }
-    if let Some(os) = crate::platform::os_name() {
-        report["os"] = json!(os);
+    // What this computer encodes, for the dashboard's automatic codec. Not private, and needed to stream well.
+    if let Some(codecs) = encoder_codecs() {
+        report["codecs"] = codecs.clone();
     }
+    // Power actions this computer allows now (power.rs). Empty unless opted in here and outside the lock.
+    report["power"] = json!(crate::power::advertised());
     let mut monitors = crate::platform::monitors();
     monitors.truncate(64); // dashboard protocol limit
     report["monitors"] = json!(monitors);
     Message::text(report.to_string())
 }
 
-async fn session(origin: &str, credential: &DeviceCredential, state: &Shared) -> Ended {
+/// The engine's own report of what it can encode (`remote-engine probe`), asked once per run in the background. The
+/// probe asks the encoder APIs and captures nothing. None until it answers, and for good when it cannot.
+fn encoder_codecs() -> Option<&'static Value> {
+    static CODECS: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let Ok(path) = engine_path() else { return };
+        std::thread::spawn(move || {
+            if let Some(codecs) = probe_codecs(&path) {
+                let _ = CODECS.set(codecs);
+            }
+        });
+    });
+    CODECS.get()
+}
+
+fn probe_codecs(path: &Path) -> Option<Value> {
+    let mut cmd = std::process::Command::new(path);
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x08000000);
+    let mut child = cmd
+        .arg("probe")
+        .env_remove("REMOTE_UPDATE_TOKEN")
+        .env_remove("GITHUB_TOKEN")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let status = loop {
+        if let Some(status) = child.try_wait().ok()? {
+            break status;
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    // A failed probe may have printed a partial or default report: trust none of it.
+    if !status.success() {
+        return None;
+    }
+    let mut out = String::new();
+    std::io::Read::read_to_string(&mut std::io::Read::take(child.stdout.take()?, 4096), &mut out).ok()?;
+    codec_report(out.trim())
+}
+
+/// Only the fields and codec names the dashboard reads, so nothing else the engine prints can reach it.
+fn codec_report(raw: &str) -> Option<Value> {
+    let report: Value = serde_json::from_str(raw).ok()?;
+    let list = |key: &str| -> Option<Vec<&str>> {
+        let items = report.get(key)?.as_array()?;
+        let names: Vec<&str> = items.iter().filter_map(Value::as_str).filter(|c| matches!(*c, "av1" | "hevc" | "h264")).collect();
+        (names.len() == items.len() && items.len() <= 3).then_some(names)
+    };
+    let codecs = list("codecs")?;
+    let yuv444 = list("yuv444")?;
+    Some(json!({ "codecs": codecs, "hardware": report.get("hardware")?.as_bool()?, "yuv444": yuv444, "hdr": report.get("hdr")?.as_bool()? }))
+}
+
+async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, hold: &mut watch::Receiver<bool>) -> Ended {
     let Ok(url) = endpoint(origin, "/api/host") else { return Ended::Dropped("Invalid dashboard address.") };
     let Ok(mut request) = url.as_str().into_client_request() else { return Ended::Dropped("Invalid dashboard address.") };
     let (Ok(auth), Ok(id)) = (format!("Bearer {}", credential.credential).parse(), credential.device_id.parse()) else {
@@ -445,13 +637,34 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared) ->
     let mut removal = None;
     let mut heartbeat = tokio::time::interval(Duration::from_secs(5));
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut pending_power: Option<crate::power::Scheduled> = None;
     // Outbound frames and health reports must never reset the inbound watchdog.
     let mut deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let mut process: Option<Engine> = None;
-    let (out, mut frames) = mpsc::channel::<(String, Option<Vec<u8>>)>(4);
+    // What the active stream may do. Set at each start, before the engine launches.
+    let mut allowed = Permissions::NONE;
+    // The access the dashboard sent with the start, to read a later permissions change the same way.
+    let mut granted_access = String::new();
+    let (out, mut frames) = mpsc::channel::<(Arc<str>, Option<Vec<u8>>)>(4);
+    // Clipboard and file transfer for the active stream (transfer.rs). It checks the dashboard's permissions, this
+    // computer's own switches and the lock on every message, and ends with the stream.
+    let mut transfers = crate::transfer::Transfers::new(crate::settings::locked);
     loop {
+        // Whatever ended the stream (stop, removal, hold, a failed engine) ends its transfer and removes partial files.
+        transfers.sync(process.as_ref().map(|p| p.id.as_str()));
         let reply = tokio::select! {
             _ = tokio::time::sleep_until(deadline) => return Ended::Dropped("Dashboard timed out. Reconnecting..."),
+            // The guard from wait_for is released inside the block, so releasing a hold never waits on this task.
+            true = async { hold.wait_for(|h| *h).await.is_ok() } => {
+                // Capture ends first: dropping the engine closes its input at once. Then the dashboard hears it.
+                if let Some(p) = process.take() {
+                    let ended = Message::text(format!("ended {}", p.id));
+                    drop(p);
+                    let _ = timeout(Duration::from_secs(1), socket.send(ended)).await;
+                }
+                let _ = timeout(Duration::from_secs(1), socket.close(None)).await;
+                return Ended::Held;
+            }
             Some(command) = commands.recv() => {
                 match command {
                     Control::Enabled(on) => {
@@ -476,8 +689,25 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared) ->
                 }
             }
             _ = heartbeat.tick(), if validated && removal.is_none() => health(enabled, state),
+            _ = async { tokio::time::sleep_until(pending_power.as_ref().unwrap().ready).await },
+                if pending_power.is_some() && removal.is_none() => {
+                let request = pending_power.take().unwrap();
+                let state = state.clone();
+                let hold = hold.clone();
+                tokio::task::spawn_blocking(move || {
+                    let held = *hold.borrow();
+                    if request.run(held).is_err() {
+                        set(&state, |s| s.record("power request canceled or failed"));
+                    }
+                });
+                continue;
+            }
+            frame = transfers.next(), if validated && removal.is_none() && process.is_some() => match frame {
+                crate::transfer::Out::Text(text) => Message::text(text),
+                crate::transfer::Out::Binary(bytes) => Message::binary(bytes),
+            },
             Some((id, frame)) = frames.recv() => {
-                if process.as_ref().is_none_or(|p| p.id != id) { continue; }
+                if process.as_ref().is_none_or(|p| p.id != id.as_ref()) { continue; }
                 if let Some(bytes) = frame { Message::binary(bytes) }
                 else { process = None; set(state, LinkState::clear_stream); Message::text(format!("ended {id}")) }
             }
@@ -510,19 +740,29 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared) ->
                                     s.connected = true;
                                     s.problem = None;
                                     s.control = Some(tx.clone());
-                                    enabled = s.running;
+                                    // Start automatically: once per launch, only for a paired computer the
+                                    // dashboard has just confirmed, and never under the lock.
+                                    if std::mem::take(&mut s.auto_pending) && !crate::settings::locked() && engine_path().is_ok() {
+                                        s.record("engine started automatically");
+                                        s.set_running(true);
+                                    }
+                                    enabled = s.running && !crate::settings::locked();
                                 });
                                 heartbeat.reset();
                                 health(enabled, state)
                             }
                             Some("start") => {
-                                if !validated || !enabled || removal.is_some() || process.is_some() || !state.lock().unwrap().running {
+                                let (running, local) = { let s = state.lock().unwrap(); (s.running, s.policy.allow) };
+                                if !validated || !enabled || removal.is_some() || process.is_some() || !running || crate::settings::locked() {
                                     Message::text(format!("ended {id}"))
                                 } else {
-                                    let access = data["access"].as_str().unwrap_or_default();
-                                    let options = data["options"].as_str().unwrap_or_default();
-                                    if let Ok(engine) = engine_path() {
-                                        process = Engine::launch(&engine, id, access, options, out.clone()).await;
+                                    // The dashboard's grant, narrowed by this computer. Anything it can't read counts as refused.
+                                    granted_access = data["access"].as_str().unwrap_or_default().to_owned();
+                                    allowed = Permissions::granted(&granted_access, &data["permissions"]).and(local);
+                                    let access = allowed.engine_access();
+                                    let options = allowed.engine_options(data["options"].as_str().unwrap_or_default());
+                                    if let (Ok(engine), Some(options)) = (engine_path(), options) {
+                                        process = Engine::launch(&engine, id, access, &options, out.clone()).await;
                                     }
                                     // Always shown here, whatever the dashboard asks: the person at this computer must know.
                                     set(state, |s| {
@@ -530,9 +770,14 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared) ->
                                             s.streaming = true;
                                             s.viewer = data["viewer"].as_str().map(str::to_owned);
                                             s.access = Some(access.to_owned());
+                                            s.permissions = Some(allowed);
                                         }
                                     });
-                                    if process.is_some() { continue; }
+                                    if process.is_some() {
+                                        // What the stream may do after this computer's limits, not the dashboard's raw grant.
+                                        transfers.begin(id, &json!({ "clipboard": allowed.clipboard, "files": allowed.files }));
+                                        continue;
+                                    }
                                     Message::text(format!("ended {id}"))
                                 }
                             }
@@ -546,6 +791,9 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared) ->
                             Some("input") => {
                                 if let Some(p) = process.as_mut().filter(|p| p.id == id) {
                                     let Some(line) = data["line"].as_str() else { continue; };
+                                    // Input this stream may not send is dropped here, before the engine sees it.
+                                    // Nothing queued behind an emergency lock or Disconnect reaches the engine.
+                                    if !allowed.allows_line(line) || *hold.borrow() || crate::settings::locked() { continue; }
                                     if line.len() > 64 || line.contains(['\n', '\r']) || !matches!(timeout(Duration::from_secs(1), p.input.write_all(format!("{line}\n").as_bytes())).await, Ok(Ok(()))) {
                                         process = None;
                                         set(state, LinkState::clear_stream);
@@ -553,8 +801,41 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared) ->
                                     } else { continue; }
                                 } else { continue; }
                             }
+                            Some("permissions") => {
+                                // A live change to this stream's permissions, applied at once: a transfer it no longer
+                                // allows stops before the next message is read.
+                                // It can only narrow what the stream started with, and is read against this computer's limits now.
+                                if process.as_ref().is_some_and(|p| p.id == id) {
+                                    let local = state.lock().unwrap().policy.allow;
+                                    allowed = allowed.intersect(Permissions::granted(&granted_access, &data["permissions"]).and(local));
+                                    set(state, |s| if s.streaming { s.permissions = Some(allowed); });
+                                    transfers.permissions(id, &json!({ "clipboard": allowed.clipboard, "files": allowed.files }));
+                                }
+                                continue;
+                            }
+                            Some("transfer") => {
+                                if validated && removal.is_none() { transfers.on_text(id, &data["msg"]); }
+                                continue;
+                            }
+                            Some("power") => {
+                                // One of three fixed actions, checked by power.rs against the opt-in, the lock and replay.
+                                // Schedule only after sending the answer. This connection owns the grace period.
+                                let (answer, action) = crate::power::handle(&data, validated && removal.is_none() && !*hold.borrow(), pending_power.is_some());
+                                if !matches!(timeout(Duration::from_secs(5), socket.send(Message::text(answer))).await, Ok(Ok(()))) {
+                                    return Ended::Dropped("Lost the connection to the dashboard. Reconnecting…");
+                                }
+                                if let Some(action) = action {
+                                    set(state, |s| s.record(action.event()));
+                                    pending_power = Some(crate::power::Scheduled::new(action, &data));
+                                }
+                                continue;
+                            }
                             _ => continue,
                         }
+                    }
+                    Message::Binary(frame) => {
+                        if validated && removal.is_none() { transfers.on_binary(&frame); }
+                        continue;
                     }
                     _ => continue,
                 }
@@ -591,7 +872,7 @@ impl Engine {
         id: &str,
         access: &str,
         options: &str,
-        out: mpsc::Sender<(String, Option<Vec<u8>>)>,
+        out: mpsc::Sender<(Arc<str>, Option<Vec<u8>>)>,
     ) -> Option<Self> {
         if !matches!(access, "full" | "user" | "view")
             || id.len() != 32
@@ -623,14 +904,14 @@ impl Engine {
             .write_all(format!("{options}\n").as_bytes())
             .await
             .ok()?;
-        let stream = id.to_owned();
+        let stream: Arc<str> = Arc::from(id);
         tokio::spawn(async move {
             while let Ok(n) = stdout.read_u32().await {
                 if !(2..=16_777_217).contains(&n) {
                     break;
                 }
-                let mut packet = prefix.clone();
-                packet.resize(16 + n as usize, 0);
+                let mut packet = vec![0; 16 + n as usize];
+                packet[..16].copy_from_slice(&prefix);
                 if stdout.read_exact(&mut packet[16..]).await.is_err()
                     || out.send((stream.clone(), Some(packet))).await.is_err()
                 {
@@ -681,7 +962,7 @@ mod tests {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             format!("http://{}", listener.local_addr().unwrap())
         };
-        let bridge = Bridge::start(&origin).unwrap();
+        let bridge = Bridge::start(&origin, Policy::default(), false, false).unwrap();
         set(&bridge.state, |s| { s.paired = true; s.set_running(true); });
         assert!(bridge.unpair().await.is_err(), "the online path still needs the dashboard");
         bridge.forget().unwrap();
@@ -697,7 +978,7 @@ mod tests {
         timeout(Duration::from_secs(8), async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let origin = format!("http://{}", listener.local_addr().unwrap());
-            let bridge = Bridge::start(&origin).unwrap();
+            let bridge = Bridge::start(&origin, Policy::default(), false, false).unwrap();
             assert!(bridge.enable(true).is_err());
             assert!(bridge.unpair().await.is_err());
             let listener = &listener;
@@ -743,7 +1024,8 @@ mod tests {
                         device_id: "a".repeat(32),
                         credential: "b".repeat(43),
                     };
-                    session(&origin, &credential, &Shared::default()).await
+                    let (_hold, mut held) = watch::channel(false);
+                    session(&origin, &credential, &Shared::default(), &mut held).await
                 });
                 let (stream, _) = listener.accept().await.unwrap();
                 let mut server = tokio_tungstenite::accept_async(stream).await.unwrap();
@@ -752,10 +1034,13 @@ mod tests {
                     .await
                     .unwrap();
                 let report = server.next().await.unwrap().unwrap();
-                assert_eq!(
-                    serde_json::from_str::<Value>(report.to_text().unwrap()).unwrap()["enabled"],
-                    false
-                );
+                let report: Value = serde_json::from_str(report.to_text().unwrap()).unwrap();
+                assert_eq!(report["enabled"], false);
+                // Without Share system details: only what the dashboard needs.
+                assert!(report["uptime"].is_u64() && report["monitors"].is_array() && report["version"].is_string());
+                for private in ["cpu", "memory", "appUptime", "engineUptime", "os", "hardware"] {
+                    assert!(report.get(private).is_none(), "{private} was shared");
+                }
                 server
                     .close(Some(CloseFrame {
                         code: close.into(),
@@ -775,19 +1060,35 @@ mod tests {
         }
     }
 
+    #[test]
+    fn codec_report_keeps_only_known_fields() {
+        let full = r#"{"codecs":["av1","hevc","h264"],"hardware":true,"yuv444":["hevc","h264"],"hdr":true,"gpu":"x"}"#;
+        assert_eq!(
+            codec_report(full).unwrap(),
+            json!({ "codecs": ["av1", "hevc", "h264"], "hardware": true, "yuv444": ["hevc", "h264"], "hdr": true })
+        );
+        assert_eq!(codec_report(r#"{"codecs":[],"hardware":false,"yuv444":[],"hdr":false}"#).unwrap()["codecs"], json!([]));
+        for bad in ["", "null", r#"{"codecs":["vp9"],"hardware":true,"yuv444":[],"hdr":false}"#,
+            r#"{"codecs":["h264"],"hardware":"yes","yuv444":[],"hdr":false}"#, r#"{"codecs":["h264"],"hardware":true}"#] {
+            assert!(codec_report(bad).is_none(), "{bad}");
+        }
+    }
+
     #[tokio::test]
     async fn control_survives_stop_and_requires_removal_ack() {
         timeout(Duration::from_secs(15), async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let origin = format!("http://{}", listener.local_addr().unwrap());
             let state = Shared::default();
+            state.lock().unwrap().policy = Policy { allow: Permissions::ALL, share_health: true };
             let shared = state.clone();
             let task = tokio::spawn(async move {
                 let credential = DeviceCredential {
                     device_id: "a".repeat(32),
                     credential: "b".repeat(43),
                 };
-                session(&origin, &credential, &shared).await
+                let (_hold, mut held) = watch::channel(false);
+                session(&origin, &credential, &shared, &mut held).await
             });
             let (stream, _) = listener.accept().await.unwrap();
             let mut server =
@@ -858,5 +1159,56 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn holding_drops_the_link_at_once_and_keeps_it_down() {
+        timeout(Duration::from_secs(10), async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let state = Shared::default();
+            let shared = state.clone();
+            let (hold, mut held) = watch::channel(false);
+            let task = tokio::spawn(async move {
+                let credential = DeviceCredential { device_id: "a".repeat(32), credential: "b".repeat(43) };
+                session(&origin, &credential, &shared, &mut held).await
+            });
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut server = tokio_tungstenite::accept_async(stream).await.unwrap();
+            server.send(Message::text(r#"{"op":"paired"}"#)).await.unwrap();
+            server.next().await.unwrap().unwrap();
+            assert!(state.lock().unwrap().connected);
+            let started = Instant::now();
+            hold.send_replace(true);
+            assert!(matches!(task.await.unwrap(), Ended::Held));
+            assert!(started.elapsed() < Duration::from_secs(2), "dropped at once");
+            // The dashboard sees the connection end.
+            loop {
+                match server.next().await {
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                    Some(Ok(_)) => continue,
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_held_bridge_never_connects_or_pairs() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let bridge = Bridge::start(&origin, Policy::default(), true, true).unwrap();
+        assert!(bridge.held());
+        assert!(!bridge.state.lock().unwrap().auto_pending, "a held start never arms Start automatically");
+        assert!(bridge.pair("Test", "desktop").await.is_err());
+        assert!(bridge.enable(true).is_err());
+        assert!(timeout(Duration::from_millis(1500), listener.accept()).await.is_err(), "no connection while held");
+        bridge.hold(false);
+        assert!(!bridge.held());
+        bridge.hold(true);
+        bridge.enable(false).unwrap();
+        let events: Vec<_> = bridge.state().events.iter().map(|e| e.1).collect();
+        assert!(events.contains(&"disconnected on this computer") && events.contains(&"reconnect requested"));
     }
 }

@@ -5,6 +5,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { CSPProvider } from "@cloudflare/kumo/primitives/csp-provider";
 import { Badge } from "@cloudflare/kumo/components/badge";
+import { Banner } from "@cloudflare/kumo/components/banner";
 import { Button } from "@cloudflare/kumo/components/button";
 import { Dialog } from "@cloudflare/kumo/components/dialog";
 import { Input } from "@cloudflare/kumo/components/input";
@@ -24,6 +25,11 @@ import {
   CopyIcon,
   FileArrowDownIcon,
   LinkBreakIcon,
+  LockIcon,
+  LockOpenIcon,
+  PlugsIcon,
+  PlugsConnectedIcon,
+  SignOutIcon,
   CloudIcon,
   CpuIcon,
   DesktopIcon,
@@ -47,6 +53,12 @@ import { parseNotes, type Inline, type Release, type ReleaseCheck } from "@remot
 /** What the Rust side reports. */
 type DeviceType = "desktop" | "laptop" | "server" | "mini-pc" | "monitor" | "tv" | "console" | "tablet" | "phone" | "vm";
 type Device = { name: string; type: DeviceType; synced: boolean };
+/** What a viewer may do. The dashboard grants it per stream; this computer's allow list narrows it. */
+type Permissions = { input: boolean; elevated: boolean; displays: boolean; clipboard: boolean; files: boolean; audio: boolean };
+/** This computer's own choices (src/settings.rs). */
+type Settings = { autoEngine: boolean; keepInTray: boolean; notifyViewers: boolean; shareHealth: boolean; allow: Permissions };
+const powerActions = [["restart", "Allow restart"], ["sleep", "Allow sleep"], ["shutdown", "Allow shut down"]] as const;
+type PowerAction = (typeof powerActions)[number][0];
 type Status = {
   device: Device;
   systemName: string;
@@ -66,8 +78,18 @@ type Status = {
   /** Who is streaming, and what they may do. */
   viewer?: string;
   access?: string;
-  /** Whether Remote starts with Windows. */
+  /** What the active viewer may do, after this computer's limits. */
+  permissions?: Permissions | null;
+  /** Whether Remote starts with Windows, and whether it then starts in the notification area. */
   startup: boolean;
+  startupMinimized: boolean;
+  /** The emergency lock, kept after a restart until unlocked here. */
+  locked: boolean;
+  /** The dashboard link is down on purpose: Disconnect or the lock. */
+  held: boolean;
+  settings: Settings;
+  settingsProblem: string | null;
+  powerSettings: { editable: boolean; allowed: PowerAction[]; supported: PowerAction[] };
   engineVersion?: string;
   code: string | null;
   codeExpiresIn: number | null;
@@ -167,7 +189,7 @@ function WindowButton({ label, icon, danger, onClick }: { label: string; icon: R
 }
 
 /** The window has no system title bar, so the header drags the window and holds its controls. */
-function TitleBar({ paired }: { paired: boolean }) {
+function TitleBar({ paired, keepInTray }: { paired: boolean; keepInTray: boolean }) {
   const [maximized, setMaximized] = useState(false);
   useEffect(() => {
     const sync = () => void appWindow.isMaximized().then(setMaximized);
@@ -193,19 +215,28 @@ function TitleBar({ paired }: { paired: boolean }) {
           icon={maximized ? <RestoreGlyph /> : <MaximizeGlyph />}
           onClick={() => void appWindow.toggleMaximize()}
         />
-        <WindowButton label="Close" danger icon={<CloseGlyph />} onClick={() => void appWindow.close()} />
+        {/* Close hides to the notification area when Keep running is on, and says so. Quit is in the tray menu and This computer. */}
+        <Tooltip
+          content={keepInTray ? "Close to the notification area" : "Quit Remote"}
+          render={
+            <span className="inline-flex">
+              <WindowButton label={keepInTray ? "Close to the notification area" : "Quit Remote"} danger icon={<CloseGlyph />} onClick={() => void appWindow.close()} />
+            </span>
+          }
+        />
       </div>
     </header>
   );
 }
 
-function Section({ title, children }: { title: string; children: ReactNode }) {
+function Section({ title, children, action }: { title: string; children: ReactNode; action?: ReactNode }) {
   return (
     <section className="grid gap-3">
-      <div className="flex min-h-9 items-center">
+      <div className="flex min-h-9 items-center justify-between gap-2">
         <Text as="h2" variant="heading">
           {title}
         </Text>
+        {action}
       </div>
       {/* Rows added to or removed from it animate (packages/ui/list-motion.ts). */}
       <LayerCard data-motion-list="" className="p-0">
@@ -274,6 +305,7 @@ function DashboardDialog({ open, saved, onOpenChange, onSaved }: { open: boolean
   const [text, setText] = useState("");
   const [error, setError] = useState("");
   const [origin, setOrigin] = useState<string | null>(null);
+  const setupFile = useRef<HTMLInputElement>(null);
   const [saving, setSaving] = useState(false);
   useEffect(() => {
     if (!open) return;
@@ -322,7 +354,7 @@ function DashboardDialog({ open, saved, onOpenChange, onSaved }: { open: boolean
           <>
             <div className="grid gap-1.5">
               <Dialog.Title className="text-lg font-semibold">Dashboard</Dialog.Title>
-              <Dialog.Description className="text-base text-kumo-subtle">Copy the setup string from Add device in your dashboard and paste it here.</Dialog.Description>
+              <Dialog.Description className="text-base text-kumo-subtle">In Add device, download the setup file or copy the setup string. Confirm the dashboard address before pairing.</Dialog.Description>
             </div>
             <form
               id="dashboard"
@@ -337,6 +369,21 @@ function DashboardDialog({ open, saved, onOpenChange, onSaved }: { open: boolean
                 }
               }}
             >
+              <input hidden type="file" ref={setupFile} accept=".remote-setup" onChange={async e => {
+                const picker = e.currentTarget;
+                const file = picker.files?.[0];
+                picker.value = "";
+                if (!file) return;
+                if (file.size > 2048) return setError("Choose a Remote dashboard setup file smaller than 2 KB.");
+                try {
+                  const parsed = parseSetup(await file.text());
+                  if (!picker.isConnected) return;
+                  if ("error" in parsed) return setError(parsed.error);
+                  setError("");
+                  setOrigin(parsed.origin);
+                } catch { setError("Remote could not read this setup file."); }
+              }} />
+              <Button type="button" onClick={() => setupFile.current?.click()}>Open setup file</Button>
               <Input
                 label={req("Setup string")}
                 placeholder={`${SETUP_PREFIX}https://remote.example.com`}
@@ -816,6 +863,175 @@ function LoadMeter({ label, value }: { label: string; value?: number }) {
   );
 }
 
+/** A setting with its explanation and a switch at the end of the row. */
+function SettingRow({ id, label, description, checked, disabled, onChange }: { id: string; label: string; description: string; checked: boolean; disabled?: boolean; onChange: (on: boolean) => void }) {
+  return (
+    <Row>
+      <span className="grid min-w-0 flex-1 gap-0.5">
+        <span id={`${id}-label`} className="text-base text-kumo-default">
+          {label}
+        </span>
+        <span id={`${id}-description`} className="text-sm text-kumo-subtle">
+          {description}
+        </span>
+      </span>
+      <Switch aria-labelledby={`${id}-label`} aria-describedby={`${id}-description`} checked={checked} disabled={disabled} onCheckedChange={onChange} />
+    </Row>
+  );
+}
+
+/** A labelled action with its explanation. */
+function ActionRow({ label, description, children }: { label: string; description: string; children: ReactNode }) {
+  return (
+    <Row>
+      <span className="grid min-w-0 flex-1 gap-0.5">
+        <span className="text-base text-kumo-default">{label}</span>
+        <span className="text-sm text-kumo-subtle">{description}</span>
+      </span>
+      {children}
+    </Row>
+  );
+}
+
+/** The active viewer's permissions in words, most important first. */
+function permissionLabels(p: Permissions) {
+  return [
+    p.input ? (p.elevated ? "Keyboard and mouse, administrator" : "Keyboard and mouse") : "Watch only",
+    p.displays && "Displays",
+    p.audio && "Sound",
+    p.clipboard && "Clipboard",
+    p.files && "Files",
+  ].filter((x): x is string => !!x);
+}
+
+/** Unlocking reopens this computer to the dashboard, so it asks first. */
+/** What src/settings.rs `Settings::default()` holds for the Privacy switches. Keep in step with it. */
+const privacyDefaults: Pick<Settings, "shareHealth" | "allow"> = {
+  shareHealth: true,
+  allow: { input: true, elevated: true, displays: true, clipboard: true, files: true, audio: true },
+};
+
+function ResetPrivacyDialog({ open, onOpenChange, onConfirm }: { open: boolean; onOpenChange: (open: boolean) => void; onConfirm: () => void }) {
+  return (
+    <Dialog.Root open={open} onOpenChange={onOpenChange}>
+      <Dialog size="base" className="grid gap-6 p-8">
+        <div className="grid gap-1.5">
+          <Dialog.Title className="text-lg font-semibold">Reset privacy settings?</Dialog.Title>
+          <Dialog.Description className="text-base text-kumo-subtle">
+            Keyboard and mouse, administrator windows, displays, sound and system details go back to their defaults, which allow all of them. Pairing and sign-in are not changed.
+          </Dialog.Description>
+        </div>
+        <div className="flex justify-end gap-2">
+          <Button onClick={() => onOpenChange(false)}>Cancel</Button>
+          <Button variant="primary" onClick={() => { onConfirm(); onOpenChange(false); }}>
+            Reset
+          </Button>
+        </div>
+      </Dialog>
+    </Dialog.Root>
+  );
+}
+
+function UnlockDialog({ open, onOpenChange, busy, onConfirm }: { open: boolean; onOpenChange: (open: boolean) => void; busy: boolean; onConfirm: () => void }) {
+  return (
+    <Dialog.Root open={open} onOpenChange={onOpenChange}>
+      <Dialog size="base" className="grid gap-6 p-8">
+        <div className="grid gap-1.5">
+          <Dialog.Title className="text-lg font-semibold">Unlock remote access?</Dialog.Title>
+          <Dialog.Description className="text-base text-kumo-subtle">
+            Remote reconnects to the dashboard. Viewers can connect again once you select Start.
+          </Dialog.Description>
+        </div>
+        <div className="flex justify-end gap-2">
+          <Button onClick={() => onOpenChange(false)}>Cancel</Button>
+          <Button variant="primary" icon={<LockOpenIcon />} loading={busy} onClick={onConfirm}>
+            Unlock
+          </Button>
+        </div>
+      </Dialog>
+    </Dialog.Root>
+  );
+}
+
+/** Clipboard and file transfer switches (src/transfer.rs). All off until the person at this computer turns one on. */
+type TransferPolicy = { clipboardIn: boolean; clipboardOut: boolean; filesIn: boolean; filesOut: boolean };
+type TransferStatus = {
+  policy: TransferPolicy;
+  inbox: string;
+  effective: TransferPolicy;
+  active: { name: string; size: number; bytes: number; incoming: boolean; waiting: boolean } | null;
+  recent: [number, string][];
+};
+const sizeText = (bytes: number) => (bytes < 1024 * 1024 ? `${Math.max(1, Math.round(bytes / 1024))} KB` : `${(bytes / 1024 / 1024).toFixed(1)} MB`);
+
+function TransferSection({ locked }: { locked: boolean }) {
+  const [transfer, setTransfer] = useState<TransferStatus | null>(null);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    const read = () => void invoke<TransferStatus>("transfer_status").then(setTransfer, () => {});
+    read();
+    const timer = setInterval(read, 1000);
+    return () => clearInterval(timer);
+  }, []);
+  const run = async (command: string, failure: string, args?: Record<string, unknown>) => {
+    setBusy(true);
+    try {
+      setTransfer(await invoke<TransferStatus>(command, args));
+    } catch (e) {
+      fail(failure, e);
+    } finally {
+      setBusy(false);
+    }
+  };
+  const change = (part: Partial<TransferPolicy>) => transfer && void run("set_transfer_policy", "Couldn't save the setting", { policy: { ...transfer.policy, ...part } });
+  const active = transfer?.active;
+  const rows = [
+    ["clipboard-in", "Let viewers replace the clipboard", "A viewer can set the text on this computer's clipboard. It stays out of clipboard history.", "clipboardIn"],
+    ["clipboard-out", "Let viewers read the clipboard", "A viewer can copy the text on this computer's clipboard, unless an app marked it private.", "clipboardOut"],
+    ["files-in", "Let viewers send files here", "Files arrive in the Remote folder inside Downloads, never replace a file, and are never opened.", "filesIn"],
+    ["files-out", "Let me send files to viewers", "You choose each file in a Windows dialog and the viewer accepts it.", "filesOut"],
+  ] as const;
+  return (
+    <Section title="Clipboard and files">
+      <Row>
+        <p className="text-sm text-kumo-subtle">
+          Everything here is off until you turn it on, and it works only while the dashboard allows it for that viewer. Text up to 64 KB and files up to 256 MB. The emergency lock stops all of it.
+          {transfer && ` Received files go to ${transfer.inbox}.`}
+        </p>
+      </Row>
+      {rows.map(([id, label, description, key]) => (
+        <SettingRow key={id} id={id} label={label} description={description} checked={transfer?.policy[key] ?? false} disabled={!transfer || busy} onChange={(on) => change({ [key]: on })} />
+      ))}
+      {transfer?.effective.filesOut && !active && !locked && (
+        <ActionRow label="Send a file" description="Pick one file to offer to the person viewing this computer.">
+          <Button icon={<ArrowCircleUpIcon />} disabled={busy} onClick={() => void run("send_file", "Couldn't send the file")}>
+            Choose a file
+          </Button>
+        </ActionRow>
+      )}
+      {active && (
+        <Row>
+          <div className="grid w-full gap-1.5">
+            <Meter label={`${active.incoming ? "Receiving" : active.waiting ? "Waiting for the viewer to accept" : "Sending"} ${active.name}`} value={active.size ? percent((active.bytes / active.size) * 100) : 0} />
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-sm text-kumo-subtle">{sizeText(active.bytes)} of {sizeText(active.size)}</span>
+              <Button variant="destructive" disabled={busy} onClick={() => void run("cancel_transfer", "Couldn't cancel the transfer")}>
+                Cancel transfer
+              </Button>
+            </div>
+          </div>
+        </Row>
+      )}
+      {transfer?.recent.slice(0, 5).map(([at, text]) => (
+        <Row key={`${at}-${text}`}>
+          <span className="min-w-0 flex-1 text-sm text-kumo-default">{text}</span>
+          <span className="text-sm text-kumo-subtle">{new Date(at * 1000).toLocaleTimeString()}</span>
+        </Row>
+      ))}
+    </Section>
+  );
+}
+
 function App() {
   const [status, setStatus] = useState<Status | null>(null);
   const refresh = () => invoke<Status>("status").then(setStatus, () => {});
@@ -823,7 +1039,9 @@ function App() {
     const timer = setInterval(() => void refresh(), 1000);
     return () => clearInterval(timer);
   }, []);
-  const [busy, setBusy] = useState<"power" | "pair" | "unpair" | "startup" | "export" | null>(null);
+  const [busy, setBusy] = useState<"power" | "pair" | "unpair" | "startup" | "export" | "link" | "lock" | "settings" | "quit" | null>(null);
+  const [unlockOpen, setUnlockOpen] = useState(false);
+  const [resetPrivacyOpen, setResetPrivacyOpen] = useState(false);
   const [editOpen, setEditOpen] = useState(false);
   const [dashboardOpen, setDashboardOpen] = useState(false);
   const [unpairOpen, setUnpairOpen] = useState(false);
@@ -835,6 +1053,61 @@ function App() {
 
   const running = status?.running ?? false;
   const updates = useUpdates(running, status?.engineVersion, setStatus, fail, tell);
+
+  // Said here as well as in Windows notifications, for when the window is open.
+  const streamingBefore = useRef<boolean | null>(null);
+  useEffect(() => {
+    if (!status) return;
+    const was = streamingBefore.current;
+    streamingBefore.current = status.streaming;
+    if (was === null || was === status.streaming) return;
+    if (status.streaming) tell("Someone is viewing this computer", status.viewer ? `${status.viewer} connected.` : undefined);
+    else tell("Viewing ended", "No one is viewing this computer now.");
+  }, [status?.streaming]);
+
+  /** Runs a command that answers with the new status, with the busy state and a failure notice. */
+  const act = async (kind: NonNullable<typeof busy>, command: string, failure: string, args?: Record<string, unknown>, success?: string) => {
+    setBusy(kind);
+    try {
+      setStatus(await atLeast(invoke<Status>(command, args)));
+      if (success) tell(success);
+      return true;
+    } catch (e) {
+      fail(failure, e);
+      await refresh();
+      return false;
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  /** Locking is immediate: no confirmation, no minimum spinner. */
+  const lock = async () => {
+    setBusy("lock");
+    try {
+      setStatus(await invoke<Status>("lock"));
+      tell("Emergency lock is on", "Remote disconnected and won't connect again until you unlock it here.");
+    } catch (e) {
+      // The lock is on for this run even when it couldn't be saved. The status says so.
+      fail("The lock is on, but wasn't saved", e);
+      await refresh();
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const unlock = async () => {
+    if (await act("lock", "unlock", "Couldn't unlock", undefined, "Emergency lock is off")) setUnlockOpen(false);
+  };
+
+  const saveSettings = (change: Partial<Settings>) => {
+    if (!status) return;
+    void act("settings", "save_settings", "Couldn't save the setting", { settings: { ...status.settings, ...change } });
+  };
+  const allow = (change: Partial<Permissions>) => status && saveSettings({ allow: { ...status.settings.allow, ...change } });
+  const allowPower = (action: PowerAction, enabled: boolean) => {
+    void act("settings", "set_power_permission", "Couldn't save the power setting", { action, enabled });
+  };
 
   const power = async () => {
     setBusy("power");
@@ -877,7 +1150,7 @@ function App() {
   const setStartup = async (enabled: boolean) => {
     setBusy("startup");
     try {
-      await invoke("set_startup", { enabled });
+      await invoke("set_startup", { enabled, minimized: status?.startupMinimized ?? false });
       await refresh();
       tell(enabled ? "Remote will start with Windows" : "Remote won't start with Windows");
     } catch (e) {
@@ -901,12 +1174,27 @@ function App() {
     }
   };
 
-  const engine = !running ? "Stopped" : !status?.connected ? "Waiting for dashboard" : status.streaming ? "Streaming" : "Ready";
+  const engine = status?.locked ? "Locked" : !running ? "Stopped" : !status?.connected ? "Waiting for dashboard" : status.streaming ? "Streaming" : "Ready";
+  const settings = status?.settings;
+  const settingsBusy = !status || busy === "settings";
 
   return (
     <div className="flex h-full flex-col">
-      <TitleBar paired={!!status?.paired} />
+      <TitleBar paired={!!status?.paired} keepInTray={status?.settings.keepInTray ?? true} />
       <main className="grid min-h-0 flex-1 content-start gap-6 overflow-y-auto px-8 pt-6 pb-8">
+        {status?.locked && (
+          <Banner
+            variant="error"
+            icon={<LockIcon />}
+            title="Emergency lock is on"
+            description="Remote won't connect to the dashboard, stream or pair until you unlock it here. It stays on after a restart."
+            action={
+              <Banner.Action variant="secondary" icon={<LockOpenIcon />} onClick={() => setUnlockOpen(true)}>
+                Unlock
+              </Banner.Action>
+            }
+          />
+        )}
         <div className="flex min-h-9 items-center gap-4">
           {status && <DeviceHeading device={status.device} onEdit={() => setEditOpen(true)} />}
           {status &&
@@ -915,7 +1203,7 @@ function App() {
                 Stop
               </Button>
             ) : (
-              <Button variant="primary" disabled={!status.connected || !status.paired} title={!status.connected ? "Connect to a paired dashboard first" : undefined} icon={<PowerIcon />} loading={busy === "power"} onClick={power}>
+              <Button variant="primary" disabled={!status.connected || !status.paired || status.locked} title={status.locked ? "Unlock first" : !status.connected ? "Connect to a paired dashboard first" : undefined} icon={<PowerIcon />} loading={busy === "power"} onClick={power}>
                 Start
               </Button>
             ))}
@@ -942,7 +1230,7 @@ function App() {
             ) : status?.dashboard ? (
               <>
                 {status?.code && <CopyButton text={status.code} label="Copy" onFail={fail} />}
-                <Button variant={status?.code ? "secondary" : "primary"} icon={status?.code ? <ArrowsClockwiseIcon /> : <LinkIcon />} loading={busy === "pair"} onClick={pair}>
+                <Button variant={status?.code ? "secondary" : "primary"} disabled={status.held} title={status.locked ? "Unlock first" : status.held ? "Reconnect first" : undefined} icon={status?.code ? <ArrowsClockwiseIcon /> : <LinkIcon />} loading={busy === "pair"} onClick={pair}>
                   {status?.code ? "Regenerate" : "Pair"}
                 </Button>
               </>
@@ -959,9 +1247,64 @@ function App() {
             </Row>
           )}
         </Section>
+        <Section title="Access">
+          <ActionRow
+            label={status?.held && !status.locked ? "Disconnected" : "Disconnect now"}
+            description={
+              status?.locked
+                ? "The emergency lock keeps Remote disconnected."
+                : status?.held
+                  ? "No one can connect until you reconnect. Restarting Remote also reconnects."
+                  : "Ends any stream and drops the dashboard connection at once."
+            }
+          >
+            {status?.held && !status.locked ? (
+              <Button icon={<PlugsConnectedIcon />} loading={busy === "link"} onClick={() => void act("link", "reconnect", "Couldn't reconnect")}>
+                Reconnect
+              </Button>
+            ) : (
+              <Button icon={<PlugsIcon />} disabled={!status?.dashboard || status.locked} loading={busy === "link"} onClick={() => void act("link", "disconnect", "Couldn't disconnect")}>
+                Disconnect
+              </Button>
+            )}
+          </ActionRow>
+          <ActionRow label="Emergency lock" description="Ends any stream and blocks the dashboard connection, streams and pairing until you unlock it here. It stays on after a restart.">
+            {status?.locked ? (
+              <Button icon={<LockOpenIcon />} onClick={() => setUnlockOpen(true)}>
+                Unlock
+              </Button>
+            ) : (
+              <Button variant="destructive" icon={<LockIcon />} disabled={!status} loading={busy === "lock"} onClick={() => void lock()}>
+                Lock
+              </Button>
+            )}
+          </ActionRow>
+          <SettingRow
+            id="auto-engine"
+            label="Start automatically"
+            description="Accept viewers as soon as the dashboard confirms this paired computer after Remote starts. Never while locked or disconnected."
+            checked={settings?.autoEngine ?? false}
+            disabled={settingsBusy}
+            onChange={(autoEngine) => saveSettings({ autoEngine })}
+          />
+          <SettingRow
+            id="notify"
+            label="Notify me when someone connects"
+            description="Shows a Windows notification when a stream starts or ends. Remote always shows active viewers here and in the notification area."
+            checked={settings?.notifyViewers ?? true}
+            disabled={settingsBusy}
+            onChange={(notifyViewers) => saveSettings({ notifyViewers })}
+          />
+        </Section>
         <Section title="Health">
           <Fact label="Connection">
-            {!status?.paired ? <span className="text-kumo-subtle">Not connected</span> : <Badge variant={status?.connected ? "primary" : "secondary"}>{status?.connected ? "Connected" : "Reconnecting"}</Badge>}
+            {!status?.paired ? (
+              <span className="text-kumo-subtle">Not connected</span>
+            ) : status.held ? (
+              <Badge variant="secondary">{status.locked ? "Locked" : "Disconnected"}</Badge>
+            ) : (
+              <Badge variant={status.connected ? "primary" : "secondary"}>{status.connected ? "Connected" : "Reconnecting"}</Badge>
+            )}
           </Fact>
           <Fact label="Engine">
             <span role="status">{engine}</span>
@@ -981,7 +1324,7 @@ function App() {
             ) : status?.viewer ? (
               <>
                 <span className="truncate">{status.viewer}</span>
-                {status.access && <Badge variant="secondary">{status.access}</Badge>}
+                {status.permissions ? permissionLabels(status.permissions).map((l) => <Badge key={l} variant="secondary">{l}</Badge>) : status.access && <Badge variant="secondary">{status.access}</Badge>}
               </>
             ) : status?.streaming ? (
               "Someone is streaming this computer"
@@ -991,14 +1334,35 @@ function App() {
           </Fact>
         </Section>
         <Section title="This computer">
-          <Row>
-            <Switch
-              label="Start with Windows"
-              checked={status?.startup ?? false}
-              disabled={!status || busy === "startup"}
-              onCheckedChange={(enabled) => void setStartup(enabled)}
-            />
-          </Row>
+          <SettingRow
+            id="startup"
+            label="Start with Windows"
+            description="Remote starts when you sign in to Windows."
+            checked={status?.startup ?? false}
+            disabled={!status || busy === "startup"}
+            onChange={(enabled) => void setStartup(enabled)}
+          />
+          <SettingRow
+            id="start-minimized"
+            label="Start in the notification area"
+            description="When Windows starts Remote, it opens without its window."
+            checked={status?.startupMinimized ?? false}
+            disabled={!status?.startup || busy === "startup"}
+            onChange={(minimized) => {
+              setBusy("startup");
+              invoke("set_startup", { enabled: true, minimized })
+                .then(refresh, (e) => fail("Couldn't change startup", e))
+                .finally(() => setBusy(null));
+            }}
+          />
+          <SettingRow
+            id="keep-in-tray"
+            label="Keep running when closed"
+            description="Closing the window leaves Remote in the notification area, connected. Quit there or below to exit."
+            checked={settings?.keepInTray ?? true}
+            disabled={settingsBusy}
+            onChange={(keepInTray) => saveSettings({ keepInTray })}
+          />
           <Row>
             <span className="grid min-w-0 flex-1 gap-0.5">
               <span className="text-base text-kumo-default">Diagnostics</span>
@@ -1008,7 +1372,95 @@ function App() {
               Export
             </Button>
           </Row>
+          <ActionRow label="Quit Remote" description="Ends any stream and closes Remote completely. No one can connect until it runs again.">
+            <Button icon={<SignOutIcon />} loading={busy === "quit"} onClick={() => { setBusy("quit"); void invoke("quit_app"); }}>
+              Quit
+            </Button>
+          </ActionRow>
         </Section>
+        <Section title="Privacy" action={
+          <Button variant="ghost" size="sm" aria-label="Reset Privacy section to defaults" disabled={settingsBusy || !settings || running || !!status?.connected || (settings.shareHealth === privacyDefaults.shareHealth && (Object.keys(privacyDefaults.allow) as (keyof Permissions)[]).every(k => settings.allow[k] === privacyDefaults.allow[k]))}
+            onClick={() => setResetPrivacyOpen(true)}>
+            Reset section
+          </Button>
+        }>
+          <Row><p className="text-base text-kumo-subtle">Turning off input, administrator access, display switching or sound stops streaming. Select Start to resume with the new limits.{(running || status?.connected) && " While connected to the dashboard you can only turn things off. Disconnect to allow more or to reset this section."}</p></Row>
+          {status?.settingsProblem && (
+            <Row>
+              <span role="status" className="flex min-w-0 flex-1 items-start gap-2 text-base text-kumo-default">
+                <span className="flex h-lh items-center"><WarningCircleIcon aria-hidden className="text-kumo-warning" /></span>
+                {status.settingsProblem}
+              </span>
+            </Row>
+          )}
+          <SettingRow
+            id="allow-input"
+            label="Allow keyboard and mouse"
+            description="Off means every viewer can only watch, whatever the dashboard allows."
+            checked={settings?.allow.input ?? false}
+            disabled={settingsBusy}
+            onChange={(input) => allow({ input })}
+          />
+          <SettingRow
+            id="allow-elevated"
+            label="Allow administrator windows"
+            description="Input in elevated apps, sign-in prompts and Ctrl+Alt+Del. Needs keyboard and mouse."
+            checked={(settings?.allow.elevated ?? false) && (settings?.allow.input ?? false)}
+            disabled={settingsBusy || !settings?.allow.input}
+            onChange={(elevated) => allow({ elevated })}
+          />
+          <SettingRow
+            id="allow-displays"
+            label="Allow switching displays"
+            description="Viewers can move between this computer's displays during a stream."
+            checked={settings?.allow.displays ?? false}
+            disabled={settingsBusy}
+            onChange={(displays) => allow({ displays })}
+          />
+          <SettingRow
+            id="allow-audio"
+            label="Allow sound"
+            description="Viewers hear this computer's sound."
+            checked={settings?.allow.audio ?? false}
+            disabled={settingsBusy}
+            onChange={(audio) => allow({ audio })}
+          />
+          <SettingRow
+            id="share-health"
+            label="Share system details"
+            description="CPU and memory load, app uptime, the Windows edition and hardware in the dashboard. Off sends only what streaming needs: uptime, displays and the app version."
+            checked={settings?.shareHealth ?? false}
+            disabled={settingsBusy}
+            onChange={(shareHealth) => saveSettings({ shareHealth })}
+          />
+        </Section>
+        <Section title="Remote power">
+          <Row>
+            <p className="text-sm text-kumo-subtle">
+              The dashboard owner can request the actions you allow here. The emergency lock blocks all requests.
+              {(running || status?.connected) && " Disconnect from the dashboard to allow an action."}
+              {status?.powerSettings?.editable === false && " Remote couldn't locate its settings."}
+            </p>
+          </Row>
+          {powerActions.map(([action, label]) => {
+            const config = status?.powerSettings;
+            const allowed = config?.allowed.includes(action) ?? false;
+            const supported = config?.supported.includes(action) ?? false;
+            const unavailable = config && !supported;
+            return (
+              <Row key={action}>
+                <div className="grid min-w-0 flex-1 gap-0.5 text-sm">
+                  <span id={`power-${action}-label`}>{label}</span>
+                  {unavailable && <span id={`power-${action}-hint`} className="text-kumo-subtle">Unavailable on this computer</span>}
+                </div>
+                <Switch aria-labelledby={`power-${action}-label`} aria-describedby={unavailable ? `power-${action}-hint` : undefined}
+                  checked={allowed} disabled={settingsBusy || !config?.editable || (!allowed && (running || status?.connected || !supported))}
+                  onCheckedChange={enabled => allowPower(action, enabled)} />
+              </Row>
+            );
+          })}
+        </Section>
+        <TransferSection locked={status?.locked ?? false} />
         {updates.section}
       </main>
       {updates.dialogs}
@@ -1019,6 +1471,8 @@ function App() {
         onSaved={setStatus}
       />
       <EditDeviceDialog open={editOpen} device={status?.device ?? null} systemName={status?.systemName ?? ""} onOpenChange={setEditOpen} onSaved={setStatus} />
+      <ResetPrivacyDialog open={resetPrivacyOpen} onOpenChange={setResetPrivacyOpen} onConfirm={() => saveSettings(privacyDefaults)} />
+      <UnlockDialog open={unlockOpen} onOpenChange={setUnlockOpen} busy={busy === "lock"} onConfirm={() => void unlock()} />
       <UnpairDialog open={unpairOpen} onOpenChange={setUnpairOpen} busy={busy === "unpair"} offline={!status?.connected} onConfirm={() => void unpair()} />
     </div>
   );

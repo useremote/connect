@@ -20,12 +20,14 @@ tokio = { version = "1", features = ["io-util", "process", "sync", "time", "macr
 tokio-tungstenite = { version = "0.28", features = ["native-tls"] }
 futures-util = "0.3"
 # custom-protocol embeds ui/dist, so a plain `cargo build` runs without a dev server.
-tauri = { version = "2", features = ["custom-protocol"] }
+# tray-icon draws the notification area icon and its menu.
+tauri = { version = "2", features = ["custom-protocol", "tray-icon"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # The update check reads GitHub's releases. Windows' own TLS (schannel), so no extra build tools.
 reqwest = { version = "0.13", default-features = false, features = ["native-tls", "json"] }
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", features = ["Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi"] }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Credentials", "Win32_System_SystemInformation", "Win32_System_Power", "Win32_System_Threading", "Win32_System_Registry"] }
+# Data_Xml_Dom and UI_Notifications show Windows notifications when someone connects.
+windows = { version = "0.62", features = ["Data_Xml_Dom", "Foundation", "UI_Notifications", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Credentials", "Win32_System_SystemInformation", "Win32_System_Power", "Win32_System_Threading", "Win32_System_Registry", "Win32_UI_WindowsAndMessaging", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole", "Win32_UI_Shell", "Win32_UI_Controls_Dialogs", "Win32_System_Com"] }

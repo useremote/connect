@@ -160,6 +160,30 @@ mod win {
         (!text.is_empty()).then(|| text.to_owned())
     }
 
+    /// Query stable hardware descriptions once, outside the per-frame path.
+    pub fn hardware() -> &'static serde_json::Value {
+        static INFO: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
+        INFO.get_or_init(|| {
+            let processor = registry_text(w!("HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0"), w!("ProcessorNameString"));
+            let mut mem = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+            let mut adapters = Vec::new();
+            // SAFETY: initialized status buffer and thread-local owned DXGI references.
+            let ram = unsafe {
+                if let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() {
+                    for i in 0..8 {
+                        let Ok(adapter) = factory.EnumAdapters1(i) else { break };
+                        let Ok(desc) = adapter.GetDesc1() else { continue };
+                        if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0 {
+                            adapters.push(String::from_utf16_lossy(&desc.Description).trim_end_matches('\0').to_owned());
+                        }
+                    }
+                }
+                (GlobalMemoryStatusEx(&mut mem) != 0).then_some(mem.ullTotalPhys / 1048576)
+            };
+            serde_json::json!({"processor": processor, "graphics": adapters.join(", "), "ramMiB": ram, "engine": crate::engine_version()})
+        })
+    }
+
     /// The Windows edition and release, such as "Windows 11 Pro 24H2". None when Windows doesn't say.
     pub fn os_name() -> Option<String> {
         static NAME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
@@ -180,24 +204,35 @@ mod win {
     const RUN: *const u16 = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
     const ENTRY: *const u16 = w!("Remote");
 
-    fn command() -> Result<Vec<u16>, String> {
+    /// The Run value: the quoted path, and MINIMIZED_ARG when Remote should start in the notification area.
+    fn run_value(path: &std::ffi::OsStr, minimized: bool) -> Vec<u16> {
         use std::os::windows::ffi::OsStrExt;
+        let arg = format!(" {}", crate::MINIMIZED_ARG);
+        [34].into_iter()
+            .chain(path.encode_wide())
+            .chain([34])
+            .chain(if minimized { arg.encode_utf16().collect() } else { Vec::new() })
+            .chain([0])
+            .collect()
+    }
+
+    fn command(minimized: bool) -> Result<Vec<u16>, String> {
         let path = std::env::current_exe().map_err(|_| "Cannot locate Remote.")?;
-        let command: Vec<_> = [34]
-            .into_iter()
-            .chain(path.as_os_str().encode_wide())
-            .chain([34, 0])
-            .collect();
+        let command = run_value(path.as_os_str(), minimized);
         if command.len() > 260 {
             return Err("The path to Remote is too long for Windows startup.".into());
         }
         Ok(command)
     }
 
-    pub fn startup() -> bool {
-        let Ok(expected) = command() else {
-            return false;
-        };
+    /// Which of this app's two Run values a stored one is. None for anything else, such as another copy's path.
+    fn mode_of(actual: &[u16], path: &std::ffi::OsStr) -> Option<bool> {
+        [false, true].into_iter().find(|&minimized| actual == run_value(path, minimized).as_slice())
+    }
+
+    /// Some(minimized) while Remote starts with Windows, None otherwise.
+    pub fn startup_mode() -> Option<bool> {
+        let path = std::env::current_exe().ok()?;
         let mut actual = [0u16; 260];
         let mut bytes = size_of::<[u16; 260]>() as u32;
         // SAFETY: fixed NUL-terminated key names and a bounded output buffer.
@@ -212,15 +247,18 @@ mod win {
                 &mut bytes,
             )
         };
-        result == 0 && actual.get(..bytes as usize / 2) == Some(expected.as_slice())
+        if result != 0 {
+            return None;
+        }
+        mode_of(actual.get(..bytes as usize / 2)?, path.as_os_str())
     }
 
-    pub fn set_startup(enabled: bool) -> Result<(), String> {
+    pub fn set_startup(enabled: bool, minimized: bool) -> Result<(), String> {
         // SAFETY: key names and the quoted path are NUL-terminated. Registry
         // APIs copy the value before returning.
         let error = unsafe {
             if enabled {
-                let value = command()?;
+                let value = command(minimized)?;
                 RegSetKeyValueW(
                     HKEY_CURRENT_USER,
                     RUN,
@@ -240,6 +278,19 @@ mod win {
                 "Windows could not change startup settings ({error})."
             ))
         }
+    }
+
+    /// Pure: never reads or writes the real Run key.
+    #[test]
+    fn run_values_round_trip() {
+        let path = std::ffi::OsStr::new(r"C:\Users\A B\AppData\Local\Remote\Remote.exe");
+        let plain = run_value(path, false);
+        let quiet = run_value(path, true);
+        assert_eq!(String::from_utf16_lossy(&plain), "\"C:\\Users\\A B\\AppData\\Local\\Remote\\Remote.exe\"\0");
+        assert!(String::from_utf16_lossy(&quiet).ends_with("Remote.exe\" --minimized\0"));
+        assert_eq!(mode_of(&plain, path), Some(false), "values from earlier versions still count");
+        assert_eq!(mode_of(&quiet, path), Some(true));
+        assert_eq!(mode_of(&run_value(std::ffi::OsStr::new(r"C:\Other\Remote.exe"), false), path), None);
     }
 
     #[test]
@@ -262,11 +313,11 @@ mod win {
 }
 
 #[cfg(not(windows))]
-pub fn startup() -> bool {
-    false
+pub fn startup_mode() -> Option<bool> {
+    None
 }
 #[cfg(not(windows))]
-pub fn set_startup(_: bool) -> Result<(), String> {
+pub fn set_startup(_: bool, _: bool) -> Result<(), String> {
     Err("Startup is available on Windows only.".into())
 }
 #[cfg(not(windows))]

@@ -85,11 +85,26 @@ public static class Cred {
 }
 '@; [Cred]::Read($env:CRED_TARGET)`, { CRED_TARGET: (release ? "Remote host/" : "Remote host test/") + hostOrigin });
 }
-/** The real cursor as a fraction of the primary screen, which is what the engine captures by default. */
-function cursor() {
-  const [x, y, w, h] = powershell("Add-Type -AssemblyName System.Windows.Forms; $p = [System.Windows.Forms.Cursor]::Position; " +
-    "$b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds; \"$($p.X) $($p.Y) $($b.Width) $($b.Height)\"").split(" ").map(Number);
-  return { x: x / w, y: y / h, text: x + "," + y };
+/** Sample during input. Checking once after launching PowerShell misses motion when a local user moves too. */
+async function observePointer(move, target) {
+  const watcher = spawn("powershell", ["-NoProfile", "-Command", [
+    "Add-Type -AssemblyName System.Windows.Forms",
+    "$b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds",
+    "Write-Output 'ready'",
+    "for ($i=0; $i -lt 100; $i++) { $p = [System.Windows.Forms.Cursor]::Position; Write-Output \"$($p.X) $($p.Y) $($b.Width) $($b.Height)\"; Start-Sleep -Milliseconds 10 }",
+  ].join("; ")], { windowsHide: true });
+  let output = "";
+  watcher.stdout.on("data", buf => { output += buf; });
+  const closed = once(watcher, "close");
+  await Promise.race([once(watcher.stdout, "data"), closed.then(() => { throw Error("Cursor observer failed"); })]);
+  await move();
+  assert.equal((await closed)[0], 0);
+  const samples = output.trim().split(/\r?\n/).slice(1).map(line => {
+    const [x, y, w, h] = line.split(" ").map(Number);
+    return { x: x / w, y: y / h, text: x + "," + y };
+  });
+  assert.ok(samples.length >= 90);
+  return samples.find(p => Math.abs(p.x - target.x) < .01 && Math.abs(p.y - target.y) < .01) ?? samples.at(-1);
 }
 /** Whether the default speakers are muted. Streams must leave them alone unless a device turns muting on. */
 function speakersMuted() {
@@ -119,16 +134,17 @@ function hostAttempt({ deviceId, credential }) {
   });
 }
 
-const host = spawn(binary, [], {
+const launchHost = () => spawn(binary, [], {
   windowsHide: true, stdio: ["ignore", "ignore", "inherit"],
   env: { ...process.env, REMOTE_ORIGIN: "", WEBVIEW2_USER_DATA_FOLDER: join(temp, "wv"),
     WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: "--remote-debugging-port=" + debug + " --remote-debugging-address=127.0.0.1" },
 });
-let browser, webview, app, page, member;
+let host = launchHost(), browser, webview, app, page, member;
 const button = (p, name) => p.getByRole("button", { name, exact: true }).first();
 const CODE = /^[0-9A-Z]{5}-[0-9A-Z]{5}$/;
 const showCode = async () => (await app.getByText(CODE).innerText()).trim();
-try {
+async function attachHost() {
+  app = undefined;
   for (let i = 0; i < 80; i++) {
     if (host.exitCode != null) throw Error("Host exited " + host.exitCode);
     try {
@@ -138,9 +154,15 @@ try {
     await delay(200);
   }
   webview = await chromium.connectOverCDP("http://127.0.0.1:" + debug);
-  app = webview.contexts()[0].pages().find(p => p.url().includes("tauri.localhost"));
+  for (let i = 0; i < 80 && !app; i++) {
+    app = webview.contexts().flatMap(c => c.pages()).find(p => p.url().includes("tauri.localhost"));
+    if (!app) await delay(100);
+  }
   assert.ok(app, "Tauri webview not found");
   app.setDefaultTimeout(8000);
+}
+try {
+  await attachHost();
   browser = await chromium.launch({ headless: true, executablePath: process.env.REMOTE_CHROMIUM });
   page = await browser.newPage({ viewport: { width: 1280, height: 800 }, reducedMotion: "reduce" });
   page.setDefaultTimeout(8000);
@@ -160,6 +182,12 @@ try {
   await page.keyboard.press("Escape");
   assert.equal(setup, "remote-setup:" + origin);
   await button(app, "Set up").click();
+  const picker = app.locator('input[accept=".remote-setup"]');
+  await picker.setInputFiles({ name: "invalid.remote-setup", mimeType: "text/plain", buffer: Buffer.from("remote-setup:https://bad.example.test/path") });
+  await app.getByText("The setup string must hold only", { exact: false }).waitFor();
+  await picker.setInputFiles({ name: "dashboard.remote-setup", mimeType: "text/plain", buffer: Buffer.from(setup) });
+  await app.getByText(origin, { exact: true }).waitFor();
+  await button(app, "Back").click();
   await app.getByLabel("Setup string", { exact: false }).fill(setup);
   await button(app, "Continue").click();
   await button(app, "Trust and save").click();
@@ -188,16 +216,21 @@ try {
     if (process.env.REMOTE_EVIDENCE) await app.screenshot({ path: join(process.env.REMOTE_EVIDENCE, "host.png") });
     const device = await page.evaluate(async () => (await (await fetch("/api/dashboard")).json()).devices[0]);
     const name = device.name;
-    await button(page, "Connect to " + name).waitFor();
+    await button(page, "Choose access for " + name).waitFor();
     const credential = JSON.parse(storedCredential() || "null");
     assert.equal(credential?.deviceId, device.id, "Credential Manager holds this device's credential");
     assert.equal(credential.credential.length, 43);
     assert.equal(JSON.stringify(device).includes(credential.credential), false);
     console.log(i, "paired, credential in Credential Manager");
 
-    await button(page, "Connect to " + name).click();
+    const connectWith = async (viewer, mode) => {
+      await button(viewer, "Choose access for " + name).click();
+      await viewer.getByRole("menuitem", { name: { full: "Full Access", user: "User Access", view: "View Only" }[mode], exact: true }).click();
+    };
+    await connectWith(page, "full");
     const canvas = page.locator("canvas");
     await canvas.waitFor({ timeout: 24000 });
+    await page.waitForFunction(() => document.querySelector("canvas")?.dataset.decodedSize, null, { timeout: 24000 });
     const dims = await canvas.evaluate(c => [c.width, c.height]);
     assert.ok(dims[0] >= 320 && dims[1] >= 240);
     console.log(i, "decoded", await canvas.getAttribute("data-decoded-size"));
@@ -229,8 +262,41 @@ try {
       }
       await page.keyboard.press("Escape");
     }
-    await button(page, "Stop").click();
-    await page.waitForURL("**/devices/" + device.id);
+    if (i === 1 && !release) {
+      const offline = () => page.waitForFunction(async () => {
+        const d = await (await fetch("/api/dashboard")).json();
+        return !d.sessions.length && d.devices[0]?.status === "offline";
+      }, null, { timeout: 8000 });
+      const connected = () => app.getByRole("main").getByText("Connected", { exact: true }).waitFor({ timeout: 16000 });
+      await button(app, "Lock").click();
+      await offline();
+      assert.ok(existsSync(join(temp, "emergency-lock")));
+      await page.goto(origin + "/devices/" + device.id);
+      await webview.close();
+      const exited = once(host, "exit");
+      host.kill();
+      await exited;
+      await delay(800);
+      host = launchHost();
+      await attachHost();
+      await button(app, "Unlock").waitFor();
+      assert.ok(await button(app, "Start").isDisabled());
+      await offline();
+      await button(app, "Unlock").click();
+      await button(app.getByRole("dialog"), "Unlock").click();
+      await connected();
+      assert.ok(!existsSync(join(temp, "emergency-lock")));
+      await button(app, "Disconnect").click();
+      await offline();
+      await button(app, "Reconnect").click();
+      await connected();
+      await button(app, "Start").click();
+      await button(app, "Stop").waitFor();
+      console.log("Live lock ended the stream, survived restart, and required local unlock. Disconnect and reconnect passed.");
+    } else {
+      await button(page, "Stop").click();
+      await page.waitForURL("**/devices/" + device.id);
+    }
 
     const access = process.env.REMOTE_TEST_ACCESS || ["view", "user", "full"][(i - 1) % 3];
     const email = access + "@example.test";
@@ -244,7 +310,7 @@ try {
     // Keep the stream socket so the test can send what a modified page would.
     await member.addInitScript(() => {
       const send = WebSocket.prototype.send;
-      WebSocket.prototype.send = function (data) { if (this.url.includes("/api/stream/")) window.__stream = this; return send.call(this, data); };
+      WebSocket.prototype.send = function (data) { if (this.url.includes("/api/stream/")) { window.__stream = this; if (typeof data === "string" && data.startsWith("move ")) window.__move = data; } return send.call(this, data); };
     });
     await member.goto(invite);
     assert.equal(new URL(member.url()).hash, "");
@@ -252,8 +318,15 @@ try {
     await button(member, "Send sign-in code").click();
     await member.getByLabel("Email code").fill(mail.match(/\d{8}/)[0]);
     await button(member, "Sign in").click();
-    await button(member, "Accept invitation").click();
-    await button(member, "Connect to " + name).click();
+    await member.getByText("The owner must approve", { exact: false }).waitFor();
+    await page.evaluate(async email => {
+      const { users } = await (await fetch("/api/dashboard")).json();
+      const grant = users.find(u => u.email === email).grants.find(g => g.pendingApproval);
+      const response = await fetch("/api/invitations/" + grant.id + "/approve", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ email }) });
+      if (!response.ok) throw new Error("Approval failed");
+    }, email);
+    await button(member, "Open devices").click();
+    await connectWith(member, access);
     const view = member.locator("canvas");
     await view.waitFor({ timeout: 24000 });
     await member.waitForFunction(() => document.querySelector("canvas")?.dataset.decodedSize, null, { timeout: 24000 });
@@ -269,26 +342,29 @@ try {
       const width = canvas.width * scale, height = canvas.height * scale;
       return { x: rect.x + (rect.width - width) / 2, y: rect.y + (rect.height - height) / 2, width, height };
     });
-    const target = { x: 0.35 + 0.1 * i, y: 0.3 + 0.15 * i };
-    await member.mouse.move(box.x + box.width * 0.2, box.y + box.height * 0.2);
-    await member.mouse.move(box.x + box.width * target.x, box.y + box.height * target.y, { steps: 4 });
-    await delay(300);
-    const after = cursor();
+    const target = { x: 0.71 + 0.12 * Math.random(), y: 0.25 + 0.12 * Math.random() };
+    const after = await observePointer(async () => {
+      await member.mouse.move(box.x + box.width * 0.2, box.y + box.height * 0.2);
+      await member.mouse.move(box.x + box.width * target.x, box.y + box.height * target.y, { steps: 4 });
+    }, target);
+    const sent = await member.evaluate(() => window.__move);
     if (process.env.REMOTE_DEBUG) console.log({ box, target, after, size: await view.getAttribute("data-decoded-size") });
     const onTarget = Math.abs(after.x - target.x) < 0.01 && Math.abs(after.y - target.y) < 0.01;
-    assert.equal(onTarget, access !== "view", `cursor at ${after.text} for target ${target.x},${target.y} with ${access}`);
+    assert.equal(onTarget, access !== "view", `cursor at ${after.text} for target ${target.x},${target.y} with ${access}, sent ${sent}`);
+    if (access === "view") assert.equal(sent, undefined);
     assert.ok(await view.isVisible());
     // Elevated input: Ctrl+Alt+Del is forwarded only for Full Access; anything else ends the stream.
-    await member.evaluate(() => window.__stream.send("attention"));
+    // Exercise Full Access attention only against the simulated host. Never interrupt the real desktop.
+    if (access !== "full") await member.evaluate(() => window.__stream.send("attention"));
     await delay(800);
     assert.equal(await view.isVisible(), access === "full", "attention with " + access);
     console.log(i, access, "cursor", onTarget ? "followed the pointer to " + after.text : "stayed at " + after.text,
-      access === "full" ? "attention forwarded" : "attention ended the stream");
+      access === "full" ? "attention skipped on physical host" : "attention ended the stream");
 
     if (access !== "full") {
       await member.getByText("The session ended or access is no longer available.").waitFor();
       await member.goto(origin + "/devices");
-      await button(member, "Connect to " + name).click();
+      await connectWith(member, access);
       await view.waitFor({ timeout: 24000 });
     }
     if (access === "user") {
@@ -319,7 +395,7 @@ try {
     await page.getByRole("menuitem", { name: "Remove device" }).click();
       await button(page, "Remove device").click();
     }
-    await button(page, "Connect to " + name).waitFor({ state: "detached" });
+    await button(page, "Choose access for " + name).waitFor({ state: "detached" });
     await app.getByRole("main").getByText("Not paired", { exact: true }).waitFor();
     assert.equal(storedCredential(), "", "the host forgets a removed device's credential");
     assert.equal(await hostAttempt(credential), 401, "the old credential is refused");
@@ -335,11 +411,11 @@ try {
   if (page) console.error("Dashboard stopped at", new URL(page.url()).pathname,
     JSON.stringify(await page.evaluate(async () => (await (await fetch("/api/dashboard")).json()).devices?.map(d => [d.id, d.status])).catch(e => e.message)));
   if (process.env.REMOTE_EVIDENCE) {
-    await page?.screenshot({ path: join(process.env.REMOTE_EVIDENCE, "failure-dashboard.png") }).catch(() => {});
-    await app?.screenshot({ path: join(process.env.REMOTE_EVIDENCE, "failure-app.png") }).catch(() => {});
+    await page?.screenshot({ style: "canvas { visibility: hidden !important; }", path: join(process.env.REMOTE_EVIDENCE, "failure-dashboard.png") }).catch(() => {});
+    await app?.screenshot({ style: "canvas { visibility: hidden !important; }", path: join(process.env.REMOTE_EVIDENCE, "failure-app.png") }).catch(() => {});
     if (member && !member.isClosed()) {
       console.error("Member stopped at", new URL(member.url()).pathname);
-      await member.screenshot({ path: join(process.env.REMOTE_EVIDENCE, "failure-member.png") }).catch(() => {});
+      await member.screenshot({ style: "canvas { visibility: hidden !important; }", path: join(process.env.REMOTE_EVIDENCE, "failure-member.png") }).catch(() => {});
     }
   }
   throw error;

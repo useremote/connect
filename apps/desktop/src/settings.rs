@@ -1,0 +1,171 @@
+//! This computer's own choices, kept beside device.json, and the emergency lock.
+//!
+//! The lock fails closed. It is on from launch until its file has been read and found absent. While it is on,
+//! the app does not connect to the dashboard, run the engine or pair. Any file at its path, readable or not,
+//! keeps it on, and only Unlock in the window removes it. An unreadable settings file reads as the most
+//! restrictive choices, not the defaults.
+use crate::policy::Permissions;
+use serde::{Deserialize, Serialize};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+static LOCKED: AtomicBool = AtomicBool::new(true);
+
+/// Whether the emergency lock is on. True until `load_lock` has found no lock file.
+pub fn locked() -> bool {
+    LOCKED.load(Ordering::SeqCst)
+}
+
+/// The lock file beside device.json. None when the settings folder is unknown, which keeps the lock on.
+pub fn lock_path(dir: Option<&Path>) -> Option<PathBuf> {
+    dir.map(|d| d.join("emergency-lock"))
+}
+
+/// Reads the lock at launch. Only a confirmed absent file turns it off.
+pub fn load_lock(path: Option<&Path>) -> bool {
+    let on = match path.map(fs::symlink_metadata) {
+        Some(Err(e)) if e.kind() == io::ErrorKind::NotFound => false,
+        _ => true,
+    };
+    LOCKED.store(on, Ordering::SeqCst);
+    on
+}
+
+/// Turns the lock on at once, then records it. A failed write still leaves it on for this run.
+pub fn engage(path: Option<&Path>) -> Result<(), String> {
+    LOCKED.store(true, Ordering::SeqCst);
+    let path = path.ok_or("The lock is on for now, but Remote cannot locate its settings to keep it on after a restart.")?;
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(|e| format!("The lock is on for now, but couldn't be saved: {e}"))?;
+    }
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+    fs::write(path, format!("{{\"locked\":true,\"since\":{stamp}}}\n")).map_err(|e| format!("The lock is on for now, but couldn't be saved: {e}"))
+}
+
+/// Removes the lock record first. The lock goes off only once the record is gone.
+pub fn release(path: Option<&Path>) -> Result<(), String> {
+    let path = path.ok_or("Remote cannot locate its settings, so the lock stays on.")?;
+    match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("Couldn't remove the lock, so it stays on: {e}")),
+    }
+    LOCKED.store(false, Ordering::SeqCst);
+    Ok(())
+}
+
+#[cfg(test)]
+pub fn set_locked_for_test(on: bool) {
+    LOCKED.store(on, Ordering::SeqCst);
+}
+
+/// Saved as settings.json. Each field has a default, so settings from older versions still read.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Settings {
+    /// Accept streams as soon as the dashboard confirms this computer after launch.
+    pub auto_engine: bool,
+    /// Closing the window keeps Remote running in the notification area.
+    pub keep_in_tray: bool,
+    /// A Windows notification when someone starts or ends a stream.
+    pub notify_viewers: bool,
+    /// CPU, memory, uptimes and the Windows edition in the dashboard's health reports.
+    pub share_health: bool,
+    /// The most a viewer may do here, whatever the dashboard grants. Clipboard and files are ignored: transfer.rs owns them.
+    pub allow: Permissions,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self { auto_engine: false, keep_in_tray: true, notify_viewers: true, share_health: true, allow: Permissions::ALL }
+    }
+}
+
+impl Settings {
+    /// What an unreadable settings file means: nothing starts by itself and a viewer may only watch.
+    pub const RESTRICTED: Self = Self {
+        auto_engine: false,
+        keep_in_tray: true,
+        notify_viewers: true,
+        share_health: false,
+        allow: Permissions { input: false, elevated: false, displays: false, clipboard: false, files: false, audio: false },
+    };
+
+    pub fn path(dir: Option<&Path>) -> Option<PathBuf> {
+        dir.map(|d| d.join("settings.json"))
+    }
+
+    /// Defaults when there is no file. RESTRICTED, and a problem to show, when one exists but can't be read.
+    pub fn load(path: Option<&Path>) -> (Self, Option<String>) {
+        let Some(path) = path else { return (Self::RESTRICTED, Some("Remote cannot locate its settings.".into())) };
+        match fs::read(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (Self::default(), None),
+            Err(_) => (Self::RESTRICTED, Some("Remote couldn't read its settings, so it uses the most restrictive ones. Change any setting to save new ones.".into())),
+            Ok(bytes) => match serde_json::from_slice::<Self>(&bytes) {
+                Ok(s) => (s, None),
+                Err(_) => (Self::RESTRICTED, Some("Remote's settings file is damaged, so it uses the most restrictive settings. Change any setting to save new ones.".into())),
+            },
+        }
+    }
+
+    pub fn save(&self, path: Option<&Path>) -> Result<(), String> {
+        let path = path.ok_or("Cannot locate host settings.")?;
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir).map_err(|e| format!("Couldn't save the setting: {e}"))?;
+        }
+        let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        // Written beside and renamed, so a crash leaves the old file or the new one, never half of one.
+        let temp = path.with_extension("json.tmp");
+        fs::write(&temp, json).and_then(|()| fs::rename(&temp, path)).map_err(|e| format!("Couldn't save the setting: {e}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One test owns the process-wide lock flag, so parallel tests never see each other's state.
+    #[test]
+    fn lock_fails_closed_and_persists() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = lock_path(Some(dir.path()));
+        assert!(locked(), "on until read");
+        assert!(load_lock(None), "no settings folder keeps it on");
+        assert!(release(None).is_err() && locked());
+        assert!(!load_lock(path.as_deref()), "no file means off");
+        engage(path.as_deref()).unwrap();
+        assert!(locked());
+        assert!(load_lock(path.as_deref()), "kept after a restart");
+        fs::write(path.as_ref().unwrap(), b"\xff not json").unwrap();
+        assert!(load_lock(path.as_deref()), "any file keeps it on, whatever it holds");
+        release(path.as_deref()).unwrap();
+        assert!(!locked() && !path.as_ref().unwrap().exists());
+        assert!(!load_lock(path.as_deref()));
+        // A folder where the file should be cannot be removed as a file: the lock stays on.
+        fs::create_dir(path.as_ref().unwrap()).unwrap();
+        assert!(load_lock(path.as_deref()));
+        assert!(release(path.as_deref()).is_err() && locked());
+        set_locked_for_test(false);
+    }
+
+    #[test]
+    fn settings_default_read_back_and_fail_restricted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = Settings::path(Some(dir.path()));
+        assert_eq!(Settings::load(path.as_deref()), (Settings::default(), None));
+        let mine = Settings { auto_engine: true, share_health: false, allow: Permissions { audio: false, ..Permissions::ALL }, ..Settings::default() };
+        mine.save(path.as_deref()).unwrap();
+        assert_eq!(Settings::load(path.as_deref()).0, mine);
+        fs::write(path.as_ref().unwrap(), r#"{"autoEngine":true}"#).unwrap();
+        let older = Settings::load(path.as_deref()).0;
+        assert!(older.auto_engine && older.keep_in_tray && older.allow == Permissions::ALL, "missing fields take defaults");
+        fs::write(path.as_ref().unwrap(), "{not json").unwrap();
+        let (damaged, problem) = Settings::load(path.as_deref());
+        assert_eq!(damaged, Settings::RESTRICTED);
+        assert!(problem.is_some() && !damaged.auto_engine && !damaged.allow.input);
+        assert_eq!(Settings::load(None).0, Settings::RESTRICTED);
+    }
+}
