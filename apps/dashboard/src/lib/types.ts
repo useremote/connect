@@ -23,6 +23,7 @@ export interface Display {
 }
 
 export interface Device {
+  organization?: { group: string; notes: string; notify: boolean };
   access: Access;
   id: string;
   name: string;
@@ -37,6 +38,7 @@ export interface Device {
   pinned: boolean;
   path: "Direct" | "Relayed";
   needsApproval?: boolean;
+  policy?: DevicePolicy;
   health?: Health;
   details: [label: string, value: string, tone?: "warning"][];
   activity: [text: string, when: string][];
@@ -46,8 +48,39 @@ export interface Device {
 
 export type Role = "Admin" | "User" | "Temporary User";
 
-/** What an invited person may do: everything, everything a user does, or watching only. */
+/** Remote desktop access, independent of dashboard ownership. */
 export type Access = "full" | "user" | "view";
+
+export type GrantPermissions = Partial<Pick<StreamPermissions, "clipboard" | "files" | "elevated">>;
+
+export interface DevicePolicy {
+  requireApproval: boolean;
+  privacy: Required<GrantPermissions> & Pick<StreamPermissions, "audio">;
+}
+
+export interface TemporaryPermissionRequest {
+  deviceId: string;
+  email: string;
+  access?: Access;
+  permissions?: GrantPermissions;
+  minutes: number;
+}
+
+export interface TemporaryPermission extends Omit<TemporaryPermissionRequest, "minutes"> {
+  id: string;
+  device?: string;
+  expires: string;
+  active: boolean;
+}
+
+export interface StreamPermissions {
+  input: boolean;
+  elevated: boolean;
+  displays: boolean;
+  clipboard: boolean;
+  files: boolean;
+  audio: boolean;
+}
 
 export interface Session {
   id: string;
@@ -61,6 +94,20 @@ export interface Session {
   minutes: number;
   since: string;
   access: Access;
+  pending?: boolean;
+}
+
+export interface Grant {
+  id: string;
+  deviceId: string;
+  device?: string;
+  access: Access;
+  expires?: string;
+  hours?: number;
+  inviteUntil?: string;
+  pendingApproval?: boolean;
+  status: string;
+  permissions?: GrantPermissions;
 }
 
 export interface User {
@@ -79,7 +126,7 @@ export interface User {
   lastActive?: string;
   you?: boolean;
   status?: string;
-  grants?: { id: string; deviceId: string; device?: string; access: Access; expires?: string; hours?: number; inviteUntil?: string; pendingApproval?: boolean; status: string }[];
+  grants?: Grant[];
   pendingApproval?: boolean;
   device?: string;
   inviteUntil?: string;
@@ -101,10 +148,12 @@ export interface AuditEvent {
   id: string;
   time: string;
   user: string;
-  tag: "Invite" | "Session" | "Device" | "Pairing" | "Sign-in" | "Settings" | "User";
+  tag: "Invite" | "Session" | "Device" | "Pairing" | "Sign-in" | "Settings" | "User" | "History" | "Power";
   text: string;
   target: string;
   ip: string;
+  /** Security covers sign-ins, pairing, access changes and history deletions. */
+  kind: "activity" | "security";
 }
 
 export interface HistoryEntry {
@@ -116,6 +165,8 @@ export interface HistoryEntry {
   client: string;
   ended: string;
   result: string;
+  /** The mode the session ran with. Empty for sessions recorded before it was kept. */
+  access: Access | "";
 }
 
 export interface Passkey {
@@ -211,8 +262,14 @@ export const defaultGlobalSettings = {
   // Defaults for new browsers and devices
   stream_preset: "balanced",
   stream_resolution: "auto-balanced",
+  stream_aspect: "auto",
+  stream_height: 1080,
+  stream_custom_width: 1920,
+  stream_custom_height: 1080,
   stream_fps: 0,
   stream_bitrate_auto: true,
+  stream_bitrate: 20000,
+  stream_adaptive: true,
   video_enhancement: "on",
   video_codec: "auto",
   hdr_enabled: false,
@@ -252,6 +309,8 @@ export type DeviceSettings = typeof defaultDeviceSettings;
 
 /** Session scope: this browser's choices for one device, kept in localStorage. */
 export const defaultSessionSettings = {
+  shortcut_key: "off",
+  shortcut_action: "Alt+Tab",
   stream_preset: "balanced",
   stream_resolution: "auto-balanced",
   video_enhancement_algo: "auto",
@@ -263,6 +322,11 @@ export const defaultSessionSettings = {
   stream_fps: 0,
   stream_bitrate: 20000,
   stream_bitrate_auto: true,
+  // Remote's own keys, not the engine's: adaptation, scaling and local playback.
+  stream_adaptive: true,
+  stream_scale: "fit",
+  playback_volume: 100,
+  playback_muted: false,
   video_enhancement: "on",
   tearing_enabled: true,
   show_performance_stats: false,

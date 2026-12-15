@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Button } from "@cloudflare/kumo/components/button";
 import { Empty } from "@cloudflare/kumo/components/empty";
 import { Input } from "@cloudflare/kumo/components/input";
@@ -16,7 +16,8 @@ import { Card, cx, DashboardRefreshButton, LocalTimestamp, Meta, PinToggle, Row,
 import { DeviceMenu } from "../components/dialogs";
 import { ScopeSettings } from "../components/scope-settings";
 import { AppShell } from "../components/shell";
-import { ConnectButton } from "./devices";
+import { ConnectButton } from "../components/connect-button";
+import { DevicePolicySettings } from "../components/device-policy";
 
 function DeviceHeader({ device, tab }: { device: Device; tab: "overview" | "settings" }) {
   // Only the owner may rename a device or change its icon (the server refuses anyone else).
@@ -31,7 +32,7 @@ function DeviceHeader({ device, tab }: { device: Device; tab: "overview" | "sett
             <Text as="h1" variant="heading" size="lg" truncate DANGEROUS_className="text-2xl leading-8">
               {device.name}
             </Text>
-            {owner && device.access === "full" && (
+            {owner && (
               <Button
                 variant="ghost"
                 size="sm"
@@ -57,7 +58,7 @@ function DeviceHeader({ device, tab }: { device: Device; tab: "overview" | "sett
           {tab === "overview" && <ConnectButton device={device} />}
         </div>
       </div>
-      <Tabs
+      {owner && <Tabs
         variant="underline"
         value={tab}
         onValueChange={(v) => navigate(v === "overview" ? `/devices/${device.id}` : `/devices/${device.id}/settings`)}
@@ -66,7 +67,7 @@ function DeviceHeader({ device, tab }: { device: Device; tab: "overview" | "sett
           { value: "settings", label: "Settings" },
         ]}
         listClassName="w-full border-b border-kumo-line"
-      />
+      />}
     </>
   );
 }
@@ -118,7 +119,7 @@ export function DeviceOverviewPage({ id }: { id: string }) {
   const hasMeters = cpu !== undefined || memory !== undefined;
   const hasLastSeen = Number.isFinite(Date.parse(device.lastUsed));
   const displays = device.displays ?? [];
-  const hasDetails = hasLastSeen || displays.length > 0;
+  const hasDetails = !!device.organization?.group || !!device.organization?.notes || device.details.length > 0 || hasLastSeen || displays.length > 0;
   return (
     <AppShell crumbs={[{ label: "Devices", href: "/devices" }, { label: device.name }]}>
       <DeviceHeader device={device} tab="overview" />
@@ -161,6 +162,9 @@ export function DeviceOverviewPage({ id }: { id: string }) {
           <section className="grid min-w-0 content-start gap-2.5">
             <Text as="h2" variant="heading">Details</Text>
             <Card>
+              {device.organization?.group && <Row className="justify-between text-base"><span className="text-kumo-subtle">Group</span><span className="break-all">{device.organization.group}</span></Row>}
+              {device.organization?.notes && <Row className="flex-col items-start text-base"><span className="text-kumo-subtle">Private notes</span><span className="break-all">{device.organization.notes}</span></Row>}
+              {device.details.map(([key, value]) => <Row key={key} className="flex-wrap justify-between text-base"><span className="text-kumo-subtle">{key}</span><span className="min-w-0 break-words">{value}</span></Row>)}
               {health && <Row className="justify-between text-base"><span className="text-kumo-subtle">Engine</span>{health.enabled ? "Enabled" : "Stopped"}</Row>}
               {hasLastSeen && (
                 <Row className="justify-between text-base">
@@ -210,6 +214,9 @@ const dangerLabels = ["Remove from this server"];
 export function DeviceSettingsPage({ id }: { id: string }) {
   const owner = useStore(s => s.me?.role === "Admin");
   const device = useStore((s) => s.devices.find((d) => d.id === id));
+  // New devices start from the owner's "Defaults for new devices", so Reset returns to those, as the server does.
+  const server = useStore((s) => s.server);
+  const resetTo = useMemo(() => normalizeSettings(defaultDeviceSettings, server), [server]);
   const [draft, setDraft] = useState<DeviceSettings | undefined>(device && normalizeSettings(defaultDeviceSettings, device.settings));
   const [name, setName] = useState(device?.name ?? "");
   const [query, setQuery] = useState("");
@@ -219,10 +226,10 @@ export function DeviceSettingsPage({ id }: { id: string }) {
   }, [device?.id, device?.name, device?.settings]);
   if (!device || !draft) return <NotFound />;
 
-  if (device.access !== "full") return (
+  if (!owner) return (
     <AppShell crumbs={[{ label: "Devices", href: "/devices" }, { label: device.name }]}>
       <DeviceHeader device={device} tab="settings" />
-      <ScopeSettings fields={[]} values={{}} query="" onChange={() => {}} />
+      <Empty title="Device settings are managed by the owner" contents={<Button onClick={() => navigate(`/devices/${id}`)}>Back to device</Button>} />
     </AppShell>
   );
   const saved = normalizeSettings(defaultDeviceSettings, device.settings);
@@ -233,15 +240,18 @@ export function DeviceSettingsPage({ id }: { id: string }) {
     <AppShell crumbs={[{ label: "Devices", href: "/devices" }, { label: device.name }]}>
       <DeviceHeader device={device} tab="settings" />
       <SearchInput label="Search device settings" value={query} onChange={setQuery} className="w-full max-w-80" />
-      {owner && <SettingsSearchScope query={query}>
+      <SettingsSearchScope query={query}>
         <SettingsSection title="General" labels={generalLabels}>
           <SettingRow label="Device name">
             <Input aria-label="Device name" className="w-56" maxLength={60} value={name} onChange={(e) => setName(e.currentTarget.value)} />
           </SettingRow>
         </SettingsSection>
-      </SettingsSearchScope>}
-      <ScopeSettings fields={deviceFields} values={draft} query={query} onChange={(k, v) => setDraft({ ...draft, [k]: v })} />
-      {owner && <SettingsSearchScope query={query}>
+      </SettingsSearchScope>
+      <ScopeSettings fields={deviceFields} values={draft} query={query} onChange={(k, v) => setDraft({ ...draft, [k]: v })} defaults={resetTo} onResetMany={entries => setDraft({ ...draft, ...entries })} />
+      <SettingsSearchScope query={query}>
+        <DevicePolicySettings key={device.id} device={device} />
+      </SettingsSearchScope>
+      <SettingsSearchScope query={query}>
         <SettingsSection title="Danger zone" labels={dangerLabels}>
           <SettingRow label="Remove from this server">
             <Button variant="secondary-destructive" onClick={() => openDialog("remove", { deviceId: device.id })}>
@@ -249,7 +259,7 @@ export function DeviceSettingsPage({ id }: { id: string }) {
             </Button>
           </SettingRow>
         </SettingsSection>
-      </SettingsSearchScope>}
+      </SettingsSearchScope>
       <div className="flex justify-end gap-2">
         <Button
           disabled={!dirty}

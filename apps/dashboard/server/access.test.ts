@@ -90,6 +90,9 @@ async function connectHost(deviceId: string, credential: string) {
   const hello = await receive(host);
   assert.equal(hello.op, "paired");
   assert.equal(hello.protocol, 1, "the dashboard tells hosts its bridge protocol");
+  // Hosts report health as soon as they are accepted; viewers are refused until then.
+  host.send(JSON.stringify({ op: "health", enabled: true, uptime: 1, monitors: [] }));
+  await new Promise(r => setTimeout(r, 25));
   return host;
 }
 
@@ -180,9 +183,27 @@ test("pairing codes are single use, expire, bind one credential and are limited 
   offset += 600001;
 });
 
+test("browser sessions have opaque identifiers and can only revoke another browser of the same account", async () => {
+  const second = createSession(load().revision, undefined, "", "Edge on Windows");
+  const sessions = await (await api("/api/browsers")).json() as { id: string; current: boolean; client: string }[];
+  const target = sessions.find(b => b.client === "Edge on Windows")!;
+  assert.ok(target && !target.current);
+  assert.ok(!JSON.stringify(sessions).includes(second));
+  assert.ok(!Object.keys(load().sessions).includes(target.id));
+  assert.equal((await api("/api/browsers/" + sessions.find(b => b.current)!.id, "DELETE")).status, 404);
+  assert.equal((await api("/api/browsers/" + target.id, "DELETE")).status, 204);
+  assert.equal((await api("/api/dashboard", "GET", undefined, "__Host-remote_session=" + second)).status, 401);
+  assert.equal((await api("/api/browsers/" + target.id, "DELETE")).status, 404);
+});
+
 test("mail-bound invitations, member isolation, live expiry and revocation", { timeout: 18000 }, async () => {
   const { host, id } = await pair("Lab");
   const { host: other, id: different } = await pair("Other");
+  const organization = { group: "Lab devices", notes: "Private inventory", notify: true };
+  const patch = (info: unknown) => api("/api/devices/" + id, "PATCH", { name: "Lab", organization: info });
+  assert.equal((await patch({ ...organization, notes: "x".repeat(501) })).status, 400);
+  assert.equal((await patch(organization)).status, 204);
+  assert.deepEqual(load().devices.find(device => device.id === id)?.organization, organization);
   const invite = (email: string, access: string, delivery = "copy", hours = 1) =>
     api("/api/invitations", "POST", { deviceId: id, email, access, delivery, hours });
   assert.equal((await invite("nobody@example.test", "")).status, 400);
@@ -191,11 +212,15 @@ test("mail-bound invitations, member isolation, live expiry and revocation", { t
   const wrong = "wrong@example.test";
   await invite(wrong, "view", "copy", 12);
   const otherUser = await member(wrong);
+  const memberBrowsers = await (await api("/api/browsers", "GET", undefined, otherUser)).json() as { id: string }[];
+  assert.equal(memberBrowsers.length, 1);
+  assert.equal((await api("/api/browsers/" + memberBrowsers[0]!.id, "DELETE")).status, 404);
   for (const access of ["view", "user", "full"]) {
     const email = access + "@example.test";
-    const result = await invite(email, access, access === "full" ? "email" : "copy");
+    assert.equal((await invite(email, access, "email")).status, 400);
+    const result = await invite(email, access);
     assert.equal(result.status, 201);
-    const link = access === "full" ? inbox.get(email)!.split("\n").at(-1) : (await result.json() as { url: string }).url;
+    const link = (await result.json() as { url: string }).url;
     assert.ok(link);
     const token = new URL(link).hash.slice(1);
     assert.ok(token.length > 32 && !readFileSync(file, "utf8").includes(token));
@@ -205,15 +230,19 @@ test("mail-bound invitations, member isolation, live expiry and revocation", { t
     assert.equal((await accept(otherUser)).status, 403);
     const signed = await member(email);
     await refused(id, signed);
-    assert.equal((await accept(signed)).status, 204);
+    assert.equal((await accept(signed)).status, 200);
+    await refused(id, signed);
+    assert.equal((await api("/api/invitations/" + grant.id + "/approve", "POST", { email })).status, 204);
     assert.equal((await accept(signed)).status, 403);
     assert.equal((await api("/api/invitations", "POST", {}, signed)).status, 404);
     assert.equal((await api("/api/auth/settings", "GET", undefined, signed)).status, 404);
     assert.equal((await api("/api/settings", "PUT", {}, signed)).status, 404);
     assert.equal((await api("/api/devices/" + different, "DELETE", undefined, signed)).status, 404);
     assert.equal((await api("/api/devices/" + id, "DELETE", undefined, signed)).status, 404);
-    assert.equal((await api("/api/devices/" + different, "PATCH", { name: "Other" }, signed)).status, 403);
-    assert.equal((await api("/api/devices/" + id, "PATCH", { name: "Lab" }, signed)).status, access === "full" ? 204 : 403);
+    // Renaming and device settings are the owner's, whatever a member's access.
+    assert.equal((await api("/api/devices/" + different, "PATCH", { name: "Other" }, signed)).status, 404);
+    assert.equal((await api("/api/devices/" + id, "PATCH", { name: "Lab" }, signed)).status, 404);
+    assert.ok(!(await (await api("/api/dashboard", "GET", undefined, signed)).text()).includes("Private inventory"));
     await refused(different, signed);
     const viewer = await open(host, id, signed, access);
     if (access !== "view") {
@@ -244,7 +273,8 @@ test("mail-bound invitations, member isolation, live expiry and revocation", { t
   const token = new URL((await (await invite(email, "user")).json() as { url: string }).url).hash.slice(1);
   const signed = await member(email);
   offset += 3600001;
-  assert.equal((await api("/api/invitations/accept", "POST", { token }, signed)).status, 204, "time before acceptance does not consume granted hours");
+  assert.equal((await api("/api/invitations/accept", "POST", { token }, signed)).status, 200);
+  assert.equal((await api("/api/invitations/" + load().grants.find(g => g.email === email)!.id + "/approve", "POST", { email })).status, 204);
   const expires = load().grants.find(g => g.email === email)!.expiresAt!;
   assert.ok(expires > Date.now() + 3599000);
   update(d => { d.grants.find(g => g.email === email)!.expiresAt = Date.now() - 1; });
@@ -392,18 +422,19 @@ test("engine boundary rejects injected, binary-equivalent and elevated commands"
   assert.deepEqual(resolutionLimit("1921x0"), [1920, 0]);
 });
 
-test("unaddressed links bind once after email verification and need explicit owner approval", async () => {
+test("email-bound links bind once after email verification and need explicit owner approval", async () => {
   const { host, id, credential } = await pair("Studio");
   const email = "recipient@example.test";
-  const create = async () => {
-    const response = await api("/api/invitations", "POST", { deviceId: id, access: "view", delivery: "copy", hours: 2 });
+  assert.equal((await api("/api/invitations", "POST", { deviceId: id, access: "view", delivery: "copy" })).status, 400);
+  const create = async (recipient = email) => {
+    const response = await api("/api/invitations", "POST", { deviceId: id, email: recipient.toUpperCase(), access: "view", delivery: "copy", hours: 2 });
     assert.equal(response.status, 201);
     return new URL((await response.json() as {url: string}).url).hash.slice(1);
   };
   const token = await create();
   const challenge = await requestCode(email, token);
   const code = challenge.code;
-  assert.equal(load().grants.at(-1)!.email, "");
+  assert.equal(load().grants.at(-1)!.email, email);
   const signIn = await api("/api/member/sign-in", "POST", { id: challenge.id, code }, "");
   assert.equal(signIn.status, 200);
   const signed = signIn.headers.get("set-cookie")!.split(";")[0]!;
@@ -443,7 +474,7 @@ test("unaddressed links bind once after email verification and need explicit own
   for (const tag of ["Sign-in", "Invite", "Pairing", "User", "Session", "Device"]) assert.ok(after.events.some(e => e.tag === tag));
   assert.equal((await snapshot(signed)).events.length, 0);
   for (const secret of [token, credential, code, signed]) assert.ok(!JSON.stringify(after.events).includes(secret));
-  const expired = await create();
+  const expired = await create("expired@example.test");
   update(d => { d.grants.at(-1)!.inviteUntil = Date.now() - 1; });
   assert.equal((await api("/api/invitations/accept", "POST", { token: expired }, signed)).status, 403);
   const gone = once(host, "close");

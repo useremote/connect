@@ -14,8 +14,10 @@ import {
   type SignInMethods,
   type SsoConfig,
   type Device,
+  type DevicePolicy,
   type DeviceSettings,
   type DeviceType,
+  type GrantPermissions,
   type HistoryEntry,
   type Me,
   type Passkey,
@@ -25,6 +27,8 @@ import {
   type Session,
   type SessionSettings,
   type StreamStats,
+  type TemporaryPermission,
+  type TemporaryPermissionRequest,
   type User,
 } from "./types";
 
@@ -48,6 +52,7 @@ export interface State {
   devices: Device[];
   sessions: Session[];
   users: User[];
+  overrides: TemporaryPermission[];
   events: AuditEvent[];
   history: HistoryEntry[];
   passkeys: Passkey[];
@@ -96,6 +101,7 @@ let state: State = {
   devices: [],
   sessions: [],
   users: [],
+  overrides: [],
   events: [],
   history: [],
   passkeys: [],
@@ -130,7 +136,30 @@ function same<T>(old: T | undefined, next: T): T {
   return old !== undefined && JSON.stringify(old) === JSON.stringify(next) ? old : next;
 }
 
+const availability = new Map<string, { online: boolean; changed: number; lastAlert: number }>();
+
+// Require two polls to agree, and coalesce flapping hosts for one minute.
+function observeAvailability(devices: Device[]) {
+  const now = Date.now();
+  const tracked = new Set<string>();
+  for (const d of devices) {
+    if (!d.organization?.notify) continue;
+    tracked.add(d.id);
+    const online = d.status !== "offline";
+    const prior = availability.get(d.id);
+    if (!prior) availability.set(d.id, { online, changed: 0, lastAlert: 0 });
+    else if (prior.online === online) prior.changed = 0;
+    else if (!prior.changed) prior.changed = now;
+    else if (now - prior.changed >= 4000 && now - prior.lastAlert >= 60000) {
+      toasts.add({ title: d.name + (online ? " is online" : " is offline"), timeout: 5000 });
+      availability.set(d.id, { online, changed: 0, lastAlert: now });
+    }
+  }
+  for (const id of availability.keys()) if (!tracked.has(id)) availability.delete(id);
+}
+
 export function hydrate(data: Partial<ServerData>) {
+  if (data.devices) observeAvailability(data.devices);
   if (data.devices)
     data = {
       ...data,
@@ -297,7 +326,7 @@ export const actions = {
 
   async signOut() {
     if (await run(() => backend.signOut(), "Couldn't sign out")) {
-      setState({ me: null, paletteOpen: false, dialog: { kind: null, payload: {} }, authSettings: null });
+      setState({ me: null, paletteOpen: false, dialog: { kind: null, payload: {} }, authSettings: null, overrides: [] });
       void actions.refreshAuthStatus();
     }
   },
@@ -313,50 +342,65 @@ export const actions = {
 
   addDevice: (code: string) => run(() => backend.addDevice(code), "Couldn't pair the device", "Device paired"),
 
-  async editDevice(id: string, name: string, type: DeviceType) {
+  async editDevice(id: string, name: string, type: DeviceType, organization: Device["organization"]) {
     const d = deviceById(id);
-    if (!d) return false;
-    const ok = await run(() => backend.editDevice(id, name.trim() || d.name, type), "Couldn't update the device", "Device updated");
-    if (ok) updateDevice(id, { name: name.trim() || d.name, type });
+    if (!d || state.me?.role !== "Admin") return false;
+    const ok = await run(() => backend.editDevice(id, name.trim() || d.name, type, organization), "Couldn't update the device", "Device updated");
+    if (ok) updateDevice(id, { name: name.trim() || d.name, type, organization });
     return ok;
   },
 
   async saveDeviceSettings(id: string, settings: DeviceSettings, name: string) {
     const d = deviceById(id);
-    if (!d) return false;
+    if (!d || state.me?.role !== "Admin") return false;
     const ok = await run(() => backend.saveDeviceSettings(id, settings, name.trim() || d.name), "Couldn't save the settings", "Settings saved");
     if (ok) updateDevice(id, { settings, name: name.trim() || d.name });
     return ok;
   },
 
   removeDevice: (id: string) => run(() => backend.removeDevice(id), "Couldn't remove the device", "Device removed"),
+  saveDevicePolicy: (id: string, policy: DevicePolicy) => run(() => backend.saveDevicePolicy(id, policy), "Couldn't save the device policy", "Device policy saved"),
 
   async refreshDashboard() {
     await run(() => backend.refreshDashboard(), "Couldn't refresh devices");
   },
-  emailInvite: (url: string, email: string) => run(() => backend.emailInvite(url, email), "Couldn't send the invitation", "Invitation sent"),
   approveInvite: (id: string, email: string) => run(() => backend.approveInvite(id, email), "Couldn't approve access", "Access approved"),
+  saveGrantPermissions: (id: string, permissions: GrantPermissions) => run(() => backend.saveGrantPermissions(id, permissions), "Couldn't save permissions", "Permissions saved"),
+  grantTemporaryPermission: (request: TemporaryPermissionRequest) =>
+    run(() => backend.grantTemporaryPermission(request), "Couldn't grant temporary access", "Temporary access granted"),
+  revokeTemporaryPermission: (id: string) =>
+    run(() => backend.revokeTemporaryPermission(id), "Couldn't revoke the temporary permission", "Temporary permission revoked"),
 
   async disconnect(sessionId: string) {
     const ses = state.sessions.find((s) => s.id === sessionId);
-    if (!ses) return;
+    const me = state.me;
+    if (!ses || !me || (me.role !== "Admin" && (ses.userId !== me.id || ses.pending))) return;
     const d = deviceById(ses.deviceId);
-    if (await run(() => backend.disconnect(sessionId), "Couldn't disconnect the session")) {
-      setState((s) => ({ sessions: s.sessions.filter((x) => x.id !== sessionId), endedBanner: `${ses.user}'s session on ${d?.name ?? "the device"} ended.` }));
+    const onError = ses.pending ? "Couldn't deny the request" : "Couldn't disconnect the session";
+    if (await run(() => backend.disconnect(sessionId), onError)) {
+      const endedBanner = ses.pending ? null : `${ses.user}'s session on ${d?.name ?? "the device"} ended.`;
+      setState((s) => ({ sessions: s.sessions.filter((x) => x.id !== sessionId), endedBanner }));
+      if (ses.pending) toasts.add({ title: "Connection denied", timeout: 5000 });
     }
   },
 
+  approveSession(sessionId: string) {
+    if (state.me?.role !== "Admin" || !state.sessions.some(s => s.id === sessionId && s.pending)) return;
+    return run(() => backend.approveSession(sessionId), "Couldn't approve the session", "Session approved");
+  },
+
   endOwnSession: (deviceId: string) => run(() => backend.endOwnSession(deviceId), "Couldn't end the session"),
+  deleteHistorySession: (id: string) => run(() => backend.deleteHistorySession(id), "Couldn't delete the session", "Session deleted from history"),
+  clearHistory: () => run(() => backend.clearHistory(), "Couldn't clear the session history", "Session history cleared"),
   sendKeys: (deviceId: string, combo: string) => run(() => backend.sendKeys(deviceId, combo), `Couldn't send ${combo}`),
 
   /** Resolves to the invitation result, or null when it failed. Email shows a toast; a copied link is for the dialog to show. */
-  async inviteUser(req: InviteRequest): Promise<{ url?: string; emailAvailable?: boolean } | null> {
+  async inviteUser(req: InviteRequest): Promise<{ url: string } | null> {
     try {
       const result = await backend.inviteUser(req);
-      if (req.delivery === "email") toasts.add({ title: `Invite sent to ${req.email}`, timeout: 5000 });
       return result;
     } catch (e) {
-      failed(req.delivery === "email" ? "Couldn't send the invite" : "Couldn't create the invite link", e);
+      failed("Couldn't create the invite link", e);
       return null;
     }
   },

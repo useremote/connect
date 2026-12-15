@@ -7,6 +7,7 @@ import { Empty } from "@cloudflare/kumo/components/empty";
 import { Button } from "@cloudflare/kumo/components/button";
 import { LinkProvider } from "@cloudflare/kumo/utils";
 import { AppLink, Redirect, match, navigate, useLocation } from "./lib/router";
+import { defaultConnectAccess, isAccess } from "./lib/access";
 import { actions, toasts, useStore } from "./lib/store";
 import { AppCommandPalette } from "./components/command-palette";
 import { GlobalDialogs } from "./components/dialogs";
@@ -75,12 +76,15 @@ function Routes() {
   if (path === "/sessions") return <SessionsPage />;
   if (path === "/users") return <UsersPage />;
   if (path === "/history") return <HistoryPage tab="sessions" />;
-  if (path === "/history/events") return <HistoryPage tab="events" />;
+  if (path === "/history/events") return <HistoryPage tab="activity" />;
+  if (path === "/history/security") return <HistoryPage tab="security" />;
   if (path === "/settings") return <SettingsPage tab="general" />;
   if (path === "/settings/health") return <SettingsPage tab="health" />;
   if (path === "/account" || path === "/account/authentication") return <AccountPage />;
-  if ((m = match("/connect/:id", path))) return <ConnectPage key={m.id} id={m.id} />;
-  if ((m = match("/session/:id", path))) return <SessionPage key={m.id} id={m.id} />;
+  const access = query.get("access");
+  const requestedAccess = isAccess(access) ? access : defaultConnectAccess;
+  if ((m = match("/connect/:id", path))) return <ConnectPage key={`${m.id}:${requestedAccess}`} id={m.id} requestedAccess={requestedAccess} />;
+  if ((m = match("/session/:id", path))) return <SessionPage key={`${m.id}:${requestedAccess}`} id={m.id} requestedAccess={requestedAccess} />;
   return <NotFound />;
 }
 

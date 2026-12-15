@@ -48,10 +48,32 @@ try {
     assert.equal(await add.getByLabel("Pairing code", { exact: false }).inputValue(), "ABCDE FGHJK");
     for (const gone of ["Dashboard address", "Host key"]) assert.equal(await add.getByText(gone).count(), 0, gone);
     await shot("add-device-" + width);
+    const download = page.waitForEvent("download");
+    await button("Download setup").click();
+    const file = await download;
+    assert.equal(file.suggestedFilename(), "dashboard.remote-setup");
+    assert.equal((await import("node:fs")).readFileSync(await file.path(), "utf8"), "remote-setup:" + origin);
     await add.getByRole("button", { name: "Pair device" }).click();
     await page.getByText("Invalid or expired pairing code.").first().waitFor();
     await page.keyboard.press("Escape");
   }
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await page.goto(origin + "/devices/" + "a".repeat(32));
+  await button("Edit Test desktop").click();
+  await page.getByLabel("Group", { exact: true }).fill("Workshop");
+  await page.getByLabel("Private notes").fill("Assembly desk");
+  await page.getByRole("switch", { name: /online and offline/ }).click();
+  await page.setViewportSize({ width: 390, height: 800 });
+  await shot("device-organization");
+  await button("Save").click();
+  await page.getByText("Assembly desk", { exact: true }).waitFor();
+  assert.equal(load().devices[0].organization.notify, true);
+  await page.goto(origin + "/devices");
+  await page.getByLabel("Search devices").fill("Assembly");
+  await page.getByText("Workshop", { exact: true }).first().waitFor();
+  await page.goto(origin + "/sessions");
+  await page.getByText(/this browser/).waitFor();
+  await shot("browser-sessions");
   await page.setViewportSize({ width: 1280, height: 720 });
   let invitationBody;
   page.on("request", r => { if (r.url().endsWith("/api/invitations") && r.method() === "POST") invitationBody = r.postDataJSON(); });
@@ -59,7 +81,7 @@ try {
   await button("Invite user").click();
   const dialog = page.getByRole("dialog");
   await dialog.waitFor();
-  assert.equal(await dialog.getByPlaceholder("name@example.com").count(), 0, "no email in the first step");
+  assert.equal(await dialog.getByPlaceholder("name@example.com").count(), 1, "email in the first step");
   assert.ok(await button("Create invite").isDisabled());
   const accessSelect = dialog.getByRole("combobox", { name: "Access", exact: false }).first();
   const labels = await dialog.locator("label, [id$='-label']").allInnerTexts();
@@ -74,6 +96,8 @@ try {
   assert.deepEqual(await page.getByRole("option").allInnerTexts(), ["Full Access", "User Access", "View Only"]);
   await shot("invite-access-open");
   await page.getByRole("option", { name: "User Access", exact: true }).click();
+  assert.ok(await button("Create invite").isDisabled());
+  await dialog.getByPlaceholder("name@example.com").fill("friend@example.test");
   assert.ok(await button("Create invite").isEnabled());
   await duration.fill("0");
   await dialog.getByText("Enter a whole number of hours from 1 to 8760.", { exact: true }).waitFor();
@@ -91,11 +115,9 @@ try {
   assert.equal(load().grants[0].access, "user");
   assert.equal(invitationBody.access, "user");
   assert.equal(invitationBody.hours, 2);
-  assert.equal("email" in invitationBody && invitationBody.email !== undefined, false);
+  assert.equal(invitationBody.email, "friend@example.test");
   assert.equal("role" in invitationBody, false);
-  await button("Send email").tap();
-  await dialog.getByPlaceholder("name@example.com").waitFor();
-  await shot("invite-mobile-email");
+  assert.ok(await button("Send email").isDisabled());
   await page.keyboard.press("Escape");
   await dialog.waitFor({ state: "hidden" });
   for (const width of [1280, 390]) {
@@ -107,6 +129,7 @@ try {
     await page.getByRole("option", { name: "View Only", exact: true }).waitFor();
     await shot("invite-select-open-" + width);
     await page.getByRole("option", { name: "View Only", exact: true }).click();
+    await dialog.getByPlaceholder("name@example.com").fill("friend" + width + "@example.test");
     await dialog.getByLabel("Access duration").fill("24");
     await shot("invite-filled-" + width);
     await button("Create invite").scrollIntoViewIfNeeded();
@@ -115,18 +138,12 @@ try {
     await page.getByText("Invite link ready", { exact: true }).waitFor();
     assert.ok(await button("Copy link").isVisible());
     await shot("invite-link-ready-" + width);
-    await button("Send email").click();
-    await dialog.getByPlaceholder("name@example.com").fill(`friend${width}@example.test`);
-    const send = button("Send");
-    await send.scrollIntoViewIfNeeded();
-    // Disabled with an explanation when the server can't send mail, enabled otherwise.
-    if (await send.isDisabled()) await dialog.getByText("Email isn't set up on this server.", { exact: false }).waitFor();
-    await shot("invite-email-" + width);
+    assert.ok(await button("Send email").isDisabled());
     await page.keyboard.press("Escape");
     await dialog.waitFor({ state: "hidden" });
   }
   await page.goto(origin + "/settings", { waitUntil: "networkidle" });
-  await page.getByLabel("Server name").first().fill("Lab");
+  await page.getByLabel("Server name", { exact: true }).first().fill("Lab");
   await shot("global-mobile");
   await Promise.all([page.waitForResponse(r => r.url().endsWith("/api/dashboard")), button("Save changes").click()]);
   assert.equal(load().server.instance_name, "Lab");
@@ -177,7 +194,7 @@ try {
     await page.getByText("Not available yet in Remote.", { exact: false }).waitFor();
     await shot("disabled-restart-" + width);
   }
-  // Rename belongs to the owner. A full-access member sees no pencil and no name field.
+  // Device-wide settings belong to the owner, including when a member can use Full Access mode.
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.goto(origin + "/devices/" + id);
   await page.getByRole("button", { name: "Edit Test desktop" }).waitFor();
@@ -191,12 +208,13 @@ try {
   await page.goto(origin + "/devices/" + id);
   await page.getByRole("heading", { name: "Test desktop" }).waitFor();
   assert.equal(await page.getByRole("button", { name: "Edit Test desktop" }).count(), 0, "member cannot rename");
+  assert.equal(await page.getByRole("button", { name: "More actions for Test desktop" }).count(), 0, "member sees no host administration menu");
   // The update check is the owner's: no button, and the page never asks the server.
   await page.getByRole("button", { name: "Settings", exact: true }).waitFor();
   assert.equal(await page.getByRole("button", { name: /^(Check for updates|Update available)/ }).count(), 0, "member sees no update button");
   await shot("device-member");
   await page.goto(origin + "/devices/" + id + "/settings");
-  await page.getByText("Picture", { exact: true }).first().waitFor();
+  await page.getByText("Device settings are managed by the owner").waitFor();
   assert.equal(await page.getByLabel("Device name").count(), 0, "member has no name field");
   await shot("device-settings-member");
   asMember = false;

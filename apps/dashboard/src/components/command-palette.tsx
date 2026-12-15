@@ -1,6 +1,5 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { CommandPalette } from "@cloudflare/kumo/components/command-palette";
-import { Tooltip } from "@cloudflare/kumo/components/tooltip";
 import {
   CellSignalHighIcon,
   ClockCounterClockwiseIcon,
@@ -11,10 +10,10 @@ import {
   UsersIcon,
 } from "@phosphor-icons/react";
 import { navigate } from "../lib/router";
+import { accessLabel, accessModes } from "../lib/access";
 import { getState, openDialog, setState, useStore } from "../lib/store";
 import { deviceIcon } from "../lib/icons";
-import { connectUnavailable, startConnect } from "../pages/connect";
-import { statusLabel } from "./common";
+import { connectModeUnavailable, startConnect } from "../pages/connect";
 
 interface Item {
   id: string;
@@ -53,14 +52,14 @@ export function AppCommandPalette() {
       {
         id: "devices",
         label: "Devices",
-        items: devices.map((d) => ({
-          id: d.id,
-          title: d.name,
-          hint: statusLabel[d.status],
-          unavailable: connectUnavailable(d),
+        items: devices.flatMap((d) => accessModes.map(access => ({
+          id: `${d.id}:${access}`,
+          title: `Connect to ${d.name}`,
+          hint: accessLabel[access],
+          unavailable: connectModeUnavailable(d, access),
           icon: Icon(deviceIcon(d.type)),
-          run: () => startConnect(d.id),
-        })),
+          run: () => startConnect(d.id, access),
+        }))),
       },
       {
         id: "pages",
@@ -119,13 +118,16 @@ export function AppCommandPalette() {
                   const label = (
                     <span className="flex w-full items-center gap-3">
                       <span className="text-kumo-subtle">{item.icon}</span>
-                      <span className="flex-1">{item.title}</span>
-                      <span className="text-sm text-kumo-subtle">{item.hint}</span>
+                      <span className="grid flex-1 gap-0.5">
+                        <span>{item.title}</span>
+                        {item.unavailable && <span className="text-sm">{item.unavailable}</span>}
+                      </span>
+                      <span className="shrink-0 text-sm text-kumo-subtle">{item.hint}</span>
                     </span>
                   );
                   return (
                     <CommandPalette.Item key={item.id} value={item} disabled={!!item.unavailable} onClick={() => select(item)}>
-                      {item.unavailable ? <Tooltip content={item.unavailable} render={label} /> : label}
+                      {label}
                     </CommandPalette.Item>
                   );
                 }}

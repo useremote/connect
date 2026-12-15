@@ -2,7 +2,7 @@ import { Button } from "@cloudflare/kumo/components/button";
 import { Empty } from "@cloudflare/kumo/components/empty";
 import { Select } from "@cloudflare/kumo/components/select";
 import { Table } from "@cloudflare/kumo/components/table";
-import { ArrowUpRightIcon, DesktopIcon, PlusIcon, PowerIcon } from "@phosphor-icons/react";
+import { ArrowUpRightIcon, DesktopIcon, PlusIcon } from "@phosphor-icons/react";
 import type { Device } from "../lib/types";
 import { AppLink, navigate, useLocation } from "../lib/router";
 import { actions, openDialog, useStore } from "../lib/store";
@@ -10,29 +10,13 @@ import { deviceIcon } from "../lib/icons";
 import { Card, CopyButton, DashboardRefreshButton, LocalTimestamp, PageHeader, PinToggle, SearchInput, StatusBadge, statusLabel } from "../components/common";
 import { DeviceMenu } from "../components/dialogs";
 import { AppShell } from "../components/shell";
-import { connectUnavailable, startConnect } from "./connect";
-
-export function ConnectButton({ device }: { device: Device }) {
-  const reason = connectUnavailable(device);
-  return (
-    <Button
-      variant={reason ? "secondary" : "primary"}
-      icon={<PowerIcon />}
-      disabled={!!reason}
-      title={reason}
-      onClick={() => startConnect(device.id)}
-      aria-label={`Connect to ${device.name}`}
-    >
-      Connect
-    </Button>
-  );
-}
+import { ConnectButton } from "../components/connect-button";
 
 const statusFilter: Record<string, string> = { all: "All statuses", ...statusLabel };
 
 function setQuery(key: string, value: string) {
   const url = new URL(window.location.href);
-  if (!value || value === "all") url.searchParams.delete(key);
+  if (!value || (key === "status" && value === "all")) url.searchParams.delete(key);
   else url.searchParams.set(key, value);
   navigate(url.pathname + url.search, { replace: true });
 }
@@ -42,10 +26,12 @@ export function DevicesPage() {
   const devices = useStore((s) => s.devices);
   const { query } = useLocation();
   const status = query.get("status") ?? "all";
+  const group = query.get("group") ?? "";
+  const groups = [...new Set(devices.map(d => d.organization?.group).filter((g): g is string => !!g))].sort();
   const q = query.get("q") ?? "";
 
   const filtered = devices.filter(
-    (d) => (status === "all" || d.status === status) && (!q || [d.name, d.os, d.address].some((v) => v.toLowerCase().includes(q.toLowerCase()))),
+    (d) => (!group || d.organization?.group === group) && (status === "all" || d.status === status) && (!q || [d.name, d.os, d.address, d.organization?.group ?? "", d.organization?.notes ?? ""].some((v) => v.toLowerCase().includes(q.toLowerCase()))),
   );
   const available = filtered.filter((d) => d.status === "online").length;
   const connected = filtered.filter((d) => d.status === "connected").length;
@@ -88,6 +74,9 @@ export function DevicesPage() {
         </div>
       </div>
 
+      {owner && (groups.length > 0 || group) && <Select aria-label="Filter by group" className="w-full sm:w-60" value={group}
+        items={[{ value: "", label: "All groups" }, ...groups.map(value => ({ value, label: value }))]}
+        onValueChange={v => setQuery("group", v as string)} />}
       <Card>
         {filtered.length === 0 ? (
           <Empty
@@ -146,6 +135,7 @@ function DeviceRow({ device: d, showAddress, showActivity }: { device: Device; s
               </AppLink>
               <PinToggle pinned={d.pinned} name={d.name} onToggle={() => actions.togglePin(d.id)} />
             </div>
+            {d.organization?.group && <span className="truncate text-base text-kumo-subtle">{d.organization.group}</span>}
             {d.os && <span className="hidden text-base text-kumo-subtle sm:inline">{d.os}</span>}
             <span className="pt-1 sm:hidden">
               <StatusBadge status={d.status} />

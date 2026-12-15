@@ -3,7 +3,8 @@ import { Button } from "@cloudflare/kumo/components/button";
 import { Text } from "@cloudflare/kumo/components/text";
 import { HandIcon, WarningCircleIcon } from "@phosphor-icons/react";
 import { backend, NotConnectedError } from "../lib/backend";
-import type { ConnectPhase, Device } from "../lib/types";
+import { accessAtMost, accessLabel } from "../lib/access";
+import type { Access, ConnectPhase, Device } from "../lib/types";
 import { navigate } from "../lib/router";
 import { deviceById, sessionSettingsFor, useStore } from "../lib/store";
 import { deviceIcon } from "../lib/icons";
@@ -15,19 +16,24 @@ export function connectUnavailable(device: Device) {
   return undefined;
 }
 
+export function connectModeUnavailable(device: Device, access: Access) {
+  if (!accessAtMost(access, device.access)) return `Your access to this device is ${accessLabel[device.access]}.`;
+  return connectUnavailable(device);
+}
+
 /** Entry point for every Connect button and palette item. */
-export function startConnect(id: string) {
+export function startConnect(id: string, access: Access) {
   const device = deviceById(id);
-  if (!device || connectUnavailable(device)) return;
+  if (!device || connectModeUnavailable(device, access)) return;
   if (sessionSettingsFor(id).fullscreen_on_start && document.fullscreenEnabled) {
     void document.documentElement.requestFullscreen().catch(() => {});
   }
-  navigate(`/connect/${id}`);
+  navigate(`/connect/${id}?access=${access}`);
 }
 
 const fmt = (s: number) => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
 
-export function ConnectPage({ id }: { id: string }) {
+export function ConnectPage({ id, requestedAccess }: { id: string; requestedAccess: Access }) {
   const device = useStore((s) => s.devices.find((d) => d.id === id));
   const [phase, setPhase] = useState<ConnectPhase>("connecting");
   const [error, setError] = useState<string | null>(null);
@@ -42,7 +48,7 @@ export function ConnectPage({ id }: { id: string }) {
   useEffect(() => {
     const current = deviceById(id);
     if (!current) return;
-    const unavailable = connectUnavailable(current);
+    const unavailable = connectModeUnavailable(current, requestedAccess);
     if (unavailable) {
       setError(unavailable);
       return;
@@ -51,14 +57,14 @@ export function ConnectPage({ id }: { id: string }) {
     setPhase("connecting");
     setError(null);
     backend
-      .connect(id, setPhase, ctrl.signal)
-      .then(() => !ctrl.signal.aborted && navigate(`/session/${id}`, { replace: true }))
+      .connect(id, requestedAccess, setPhase, ctrl.signal)
+      .then(() => !ctrl.signal.aborted && navigate(`/session/${id}?access=${requestedAccess}`, { replace: true }))
       .catch((e: unknown) => {
         if (ctrl.signal.aborted) return;
         setError(e instanceof NotConnectedError ? "No backend is connected yet." : e instanceof Error ? e.message : String(e));
       });
     return () => ctrl.abort();
-  }, [id, attempt]);
+  }, [id, requestedAccess, attempt]);
 
   useEffect(() => {
     setSeconds(0);
@@ -79,12 +85,12 @@ export function ConnectPage({ id }: { id: string }) {
   }
 
   const DevIcon = deviceIcon(device.type);
-  const unavailable = connectUnavailable(device);
+  const unavailable = connectModeUnavailable(device, requestedAccess);
   const content = phase === "approval"
     ? {
       icon: <HandIcon size={24} />,
       title: "Waiting for approval",
-      body: `Someone at ${device.name} needs to allow this connection.`,
+      body: "The dashboard owner needs to approve this connection.",
       timer: `${fmt(seconds)} so far`,
     }
     : {
@@ -128,6 +134,7 @@ export function ConnectPage({ id }: { id: string }) {
             {content.title}
           </Text>
           <Text variant="secondary">{content.body}</Text>
+          <Text variant="secondary">{accessLabel[requestedAccess]}</Text>
         </div>
         <span className="h-5 text-base text-kumo-subtle tabular-nums">{content.timer}</span>
       </div>

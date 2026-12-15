@@ -1,44 +1,52 @@
 // Dashboard boundary for the same-origin server and stream client.
-import type { Access, ConnectPhase, DeviceSettings, DeviceType, Me, ReleaseCheck, ServerSettings, SignInMethods, SsoConfig } from "./types";
+import type { Access, ConnectPhase, Device, DeviceSettings, DeviceType, Me, ReleaseCheck, ServerSettings, SignInMethods, SsoConfig } from "./types";
+import type { DevicePolicy, GrantPermissions, TemporaryPermissionRequest } from "./types";
 
 /** A password sign-in may need the authenticator code next; single sign-on leaves the page. */
 export type SignInResult = Me | "needs-code" | "redirecting";
 
 /** An invitation. Only the owner may send one. The invited account is always a User. */
 export interface InviteRequest {
-  email?: string;
+  email: string;
   /** The device the invited person may use. */
   deviceId: string;
   access: Access;
   /** A whole number from 1 to 8760. Set, the person is a Temporary User and loses access after that many hours. */
   hours?: number;
-  /** "email" sends the invitation. "copy" returns the link for the owner to pass on. */
-  delivery: "email" | "copy";
+  delivery: "copy";
 }
 
 export interface Backend {
   // devices
   /** Pairs the computer showing this code. Its name and icon come from the Remote app. */
   addDevice(pairingCode: string): Promise<void>;
-  editDevice(id: string, name: string, type: DeviceType): Promise<void>;
+  editDevice(id: string, name: string, type: DeviceType, organization: Device["organization"]): Promise<void>;
   saveDeviceSettings(id: string, settings: DeviceSettings, name: string): Promise<void>;
+  saveDevicePolicy(id: string, policy: DevicePolicy): Promise<void>;
   removeDevice(id: string): Promise<void>;
   refreshDashboard(): Promise<void>;
 
   // sessions
   /** Resolves when the stream is ready. Call `onPhase` as it moves through approval and connecting. */
-  connect(deviceId: string, onPhase: (phase: ConnectPhase) => void, signal: AbortSignal): Promise<void>;
+  connect(deviceId: string, access: Access, onPhase: (phase: ConnectPhase) => void, signal: AbortSignal): Promise<void>;
   endOwnSession(deviceId: string): Promise<void>;
   disconnect(sessionId: string): Promise<void>;
+  approveSession(sessionId: string): Promise<void>;
   /** Mounts the remote stream into `el` and returns a cleanup function. */
-  mountStream(deviceId: string, el: HTMLElement): (() => void) | void;
+  mountStream(deviceId: string, el: HTMLElement, access: Access): (() => void) | void;
   sendKeys(deviceId: string, combo: string): Promise<void>;
+  /** Owner only. Deletes one ended session from history. The deletion is recorded as a security event. */
+  deleteHistorySession(id: string): Promise<void>;
+  /** Owner only. Deletes every ended session from history. Events are kept, and the clearing is recorded. */
+  clearHistory(): Promise<void>;
 
   // access
   /** Resolves with `url` when `delivery` is "copy". */
-  inviteUser(req: InviteRequest): Promise<{ url?: string; emailAvailable?: boolean }>;
-  emailInvite(url: string, email: string): Promise<void>;
+  inviteUser(req: InviteRequest): Promise<{ url: string }>;
   approveInvite(id: string, email: string): Promise<void>;
+  saveGrantPermissions(id: string, permissions: GrantPermissions): Promise<void>;
+  grantTemporaryPermission(request: TemporaryPermissionRequest): Promise<void>;
+  revokeTemporaryPermission(id: string): Promise<void>;
   /** Revokes the person's access. */
   removeUser(id: string): Promise<void>;
   renamePasskey(id: string, name: string): Promise<void>;

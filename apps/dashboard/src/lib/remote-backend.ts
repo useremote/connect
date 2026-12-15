@@ -1,6 +1,6 @@
 import { startAuthentication, startRegistration } from "@simplewebauthn/browser";
 import { notConnected, type Backend } from "./backend";
-import { hydrate, setState, type ServerData } from "./store";
+import { failed, hydrate, setState, type ServerData } from "./store";
 import { closeStream, connectStream, mountStream, sendKeys } from "./stream";
 import type { AuthSettings, Me, Passkey, ReleaseCheck, SignInMethods } from "./types";
 
@@ -205,7 +205,7 @@ export async function dashboard() {
       if (id !== generation) return;
       if (response.status === 401) {
         stopRefresh();
-        setState({ me: null, authSettings: null, dialog: { kind: null, payload: {} }, devices: [], users: [],
+        setState({ me: null, authSettings: null, dialog: { kind: null, payload: {} }, devices: [], users: [], overrides: [],
           history: [], events: [], sessions: [], releases: null, passkeys: [], streamStats: {}, hostInfo: [], services: [] });
         return;
       }
@@ -228,26 +228,38 @@ async function change(method: string, path: string, body?: unknown) {
   await dashboard();
 }
 
+async function changePermissions(method: string, path: string, body?: unknown) {
+  await call(method, path, body);
+  // A successful write must not be retried because the subsequent snapshot could not load.
+  await dashboard().catch(error => failed("Couldn't refresh the dashboard after updating permissions", error));
+}
+
 const devices = {
   refreshDashboard: dashboard,
   approveInvite: (id, email) => change("POST", "/api/invitations/" + id + "/approve", { email }),
-  emailInvite: (url, email) => change("POST", "/api/invitations/email", { token: new URL(url).hash.slice(1), email }),
   addDevice: pairingCode => change("POST", "/api/devices", { pairingCode }),
   removeDevice: id => change("DELETE", "/api/devices/" + id),
-  editDevice: (id, name, type) => change("PATCH", "/api/devices/" + id, { name, type }),
+  editDevice: (id, name, type, organization) => change("PATCH", "/api/devices/" + id, { name, type, organization }),
   saveDeviceSettings: (id, settings, name) => change("PATCH", "/api/devices/" + id, { settings, name }),
+  saveDevicePolicy: (id, policy) => changePermissions("PUT", "/api/devices/" + encodeURIComponent(id) + "/policy", policy),
+  saveGrantPermissions: (id, permissions) => changePermissions("PUT", "/api/grants/" + encodeURIComponent(id) + "/permissions", permissions),
+  grantTemporaryPermission: request => changePermissions("POST", "/api/overrides", request),
+  revokeTemporaryPermission: id => changePermissions("DELETE", "/api/overrides/" + encodeURIComponent(id)),
   saveServer: settings => change("PUT", "/api/settings", settings),
   async inviteUser(req) {
-    const result = await call<{ url?: string; emailAvailable?: boolean }>("POST", "/api/invitations", req);
+    const result = await call<{ url: string }>("POST", "/api/invitations", req);
     await dashboard();
     return result;
   },
   removeUser: id => change("DELETE", "/api/invitations/" + id),
-  connect: (id, phase, signal) => { phase("connecting"); return connectStream(id, signal); },
+  connect: (id, access, phase, signal) => connectStream(id, access, signal, phase),
   mountStream,
   async endOwnSession(id) { closeStream(id); },
   async sendKeys(id, combo) { sendKeys(id, combo); },
   disconnect: id => change("DELETE", "/api/sessions/" + id),
+  deleteHistorySession: id => change("DELETE", "/api/history/sessions/" + encodeURIComponent(id)),
+  clearHistory: () => change("DELETE", "/api/history/sessions", { confirm: "clear" }),
+  approveSession: id => change("POST", "/api/sessions/" + id + "/approve"),
 } satisfies Partial<Backend>;
 
 export const remoteBackend = new Proxy({ ...auth, ...devices } as Backend, {
