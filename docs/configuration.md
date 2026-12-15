@@ -19,6 +19,8 @@ Read from the environment in `apps/dashboard/server/config.ts`.
 
 The dashboard server caches successful checks for 30 minutes and failed checks for 5 minutes. The next request after the cache expires checks GitHub again. It compares the `version` in `apps/dashboard/package.json` with published, stable releases. For a private repository, the check needs a token with read access. Without one, the dashboard displays an update warning. Set `REMOTE_UPDATE_REPO` to check another repository. There is no install route. The check belongs to the owner: `GET /api/update` and `POST /api/update/check` answer members with 404, like other owner routes, and only the owner sees the update button.
 
+**Required manual configuration.** Invited people sign in with an emailed one-time code, so the dashboard needs `REMOTE_SMTP_URL` (an SMTP URL that nodemailer accepts) and `REMOTE_MAIL_FROM` (the sender address) set before anyone can accept an invitation. Without them every sign-in code request gets a 503 and invitations cannot be accepted. Invitation emails themselves stay disabled: the Send email button is intentionally disabled, and the owner copies the invitation link instead. Each invitation needs the invitee's email address, and the link is valid for seven days.
+
 Serve a built dashboard behind a reverse proxy with `REMOTE_ORIGIN` set to the public address. The proxy must keep `/api` on the same origin as the pages. If it adds its own content security policy, that policy must still allow `script-src 'self'`, `style-src 'self'` and `connect-src 'self'`.
 
 Single sign-on is configured in the dashboard under Account, Authentication. The provider needs the redirect URI `<REMOTE_ORIGIN>/auth/oidc/callback`. To link the owner on first sign-in, the provider must return the owner's email and `email_verified: true` in the ID token. Enter a new client secret when changing the issuer or client ID.
@@ -31,6 +33,7 @@ Single sign-on is configured in the dashboard under Account, Authentication. The
 | `REMOTE_UPDATE_TOKEN` | `GITHUB_TOKEN`, then none | Token that can read that repository's releases |
 | `REMOTE_ENGINE` | `remote-engine.exe` beside the app | Absolute path of the engine, for development |
 | `REMOTE_ORIGIN` | none | Fixes the dashboard address for one run. The Dashboard dialog is then unavailable |
+| `REMOTE_POWER_DRY_RUN` | off | Development only. `1` logs accepted restart, sleep and shut down requests without performing them |
 | `REMOTE_DEFAULT_DASHBOARD` | none | Read when building the app, not at run time. The dashboard address Start uses when none is saved |
 | `REMOTE_RELEASE_PUBLIC_KEY` | none | Read when building the app (`option_env!`), not at run time. The same key as the dashboard's. Without it the app offers no updates |
 
@@ -46,7 +49,9 @@ The check runs every 30 minutes against the `version` in `apps/desktop/tauri.con
 
 The installer from `npm run host -- --installer` puts `Remote.exe` and `remote-engine.exe` in one folder, which is where the app looks for the engine, so `REMOTE_ENGINE` is not needed. The settings below live outside that folder and survive installing, updating and uninstalling. See [development](development.md#windows-installer).
 
-Device name and icon are saved to `device.json` in the app config folder, `%APPDATA%\dev.remote.host\` on Windows. Restore puts the Windows computer name back. The device credential from pairing is not in this folder. It is in Windows Credential Manager as `Remote host/<dashboard address>`. Removing the device in the dashboard deletes it, and the computer is then a new, unpaired device.
+Device name and icon are saved to `device.json` in the app config folder, `%APPDATA%\dev.remote.host\` on Windows. Restore puts the Windows computer name back. The same folder holds `settings.json` (Start automatically, notifications, Keep running when closed, Share system details and the viewer allow list) and, while the emergency lock is on, `emergency-lock`. A `settings.json` that can't be read counts as the most restrictive settings until one is changed. See [host controls](security.md#host-controls).
+
+Start with Windows writes `"<path>\Remote.exe"` to `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, or `"<path>\Remote.exe" --minimized` when Start in the notification area is on. `--minimized` starts Remote without its window if the notification area icon can be created. The device credential from pairing is not in this folder. It is in Windows Credential Manager as `Remote host/<dashboard address>`. Removing the device in the dashboard deletes it, and the computer is then a new, unpaired device.
 
 ## Deployment files
 

@@ -9,7 +9,7 @@
 | Host app | `apps/desktop` | Windows host | Tauri 2 shell. Rust in `src/` owns state and commands, `ui/` is the window |
 | Shared UI | `packages/ui` | Both UIs | `theme.css` and `list-motion.ts` |
 | Shared logic | `packages/shared` | Dashboard server, dashboard page and desktop UI | `releases.ts`, version comparison and release notes |
-| Streaming engine | `engine/` | Host (planned) | Moonlight Web, built and run separately |
+| Streaming engine | `engine/` | Host | Moonlight Web, built and run separately |
 
 The apps share code only through the two packages. Add code to a package when both apps use it.
 
@@ -26,10 +26,13 @@ Browser (Preact) ---- HTTPS ----> Reverse proxy ---- HTTP ----> Dashboard server
                                                               state: .data/auth.json, activity journal beside it
 
 Host app window ---- Tauri IPC ----> Rust commands
-                                     status, start, stop, pair, unpair, edit_device, set_dashboard,
-                                     set_startup, export_diagnostics,
+                                     status, start, stop, pair, unpair, forget_pairing, edit_device,
+                                     set_dashboard, set_startup, export_diagnostics, disconnect, reconnect,
+                                     lock, unlock, save_settings, set_power_permission, transfer_status,
+                                     set_transfer_policy, cancel_transfer, send_file, quit_app,
                                      check_update, install_update, open_release
-                                     state: device.json, connection.json, Credential Manager
+                                     state: device.json, connection.json, settings.json, power.json,
+                                     transfer.json, emergency-lock, Credential Manager
 
 Host app ---- WSS ----> Dashboard server  /api/enroll (pairing), /api/host (device credential)
 Host app ---- pipes ----> remote-engine.exe  capture, encode, input
@@ -38,6 +41,18 @@ Dashboard server, Host app ---- HTTPS ----> api.github.com (release check)
 ```
 
 The host app connects out to the dashboard over WebSocket: `/api/enroll` while pairing, then `/api/host` with its device credential. The dashboard relays frames from the host to the viewer's browser and checked input back. See [pairing](security.md#pairing-and-device-credentials). Each heartbeat carries a health report: whether capture is on, host uptime, engine and app uptime while they run, CPU and memory load, the monitors, and the OS name and Remote version. The dashboard shows the fields a host reports and hides the rest.
+
+## Modules
+
+Dashboard server (`apps/dashboard/server`), beyond sign-in and the device relay in `devices.ts`:
+
+- `permissions.ts`: access modes, per-device privacy policy, per-person permissions and temporary overrides.
+- `power.ts`: owner-only restart, sleep and shut down requests relayed to a host.
+- `transfer.ts`: clipboard and file transfer relayed between viewer and host.
+- `history.ts`: the owner's deletion of ended session history. `activity.ts` holds the journal and its retention.
+- `browsers.ts`: a signed-in person's own browser sessions, which they can sign out.
+
+Host app (`apps/desktop/src`): `policy.rs` (viewer permissions), `power.rs` (power actions), `settings.rs` (`settings.json` and the emergency lock), `transfer.rs` (clipboard and files) and `tray.rs` (notification area icon, notifications, single instance), beside `bridge.rs`, `credstore.rs`, `platform.rs` and `updates.rs`.
 
 ## Trust boundaries
 
@@ -49,8 +64,8 @@ The host app connects out to the dashboard over WebSocket: `/api/enroll` while p
 
 ## Where the engine attaches
 
-Engine integration is not implemented. The planned seam is the `Backend` interface in `apps/dashboard/src/lib/backend.ts`. `apps/dashboard/src/lib/remote-backend.ts` implements the sign-in, account and update methods against the server API. Its device, session, stream, guest link, user, service and backup methods are stubs that report that nothing is connected, and `main.tsx` connects it with `authOnly: true` so the session page keeps showing its placeholder.
+Streams are carried by the dashboard. `apps/dashboard/src/lib/remote-backend.ts` implements the `Backend` interface in `apps/dashboard/src/lib/backend.ts` against the server API, and `connect` there starts a viewer stream with `connectStream` in `src/lib/stream.ts`. The server relays frames and checked input between the viewer's WebSocket and the host app (`devices.ts`).
 
 The page loads real data through `hydrate()` in `src/lib/store.ts`, which accepts any subset of state, and never guesses device status. The data shapes are in `src/lib/types.ts`.
 
-When code that talks to the engine exists, it will live in a new package, `packages/engine-client`, and the dashboard's `Backend` implementation will call it. That package does not exist yet. How the engine is built, packaged and updated is covered in [engine.md](engine.md).
+`packages/engine-client` holds the code both the server and page use to talk to the engine's protocol: allowed input lines per access level, stream settings and bitrate estimates. How the engine is built, packaged and updated is covered in [engine.md](engine.md).
