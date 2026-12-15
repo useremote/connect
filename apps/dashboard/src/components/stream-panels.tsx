@@ -17,6 +17,8 @@ import type { SessionSettings } from "../lib/types";
 type Row = [label: string, value: string | undefined, unavailable?: string];
 
 const ms = (n: number | undefined) => (n === undefined ? undefined : `${n} ms`);
+const tenths = (n: number) => `${Math.round(n * 10) / 10}`;
+const fps = (n: number | undefined) => (n === undefined ? undefined : `${Math.round(n)} fps`);
 const pressureText = { network: "network delay", decoder: "this device falling behind" };
 
 export function dashboardPathStatus(stats: ViewerStats | undefined) {
@@ -28,27 +30,38 @@ export function dashboardPathStatus(stats: ViewerStats | undefined) {
 
 /** Live measurements, grouped by where the time goes. Stages nobody measures say so instead of hiding. */
 export function StreamStatsPanel({ stats, onClose }: { stats: ViewerStats | undefined; onClose: () => void }) {
+  const isOwner = useStore((s) => s.me?.role === "Admin");
   const t = stats?.telemetry;
   const live = stats?.phase === "Connected" || stats?.phase === "Adapting";
   const adapt = stats?.adapt;
-  const groups: [string, Row[]][] = [
+  // The host engine's counters (engine README, "Stream statistics"). Like encoders and load, they are the owner's.
+  // Older engines and hosts, and hosts without Share system details, report none.
+  const e = stats?.engine;
+  const fromHost = (value: string | undefined, why: string): [string | undefined, string] =>
+    [e ? value : undefined, e ? why : isOwner ? "Not reported by the host" : "Shown to the owner only"];
+  const groups: [string, Row[], note?: string][] = [
     ["Latency", [
-      ["Host capture and encode", undefined, "Not reported by the host"],
+      ["Host encode", ...fromHost(e && e.encodeMsAvg !== null ? `${tenths(e.encodeMsAvg)} ms, p95 ${tenths(e.encodeMsP95 ?? e.encodeMsAvg)} ms` : undefined, "No frames encoded just now")],
+      ["Input to encode, host only", ...fromHost(e && e.hostInputToEncodeMs !== null ? `${tenths(e.hostInputToEncodeMs)} ms` : undefined, "Needs input and a fresh picture")],
       ["Host round trip to dashboard", ms(t?.hostRttMs), "Waiting for a reply"],
       ["Dashboard round trip", ms(t?.rttMs), "Waiting for a reply"],
       ["Added dashboard delay", t?.pingStalled ? "Reply overdue" : ms(t?.queueDelayMs), "Waiting for a reply"],
       ["Decode", ms(t?.decodeMs), "No frames decoded yet"],
       ["Draw", ms(t?.renderMs), "No frames drawn yet"],
       ["Input to display", undefined, "Not reported by the browser"],
-    ]],
+    ], e && "Host rows are measured inside the host computer only. They leave out the network, decoding and the display, so they are not end-to-end latency."],
     ["Frames", [
       ["Received", t && `${t.receivedFps} fps`],
       ["Shown", t && `${t.shownFps} fps`],
       ["Dropped by this browser", t && `${t.droppedFrames} now, ${t.droppedTotal} this connection`],
-      ["Host and transport losses", undefined, "No frame counts reported"],
+      ["Captured by the host", ...fromHost(fps(e?.capturedFps), "")],
+      ["Encoded by the host", ...fromHost(fps(e?.encodedFps), "")],
+      ["Missed by host capture", ...fromHost(e?.captureMissed === null ? undefined : String(e?.captureMissed), "Not counted by this capture method")],
+      ["Host encoder failures", ...fromHost(e && String(e.encoderDrops), "")],
+      ["Replaced in encoder queue", ...fromHost(e && String(e.encoderQueueOverflows), "")],
       ["Waiting to decode", t && String(t.decodeQueue)],
       ["Arrival jitter", ms(t?.jitterMs), "Needs a moving picture"],
-    ]],
+    ], e && "Host counts are totals since the stream or its display started."],
     ["Network", [
       ["Dashboard connection", dashboardPathStatus(stats)],
       ["Received bitrate", t && `${(t.receivedKbps / 1000).toFixed(2)} Mbps`],
@@ -74,17 +87,18 @@ export function StreamStatsPanel({ stats, onClose }: { stats: ViewerStats | unde
         <Button variant="ghost" size="sm" shape="square" aria-label="Close statistics" icon={<XIcon />} onClick={onClose} />
       </div>
       {!live && <p className="px-4 py-3 text-base text-kumo-subtle">No live measurements available.</p>}
-      {live && groups.map(([title, rows]) => (
+      {live && groups.map(([title, rows, note]) => (
         <section key={title} className="grid gap-1.5 border-b border-kumo-hairline px-4 py-3 last:border-b-0">
           <Text as="h3" bold>{title}</Text>
           <dl className="grid gap-1 text-base">
             {rows.map(([label, value, why]) => (
               <div key={label} className="flex justify-between gap-4">
                 <dt className="text-kumo-subtle">{label}</dt>
-                <dd className={value === undefined ? "text-right text-kumo-subtle" : "text-right text-kumo-default tabular-nums"}>{value ?? why ?? "Unavailable"}</dd>
+                <dd className={value === undefined ? "text-right text-kumo-subtle" : "text-right text-kumo-default tabular-nums"}>{value ?? (why || "Unavailable")}</dd>
               </div>
             ))}
           </dl>
+          {note && <p className="text-sm text-kumo-subtle">{note}</p>}
         </section>
       ))}
     </section>

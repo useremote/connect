@@ -543,8 +543,17 @@ fn health(enabled: bool, state: &Shared) -> Message {
     if let Some(codecs) = encoder_codecs() {
         report["codecs"] = codecs.clone();
     }
+    // This app's policy passes native touch lines and the engine it installs with (pinned at or after the engine's
+    // native touch) makes them a touch screen. Dashboards send fingers as native touch only to hosts that say so;
+    // older hosts, which drop the lines, keep their viewers on mouse emulation.
+    report["nativeTouch"] = json!(true);
     // Power actions this computer allows now (power.rs). Empty unless opted in here and outside the lock.
     report["power"] = json!(crate::power::advertised());
+    // Whether the owner may open a terminal now (terminal.rs). False unless allowed here and outside the lock.
+    report["terminal"] = json!(crate::terminal::advertised());
+    // Network details for Wake-on-LAN and whether this computer relays (wake.rs). Absent unless Share system details
+    // or waking others is on.
+    if let Some(wake) = crate::wake::report(share) { report["wake"] = wake; }
     let mut monitors = crate::platform::monitors();
     monitors.truncate(64); // dashboard protocol limit
     report["monitors"] = json!(monitors);
@@ -614,6 +623,34 @@ fn codec_report(raw: &str) -> Option<Value> {
     Some(json!({ "codecs": codecs, "hardware": report.get("hardware")?.as_bool()?, "yuv444": yuv444, "hdr": report.get("hdr")?.as_bool()? }))
 }
 
+/// The engine's answer to `stats` (a type 5 record, engine README "Stream statistics", version 1), cut to the fields
+/// the dashboard reads: whole numbers or decimals, never negative, null only where the engine may report none.
+/// Anything else, or a report from another version, is dropped, so nothing else the engine writes reaches the dashboard.
+fn engine_stats(raw: &[u8]) -> Option<String> {
+    const NUMBERS: [&str; 14] = ["windowMs", "captured", "encoded", "capturedFps", "encodedFps", "captureDuplicates",
+        "captureTimeouts", "encodedRepeats", "preEncodeDrops", "cadenceSkips", "encoderDrops", "encoderQueueOverflows",
+        "encoderQueueDepth", "encodeSamples"];
+    const NULLABLE: [&str; 4] = ["captureMissed", "encodeMsAvg", "encodeMsP95", "hostInputToEncodeMs"];
+    if raw.len() > ENGINE_STATS_MAX { return None; }
+    let report: Value = serde_json::from_slice(raw).ok()?;
+    let count = |v: &Value| v.as_f64().filter(|n| n.is_finite() && (0.0..=1e12).contains(n)).map(|_| v.clone());
+    if report.get("version")?.as_u64()? != 1 { return None; }
+    let display = report.get("displayId")?.as_i64().filter(|d| (-1..=1_000_000).contains(d))?;
+    let mut out = serde_json::Map::new();
+    out.insert("version".into(), json!(1));
+    out.insert("displayId".into(), json!(display));
+    for key in NUMBERS {
+        out.insert(key.into(), count(report.get(key)?)?);
+    }
+    for key in NULLABLE {
+        let value = match report.get(key) { None | Some(Value::Null) => Value::Null, Some(v) => count(v)? };
+        out.insert(key.into(), value);
+    }
+    Some(Value::Object(out).to_string())
+}
+/// The longest statistics record forwarded. Keep it equal to ENGINE_STATS_MAX in packages/engine-client.
+const ENGINE_STATS_MAX: usize = 2048;
+
 async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, hold: &mut watch::Receiver<bool>) -> Ended {
     let Ok(url) = endpoint(origin, "/api/host") else { return Ended::Dropped("Invalid dashboard address.") };
     let Ok(mut request) = url.as_str().into_client_request() else { return Ended::Dropped("Invalid dashboard address.") };
@@ -649,6 +686,8 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
     // Clipboard and file transfer for the active stream (transfer.rs). It checks the dashboard's permissions, this
     // computer's own switches and the lock on every message, and ends with the stream.
     let mut transfers = crate::transfer::Transfers::new(crate::settings::locked);
+    // The owner's terminal (terminal.rs). It ends when this session does, whatever the reason.
+    let mut terminals = crate::terminal::Terminals::new(crate::settings::locked);
     loop {
         // Whatever ended the stream (stop, removal, hold, a failed engine) ends its transfer and removes partial files.
         transfers.sync(process.as_ref().map(|p| p.id.as_str()));
@@ -656,11 +695,17 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
             _ = tokio::time::sleep_until(deadline) => return Ended::Dropped("Dashboard timed out. Reconnecting..."),
             // The guard from wait_for is released inside the block, so releasing a hold never waits on this task.
             true = async { hold.wait_for(|h| *h).await.is_ok() } => {
-                // Capture ends first: dropping the engine closes its input at once. Then the dashboard hears it.
+                // Capture and the terminal end first: dropping them stops the engine and the shell at once. Then the
+                // dashboard hears it.
+                let reason = if crate::settings::locked() { crate::terminal::Reason::Locked } else { crate::terminal::Reason::Disconnected };
+                terminals.end(reason, None);
                 if let Some(p) = process.take() {
                     let ended = Message::text(format!("ended {}", p.id));
                     drop(p);
                     let _ = timeout(Duration::from_secs(1), socket.send(ended)).await;
+                }
+                for msg in terminals.drain() {
+                    let _ = timeout(Duration::from_secs(1), socket.send(Message::text(msg))).await;
                 }
                 let _ = timeout(Duration::from_secs(1), socket.close(None)).await;
                 return Ended::Held;
@@ -682,6 +727,7 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                     }
                     Control::Unpair(ack) => {
                         process = None;
+                        terminals.end(crate::terminal::Reason::Disconnected, None);
                         removal = Some(ack);
                         deadline = tokio::time::Instant::now() + Duration::from_secs(10);
                         Message::text("unpair")
@@ -702,6 +748,7 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                 });
                 continue;
             }
+            text = terminals.next(), if validated && removal.is_none() => Message::text(text),
             frame = transfers.next(), if validated && removal.is_none() && process.is_some() => match frame {
                 crate::transfer::Out::Text(text) => Message::text(text),
                 crate::transfer::Out::Binary(bytes) => Message::binary(bytes),
@@ -801,6 +848,22 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                                     } else { continue; }
                                 } else { continue; }
                             }
+                            Some("stats") => {
+                                // The owner's stats overlay asks about once a second (devices.ts limits who and how
+                                // often). Asked of the engine only with Share system details on, at most twice a second.
+                                // Older engines ignore the line and the overlay shows nothing from the host.
+                                let share = state.lock().unwrap().policy.share_health;
+                                if let Some(p) = process.as_mut().filter(|p| p.id == id) {
+                                    if !share || *hold.borrow() || crate::settings::locked()
+                                        || p.asked_stats.is_some_and(|at| at.elapsed() < Duration::from_millis(500)) { continue; }
+                                    p.asked_stats = Some(Instant::now());
+                                    if !matches!(timeout(Duration::from_secs(1), p.input.write_all(b"stats\n")).await, Ok(Ok(()))) {
+                                        process = None;
+                                        set(state, LinkState::clear_stream);
+                                        Message::text(format!("ended {id}"))
+                                    } else { continue; }
+                                } else { continue; }
+                            }
                             Some("permissions") => {
                                 // A live change to this stream's permissions, applied at once: a transfer it no longer
                                 // allows stops before the next message is read.
@@ -816,6 +879,18 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                             Some("transfer") => {
                                 if validated && removal.is_none() { transfers.on_text(id, &data["msg"]); }
                                 continue;
+                            }
+                            Some(op) if op.starts_with("terminal-") => {
+                                // Checked by terminal.rs against the opt-in, the lock, replay and its limits.
+                                terminals.on_text(op, &data, validated && removal.is_none() && !*hold.borrow());
+                                continue;
+                            }
+                            Some("wake") => {
+                                // A magic packet for another computer on this network, checked by wake.rs against the
+                                // opt-in, the lock, replay, its rate limit and this computer's own networks.
+                                let (answer, event) = crate::wake::handle(&data, validated && removal.is_none() && !*hold.borrow());
+                                if let Some(event) = event { set(state, |s| s.record(event)); }
+                                Message::text(answer)
                             }
                             Some("power") => {
                                 // One of three fixed actions, checked by power.rs against the opt-in, the lock and replay.
@@ -852,6 +927,8 @@ struct Engine {
     id: String,
     child: Option<tokio::process::Child>,
     input: tokio::process::ChildStdin,
+    /// When the engine was last asked for statistics.
+    asked_stats: Option<Instant>,
 }
 
 impl Drop for Engine {
@@ -912,9 +989,16 @@ impl Engine {
                 }
                 let mut packet = vec![0; 16 + n as usize];
                 packet[..16].copy_from_slice(&prefix);
-                if stdout.read_exact(&mut packet[16..]).await.is_err()
-                    || out.send((stream.clone(), Some(packet))).await.is_err()
-                {
+                if stdout.read_exact(&mut packet[16..]).await.is_err() {
+                    break;
+                }
+                // Statistics travel on only as the known fields (engine_stats). A malformed report is skipped.
+                if packet[16] == 5 {
+                    let Some(report) = engine_stats(&packet[17..]) else { continue };
+                    packet.truncate(17);
+                    packet.extend_from_slice(report.as_bytes());
+                }
+                if out.send((stream.clone(), Some(packet))).await.is_err() {
                     break;
                 }
             }
@@ -924,6 +1008,7 @@ impl Engine {
             id: id.to_owned(),
             input,
             child: Some(child),
+            asked_stats: None,
         })
     }
 }
@@ -1074,6 +1159,30 @@ mod tests {
         }
     }
 
+    #[test]
+    fn engine_stats_keeps_only_known_fields() {
+        let full = r#"{"version":1,"displayId":0,"windowMs":1002,"captured":3600,"encoded":3610,"capturedFps":59.9,
+            "encodedFps":60.1,"captureMissed":4,"captureDuplicates":0,"captureTimeouts":12,"encodedRepeats":10,
+            "preEncodeDrops":2,"cadenceSkips":1,"encoderDrops":0,"encoderQueueOverflows":3,"encoderQueueDepth":1,
+            "encodeSamples":60,"encodeMsAvg":2.5,"encodeMsP95":4.75,"hostInputToEncodeMs":null,"path":"C:\\x"}"#;
+        let report: Value = serde_json::from_str(&engine_stats(full.as_bytes()).unwrap()).unwrap();
+        assert_eq!(report["encodedFps"], json!(60.1));
+        assert_eq!(report["encodeMsP95"], json!(4.75));
+        assert_eq!(report["hostInputToEncodeMs"], Value::Null);
+        assert_eq!(report["captureMissed"], json!(4));
+        assert!(report.get("path").is_none(), "unknown fields stay on this computer");
+        assert_eq!(report.as_object().unwrap().len(), 20);
+        // Nullable fields may be missing; the rest may not.
+        let sparse = full.replace(r#""captureMissed":4,"#, "");
+        assert_eq!(serde_json::from_str::<Value>(&engine_stats(sparse.as_bytes()).unwrap()).unwrap()["captureMissed"], Value::Null);
+        for bad in [String::new(), "null".into(), "[]".into(), full.replace(r#""version":1"#, r#""version":2"#),
+            full.replace(r#""encoded":3610,"#, ""), full.replace(r#""encoderDrops":0"#, r#""encoderDrops":-1"#),
+            full.replace(r#""encodeMsAvg":2.5"#, r#""encodeMsAvg":"2.5""#), full.replace(r#""displayId":0"#, r#""displayId":-2"#),
+            format!("{{\"version\":1,\"pad\":\"{}\"}}", "x".repeat(ENGINE_STATS_MAX))] {
+            assert!(engine_stats(bad.as_bytes()).is_none(), "{bad}");
+        }
+    }
+
     #[tokio::test]
     async fn control_survives_stop_and_requires_removal_ack() {
         timeout(Duration::from_secs(15), async {
@@ -1115,6 +1224,7 @@ mod tests {
                 assert!(json["uptime"].is_u64() && json["monitors"].is_array());
                 assert!(json["appUptime"].is_u64());
                 assert_eq!(json["version"], env!("CARGO_PKG_VERSION"));
+                assert_eq!(json["nativeTouch"], true, "dashboards send native touch only to hosts that say so");
                 // Started through the control channel only: the window never started the engine, so no engine uptime.
                 assert!(json.get("engineUptime").is_none());
             };

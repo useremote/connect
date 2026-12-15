@@ -1,7 +1,7 @@
 import { randomBytes, randomInt, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, Server } from "node:http";
 import { WebSocket, WebSocketServer } from "ws";
-import { allowedInput, readDecoders, readEncoders, streamConfig, STREAM_RESTART_CLOSE, type EncoderReport } from "@remote/engine-client";
+import { allowedInput, ENGINE_STATS_MAX, readDecoders, readEncoders, readEngineStats, streamConfig, STREAM_RESTART_CLOSE, type EncoderReport } from "@remote/engine-client";
 import { config } from "./config.ts";
 import { checkSameOrigin, cookies, HttpError, jsonBody, send, text, type Routes } from "./http.ts";
 import { BRIDGE_PROTOCOL } from "@remote/shared/releases";
@@ -11,6 +11,8 @@ import { activity, beginStream, clientAddress, clientName, finishStream, recover
 import { pruneSessions } from "./invites.ts";
 import { closeRelay, hostTransfer, hostTransferFrame, openRelay, transferBacklog, viewerTransfer, VIEWER_MAX_PAYLOAD } from "./transfer.ts";
 import { powerHost, powerMessage } from "./power.ts";
+import { wakeHost, wakeMessage } from "./wake.ts";
+import { revalidateTerminals, terminalHost, terminalMessage, terminalServer, terminalUpgrade } from "./terminal.ts";
 import { accessUntil, capabilities, grantFor, grantPermissions, isAccess, lower, maxAccess, overrideRows, permitsLine, policy, prunePermissions, rank, type Capabilities } from "./permissions.ts";
 
 // Close codes a viewer acts on. Only "host offline" and "access changed" are worth reconnecting after.
@@ -27,14 +29,15 @@ export const Close = {
 } as const;
 
 /** `access` is this session's mode: the one the viewer chose, lowered to their maximum. `pending` holds a stream waiting for the owner. */
-type Viewer = { user: string; /** The viewer's account id, fixed at connect so a later revocation can't change it. */ person: string; device: string; owner: string; lastSwitch?: number; socket: WebSocket; token: string; deviceId: string; access: Access; id: string; prefix: Buffer; started: number; lastInput: number; until: number; client: string; ip: string;
+type Viewer = { user: string; /** The viewer's account id, fixed at connect so a later revocation can't change it. */ person: string; device: string; owner: string; lastSwitch?: number; /** When this viewer last asked for engine statistics. */ lastStats?: number; socket: WebSocket; token: string; deviceId: string; access: Access; id: string; prefix: Buffer; started: number; lastInput: number; until: number; client: string; ip: string;
   grantId?: string; approved?: boolean; caps: Capabilities; pending?: { codec: string; options: string; displayId: unknown; expires: number };
   /** The mode the host's engine runs in: the session's, but never full without the elevated permission, so hosts that ignore permissions still cannot be elevated. */
   engine: Access };
 /** `uptime` is the host computer's. Engine and app uptimes come from hosts that report them. */
-/** `codecs` is what the host's engine encodes, from hosts that report it. */
+/** `codecs` is what the host's engine encodes, from hosts that report it. `nativeTouch` is true only from hosts whose
+ * app and engine take native touch lines; an older host drops them, so its viewers keep mouse emulation. */
 type LocalAllow = Pick<Capabilities, "input" | "elevated" | "displays" | "audio">;
-type Health = { localAllow?: LocalAllow; enabled: boolean; uptime: number; engineUptime?: number; appUptime?: number; cpu?: number; memory?: number; monitors: { id: number; name: string }[]; codecs?: EncoderReport };
+type Health = { localAllow?: LocalAllow; enabled: boolean; uptime: number; engineUptime?: number; appUptime?: number; cpu?: number; memory?: number; monitors: { id: number; name: string }[]; codecs?: EncoderReport; nativeTouch?: boolean };
 /** What the host app says about itself. Kept after it disconnects, until the dashboard restarts. */
 type System = { os?: string; version?: string; hardware?: { processor?: string; graphics?: string; ramMiB?: number; engine?: string } };
 // Reuse the control socket heartbeat. Keep the host leg separate from viewer RTT.
@@ -63,7 +66,8 @@ function healthReport(raw: string): (Health & System) | undefined {
     cpu: percent(h.cpu), memory: percent(h.memory), monitors: h.monitors.map(({id, name}) => ({id, name})),
     hardware: { processor: label(h.hardware?.processor, 160), graphics: label(h.hardware?.graphics, 512),
       ramMiB: seconds(h.hardware?.ramMiB), engine: label(h.hardware?.engine, 40)?.match(/^[a-f0-9]{40}$/i)?.[0] },
-    os: label(h.os, 100), version: label(h.version, 32), codecs: readEncoders((h as { codecs?: unknown }).codecs) };
+    os: label(h.os, 100), version: label(h.version, 32), codecs: readEncoders((h as { codecs?: unknown }).codecs),
+    nativeTouch: (h as { nativeTouch?: unknown }).nativeTouch === true };
 }
 type Enrollment = { socket: WebSocket; name: string; type: string; until: number; ip: string };
 
@@ -199,6 +203,7 @@ function check(d: AuthData, host: Host, v: Viewer, idle: number) {
 // Runs synchronously after every request that can change access (see app.ts) and on a timer
 // that covers wall-clock expiry, idle limits and edits by the reset CLI. Input never reads the file.
 export function revalidate() {
+  revalidateTerminals();
   if (!hosts.size) return;
   try {
     const d = load();
@@ -265,6 +270,8 @@ function register(socket: WebSocket, deviceId: string, owner: string, name: stri
   });
   hosts.set(deviceId, host);
   powerHost(deviceId, socket, credentialHash);
+  wakeHost(deviceId, socket, credentialHash);
+  terminalHost(deviceId, socket, credentialHash);
   // The protocol lets the host app offer only updates this dashboard can serve.
   socket.send(JSON.stringify({ op: "paired", protocol: BRIDGE_PROTOCOL }));
   probeHost(socket);
@@ -285,6 +292,15 @@ function register(socket: WebSocket, deviceId: string, owner: string, name: stri
       if (data[16] === 4) {
         if (data.length === 21 && viewer.socket.readyState === WebSocket.OPEN)
           viewer.socket.send(JSON.stringify({ displayId: data.readInt32BE(17) }));
+        return;
+      }
+      if (data[16] === 5) {
+        // Engine statistics (type 5), asked for by the stats overlay. Like a host's encoders and load, they are the
+        // owner's: other viewers never ask, and a record that reaches one anyway goes no further.
+        if (viewer.person !== viewer.owner || data.length > 17 + ENGINE_STATS_MAX || viewer.socket.readyState !== WebSocket.OPEN) return;
+        let engineStats;
+        try { engineStats = readEngineStats(JSON.parse(data.subarray(17).toString("utf8"))); } catch { /* malformed: dropped */ }
+        if (engineStats) viewer.socket.send(JSON.stringify({ engineStats }));
         return;
       }
       if (hostTransferFrame(viewer, data.subarray(16))) return;
@@ -313,8 +329,10 @@ function register(socket: WebSocket, deviceId: string, owner: string, name: stri
       } catch { socket.close(1011, "Unpair failed"); }
       return;
     }
-    // Power answers, and the actions a health report offers (power.ts).
+    // Power answers, and the actions a health report offers (power.ts). Terminal messages (terminal.ts).
     if (powerMessage(deviceId, socket, message)) return;
+    if (wakeMessage(deviceId, socket, message)) return; // relay answers, and network details in health reports (wake.ts)
+    if (terminalMessage(deviceId, socket, message)) return;
     const report = healthReport(message);
     if (report) {
       const { os, version, hardware, ...health } = report;
@@ -400,6 +418,13 @@ function attach(socket: WebSocket, token: string, deviceId: string, client: stri
       }
       // Nothing reaches the host before the owner approves, and waiting is not activity.
       if (viewer.pending) return;
+      if (line === "stats") {
+        // The stats overlay polls the engine (engine README, "Stream statistics"). Owner only, at most about once a
+        // second, and not activity. Hosts and engines that don't answer simply leave the overlay's host rows empty.
+        if (viewer.person !== viewer.owner || (viewer.lastStats !== undefined && now - viewer.lastStats < 900)) return;
+        viewer.lastStats = now;
+        return host.socket.send(JSON.stringify({ op: "stats", id }));
+      }
       const selection = /^display (-1|0|[1-9][0-9]?)$/.exec(line);
       if (selection) {
         if (!viewer.caps.displays) return;
@@ -408,6 +433,8 @@ function attach(socket: WebSocket, token: string, deviceId: string, client: stri
         if (viewer.lastSwitch && now - viewer.lastSwitch < 500) return;
         viewer.lastSwitch = now;
       } else if (!allowedInput(viewer.access, line) || !permitsLine(viewer.caps, line)) return stop(host, Close.ended, "Input denied");
+      // A host that didn't say it takes native touch would drop it: not sent, and not activity.
+      else if (line.startsWith("touch ") && !host.health?.nativeTouch) return;
       viewer.lastInput = now;
       host.socket.send(JSON.stringify({ op: "input", id, line }));
     });
@@ -436,7 +463,8 @@ function begin(host: Host, viewer: Viewer, codec: string, options: string, displ
     return viewer.socket.close(1011, "Cannot record session");
   }
   activity(viewer.owner, viewer.user, "Session", viewer.access === "full" ? "Session started" : `Session started with ${viewer.access} access`, viewer.device, viewer.deviceId, viewer.ip);
-  viewer.socket.send(JSON.stringify({ codec, access: viewer.access, displayId, permissions: viewer.caps }));
+  // `nativeTouch` tells the page whether fingers may go as native touch; otherwise they drive the mouse.
+  viewer.socket.send(JSON.stringify({ codec, access: viewer.access, displayId, permissions: viewer.caps, nativeTouch: host.health?.nativeTouch === true }));
   host.socket.send(JSON.stringify({ op: "start", id: viewer.id, access: viewer.engine, options, viewer: viewer.user, permissions: viewer.caps }));
   openRelay(viewer, { id: viewer.id, viewer: viewer.socket, host: host.socket,
     allowed: () => host.viewer === viewer && !viewer.pending && Date.now() < viewer.until ? viewer.caps : undefined,
@@ -490,11 +518,11 @@ export function mountEngine(server: Server) {
   const enrolling = new WebSocketServer({ noServer: true, maxPayload: 1024 });
   const viewers = new WebSocketServer({ noServer: true, maxPayload: VIEWER_MAX_PAYLOAD });
   const timer = setInterval(revalidate, 250).unref();
-  const pings = heartbeat(desktop, enrolling, viewers);
+  const pings = heartbeat(desktop, enrolling, viewers, terminalServer);
   server.on("close", () => {
     clearInterval(timer);
     clearInterval(pings);
-    for (const socket of [...desktop.clients, ...enrolling.clients, ...viewers.clients]) socket.terminate();
+    for (const socket of [...desktop.clients, ...enrolling.clients, ...viewers.clients, ...terminalServer.clients]) socket.terminate();
   });
   server.on("upgrade", (req, socket, head) => {
     // Node removes its own error listener before "upgrade": without one, a reset socket would crash the server.
@@ -541,6 +569,8 @@ export function mountEngine(server: Server) {
         });
         return;
       }
+      // The owner's terminal (terminal.ts): same origin and the owner's session, checked there.
+      if (terminalUpgrade(req, socket, head, reject)) return;
       const id = /^\/api\/stream\/([a-f0-9]{32})$/.exec(url)?.[1];
       checkSameOrigin(req);
       const token = session(req);
