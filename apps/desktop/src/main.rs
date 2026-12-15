@@ -8,9 +8,11 @@ mod platform;
 mod policy;
 mod power;
 mod settings;
+mod terminal;
 mod tray;
 mod transfer;
 mod updates;
+mod wake;
 use bridge::{Bridge, Policy};
 use settings::Settings;
 
@@ -95,6 +97,10 @@ struct Status {
     settings: Settings,
     settings_problem: Option<String>,
     power_settings: power::LocalSettings,
+    /// The owner's terminal: this computer's switch for it and the one open now.
+    terminal: terminal::LocalSettings,
+    /// This computer's network adapters and Windows' wake settings, as last read (wake.rs).
+    wake: wake::LocalStatus,
 }
 
 /// A dashboard address set for one run (REMOTE_ORIGIN). It replaces the saved one and cannot be changed in the app.
@@ -150,8 +156,10 @@ impl Host {
         let dir = file.as_ref().and_then(|f| f.parent()).map(Path::to_path_buf);
         let locked = settings::load_lock(settings::lock_path(dir.as_deref()).as_deref());
         power::set_dir(dir.as_deref());
+        terminal::set_dir(dir.as_deref());
         transfer::init(dir.as_deref());
         let (saved, problem) = Settings::load(Settings::path(dir.as_deref()).as_deref());
+        wake::set_opt_in(saved.wake_others);
         let host = Host {
             bridge: Mutex::new(None),
             connection: Mutex::new(connection),
@@ -265,6 +273,8 @@ impl Host {
             settings: *self.settings.lock().unwrap(),
             settings_problem: self.settings_problem.lock().unwrap().clone(),
             power_settings: power::local_settings(self.dir()),
+            terminal: terminal::local_settings(self.dir()),
+            wake: wake::local_status(),
         }
     }
 
@@ -426,6 +436,7 @@ fn save_settings(host: State<Host>, settings: Settings) -> Result<Status, String
     }
     settings.save(Settings::path(host.dir()).as_deref())?;
     *host.settings.lock().unwrap() = settings;
+    wake::set_opt_in(settings.wake_others);
     *host.settings_problem.lock().unwrap() = None;
     if let Some(b) = host.current() {
         b.set_policy(host.policy());
@@ -448,6 +459,7 @@ fn widens(now: &Settings, next: &Settings) -> bool {
         || more(a.clipboard, b.clipboard)
         || more(a.files, b.files)
         || more(a.audio, b.audio)
+        || more(now.wake_others, next.wake_others)
 }
 
 /// Grants one action from the local window after the dashboard session has closed.
@@ -459,6 +471,31 @@ fn set_power_permission(host: State<Host>, action: String, enabled: bool) -> Res
     }
     power::save_permission(host.dir(), action, enabled)?;
     Ok(host.status())
+}
+
+/// Lets the dashboard's owner open a terminal here, or stops that. Allowing it waits until no dashboard link is
+/// up; turning it off ends any open terminal at once.
+#[tauri::command]
+fn set_terminal_permission(host: State<Host>, enabled: bool) -> Result<Status, String> {
+    if enabled && host.streaming() {
+        return Err("Disconnect from the dashboard before allowing more. You can still turn things off now.".into());
+    }
+    if !enabled {
+        terminal::end_local(terminal::Reason::Disabled);
+    }
+    terminal::save_permission(host.dir(), enabled)?;
+    Ok(host.status())
+}
+
+/// Ends the open terminal now.
+#[tauri::command]
+fn end_terminal(host: State<Host>) -> Status {
+    terminal::end_local(terminal::Reason::Local);
+    host.status()
+}
+
+pub fn tray_end_terminal() {
+    terminal::end_local(terminal::Reason::Local);
 }
 
 /// What clipboard and file transfer may do now, and the local switches. Never contains clipboard text.
@@ -850,6 +887,7 @@ fn watch(app: AppHandle) {
                     running: link.running,
                     streaming: link.streaming,
                     viewer: link.viewer.clone(),
+                    terminal: terminal::active().map(|t| t.owner),
                 };
                 if last.as_ref() != Some(&shown) {
                     if let Some(tray) = app.try_state::<tray::Tray>() {
@@ -865,6 +903,17 @@ fn watch(app: AppHandle) {
                         }
                     } else if notify && was && !shown.streaming {
                         tray::notify(&app, "Viewing ended".into(), "No one is viewing this computer now.".into());
+                    }
+                    // Always said, whatever the notification setting: a terminal can do anything this Windows user can.
+                    let had_terminal = last.as_ref().is_some_and(|l| l.terminal.is_some());
+                    if let (Some(who), false) = (&shown.terminal, had_terminal) {
+                        tray::notify(&app, "Terminal opened from the dashboard".into(),
+                            format!("{who} opened a terminal on this computer. It can do anything your Windows account can. End it in Remote."));
+                        if let Some(w) = app.get_webview_window("main") {
+                            let _ = w.request_user_attention(Some(tauri::UserAttentionType::Critical));
+                        }
+                    } else if had_terminal && shown.terminal.is_none() && notify {
+                        tray::notify(&app, "Terminal ended".into(), "No terminal is open on this computer now.".into());
                     }
                     last = Some(shown);
                 }
@@ -919,7 +968,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![status, start, stop, pair, edit_device, set_dashboard,
             unpair, forget_pairing, set_startup, export_diagnostics, check_update, install_update, open_release,
-            disconnect, reconnect, lock, unlock, save_settings, set_power_permission, quit_app,
+            disconnect, reconnect, lock, unlock, save_settings, set_power_permission, set_terminal_permission, end_terminal, quit_app,
             transfer_status, set_transfer_policy, cancel_transfer, send_file])
         .run(tauri::generate_context!())
         .expect("Remote could not start");
@@ -943,6 +992,8 @@ mod tests {
             locked: true, held: true, startup_minimized: true, settings: Settings::default(),
             settings_problem: Some("private-settings-problem".into()),
             power_settings: power::local_settings(None),
+            terminal: terminal::local_settings(None),
+            wake: wake::local_status(),
         };
         let report = diagnostics(&status);
         assert!(!report.to_string().contains("private"));

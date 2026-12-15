@@ -1,0 +1,406 @@
+// The owner's remote terminal on a paired computer. The owner only, and only where the computer allows it.
+//
+// A terminal needs, at once and for as long as it runs:
+// - the owner's own, unexpired sign-in session, checked again on every message and four times a second, so signing
+//   out or revoking that browser ends the terminal; members never reach it, whatever their access;
+// - the device's current host connection, with the credential the device is registered with, and hosting on;
+// - the computer's own opt-in, which it reports in each health report and turns off under its emergency lock or
+//   Disconnect (both also drop the connection), and which the computer checks again itself;
+// - a single-use ticket the owner's page asked for in a same-origin request, bound to the session, device and host
+//   connection, that expires;
+// - no other terminal on that computer.
+// The dashboard relays bytes and stores none of them. The activity journal records the opening, every refusal and
+// why a terminal closed, never what was typed or shown. Wire format and limits: packages/shared/terminal.ts.
+import { randomBytes } from "node:crypto";
+import type { IncomingMessage } from "node:http";
+import type { Duplex } from "node:stream";
+import { WebSocket, WebSocketServer } from "ws";
+import {
+  Bucket, closeText, INPUT_BURST_BYTES, INPUT_BYTES_PER_SECOND, IDLE_MS, isCloseReason, LIFETIME_MS, MAX_CLIENT_BYTES, OPEN_MS,
+  OUTPUT_CHUNK_BYTES, parseClient, utf8Bytes, type CloseReason,
+} from "@remote/shared/terminal";
+import { config } from "./config.ts";
+import { checkSameOrigin, cookies, HttpError, send, type Routes } from "./http.ts";
+import { authStamp, hashToken, identity, load, recentlyVerified, sessionIsValid, type AuthData } from "./store.ts";
+import { activity, clientAddress, clientName, terminalAudit } from "./activity.ts";
+
+/** Close codes the page reads: ended for good, refused, or the computer went away. */
+const CLOSED = 4001;
+const DENIED = 4003;
+const OFFLINE = 4012;
+/** Opens per device in ten minutes, refusals recorded one by one per person in ten minutes, and tickets at once. */
+const OPENS_PER_DEVICE = 10;
+const REFUSALS_LOGGED = 20;
+const WINDOW_MS = 600_000;
+const MAX_TICKETS = 100;
+/** Output queued for a browser past which it is too slow to follow, and input queued for a host. */
+const BROWSER_BACKLOG = 1024 * 1024;
+const HOST_BACKLOG = 256 * 1024;
+const ANSWER_MS = Number(process.env.REMOTE_TEST_TERMINAL_ANSWER_MS) || OPEN_MS;
+/** Browser messages of any kind accepted per second once the burst is used: keys, pasted pieces, answers, resizes. */
+const MESSAGES_PER_SECOND = 100;
+const MESSAGE_BURST = 400;
+/** Resizes go on to the computer at most this often; the last size asked for wins. */
+const RESIZE_EVERY_MS = 100;
+
+type Link = { socket: WebSocket; credentialHash: string; available: boolean; terminal?: Term };
+type Term = {
+  id: string; deviceId: string; device: string; token: string; owner: { id: string; name: string }; browser: WebSocket; link: Link;
+  ip: string; client: string; started: number; lastInput: number; open: boolean; timer?: NodeJS.Timeout; input: Bucket; ended: boolean;
+  messages: Bucket;
+  /** The account file and session expiry the last full check saw: until either changes, it still holds. */
+  checked: { stamp: string; until: number };
+  /** The size the computer has, the one the browser last asked for, and when a resize last went on. */
+  size: { cols: number; rows: number }; wanted: { cols: number; rows: number }; resized: number; resizeTimer?: NodeJS.Timeout;
+};
+type Ticket = { session: string; deviceId: string; socket: WebSocket; expires: number };
+
+const links = new Map<string, Link>(); // by device id
+const terms = new Map<string, Term>(); // by terminal id
+const tickets = new Map<string, Ticket>(); // by ticket
+const opens = new Map<string, number[]>(); // ticket times by device id
+const refusals = new Map<string, number[]>(); // refusals recorded by person or address
+
+/** The browser side. Exported so devices.ts includes it in its heartbeat and closes it with the server. */
+export const terminalServer = new WebSocketServer({ noServer: true, maxPayload: MAX_CLIENT_BYTES });
+
+const recent = (map: Map<string, number[]>, key: string, now: number) => {
+  const kept = (map.get(key) ?? []).filter(t => t > now - WINDOW_MS);
+  if (kept.length) map.set(key, kept); else map.delete(key);
+  return kept;
+};
+
+/** Records a refused attempt, at most REFUSALS_LOGGED per person or address in ten minutes, so refusals can't flood it. */
+function refused(d: AuthData, who: string, key: string, reason: string, device = "", deviceId = "", ip = "") {
+  if (!d.owner) return;
+  const now = Date.now();
+  const times = recent(refusals, key, now);
+  if (times.length >= REFUSALS_LOGGED) return;
+  refusals.set(key, [...times, now]);
+  activity(d.owner.id, who, "Terminal", `Terminal refused: ${reason}`, device, deviceId, ip);
+}
+
+/** The owner's own, unexpired session, or undefined. */
+function ownerSession(d: AuthData, token: string | undefined) {
+  return token && d.owner && sessionIsValid(token, d) && identity(token, d)?.id === d.owner.id ? d.owner : undefined;
+}
+
+/** Why the owner can't open a terminal on the device now, or undefined when they can. */
+function unavailable(d: AuthData, deviceId: string): { status: number; reason: string } | undefined {
+  const device = d.devices.find(x => x.id === deviceId);
+  if (!device) return { status: 404, reason: "Device not found." };
+  if (d.server.native_host_enabled === false) return { status: 409, reason: "Hosting is turned off in settings." };
+  const link = links.get(deviceId);
+  if (!device.credentialHash || !link || link.credentialHash !== device.credentialHash || link.socket.readyState !== WebSocket.OPEN)
+    return { status: 409, reason: "The computer is offline. It may be turned off, locked or disconnected in Remote on the computer." };
+  if (!link.available) return { status: 409, reason: "The terminal is turned off on the computer. Someone there can allow it in Remote, under Remote terminal." };
+}
+
+/** Called by devices.ts once a host has proved its credential. A new connection ends a terminal on the old one. */
+export function terminalHost(deviceId: string, socket: WebSocket, credentialHash: string) {
+  const old = links.get(deviceId);
+  if (old?.terminal) end(old.terminal, "disconnected");
+  const link: Link = { socket, credentialHash, available: false };
+  links.set(deviceId, link);
+  socket.once("close", () => {
+    if (link.terminal) end(link.terminal, "disconnected");
+    if (links.get(deviceId) === link) links.delete(deviceId);
+  });
+}
+
+const BASE64 = /^[A-Za-z0-9+/]*={0,2}$/;
+
+/**
+ * Reads what a host says about terminals. Health reports update whether it allows one and are left to devices.ts.
+ * Returns true for a terminal message, which devices.ts then ignores.
+ */
+export function terminalMessage(deviceId: string, socket: WebSocket, message: string): boolean {
+  const link = links.get(deviceId);
+  if (!link || link.socket !== socket || !message.startsWith("{")) return false;
+  let m: { op?: unknown; id?: unknown; terminal?: unknown; data?: unknown; reason?: unknown; detail?: unknown };
+  try { m = JSON.parse(message); } catch { return false; }
+  if (m?.op === "health") {
+    link.available = m.terminal === true;
+    return false;
+  }
+  if (typeof m?.op !== "string" || !m.op.startsWith("terminal-")) return false;
+  const term = link.terminal;
+  // Anything about another terminal, or a terminal already ended, is dropped.
+  if (!term || term.ended || typeof m.id !== "string" || m.id !== term.id) return true;
+  switch (m.op) {
+    case "terminal-opened":
+      if (!term.open) opened(term);
+      break;
+    case "terminal-output": {
+      if (!term.open || typeof m.data !== "string" || m.data.length > Math.ceil(OUTPUT_CHUNK_BYTES / 3) * 4 || !BASE64.test(m.data)) break;
+      const bytes = Buffer.from(m.data, "base64");
+      if (!bytes.length || bytes.length > OUTPUT_CHUNK_BYTES) break;
+      if (term.browser.bufferedAmount > BROWSER_BACKLOG) { end(term, "error", "the browser couldn't keep up"); break; }
+      term.browser.send(bytes, { binary: true });
+      break;
+    }
+    case "terminal-closed":
+      end(term, isCloseReason(m.reason) ? m.reason : "error", hostDetail(m.detail), false);
+      break;
+  }
+  return true;
+}
+
+/** The computer's own words for a refusal or error: one short line of its fixed messages, or nothing. */
+const hostDetail = (value: unknown) =>
+  typeof value === "string" && value.trim() && value.length <= 120 && !/[\u0000-\u001f\u007f]/.test(value) ? value.trim() : undefined;
+
+/** The computer confirmed: record it before anything is relayed. A terminal that can't be recorded is closed. */
+function opened(term: Term) {
+  clearTimeout(term.timer);
+  try { terminalAudit(term.owner.id, term.owner.name, "Terminal opened", term.device, term.deviceId, term.ip); }
+  catch { return end(term, "error", "the activity log is unavailable"); }
+  term.open = true;
+  term.started = term.lastInput = Date.now();
+  if (term.browser.readyState === WebSocket.OPEN) term.browser.send(JSON.stringify({ t: "status", state: "open" }));
+  // A size the browser asked for while the computer was starting the shell.
+  resize(term);
+}
+
+/** Sends the size the browser last asked for, at most once per RESIZE_EVERY_MS, once the terminal is open. */
+function resize(term: Term) {
+  if (term.ended || !term.open || term.resizeTimer) return;
+  const wait = term.resized + RESIZE_EVERY_MS - Date.now();
+  if (wait > 0) {
+    term.resizeTimer = setTimeout(() => {
+      term.resizeTimer = undefined;
+      resize(term);
+    }, wait);
+    return;
+  }
+  const { cols, rows } = term.wanted;
+  if (cols === term.size.cols && rows === term.size.rows) return;
+  if (term.link.socket.readyState !== WebSocket.OPEN) return;
+  if (term.link.socket.bufferedAmount > HOST_BACKLOG) return end(term, "error", "the computer couldn't keep up");
+  term.size = { cols, rows };
+  term.resized = Date.now();
+  term.link.socket.send(JSON.stringify({ op: "terminal-resize", id: term.id, cols, rows }));
+}
+
+/**
+ * Ends a terminal once: tells the computer (unless it told us), closes the browser and records why.
+ * `detail` adds to the recorded reason, never anything from the terminal itself.
+ */
+function end(term: Term, reason: CloseReason, detail?: string, tellHost = true) {
+  if (term.ended) return;
+  term.ended = true;
+  clearTimeout(term.timer);
+  clearTimeout(term.resizeTimer);
+  terms.delete(term.id);
+  if (term.link.terminal === term) delete term.link.terminal;
+  if (tellHost && term.link.socket.readyState === WebSocket.OPEN) term.link.socket.send(JSON.stringify({ op: "terminal-close", id: term.id, reason }));
+  const words = closeText(reason) + (detail ? `: ${detail}` : "");
+  if (term.browser.readyState === WebSocket.OPEN || term.browser.readyState === WebSocket.CONNECTING) {
+    const code = reason === "disconnected" || reason === "locked" ? OFFLINE : reason === "refused" || reason === "disabled" ? DENIED : CLOSED;
+    // A close reason is limited to 123 bytes.
+    term.browser.close(code, Buffer.from(words).subarray(0, 120).toString().replace(/�+$/, ""));
+  }
+  const text = term.open ? `Terminal closed: ${words}` : reason === "refused" ? `Terminal ${words}` : `Terminal not opened: ${words}`;
+  activity(term.owner.id, term.owner.name, "Terminal", text, term.device, term.deviceId, term.ip);
+}
+
+/**
+ * Ends every terminal whose owner session, device, host connection, computer opt-in or time limits no longer hold.
+ * devices.ts runs it four times a second and after every request that may change access.
+ */
+export function revalidateTerminals() {
+  const now = Date.now();
+  for (const [key, t] of tickets) if (t.expires <= now) tickets.delete(key);
+  if (!terms.size) return;
+  let d: AuthData;
+  try { d = load(); }
+  catch {
+    for (const term of [...terms.values()]) end(term, "error", "authorization unavailable");
+    return;
+  }
+  for (const term of [...terms.values()]) check(d, term, now);
+}
+
+function check(d: AuthData, term: Term, now: number) {
+  if (!ownerSession(d, term.token)) return end(term, "signed-out");
+  const device = d.devices.find(x => x.id === term.deviceId);
+  if (!device?.credentialHash || device.credentialHash !== term.link.credentialHash || d.server.native_host_enabled === false) return end(term, "removed");
+  live(term, now);
+}
+
+/** The checks that don't depend on the account file: the host connection, the computer's opt-in and time limits. */
+function live(term: Term, now: number) {
+  if (links.get(term.deviceId) !== term.link || term.link.socket.readyState !== WebSocket.OPEN) return end(term, "disconnected");
+  if (term.open && !term.link.available) return end(term, "disabled");
+  if (term.open && now - term.lastInput >= IDLE_MS) return end(term, "idle");
+  if (term.open && now - term.started >= LIFETIME_MS) return end(term, "lifetime");
+}
+
+/** The browser's terminal socket. Same origin and the owner's session, like the viewer endpoint, then a ticket. */
+export function terminalUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer, reject: (status?: string) => void): boolean {
+  const deviceId = /^\/api\/terminal\/([a-f0-9]{32})$/.exec(req.url ?? "")?.[1];
+  if (!(req.url ?? "").startsWith("/api/terminal/")) return false;
+  checkSameOrigin(req);
+  const token = cookies(req)[config.sessionCookie];
+  const d = load();
+  const ip = clientAddress(req);
+  const person = identity(token, d);
+  if (!deviceId || !ownerSession(d, token)) {
+    if (person) refused(d, person.name, "person " + person.id, "not the owner", d.devices.find(x => x.id === deviceId)?.name ?? "", deviceId ?? "", ip);
+    reject();
+    return true;
+  }
+  terminalServer.handleUpgrade(req, socket, head, ws => {
+    ws.on("error", () => ws.terminate());
+    attach(ws, token!, deviceId, ip, clientName(req.headers["user-agent"]));
+  });
+  return true;
+}
+
+function attach(browser: WebSocket, token: string, deviceId: string, ip: string, client: string) {
+  const timeout = setTimeout(() => browser.terminate(), 10_000);
+  browser.once("close", () => clearTimeout(timeout));
+  browser.once("message", (data, binary) => {
+    clearTimeout(timeout);
+    let d: AuthData;
+    try { d = load(); } catch { return browser.close(1011, "Authorization unavailable"); }
+    const owner = ownerSession(d, token);
+    if (!owner) return browser.close(DENIED, "Sign in again.");
+    const device = d.devices.find(x => x.id === deviceId);
+    const first = binary ? undefined : parseClient(data.toString());
+    if (first?.t !== "open") return browser.close(DENIED, "Invalid request.");
+    const ticket = tickets.get(first.ticket);
+    // Used up by this attempt whatever follows, so a ticket is never replayed.
+    tickets.delete(first.ticket);
+    const link = links.get(deviceId);
+    const refuse = (reason: string, code = DENIED) => {
+      refused(d, owner.name, "person " + owner.id, reason, device?.name ?? "", deviceId, ip);
+      browser.close(code, reason.slice(0, 120));
+    };
+    if (!ticket || ticket.expires <= Date.now() || ticket.session !== hashToken(token) || ticket.deviceId !== deviceId)
+      return refuse("This request expired or was already used. Try again.");
+    const why = unavailable(d, deviceId);
+    if (why) return refuse(why.reason, why.status === 409 && !why.reason.startsWith("The terminal is turned off") ? OFFLINE : DENIED);
+    if (link!.socket !== ticket.socket) return refuse("The computer reconnected. Try again.", OFFLINE);
+    if (link!.terminal) return refuse("A terminal is already open on this computer. End it first.");
+    const now = Date.now();
+    const term: Term = { id: randomBytes(16).toString("hex"), deviceId, device: device!.name, token, owner: { id: owner.id, name: owner.name }, browser,
+      link: link!, ip, client, started: now, lastInput: now, open: false, input: new Bucket(INPUT_BYTES_PER_SECOND, INPUT_BURST_BYTES), ended: false,
+      messages: new Bucket(MESSAGES_PER_SECOND, MESSAGE_BURST, now), checked: { stamp: "", until: 0 },
+      size: { cols: first.cols, rows: first.rows }, wanted: { cols: first.cols, rows: first.rows }, resized: 0 };
+    terms.set(term.id, term);
+    link!.terminal = term;
+    term.timer = setTimeout(() => end(term, "error", "the computer didn't answer"), ANSWER_MS);
+    browser.on("close", () => end(term, "browser"));
+    browser.on("message", (raw, isBinary) => {
+      if (term.ended) return;
+      const at = Date.now();
+      if (!term.messages.take(1, at)) return end(term, "error", "too many messages from the browser");
+      // The session is checked again for every message: signing out ends the terminal before input gets through.
+      // The account file is read again only when it changed or the session is due to expire; until then the last
+      // full check still holds, and only what lives outside the file is checked.
+      const stamp = authStamp();
+      if (!stamp || stamp !== term.checked.stamp || at >= term.checked.until) {
+        let current: AuthData;
+        try { current = load(); } catch { return end(term, "error", "authorization unavailable"); }
+        term.checked = { stamp, until: current.sessions[hashToken(term.token)]?.expiresAt ?? 0 };
+        check(current, term, at);
+      } else live(term, at);
+      if (term.ended) return;
+      const m = isBinary ? undefined : parseClient(raw.toString());
+      if (!m || m.t === "open") return end(term, "error", "invalid message from the browser");
+      if (m.t === "end") return end(term, "owner");
+      // Kept while the computer starts the shell, and sent on when it confirms.
+      if (m.t === "resize") {
+        term.wanted = { cols: m.cols, rows: m.rows };
+        return resize(term);
+      }
+      if (!term.open) return;
+      if (term.link.socket.bufferedAmount > HOST_BACKLOG) return end(term, "error", "the computer couldn't keep up");
+      if (!term.input.take(utf8Bytes(m.data))) return end(term, "error", "input limit exceeded");
+      // The page's own answers to the shell's queries aren't the owner using the terminal.
+      if (!m.auto) term.lastInput = Date.now();
+      term.link.socket.send(JSON.stringify({ op: "terminal-input", id: term.id, data: m.data, ...(m.auto ? { auto: true } : {}) }));
+    });
+    browser.send(JSON.stringify({ t: "status", state: "opening" }));
+    link!.socket.send(JSON.stringify({ op: "terminal-open", id: term.id, cols: first.cols, rows: first.rows, owner: owner.name,
+      ttlMs: OPEN_MS, expiresAt: now + OPEN_MS }));
+  });
+}
+
+const notOwner = () => new HttpError(403, "Only the owner can use the terminal.");
+
+/** The owner's session for a route, or a recorded refusal. */
+function owner(req: IncomingMessage, deviceId?: string) {
+  const d = load();
+  const token = cookies(req)[config.sessionCookie];
+  const person = identity(token, d);
+  const o = ownerSession(d, token);
+  if (!o) {
+    if (person && deviceId) refused(d, person.name, "person " + person.id, "not the owner", d.devices.find(x => x.id === deviceId)?.name ?? "", deviceId, clientAddress(req));
+    throw notOwner();
+  }
+  return { d, token: token!, owner: o };
+}
+
+const row = (t: Term) => ({ id: t.id, deviceId: t.deviceId, device: t.device, user: t.owner.name, client: t.client, ip: t.ip,
+  since: new Date(t.started).toISOString(), state: t.open ? "open" : "opening",
+  idleEndsAt: new Date(t.lastInput + IDLE_MS).toISOString(), endsAt: new Date(t.started + LIFETIME_MS).toISOString() });
+
+/** Asking for a ticket. Members may call it, so their attempt is refused and recorded here. */
+export const memberTerminalRoutes: Routes = {
+  "POST /api/devices/:id/terminal": async (req, res, params) => {
+    const { d, token, owner: o } = owner(req, params.id);
+    const ip = clientAddress(req);
+    const device = d.devices.find(x => x.id === params.id);
+    if (!recentlyVerified(d, token)) {
+      refused(d, o.name, "person " + o.id, "verification required", device?.name, device?.id, ip);
+      return send(res, 403, { reverify: true });
+    }
+    const why = unavailable(d, params.id!);
+    if (why) {
+      if (device) refused(d, o.name, "person " + o.id, why.reason, device.name, device.id, ip);
+      throw new HttpError(why.status, why.reason);
+    }
+    const link = links.get(params.id!)!;
+    if (link.terminal) throw new HttpError(409, "A terminal is already open on this computer. End it first.");
+    const now = Date.now();
+    revalidateTerminals();
+    const times = recent(opens, params.id!, now);
+    if (times.length >= OPENS_PER_DEVICE || tickets.size >= MAX_TICKETS) {
+      refused(d, o.name, "person " + o.id, "too many requests", device!.name, device!.id, ip);
+      throw new HttpError(429, "Too many terminal requests for this computer. Wait ten minutes.");
+    }
+    opens.set(params.id!, [...times, now]);
+    const ticket = randomBytes(16).toString("hex");
+    tickets.set(ticket, { session: hashToken(token), deviceId: params.id!, socket: link.socket, expires: now + OPEN_MS });
+    send(res, 201, { ticket, expiresAt: new Date(now + OPEN_MS).toISOString() });
+  },
+};
+
+export const terminalRoutes: Routes = {
+  ...memberTerminalRoutes,
+  // Whether the owner can open a terminal on the device now, and the one open there.
+  "GET /api/devices/:id/terminal": async (req, res, params) => {
+    const { d } = owner(req);
+    if (!d.devices.some(x => x.id === params.id)) throw new HttpError(404, "Device not found.");
+    const why = unavailable(d, params.id!);
+    const active = links.get(params.id!)?.terminal;
+    send(res, 200, { available: !why, reason: why?.reason, limits: { idleMinutes: IDLE_MS / 60_000, hours: LIFETIME_MS / 3_600_000 },
+      active: active && !active.ended ? row(active) : undefined });
+  },
+  "GET /api/terminals": async (req, res) => {
+    owner(req);
+    send(res, 200, [...terms.values()].filter(t => !t.ended).map(row));
+  },
+  "DELETE /api/terminals/:id": async (req, res, params) => {
+    owner(req);
+    const term = terms.get(params.id!);
+    if (!term) throw new HttpError(404, "That terminal already ended.");
+    end(term, "owner");
+    send(res, 204);
+  },
+};
+
+/** For tests: ids of terminals that are open or opening. */
+export const openTerminals = () => [...terms.keys()];

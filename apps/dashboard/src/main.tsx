@@ -30,6 +30,7 @@ const load = {
   SettingsPage: () => import("./pages/settings"),
   AccountPage: () => import("./pages/account"),
   SessionPage: () => import("./pages/session"),
+  TerminalPage: () => import("./pages/terminal"),
 };
 const SessionsPage = lazy(() => load.SessionsPage().then((m) => ({ default: m.SessionsPage })));
 const UsersPage = lazy(() => load.UsersPage().then((m) => ({ default: m.UsersPage })));
@@ -37,6 +38,7 @@ const HistoryPage = lazy(() => load.HistoryPage().then((m) => ({ default: m.Hist
 const SettingsPage = lazy(() => load.SettingsPage().then((m) => ({ default: m.SettingsPage })));
 const AccountPage = lazy(() => load.AccountPage().then((m) => ({ default: m.AccountPage })));
 const SessionPage = lazy(() => load.SessionPage().then((m) => ({ default: m.SessionPage })));
+const TerminalPage = lazy(() => load.TerminalPage().then((m) => ({ default: m.TerminalPage })));
 const prefetch = () => Object.values(load).forEach((l) => void l());
 if ("requestIdleCallback" in window) requestIdleCallback(prefetch, { timeout: 3000 });
 else setTimeout(prefetch, 1500);
@@ -73,6 +75,7 @@ function Routes() {
   if (path === "/devices") return <DevicesPage />;
   if ((m = match("/devices/:id", path))) return <DeviceOverviewPage key={m.id} id={m.id} />;
   if ((m = match("/devices/:id/settings", path))) return <DeviceSettingsPage key={m.id} id={m.id} />;
+  if ((m = match("/devices/:id/terminal", path))) return <TerminalPage key={m.id} id={m.id} />;
   if (path === "/sessions") return <SessionsPage />;
   if (path === "/users") return <UsersPage />;
   if (path === "/history") return <HistoryPage tab="sessions" />;

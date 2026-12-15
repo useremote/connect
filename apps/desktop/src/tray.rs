@@ -13,6 +13,7 @@ pub struct Tray {
     status: MenuItem<Wry>,
     disconnect: MenuItem<Wry>,
     lock: MenuItem<Wry>,
+    end_terminal: MenuItem<Wry>,
 }
 
 /// The facts the icon shows. Compared each second; the icon changes only when they do.
@@ -25,6 +26,8 @@ pub struct Shown {
     pub running: bool,
     pub streaming: bool,
     pub viewer: Option<String>,
+    /// Who has a terminal open here, if anyone.
+    pub terminal: Option<String>,
 }
 
 impl Shown {
@@ -32,6 +35,9 @@ impl Shown {
     pub fn line(&self) -> String {
         if self.locked {
             return "Emergency lock is on".into();
+        }
+        if let Some(who) = &self.terminal {
+            return format!("{who} has a terminal open here");
         }
         if self.streaming {
             return match &self.viewer {
@@ -63,12 +69,14 @@ pub fn build(app: &AppHandle) -> tauri::Result<Tray> {
     let open = MenuItem::with_id(app, "open", "Open Remote", true, None::<&str>)?;
     let disconnect = MenuItem::with_id(app, "disconnect", "Disconnect now", true, None::<&str>)?;
     let lock = MenuItem::with_id(app, "lock", "Emergency lock", true, None::<&str>)?;
+    let end_terminal = MenuItem::with_id(app, "end-terminal", "End terminal", false, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit Remote", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[
         &status,
         &PredefinedMenuItem::separator(app)?,
         &open,
         &disconnect,
+        &end_terminal,
         &lock,
         &PredefinedMenuItem::separator(app)?,
         &quit,
@@ -81,6 +89,7 @@ pub fn build(app: &AppHandle) -> tauri::Result<Tray> {
             "open" => show_main(app),
             "disconnect" => crate::tray_disconnect(app),
             "lock" => crate::tray_lock(app),
+            "end-terminal" => crate::tray_end_terminal(),
             "quit" => crate::quit(app),
             _ => {}
         })
@@ -93,7 +102,7 @@ pub fn build(app: &AppHandle) -> tauri::Result<Tray> {
         builder = builder.icon(icon.clone());
     }
     let icon = builder.build(app)?;
-    Ok(Tray { icon, status, disconnect, lock })
+    Ok(Tray { icon, status, disconnect, lock, end_terminal })
 }
 
 impl Tray {
@@ -103,6 +112,7 @@ impl Tray {
         let _ = self.disconnect.set_text(if shown.held { "Reconnect" } else { "Disconnect now" });
         let _ = self.disconnect.set_enabled(!shown.locked);
         let _ = self.lock.set_text(if shown.locked { "Open Remote to unlock" } else { "Emergency lock" });
+        let _ = self.end_terminal.set_enabled(shown.terminal.is_some());
     }
 }
 
@@ -224,6 +234,8 @@ mod tests {
         let held = Shown { held: true, paired: true, ..Default::default() };
         assert_eq!(held.line(), "Disconnected on this computer");
         assert_eq!(Shown::default().line(), "Not paired");
+        let terminal = Shown { paired: true, connected: true, streaming: true, viewer: Some("Sam".into()), terminal: Some("Owner".into()), ..Default::default() };
+        assert_eq!(terminal.line(), "Owner has a terminal open here", "a terminal is said before a stream");
         let long = Shown { streaming: true, viewer: Some("x".repeat(300)), ..Default::default() };
         assert_eq!(long.tooltip().chars().count(), 127);
     }

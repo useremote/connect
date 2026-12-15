@@ -1,0 +1,378 @@
+// Build both UIs first. The dashboard uses the real server and a loopback mock host that echoes input; nothing runs
+// a shell. The desktop window uses mocked Tauri IPC. REMOTE_EVIDENCE=<dir> saves screenshots.
+import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import { once } from "node:events";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { chromium } from "playwright-core";
+import { WebSocket } from "ws";
+
+const temp = mkdtempSync(join(tmpdir(), "remote-terminal-ui-"));
+const port = Number(process.env.REMOTE_TEST_TERMINAL_UI_PORT ?? 52823);
+const origin = `http://localhost:${port}`;
+process.env.REMOTE_ORIGIN = origin;
+process.env.REMOTE_AUTH_FILE = join(temp, "auth.json");
+const { createApp } = await import("../server/app.ts");
+const { createSession, hashToken, load, memberSession, update } = await import("../server/store.ts");
+const { hashPassword } = await import("../server/password.ts");
+const { codeAt, newSecret } = await import("../server/totp.ts");
+const password = "test terminal password";
+const hash = await hashPassword(password);
+const secret = newSecret();
+const id = "c".repeat(32);
+const name = "Lab desktop";
+const credential = randomBytes(32).toString("base64url");
+update(d => {
+  d.owner = { id: "owner", name: "Owner", email: "owner@example.test" };
+  d.password = { hash, changedAt: new Date().toISOString() };
+  d.totp = { secret, enabledAt: new Date().toISOString(), lastStep: -1 };
+  d.devices.push({ id, name, type: "desktop", credentialHash: hashToken(credential), settings: {} });
+  d.grants.push({ id: "member", deviceId: id, email: "member@example.test", access: "full", accepted: true, expiresAt: null, inviteUntil: 0 });
+});
+const ownerToken = createSession(load().revision);
+const memberToken = memberSession("member@example.test");
+const server = createApp().listen(port, "127.0.0.1");
+/** What the mock host received, in order. */
+const received = [];
+/** While set, the mock host doesn't confirm opens: they wait in `held`. */
+let hold = false;
+const held = [];
+let browser, host;
+
+async function until(check, what) {
+  const end = Date.now() + 4000;
+  while (!check()) {
+    if (Date.now() > end) throw Error(`Timed out waiting for ${what}`);
+    await new Promise(r => setTimeout(r, 25));
+  }
+}
+
+async function pageFor(width, token) {
+  const page = await browser.newPage({ viewport: { width, height: 800 }, reducedMotion: "reduce", hasTouch: width < 400 });
+  page.setDefaultTimeout(6500);
+  page.violations = [];
+  page.on("console", m => /Content Security Policy|Refused to/.test(m.text()) && page.violations.push(m.text()));
+  page.on("pageerror", e => console.error("Page error:", e.message));
+  if (token) {
+    await page.route(`${origin}/test-cookie`, route => route.fulfill({ body: "", headers: {
+      "Set-Cookie": `__Host-remote_session=${token}; Path=/; Secure; HttpOnly; SameSite=Strict`,
+    } }));
+    await page.goto(`${origin}/test-cookie`);
+  }
+  await page.route("**/api/update**", route => route.fulfill({ json: { current: "0.1.0", releases: [] } }));
+  return page;
+}
+
+async function capture(page, name) {
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, "no sideways scrolling");
+  if (process.env.REMOTE_EVIDENCE) await page.screenshot({ path: join(process.env.REMOTE_EVIDENCE, name + ".png"), animations: "disabled" });
+}
+
+const output = (tid, text) => host.send(JSON.stringify({ op: "terminal-output", id: tid, data: Buffer.from(text).toString("base64") }));
+const inputs = () => received.filter(m => m.op === "terminal-input").map(m => m.data).join("");
+
+async function dashboard() {
+  const page = await pageFor(1280, ownerToken);
+  await page.goto(`${origin}/devices/${id}`);
+  await page.getByRole("button", { name: `More actions for ${name}` }).click();
+  await page.getByRole("menuitem", { name: "Open terminal" }).click();
+  await page.waitForURL(`${origin}/devices/${id}/terminal`);
+  const open = page.getByRole("button", { name: "Open terminal" });
+  await page.waitForFunction(() => [...document.querySelectorAll("button")].some(b => b.textContent === "Open terminal" && !b.disabled));
+  await capture(page, "dashboard-terminal-ready");
+  update(d => { d.sessions[hashToken(ownerToken)].verifiedAt = Date.now() - 301_000; });
+  await open.click();
+  const dialog = page.getByRole("dialog", { name: "Confirm it's you" });
+  await dialog.waitFor();
+  assert.equal(await dialog.getByRole("button", { name: /passkey|Single sign-on/ }).count(), 0);
+  await capture(page, "dashboard-terminal-confirm");
+  await dialog.getByLabel("Password").fill("wrong password");
+  await dialog.getByLabel("Six-digit code").fill("000000");
+  await page.keyboard.press("Enter");
+  await dialog.getByRole("alert").waitFor();
+  await page.keyboard.press("Escape");
+  await dialog.waitFor({ state: "hidden" });
+  assert.equal(received.length, 0, "the host sees nothing on failure or cancellation");
+  await open.click();
+  assert.equal(await dialog.getByLabel("Password").inputValue(), "");
+  await dialog.getByLabel("Password").fill(password);
+  await dialog.getByLabel("Six-digit code").fill(codeAt(secret, Math.floor(Date.now() / 30_000)));
+  await dialog.getByRole("button", { name: "Confirm" }).click();
+  const log = page.getByRole("log", { name: `Terminal on ${name}` });
+  await log.getByText("PS C:\\Users\\owner>").waitFor();
+  const opened = received.find(m => m.op === "terminal-open");
+  assert.equal(opened.owner, "Owner");
+  assert.ok(opened.cols >= 20 && opened.rows >= 5, "the page asks for a size that fits");
+  // Typing goes to the host, keys become what a console expects, and colours render without inline style rules.
+  await page.keyboard.type("dir");
+  await page.keyboard.press("Enter");
+  await page.keyboard.press("ArrowUp");
+  await page.keyboard.press("Control+c");
+  await page.waitForFunction(() => true);
+  await expectInputs("dir\r\u001b[A\u0003");
+  // Tab completes in the shell and keeps focus; the documented key moves focus out without sending anything.
+  const terminalFocused = () => page.evaluate(label => document.activeElement?.getAttribute("aria-label") === label, `Terminal input for ${name}`);
+  await page.keyboard.press("Tab");
+  await expectInputs("dir\r\u001b[A\u0003\t");
+  assert.equal(await terminalFocused(), true, "Tab stays in the terminal");
+  await page.getByText("Ctrl+Shift+F6 moves focus out of the terminal").waitFor();
+  await page.keyboard.press("Control+Shift+F6");
+  assert.equal(await terminalFocused(), false, "Ctrl+Shift+F6 leaves the terminal");
+  await log.click();
+  assert.equal(await terminalFocused(), true, "clicking the terminal goes back to it");
+  await expectInputs("dir\r\u001b[A\u0003\t");
+  await log.getByText("green").waitFor();
+  await log.getByText("green").evaluate(el => new Promise((resolve, reject) => {
+    const until = Date.now() + 3000;
+    const check = () => getComputedStyle(el).color === "rgb(87, 171, 90)" ? resolve() : Date.now() > until ? reject(Error(getComputedStyle(el).color)) : requestAnimationFrame(check);
+    check();
+  }));
+  await page.getByRole("button", { name: "End terminal" }).waitFor();
+  await capture(page, "dashboard-terminal-open");
+
+  // The Sessions page lists it with an End button, and ending it there closes the page's terminal.
+  const sessions = await pageFor(1280, ownerToken);
+  await sessions.goto(`${origin}/sessions`);
+  await sessions.getByText("Open terminals").waitFor();
+  await capture(sessions, "dashboard-sessions-terminal");
+  await sessions.getByRole("button", { name: `End the terminal on ${name}` }).click();
+  await sessions.getByText(`Terminal on ${name} ended`).waitFor();
+  await page.getByText("Ended by the owner.").waitFor();
+  assert.ok(received.some(m => m.op === "terminal-close" && m.reason === "owner"));
+  await sessions.close();
+
+  // Open again, then the page's own End button.
+  received.length = 0;
+  await open.click();
+  await log.getByText("PS C:\\Users\\owner>").waitFor();
+  await page.getByRole("button", { name: "End terminal" }).click();
+  await page.getByText("Ended by the owner.").waitFor();
+  await capture(page, "dashboard-terminal-ended");
+
+  // Ending while the ticket is still on its way: the late ticket opens nothing.
+  received.length = 0;
+  let release;
+  const ticketRoute = `${origin}/api/devices/${id}/terminal`;
+  await page.route(ticketRoute, async route => {
+    if (route.request().method() !== "POST") return route.fallback();
+    await new Promise(r => (release = r));
+    await route.continue();
+  });
+  await open.click();
+  await until(() => release, "the ticket request");
+  await page.getByRole("button", { name: "End terminal" }).click();
+  await page.getByText("Ended by the owner before it opened.").waitFor();
+  release();
+  await page.waitForTimeout(500);
+  assert.equal(received.filter(m => m.op === "terminal-open").length, 0, "nothing reaches the computer");
+  await page.unroute(ticketRoute);
+  await page.getByRole("button", { name: "Open terminal" }).waitFor();
+
+  // A size change while the computer starts the shell reaches it once it confirms.
+  hold = true;
+  await open.click();
+  await until(() => held.length === 1, "the open request");
+  const asked = held[0];
+  await page.setViewportSize({ width: 900, height: 640 });
+  await page.waitForTimeout(400);
+  assert.equal(received.filter(m => m.op === "terminal-resize").length, 0, "nothing is resized before the computer confirms");
+  host.send(JSON.stringify({ op: "terminal-opened", id: asked.id }));
+  await until(() => received.some(m => m.op === "terminal-resize"), "the resize on confirmation");
+  const resized = received.find(m => m.op === "terminal-resize");
+  assert.equal(resized.id, asked.id);
+  assert.ok(resized.cols < asked.cols && resized.rows < asked.rows, "the size that fits now");
+  await page.getByRole("button", { name: "End terminal" }).click();
+  await page.getByText("Ended by the owner.").waitFor();
+
+  // Ending while the computer is still starting the shell.
+  await page.getByRole("button", { name: "Open terminal" }).click();
+  await until(() => held.length === 2, "the second open request");
+  await page.getByRole("button", { name: "End terminal" }).click();
+  await page.getByText("Ended by the owner.").waitFor();
+  await until(() => received.some(m => m.op === "terminal-close" && m.id === held[1].id && m.reason === "owner"), "the computer told");
+  hold = false;
+  await page.setViewportSize({ width: 1280, height: 800 });
+  assert.deepEqual(page.violations, [], "the page runs under the dashboard's content security policy");
+  await page.close();
+
+  // A narrow window still fits.
+  const mobile = await pageFor(390, ownerToken);
+  await mobile.goto(`${origin}/devices/${id}/terminal`);
+  await mobile.getByRole("button", { name: "Open terminal" }).waitFor();
+  await capture(mobile, "dashboard-terminal-mobile");
+  const cdp = await mobile.context().newCDPSession(mobile);
+  await cdp.send("WebAuthn.enable");
+  await cdp.send("WebAuthn.addVirtualAuthenticator", { options: {
+    protocol: "ctap2", transport: "internal", hasResidentKey: true, hasUserVerification: true, isUserVerified: true,
+  } });
+  assert.equal(await mobile.evaluate(async () => {
+    const post = (step, body) => fetch("/api/passkeys/" + step, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+    });
+    const options = await (await post("options", { kind: "passkey" })).json();
+    const response = await navigator.credentials.create({ publicKey: PublicKeyCredential.parseCreationOptionsFromJSON(options) });
+    return (await post("verify", { response: response.toJSON(), passkeyName: "Virtual" })).status;
+  }), 200);
+  update(d => {
+    delete d.sessions[hashToken(ownerToken)].verifiedAt;
+    d.totp = null;
+    d.password = null;
+    d.sso = { issuer: "https://id.example.test", clientId: "remote", clientSecret: "fixture", subject: "owner" };
+  });
+  await mobile.getByRole("button", { name: "Open terminal" }).tap();
+  const confirm = mobile.getByRole("dialog", { name: "Confirm it's you" });
+  await confirm.getByRole("button", { name: "Continue with passkey" }).waitFor();
+  await confirm.getByRole("button", { name: "Single sign-on" }).waitFor();
+  assert.equal(await confirm.getByLabel("Password").count(), 0);
+  await capture(mobile, "dashboard-terminal-confirm-mobile");
+  await confirm.getByRole("button", { name: "Cancel" }).tap();
+  await confirm.waitFor({ state: "hidden" });
+  await mobile.getByRole("button", { name: "Open terminal" }).tap();
+  await confirm.getByRole("button", { name: "Continue with passkey" }).tap();
+  await mobile.getByRole("log", { name: `Terminal on ${name}` }).getByText("PS C:\\Users\\owner>").waitFor();
+  assert.ok(load().passkeys[0].lastUsedAt);
+  await mobile.getByRole("button", { name: "End terminal" }).tap();
+  await mobile.getByText("Ended by the owner.").waitFor();
+  update(d => { delete d.sessions[hashToken(ownerToken)].verifiedAt; });
+  // Exercise the cross-site return. The server gets only the Lax cookie until the page resumes.
+  const issuer = "https://id.example.test";
+  const originalFetch = globalThis.fetch;
+  let nonce;
+  globalThis.fetch = async url => {
+    if (url === issuer + "/.well-known/openid-configuration")
+      return Response.json({ issuer, authorization_endpoint: issuer + "/authorize", token_endpoint: issuer + "/token" });
+    assert.equal(url, issuer + "/token");
+    const now = Math.floor(Date.now() / 1000);
+    const claims = { iss: issuer, aud: "remote", exp: now + 60, nonce, sub: "owner", auth_time: now };
+    return Response.json({ id_token: "test." + Buffer.from(JSON.stringify(claims)).toString("base64url") + ".test" });
+  };
+  await mobile.route(issuer + "/authorize**", route => {
+    const params = new URL(route.request().url()).searchParams;
+    nonce = params.get("nonce");
+    return route.fulfill({ contentType: "text/html", body: `<a href="${origin}/auth/oidc/callback?code=test&state=${params.get("state")}">Return</a>` });
+  });
+  try {
+    await mobile.getByRole("button", { name: "Open terminal" }).tap();
+    await confirm.getByRole("button", { name: "Single sign-on" }).tap();
+    await mobile.getByRole("link", { name: "Return" }).tap();
+    await mobile.getByRole("log", { name: `Terminal on ${name}` }).getByText("PS C:\\Users\\owner>").waitFor();
+    assert.equal(mobile.url(), `${origin}/devices/${id}/terminal`);
+    assert.ok(load().sessions[hashToken(ownerToken)].verifiedAt);
+    await mobile.getByRole("button", { name: "End terminal" }).tap();
+    await mobile.getByText("Ended by the owner.").waitFor();
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+  assert.deepEqual(mobile.violations, []);
+  await mobile.close();
+
+  // Members never see it: the page says so and the menu isn't offered.
+  const member = await pageFor(1280, memberToken);
+  await member.goto(`${origin}/devices/${id}/terminal`);
+  await member.getByText("Only the owner can use the terminal").waitFor();
+  assert.equal(await member.getByRole("button", { name: "Open terminal" }).count(), 0);
+  await member.close();
+}
+
+async function expectInputs(expected) {
+  const until = Date.now() + 3000;
+  while (inputs() !== expected && Date.now() < until) await new Promise(r => setTimeout(r, 50));
+  assert.equal(inputs(), expected);
+}
+
+async function desktop(connected, width) {
+  const page = await pageFor(width);
+  const dist = fileURLToPath(new URL("../../desktop/ui/dist/", import.meta.url));
+  await page.route("**/mock-desktop-terminal", route => route.fulfill({ path: join(dist, "index.html") }));
+  await page.route(/\/assets\/(app\.js|app\.css|inter\.woff2)$/, route => route.fulfill({ path: join(dist, "assets", new URL(route.request().url()).pathname.split("/").at(-1)) }));
+  await page.addInitScript(({ connected, name }) => {
+    const status = {
+      device: { name, type: "desktop", synced: true }, systemName: name,
+      running: false, connected, paired: true, streaming: false, uptime: 0, appUptime: 0, startup: false,
+      startupMinimized: false, locked: false, held: false, dashboard: location.origin, dashboardFixed: false,
+      settings: { autoEngine: false, keepInTray: true, notifyViewers: true, shareHealth: false, allow: {} },
+      settingsProblem: null, powerSettings: { editable: true, allowed: [], supported: [] },
+      terminal: { editable: true, allowed: false, supported: true, elevated: false, active: null },
+    };
+    window.calls = [];
+    window.openTerminal = () => (status.terminal.active = { owner: "Owner", since: Math.floor(Date.now() / 1000) });
+    window.__TAURI_INTERNALS__ = {
+      metadata: { currentWindow: { label: "main" } }, transformCallback: () => 1,
+      invoke: async (command, args) => {
+        if (command === "status") return structuredClone(status);
+        if (command === "set_terminal_permission") {
+          window.calls.push([command, args]);
+          status.terminal.allowed = args.enabled;
+          if (!args.enabled) status.terminal.active = null;
+          return structuredClone(status);
+        }
+        if (command === "end_terminal") {
+          window.calls.push([command]);
+          status.terminal.active = null;
+          return structuredClone(status);
+        }
+        if (command === "plugin:app|version") return "0.1.0";
+        if (command === "check_update") return { current: "0.1.0", releases: [] };
+        if (command === "transfer_status") return { policy: {}, effective: {}, inbox: "", active: null, recent: [] };
+        if (command === "plugin:window|is_maximized") return false;
+        if (command === "plugin:event|listen") return 1;
+        throw Error(`Unexpected desktop command ${command}`);
+      },
+    };
+  }, { connected, name });
+  await page.goto(origin + "/mock-desktop-terminal");
+  const allow = page.getByRole("switch", { name: "Allow the dashboard owner to open a terminal" });
+  await page.getByText("Remote terminal", { exact: true }).waitFor();
+  await allow.scrollIntoViewIfNeeded();
+  assert.equal(await allow.isChecked(), false, "off by default");
+  if (connected) {
+    assert.equal(await allow.isDisabled(), true, "can't be turned on while a dashboard link is up");
+    await page.getByText(/Disconnect from the dashboard to allow it/).waitFor();
+    await capture(page, "desktop-terminal-connected");
+  } else {
+    await allow.click();
+    await page.getByRole("switch", { name: "Allow the dashboard owner to open a terminal", checked: true }).waitFor();
+    await page.evaluate(() => window.openTerminal());
+    const banner = page.getByText("Owner has a terminal open on this computer");
+    await banner.waitFor();
+    await capture(page, "desktop-terminal-open");
+    await page.getByRole("button", { name: "End terminal" }).first().click();
+    await banner.waitFor({ state: "hidden" });
+    assert.deepEqual(await page.evaluate(() => window.calls), [["set_terminal_permission", { enabled: true }], ["end_terminal"]]);
+  }
+  await page.close();
+}
+
+try {
+  await once(server, "listening");
+  host = new WebSocket(origin.replace("http:", "ws:") + "/api/host", {
+    headers: { authorization: `Bearer ${credential}`, "x-remote-device": id },
+  });
+  host.on("message", data => {
+    let m;
+    try { m = JSON.parse(data); } catch { return; }
+    if (!m.op?.startsWith("terminal-")) return;
+    received.push(m);
+    if (m.op === "terminal-open" && hold) held.push(m);
+    else if (m.op === "terminal-open") {
+      host.send(JSON.stringify({ op: "terminal-opened", id: m.id }));
+      output(m.id, "Windows PowerShell\r\n\r\nPS C:\\Users\\owner> ");
+    }
+    if (m.op === "terminal-input" && m.data === "\r") output(m.id, "\r\n\u001b[32mgreen\u001b[0m\r\nPS C:\\Users\\owner> ");
+  });
+  await once(host, "message", { signal: AbortSignal.timeout(5000) });
+  host.send(JSON.stringify({ op: "health", enabled: false, uptime: 1, monitors: [], terminal: true }));
+  browser = await chromium.launch({ executablePath: process.env.REMOTE_CHROMIUM });
+  await dashboard();
+  await desktop(false, 1050);
+  await desktop(true, 480);
+  console.log("Terminal UI verified with a mock host and mock desktop IPC.");
+} finally {
+  await browser?.close();
+  host?.terminate();
+  await new Promise(resolve => server.close(resolve));
+  rmSync(temp, { recursive: true, force: true });
+}

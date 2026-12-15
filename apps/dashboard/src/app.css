@@ -66,3 +66,9 @@ nav[data-sidebar="sidebar"],
   from { stroke-dashoffset: 37.7; }
   to { stroke-dashoffset: 0; }
 }
+
+/* The owner's terminal (pages/terminal.tsx) needs a fixed-width face: the theme maps font-mono to Inter. */
+.terminal-screen {
+  font-family: "Cascadia Mono", Consolas, "Courier New", monospace;
+  font-variant-ligatures: none;
+}

@@ -1,4 +1,5 @@
 import { BrowserSessions } from "../components/browser-sessions";
+import { OpenTerminals } from "../components/open-terminals";
 import { useEffect, useRef, useState } from "react";
 import { Badge } from "@cloudflare/kumo/components/badge";
 import { Banner } from "@cloudflare/kumo/components/banner";
@@ -168,6 +169,7 @@ export function SessionsPage() {
           </div>
         )}
       </Card>
+      {owner && <OpenTerminals />}
       <BrowserSessions />
     </AppShell>
   );

@@ -132,7 +132,8 @@ await copyStatic();
 if (!serve) {
   const result = await esbuild.build(options);
   const outputs = result.metafile.outputs;
-  const [entry, meta] = Object.entries(outputs).find(([, o]) => o.entryPoint);
+  // Lazily loaded pages are entry points too, in whatever order their hashes give: pick the app's own.
+  const [entry, meta] = Object.entries(outputs).find(([, o]) => o.entryPoint?.replace(/\\/g, "/").endsWith("src/main.tsx"));
   const base = (f) => f.split("/").pop();
   // Preload what the entry imports up front, so chunks fetch in parallel instead of in a waterfall.
   const preload = meta.imports.filter((i) => i.kind === "import-statement").map((i) => base(i.path));

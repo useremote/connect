@@ -4,6 +4,8 @@
   "type": "module",
   "exports": {
     "./releases": "./releases.ts",
-    "./transfer": "./transfer.ts"
+    "./transfer": "./transfer.ts",
+    "./terminal": "./terminal.ts",
+    "./wake": "./wake.ts"
   }
 }
