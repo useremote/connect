@@ -1,3 +1,4 @@
+import { BrowserSessions } from "../components/browser-sessions";
 import { useEffect, useRef, useState } from "react";
 import { Badge } from "@cloudflare/kumo/components/badge";
 import { Banner } from "@cloudflare/kumo/components/banner";
@@ -5,9 +6,10 @@ import { Button } from "@cloudflare/kumo/components/button";
 import { Empty } from "@cloudflare/kumo/components/empty";
 import { Table } from "@cloudflare/kumo/components/table";
 import { CellSignalHighIcon, PowerIcon, XIcon } from "@phosphor-icons/react";
+import { accessLabel } from "../lib/access";
 import type { Role } from "../lib/types";
 import { navigate, useLocation } from "../lib/router";
-import { openDialog, setState, useStore } from "../lib/store";
+import { actions, openDialog, setState, useStore } from "../lib/store";
 import { deviceIcon } from "../lib/icons";
 import { Avatar, Card, PageHeader, SearchInput, cx } from "../components/common";
 import { AppShell } from "../components/shell";
@@ -20,10 +22,13 @@ export function RoleBadge({ role }: { role: Role }) {
 export function SessionsPage() {
   const sessions = useStore((s) => s.sessions);
   const devices = useStore((s) => s.devices);
+  const me = useStore((s) => s.me);
+  const owner = me?.role === "Admin";
   const banner = useStore((s) => s.endedBanner);
   const { query } = useLocation();
   const [search, setSearch] = useState("");
   const [highlight, setHighlight] = useState(query.get("highlight"));
+  const [approving, setApproving] = useState<string | null>(null);
   const rowRef = useRef<HTMLTableRowElement>(null);
 
   useEffect(() => {
@@ -46,6 +51,17 @@ export function SessionsPage() {
   const rows = sessions
     .map((s) => ({ s, d: devices.find((d) => d.id === s.deviceId) }))
     .filter(({ s, d }) => !search || [s.user, s.client, s.ip, d?.name ?? ""].some((v) => v.toLowerCase().includes(search.toLowerCase())));
+  const pending = sessions.filter(s => s.pending).length;
+  const active = sessions.length - pending;
+
+  const approve = async (id: string) => {
+    setApproving(id);
+    try {
+      await actions.approveSession(id);
+    } finally {
+      setApproving(null);
+    }
+  };
 
   return (
     <AppShell crumbs={[{ label: "Sessions" }]}>
@@ -60,9 +76,9 @@ export function SessionsPage() {
       )}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <span className="text-base text-kumo-subtle">
-          {sessions.length} active {sessions.length === 1 ? "session" : "sessions"}
+          {active} active {active === 1 ? "session" : "sessions"}{pending > 0 && `, ${pending} awaiting approval`}
         </span>
-        <SearchInput label="Search sessions" value={search} onChange={setSearch} className="min-w-0 flex-1 sm:w-60 sm:flex-none" />
+        <SearchInput label="Search sessions" value={search} onChange={setSearch} className="w-full sm:w-60" />
       </div>
       <Card>
         {rows.length === 0 ? (
@@ -101,6 +117,8 @@ export function SessionsPage() {
                             <span className="text-base text-kumo-default">{d?.name}</span>
                             {d?.os && <span className="hidden text-base text-kumo-subtle sm:inline">{d.os}</span>}
                             <span className="text-base text-kumo-subtle sm:hidden">{s.user}</span>
+                            <span className="text-base text-kumo-subtle xl:hidden">{accessLabel[s.access]}</span>
+                            {s.pending && <div><Badge variant="warning">Awaiting approval</Badge></div>}
                           </div>
                         </div>
                       </Table.Cell>
@@ -126,13 +144,20 @@ export function SessionsPage() {
                         </div>
                       </Table.Cell>
                       <Table.Cell className="hidden xl:table-cell">
-                        <span className="text-base text-kumo-subtle tabular-nums">{{full: "Full Access", user: "User Access", view: "View Only"}[s.access]}</span>
+                        <span className="text-base text-kumo-subtle">{accessLabel[s.access]}</span>
                       </Table.Cell>
                       <Table.Cell>
-                        <div className="flex justify-end">
-                          <Button variant="destructive" icon={<PowerIcon />} onClick={() => openDialog("disconnect", { sessionId: s.id })}>
-                            Disconnect
-                          </Button>
+                        <div className="flex flex-col items-end justify-end gap-2 2xl:flex-row">
+                          {s.pending ? owner && (
+                            <>
+                              <Button variant="primary" disabled={approving !== null} loading={approving === s.id} onClick={() => void approve(s.id)}>Approve</Button>
+                              <Button variant="secondary-destructive" disabled={approving === s.id} onClick={() => openDialog("disconnect", { sessionId: s.id })}>Deny</Button>
+                            </>
+                          ) : (owner || (me && s.userId === me.id)) && (
+                            <Button variant="destructive" icon={<PowerIcon />} onClick={() => openDialog("disconnect", { sessionId: s.id })}>
+                              Disconnect
+                            </Button>
+                          )}
                         </div>
                       </Table.Cell>
                     </Table.Row>
@@ -143,6 +168,7 @@ export function SessionsPage() {
           </div>
         )}
       </Card>
+      <BrowserSessions />
     </AppShell>
   );
 }

@@ -41,6 +41,7 @@ export interface SsoSettings {
 
 export type Access = "full" | "user" | "view";
 export interface PairedDevice {
+  organization?: { group: string; notes: string; notify: boolean };
   id: string;
   /** SHA-256 of the credential issued to this device at pairing. Removing the device revokes it. */
   credentialHash?: string;
@@ -76,7 +77,7 @@ export interface AuthData {
   /** Authenticator app, asked for after the password. lastStep stops a code being used twice. */
   totp: { secret: string; enabledAt: string; lastStep: number } | null;
   sso: SsoSettings | null;
-  sessions: Record<string, { createdAt: number; expiresAt: number; member?: string }>;
+  sessions: Record<string, { createdAt: number; expiresAt: number; client?: string; member?: string }>;
 }
 
 const empty = (): AuthData => ({ devices: [], grants: [], server: {}, revision: "", owner: null, passkeys: [], password: null, totp: null, sso: null, sessions: {} });
@@ -150,14 +151,14 @@ export function changeCredentials<T>(revision: string, change: (data: AuthData) 
 }
 
 /** Validate the sign-in and record its session in the same write. The sign-in is logged once saved. */
-export function createSession(revision: string, finish?: (data: AuthData) => void, ip = ""): string {
+export function createSession(revision: string, finish?: (data: AuthData) => void, ip = "", client = ""): string {
   const token = newToken();
   const now = Date.now();
   const owner = update((d) => {
     requireRevision(d, revision);
     finish?.(d);
     if (!d.owner) throw new HttpError(401, "Sign in again.");
-    d.sessions[hashToken(token)] = { createdAt: now, expiresAt: now + config.sessionMs };
+    d.sessions[hashToken(token)] = { client, createdAt: now, expiresAt: now + config.sessionMs };
     return d.owner;
   });
   activity(owner.id, owner.name, "Sign-in", "Owner signed in", "", "", ip);
@@ -178,12 +179,12 @@ export function active(g: Grant) {
   return (g.expiresAt === null || g.expiresAt > Date.now()) && (g.accepted || g.inviteUntil > Date.now());
 }
 
-export function memberSession(email: string, claim?: (d: AuthData) => void, ip = "") {
+export function memberSession(email: string, claim?: (d: AuthData) => void, ip = "", client = "") {
   const token = newToken();
   const owner = update(d => {
     claim?.(d);
     if (!d.owner || !d.grants.some(g => g.email === email && active(g))) throw new HttpError(403, "No current invitation.");
-    d.sessions[hashToken(token)] = { member: email, createdAt: Date.now(), expiresAt: Date.now() + config.sessionMs };
+    d.sessions[hashToken(token)] = { client, member: email, createdAt: Date.now(), expiresAt: Date.now() + config.sessionMs };
     return d.owner;
   });
   activity(owner.id, email, "Sign-in", "Member signed in", "", "", ip);

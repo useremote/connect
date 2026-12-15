@@ -1,3 +1,4 @@
+import { clientName, clientAddress } from "./activity.ts";
 // Single sign-on with OpenID Connect: the authorization code flow with PKCE, state and nonce.
 // The ID token comes straight from the provider's token endpoint over TLS, which OpenID Connect
 // Core 3.1.3.7 accepts in place of checking its signature. Its issuer, audience, expiry and nonce
@@ -147,7 +148,7 @@ export async function callback(req: IncomingMessage, res: ServerResponse, url: U
         throw new HttpError(409, "The linked account changed. Start again.");
       }
       data.sso.subject = subject;
-    });
+    }, clientAddress(req), clientName(req.headers["user-agent"]));
     redirect(res, flow.next, [clear, cookie(config.sessionCookie, token, config.sessionMs / 1000)]);
   } catch (e) {
     if (e instanceof Error && "code" in e) throw e;

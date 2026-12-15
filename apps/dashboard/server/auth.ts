@@ -40,7 +40,7 @@ import { clearPending, peekPending, startPending, takePending, type Pending } fr
 import { checkNewPassword, DUMMY_HASH, hashPassword, verifyPassword } from "./password.ts";
 import { accountLabel, groupSecret, newSecret, qrDataUrl, verifyCode } from "./totp.ts";
 import { discover, redirectUri, start as startSso } from "./oidc.ts";
-import { clientAddress, failedSignIn } from "./activity.ts";
+import { clientName, clientAddress, failedSignIn } from "./activity.ts";
 import { changeCredentials, createSession, requireRevision, endOtherSessions, endSession, load, identity, sessionIsValid, update, type AuthData, type Owner, type StoredPasskey } from "./store.ts";
 
 // ---------- helpers ----------
@@ -88,7 +88,7 @@ function settings(d: AuthData) {
 }
 
 function signedIn(req: IncomingMessage, res: ServerResponse, owner: Owner, revision: string, finish?: (data: AuthData) => void) {
-  const token = createSession(revision, finish, clientAddress(req));
+  const token = createSession(revision, finish, clientAddress(req), clientName(req.headers["user-agent"]));
   send(res, 200, { me: me(owner) }, [cookie(config.sessionCookie, token, config.sessionMs / 1000), clearPending]);
 }
 
