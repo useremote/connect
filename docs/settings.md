@@ -17,7 +17,8 @@ Each scope is one flat object of primitive values, with the defaults and types e
 - A scope with no controls shows the popup "No settings found." The Global scope has none for anyone but the owner.
 - Numbers keep the engine's unit. `stream_bitrate` is in kbps and shown in Mbps.
 - A control stays off, with the reason as its help text, when the browser cannot use it: `touch_*` needs touch input, `tearing_enabled` needs Chromium on a computer, `mic_*` needs `getUserMedia`. A control that depends on another key (for example `stream_height` on `stream_resolution = fixed`) is off while the other value does not match.
-- The session toolbar's audio mute has no engine key. It lives in component state and is not saved. A session streams one monitor. The toolbar's Select monitor menu switches it live without reconnecting and is off when the host reports fewer than two. There is no all-monitors view.
+- Some portable session keys (resolution, frame rate, bitrate, scaling, volume, mouse sensitivity, statistics overlay and wheel inversion) can be exported and imported as `remote-viewer-v1` JSON from Settings. The backup never holds account, device or server data.
+- The session toolbar's audio mute is separate from `playback_muted`: it lives in component state and is not saved. A session streams one monitor. The toolbar's Select monitor menu switches it live without reconnecting and is off when the host reports fewer than two. There is no all-monitors view.
 
 ## Global scope
 
@@ -108,7 +109,11 @@ Stored in the browser, per device.
 | `stream_bitrate_auto` | `true` | Follow the estimate until the slider is moved | yes |
 | `video_enhancement` | `on` | Upscale and sharpen. Not applied under Power saving | yes |
 | `tearing_enabled` | `true` on Chromium desktop, else `false` | Present on decode. Chromium on a computer only | yes |
-| `show_performance_stats` | `false` | Statistics overlay | yes |
+| `show_performance_stats` | `false` | Statistics overlay. For the owner it adds the engine's capture and encode statistics | yes |
+| `stream_adaptive` | `true` | Adapt to the connection: lower or raise bitrate, resolution or frame rate when the connection or decoder falls behind. Each change reconnects briefly. The codec is never changed | yes |
+| `stream_scale` | `fit` | `fit`, `fill` or `native` (actual size) | yes |
+| `playback_volume`, `playback_muted` | `100`, `false` | Volume 0 to 100 and mute, in this browser. The computer's own volume is unchanged | yes |
+| `shortcut_bindings` | `""` | JSON list of custom shortcuts, each a local key (F2, F4, F7, F8, F9, Scroll Lock or Pause) bound to a combination such as Alt+Tab, Win+D or Ctrl+Alt+Del. Older `shortcut_key` and `shortcut_action` become the first binding until the list is saved | yes |
 | `fullscreen_on_start` | `false` | Asked on the launch click | yes |
 | `hide_fs_handle` | `false` | Hide the full screen handle | yes |
 | `gaming_mode` | `false` | Pointer lock. Only where the browser supports it | yes |
@@ -116,7 +121,8 @@ Stored in the browser, per device.
 | `invert_wheel` | `false` | Per device, where a wheel can be told from a trackpad | yes |
 | `cmd_ctrl_swap` | `false` | Swap Cmd and Ctrl between a Mac and a PC | yes |
 | `fullscreen_all_keys` | `false` | Send every key in full screen | yes |
-| `touch_screen` | `false` | Direct touch instead of a trackpad. Touch devices only | yes |
+| `touch_input` | `emulation` | `emulation` (mouse emulation) or `native`. Native touch sends each finger, up to 10, to the computer as its own touch screen (`touch down|move|up|cancel` lines). It applies only when the host reports support when the stream starts, and View Only never sends touch. Needs Windows 10 or later. Touch devices only | yes |
+| `touch_screen` | `false` | Direct touch instead of a trackpad, in emulation mode. Touch devices only | yes |
 | `touch_sensitivity` | `2.2` | 0.5 to 5. Touch devices only | yes |
 | `touch_pad_mode` | `auto` | `auto`, `always`, `never` | yes |
 | `touch_pad_scale`, `touch_pad_opacity` | `0.85`, `0.7` | 0.8 to 1.4 and 0.2 to 1 | yes |
@@ -138,6 +144,7 @@ The headless engine reads these keys directly, so the dashboard shows controls f
 | Global | `max_allowed_stream_resolution` | `0x0` | `width x height`, each 320 to 8192 or `0` for no limit. Replaces `max_allowed_stream_width` and `max_allowed_stream_height` |
 | Device | `displayId` | `-1` | `-1` is the primary display. The session toolbar can switch a live session to another monitor |
 | Device | `native_video_pipeline` | `auto` | `auto`, `d3d11` or `d3d12` |
+| Device | `encoder_gpu` | `auto` | `auto`, or `<rank>:<name>` naming a GPU the computer's engine lists as able to encode (rank 1 to 16 among GPUs of that name, name up to 128 UTF-8 bytes). The dashboard offers only listed GPUs. The choice is sent as two extra settings-line fields only when the engine still lists that GPU; otherwise, and whenever the GPU cannot encode for the viewer, the engine uses Auto. A GPU other than the display's costs a copy of every frame between GPUs |
 | Device | `native_tuning` | `""` | Comma-separated `key=value` with keys `gpu`, `preset`, `tu`, `vbv`, `dpb`, `winbrc` and `nvminqp` only. Other bench keys are rejected |
 | Device | `intra_refresh` | `false` | Supported encoders only |
 | Device | `governor_floor_percent` | `20` | Lowest bitrate the governor may choose, as a percentage |

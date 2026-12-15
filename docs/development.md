@@ -14,7 +14,7 @@ cd remote
 npm ci
 ```
 
-Use `git submodule update --init --recursive` if the clone was not recursive. The repository is private for now, so cloning needs access to it. The apps build without the engine, but CI verifies that it is initialized.
+Use `git submodule update --init --recursive` if the clone was not recursive. The repository is private for now, so cloning needs access to it. The dashboard imports modules from `engine/backend/headless` through `packages/engine-client`, so `npm run check` and `npm run build` need the submodule checked out. The host installer also builds it, which needs CMake and the Visual Studio C++ tools (see below).
 
 ## Commands
 
@@ -25,6 +25,7 @@ Run from the repository root unless noted.
 | `npm ci` | Installs the workspaces `apps/dashboard`, `apps/desktop/ui` and `packages/*` |
 | `npm run host -- --installer` | Builds the per-user Windows installer, see [Windows installer](#windows-installer) |
 | `npm run check` | `tsc` for the dashboard page, the dashboard server and the desktop UI |
+| `node --test apps/dashboard/server/*.test.ts` | The dashboard server tests, see [Tests](#tests) |
 | `npm run build` | Builds the dashboard into `apps/dashboard/dist` and the desktop UI into `apps/desktop/ui/dist` |
 | `npm run dashboard` | Runs `node build.mjs --serve`: rebuilds on change and serves the page and API on `http://localhost:5173` |
 | `npm run start -w apps/dashboard` | Serves a built dashboard. Run `npm run build` first |
@@ -67,9 +68,11 @@ Installing a newer version over an existing one replaces the program files, the 
 
 ## Tests
 
-Run `node --test apps/dashboard/server/auth.test.ts` from the root to check sign-in and account recovery with temporary data and a simulated identity provider.
+Run `node --test apps/dashboard/server/*.test.ts` from the root. The tests use temporary data and simulated hosts, and cover sign-in and account recovery (with a simulated identity provider), access modes and permissions, invitations, the activity journal and history, the device relay and stream viewer, power, Wake-on-LAN, the owner terminal and its re-verification, transfer, native touch, shortcuts, viewer preference backup and the release check. Single files work too, for example `node --test apps/dashboard/server/terminal.test.ts`.
 
-Rust unit tests in `apps/desktop/src/main.rs` cover version parsing, ordering and release filtering. `cargo test -- --ignored` adds a test that reads a public repository's releases over the network. It uses `tauri-apps/tauri` unless `REMOTE_UPDATE_TEST_REPO` is set.
+`apps/dashboard/tests/*.mjs` are Playwright scripts and benchmarks (`access-ui`, `connect-ui`, `history-ui`, `power-ui`, `terminal-ui`, `transfer-ui`, `desktop-flow`, `viewer`, `engine-bench`, `relay-bench`). They drive a running dashboard, and some need a built engine or a paired host, so they are run by hand and not by CI.
+
+Rust unit tests in `apps/desktop/src` cover version parsing, release filtering, signed release metadata, permissions, settings, the emergency lock, power, transfer, Wake-on-LAN and the terminal. `apps/desktop/tests/update-verification/run.mjs` exercises update verification against fixtures. `cargo test -- --ignored` adds a test that reads a public repository's releases over the network. It uses `tauri-apps/tauri` unless `REMOTE_UPDATE_TEST_REPO` is set.
 
 ## Continuous integration
 
@@ -79,7 +82,7 @@ The project uses three long-lived branches: `dev` for development, `main` for st
 
 | Job | Runner | Steps |
 | --- | --- | --- |
-| Dashboard and desktop UI | Ubuntu | `npm ci`, `npm run check`, dashboard authentication tests, `npm run build` |
+| Dashboard and desktop UI | Ubuntu | `npm ci`, `npm run check`, `node --test apps/dashboard/server/*.test.ts`, `npm run build` |
 | Desktop host | Windows | `npm ci`, desktop UI build, `cargo check --locked`, `cargo test --locked` |
 | Engine submodule | Ubuntu | Recursive checkout, no missing or modified submodule, pinned commit is in the history of `remote-engine` `main`, `dev` or `experimental` |
 

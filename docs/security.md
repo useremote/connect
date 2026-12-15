@@ -97,7 +97,7 @@ A private repository needs GitHub Pro or Team for environments, and on those pla
 
 ## Deployment gateway
 
-`deploy/Caddyfile` binds to `127.0.0.1`, uses TLS with a certificate you supply, verifies the engine's local certificate on the way to it, strips a Cloudflare Access token header and cookie before forwarding, and sets `no-store` on responses. With the loopback patch applied, the engine's own listeners are not reachable from the network. See [configuration.md](configuration.md#deployment-files).
+This applies only to a stock Moonlight Web server. Remote's own `remote-engine.exe` has no listener and is reached only through the host app. `deploy/Caddyfile` binds to `127.0.0.1`, uses TLS with a certificate you supply, verifies the engine's local certificate on the way to it, strips a Cloudflare Access token header and cookie before forwarding, and sets `no-store` on responses. With the loopback patch applied, the engine's own listeners are not reachable from the network. See [configuration.md](configuration.md#deployment-files).
 
 ## Known limitations
 
