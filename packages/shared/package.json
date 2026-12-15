@@ -3,6 +3,7 @@
   "private": true,
   "type": "module",
   "exports": {
-    "./releases": "./releases.ts"
+    "./releases": "./releases.ts",
+    "./transfer": "./transfer.ts"
   }
 }
