@@ -166,3 +166,14 @@ test("sign-ins, refused attempts and sign-outs are logged with the address, afte
   assert.ok(!JSON.stringify(log).includes(password), "no password reaches the log");
   assert.ok(log.every(e => e.tag === "Sign-in"));
 });
+
+// Last in the file: it fills the shared password limit for the rest of this process.
+test("wrong passwords count towards the limit even when there is no owner yet", async (t) => {
+  const later = Date.now() + 16 * 60_000; // past any failures earlier tests left
+  t.mock.method(Date, "now", () => later);
+  rmSync(authFile, { force: true });
+  assert.equal(load().owner, null);
+  for (let i = 0; i < 10; i++)
+    assert.equal((await request("/api/auth/login/password", "POST", { email, password: "wrong" }, "")).status, 401);
+  assert.equal((await request("/api/auth/login/password", "POST", { email, password: "wrong" }, "")).status, 429);
+});

@@ -7,7 +7,10 @@ import { HttpError, cookie, cookies } from "./http.ts";
 import { load, requireRevision, type Owner } from "./store.ts";
 
 export interface Pending {
-  kind: "login" | "first" | "add" | "code" | "totp-setup";
+  kind: "login" | "reverify" | "reverify-sso" | "first" | "add" | "code" | "totp-setup";
+  /** Re-verification belongs to one existing owner session. */
+  session?: string;
+  sso?: { subject: string; authTime: number; next: string };
   revision: string;
   expiresAt: number;
   /** WebAuthn challenge. */
@@ -41,7 +44,7 @@ function find(req: IncomingMessage, kind: Pending["kind"]): [string, Pending] {
   const p = id ? pending.get(id) : undefined;
   if (!id || !p || p.kind !== kind || p.expiresAt <= Date.now()) {
     if (id) pending.delete(id);
-    throw new HttpError(400, kind === "code" || kind === "totp-setup" ? "That step expired. Start again." : "The passkey prompt expired. Try again.");
+    throw new HttpError(400, kind === "code" || kind === "totp-setup" || kind === "reverify-sso" ? "That step expired. Start again." : "The passkey prompt expired. Try again.");
   }
   requireRevision(load(), p.revision);
   return [id, p];

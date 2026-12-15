@@ -182,8 +182,10 @@ try {
     // Features Remote lacks stay disabled and explain themselves on hover and focus.
     await page.goto(origin + "/devices/" + id);
     await button("More actions for Test desktop").click();
-    const terminal = page.getByRole("menuitem", { name: "Open terminal" });
-    await terminal.locator("xpath=..").hover();
+    // Open terminal is a real item now (server/terminal.ts); Transfer files from the menu is not.
+    assert.equal(await page.getByRole("menuitem", { name: "Open terminal" }).isDisabled(), false);
+    const transfer = page.getByRole("menuitem", { name: "Transfer files" });
+    await transfer.locator("xpath=..").hover();
     await page.getByText("Not available yet in Remote.", { exact: true }).waitFor();
     await shot("disabled-tooltip-" + width);
     await page.keyboard.press("Escape");

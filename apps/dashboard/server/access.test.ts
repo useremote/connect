@@ -7,7 +7,7 @@ import { after, test, mock } from "node:test";
 import { WebSocket } from "ws";
 import { connect } from "node:net";
 import nodemailer from "nodemailer";
-import { allowedInput, encoderTuning, resolutionLimit, streamConfig } from "@remote/engine-client";
+import { allowedInput, encoderTuning, readEngineStats, resolutionLimit, streamConfig } from "@remote/engine-client";
 
 const dir = mkdtempSync(join(tmpdir(), "remote-access-"));
 const file = join(dir, "auth.json");
@@ -90,8 +90,8 @@ async function connectHost(deviceId: string, credential: string) {
   const hello = await receive(host);
   assert.equal(hello.op, "paired");
   assert.equal(hello.protocol, 1, "the dashboard tells hosts its bridge protocol");
-  // Hosts report health as soon as they are accepted; viewers are refused until then.
-  host.send(JSON.stringify({ op: "health", enabled: true, uptime: 1, monitors: [] }));
+  // Hosts report health as soon as they are accepted; viewers are refused until then. Current hosts take native touch.
+  host.send(JSON.stringify({ op: "health", enabled: true, uptime: 1, monitors: [], nativeTouch: true }));
   await new Promise(r => setTimeout(r, 25));
   return host;
 }
@@ -246,14 +246,15 @@ test("mail-bound invitations, member isolation, live expiry and revocation", { t
     await refused(different, signed);
     const viewer = await open(host, id, signed, access);
     if (access !== "view") {
-      for (const line of ["down 65", "move 100 200", ...(access === "full" ? ["attention"] : [])]) {
+      for (const line of ["down 65", "move 100 200", "touch down 0 5000 5000 512", "touch up 0 5000 5000", ...(access === "full" ? ["attention"] : [])]) {
         viewer.send(line);
         assert.equal((await receive(host)).line, line);
       }
     }
     const closed = once(viewer, "close");
     const stopped = receive(host);
-    if (access === "view") viewer.send("down 65");
+    // View Only: a native touch line is input too, and ends the stream like a key.
+    if (access === "view") viewer.send("touch down 0 5000 5000");
     if (access === "user") viewer.send("attention");
     if (access === "full") assert.equal((await api("/api/invitations/" + grant.id, "DELETE")).status, 204);
     assert.equal((await stopped).op, "stop");
@@ -307,6 +308,75 @@ test("several devices stream at once and input reaches only its own device", { t
   assert.equal((await offline)[0], 4012);
   for (const s of [vb, b.host]) s.terminate();
   for (const id of [a.id, b.id]) await api("/api/devices/" + id, "DELETE");
+});
+
+test("native touch reaches only hosts that say they take it, and the viewer is told which", { timeout: 10000 }, async () => {
+  const touch = "touch down 0 5000 5000";
+  // A host from before native touch: the viewer keeps mouse emulation, and a touch line is dropped, not an error.
+  const old = await pair("Old touch");
+  old.host.send(JSON.stringify({ op: "health", enabled: true, uptime: 1, monitors: [] }));
+  await new Promise(r => setTimeout(r, 50));
+  let viewer = new WebSocket(ws + "/api/stream/" + old.id, { headers: { origin, cookie: owner } });
+  await once(viewer, "open");
+  let hello = receive(viewer);
+  const started = receive(old.host);
+  viewer.send(JSON.stringify({ access: "full", allowElevatedInput: true }));
+  assert.equal((await started).op, "start");
+  assert.equal((await hello).nativeTouch, false);
+  let next = receive(old.host);
+  viewer.send(touch);
+  viewer.send("move 1 2");
+  assert.equal((await next).line, "move 1 2", "the touch line never reached the old host, and the stream goes on");
+  for (const s of [viewer, old.host]) s.terminate();
+  await api("/api/devices/" + old.id, "DELETE");
+  // A host that says so gets the lines, and its viewer may use native touch.
+  const current = await pair("Touch");
+  viewer = new WebSocket(ws + "/api/stream/" + current.id, { headers: { origin, cookie: owner } });
+  await once(viewer, "open");
+  hello = receive(viewer);
+  const start = receive(current.host);
+  viewer.send(JSON.stringify({ access: "full", allowElevatedInput: true }));
+  assert.equal((await start).op, "start");
+  assert.equal((await hello).nativeTouch, true);
+  next = receive(current.host);
+  viewer.send(touch);
+  assert.equal((await next).line, touch);
+  for (const s of [viewer, current.host]) s.terminate();
+  await api("/api/devices/" + current.id, "DELETE");
+});
+
+const engineStats = { version: 1, displayId: 0, windowMs: 1000, captured: 60, encoded: 61, capturedFps: 60, encodedFps: 61,
+  captureMissed: null, captureDuplicates: 0, captureTimeouts: 2, encodedRepeats: 1, preEncodeDrops: 0, cadenceSkips: 0,
+  encoderDrops: 0, encoderQueueOverflows: 1, encoderQueueDepth: 0, encodeSamples: 61, encodeMsAvg: 2.5, encodeMsP95: 4, hostInputToEncodeMs: 18.5 };
+const statsRecord = (id: string, body: unknown) =>
+  Buffer.concat([Buffer.from(id, "hex"), Buffer.from([5]), Buffer.from(typeof body === "string" ? body : JSON.stringify(body))]);
+
+test("the owner's stats overlay polls the engine at most about once a second and gets only known fields", { timeout: 10000 }, async () => {
+  const { host, id } = await pair("Stats");
+  const viewer = await open(host, id, owner, "full");
+  const asked = receive(host);
+  viewer.send("stats");
+  const request = await asked;
+  assert.deepEqual(request, { op: "stats", id: request.id });
+  const next = receive(host);
+  viewer.send("stats");
+  viewer.send("move 1 2");
+  assert.equal((await next).line, "move 1 2", "a second poll within the second is dropped, not an error");
+  const shown = receive(viewer);
+  host.send(statsRecord(request.id, "{not json"));
+  host.send(statsRecord(request.id, { ...engineStats, version: 2 }));
+  host.send(statsRecord(request.id, { ...engineStats, path: "C:\\secret" }));
+  const { engineStats: got } = await shown;
+  assert.deepEqual(got, engineStats, "malformed and unknown reports are dropped, unknown fields removed");
+  // The viewer runs the relayed message through the same reader (stream.ts): what the server sends must pass it.
+  assert.deepEqual(readEngineStats(got), engineStats, "the relayed report is still a version 1 report to the viewer");
+  // An oversized record goes nowhere; the stream carries on.
+  const after = receive(viewer);
+  host.send(statsRecord(request.id, { ...engineStats, pad: "x".repeat(4096) }));
+  host.send(Buffer.concat([Buffer.from(request.id, "hex"), Buffer.from([4, 0, 0, 0, 0])]));
+  assert.deepEqual(await after, { displayId: 0 });
+  for (const s of [viewer, host]) s.terminate();
+  await api("/api/devices/" + id, "DELETE");
 });
 
 test("the heartbeat keeps answering hosts and viewers and closes silent ones", { timeout: 10000 }, async () => {
@@ -405,6 +475,16 @@ test("engine boundary rejects injected, binary-equivalent and elevated commands"
   }
   assert.equal(allowedInput("view", "wheel 120"), false);
   assert.equal(allowedInput("full", "attention"), true);
+  // Native touch: one finger per line, input like a click, never for View Only.
+  for (const line of ["touch down 0 0 0", "touch move 9 10000 10000 1024", "touch up 3 5000 5000", "touch cancel 1 1 1 0"]) {
+    assert.equal(allowedInput("user", line), true, line);
+    assert.equal(allowedInput("full", line), true, line);
+    assert.equal(allowedInput("view", line), false, line);
+  }
+  for (const line of ["touch down 10 0 0", "touch down -1 0 0", "touch hover 0 0 0", "touch down 0 10001 0", "touch down 0 0 -1",
+    "touch down 0 0 0 1025", "touch down 0 0 0 1 2", "touch down 0 0.5 0", "touch down 0 0", "touch down 0 0 0 ", "touch down 0 0 0\nattention", "touch 5"]) {
+    assert.equal(allowedInput("user", line), false, line);
+  }
   const result = streamConfig({ max_allowed_frame_rate: 30 }, { video_codec: "h264" }, {
     stream_resolution: "custom", stream_custom_width: 1280, stream_custom_height: 720, stream_fps: 60,
     stream_bitrate_auto: false, stream_bitrate: 5000, codec: "untrusted", mute_host_audio: true,
@@ -457,6 +537,16 @@ test("email-bound links bind once after email verification and need explicit own
   assert.equal(forwarded.line, "display 1");
   host.send(Buffer.concat([Buffer.from(forwarded.id, "hex"), Buffer.from([4, 0, 0, 0, 1])]));
   assert.equal((await ack).displayId, 1);
+  // Engine statistics are the owner's, like a host's encoders and load: a member's poll goes nowhere, and a record
+  // that reaches the dashboard anyway is not passed on.
+  const nextLine = receive(host), shown = receive(viewer);
+  viewer.send("stats");
+  await new Promise(r => setTimeout(r, 550));
+  viewer.send("display 0");
+  assert.equal((await nextLine).line, "display 0");
+  host.send(statsRecord(forwarded.id, engineStats));
+  host.send(Buffer.concat([Buffer.from(forwarded.id, "hex"), Buffer.from([4, 0, 0, 0, 0])]));
+  assert.deepEqual(await shown, { displayId: 0 });
   const snapshot = async (cookie = owner) => (await api("/api/dashboard", "GET", undefined, cookie)).json() as Promise<{
     sessions: {id: string}[]; events: {tag: string}[]; users: {you?: boolean}[]; history: {id: string; result: string; ended: string}[];
     devices: {id: string; health?: {cpu?: number}}[];

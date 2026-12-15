@@ -6,8 +6,10 @@ import { clientName, clientAddress } from "./activity.ts";
 import { createHash, randomBytes } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { config } from "./config.ts";
-import { HttpError, cookie, cookies, redirect, safeNext } from "./http.ts";
-import { createSession, load, requireRevision, type SsoSettings } from "./store.ts";
+import { HttpError, cookie, cookies, redirect, safeNext, send } from "./http.ts";
+import { startPending } from "./pending.ts";
+import { recordFailure, sessionHash } from "./reverify.ts";
+import { createSession, freshVerification, load, requireRevision, type SsoSettings } from "./store.ts";
 
 export const redirectUri = `${config.origin}/auth/oidc/callback`;
 const SSO_COOKIE = "__Host-remote_sso";
@@ -56,11 +58,12 @@ export async function discover(issuer: string): Promise<Discovery> {
   return doc;
 }
 
-const flows = new Map<string, { revision: string; verifier: string; nonce: string; next: string; expiresAt: number }>();
+const flows = new Map<string, { revision: string; verifier: string; nonce: string; next: string; expiresAt: number; session?: string; started: number }>();
 const b64 = (bytes: Buffer) => bytes.toString("base64url");
 
-export async function start(res: ServerResponse, next: unknown) {
+export async function start(res: ServerResponse, next: unknown, session?: string) {
   const { sso, revision } = load();
+  if (session && !sso?.subject) throw new HttpError(409, "Sign in with your provider first to link the account.");
   if (!sso) return redirect(res, `/sign-in?sso_error=${encodeURIComponent("Single sign-on isn't set up yet.")}`);
   const doc = await discover(sso.issuer);
   const now = Date.now();
@@ -68,7 +71,7 @@ export async function start(res: ServerResponse, next: unknown) {
   const state = b64(randomBytes(24));
   const verifier = b64(randomBytes(32));
   const nonce = b64(randomBytes(24));
-  flows.set(state, { revision, verifier, nonce, next: safeNext(next), expiresAt: now + FLOW_MS });
+  flows.set(state, { revision, verifier, nonce, next: safeNext(next), expiresAt: now + FLOW_MS, session, started: now });
   const url = new URL(doc.authorization_endpoint);
   url.search = new URLSearchParams({
     response_type: "code",
@@ -79,9 +82,12 @@ export async function start(res: ServerResponse, next: unknown) {
     nonce,
     code_challenge: b64(createHash("sha256").update(verifier).digest()),
     code_challenge_method: "S256",
+    ...(session ? { prompt: "login", max_age: "0" } : {}),
   }).toString();
   // Lax, because the provider sends the browser back here from another site.
-  redirect(res, url.toString(), [cookie(SSO_COOKIE, state, FLOW_MS / 1000, "Lax")]);
+  const setCookies = [cookie(SSO_COOKIE, state, FLOW_MS / 1000, "Lax")];
+  if (session) return send(res, 200, { url: url.toString() }, setCookies);
+  redirect(res, url.toString(), setCookies);
 }
 
 function claims(idToken: unknown): Record<string, unknown> {
@@ -116,12 +122,20 @@ async function exchange(sso: SsoSettings, doc: Discovery, code: string, verifier
 
 export async function callback(req: IncomingMessage, res: ServerResponse, url: URL) {
   const clear = cookie(SSO_COOKIE, "", 0, "Lax");
-  const fail = (message: string) => redirect(res, `/sign-in?sso_error=${encodeURIComponent(message)}`, [clear]);
   const state = url.searchParams.get("state") ?? "";
   const flow = flows.get(state);
   flows.delete(state);
+  const fail = (message: string) => {
+    if (flow?.session) {
+      const { owner } = load();
+      if (owner) recordFailure("Single sign-on", req, owner.id, owner.email || owner.name, "Single sign-on re-verification failed");
+      return redirect(res, flow.next + "?reverify=failed", [clear]);
+    }
+    redirect(res, `/sign-in?sso_error=${encodeURIComponent(message)}`, [clear]);
+  };
   if (!state || state !== cookies(req)[SSO_COOKIE] || !flow || flow.expiresAt <= Date.now()) return fail("Single sign-on expired. Try again.");
   if (url.searchParams.get("error")) return fail("Single sign-on was cancelled or refused.");
+  if (flow.session && cookies(req)[config.sessionCookie] && flow.session !== sessionHash(req)) return fail("Session changed.");
   const { sso, owner, revision } = load();
   if (flow.revision !== revision) return fail("Account settings changed. Start again.");
   if (!sso || !owner) return fail("Single sign-on isn't set up yet.");
@@ -143,12 +157,23 @@ export async function callback(req: IncomingMessage, res: ServerResponse, url: U
       if (!owner.email) throw new Error("Add your email in Edit profile, then try single sign-on again.");
       if (!email || email !== owner.email.toLowerCase() || c.email_verified !== true) throw new Error("The provider must verify your Remote email address.");
     }
+    // A provider that keeps its own session can sign the owner in without asking for anything, so a sign-in counts as
+    // a fresh verification only when the provider says it authenticated them during this flow (as re-verification requires).
+    const authTime = typeof c.auth_time === "number" ? c.auth_time * 1000 : NaN;
+    const fresh = freshVerification(authTime) && authTime >= Math.floor(flow.started / 1000) * 1000;
+    if (flow.session) {
+      if (!fresh) return fail("The provider didn't confirm a fresh sign-in.");
+      // The Strict session cookie can be absent on a cross-site return. Only a same-origin POST
+      // with both that original cookie and this single-use proof may update the session.
+      const proof = startPending({ kind: "reverify-sso", revision, session: flow.session, sso: { subject, authTime, next: flow.next } });
+      return redirect(res, flow.next + "?reverify=sso", [clear, proof]);
+    }
     const token = createSession(revision, (data) => {
       if (!data.sso || (data.sso.subject && data.sso.subject !== subject)) {
         throw new HttpError(409, "The linked account changed. Start again.");
       }
       data.sso.subject = subject;
-    }, clientAddress(req), clientName(req.headers["user-agent"]));
+    }, clientAddress(req), clientName(req.headers["user-agent"]), fresh ? authTime : null);
     redirect(res, flow.next, [clear, cookie(config.sessionCookie, token, config.sessionMs / 1000)]);
   } catch (e) {
     if (e instanceof Error && "code" in e) throw e;

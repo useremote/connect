@@ -8,6 +8,7 @@ import { closeSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unl
 import { dirname } from "node:path";
 import { HttpError } from "./http.ts";
 import { config } from "./config.ts";
+import type { WakeInfo } from "@remote/shared/wake";
 
 export interface Owner {
   /** WebAuthn user handle, base64url. */
@@ -50,6 +51,8 @@ export interface PairedDevice {
   name: string;
   type: string;
   settings: Record<string, unknown>;
+  /** Network details for Wake-on-LAN, as the computer last reported them (server/wake.ts). Owner-only. */
+  wake?: WakeInfo;
 }
 export interface Grant {
   id: string;
@@ -77,7 +80,7 @@ export interface AuthData {
   /** Authenticator app, asked for after the password. lastStep stops a code being used twice. */
   totp: { secret: string; enabledAt: string; lastStep: number } | null;
   sso: SsoSettings | null;
-  sessions: Record<string, { createdAt: number; expiresAt: number; client?: string; member?: string }>;
+  sessions: Record<string, { createdAt: number; verifiedAt?: number; expiresAt: number; client?: string; member?: string }>;
 }
 
 const empty = (): AuthData => ({ devices: [], grants: [], server: {}, revision: "", owner: null, passkeys: [], password: null, totp: null, sso: null, sessions: {} });
@@ -88,6 +91,17 @@ export const hashToken = (token: string) => createHash("sha256").update(token).d
 // Streams revalidate several times a second. Parse the file again only when it changes,
 // including writes by the reset CLI, and hand out copies so callers can mutate them.
 let cached: { key: string; data: AuthData } | undefined;
+
+/**
+ * Changes whenever the account file does: what load() caches its copy by. Cheap (no read, no copy), for callers that
+ * keep what they derived from load() until the file changes. Empty when there is no file or it can't be read.
+ */
+export function authStamp(): string {
+  try {
+    const stat = statSync(config.authFile);
+    return `${config.authFile}:${stat.mtimeMs}:${stat.size}:${stat.ino}`;
+  } catch { return ""; }
+}
 
 export function load(): AuthData {
   try {
@@ -150,15 +164,19 @@ export function changeCredentials<T>(revision: string, change: (data: AuthData) 
   });
 }
 
-/** Validate the sign-in and record its session in the same write. The sign-in is logged once saved. */
-export function createSession(revision: string, finish?: (data: AuthData) => void, ip = "", client = ""): string {
+/**
+ * Validate the sign-in and record its session in the same write. The sign-in is logged once saved. `verifiedAt` is
+ * when the owner last proved who they are: now for a password or passkey, the provider's auth_time for single sign-on
+ * (null when the provider didn't confirm a fresh sign-in, so the session must re-verify before sensitive changes).
+ */
+export function createSession(revision: string, finish?: (data: AuthData) => void, ip = "", client = "", verifiedAt: number | null = Date.now()): string {
   const token = newToken();
   const now = Date.now();
   const owner = update((d) => {
     requireRevision(d, revision);
     finish?.(d);
     if (!d.owner) throw new HttpError(401, "Sign in again.");
-    d.sessions[hashToken(token)] = { client, createdAt: now, expiresAt: now + config.sessionMs };
+    d.sessions[hashToken(token)] = { client, createdAt: now, ...(verifiedAt === null ? {} : { verifiedAt }), expiresAt: now + config.sessionMs };
     return d.owner;
   });
   activity(owner.id, owner.name, "Sign-in", "Owner signed in", "", "", ip);
@@ -184,7 +202,8 @@ export function memberSession(email: string, claim?: (d: AuthData) => void, ip =
   const owner = update(d => {
     claim?.(d);
     if (!d.owner || !d.grants.some(g => g.email === email && active(g))) throw new HttpError(403, "No current invitation.");
-    d.sessions[hashToken(token)] = { client, member: email, createdAt: Date.now(), expiresAt: Date.now() + config.sessionMs };
+    const now = Date.now();
+    d.sessions[hashToken(token)] = { client, member: email, createdAt: now, verifiedAt: now, expiresAt: now + config.sessionMs };
     return d.owner;
   });
   activity(owner.id, email, "Sign-in", "Member signed in", "", "", ip);
@@ -195,6 +214,15 @@ export function sessionIsValid(token: string | undefined, data = load()): boolea
   if (!token) return false;
   const s = data.sessions[hashToken(token)];
   return !!s && s.member === undefined && s.expiresAt > Date.now();
+}
+
+export function freshVerification(at: number | undefined) {
+  const now = Date.now();
+  return typeof at === "number" && at <= now && now - at < 5 * 60_000;
+}
+
+export function recentlyVerified(data: AuthData, token: string) {
+  return freshVerification(data.sessions[hashToken(token)]?.verifiedAt);
 }
 
 export function endSession(token: string | undefined, ip = "") {

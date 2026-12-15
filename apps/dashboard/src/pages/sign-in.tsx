@@ -11,6 +11,29 @@ import { req } from "../components/common";
 type Mode = "sign-in" | "password" | "code" | "create" | "create-password";
 type Busy = "passkey" | "password" | "sso" | "code" | "create" | null;
 
+type CredentialField = { value: string; onChange: (value: string) => void };
+
+export function CurrentPassword({ value, onChange }: CredentialField) {
+  return <Input label={req("Password")} type="password" autoComplete="current-password" value={value} onChange={e => onChange(e.currentTarget.value)} required autoFocus />;
+}
+
+export function AuthenticatorCode({ value, onChange, autoFocus }: CredentialField & { autoFocus?: boolean }) {
+  return (
+    <Input
+      label={req("Six-digit code")}
+      placeholder="000 000"
+      inputMode="numeric"
+      autoComplete="one-time-code"
+      pattern="[0-9 ]{6,7}"
+      maxLength={7}
+      value={value}
+      onChange={e => onChange(e.currentTarget.value)}
+      required
+      autoFocus={autoFocus}
+    />
+  );
+}
+
 /** Single sign-on comes back here with ?sso_error= when it fails. Show it once and tidy the address. */
 function useSsoError() {
   useEffect(() => {
@@ -107,9 +130,7 @@ export function SignInPage() {
             />
           )}
 
-          {mode === "password" && (
-            <Input label={req("Password")} type="password" autoComplete="current-password" value={password} onChange={(e) => setPassword(e.currentTarget.value)} required autoFocus />
-          )}
+          {mode === "password" && <CurrentPassword value={password} onChange={setPassword} />}
 
           {mode === "create-password" && (
             <>
@@ -136,20 +157,7 @@ export function SignInPage() {
             </>
           )}
 
-          {mode === "code" && (
-            <Input
-              label={req("Six-digit code")}
-              placeholder="000 000"
-              inputMode="numeric"
-              autoComplete="one-time-code"
-              pattern="[0-9 ]{6,7}"
-              maxLength={7}
-              value={code}
-              onChange={(e) => setCode(e.currentTarget.value)}
-              required
-              autoFocus
-            />
-          )}
+          {mode === "code" && <AuthenticatorCode value={code} onChange={setCode} autoFocus />}
 
           <div className="grid gap-2">
             {mode === "sign-in" && (

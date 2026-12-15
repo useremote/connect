@@ -15,6 +15,8 @@ interface ServerCredential {
 }
 type ServerSettings = AuthSettings & { passkeys: ServerCredential[] };
 
+export class ReverificationRequired extends Error {}
+
 export async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
   const res = await fetch(path, {
     method,
@@ -24,6 +26,7 @@ export async function call<T>(method: string, path: string, body?: unknown): Pro
   });
   if (res.status === 204) return undefined as T;
   const data = await res.json().catch(() => null);
+  if (res.status === 403 && data?.reverify === true) throw new ReverificationRequired("Confirm it's you.");
   if (!res.ok) throw new Error(data?.error ?? `The server answered ${res.status}.`);
   return data as T;
 }
@@ -76,6 +79,13 @@ async function register(path: string, body: unknown, kind: "passkey" | "key", na
   return { response, passkeyName: name || datedName(kind) };
 }
 
+export async function authenticatePasskey<T>(purpose: "login" | "reverify") {
+  const path = `/api/auth/${purpose}`;
+  const optionsJSON = await call<AuthenticationOptions>("POST", `${path}/options`, {});
+  const response = await prompt(() => startAuthentication({ optionsJSON }));
+  return call<T>("POST", `${path}/verify`, response);
+}
+
 type AuthPart = Pick<
   Backend,
   | "restoreSession"
@@ -121,9 +131,7 @@ const auth: AuthPart = {
       const result = await call<{ me?: Me; needsCode?: boolean }>("POST", "/api/auth/login/password", { email, password });
       return result.needsCode ? "needs-code" : signedIn(result.me!);
     }
-    const optionsJSON = await call<AuthenticationOptions>("POST", "/api/auth/login/options", {});
-    const response = await prompt(() => startAuthentication({ optionsJSON }));
-    return signedIn((await call<{ me: Me }>("POST", "/api/auth/login/verify", response)).me);
+    return signedIn((await authenticatePasskey<{ me: Me }>("login")).me);
   },
 
   async verifyCode(code) {

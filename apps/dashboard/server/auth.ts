@@ -34,6 +34,7 @@ import {
   type AuthenticationResponseJSON,
   type RegistrationResponseJSON,
 } from "@simplewebauthn/server";
+import { attempt, checkRate, checkStart, countFailure, recordFailure, reverified, sessionHash } from "./reverify.ts";
 import { config } from "./config.ts";
 import { HttpError, cookie, cookies, jsonBody, send, text, type Routes } from "./http.ts";
 import { clearPending, peekPending, startPending, takePending, type Pending } from "./pending.ts";
@@ -41,7 +42,7 @@ import { checkNewPassword, DUMMY_HASH, hashPassword, verifyPassword } from "./pa
 import { accountLabel, groupSecret, newSecret, qrDataUrl, verifyCode } from "./totp.ts";
 import { discover, redirectUri, start as startSso } from "./oidc.ts";
 import { clientName, clientAddress, failedSignIn } from "./activity.ts";
-import { changeCredentials, createSession, requireRevision, endOtherSessions, endSession, load, identity, sessionIsValid, update, type AuthData, type Owner, type StoredPasskey } from "./store.ts";
+import { changeCredentials, createSession, requireRevision, endOtherSessions, endSession, freshVerification, load, identity, recentlyVerified, sessionIsValid, update, type AuthData, type Owner, type StoredPasskey } from "./store.ts";
 
 // ---------- helpers ----------
 
@@ -139,12 +140,53 @@ async function verifyNew(response: RegistrationResponseJSON | undefined, p: Pend
   };
 }
 
-// Wrong passwords: after 10 in 15 minutes, password sign-in pauses for the rest of that window.
-const failures: number[] = [];
-function checkRate() {
-  const now = Date.now();
-  while (failures.length && failures[0]! < now - 15 * 60 * 1000) failures.shift();
-  if (failures.length >= 10) throw new HttpError(429, "Too many wrong passwords. Wait 15 minutes, or sign in with a passkey.");
+async function passkeyOptions(res: ServerResponse, session?: string) {
+  const { owner, passkeys, revision } = load();
+  if (!owner) throw noOwner();
+  if (!passkeys.length) throw new HttpError(409, "No passkey is set up yet. Sign in another way, then add one in Account > Authentication.");
+  const options = await generateAuthenticationOptions({
+    rpID: config.rpID,
+    allowCredentials: passkeys.map((p) => ({ id: p.id, transports: p.transports })),
+    userVerification: "required",
+    timeout: config.ceremonyMs,
+  });
+  send(res, 200, options, [startPending({ kind: session ? "reverify" : "login", session, revision, challenge: options.challenge })]);
+}
+
+async function verifyPasskey(req: IncomingMessage, res: ServerResponse, reverify = false) {
+  const response = (await jsonBody<AuthenticationResponseJSON>(req)) as AuthenticationResponseJSON;
+  const p = takePending(req, reverify ? "reverify" : "login");
+  if (reverify && p.session !== sessionHash(req)) throw new HttpError(403, "This prompt belongs to another session.");
+  const { owner, passkeys } = load();
+  const passkey = passkeys.find((x) => x.id === response.id);
+  const refuse = (message: string) => {
+    if (owner && !reverify) failedSignIn(owner.id, "Passkey", "Passkey sign-in failed", clientAddress(req));
+    return new HttpError(401, message);
+  };
+  if (!owner || !passkey) throw refuse("That passkey isn't registered with Remote.");
+  let result;
+  try {
+    result = await verifyAuthenticationResponse({
+      response,
+      expectedChallenge: p.challenge!,
+      expectedOrigin: config.origin,
+      expectedRPID: config.rpID,
+      requireUserVerification: true,
+      credential: { id: passkey.id, publicKey: Buffer.from(passkey.publicKey, "base64url"), counter: passkey.counter, transports: passkey.transports },
+    });
+  } catch {
+    throw refuse("Remote couldn't verify that passkey.");
+  }
+  if (!result.verified) throw refuse("Remote couldn't verify that passkey.");
+  const finish = (d: AuthData) => {
+    const current = d.passkeys.find((key) => key.id === passkey.id);
+    if (!current || current.counter !== passkey.counter) throw new HttpError(409, "Passkey changed. Sign in again.");
+    current.counter = result.authenticationInfo.newCounter;
+    current.lastUsedAt = new Date().toISOString();
+  };
+  if (!reverify) return signedIn(req, res, owner, p.revision, finish);
+  reverified(req, p.revision, "Passkey", finish);
+  send(res, 204, undefined, [clearPending]);
 }
 
 const noOwner = () => new HttpError(409, "There's no account yet. Create one first.");
@@ -163,63 +205,22 @@ export const publicRoutes: Routes = {
     });
   },
 
-  "POST /api/auth/login/options": async (_req, res) => {
-    const { owner, passkeys, revision } = load();
-    if (!owner) throw noOwner();
-    if (!passkeys.length) throw new HttpError(409, "No passkey is set up yet. Sign in another way, then add one in Account > Authentication.");
-    const options = await generateAuthenticationOptions({
-      rpID: config.rpID,
-      allowCredentials: passkeys.map((p) => ({ id: p.id, transports: p.transports })),
-      userVerification: "required",
-      timeout: config.ceremonyMs,
-    });
-    send(res, 200, options, [startPending({ kind: "login", revision, challenge: options.challenge })]);
-  },
-
-  "POST /api/auth/login/verify": async (req, res) => {
-    const response = (await jsonBody<AuthenticationResponseJSON>(req)) as AuthenticationResponseJSON;
-    const p = takePending(req, "login");
-    const { owner, passkeys } = load();
-    const passkey = passkeys.find((x) => x.id === response.id);
-    const refuse = (message: string) => {
-      if (owner) failedSignIn(owner.id, "Passkey", "Passkey sign-in failed", clientAddress(req));
-      return new HttpError(401, message);
-    };
-    if (!owner || !passkey) throw refuse("That passkey isn't registered with Remote.");
-    let result;
-    try {
-      result = await verifyAuthenticationResponse({
-        response,
-        expectedChallenge: p.challenge!,
-        expectedOrigin: config.origin,
-        expectedRPID: config.rpID,
-        requireUserVerification: true,
-        credential: { id: passkey.id, publicKey: Buffer.from(passkey.publicKey, "base64url"), counter: passkey.counter, transports: passkey.transports },
-      });
-    } catch {
-      throw refuse("Remote couldn't verify that passkey.");
-    }
-    if (!result.verified) throw refuse("Remote couldn't verify that passkey.");
-    signedIn(req, res, owner, p.revision, (d) => {
-      const current = d.passkeys.find((key) => key.id === passkey.id);
-      if (!current || current.counter !== passkey.counter) throw new HttpError(409, "Passkey changed. Sign in again.");
-      current.counter = result.authenticationInfo.newCounter;
-      current.lastUsedAt = new Date().toISOString();
-    });
-  },
+  "POST /api/auth/login/options": async (_req, res) => passkeyOptions(res),
+  "POST /api/auth/login/verify": async (req, res) => verifyPasskey(req, res),
 
   "POST /api/auth/login/password": async (req, res) => {
     const body = await jsonBody<{ email: string; password: string }>(req);
-    checkRate();
+    checkRate("Password");
     const { owner, password, totp, revision } = load();
     const email = text(body.email).toLowerCase();
     const given = typeof body.password === "string" ? body.password : "";
     const emailMatches = !!owner?.email && owner.email.toLowerCase() === email;
     const ok = (await verifyPassword(given, password && emailMatches ? password.hash : DUMMY_HASH)) && !!password && emailMatches;
     if (!ok) {
-      failures.push(Date.now());
       // Only the email that was tried is kept, never the password.
-      if (owner) failedSignIn(owner.id, email, "Password sign-in failed", clientAddress(req));
+      // Counted whether or not there is an owner yet, so guessing can't go faster before setup or after a reset.
+      if (owner) recordFailure("Password", req, owner.id, email, "Password sign-in failed");
+      else countFailure("Password");
       throw new HttpError(401, password ? "That email and password don't match." : "Password sign-in isn't set up. Sign in with a passkey, then set a password in Account > Authentication.");
     }
     if (totp) {
@@ -302,20 +303,74 @@ function keepsAWayIn(d: AuthData) {
   if (d.passkeys.length === 0 && !d.password) throw new HttpError(409, "This is your last way to sign in. Add a passkey or a password first.");
 }
 
+// A stale session must not be able to enroll its own sign-in method or disable the second factor.
+function requireRecent(req: IncomingMessage, data = load()) {
+  const token = cookies(req)[config.sessionCookie];
+  if (!token || !recentlyVerified(data, token)) throw new HttpError(403, "Sign out and sign in again before changing your sign-in details.");
+  return data;
+}
+
 /** Recheck the session at write time, after any asynchronous verification. */
-function changeAccount<T>(req: IncomingMessage, revision: string, change: (data: AuthData, token: string) => T): T {
+function changeAccount<T>(req: IncomingMessage, revision: string, change: (data: AuthData, token: string) => T, signInChange = true): T {
   const token = cookies(req)[config.sessionCookie];
   return changeCredentials(revision, (data) => {
     if (!token || !sessionIsValid(token, data)) throw new HttpError(401, "Sign in again.");
+    if (signInChange) requireRecent(req, data);
     return change(data, token);
   });
 }
 
 export const protectedRoutes: Routes = {
+  "POST /api/auth/reverify/options": async (req, res) => {
+    checkStart("Passkey");
+    await attempt("Passkey", req, () => passkeyOptions(res, sessionHash(req)));
+  },
+
+  "POST /api/auth/reverify/verify": async (req, res) =>
+    attempt("Passkey", req, () => verifyPasskey(req, res, true)),
+
+  "POST /api/auth/reverify/password": async (req, res) => {
+    const body = await jsonBody<{ password: string; code: string }>(req);
+    await attempt("Password", req, async () => {
+      const { password, revision } = load();
+      if (!password || typeof body.password !== "string" || !(await verifyPassword(body.password, password.hash))) {
+        throw new HttpError(401, "That password isn't right.");
+      }
+      reverified(req, revision, "Password", d => {
+        if (!d.totp) return;
+        const used = verifyCode(d.totp.secret, body.code, d.totp.lastStep);
+        if (used === null) throw new HttpError(401, "Enter a new code from your authenticator app.");
+        d.totp.lastStep = used;
+      });
+    });
+    send(res, 204);
+  },
+
+  "POST /api/auth/reverify/sso": async (req, res) => {
+    const { next } = await jsonBody<{ next: string }>(req);
+    if (typeof next !== "string" || !/^\/devices\/[a-zA-Z0-9_-]+\/terminal$/.test(next)) throw new HttpError(400, "Choose a terminal first.");
+    checkStart("Single sign-on");
+    await attempt("Single sign-on", req, () => startSso(res, next, sessionHash(req)));
+  },
+
+  "POST /api/auth/reverify/sso/finish": async (req, res) => {
+    const { next } = await jsonBody<{ next: string }>(req);
+    await attempt("Single sign-on", req, async () => {
+      const p = takePending(req, "reverify-sso");
+      const proof = p.sso;
+      if (!proof || p.session !== sessionHash(req) || proof.next !== next || !freshVerification(proof.authTime))
+        throw new HttpError(403, "Single sign-on expired. Try again.");
+      reverified(req, p.revision, "Single sign-on", d => {
+        if (d.sso?.subject !== proof.subject) throw new HttpError(409, "The linked account changed. Start again.");
+      }, proof.authTime);
+    });
+    send(res, 204, undefined, [clearPending]);
+  },
+
   "PATCH /api/profile": async (req, res) => {
     const d0 = load();
     const details = profile(await jsonBody<{ name: string; email: string }>(req), !!d0.password);
-    const owner = changeAccount(req, d0.revision, (d) => (d.owner = { ...d.owner!, ...details }));
+    const owner = changeAccount(req, d0.revision, (d) => (d.owner = { ...d.owner!, ...details }), details.email !== d0.owner?.email);
     send(res, 200, { me: me(owner) });
   },
 
@@ -326,7 +381,7 @@ export const protectedRoutes: Routes = {
   "POST /api/passkeys/options": async (req, res) => {
     const body = await jsonBody<{ kind: string; name: string }>(req);
     const kind = body.kind === "key" ? "key" : "passkey";
-    const { owner, passkeys, revision } = load();
+    const { owner, passkeys, revision } = requireRecent(req);
     if (!owner) throw noOwner();
     const options = await registrationOptions(owner, passkeys, kind);
     send(res, 200, options, [startPending({ kind: "add", revision, challenge: options.challenge, credentialKind: kind, name: text(body.name) })]);
@@ -369,7 +424,7 @@ export const protectedRoutes: Routes = {
 
   "PUT /api/password": async (req, res) => {
     const body = await jsonBody<{ current: string; next: string }>(req);
-    const { password, owner, revision } = load();
+    const { password, owner, revision } = requireRecent(req);
     if (!owner?.email) throw new HttpError(409, "Add your email in Edit profile first. You'll sign in with it.");
     if (password && !(await verifyPassword(typeof body.current === "string" ? body.current : "", password.hash))) {
       throw new HttpError(401, "Your current password isn't right.");
@@ -383,8 +438,8 @@ export const protectedRoutes: Routes = {
     send(res, 200, settings(d));
   },
 
-  "POST /api/totp/setup": async (_req, res) => {
-    const { owner, password, revision } = load();
+  "POST /api/totp/setup": async (req, res) => {
+    const { owner, password, revision } = requireRecent(req);
     if (!owner || !password) throw new HttpError(409, "Set a password first. The authenticator app adds a code after it.");
     const secret = newSecret();
     send(res, 200, { secret: groupSecret(secret), qr: await qrDataUrl(secret, accountLabel(owner.email, owner.name)) }, [startPending({ kind: "totp-setup", revision, secret })]);
@@ -415,7 +470,7 @@ export const protectedRoutes: Routes = {
     const body = await jsonBody<{ issuer: string; clientId: string; clientSecret: string }>(req);
     const issuer = text(body.issuer);
     const clientId = text(body.clientId);
-    const { sso, revision } = load();
+    const { sso, revision } = requireRecent(req);
     const suppliedSecret = text(body.clientSecret);
     const sameClient = sso?.issuer === issuer && sso.clientId === clientId;
     if (!issuer || !clientId) throw new HttpError(400, "Fill in the issuer URL and client ID.");
