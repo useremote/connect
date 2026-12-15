@@ -10,6 +10,7 @@ import { after, test } from "node:test";
 
 const dir = mkdtempSync(join(tmpdir(), "remote-activity-"));
 process.env.REMOTE_AUTH_FILE = join(dir, "auth.json");
+process.env.REMOTE_TEST_ROUTINE_KEEP = "3";
 const file = join(dir, "auth.json.activity.sqlite");
 const day = 86400_000;
 const realNow = Date.now;
@@ -211,6 +212,41 @@ test("refused sign-ins are pruned by age, and past the row limit the busiest net
   } finally {
     Object.assign(failureLimits, defaults);
   }
+});
+
+test("routine sign-ins are capped per person, and other security events are never pruned", () => {
+  for (let i = 0; i < 6; i++) {
+    offset += 1000;
+    activity("owner", "loop@example.test", "Sign-in", "Member signed in", "", "", "203.0.113.7");
+  }
+  activity("owner", "loop@example.test", "Sign-in", "Browser session revoked", "Edge on Windows", "", "203.0.113.7");
+  activity("owner", "other@example.test", "Sign-in", "Member signed in", "", "", "203.0.113.8");
+  offset += day; // the next event prunes
+  activity("owner", "loop@example.test", "Sign-in", "Signed out", "", "", "203.0.113.7");
+  const mine = rows("user='loop@example.test'", { read: false });
+  assert.equal(mine.filter(r => r.text === "Member signed in" || r.text === "Signed out").length, 3);
+  assert.equal(mine.filter(r => r.text === "Browser session revoked").length, 1);
+  assert.equal(rows("user='other@example.test'", { read: false }).length, 1, "another person's rows are untouched");
+});
+
+test("routine events are capped as they are recorded and listed apart, so they can't push out other security events", () => {
+  offset += 1000;
+  activity("owner", "Owner", "Settings", "Password changed", "", "", "198.51.100.1");
+  const changed = rows("text='Password changed'", { read: false })[0]!.id;
+  // Members' refused terminal attempts are capped per person straight away, without waiting for the hourly prune.
+  for (let i = 0; i < 6; i++) {
+    offset += 10;
+    activity("owner", "curious@example.test", "Terminal", "Terminal refused: not the owner", "Desk", "d1", "203.0.113.9");
+  }
+  assert.equal(rows("user='curious@example.test'", { read: false }).length, 3);
+  // More routine rows than the security list holds, all newer than the password change.
+  for (let n = 0; n < 1050; n++) {
+    offset += 1;
+    activity("owner", `m${n % 350}@example.test`, "Sign-in", n % 2 ? "Signed out" : "Member signed in", "", "", "203.0.113.7");
+  }
+  const { events } = records("owner");
+  assert.ok(events.some(e => e.id === changed), "the older security event is still listed");
+  assert.ok(events.filter(e => e.text === "Member signed in" || e.text === "Signed out").length <= 200, "routine rows have their own budget");
 });
 
 test("members see no events", () => {

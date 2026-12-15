@@ -28,15 +28,28 @@ export function clientName(userAgent: unknown) {
   return browser && system ? `${browser} on ${system}` : browser ?? system ?? "";
 }
 
-type Category = "Session" | "Device" | "Pairing" | "Sign-in" | "Settings" | "Invite" | "User" | "History" | "Power";
+type Category = "Session" | "Device" | "Pairing" | "Sign-in" | "Settings" | "Invite" | "User" | "History" | "Power" | "Terminal";
 /** The access a stream ran with. Journals from before it was recorded list it as unknown. */
 type Mode = "full" | "user" | "view";
 const MODES: readonly string[] = ["full", "user", "view"];
 /** Events about who may sign in, reach a device or change the record. The rest is ordinary activity. */
-const SECURITY: readonly string[] = ["Sign-in", "Pairing", "Invite", "User", "History", "Power", "Settings"];
+const SECURITY: readonly string[] = ["Sign-in", "Pairing", "Invite", "User", "History", "Power", "Settings", "Terminal"];
 const SECURITY_SQL = SECURITY.map(t => `'${t}'`).join(",");
 /** Ordinary activity rows kept. Security rows are never pruned, so a flood of sessions cannot erase them. */
 const ORDINARY_KEEP = Number(process.env.REMOTE_TEST_ORDINARY_KEEP) || 50_000;
+/**
+ * Routine events kept per person, for sign-ins and for the terminal: successful member sign-ins, sign-outs, and members' refused attempts to
+ * reach the owner-only terminal. A member signing in and out or retrying the terminal in a loop could otherwise grow
+ * the journal without limit and bury the owner's other security events. The cap is applied as each one is recorded,
+ * and they are listed apart from other security events. Every other security event is still never pruned.
+ */
+const ROUTINE_KEEP = Number(process.env.REMOTE_TEST_ROUTINE_KEEP) || 500;
+const ROUTINE: readonly (readonly [Category, string])[] = [["Sign-in", "Member signed in"], ["Sign-in", "Signed out"],
+  ["Terminal", "Terminal refused: not the owner"]];
+const ROUTINE_SQL = "(" + ROUTINE.map(([tag, text]) => `(tag='${tag}' AND text='${text}')`).join(" OR ") + ")";
+const routine = (tag: string, text: string) => ROUTINE.some(([t, x]) => t === tag && x === text);
+/** Routine events in the owner's list, apart from the 1000 other security events so they can't push those out. */
+const ROUTINE_SHOWN = 200;
 const path = config.authFile + ".activity.sqlite";
 
 /** Every text failedSignIn records, for journals written before refused sign-ins were marked. */
@@ -146,6 +159,10 @@ function prune(db: DatabaseSync, now: number) {
     ORDER BY turn, time DESC, row DESC LIMIT -1 OFFSET ?)`).run(failureLimits.keepRows);
   db.prepare(`DELETE FROM activity WHERE rowid IN (SELECT rowid FROM activity WHERE failure=0 AND tag NOT IN (${SECURITY_SQL})
     ORDER BY time DESC, rowid DESC LIMIT -1 OFFSET ?)`).run(ORDINARY_KEEP);
+  db.prepare(`DELETE FROM activity WHERE rowid IN (SELECT row FROM (
+      SELECT rowid AS row, ROW_NUMBER() OVER (PARTITION BY owner, user, tag ORDER BY time DESC, rowid DESC) AS turn
+      FROM activity WHERE failure=0 AND ${ROUTINE_SQL})
+    WHERE turn > ?)`).run(ROUTINE_KEEP);
 }
 
 /** Inserts an event. A refused sign-in is given with the network it is kept and listed by. */
@@ -155,6 +172,9 @@ function record(owner: string, user: string, tag: Category, text: string, target
     db.prepare("INSERT INTO activity (id,owner,time,user,tag,text,target,ip,deviceId,failure,network) VALUES (?,?,?,?,?,?,?,?,?,?,?)")
       .run(randomUUID(), owner, new Date(now).toISOString(), user, tag, text, target, ip, deviceId, network === undefined ? 0 : 1, network ?? null);
     if (network !== undefined || now - pruned >= PRUNE_EVERY_MS) prune(db, now);
+    else if (routine(tag, text)) db.prepare(`DELETE FROM activity WHERE rowid IN (SELECT rowid FROM activity
+        WHERE owner=? AND user=? AND tag=? AND failure=0 AND ${ROUTINE_SQL} ORDER BY time DESC, rowid DESC LIMIT -1 OFFSET ?)`)
+      .run(owner, user, tag, ROUTINE_KEEP);
   });
 }
 
@@ -168,6 +188,11 @@ export function activity(owner: string, user: string, tag: Category, text: strin
 /** Record the request before sending it so power actions fail closed if the audit journal is unavailable. */
 export function powerRequested(owner: string, user: string, label: string, target: string, deviceId: string, ip: string) {
   record(owner, user, "Power", `${label} requested`, target, deviceId, ip);
+}
+
+/** Records that a terminal opened, throwing if it can't, so a terminal that can't be recorded is closed. Never its contents. */
+export function terminalAudit(owner: string, user: string, text: string, target: string, deviceId: string, ip: string) {
+  record(owner, user, "Terminal", text, target, deviceId, ip);
 }
 
 /** An IPv4 address, also one mapped into IPv6, or the network of the first `groups` groups of an IPv6 address. */
@@ -339,7 +364,9 @@ export function records(owner: string, member?: string) {
     const events = member ? [] : [
       // Security events are listed apart from ordinary activity, so a flood of sessions cannot push them out.
       ...db.prepare(`SELECT id,time,user,tag,text,target,ip,deviceId FROM activity WHERE owner=? AND failure=0 AND tag IN (${SECURITY_SQL})
-        ORDER BY time DESC, rowid DESC LIMIT 1000`).all(owner) as EventRow[],
+        AND NOT ${ROUTINE_SQL} ORDER BY time DESC, rowid DESC LIMIT 1000`).all(owner) as EventRow[],
+      ...db.prepare(`SELECT id,time,user,tag,text,target,ip,deviceId FROM activity WHERE owner=? AND failure=0 AND ${ROUTINE_SQL}
+        ORDER BY time DESC, rowid DESC LIMIT ?`).all(owner, ROUTINE_SHOWN) as EventRow[],
       ...db.prepare(`SELECT id,time,user,tag,text,target,ip,deviceId FROM activity WHERE owner=? AND failure=0 AND tag NOT IN (${SECURITY_SQL})
         ORDER BY time DESC, rowid DESC LIMIT 500`).all(owner) as EventRow[],
       ...db.prepare(`SELECT id,time,user,tag,text,target,ip,deviceId FROM (
