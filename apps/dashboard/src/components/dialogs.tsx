@@ -22,6 +22,7 @@ import { actions, toasts, closeDialog, deviceById, openDialog, useStore } from "
 import { deviceIcons } from "../lib/icons";
 import { ConfirmDialog, cx, req } from "./common";
 import { DevicePowerDialog, DevicePowerItems } from "./device-power";
+import { DeviceWakeDialog } from "./device-wake";
 
 // ---------- features Remote doesn't have yet ----------
 
@@ -62,7 +63,10 @@ export function DeviceMenu({ device, trigger = "ghost" }: { device: Device; trig
     <DropdownMenu>
       <DropdownMenu.Trigger render={<Button variant={trigger} shape="square" aria-label={`More actions for ${device.name}`} icon={<DotsThreeVerticalIcon weight="bold" />} />} />
       <DropdownMenu.Content align="end" className="w-56">
-        <NotAvailableItem icon={<TerminalWindowIcon />} label="Open terminal" />
+        {/* The terminal page says whether this computer allows it now (server/terminal.ts). */}
+        <DropdownMenu.Item icon={<TerminalWindowIcon />} onClick={() => navigate(`/devices/${device.id}/terminal`)}>
+          Open terminal
+        </DropdownMenu.Item>
         <NotAvailableItem icon={<FolderIcon />} label="Transfer files" />
         <DropdownMenu.Separator />
         <DevicePowerItems device={device} />
@@ -426,6 +430,7 @@ export function GlobalDialogs() {
   return (
     <>
       <DevicePowerDialog />
+      <DeviceWakeDialog />
       <DeviceConfirms />
       <EditDeviceDialog />
       <AddDeviceDialog />

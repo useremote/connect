@@ -309,6 +309,8 @@ export type DeviceSettings = typeof defaultDeviceSettings;
 
 /** Session scope: this browser's choices for one device, kept in localStorage. */
 export const defaultSessionSettings = {
+  // The list of remote shortcuts, as JSON. Empty until saved; then the old pair below only seeds it (see shortcuts.ts).
+  shortcut_bindings: "",
   shortcut_key: "off",
   shortcut_action: "Alt+Tab",
   stream_preset: "balanced",
@@ -337,6 +339,8 @@ export const defaultSessionSettings = {
   invert_wheel: false,
   cmd_ctrl_swap: false,
   fullscreen_all_keys: false,
+  /** "emulation": fingers drive the mouse (touch_screen picks absolute or trackpad). "native": each finger is a touch contact. */
+  touch_input: "emulation",
   touch_screen: false,
   touch_sensitivity: 2.2,
   touch_pad_mode: "auto",
