@@ -66,6 +66,21 @@ The version comes from `apps/desktop/tauri.conf.json`. The settings are in `bund
 
 Installing a newer version over an existing one replaces the program files, the engine and `ENGINE_COMMIT.txt`, and keeps the folder, the settings and the shortcut. A copy made by hand, for example `%LOCALAPPDATA%\Programs\Remote\Remote.exe`, is not tracked by the installer. To replace it, install with `/D=%LOCALAPPDATA%\Programs\Remote`. The installer is unsigned, so Windows SmartScreen may warn on first run.
 
+### Install channels
+
+Stable, dev and experimental builds can be installed side by side, so one computer can keep the stable app and try a dev build. Build a channel with `npm run host -- --installer --channel dev` or `--channel experimental`. Without `--channel` the build is the stable app.
+
+| | Stable | Dev | Experimental |
+| --- | --- | --- | --- |
+| App and Start Menu name | Remote | Remote (dev) | Remote (experimental) |
+| Executable | `Remote.exe` | `Remote-dev.exe` | `Remote-experimental.exe` |
+| Identifier and settings folder | `dev.remote.host` | `dev.remote.host.dev` | `dev.remote.host.experimental` |
+| Received files | `Downloads\Remote` | `Downloads\Remote (dev)` | `Downloads\Remote (experimental)` |
+
+Each channel also has its own Windows startup entry and single-instance event, so each pairs, starts and runs on its own. Channel builds take no published updates, which are stable builds. The channel is compiled in from `REMOTE_CHANNEL` (`apps/desktop/src/channel.rs`); the window title comes from the build's Tauri config.
+
+The dashboard names its channel the same way when built with `REMOTE_CHANNEL=dev npm run build -w apps/dashboard`: the sidebar and page titles read "Remote (dev)". To run dashboards side by side, give each its own `REMOTE_PORT`, `REMOTE_ORIGIN` and `REMOTE_AUTH_FILE`, and pair each channel's app with its own dashboard.
+
 ## Tests
 
 Run `node --test apps/dashboard/server/*.test.ts` from the root. The tests use temporary data and simulated hosts, and cover sign-in and account recovery (with a simulated identity provider), access modes and permissions, invitations, the activity journal and history, the device relay and stream viewer, power, Wake-on-LAN, the owner terminal and its re-verification, transfer, native touch, shortcuts, viewer preference backup and the release check. Single files work too, for example `node --test apps/dashboard/server/terminal.test.ts`.

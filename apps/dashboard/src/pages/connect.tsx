@@ -8,6 +8,7 @@ import type { Access, ConnectPhase, Device } from "../lib/types";
 import { navigate } from "../lib/router";
 import { deviceById, sessionSettingsFor, useStore } from "../lib/store";
 import { deviceIcon } from "../lib/icons";
+import { BRAND } from "../lib/brand";
 
 export function connectUnavailable(device: Device) {
   if (device.status === "offline") return "This device is offline.";
@@ -41,7 +42,7 @@ export function ConnectPage({ id, requestedAccess }: { id: string; requestedAcce
   const [seconds, setSeconds] = useState(0);
 
   useEffect(() => {
-    document.title = `Connecting to ${device?.name ?? "device"} | Remote`;
+    document.title = `Connecting to ${device?.name ?? "device"} | ${BRAND}`;
   }, [device?.name]);
 
   // The backend drives the phases. This page only shows them.

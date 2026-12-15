@@ -25,6 +25,7 @@ import { actions, setState, useStore } from "../lib/store";
 import { deviceIcon } from "../lib/icons";
 import { Avatar, cx, req } from "./common";
 import { UpdateButton } from "./update";
+import { BRAND, CHANNEL_TAG } from "../lib/brand";
 
 export type Crumb = { label: string; href?: string };
 
@@ -168,7 +169,7 @@ function AppSidebar() {
       <Sidebar.Header className="h-[58px] border-b border-kumo-line px-4">
         <a href="/devices" onClick={(e) => (e.preventDefault(), navigate("/devices"))} className="flex items-center gap-2.5 text-base font-semibold text-kumo-default">
           <BrandMark />
-          {name || "Remote"}
+          {name ? name + CHANNEL_TAG : BRAND}
         </a>
       </Sidebar.Header>
       <Sidebar.Content>
@@ -224,7 +225,7 @@ function AppSidebar() {
 export function AppShell({ crumbs, children }: { crumbs: Crumb[]; children: ReactNode }) {
   const title = crumbs[crumbs.length - 1]?.label;
   useEffect(() => {
-    document.title = title ? `${title} | Remote` : "Remote";
+    document.title = title ? `${title} | ${BRAND}` : BRAND;
   }, [title]);
   return (
     <Sidebar.Provider defaultOpen mobileBreakpoint={768} className="h-svh">

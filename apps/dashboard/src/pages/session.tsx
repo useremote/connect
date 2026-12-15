@@ -35,6 +35,7 @@ import { TransferMenu, TransferOverlay } from "../components/transfer";
 import { dashboardPathStatus, StreamControls, StreamStatsPanel, StreamStatus } from "../components/stream-panels";
 import { sessionFields } from "../lib/settings";
 import { combos } from "../lib/shortcuts";
+import { BRAND } from "../lib/brand";
 
 const keys: [string, string][] = combos.map(c => [c.label, c.id]);
 
@@ -181,7 +182,7 @@ export function SessionPage({ id, requestedAccess = defaultConnectAccess }: { id
   const holdTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
-    document.title = `${device?.name ?? "Session"} | Remote`;
+    document.title = `${device?.name ?? "Session"} | ${BRAND}`;
   }, [device?.name]);
 
   const lock = useCallback(async () => {

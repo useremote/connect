@@ -3,6 +3,7 @@
 //! Remote host app. The window is drawn by the Kumo frontend in `ui/`; this side owns state.
 //!
 mod bridge;
+mod channel;
 mod credstore;
 mod platform;
 mod policy;
@@ -788,6 +789,9 @@ async fn fetch_releases(repo: &str, token: Option<&str>) -> Result<Vec<GitHubRel
 
 #[tauri::command]
 async fn check_update(app: AppHandle, host: State<'_, Host>) -> Result<ReleaseCheck, String> {
+    if !channel::updates() {
+        return Err(format!("{} takes no published updates. Install a newer {} build instead.", channel::name(), channel::name()));
+    }
     let current = app.package_info().version.to_string();
     let repo = std::env::var("REMOTE_UPDATE_REPO").unwrap_or_else(|_| UPDATE_REPO.into());
     let token = std::env::var("REMOTE_UPDATE_TOKEN").or_else(|_| std::env::var("GITHUB_TOKEN")).ok();
@@ -833,6 +837,9 @@ async fn check_update(app: AppHandle, host: State<'_, Host>) -> Result<ReleaseCh
 
 #[tauri::command]
 async fn install_update(version: String, app: AppHandle, host: State<'_, Host>) -> Result<Status, String> {
+    if !channel::updates() {
+        return Err(format!("{} takes no published updates.", channel::name()));
+    }
     let installer = host.verified.lock().unwrap().iter().find(|i| i.version == version)
         .cloned().ok_or("Check for a verified update first.")?;
     let token = std::env::var("REMOTE_UPDATE_TOKEN").or_else(|_| std::env::var("GITHUB_TOKEN")).ok();

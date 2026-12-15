@@ -3,8 +3,10 @@
 // Needs Visual Studio Build Tools with C++ and CMake, and rustup. Run `npm run host` from the repo root.
 // `npm run host -- --installer` builds a per-user NSIS installer instead, with the engine and
 // ENGINE_COMMIT.txt bundled: apps/desktop/target/release/bundle/nsis/Remote_<version>_x64-setup.exe.
+// `--channel dev` or `--channel experimental` builds a separate app beside the stable one: "Remote (dev)" with its
+// own identifier, settings folder, Start Menu entry and executable name (src/channel.rs). Without it the build is "Remote".
 import { execFileSync, spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { delimiter, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -12,12 +14,17 @@ const root = fileURLToPath(new URL("../..", import.meta.url));
 const desktop = join(root, "apps", "desktop");
 const engineBuild = join(desktop, "target", "engine");
 const installer = process.argv.includes("--installer");
-for (const arg of process.argv.slice(2)) {
-  if (arg !== "--installer") {
-    console.error("Unknown option " + arg + ". The only option is --installer.");
+let channel;
+for (let i = 2; i < process.argv.length; i++) {
+  const arg = process.argv[i];
+  if (arg === "--channel" && ["dev", "experimental"].includes(process.argv[i + 1])) channel = process.argv[++i];
+  else if (arg !== "--installer") {
+    console.error("Unknown option " + arg + ". Use --installer and --channel dev or --channel experimental.");
     process.exit(1);
   }
 }
+// Read by cargo at build time (src/channel.rs). An empty value is the stable build.
+process.env.REMOTE_CHANNEL = channel ?? "";
 
 function run(cmd, args, cwd = root) {
   console.log("> " + [cmd, ...args].join(" "));
@@ -72,7 +79,22 @@ if (installer) {
     console.error("The Tauri CLI is missing. Run npm ci first.");
     process.exit(1);
   }
-  run(process.execPath, [tauri, "build", "--bundles", "nsis", "--config", "tauri.installer.conf.json", "--ci", "--", "--locked"], desktop);
+  const configs = ["--config", "tauri.installer.conf.json"];
+  if (channel) {
+    // The window list is replaced whole by a merged config, so it is copied from tauri.conf.json with the new title.
+    const base = JSON.parse(readFileSync(join(desktop, "tauri.conf.json"), "utf8"));
+    const name = channel === "dev" ? "Remote (dev)" : "Remote (experimental)";
+    const override = {
+      productName: name,
+      mainBinaryName: "Remote-" + channel,
+      identifier: base.identifier + "." + channel,
+      app: { windows: base.app.windows.map((w) => ({ ...w, title: name })) },
+    };
+    const file = join(desktop, "target", "installer", "channel.conf.json");
+    writeFileSync(file, JSON.stringify(override, null, 2));
+    configs.push("--config", file);
+  }
+  run(process.execPath, [tauri, "build", "--bundles", "nsis", ...configs, "--ci", "--", "--locked"], desktop);
   const dir = join(desktop, "target", "release", "bundle", "nsis");
   const setups = readdirSync(dir).filter((f) => f.endsWith("-setup.exe")).map((f) => join(dir, f));
   setups.sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs);
@@ -80,7 +102,7 @@ if (installer) {
     console.error("The bundler finished without an installer in " + dir + ".");
     process.exit(1);
   }
-  console.log("\nBuilt installer " + setups[0] + " (engine " + commit + ").");
+  console.log("\nBuilt installer " + setups[0] + " (engine " + commit + (channel ? ", channel " + channel : "") + ").");
 } else {
   run("cargo", ["build", "--release", "--locked"], desktop);
   for (const profile of ["release", "debug"]) {

@@ -198,6 +198,9 @@ function WindowButton({ label, icon, danger, onClick }: { label: string; icon: R
 /** The window has no system title bar, so the header drags the window and holds its controls. */
 function TitleBar({ paired, keepInTray }: { paired: boolean; keepInTray: boolean }) {
   const [maximized, setMaximized] = useState(false);
+  // The window title carries the install channel, such as "Remote (dev)" (build-host.mjs --channel).
+  const [name, setName] = useState("Remote");
+  useEffect(() => void appWindow.title().then((t) => t && setName(t)).catch(() => {}), []);
   useEffect(() => {
     const sync = () => void appWindow.isMaximized().then(setMaximized);
     sync();
@@ -208,7 +211,7 @@ function TitleBar({ paired, keepInTray }: { paired: boolean; keepInTray: boolean
     <header data-tauri-drag-region className="flex h-[58px] shrink-0 items-center gap-2.5 border-b border-kumo-line pr-3 pl-6">
       <BrandMark />
       <span data-tauri-drag-region className="text-base font-semibold text-kumo-default">
-        Remote
+        {name}
       </span>
       <div data-tauri-drag-region className="flex-1 self-stretch" />
       <Badge appearance="dot" variant="neutral">

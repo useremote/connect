@@ -202,7 +202,10 @@ mod win {
     }
 
     const RUN: *const u16 = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
-    const ENTRY: *const u16 = w!("Remote");
+    /// The Run value's name, the app's channel name so channels never replace each other's entry.
+    fn entry() -> Vec<u16> {
+        crate::channel::name().encode_utf16().chain([0]).collect()
+    }
 
     /// The Run value: the quoted path, and MINIMIZED_ARG when Remote should start in the notification area.
     fn run_value(path: &std::ffi::OsStr, minimized: bool) -> Vec<u16> {
@@ -240,7 +243,7 @@ mod win {
             RegGetValueW(
                 HKEY_CURRENT_USER,
                 RUN,
-                ENTRY,
+                entry().as_ptr(),
                 RRF_RT_REG_SZ,
                 null_mut(),
                 actual.as_mut_ptr().cast(),
@@ -262,13 +265,13 @@ mod win {
                 RegSetKeyValueW(
                     HKEY_CURRENT_USER,
                     RUN,
-                    ENTRY,
+                    entry().as_ptr(),
                     REG_SZ,
                     value.as_ptr().cast(),
                     (value.len() * 2) as u32,
                 )
             } else {
-                RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, ENTRY)
+                RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, entry().as_ptr())
             }
         };
         if error == 0 || (!enabled && error == ERROR_FILE_NOT_FOUND) {

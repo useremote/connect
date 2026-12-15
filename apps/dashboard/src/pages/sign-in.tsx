@@ -7,6 +7,7 @@ import { FingerprintIcon, IdentificationCardIcon, PasswordIcon } from "@phosphor
 import { actions, toasts, useStore } from "../lib/store";
 import { BrandMark } from "../components/shell";
 import { req } from "../components/common";
+import { BRAND } from "../lib/brand";
 
 type Mode = "sign-in" | "password" | "code" | "create" | "create-password";
 type Busy = "passkey" | "password" | "sso" | "code" | "create" | null;
@@ -58,7 +59,7 @@ export function SignInPage() {
   const [code, setCode] = useState("");
   useSsoError();
   const creating = mode === "create" || mode === "create-password";
-  document.title = creating ? "Create your account | Remote" : "Sign in | Remote";
+  document.title = creating ? `Create your account | ${BRAND}` : `Sign in | ${BRAND}`;
 
   // Routes sends a signed-in user on to the page they asked for.
   const go = async (b: Busy, task: () => Promise<unknown>) => {

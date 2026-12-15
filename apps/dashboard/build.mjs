@@ -54,6 +54,10 @@ async function buildCss(metafile) {
   return name;
 }
 
+// REMOTE_CHANNEL names a dev or experimental build in the page (src/lib/brand.ts).
+const channel = /^(dev|experimental)$/.test(process.env.REMOTE_CHANNEL ?? "") ? process.env.REMOTE_CHANNEL : "";
+const brand = channel ? `Remote (${channel})` : "Remote";
+
 async function writeHtml(jsName, cssName, preload = []) {
   const html = `<!doctype html>
 <html lang="en" data-mode="dark" data-theme="kumo">
@@ -63,7 +67,7 @@ async function writeHtml(jsName, cssName, preload = []) {
     <meta name="color-scheme" content="dark">
     <meta name="theme-color" content="#000000">
     <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; media-src 'self' blob:; base-uri 'none'; form-action 'self'; object-src 'none'">
-    <title>Remote</title>
+    <title>${brand}</title>
     <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
     <link rel="preload" href="/assets/inter.woff2" as="font" type="font/woff2" crossorigin>
     <link rel="stylesheet" href="/assets/${cssName}">
@@ -119,7 +123,7 @@ const options = {
   minify: !serve,
   sourcemap: serve ? "inline" : false,
   legalComments: "linked",
-  define: { "process.env.NODE_ENV": serve ? '"development"' : '"production"' },
+  define: { "process.env.NODE_ENV": serve ? '"development"' : '"production"', __REMOTE_CHANNEL__: JSON.stringify(channel) },
   metafile: true,
   plugins: [trimPhosphor],
   logLevel: "warning",

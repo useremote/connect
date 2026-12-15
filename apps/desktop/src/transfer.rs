@@ -172,9 +172,9 @@ pub async fn pick_and_send(owner: isize) -> Result<(), String> {
     tx.send(Local::Send(path)).map_err(|_| "The session ended.".to_string())
 }
 
-/// Where received files go: Downloads\Remote.
+/// Where received files go: Downloads\Remote, or the channel's own folder, such as Downloads\Remote (dev).
 pub fn inbox() -> PathBuf {
-    downloads().join("Remote")
+    downloads().join(crate::channel::name())
 }
 
 /// Outgoing frames for the dashboard socket.
