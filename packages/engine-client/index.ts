@@ -23,10 +23,76 @@ export function allowedInput(level: Access, line: string): boolean {
 }
 
 export type Settings = Record<string, unknown>;
-export function streamConfig(server: Settings, device: Settings, viewer: Settings, access: Access) {
+
+/** The viewer is reconnecting to apply stream settings. */
+export const STREAM_RESTART_CLOSE = 4008;
+
+/** Engine bitrate profile and estimate for streams carried through the dashboard. */
+export function streamBitratePreset(settings: Settings): string {
+  return bitratePresetOf(settings);
+}
+
+export function streamBitrateKbps(height: number, aspect: string, preset: string, hdr: boolean): number {
+  return computeAutoBitrate(height, aspect, false, hdr, false, preset) * 1000;
+}
+
+export type Codec = "av1" | "hevc" | "h264";
+/** Best first, the engine's own order (native-host Capabilities.h): AV1, then HEVC, then H.264. */
+export const CODECS: readonly Codec[] = ["av1", "hevc", "h264"];
+const isCodec = (x: unknown): x is Codec => typeof x === "string" && (CODECS as readonly string[]).includes(x);
+
+/** What the host's engine encodes, from `remote-engine probe` in its health report. */
+export type EncoderReport = { codecs: Codec[]; hardware: boolean; yuv444: Codec[]; hdr: boolean };
+/** What the viewer's browser decodes: "hardware" when it decodes in hardware and smoothly at its screen size. Absent: not at all. */
+export type DecoderReport = Partial<Record<Codec, "hardware" | "software">>;
+
+export function readEncoders(raw: unknown): EncoderReport | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
+  const r = raw as Record<string, unknown>;
+  const list = (x: unknown) => Array.isArray(x) && x.length <= 3 && x.every(isCodec) && new Set(x).size === x.length ? CODECS.filter(c => x.includes(c)) : undefined;
+  const codecs = list(r.codecs), yuv444 = list(r.yuv444);
+  if (!codecs || !yuv444 || typeof r.hardware !== "boolean" || typeof r.hdr !== "boolean") return;
+  return { codecs, hardware: r.hardware, yuv444, hdr: r.hdr };
+}
+
+export function readDecoders(raw: unknown): DecoderReport | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
+  const out: DecoderReport = {};
+  for (const [codec, value] of Object.entries(raw)) {
+    if (!isCodec(codec) || (value !== "hardware" && value !== "software")) return;
+    out[codec] = value;
+  }
+  return out;
+}
+
+/** Auto's order, the engine's measured one (frontend util/CodecAuto.js upstream): HEVC, then AV1, then H.264. */
+const AUTO_ORDER: readonly Codec[] = ["hevc", "av1", "h264"];
+
+/**
+ * The codec a stream uses. A device set to H.264, HEVC or AV1 keeps it. Auto, the default, takes the first of HEVC,
+ * AV1 and H.264 that the host encodes in hardware and the viewer decodes in hardware, smoothly at its screen size,
+ * frame rate and bitrate. Upstream measured that order: HEVC is the recommended codec, and AV1 at Auto's bitrate is
+ * faster from click to photon than H.264, but only where the hardware decodes it. The Performance preset asks H.264
+ * first, the codec the most hardware decodes, as upstream does. HDR needs HEVC or AV1, which carry 10 bits, and
+ * 4:4:4 a codec whose encoder has it. Without both reports, on a host encoding in software, or when nothing else
+ * qualifies, auto is H.264: the codec every encoder and browser has, and a viewer's fallback after a decoder failure.
+ */
+export function chooseCodec(setting: unknown, host?: EncoderReport, viewer?: DecoderReport,
+  want: { hdr?: boolean; yuv444?: boolean; performance?: boolean } = {}): Codec {
+  if (setting !== undefined && setting !== "auto") return setting === "hevc" || setting === "av1" ? setting : "h264";
+  if (!host?.hardware || !viewer) return "h264";
+  const usable = AUTO_ORDER.filter(c => host.codecs.includes(c) && viewer[c] === "hardware");
+  const rank = (c: Codec) => (want.hdr && host.hdr ? (c === "h264" ? 4 : 0) : want.performance && c === "h264" ? -4 : 0) +
+    (want.yuv444 && !host.yuv444.includes(c) ? 1 : 0);
+  return usable.sort((a, b) => rank(a) - rank(b) || AUTO_ORDER.indexOf(a) - AUTO_ORDER.indexOf(b))[0] ?? "h264";
+}
+
+/** `codecs` carries the host's and the viewer's reports for an automatic codec. */
+export function streamConfig(server: Settings, device: Settings, viewer: Settings, access: Access, codecs: { host?: EncoderReport; viewer?: DecoderReport } = {}) {
   const integer = (value: unknown, min: number, max: number, fallback: number) =>
     typeof value === "number" && Number.isInteger(value) && value >= min && value <= max ? value : fallback;
-  const codec = device.video_codec === "hevc" || device.video_codec === "av1" ? device.video_codec : "h264";
+  const codec = chooseCodec(device.video_codec, codecs.host, codecs.viewer,
+    { hdr: device.hdr_enabled === true, yuv444: device.chroma_444_enabled === true, performance: viewer.stream_preset === "performance" });
   const screen = { width: integer(viewer.screenWidth, 320, 8192, 1920), height: integer(viewer.screenHeight, 320, 8192, 1080) };
   const choice = { ...readResolutionChoice(viewer), height: integer(viewer.stream_height, 360, 4096, 1080) };
   const size = resolveStreamSize(choice, { nativeHost: true, device: screen, touch: viewer.touch === true, lan: false });
@@ -37,7 +103,7 @@ export function streamConfig(server: Settings, device: Settings, viewer: Setting
   const [maxWidth, maxHeight] = resolutionLimit(server.max_allowed_stream_resolution ?? "0x0");
   const ratio = Math.min(1, (maxWidth || 8192) / width, (maxHeight || 8192) / size.height);
   const height = Math.floor(size.height * ratio / 2) * 2;
-  const auto = computeAutoBitrate(height, aspect, device.chroma_444_enabled, device.hdr_enabled, false, bitratePresetOf(viewer)) * 1000;
+  const auto = streamBitrateKbps(height, aspect, streamBitratePreset(viewer), device.hdr_enabled === true);
   const fps = integer(viewer.stream_fps, 0, 240, 0);
   const maxFps = integer(server.max_allowed_frame_rate, 1, 240, 0);
   const settings = [
