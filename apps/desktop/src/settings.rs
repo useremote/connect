@@ -74,13 +74,15 @@ pub struct Settings {
     pub notify_viewers: bool,
     /// CPU, memory, uptimes and the Windows edition in the dashboard's health reports.
     pub share_health: bool,
+    /// Lets the dashboard's owner ask this computer to send Wake-on-LAN packets to others on its network (wake.rs).
+    pub wake_others: bool,
     /// The most a viewer may do here, whatever the dashboard grants. Clipboard and files are ignored: transfer.rs owns them.
     pub allow: Permissions,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { auto_engine: false, keep_in_tray: true, notify_viewers: true, share_health: true, allow: Permissions::ALL }
+        Self { auto_engine: false, keep_in_tray: true, notify_viewers: true, share_health: true, wake_others: false, allow: Permissions::ALL }
     }
 }
 
@@ -91,6 +93,7 @@ impl Settings {
         keep_in_tray: true,
         notify_viewers: true,
         share_health: false,
+        wake_others: false,
         allow: Permissions { input: false, elevated: false, displays: false, clipboard: false, files: false, audio: false },
     };
 

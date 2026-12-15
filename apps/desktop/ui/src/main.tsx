@@ -45,6 +45,7 @@ import {
   PencilSimpleIcon,
   PowerIcon,
   TelevisionSimpleIcon,
+  TerminalWindowIcon,
   type Icon,
 } from "@phosphor-icons/react";
 import { startListMotion } from "@remote/ui/list-motion";
@@ -56,9 +57,13 @@ type Device = { name: string; type: DeviceType; synced: boolean };
 /** What a viewer may do. The dashboard grants it per stream; this computer's allow list narrows it. */
 type Permissions = { input: boolean; elevated: boolean; displays: boolean; clipboard: boolean; files: boolean; audio: boolean };
 /** This computer's own choices (src/settings.rs). */
-type Settings = { autoEngine: boolean; keepInTray: boolean; notifyViewers: boolean; shareHealth: boolean; allow: Permissions };
+type Settings = { autoEngine: boolean; keepInTray: boolean; notifyViewers: boolean; shareHealth: boolean; wakeOthers: boolean; allow: Permissions };
+/** This computer's network adapters and Windows' wake settings, as last read (src/wake.rs). Adapters are null until read. */
+type WakeStatus = { adapters: { mac: string; media: "wired" | "wifi" | "other"; ipv4: string; prefix: number; magic: "enabled" | "disabled" | "unsupported" | "unknown"; armed: boolean | null }[] | null; fastStartup: boolean | null };
 const powerActions = [["restart", "Allow restart"], ["sleep", "Allow sleep"], ["shutdown", "Allow shut down"]] as const;
 type PowerAction = (typeof powerActions)[number][0];
+/** The owner's remote terminal (src/terminal.rs). Never anything typed or shown in it. */
+type TerminalSettings = { editable: boolean; allowed: boolean; supported: boolean; elevated: boolean; active: { owner: string; since: number } | null };
 type Status = {
   device: Device;
   systemName: string;
@@ -90,6 +95,8 @@ type Status = {
   settings: Settings;
   settingsProblem: string | null;
   powerSettings: { editable: boolean; allowed: PowerAction[]; supported: PowerAction[] };
+  terminal?: TerminalSettings;
+  wake?: WakeStatus;
   engineVersion?: string;
   code: string | null;
   codeExpiresIn: number | null;
@@ -880,6 +887,45 @@ function SettingRow({ id, label, description, checked, disabled, onChange }: { i
   );
 }
 
+/** The owner's remote terminal: off by default, turned on only while no dashboard link is up, off at any time. */
+function TerminalSection({ status, running, busy, onAllow, onEnd }: { status: Status | null; running: boolean; busy: boolean; onAllow: (on: boolean) => void; onEnd: () => void }) {
+  const config = status?.terminal;
+  const allowed = config?.allowed ?? false;
+  const linked = running || !!status?.connected;
+  const hint = !config ? undefined
+    : !config.editable ? "Remote couldn't locate its settings."
+    : !config.supported ? "Unavailable on this computer."
+    : config.elevated ? "Remote is running as administrator, so the terminal is refused. Restart Remote without administrator rights to use it."
+    : !allowed && linked ? "Disconnect from the dashboard to allow it."
+    : undefined;
+  return (
+    <Section title="Remote terminal">
+      <Row>
+        <span className="grid min-w-0 flex-1 gap-0.5">
+          <span id="terminal-allow-label" className="text-base text-kumo-default">Allow the dashboard owner to open a terminal</span>
+          <span id="terminal-allow-description" className="text-sm text-kumo-subtle">
+            Allowing this lets the dashboard owner run anything as you, including changing Remote's own settings; on an
+            administrator account that includes administrator rights. It opens PowerShell as your Windows account, one
+            terminal at a time. It ends after 15 minutes without input, after 4 hours, and when you turn this off, lock or
+            disconnect.
+            {hint && ` ${hint}`}
+          </span>
+        </span>
+        <Switch aria-labelledby="terminal-allow-label" aria-describedby="terminal-allow-description" checked={allowed}
+          disabled={busy || !config?.editable || (!allowed && (linked || !config?.supported))}
+          onCheckedChange={onAllow} />
+      </Row>
+      {config?.active && (
+        <ActionRow label={`Open now, by ${config.active.owner}`} description={`Since ${new Date(config.active.since * 1000).toLocaleTimeString()}. Nothing typed or shown is recorded.`}>
+          <Button variant="destructive" icon={<TerminalWindowIcon />} onClick={onEnd}>
+            End terminal
+          </Button>
+        </ActionRow>
+      )}
+    </Section>
+  );
+}
+
 /** A labelled action with its explanation. */
 function ActionRow({ label, description, children }: { label: string; description: string; children: ReactNode }) {
   return (
@@ -890,6 +936,42 @@ function ActionRow({ label, description, children }: { label: string; descriptio
       </span>
       {children}
     </Row>
+  );
+}
+
+const WAKE_MEDIA = { wired: "Wired", wifi: "Wi-Fi", other: "Network" } as const;
+const WAKE_MAGIC = { enabled: "Wake on Magic Packet on", disabled: "Wake on Magic Packet off", unsupported: "Can't wake on a magic packet", unknown: "Wake setting unknown" } as const;
+
+/** Wake-on-LAN: what this computer reports, and whether it sends wake packets for others (src/wake.rs). */
+function WakeSection({ status, running, busy, onChange }: { status: Status | null; running: boolean; busy: boolean; onChange: (on: boolean) => void }) {
+  const on = status?.settings.wakeOthers ?? false;
+  const wake = status?.wake;
+  return (
+    <Section title="Wake on LAN">
+      <SettingRow
+        id="wake-others"
+        label="Let this computer wake others on its network"
+        description={`The dashboard owner can ask this computer to send a Wake-on-LAN packet to another of their computers on this network. Nothing else is sent, and the emergency lock blocks it.${!on && (running || status?.connected) ? " Disconnect from the dashboard to turn this on." : ""}`}
+        checked={on}
+        disabled={busy || (!on && (running || !!status?.connected))}
+        onChange={onChange}
+      />
+      <Row>
+        <div className="grid min-w-0 flex-1 gap-0.5 text-sm">
+          <span>This computer</span>
+          {wake?.adapters == null && <span className="text-kumo-subtle">Reading network settings…</span>}
+          {wake?.adapters?.length === 0 && <span className="text-kumo-subtle">No wired or Wi-Fi adapter with an IPv4 address is connected.</span>}
+          {wake?.adapters?.map(a => (
+            <span key={a.mac} className="text-kumo-subtle">
+              {WAKE_MEDIA[a.media]} <span className="font-mono text-xs">{a.mac}</span> on {a.ipv4}/{a.prefix} · {WAKE_MAGIC[a.magic]}
+              {a.armed === false && " · not allowed to wake the computer"}
+            </span>
+          ))}
+          {wake?.fastStartup && <span className="text-kumo-subtle">Fast Startup is on: after Shut down, many adapters can't wake this computer. Sleep works better.</span>}
+          <span className="text-kumo-subtle">To be woken, Wake on LAN must also be on in this computer's BIOS or UEFI settings.</span>
+        </div>
+      </Row>
+    </Section>
   );
 }
 
@@ -1109,6 +1191,14 @@ function App() {
     void act("settings", "set_power_permission", "Couldn't save the power setting", { action, enabled });
   };
 
+  const allowTerminal = (enabled: boolean) => {
+    void act("settings", "set_terminal_permission", "Couldn't save the terminal setting", { enabled },
+      enabled ? undefined : "Remote terminal turned off");
+  };
+  const endTerminal = () => {
+    void invoke<Status>("end_terminal").then(next => { setStatus(next); tell("Terminal ended"); }, e => fail("Couldn't end the terminal", e));
+  };
+
   const power = async () => {
     setBusy("power");
     try {
@@ -1191,6 +1281,19 @@ function App() {
             action={
               <Banner.Action variant="secondary" icon={<LockOpenIcon />} onClick={() => setUnlockOpen(true)}>
                 Unlock
+              </Banner.Action>
+            }
+          />
+        )}
+        {status?.terminal?.active && (
+          <Banner
+            variant="alert"
+            icon={<TerminalWindowIcon />}
+            title={`${status.terminal.active.owner} has a terminal open on this computer`}
+            description="It can do anything your Windows account can. End it to close the shell and everything started in it."
+            action={
+              <Banner.Action variant="primary" icon={<TerminalWindowIcon />} onClick={endTerminal}>
+                End terminal
               </Banner.Action>
             }
           />
@@ -1428,7 +1531,7 @@ function App() {
           <SettingRow
             id="share-health"
             label="Share system details"
-            description="CPU and memory load, app uptime, the Windows edition and hardware in the dashboard. Off sends only what streaming needs: uptime, displays and the app version."
+            description="CPU and memory load, app uptime, the Windows edition, hardware and the network adapter used to wake this computer, in the dashboard. Off sends only what streaming needs: uptime, displays and the app version."
             checked={settings?.shareHealth ?? false}
             disabled={settingsBusy}
             onChange={(shareHealth) => saveSettings({ shareHealth })}
@@ -1460,6 +1563,8 @@ function App() {
             );
           })}
         </Section>
+        <WakeSection status={status} running={running} busy={settingsBusy} onChange={wakeOthers => saveSettings({ wakeOthers })} />
+        <TerminalSection status={status} running={running} busy={settingsBusy} onAllow={allowTerminal} onEnd={endTerminal} />
         <TransferSection locked={status?.locked ?? false} />
         {updates.section}
       </main>

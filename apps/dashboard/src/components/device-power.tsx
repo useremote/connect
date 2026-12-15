@@ -6,21 +6,21 @@ import { Button } from "@cloudflare/kumo/components/button";
 import { Dialog } from "@cloudflare/kumo/components/dialog";
 import { DropdownMenu } from "@cloudflare/kumo/components/dropdown";
 import { Tooltip } from "@cloudflare/kumo/components/tooltip";
-import { ArrowClockwiseIcon, MoonIcon, PowerIcon, SunHorizonIcon } from "@phosphor-icons/react";
+import { ArrowClockwiseIcon, MoonIcon, PowerIcon } from "@phosphor-icons/react";
 import { call } from "../lib/remote-backend";
 import { toasts } from "../lib/store";
 import type { Device } from "../lib/types";
+import { DeviceWakeItem } from "./device-wake";
 
 type Action = "restart" | "sleep" | "shutdown";
 type Availability = { available: boolean; reason?: string };
-type PowerState = { actions: Record<Action, Availability>; wake: Availability };
+type PowerState = { actions: Record<Action, Availability> };
 
 const ITEMS: { action: Action; label: string; icon: React.ReactElement }[] = [
   { action: "restart", label: "Restart", icon: <ArrowClockwiseIcon /> },
   { action: "sleep", label: "Sleep", icon: <MoonIcon /> },
   { action: "shutdown", label: "Shut down", icon: <PowerIcon /> },
 ];
-const WAKE = "Wake needs a relay on the computer’s local network. Turn on the computer in person.";
 
 const COPY: Record<Action, { title: (name: string) => string; body: (name: string) => string; confirm: string; done: (name: string) => string }> = {
   restart: {
@@ -70,7 +70,6 @@ function Unavailable({ icon, label, reason }: { icon: React.ReactElement; label:
 
 /** The power items of the device menu. Mounted each time the menu opens, so availability is always current. */
 export function DevicePowerItems({ device }: { device: Device }) {
-  const wakeHint = useId();
   const [state, setState] = useState<PowerState | null>(null);
   const [problem, setProblem] = useState("");
   useEffect(() => {
@@ -93,10 +92,7 @@ export function DevicePowerItems({ device }: { device: Device }) {
           </DropdownMenu.Item>
         );
       })}
-      <DropdownMenu.Group>
-        <DropdownMenu.Item icon={<SunHorizonIcon />} disabled aria-describedby={wakeHint}>Wake</DropdownMenu.Item>
-        <p id={wakeHint} className="px-2 pb-2 text-sm text-kumo-subtle">{state?.wake.reason ?? WAKE}</p>
-      </DropdownMenu.Group>
+      <DeviceWakeItem device={device} />
     </>
   );
 }

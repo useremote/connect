@@ -10,7 +10,7 @@
 //   connection, that expires;
 // - no other power request waiting for that computer, and at most a few per device in ten minutes.
 // Each request, and the host's answer or silence, is recorded in the activity log.
-// Wake is not offered: it needs a sender on the computer's own network, and Remote has no relay there.
+// Wake is separate (wake.ts): an offline computer has no host connection, so another computer on its network sends it.
 import { randomBytes } from "node:crypto";
 import type { IncomingMessage } from "node:http";
 import { WebSocket } from "ws";
@@ -23,8 +23,6 @@ export const POWER_ACTIONS = ["restart", "sleep", "shutdown"] as const;
 export type PowerAction = (typeof POWER_ACTIONS)[number];
 const LABEL: Record<PowerAction, string> = { restart: "Restart", sleep: "Sleep", shutdown: "Shut down" };
 const isAction = (value: unknown): value is PowerAction => POWER_ACTIONS.includes(value as PowerAction);
-
-export const WAKE_UNAVAILABLE = "Wake needs a relay on the computer’s local network. Turn on the computer in person.";
 
 /** How long a confirmation dialog stays valid, how long the host may act on a request, and how long to wait for its answer. */
 const INTENT_MS = 120_000;
@@ -144,7 +142,7 @@ function ask(link: Link, action: PowerAction): Promise<Answer> {
 }
 
 export const powerRoutes: Routes = {
-  // What the device menu may offer. Wake is never available: see WAKE_UNAVAILABLE.
+  // What the device menu may offer. Wake has its own route (wake.ts).
   "GET /api/devices/:id/power": async (req, res, params) => {
     const { d } = owner(req);
     if (!d.devices.some(x => x.id === params.id)) throw new HttpError(404, "Device not found.");
@@ -152,7 +150,7 @@ export const powerRoutes: Routes = {
       const reason = unavailable(d, params.id!, a);
       return [a, reason ? { available: false, reason } : { available: true }];
     }));
-    send(res, 200, { actions, wake: { available: false, reason: WAKE_UNAVAILABLE } });
+    send(res, 200, { actions });
   },
   // Opening the confirmation dialog. Nothing reaches the computer yet.
   "POST /api/devices/:id/power/intents": async (req, res, params) => {

@@ -61,7 +61,8 @@ async function dashboard() {
   await page.waitForFunction(() => [...document.querySelectorAll('[role="menuitem"]')].some(el => el.textContent === "Restart" && el.getAttribute("aria-disabled") !== "true"));
   assert.equal(await wake.isDisabled(), true);
   const reason = await wake.evaluate(el => document.getElementById(el.getAttribute("aria-describedby"))?.textContent);
-  assert.match(reason, /relay on the computer/);
+  // Wake-on-LAN (server/wake.ts) is offered for offline computers only. This one is online, so the item says why.
+  assert.equal(reason, `${name} is already on.`);
   await capture(page, "dashboard-power-menu");
   for (let step = 0; step < 5 && !(await restart.evaluate(el => el === document.activeElement)); step++) await page.keyboard.press("ArrowDown");
   assert.ok(await restart.evaluate(el => el === document.activeElement), "Arrow keys reach the enabled action");

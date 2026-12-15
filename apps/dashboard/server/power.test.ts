@@ -77,7 +77,7 @@ const intent = async (id: string, action: string, cookie = owner) => {
   return { status: res.status, body: await res.json() as { intent?: string; error?: string } };
 };
 type Availability = { available: boolean; reason?: string };
-type PowerState = { actions: Record<string, Availability>; wake: Availability };
+type PowerState = { actions: Record<string, Availability> };
 const power = async (id: string) => await (await api(`/api/devices/${id}/power`)).json() as PowerState;
 const confirm = (id: string, body: object, cookie = owner) => api(`/api/devices/${id}/power`, "POST", { confirm: true, ...body }, cookie);
 
@@ -86,12 +86,11 @@ async function events() {
   return data.events.map(e => e.text);
 }
 
-test("only actions the computer offers are available, and Wake never is", async () => {
+test("only actions the computer offers are available, and Wake is not a power action", async () => {
   const { id, credential } = await pair("Offline");
   let state = await power(id);
   assert.deepEqual(state.actions.restart, { available: false, reason: "The computer is offline." });
-  assert.equal(state.wake.available, false);
-  assert.match(state.wake.reason ?? "", /relay/);
+  assert.equal("wake" in state, false, "wake has its own route");
 
   const host = await connect(id, credential, ["restart", "shutdown", "restart", "sleep"]);
   state = await power(id);
