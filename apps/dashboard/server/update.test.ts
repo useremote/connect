@@ -147,7 +147,8 @@ test("the build job says the sign job will sign only when the public key lets th
   };
   try {
     writeFileSync(join(dir, hostInstallerName(releaseVersion())), "installer");
-    writeFileSync(join(dir, "ENGINE_COMMIT.txt"), `${commit}\n`);
+    const pin = execFileSync("git", ["rev-parse", "HEAD:engine"], { cwd: fileURLToPath(new URL("../../../", import.meta.url)), encoding: "utf8" }).trim();
+    writeFileSync(join(dir, "ENGINE_COMMIT.txt"), pin + "\n");
     const key = publicKey();
     const build = run({ REMOTE_RELEASE_SIGN_LATER: "1", REMOTE_RELEASE_PUBLIC_KEY: key });
     assert.match(build.out, /The sign job signs this same manifest\./);

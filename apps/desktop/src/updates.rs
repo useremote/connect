@@ -51,7 +51,7 @@ fn authenticate(bytes: &[u8], signature: &[u8], key: &str, version: &str) -> Opt
     let message = [b"remote-release-manifest-v1\n".as_slice(), bytes].concat();
     key.verify_strict(&message, &sig).ok()?;
     let m: Manifest = serde_json::from_slice(bytes).ok()?;
-    let hash = |s: &str| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    let hash = |s: &str| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
     (m.schema == 1 && m.product == "remote" && m.channel == "stable" && m.version == version && m.protocol >= 1 &&
         hash(&m.engine_commit) && hash(&m.commit) && m.files.len() == 2).then_some(m)
 }
@@ -132,7 +132,14 @@ fn clean_stale_in(temp: &std::path::Path) {
         let link = { use std::os::windows::fs::MetadataExt; meta.file_attributes() & 0x400 != 0 }; // REPARSE_POINT
         #[cfg(not(windows))]
         let link = meta.file_type().is_symlink();
-        if meta.is_dir() && !link { let _ = std::fs::remove_dir_all(&path); }
+        if !meta.is_dir() || link { continue; }
+        // A directory prefix alone is not proof that every file inside it belongs to us.
+        let Ok(entries) = std::fs::read_dir(&path) else { continue };
+        let mut entries = entries.take(2);
+        let Some(Ok(file)) = entries.next() else { continue };
+        if entries.next().is_some() || file.file_name() != "Remote-setup.exe" ||
+            !file.file_type().is_ok_and(|kind| kind.is_file()) { continue; }
+        if std::fs::remove_file(file.path()).is_ok() { let _ = std::fs::remove_dir(&path); }
     }
 }
 
@@ -144,6 +151,9 @@ fn stale_update_folders_are_removed_safely() {
     let stale = root.path().join(format!("{TEMP_PREFIX}abc"));
     std::fs::create_dir(&stale).unwrap();
     std::fs::write(stale.join("Remote-setup.exe"), b"x").unwrap();
+    let shared = root.path().join(format!("{TEMP_PREFIX}unrelated"));
+    std::fs::create_dir(&shared).unwrap();
+    std::fs::write(shared.join("keep"), b"x").unwrap();
     let other = root.path().join("someone-else");
     std::fs::create_dir(&other).unwrap();
     let lookalike = root.path().join(format!("{TEMP_PREFIX}file"));
@@ -158,6 +168,7 @@ fn stale_update_folders_are_removed_safely() {
     } else { false };
     clean_stale_in(root.path());
     assert!(!stale.exists(), "stale update folder removed");
+    assert!(shared.join("keep").exists());
     assert!(other.exists() && lookalike.exists(), "unrelated entries stay");
     assert!(target.join("keep").exists(), "a junction is never followed");
     if linked { assert!(link.exists(), "the junction itself is left alone"); }

@@ -48,6 +48,8 @@ export function buildManifest({ dir, version, commit, engineCommit }) {
     const path = join(dir, name);
     if (!existsSync(path)) throw new Error(`${name} is missing from ${dir}.`);
     const data = readFileSync(path);
+    if (name === "ENGINE_COMMIT.txt" && data.toString("utf8").trim() !== engineCommit) throw new Error("Engine marker does not match the pinned engine commit.");
+    if (!data.length || data.length > (name === "ENGINE_COMMIT.txt" ? 128 : 256 * 1024 * 1024)) throw new Error("Invalid release file size.");
     return { name, size: data.length, sha256: createHash("sha256").update(data).digest("hex") };
   });
   for (const [what, sha] of [["commit", commit], ["engine commit", engineCommit]]) if (!/^[0-9a-f]{40}$/.test(sha)) throw new Error(`The ${what} ${sha} isn't a full SHA-1.`);

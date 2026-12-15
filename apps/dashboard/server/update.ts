@@ -73,11 +73,13 @@ async function readAsset(asset: GitHubAsset, max: number): Promise<Buffer> {
 
 /** The candidate as a verified release, or why it isn't one. */
 export async function verifyCandidate(c: Candidate, keys: ReturnType<typeof trustedKeys>, read = readAsset): Promise<Release | string> {
+  if (c.release.html_url !== "https://github.com/" + config.updateRepo + "/releases/tag/" + c.release.tag_name) return "Unexpected release origin.";
   const [manifestBytes, signature] = await Promise.all([read(c.manifest, 64 * 1024), read(c.signature, 1024)]);
   if (!verifyManifest(manifestBytes, signature.toString("utf8"), keys)) return `The signature of ${c.version} doesn't match a trusted key.`;
   const manifest = parseManifest(manifestBytes.toString("utf8"));
   if (typeof manifest === "string") return manifest;
   if (!c.release.assets?.every(asset => isReleaseAsset(asset.url, config.updateRepo))) return "Unexpected asset origin.";
+  if (manifest.files.length !== 2 || manifest.files.some(f => f.size > 256 * 1024 * 1024)) return "Unexpected release files or size.";
   const mismatch = manifestMismatch(manifest, c.release);
   if (mismatch) return mismatch;
   const marker = c.release.assets.find(a => a.name === "ENGINE_COMMIT.txt")!;
