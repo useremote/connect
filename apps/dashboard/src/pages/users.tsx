@@ -4,29 +4,13 @@ import { Button } from "@cloudflare/kumo/components/button";
 import { Empty } from "@cloudflare/kumo/components/empty";
 import { Table } from "@cloudflare/kumo/components/table";
 import { UserPlusIcon, UsersThreeIcon } from "@phosphor-icons/react";
-import type { Access, User } from "../lib/types";
+import type { Access, Grant, User } from "../lib/types";
+import { accessLabel } from "../lib/access";
 import { actions, openDialog, useStore } from "../lib/store";
 import { Avatar, Card, ConfirmDialog, PageHeader, SearchInput } from "../components/common";
 import { AppShell } from "../components/shell";
+import { GrantPermissionsMenu, TemporaryPermissions } from "../components/access-permissions";
 import { RoleBadge } from "./sessions";
-
-const accessLabel: Record<Access, string> = { full: "Full Access", user: "User Access", view: "View Only" };
-
-/** One device a person was invited to, as GET /api/dashboard sends it. */
-interface Grant {
-  id: string;
-  deviceId: string;
-  device?: string;
-  access: Access;
-  expires?: string;
-  hours?: number;
-  inviteUntil?: string;
-  pendingApproval?: boolean;
-  status: string;
-}
-
-/** A row: the owner, or one invited person with every device they were invited to. Unknown fields are absent. */
-type Person = Omit<User, "email" | "methods" | "lastActive"> & { email?: string; methods?: string; lastActive?: string; status?: string; grants?: Grant[] };
 
 const when = (iso?: string) => (iso && Number.isFinite(Date.parse(iso)) ? new Date(iso).toLocaleString() : "");
 
@@ -40,7 +24,7 @@ function AccessBadge({ access }: { access: Access }) {
 }
 
 /** Each device the person may use, with its access, state and term. */
-function Grants({ person, isOwner, onApprove, onRemove }: { person: Person; isOwner: boolean; onApprove: (g: Grant) => void; onRemove: (g: Grant) => void }) {
+function Grants({ person, isOwner, onApprove, onRemove }: { person: User; isOwner: boolean; onApprove: (g: Grant) => void; onRemove: (g: Grant) => void }) {
   const grants = person.grants ?? [];
   if (!grants.length) return <span className="text-base text-kumo-subtle">{person.role === "Admin" ? "Owner" : "Not set"}</span>;
   const several = grants.length > 1;
@@ -50,7 +34,7 @@ function Grants({ person, isOwner, onApprove, onRemove }: { person: Person; isOw
         <li key={g.id} className="grid justify-items-start gap-0.5">
           <span className="flex flex-wrap items-center gap-2">
             <AccessBadge access={g.access} />
-            {g.device && <span className="text-base text-kumo-default">{g.device}</span>}
+            {g.device && <span className="wrap-anywhere text-base text-kumo-default">{g.device}</span>}
             {g.status !== "Active" && <span className="text-base text-kumo-subtle">{g.status}</span>}
             {isOwner && several && g.pendingApproval && (
               <Button size="sm" variant="primary" onClick={() => onApprove(g)}>
@@ -64,6 +48,7 @@ function Grants({ person, isOwner, onApprove, onRemove }: { person: Person; isOw
             )}
           </span>
           <span className="text-base text-kumo-subtle">{term(g)}</span>
+          {isOwner && g.status !== "Expired" && <GrantPermissionsMenu grant={g} name={person.name} email={person.email} />}
         </li>
       ))}
     </ul>
@@ -71,7 +56,7 @@ function Grants({ person, isOwner, onApprove, onRemove }: { person: Person; isOw
 }
 
 export function UsersPage() {
-  const users = useStore((s) => s.users) as Person[];
+  const users = useStore((s) => s.users);
   const isOwner = useStore((s) => s.me?.role === "Admin");
   const [search, setSearch] = useState("");
   const [removing, setRemoving] = useState<{ name: string; grants: Grant[] } | null>(null);
@@ -81,8 +66,8 @@ export function UsersPage() {
   const connected = useStore((s) => s.sessions.length);
   const q = search.toLowerCase();
   const shown = users.filter((u) => !q || [u.name, u.email, u.role, ...(u.grants ?? []).map((g) => g.device)].some((v) => v?.toLowerCase().includes(q)));
-  const grantsOf = (u: Person) => u.grants ?? [];
-  const approve = (u: Person, grant: Grant) => setApproving({ email: u.email ?? "", grant });
+  const grantsOf = (u: User) => u.grants ?? [];
+  const approve = (u: User, grant: Grant) => setApproving({ email: u.email ?? "", grant });
 
   return (
     <AppShell crumbs={[{ label: "Users" }]}>
@@ -106,7 +91,7 @@ export function UsersPage() {
         {shown.length === 0 ? (
           <Empty size="sm" icon={<UsersThreeIcon size={32} className="text-kumo-inactive" />} title={users.length ? "No users match" : "No users yet"} description={users.length ? "Try another search." : isOwner ? "Invite someone to give them access." : "People the owner invites appear here."} className="py-12" />
         ) : (
-          <div className="overflow-x-auto whitespace-nowrap">
+          <div className="overflow-x-auto md:whitespace-nowrap">
             <Table>
               <Table.Header>
                 <Table.Row>
@@ -131,11 +116,11 @@ export function UsersPage() {
                       <Table.Cell className="align-top">
                         <div className="flex items-start gap-2.5">
                           <Avatar initials={u.initials} />
-                          <div className="grid">
-                            <span className="text-base text-kumo-default">
+                          <div className="grid min-w-0">
+                            <span className="wrap-anywhere text-base text-kumo-default">
                               {u.name} {u.you && <span className="text-kumo-subtle">(you)</span>}
                             </span>
-                            {u.email && u.email !== u.name && <span className="text-base text-kumo-subtle">{u.email}</span>}
+                            {u.email && u.email !== u.name && <span className="wrap-anywhere text-base text-kumo-subtle">{u.email}</span>}
                             {lastSignIn && <span className="text-base text-kumo-subtle lg:hidden">Signed in {lastSignIn}</span>}
                             <div className="mt-1 md:hidden">{list}</div>
                           </div>
@@ -169,6 +154,8 @@ export function UsersPage() {
           </div>
         )}
       </Card>
+
+      {isOwner && <TemporaryPermissions />}
 
       <ConfirmDialog
         open={!!approving}

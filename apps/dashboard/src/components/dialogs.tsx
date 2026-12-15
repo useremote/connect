@@ -1,3 +1,4 @@
+import { Switch } from "@cloudflare/kumo/components/switch";
 import { useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
 import { Button } from "@cloudflare/kumo/components/button";
 import { Dialog } from "@cloudflare/kumo/components/dialog";
@@ -7,13 +8,10 @@ import { InputGroup } from "@cloudflare/kumo/components/input-group";
 import { Select } from "@cloudflare/kumo/components/select";
 import { Tooltip } from "@cloudflare/kumo/components/tooltip";
 import {
-  ArrowClockwiseIcon,
   CheckIcon,
   EnvelopeSimpleIcon,
   DotsThreeVerticalIcon,
   FolderIcon,
-  MoonIcon,
-  PowerIcon,
   LinkIcon,
   TerminalWindowIcon,
   TrashIcon,
@@ -23,6 +21,7 @@ import { navigate } from "../lib/router";
 import { actions, toasts, closeDialog, deviceById, openDialog, useStore } from "../lib/store";
 import { deviceIcons } from "../lib/icons";
 import { ConfirmDialog, cx, req } from "./common";
+import { DevicePowerDialog, DevicePowerItems } from "./device-power";
 
 // ---------- features Remote doesn't have yet ----------
 
@@ -58,7 +57,7 @@ function NotAvailableItem({ icon, label }: { icon: React.ReactElement; label: st
 
 export function DeviceMenu({ device, trigger = "ghost" }: { device: Device; trigger?: "ghost" | "secondary" }) {
   const owner = useStore(s => s.me?.role === "Admin");
-  if (device.access !== "full") return null;
+  if (!owner) return null;
   return (
     <DropdownMenu>
       <DropdownMenu.Trigger render={<Button variant={trigger} shape="square" aria-label={`More actions for ${device.name}`} icon={<DotsThreeVerticalIcon weight="bold" />} />} />
@@ -66,13 +65,11 @@ export function DeviceMenu({ device, trigger = "ghost" }: { device: Device; trig
         <NotAvailableItem icon={<TerminalWindowIcon />} label="Open terminal" />
         <NotAvailableItem icon={<FolderIcon />} label="Transfer files" />
         <DropdownMenu.Separator />
-        <NotAvailableItem icon={<ArrowClockwiseIcon />} label="Restart" />
-        <NotAvailableItem icon={<MoonIcon />} label="Sleep" />
-        <NotAvailableItem icon={<PowerIcon />} label="Shut down" />
-        {owner && <DropdownMenu.Separator />}
-        {owner && <DropdownMenu.Item icon={<TrashIcon />} variant="danger" onClick={() => openDialog("remove", { deviceId: device.id })}>
+        <DevicePowerItems device={device} />
+        <DropdownMenu.Separator />
+        <DropdownMenu.Item icon={<TrashIcon />} variant="danger" onClick={() => openDialog("remove", { deviceId: device.id })}>
           Remove device
-        </DropdownMenu.Item>}
+        </DropdownMenu.Item>
       </DropdownMenu.Content>
     </DropdownMenu>
   );
@@ -127,11 +124,17 @@ function EditDeviceDialog() {
   const d = useDialog("edit-device");
   const device = useStore((s) => s.devices.find((x) => x.id === d.payload.deviceId));
   const [name, setName] = useState("");
+  const [group, setGroup] = useState("");
+  const [notes, setNotes] = useState("");
+  const [notify, setNotify] = useState(false);
   const [type, setType] = useState<DeviceType>("desktop");
   const refs = useRef<(HTMLButtonElement | null)[]>([]);
   useLayoutEffect(() => {
     if (d.open && device) {
       setName(device.name);
+      setGroup(device.organization?.group ?? "");
+      setNotes(device.organization?.notes ?? "");
+      setNotify(device.organization?.notify ?? false);
       setType(device.type);
     }
   }, [d.open]);
@@ -148,17 +151,23 @@ function EditDeviceDialog() {
 
   return (
     <Dialog.Root open={d.open} onOpenChange={d.onOpenChange}>
-      <Dialog size="lg" className="grid gap-6 p-8">
+      <Dialog size="lg" className="grid max-h-[calc(100dvh-2rem)] gap-6 overflow-y-auto p-6 sm:p-8">
         <DialogHeader title="Edit device" />
         <form
           id="edit-device"
           className="grid gap-5"
           onSubmit={async (e) => {
             e.preventDefault();
-            if (device && (await actions.editDevice(device.id, name, type))) closeDialog();
+            if (device && (await actions.editDevice(device.id, name, type, { group: group.trim(), notes: notes.trim(), notify }))) closeDialog();
           }}
         >
           <Input label={req("Name")} value={name} onChange={(e) => setName(e.currentTarget.value)} required maxLength={60} />
+          <Input label="Group" value={group} onChange={e => setGroup(e.currentTarget.value)} maxLength={50} />
+          <Input label="Private notes" value={notes} onChange={e => setNotes(e.currentTarget.value)} maxLength={500} />
+          <div className="flex items-center justify-between gap-3 text-base">
+            <span id="availability-label">Show online and offline alerts while viewing the dashboard</span>
+            <Switch aria-labelledby="availability-label" checked={notify} onCheckedChange={setNotify} />
+          </div>
           <div className="grid gap-1.5">
             <span id="icon-label" className="text-base font-medium text-kumo-default">
               Icon
@@ -216,12 +225,21 @@ function AddDeviceDialog() {
       <Dialog size="lg" className="grid gap-6 p-8">
         <DialogHeader title="Add device" description="Select Pair in the Remote app on the computer, then enter its code." />
         <div className="grid gap-2">
-          <p className="text-base text-kumo-subtle">For first setup, copy this dashboard configuration to the app. Confirm the address before pairing.</p>
+          <p className="text-base text-kumo-subtle">Copy the setup string or open the downloaded setup file in Remote. Confirm the address before pairing.</p>
           <Input label="Dashboard setup" readOnly value={"remote-setup:" + location.origin} onFocus={e => e.currentTarget.select()} />
-          <Button onClick={() => void navigator.clipboard.writeText("remote-setup:" + location.origin).then(
-            () => toasts.add({ title: "Setup copied", timeout: 5000 }),
-            () => toasts.add({ title: "Select and copy the setup text manually", timeout: 5000 })
-          )}>Copy setup</Button>
+          <div className="flex flex-wrap gap-2">
+            <Button onClick={() => void navigator.clipboard.writeText("remote-setup:" + location.origin).then(
+              () => toasts.add({ title: "Setup copied", timeout: 5000 }),
+              () => toasts.add({ title: "Select and copy the setup text manually", timeout: 5000 })
+            )}>Copy setup</Button>
+            <Button onClick={() => {
+              const link = document.createElement("a");
+              link.href = URL.createObjectURL(new Blob(["remote-setup:" + location.origin], { type: "text/plain" }));
+              link.download = "dashboard.remote-setup";
+              link.click();
+              setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+            }}>Download setup</Button>
+          </div>
         </div>
         <form
           id="add-device"
@@ -269,9 +287,8 @@ function InviteDialog() {
   const [deviceId, setDeviceId] = useState("");
   const [access, setAccess] = useState<Access | null>(null);
   const [hours, setHours] = useState("");
-  const [busy, setBusy] = useState<"create" | "email" | null>(null);
-  const [invite, setInvite] = useState<{ url: string; emailAvailable: boolean } | null>(null);
-  const [emailing, setEmailing] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [invite, setInvite] = useState<{ url: string } | null>(null);
   const [copied, setCopied] = useState(false);
   useLayoutEffect(() => {
     if (d.open) {
@@ -280,7 +297,6 @@ function InviteDialog() {
       setAccess(null);
       setHours("");
       setInvite(null);
-      setEmailing(false);
       setCopied(false);
     }
   }, [d.open]);
@@ -288,22 +304,14 @@ function InviteDialog() {
   const trimmed = hours.trim();
   const hoursValue = trimmed === "" ? undefined : Number(trimmed);
   const hoursBad = hoursValue !== undefined && (!Number.isInteger(hoursValue) || hoursValue < 1 || hoursValue > MAX_HOURS);
-  const ready = !!deviceId && !!access && !hoursBad;
+  const ready = !!deviceId && !!access && !!email.trim() && !hoursBad;
 
   const create = async () => {
     if (!access || !ready || busy) return;
-    setBusy("create");
-    const result = await actions.inviteUser({ deviceId, access, hours: hoursValue, delivery: "copy" });
-    setBusy(null);
-    if (result?.url) setInvite({ url: result.url, emailAvailable: result.emailAvailable === true });
-  };
-
-  const send = async () => {
-    if (!invite?.emailAvailable || !email.trim() || busy) return;
-    setBusy("email");
-    const ok = await actions.emailInvite(invite.url, email.trim());
-    setBusy(null);
-    if (ok) closeDialog();
+    setBusy(true);
+    const result = await actions.inviteUser({ email: email.trim(), deviceId, access, hours: hoursValue, delivery: "copy" });
+    setBusy(false);
+    if (result?.url) setInvite({ url: result.url });
   };
 
   return (
@@ -313,7 +321,7 @@ function InviteDialog() {
           <>
             <DialogHeader
               title="Invite link ready"
-              description="The link expires in 7 days. Everyone must sign in. If you share the link without specifying an email, approve the recipient in Users."
+              description={"Share this link with " + email.trim() + ". It expires in 7 days. Approve the request in Users after they sign in. Email delivery is disabled."}
             />
             <div className="flex items-center gap-2">
               <Input aria-label="Invite link" value={invite.url} readOnly className="min-w-0 flex-1" onFocus={(e) => e.currentTarget.select()} />
@@ -327,39 +335,9 @@ function InviteDialog() {
                 {copied ? "Copied" : "Copy link"}
               </Button>
             </div>
-            {emailing && (
-              <form
-                id="invite-email"
-                className="grid gap-4"
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  void send();
-                }}
-              >
-                <Input
-                  label={req("Email")}
-                  type="email"
-                  placeholder="name@example.com"
-                  value={email}
-                  onChange={(e) => setEmail(e.currentTarget.value)}
-                  autoComplete="off"
-                  required
-                  autoFocus
-                  description={invite.emailAvailable ? undefined : "Email isn't set up on this server. Copy the link and send it yourself."}
-                />
-              </form>
-            )}
             <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
-              {emailing ? (
-                <Button variant="primary" type="submit" form="invite-email" icon={<EnvelopeSimpleIcon />} disabled={!invite.emailAvailable || !email.trim()} loading={busy === "email"}>
-                  Send
-                </Button>
-              ) : (
-                <Button icon={<EnvelopeSimpleIcon />} onClick={() => setEmailing(true)}>
-                  Send email
-                </Button>
-              )}
-              <Button variant={emailing ? "secondary" : "primary"} onClick={closeDialog}>
+              <Button icon={<EnvelopeSimpleIcon />} disabled>Send email</Button>
+              <Button variant="primary" onClick={closeDialog}>
                 Done
               </Button>
             </div>
@@ -383,6 +361,8 @@ function InviteDialog() {
                 onValueChange={(v) => setAccess(v as Access)}
                 items={accessChoices}
               />
+              <Input label={req("Email")} type="email" placeholder="name@example.com" value={email}
+                onChange={(e) => setEmail(e.currentTarget.value)} required maxLength={254} autoComplete="off" />
               <InputGroup
                 label="Access duration"
                 description="Leave empty for no expiration. The link itself always expires after 7 days."
@@ -410,7 +390,7 @@ function InviteDialog() {
             </form>
             <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
               <Button onClick={closeDialog}>Cancel</Button>
-              <Button variant="primary" type="submit" form="invite" disabled={!ready} loading={busy === "create"}>
+              <Button variant="primary" type="submit" form="invite" disabled={!ready} loading={busy}>
                 Create invite
               </Button>
             </div>
@@ -431,9 +411,11 @@ function SimpleConfirms() {
     <>
       <ConfirmDialog
         {...disconnect}
-        title={`Disconnect ${ses?.user ?? "this session"}?`}
-        description={`Their session on ${dev?.name ?? "the device"} ends right away. They can connect again if they still have access.`}
-        confirm="Disconnect"
+        title={ses?.pending ? `Deny ${ses.user}'s connection request?` : `Disconnect ${ses?.user ?? "this session"}?`}
+        description={ses?.pending
+          ? `${ses.user} will need a new approval to connect to ${dev?.name ?? "the device"}.`
+          : `Their session on ${dev?.name ?? "the device"} ends right away. They can connect again if they still have access.`}
+        confirm={ses?.pending ? "Deny request" : "Disconnect"}
         onConfirm={() => actions.disconnect(disconnect.payload.sessionId)}
       />
     </>
@@ -443,6 +425,7 @@ function SimpleConfirms() {
 export function GlobalDialogs() {
   return (
     <>
+      <DevicePowerDialog />
       <DeviceConfirms />
       <EditDeviceDialog />
       <AddDeviceDialog />
