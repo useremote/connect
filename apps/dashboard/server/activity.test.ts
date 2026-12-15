@@ -55,7 +55,7 @@ const counted = (n: number, from: string) => `${n} further refused sign-in${n ==
 test("journals from before the failure mark keep their rows, and earlier refused sign-ins are marked and grouped by network", () => {
   const { history, events, lastSignIn } = records("owner");
   assert.deepEqual(events.map(e => e.id).sort(), ["old-refused", "old-signed-in"]);
-  assert.deepEqual(history.map(h => [(h as Record<string, unknown>).id, h.client, h.duration]), [["old-stream", "", "0h 1m 0s"]]);
+  assert.deepEqual(history.map(h => [h.id, h.client, h.duration, h.access]), [["old-stream", "", "0h 1m 0s", ""]]);
   assert.ok(lastSignIn.get(""));
   assert.deepEqual(rows().map(r => [r.id, r.failure, r.network]), [["old-refused", 1, "2001:db8:9::/48"], ["old-signed-in", 0, null]]);
 });

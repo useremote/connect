@@ -28,7 +28,15 @@ export function clientName(userAgent: unknown) {
   return browser && system ? `${browser} on ${system}` : browser ?? system ?? "";
 }
 
-type Category = "Session" | "Device" | "Pairing" | "Sign-in" | "Settings" | "Invite" | "User";
+type Category = "Session" | "Device" | "Pairing" | "Sign-in" | "Settings" | "Invite" | "User" | "History" | "Power";
+/** The access a stream ran with. Journals from before it was recorded list it as unknown. */
+type Mode = "full" | "user" | "view";
+const MODES: readonly string[] = ["full", "user", "view"];
+/** Events about who may sign in, reach a device or change the record. The rest is ordinary activity. */
+const SECURITY: readonly string[] = ["Sign-in", "Pairing", "Invite", "User", "History", "Power", "Settings"];
+const SECURITY_SQL = SECURITY.map(t => `'${t}'`).join(",");
+/** Ordinary activity rows kept. Security rows are never pruned, so a flood of sessions cannot erase them. */
+const ORDINARY_KEEP = Number(process.env.REMOTE_TEST_ORDINARY_KEEP) || 50_000;
 const path = config.authFile + ".activity.sqlite";
 
 /** Every text failedSignIn records, for journals written before refused sign-ins were marked. */
@@ -41,7 +49,7 @@ function setup(db: DatabaseSync) {
       failure INTEGER NOT NULL DEFAULT 0, network TEXT
     );
     CREATE TABLE IF NOT EXISTS streams (
-      id TEXT PRIMARY KEY, owner TEXT, userId TEXT, user TEXT, device TEXT, started INTEGER, ended INTEGER, result TEXT, client TEXT
+      id TEXT PRIMARY KEY, owner TEXT, userId TEXT, user TEXT, device TEXT, started INTEGER, ended INTEGER, result TEXT, client TEXT, access TEXT
     );
   `);
   const has = (table: string, column: string) => !!db.prepare(`SELECT 1 FROM pragma_table_info('${table}') WHERE name=?`).get(column);
@@ -59,6 +67,8 @@ function setup(db: DatabaseSync) {
   };
   // Journals from before the client column.
   if (!has("streams", "client")) db.exec("ALTER TABLE streams ADD COLUMN client TEXT");
+  // Journals from before the access a stream ran with was recorded.
+  migrate("streams", "access", () => db.exec("ALTER TABLE streams ADD COLUMN access TEXT"));
   // Journals from before refused sign-ins were kept apart: add the mark and set it on the ones already recorded.
   migrate("activity", "failure", () => {
     db.exec("ALTER TABLE activity ADD COLUMN failure INTEGER NOT NULL DEFAULT 0");
@@ -134,6 +144,8 @@ function prune(db: DatabaseSync, now: number) {
   if (rows > failureLimits.keepRows) db.prepare(`DELETE FROM activity WHERE rowid IN (SELECT row FROM (
       SELECT rowid AS row, time, ${IN_TURN} AS turn FROM activity WHERE failure=1)
     ORDER BY turn, time DESC, row DESC LIMIT -1 OFFSET ?)`).run(failureLimits.keepRows);
+  db.prepare(`DELETE FROM activity WHERE rowid IN (SELECT rowid FROM activity WHERE failure=0 AND tag NOT IN (${SECURITY_SQL})
+    ORDER BY time DESC, rowid DESC LIMIT -1 OFFSET ?)`).run(ORDINARY_KEEP);
 }
 
 /** Inserts an event. A refused sign-in is given with the network it is kept and listed by. */
@@ -151,6 +163,11 @@ export function activity(owner: string, user: string, tag: Category, text: strin
   try {
     record(owner, user, tag, text, target, deviceId, ip);
   } catch { console.error("Unable to record Remote activity."); }
+}
+
+/** Record the request before sending it so power actions fail closed if the audit journal is unavailable. */
+export function powerRequested(owner: string, user: string, label: string, target: string, deviceId: string, ip: string) {
+  record(owner, user, "Power", `${label} requested`, target, deviceId, ip);
 }
 
 /** An IPv4 address, also one mapped into IPv6, or the network of the first `groups` groups of an IPv6 address. */
@@ -246,8 +263,50 @@ export function failedSignIn(owner: string, who: string, text: string, ip = "") 
   } catch { console.error("Unable to record Remote activity."); }
 }
 
-export function beginStream(owner: string, id: string, userId: string, user: string, device: string, started: number, client = "") {
-  journal(db => db.prepare("INSERT INTO streams (id,owner,userId,user,device,started,client) VALUES (?,?,?,?,?,?,?)").run(id, owner, userId, user, device, started, client));
+/** `access` is the mode the stream runs with after every limit is applied. */
+export function beginStream(owner: string, id: string, userId: string, user: string, device: string, started: number, client = "", access?: Mode) {
+  journal(db => db.prepare("INSERT INTO streams (id,owner,userId,user,device,started,client,access) VALUES (?,?,?,?,?,?,?,?)")
+    .run(id, owner, userId, user, device, started, client, access && MODES.includes(access) ? access : null));
+}
+
+/** Who removed history, and from where, for the event that records it. */
+type Actor = { user: string; ip: string };
+
+// History is only ever removed with an event that says so: both are written in one transaction, so a deletion
+// that cannot be recorded does not happen. Events are never removed here.
+function audited(owner: string, actor: Actor, text: string, remove: (db: DatabaseSync) => { count: number; target: string }) {
+  return journal(db => {
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const { count, target } = remove(db);
+      if (count) db.prepare("INSERT INTO activity (id,owner,time,user,tag,text,target,ip,deviceId) VALUES (?,?,?,?,'History',?,?,?,'')")
+        .run(randomUUID(), owner, new Date(Date.now()).toISOString(), actor.user, text, target, actor.ip);
+      db.exec("COMMIT");
+      return count;
+    } catch (e) {
+      db.exec("ROLLBACK");
+      throw e;
+    }
+  });
+}
+
+/**
+ * Deletes one ended session from the owner's history and records that it did. Returns false when there is no
+ * such ended session: a session still running is never deleted.
+ */
+export function deleteStream(owner: string, id: string, actor: Actor) {
+  return audited(owner, actor, "Session record deleted", db => {
+    const row = db.prepare("DELETE FROM streams WHERE owner=? AND id=? AND ended IS NOT NULL RETURNING device").get(owner, id);
+    return { count: row ? 1 : 0, target: String(row?.device ?? "") };
+  }) === 1;
+}
+
+/** Deletes every ended session of the owner's history, records that it did, and returns how many. Running sessions stay. */
+export function clearStreams(owner: string, actor: Actor) {
+  return audited(owner, actor, "Session history cleared", db => {
+    const count = Number(db.prepare("DELETE FROM streams WHERE owner=? AND ended IS NOT NULL").run(owner).changes);
+    return { count, target: `${count} session${count === 1 ? "" : "s"}` };
+  });
 }
 
 export function finishStream(id: string, reason: string) {
@@ -260,25 +319,33 @@ export function recoverStreams() {
   journal(db => db.prepare("UPDATE streams SET ended=?, result='Dashboard restarted (end estimated)' WHERE ended IS NULL").run(Date.now()));
 }
 
+type EventRow = { id: string; time: string; user: string; tag: string; text: string; target: string; ip: string; deviceId: string };
+type StreamRow = { id: string; user: string; device: string; started: number; ended: number; result: string; client: string | null; access: string | null };
+
 export function records(owner: string, member?: string) {
   return journal(db => {
     // The owner reads exact counts of attempts that were not recorded.
     if (unwritten.size) writeCounts(db);
-    const rows = db.prepare(`SELECT id,user,device,started,ended,result,client FROM streams WHERE owner=? AND ended IS NOT NULL
-      AND (? IS NULL OR userId=?) ORDER BY started DESC LIMIT 500`).all(owner, member ?? null, member ?? null);
+    const rows = db.prepare(`SELECT id,user,device,started,ended,result,client,access FROM streams WHERE owner=? AND ended IS NOT NULL
+      AND (? IS NULL OR userId=?) ORDER BY started DESC LIMIT 500`).all(owner, member ?? null, member ?? null) as StreamRow[];
     const history = rows.map(row => {
       const seconds = Math.max(0, Math.floor((Number(row.ended) - Number(row.started)) / 1000));
-      return { ...row, client: row.client ?? "", started: new Date(Number(row.started)).toISOString(), ended: new Date(Number(row.ended)).toISOString(),
+      return { ...row, client: row.client ?? "", access: row.access && MODES.includes(row.access) ? row.access : "",
+        started: new Date(Number(row.started)).toISOString(), ended: new Date(Number(row.ended)).toISOString(),
         duration: Math.floor(seconds / 3600) + "h " + Math.floor(seconds / 60) % 60 + "m " + seconds % 60 + "s" };
     });
     // Refused sign-ins are listed apart, so a flood of them cannot push other events out of the list, and in
     // turn by network, so one network's flood cannot push out another's.
     const events = member ? [] : [
-      ...db.prepare("SELECT id,time,user,tag,text,target,ip,deviceId FROM activity WHERE owner=? AND failure=0 ORDER BY time DESC, rowid DESC LIMIT 500").all(owner),
+      // Security events are listed apart from ordinary activity, so a flood of sessions cannot push them out.
+      ...db.prepare(`SELECT id,time,user,tag,text,target,ip,deviceId FROM activity WHERE owner=? AND failure=0 AND tag IN (${SECURITY_SQL})
+        ORDER BY time DESC, rowid DESC LIMIT 1000`).all(owner) as EventRow[],
+      ...db.prepare(`SELECT id,time,user,tag,text,target,ip,deviceId FROM activity WHERE owner=? AND failure=0 AND tag NOT IN (${SECURITY_SQL})
+        ORDER BY time DESC, rowid DESC LIMIT 500`).all(owner) as EventRow[],
       ...db.prepare(`SELECT id,time,user,tag,text,target,ip,deviceId FROM (
           SELECT id,time,user,tag,text,target,ip,deviceId, rowid AS row, ${IN_TURN} AS turn FROM activity WHERE owner=? AND failure=1)
-        ORDER BY turn, time DESC, row DESC LIMIT ?`).all(owner, failureLimits.shown),
-    ].sort((a, b) => String(b.time).localeCompare(String(a.time)));
+        ORDER BY turn, time DESC, row DESC LIMIT ?`).all(owner, failureLimits.shown) as EventRow[],
+    ].sort((a, b) => b.time.localeCompare(a.time)).map(e => ({ ...e, kind: SECURITY.includes(e.tag) ? "security" : "activity" }));
     const seen = db.prepare("SELECT deviceId, MAX(time) AS time FROM activity WHERE owner=? AND tag='Device' AND text IN ('Connected','Disconnected') GROUP BY deviceId").all(owner);
     // The most recent sign-in of each person: the owner by event, members by email.
     const signIns = db.prepare(`SELECT CASE WHEN text='Owner signed in' THEN '' ELSE user END AS who, MAX(time) AS time FROM activity
