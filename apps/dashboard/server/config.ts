@@ -15,7 +15,7 @@
 //                         verify. Default: RELEASE_SIGNING_KEYS in packages/shared/releases.ts.
 //   REMOTE_PRERELEASE_PUBLIC_KEY, REMOTE_PRERELEASE_MLDSA65_PUBLIC_KEY
 //                         The pre-release key set, for Dev releases. Without it, they are never listed.
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { dirname, join, resolve } from "node:path";
@@ -47,15 +47,12 @@ if (origin.protocol !== "https:" && origin.hostname !== "localhost") {
 }
 
 /**
- * The default data file. An existing .data/auth.json in the checkout (where older versions kept it) is still used.
- * Otherwise it lives in the user's own data folder, which survives deleting the dashboard: %LOCALAPPDATA%\Remote\dashboard
+ * The default data file, in the user's own data folder so it survives deleting the dashboard: %LOCALAPPDATA%\Remote\dashboard
  * on Windows, ~/Library/Application Support/Remote/dashboard on macOS, $XDG_DATA_HOME/remote/dashboard elsewhere. Delete
  * that folder to remove the data. Tests that don't choose a file get a temporary one, never the real data.
  */
 function dataFile(): string {
-  const legacy = join(root, ".data/auth.json");
   if (process.env.NODE_TEST_CONTEXT) return join(tmpdir(), `remote-test-${process.pid}`, "auth.json");
-  if (existsSync(legacy)) return legacy;
   const home = homedir();
   const base = process.platform === "win32" ? join(process.env.LOCALAPPDATA || join(home, "AppData", "Local"), "Remote")
     : process.platform === "darwin" ? join(home, "Library", "Application Support", "Remote")
