@@ -10,7 +10,7 @@ For build commands see [development](../../docs/development.md), for settings [c
 
 The main window shows Health, Pair, Access and Updates. The gear beside Start opens Settings. Disconnect under Access to edit settings without unpairing. Close Settings to allow new streams, terminals and power requests. Remote also has a notification area icon whose tooltip and menu show what it is doing, with Open Remote, Disconnect now or Reconnect, End terminal (while one is open) and Emergency lock. Only one copy runs; a second launch shows the first one's window.
 
-- Pair needs only a code. The address is built in (`REMOTE_DASHBOARD_ORIGIN`), saved from before, or found on the local network; otherwise "Use a different dashboard" in the pair dialog takes an address or a long code, after you confirm it (src/dashboard.rs). It can change only while unpaired, and `REMOTE_ORIGIN` fixes the address for a session. A dropped connection comes back on its own.
+- Pair needs only a code. With a dashboard saved from before or found on the local network, the app shows its code to enter in Add device. Otherwise "Enter a code from the dashboard" takes the code Add device shows, such as `remote.example.com/K7QM2-XPA4R`, and asks you to confirm the address it carries (src/dashboard.rs). It can change only while unpaired, and `REMOTE_ORIGIN` fixes the address for a session. A dropped connection comes back on its own.
 - Pair shows a one-time code to enter in Add device in the dashboard. Pairing stores this computer's own credential in Windows Credential Manager (`src/credstore.rs`). Unpair removes the pairing while connected. Removing the device in the dashboard deletes it too.
 - Start accepts viewers. Stop ends streaming and keeps the dashboard link. The engine, `remote-engine.exe` beside the app, runs only while someone is streaming. `src/bridge.rs` relays its frames and the viewer's allowed input.
 - The page header shows this computer's Windows name and an icon, a laptop when a battery is present and a desktop otherwise. Edit device changes both and syncs them with the dashboard in either direction. Restore puts the Windows name back.
@@ -40,6 +40,9 @@ src/transfer.rs     clipboard and file transfer: local opt-in, limits, file dial
 src/settings.rs     settings.json and the fail-closed emergency lock
 src/tray.rs         notification area icon, Windows notifications, single instance
 src/updates.rs      signed release verification and installer download
+src/virtual_display.rs  virtual display: detection, on and off, the dashboard opt-in
+installer-hooks.nsh NSIS hooks: uninstall cleanup, the elevated Virtual Display Driver step
+installer-vdd.ps1   the driver step's script (installer-vdd.nsh is generated from it)
 ui/                 window UI: build.mjs, src/
 capabilities/       Tauri permissions for the main window
 tauri.conf.json     window, CSP and version

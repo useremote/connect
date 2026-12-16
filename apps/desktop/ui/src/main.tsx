@@ -305,12 +305,15 @@ function req(label: string) {
 }
 
 // ---------- pairing ----------
-// Pairing needs only a code. The dashboard address is built into the app, saved from before, or found on the local
-// network (src/dashboard.rs); typing it, or pasting a long code, is hidden behind "Use a different dashboard". Any
-// address that isn't built in is confirmed before it's saved. Pair on this device opens the dashboard's confirmation
-// page in the browser; the request id behind it stays in Rust.
+// Pairing needs only a code. A dashboard saved from before or found on the local network shows this computer's code
+// (src/dashboard.rs). Otherwise the owner enters the code from the dashboard's Add device, which carries its address
+// (host[:port]/XXXXX-XXXXX). Every new address is confirmed before the app connects to it. Pair on this device opens
+// the dashboard's confirmation page in the browser; the request id behind it stays in Rust.
 
-type PairView = "code" | "find" | "address" | "trust";
+type PairView = "code" | "find" | "enter" | "trust";
+
+/** host[:port] of an origin, as the confirmation names it. */
+const hostOf = (origin: string) => { try { return new URL(origin).host; } catch { return origin; } };
 
 function PairDialog({ open, status, onOpenChange, onStatus }: { open: boolean; status: Status | null; onOpenChange: (open: boolean) => void; onStatus: (s: Status) => void }) {
   const [view, setView] = useState<PairView>("code");
@@ -318,9 +321,11 @@ function PairDialog({ open, status, onOpenChange, onStatus }: { open: boolean; s
   const [text, setText] = useState("");
   const [error, setError] = useState("");
   const [origin, setOrigin] = useState<string | null>(null);
+  // The confirmation id of the Add device code waiting for its address to be confirmed (src/dashboard.rs). Null when
+  // the address came from discovery.
+  const [pending, setPending] = useState<string | null>(null);
   const [busy, setBusy] = useState<"pair" | "browser" | "trust" | "check" | null>(null);
   const dashboard = status?.dashboard ?? null;
-  const fixed = status?.dashboardFixed ?? false;
 
   const pair = async () => {
     setBusy("pair");
@@ -349,6 +354,7 @@ function PairDialog({ open, status, onOpenChange, onStatus }: { open: boolean; s
     setText("");
     setError("");
     setOrigin(null);
+    setPending(null);
     if (dashboard) {
       setView("code");
       if (!status?.code && !status?.held) void pair();
@@ -363,21 +369,32 @@ function PairDialog({ open, status, onOpenChange, onStatus }: { open: boolean; s
   const trust = async () => {
     if (!origin) return;
     setBusy("trust");
+    if (pending) {
+      try {
+        onStatus(await invoke<Status>("pair_with_code", { confirmation: pending }));
+      } catch (e) {
+        setError(message(e));
+        setView("enter");
+      } finally {
+        setBusy(null);
+      }
+      return;
+    }
     try {
       onStatus(await invoke<Status>("set_dashboard", { address: origin }));
       setView("code");
       setBusy(null);
       await pair();
     } catch (e) {
-      setError(message(e));
-      setView("address");
+      fail("Couldn't use that dashboard", e);
+      setView("find");
       setBusy(null);
     }
   };
 
-  const different = !fixed && !status?.paired && (
-    <Button variant="ghost" size="sm" className="justify-self-start" onClick={() => { setError(""); setView("address"); }}>
-      Use a different dashboard
+  const enter = !status?.paired && (
+    <Button variant="ghost" size="sm" className="justify-self-start" onClick={() => { setError(""); setView("enter"); }}>
+      Enter a code from the dashboard
     </Button>
   );
 
@@ -386,7 +403,7 @@ function PairDialog({ open, status, onOpenChange, onStatus }: { open: boolean; s
     body = (
       <>
         <div className="grid gap-1.5">
-          <Dialog.Title className="text-lg font-semibold">Trust this dashboard?</Dialog.Title>
+          <Dialog.Title className="text-lg font-semibold">Pair with {hostOf(origin)}?</Dialog.Title>
           <Dialog.Description className="text-sm text-kumo-subtle">
             After you pair and start Remote, this dashboard can view and control your computer. Continue only if it's yours and you recognize this address.
           </Dialog.Description>
@@ -396,8 +413,8 @@ function PairDialog({ open, status, onOpenChange, onStatus }: { open: boolean; s
         </div>
         {dashboard && dashboard !== origin && <p className="m-0 text-sm text-kumo-subtle">It replaces {dashboard}.</p>}
         <div className="flex justify-end gap-2">
-          <Button onClick={() => setView(found?.length ? "find" : "address")}>Back</Button>
-          <Button variant="primary" loading={busy === "trust"} onClick={() => void trust()}>Trust and pair</Button>
+          <Button onClick={() => setView(pending ? "enter" : "find")}>Back</Button>
+          <Button variant="primary" loading={busy === "trust"} onClick={() => void trust()}>Pair</Button>
         </div>
       </>
     );
@@ -413,33 +430,41 @@ function PairDialog({ open, status, onOpenChange, onStatus }: { open: boolean; s
         {found && found.length > 0 && (
           <div className="grid gap-2">
             {found.map(o => (
-              <Button key={o} className="justify-start font-mono" onClick={() => { setOrigin(o); setView("trust"); }}>{o}</Button>
+              <Button key={o} className="justify-start font-mono" onClick={() => { setOrigin(o); setPending(null); setView("trust"); }}>{o}</Button>
             ))}
           </div>
         )}
-        {different}
+        {enter}
         <div className="flex justify-end gap-2">
           <Button onClick={() => onOpenChange(false)}>Cancel</Button>
           <Button loading={found === null} onClick={() => void find()}>Search again</Button>
         </div>
       </>
     );
-  } else if (view === "address") {
+  } else if (view === "enter") {
     body = (
       <>
         <div className="grid gap-1.5">
-          <Dialog.Title className="text-lg font-semibold">Use a different dashboard</Dialog.Title>
-          <Dialog.Description className="text-sm text-kumo-subtle">Enter your dashboard's address, or paste a long code from it.</Dialog.Description>
+          <Dialog.Title className="text-lg font-semibold">Enter a code from the dashboard</Dialog.Title>
+          <Dialog.Description className="text-sm text-kumo-subtle">In your dashboard, choose Add device and copy the code it shows.</Dialog.Description>
         </div>
         <form
-          id="dashboard-address"
+          id="pairing-code"
           onSubmit={async (e) => {
             e.preventDefault();
             setBusy("check");
             try {
-              setOrigin(await invoke<string>("check_dashboard", { address: text }));
+              const checked = await invoke<{ origin: string | null; confirmation: string }>("check_pairing_code", { code: text });
               setError("");
-              setView("trust");
+              if (checked.origin) {
+                // A code can name any dashboard: confirm its address before connecting.
+                setOrigin(checked.origin);
+                setPending(checked.confirmation);
+                setView("trust");
+              } else {
+                setBusy("trust");
+                onStatus(await invoke<Status>("pair_with_code", { confirmation: checked.confirmation }));
+              }
             } catch (err) {
               setError(message(err));
             } finally {
@@ -448,8 +473,8 @@ function PairDialog({ open, status, onOpenChange, onStatus }: { open: boolean; s
           }}
         >
           <Input
-            label="Dashboard"
-            placeholder="remote.example.com"
+            label="Pairing code"
+            placeholder="remote.example.com/XXXXX-XXXXX"
             value={text}
             onChange={(e) => { setText(e.currentTarget.value); setError(""); }}
             required
@@ -460,7 +485,7 @@ function PairDialog({ open, status, onOpenChange, onStatus }: { open: boolean; s
         </form>
         <div className="flex justify-end gap-2">
           <Button onClick={() => (dashboard ? setView("code") : void find())}>Back</Button>
-          <Button variant="primary" type="submit" form="dashboard-address" loading={busy === "check"}>Continue</Button>
+          <Button variant="primary" type="submit" form="pairing-code" loading={busy === "check" || busy === "trust"}>Continue</Button>
         </div>
       </>
     );
@@ -483,7 +508,7 @@ function PairDialog({ open, status, onOpenChange, onStatus }: { open: boolean; s
           </span>
         </div>
         {dashboard && <p className="m-0 truncate text-sm text-kumo-subtle">Dashboard: {dashboard}</p>}
-        {different}
+        {enter}
         <div className="flex flex-wrap justify-end gap-2">
           <Button icon={<ArrowsClockwiseIcon />} disabled={status?.held} loading={busy === "pair"} onClick={() => void pair()}>
             New code
@@ -1231,9 +1256,7 @@ function VirtualDisplaySection({ linked }: { linked: boolean }) {
       {vd.state === "missing" ? (
         <Row>
           <p className="text-sm text-kumo-subtle">
-            Install Virtual Display Driver with its{" "}
-            <a href="https://github.com/VirtualDrivers/Virtual-Display-Driver/releases" className="text-kumo-link underline"
-              onClick={() => void invoke("open_driver_releases").catch(e => fail("Couldn't open GitHub", e))}>official installer</a>.
+            The virtual display driver isn't installed. Run the Remote installer again to add it. Windows asks for permission.
           </p>
         </Row>
       ) : (

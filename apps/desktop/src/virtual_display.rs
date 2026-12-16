@@ -2,7 +2,8 @@
 //! display or as the only display while the monitors are off.
 //!
 //! It comes from the open-source Virtual Display Driver (github.com/VirtualDrivers/Virtual-Display-Driver, MIT),
-//! installed separately with the publisher's installer. Remote never elevates or writes driver settings.
+//! installed with Remote by its installer (installer-hooks.nsh, installer-vdd.ps1) unless declined. The app never
+//! installs, elevates or writes driver settings, and the virtual monitor stays detached until someone turns it on.
 //! - **On, off and the mode.** The driver keeps one virtual monitor. Turning it on attaches that monitor to
 //!   the desktop at a mode from a fixed list, to the right of the others. Turning it off detaches it, as
 //!   Windows' own "Disconnect this display" does. Both are ordinary display settings for the signed-in
@@ -128,7 +129,7 @@ pub fn state(system: &dyn System) -> State {
 /// Turns the virtual display on at `mode` (or its current or saved mode), or off. Never installs anything.
 pub fn switch(system: &dyn System, on: bool, mode: Option<Mode>, saved: Mode) -> Result<State, String> {
     if !system.installed() {
-        return Err("The virtual display driver isn't installed. Use the driver's official installer.".into());
+        return Err("The virtual display driver isn't installed. Run the Remote installer again to add it.".into());
     }
     let output = system.output().ok_or("Windows hasn't started the virtual display. Restart this computer, then try again.")?;
     if on {
@@ -708,5 +709,74 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::create_dir(dir.path().join(FILE)).unwrap();
         assert!(!choices(Some(dir.path())).dashboard);
+    }
+
+    /// installer-vdd.nsh as generated from installer-vdd.ps1: comment and blank lines dropped, then whole lines in
+    /// NSIS strings short enough for NSIS's 1024-character limit, appended to the buffer in $R1.
+    fn installer_nsh(ps1: &str) -> String {
+        fn push(out: &mut String, chunk: &str) {
+            let escaped: String = chunk.chars().map(|c| match c {
+                '$' => "$$".into(),
+                '"' => "$\\\"".into(),
+                '\n' => "$\\n".into(),
+                '\t' => "$\\t".into(),
+                c => c.to_string(),
+            }).collect();
+            out.push_str(&format!("  StrCpy $R0 \"{escaped}\"\n  System::Call 'kernel32::lstrcatW(p R1, t R0)'\n"));
+        }
+        let mut out = String::from("; Generated from installer-vdd.ps1. Do not edit: see that file.\n!macro RemoteVddScript\n");
+        let mut chunk = String::new();
+        for line in ps1.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with("//")) {
+            assert!(line.len() < 800, "line too long for NSIS: {line}");
+            if chunk.len() + line.len() >= 800 {
+                push(&mut out, &chunk);
+                chunk.clear();
+            }
+            chunk.push_str(line);
+            chunk.push('\n');
+        }
+        push(&mut out, &chunk);
+        out.push_str("!macroend\n");
+        out
+    }
+
+    #[test]
+    fn installer_script_is_generated_and_fits_one_command_line() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let ps1 = fs::read_to_string(root.join("installer-vdd.ps1")).unwrap().replace("\r\n", "\n");
+        let nsh = installer_nsh(&ps1);
+        if std::env::var_os("REMOTE_WRITE_INSTALLER_SCRIPT").is_some() {
+            fs::write(root.join("installer-vdd.nsh"), &nsh).unwrap();
+        }
+        assert_eq!(fs::read_to_string(root.join("installer-vdd.nsh")).unwrap().replace("\r\n", "\n"), nsh,
+            "installer-vdd.nsh is stale: run with REMOTE_WRITE_INSTALLER_SCRIPT=1");
+        // UTF-16 in base64, the PowerShell arguments and a long install path must fit Windows' 32767 characters.
+        let script: usize = ps1.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with("//"))
+            .map(|l| l.len() + 1).sum::<usize>() + 300;
+        assert!(script * 2 * 4 / 3 + 200 < 32767, "the script is too long for one command line");
+    }
+
+    #[test]
+    fn installer_driver_hashes_match_the_bundled_files() {
+        use sha2::{Digest, Sha256};
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let ps1 = fs::read_to_string(root.join("installer-vdd.ps1")).unwrap();
+        let pinned: Vec<(String, String)> = ps1.lines().filter_map(|l| {
+            let (name, hash) = l.trim().split_once(" = ")?;
+            let (name, hash) = (name.strip_prefix('\'')?.strip_suffix('\'')?, hash.strip_prefix('\'')?.strip_suffix('\'')?);
+            (hash.len() == 64).then(|| (name.to_owned(), hash.to_owned()))
+        }).collect();
+        let config: Value = serde_json::from_str(&fs::read_to_string(root.join("tauri.installer.conf.json")).unwrap()).unwrap();
+        let bundled: Vec<(&String, &Value)> = config["bundle"]["resources"].as_object().unwrap().iter()
+            .filter(|(_, to)| to.as_str().unwrap().starts_with("vdd/")).collect();
+        assert_eq!(pinned.len(), 4);
+        assert_eq!(bundled.len(), pinned.len(), "every bundled driver file is pinned");
+        for (name, hash) in &pinned {
+            let (from, _) = bundled.iter().find(|(_, to)| to.as_str() == Some(&format!("vdd/{name}"))).expect("bundled");
+            assert!(from.starts_with("../../engine/backend/installer/drivers/vdd/"), "{from}");
+            let bytes = fs::read(root.join(from)).unwrap();
+            let actual: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02X}")).collect();
+            assert_eq!(&actual, hash, "{name}");
+        }
     }
 }

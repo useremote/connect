@@ -144,7 +144,7 @@ struct Status {
     link: bridge::LinkState,
     /// The dashboard origin, or None until one is set or found.
     dashboard: Option<String>,
-    /// True when REMOTE_ORIGIN or the address built into the app sets the dashboard, so the app cannot change it.
+    /// True when REMOTE_ORIGIN sets the dashboard, so the app cannot change it.
     dashboard_fixed: bool,
     /// The emergency lock. Kept after a restart until unlocked in the window.
     locked: bool,
@@ -163,13 +163,10 @@ struct Status {
     build_channel: &'static str,
 }
 
-/// The dashboard address when the app cannot change it: REMOTE_ORIGIN for one run, else the one built into the app
-/// (dashboard.rs). It replaces the saved one.
+/// The dashboard address when the app cannot change it: REMOTE_ORIGIN for one run (dashboard.rs). It replaces the
+/// saved one.
 fn fixed_origin() -> Option<String> {
-    let runtime = std::env::var("REMOTE_ORIGIN").ok();
-    dashboard::resolve(runtime.as_deref(), dashboard::built_in().as_deref(), None)
-        .filter(|(_, source)| source.fixed())
-        .map(|(origin, _)| origin)
+    dashboard::runtime(std::env::var("REMOTE_ORIGIN").ok().as_deref())
 }
 
 
@@ -548,15 +545,6 @@ fn set_virtual_display_dashboard(host: State<Host>, enabled: bool) -> Result<vir
     Ok(virtual_display::status())
 }
 
-#[tauri::command]
-fn open_driver_releases() -> Result<(), String> {
-    #[cfg(windows)]
-    std::process::Command::new("explorer")
-        .arg("https://github.com/VirtualDrivers/Virtual-Display-Driver/releases")
-        .spawn().map_err(|e| format!("Couldn't open the browser: {e}"))?;
-    Ok(())
-}
-
 /// Lets the dashboard's owner open a terminal here, or stops that. Allowing it waits until no dashboard link is
 /// up; turning it off ends any open terminal at once.
 #[tauri::command]
@@ -733,28 +721,67 @@ async fn discover_dashboards() -> Result<Vec<String>, String> {
     tauri::async_runtime::spawn_blocking(dashboard::discover).await.map_err(|e| e.to_string())
 }
 
-/// The origin an address or long code typed under "Use a different dashboard" stands for, to confirm before saving.
+/// Checks a pairing code from Add device and holds it for confirmation. Returns the dashboard it points at (None for a
+/// bare code, which goes to the dashboard already chosen) and the id pair_with_code needs.
 #[tauri::command]
-fn check_dashboard(address: String) -> Result<String, String> {
-    dashboard::parse_input(&address)
+fn check_pairing_code(code: String) -> Result<serde_json::Value, String> {
+    let parsed = dashboard::parse_code(&code)?;
+    let origin = parsed.origin.clone();
+    Ok(serde_json::json!({ "origin": origin, "confirmation": dashboard::hold_for_confirmation(parsed)? }))
 }
 
-/// The dashboard to pair with, once the owner has confirmed its address: one picked from discovery, typed, or a
-/// long code (`remote-setup:` and the address) under "Use a different dashboard".
+/// Whether this unpaired computer may move to `origin`: false when it is already there.
+fn may_switch(host: &Host, origin: &str) -> Result<bool, String> {
+    if fixed_origin().is_some_and(|fixed| fixed != origin) {
+        return Err("REMOTE_ORIGIN sets the dashboard for this run, so it can't change.".into());
+    }
+    let bridge = host.bridge.lock().unwrap();
+    if bridge.as_ref().is_some_and(|b| b.origin() == origin) {
+        return Ok(false);
+    }
+    if bridge.as_ref().is_some_and(|b| b.state().paired) {
+        return Err("Unpair this computer before changing dashboards.".into());
+    }
+    Ok(true)
+}
+
+/// Makes `next` the dashboard link and saves its address.
+fn switch_to(host: &Host, next: Arc<Bridge>) -> Result<(), String> {
+    let origin = next.origin().to_owned();
+    *host.bridge.lock().unwrap() = Some(next);
+    host.save_connection(Connection { origin })
+}
+
+/// The dashboard to pair with, once the owner has picked one found on the local network and confirmed its address.
 #[tauri::command]
 fn set_dashboard(host: State<Host>, address: String) -> Result<Status, String> {
-    if fixed_origin().is_some() {
-        return Err("This app is set up for one dashboard and can't change it.".into());
+    let origin = dashboard::normalize(&address)?;
+    if may_switch(&host, &origin)? {
+        switch_to(&host, Arc::new(host.new_bridge(&origin)?))?;
     }
-    let origin = dashboard::parse_input(&address)?;
-    {
-        let mut bridge = host.bridge.lock().unwrap();
-        if bridge.as_ref().is_some_and(|b| b.state().paired) {
-            return Err("Unpair this computer before changing dashboards.".into());
+    Ok(host.status())
+}
+
+/// Pairs with the code the owner confirmed ("Pair with <host>?"), by the id check_pairing_code gave. A code naming
+/// another dashboard pairs on a new link first: the app moves to it and saves it only once pairing succeeded, so a
+/// wrong code leaves the previous dashboard as it was.
+#[tauri::command]
+async fn pair_with_code(host: State<'_, Host>, confirmation: String) -> Result<Status, String> {
+    if settings::locked() {
+        return Err("The emergency lock is on. Unlock it before pairing.".into());
+    }
+    let code = dashboard::confirmed(&confirmation).ok_or("This confirmation has expired. Enter the code again.")?;
+    let device = host.device.lock().unwrap().clone();
+    match code.origin {
+        Some(origin) if may_switch(&host, &origin)? => {
+            let next = Arc::new(host.new_bridge(&origin)?);
+            next.pair_with_code(&device.name, &device.kind, &code.code).await?;
+            switch_to(&host, next)?;
         }
-        let next = host.new_bridge(&origin)?;
-        host.save_connection(Connection { origin })?;
-        *bridge = Some(Arc::new(next));
+        _ => {
+            let bridge = host.current().ok_or("This code has no dashboard address. Copy the whole code from Add device.")?;
+            bridge.pair_with_code(&device.name, &device.kind, &code.code).await?;
+        }
     }
     Ok(host.status())
 }
@@ -1370,10 +1397,10 @@ fn main() {
                 }
             }
         })
-        .invoke_handler(tauri::generate_handler![status, start, stop, pair, edit_device, set_dashboard, check_dashboard, discover_dashboards, open_pair_page,
+        .invoke_handler(tauri::generate_handler![status, start, stop, pair, edit_device, set_dashboard, check_pairing_code, pair_with_code, discover_dashboards, open_pair_page,
             unpair, forget_pairing, set_startup, export_diagnostics, check_update, install_update, open_release,
             disconnect, reconnect, lock, unlock, save_settings, set_power_permission, set_terminal_permission, end_terminal, open_settings,
-            virtual_display_status, set_virtual_display, set_virtual_display_dashboard, open_driver_releases,
+            virtual_display_status, set_virtual_display, set_virtual_display_dashboard,
             transfer_status, set_transfer_policy, cancel_transfer, send_file])
         .run(tauri::generate_context!())
         .expect("Remote could not start");
@@ -1575,9 +1602,12 @@ mod tests {
     }
 
     #[test]
-    fn driver_install_requests_are_refused_and_the_package_is_absent() {
+    fn driver_install_requests_are_refused_and_only_the_installer_has_the_package() {
         assert!(obsolete_install_request(["--install-virtual-display".into(), "folder".into()].into_iter()));
         assert!(!obsolete_install_request([MINIMIZED_ARG.into()].into_iter()));
+        // The driver goes in with the installer's resources, which installer-vdd.ps1 hashes before use.
+        let config: serde_json::Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        assert!(config["bundle"]["resources"].is_null());
         let config: serde_json::Value = serde_json::from_str(include_str!("../tauri.installer.conf.json")).unwrap();
         for path in config["bundle"]["resources"].as_object().unwrap().keys() {
             assert!(!path.contains("virtual-display-driver"));

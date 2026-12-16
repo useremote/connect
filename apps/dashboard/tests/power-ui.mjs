@@ -121,7 +121,6 @@ async function desktop(running, width, label = "settings") {
         if (command === "open_settings") { window.openedSettings = true; return; }
         if (command === "status") return structuredClone(status);
         if (command === "virtual_display_status") return { supported: true, state: "missing" };
-        if (command === "open_driver_releases") { window.openedReleases = true; return; }
         if (command === "set_power_permission") {
           window.powerChanges.push(args);
           status.powerSettings.allowed = args.enabled ? [args.action] : [];
@@ -171,14 +170,12 @@ async function desktop(running, width, label = "settings") {
     assert.equal(await restart.isChecked(), true);
   }
   await capture(page, `desktop-power-${running ? "running" : "opted-in"}`);
-  const releases = page.getByRole("link", { name: "official installer" });
-  await releases.scrollIntoViewIfNeeded();
+  // The installer adds the driver; the app offers no install button and no download link.
+  const missing = page.getByText("Run the Remote installer again to add it.", { exact: false });
+  await missing.scrollIntoViewIfNeeded();
   assert.equal(await page.getByRole("button", { name: "Install", exact: true }).count(), 0);
+  assert.equal(await page.getByRole("link", { name: "official installer" }).count(), 0);
   await capture(page, "driver-missing-" + width);
-  assert.equal(await releases.getAttribute("href"), "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases");
-  await releases.focus();
-  await page.keyboard.press("Enter");
-  await page.waitForFunction(() => window.openedReleases);
   await page.close();
 }
 
