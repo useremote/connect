@@ -5,6 +5,7 @@
 mod bridge;
 mod channel;
 mod credstore;
+mod dashboard;
 mod datadir;
 mod platform;
 mod policy;
@@ -15,9 +16,58 @@ mod tls;
 mod tray;
 mod transfer;
 mod updates;
+mod virtual_display;
 mod wake;
 use bridge::{Bridge, Policy};
 use settings::Settings;
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
+
+static SETTINGS_OPEN: AtomicBool = AtomicBool::new(false);
+
+fn shortcut(value: Option<&str>) -> Result<Option<Shortcut>, String> {
+    let Some(value) = value.map(str::trim).filter(|s| !s.is_empty()) else { return Ok(None) };
+    let key = value.parse::<Shortcut>().map_err(|_| "Invalid keyboard shortcut.")?;
+    if key.mods.is_empty() { return Err("Include a modifier such as Ctrl or Alt.".into()); }
+    Ok(Some(key))
+}
+
+fn configure_webview(window: &tauri::WebviewWindow) -> tauri::Result<()> {
+    #[cfg(windows)]
+    window.with_webview(|view| unsafe {
+        use windows::core::Interface;
+        use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings3;
+        if let Ok(settings) = view.controller().CoreWebView2().and_then(|web| web.Settings()) {
+            let _ = settings.SetAreDefaultContextMenusEnabled(false);
+            let _ = settings.SetIsZoomControlEnabled(false);
+            let _ = settings.SetAreDevToolsEnabled(cfg!(debug_assertions));
+            if let Ok(keys) = settings.cast::<ICoreWebView2Settings3>() {
+                let _ = keys.SetAreBrowserAcceleratorKeysEnabled(false);
+            }
+        }
+    })?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn open_settings(app: AppHandle) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window("settings") {
+        let _ = window.unminimize();
+        return window.set_focus().map_err(|e| e.to_string());
+    }
+    if SETTINGS_OPEN.swap(true, Ordering::SeqCst) { return Ok(()); }
+    let result = tauri::WebviewWindowBuilder::new(&app, "settings", tauri::WebviewUrl::App("index.html".into()))
+        .title("Remote settings").inner_size(720., 720.).min_inner_size(520., 400.)
+        .center().decorations(false).visible(false).zoom_hotkeys_enabled(false)
+        .devtools(cfg!(debug_assertions)).build()
+        .and_then(|window| {
+            let result = configure_webview(&window).and_then(|_| window.show());
+            if result.is_err() { let _ = window.destroy(); }
+            result
+        });
+    if result.is_err() { SETTINGS_OPEN.store(false, Ordering::SeqCst); }
+    result.map_err(|e| e.to_string())
+}
+
 
 use std::{
     fs,
@@ -34,7 +84,7 @@ pub const MINIMIZED_ARG: &str = "--minimized";
 const MAX_VERIFIED_RELEASES: usize = 5;
 /// Set once the app runs, for the tray menu and the second-launch signal.
 pub static APP: OnceLock<AppHandle> = OnceLock::new();
-/// Set by Quit and by an update, so closing the window then exits instead of hiding it.
+/// Set by an update, so closing the window then exits instead of hiding it.
 static QUITTING: AtomicBool = AtomicBool::new(false);
 
 /// The icon set the dashboard offers, in the same order.
@@ -42,7 +92,7 @@ const DEVICE_TYPES: [&str; 10] = [
     "desktop", "laptop", "server", "mini-pc", "monitor", "tv", "console", "tablet", "phone", "vm",
 ];
 /// Long enough for a descriptive name, short enough for the header and the dashboard list (which accepts up to 60).
-const NAME_LIMIT: usize = 32;
+const NAME_LIMIT: usize = 60;
 
 /// How this computer appears in the dashboard. Saved as `device.json` in the app's config folder.
 #[derive(Clone, Serialize, Deserialize)]
@@ -53,6 +103,8 @@ struct Device {
     kind: String,
     /// False until the dashboard has the latest name and icon. Pairing will send them.
     synced: bool,
+    #[serde(default)]
+    changed_at: u64,
 }
 
 /// The dashboard this computer pairs with. Saved as `connection.json` beside `device.json`.
@@ -92,7 +144,7 @@ struct Status {
     link: bridge::LinkState,
     /// The dashboard origin, or None until one is set or found.
     dashboard: Option<String>,
-    /// True when REMOTE_ORIGIN sets the dashboard, so the app cannot change it.
+    /// True when REMOTE_ORIGIN or the address built into the app sets the dashboard, so the app cannot change it.
     dashboard_fixed: bool,
     /// The emergency lock. Kept after a restart until unlocked in the window.
     locked: bool,
@@ -107,25 +159,33 @@ struct Status {
     terminal: terminal::LocalSettings,
     /// This computer's network adapters and Windows' wake settings, as last read (wake.rs).
     wake: wake::LocalStatus,
-    /// What this build was made as: stable, beta, experimental or development (channel.rs).
+    /// What this build was made as: stable, dev or development (channel.rs).
     build_channel: &'static str,
 }
 
-/// A dashboard address set for one run (REMOTE_ORIGIN). It replaces the saved one and cannot be changed in the app.
+/// The dashboard address when the app cannot change it: REMOTE_ORIGIN for one run, else the one built into the app
+/// (dashboard.rs). It replaces the saved one.
 fn fixed_origin() -> Option<String> {
-    std::env::var("REMOTE_ORIGIN").ok().and_then(|o| normalize(&o).ok())
+    let runtime = std::env::var("REMOTE_ORIGIN").ok();
+    dashboard::resolve(runtime.as_deref(), dashboard::built_in().as_deref(), None)
+        .filter(|(_, source)| source.fixed())
+        .map(|(origin, _)| origin)
 }
 
-fn normalize(address: &str) -> Result<String, String> {
-    bridge::endpoint(address, "/api/host")?;
-    Ok(bridge::pin_loopback(address)?.origin().ascii_serialization())
-}
 
 pub(crate) fn engine_version() -> Option<String> {
     let marker = bridge::engine_path().ok()?.with_file_name("ENGINE_COMMIT.txt");
     let raw = fs::read_to_string(marker).ok()?;
     let commit = raw.trim();
     (commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit())).then(|| commit.to_owned())
+}
+
+/// A linked dashboard or a running engine can put the window under a viewer's control.
+fn check_local_edit(state: Option<bridge::LinkState>) -> Result<(), String> {
+    if state.is_some_and(|s| s.running || s.connected) {
+        return Err("Disconnect from the dashboard to change settings.".into());
+    }
+    Ok(())
 }
 
 impl Host {
@@ -138,7 +198,7 @@ impl Host {
         let device = saved.unwrap_or_else(|| Device {
             name: computer_name(),
             kind: if has_battery() { "laptop" } else { "desktop" }.into(),
-            synced: false,
+            synced: false, changed_at: 0,
         });
         // Earlier versions kept a shared host key in connection.json and a device secret in
         // host.key. Neither is used now: drop them, keeping only the address.
@@ -149,21 +209,18 @@ impl Host {
             let path = file.as_ref()?.with_file_name("connection.json");
             let raw = fs::read_to_string(&path).ok()?;
             let mut saved = serde_json::from_str::<Connection>(&raw).ok()?;
-            let origin = normalize(&saved.origin).ok()?;
+            let origin = dashboard::normalize(&saved.origin).ok()?;
             if raw.contains("\"key\"") || origin != saved.origin {
                 saved.origin = origin;
                 let _ = fs::write(&path, serde_json::to_string_pretty(&saved).unwrap_or_default());
             }
             Some(saved)
         });
-        let connection = connection.or_else(|| {
-            let origin = normalize(option_env!("REMOTE_DEFAULT_DASHBOARD")?).ok()?;
-            Some(Connection { origin })
-        });
         // The lock is read before any bridge exists, so a locked computer never connects, even briefly.
         let dir = file.as_ref().and_then(|f| f.parent()).map(Path::to_path_buf);
         let locked = settings::load_lock(settings::lock_path(dir.as_deref()).as_deref());
         power::set_dir(dir.as_deref());
+        virtual_display::set_dir(dir.as_deref());
         terminal::set_dir(dir.as_deref());
         transfer::init(dir.as_deref());
         let (saved, problem) = Settings::load(Settings::path(dir.as_deref()).as_deref());
@@ -190,12 +247,8 @@ impl Host {
         self.file.as_ref().and_then(|f| f.parent())
     }
 
-    /// A dashboard link is up or a stream runs: the window may be under a viewer's control.
-    fn streaming(&self) -> bool {
-        self.current().is_some_and(|bridge| {
-            let state = bridge.state();
-            state.running || state.connected
-        })
+    fn require_disconnected(&self) -> Result<(), String> {
+        check_local_edit(self.current().map(|bridge| bridge.state()))
     }
 
     fn policy(&self) -> Policy {
@@ -278,7 +331,7 @@ impl Host {
             locked: settings::locked(),
             held,
             startup_minimized: startup == Some(true),
-            settings: *self.settings.lock().unwrap(),
+            settings: self.settings.lock().unwrap().clone(),
             settings_problem: self.settings_problem.lock().unwrap().clone(),
             power_settings: power::local_settings(self.dir()),
             terminal: terminal::local_settings(self.dir()),
@@ -300,8 +353,8 @@ impl Host {
 }
 
 fn valid_name(name: &str) -> bool {
-    let n = name.trim().chars().count();
-    n > 0 && n <= NAME_LIMIT
+    let n = name.trim().encode_utf16().count();
+    n > 0 && n <= NAME_LIMIT && !name.chars().any(char::is_control)
 }
 
 /// The computer's name as the user typed it in Windows, not the upper-case NetBIOS form.
@@ -401,12 +454,7 @@ fn forget_pairing(host: State<Host>) -> Result<Status, String> {
 fn set_startup(host: State<Host>, enabled: bool, minimized: Option<bool>) -> Result<Status, String> {
     let now = platform::startup_mode();
     let minimized = minimized.unwrap_or(now == Some(true));
-    // Starting with Windows, or starting hidden, would let Remote come up unseen after a reboot: a viewer
-    // driving this window must not choose that. Turning startup off or showing the window stays allowed.
-    let wider = enabled && (now.is_none() || (minimized && now == Some(false)));
-    if wider && host.streaming() {
-        return Err("Disconnect from the dashboard before turning this on. You can still turn it off now.".into());
-    }
+    host.require_disconnected()?;
     platform::set_startup(enabled, minimized)?;
     Ok(host.status())
 }
@@ -439,13 +487,21 @@ fn unlock(host: State<Host>) -> Result<Status, String> {
 
 /// Saves all of this computer's choices at once. New limits apply to the next stream and health report.
 #[tauri::command]
-fn save_settings(host: State<Host>, settings: Settings) -> Result<Status, String> {
-    if host.streaming() && widens(&host.settings.lock().unwrap(), &settings) {
-        return Err("Disconnect from the dashboard before allowing more. You can still turn things off now.".into());
+fn save_settings(app: AppHandle, host: State<Host>, settings: Settings) -> Result<Status, String> {
+    host.require_disconnected()?;
+    let old = shortcut(host.settings.lock().unwrap().lock_shortcut.as_deref()).unwrap_or(None);
+    let next = shortcut(settings.lock_shortcut.as_deref())?;
+    let keys = app.global_shortcut();
+    if let Some(key) = next.filter(|k| !keys.is_registered(*k)) {
+        keys.register(key).map_err(|e| format!("Shortcut unavailable: {e}"))?;
     }
-    settings.save(Settings::path(host.dir()).as_deref())?;
+    if let Err(error) = settings.save(Settings::path(host.dir()).as_deref()) {
+        if let Some(key) = next.filter(|_| next != old) { let _ = keys.unregister(key); }
+        return Err(error);
+    }
+    if let Some(key) = old.filter(|_| next != old) { let _ = keys.unregister(key); }
     // A new channel voids what the last check offered: an offer belongs to the channel it was made for (review A-2).
-    if std::mem::replace(&mut *host.settings.lock().unwrap(), settings).update_channel != settings.update_channel {
+    if std::mem::replace(&mut *host.settings.lock().unwrap(), settings.clone()).update_channel != settings.update_channel {
         host.verified.lock().unwrap().withdraw();
     }
     wake::set_opt_in(settings.wake_others);
@@ -456,44 +512,56 @@ fn save_settings(host: State<Host>, settings: Settings) -> Result<Status, String
     Ok(host.status())
 }
 
-/// Whether `next` allows anything `now` doesn't. A viewer driving this computer's mouse could otherwise
-/// widen its own limits from this window, so widening waits until no dashboard link is up.
-fn widens(now: &Settings, next: &Settings) -> bool {
-    let (a, b) = (&now.allow, &next.allow);
-    let more = |was: bool, will: bool| will && !was;
-    more(now.auto_engine, next.auto_engine)
-        || more(now.share_health, next.share_health)
-        // Fewer notifications means the person here learns less about who connects.
-        || (now.notify_viewers && !next.notify_viewers)
-        || more(a.input, b.input)
-        || more(a.elevated, b.elevated)
-        || more(a.displays, b.displays)
-        || more(a.clipboard, b.clipboard)
-        || more(a.files, b.files)
-        || more(a.audio, b.audio)
-        || more(now.wake_others, next.wake_others)
-        // Less tested releases are a wider choice too.
-        || next.update_channel > now.update_channel
-}
-
 /// Grants one action from the local window after the dashboard session has closed.
 #[tauri::command]
 fn set_power_permission(host: State<Host>, action: String, enabled: bool) -> Result<Status, String> {
     let action = power::Action::parse(&action).ok_or("Unknown power action.")?;
-    if enabled && host.streaming() {
-        return Err("Disconnect from the dashboard before allowing a remote power action.".into());
-    }
+    host.require_disconnected()?;
     power::save_permission(host.dir(), action, enabled)?;
     Ok(host.status())
+}
+
+/// The virtual display's state and this computer's choices for it.
+#[tauri::command]
+fn virtual_display_status() -> virtual_display::Status {
+    virtual_display::status()
+}
+
+/// Turns the virtual display on at a mode from the list, or off. Never installs.
+#[tauri::command]
+async fn set_virtual_display(host: State<'_, Host>, on: bool, mode: Option<String>) -> Result<virtual_display::Status, String> {
+    host.require_disconnected()?;
+    tauri::async_runtime::spawn_blocking(move || virtual_display::set_local(on, mode.as_deref()))
+        .await
+        .map_err(|e| e.to_string())??;
+    Ok(virtual_display::status())
+}
+
+/// Lets the dashboard's owner switch the virtual display during a session, or stops that. Allowing it waits
+/// until no dashboard link is up.
+#[tauri::command]
+fn set_virtual_display_dashboard(host: State<Host>, enabled: bool) -> Result<virtual_display::Status, String> {
+    host.require_disconnected()?;
+    let mut choices = virtual_display::choices(host.dir());
+    choices.dashboard = enabled;
+    virtual_display::save(host.dir(), choices)?;
+    Ok(virtual_display::status())
+}
+
+#[tauri::command]
+fn open_driver_releases() -> Result<(), String> {
+    #[cfg(windows)]
+    std::process::Command::new("explorer")
+        .arg("https://github.com/VirtualDrivers/Virtual-Display-Driver/releases")
+        .spawn().map_err(|e| format!("Couldn't open the browser: {e}"))?;
+    Ok(())
 }
 
 /// Lets the dashboard's owner open a terminal here, or stops that. Allowing it waits until no dashboard link is
 /// up; turning it off ends any open terminal at once.
 #[tauri::command]
 fn set_terminal_permission(host: State<Host>, enabled: bool) -> Result<Status, String> {
-    if enabled && host.streaming() {
-        return Err("Disconnect from the dashboard before allowing more. You can still turn things off now.".into());
-    }
+    host.require_disconnected()?;
     if !enabled {
         terminal::end_local(terminal::Reason::Disabled);
     }
@@ -521,14 +589,7 @@ fn transfer_status() -> transfer::Status {
 /// The person at this computer turns clipboard and file transfer on or off. The dashboard cannot reach this.
 #[tauri::command]
 fn set_transfer_policy(host: State<Host>, policy: transfer::Policy) -> Result<transfer::Status, String> {
-    let now = transfer::policy();
-    let wider = (policy.clipboard_in && !now.clipboard_in)
-        || (policy.clipboard_out && !now.clipboard_out)
-        || (policy.files_in && !now.files_in)
-        || (policy.files_out && !now.files_out);
-    if wider && host.streaming() {
-        return Err("Disconnect from the dashboard before allowing more. You can still turn things off now.".into());
-    }
+    host.require_disconnected()?;
     transfer::set_policy(policy)
 }
 
@@ -548,21 +609,6 @@ async fn send_file(window: tauri::WebviewWindow) -> Result<transfer::Status, Str
     let owner = { let _ = &window; 0 };
     transfer::pick_and_send(owner).await?;
     Ok(transfer::status())
-}
-
-/// Quit from the window: the same as Quit Remote in the tray menu.
-#[tauri::command]
-fn quit_app(app: AppHandle) {
-    quit(&app);
-}
-
-/// Ends any stream, then exits. The engine also stops when its input closes with this process.
-pub fn quit(app: &AppHandle) {
-    QUITTING.store(true, Ordering::SeqCst);
-    if let Some(b) = app.try_state::<Host>().and_then(|h| h.current()) {
-        let _ = b.enable(false);
-    }
-    app.exit(0);
 }
 
 pub fn tray_disconnect(app: &AppHandle) {
@@ -622,7 +668,7 @@ async fn pair(host: State<'_, Host>) -> Result<Status, String> {
     if settings::locked() {
         return Err("The emergency lock is on. Unlock it before pairing.".into());
     }
-    let bridge = host.bridge.lock().unwrap().clone().ok_or("Copy setup from the dashboard first.")?;
+    let bridge = host.bridge.lock().unwrap().clone().ok_or("Choose a dashboard first.")?;
     let device = host.device.lock().unwrap().clone();
     bridge.pair(&device.name, &device.kind).await?;
     Ok(host.status())
@@ -630,6 +676,7 @@ async fn pair(host: State<'_, Host>) -> Result<Status, String> {
 
 #[tauri::command]
 fn edit_device(host: State<Host>, name: String, kind: String) -> Result<Status, String> {
+    host.require_disconnected()?;
     let name = name.trim().to_string();
     if !valid_name(&name) {
         return Err(format!("Enter a name of 1 to {NAME_LIMIT} characters."));
@@ -637,28 +684,69 @@ fn edit_device(host: State<Host>, name: String, kind: String) -> Result<Status, 
     if !DEVICE_TYPES.contains(&kind.as_str()) {
         return Err("Choose one of the listed icons.".into());
     }
-    let device = Device { name, kind, synced: false };
-    if let Some(file) = &host.file {
-        let json = serde_json::to_string_pretty(&device).map_err(|e| e.to_string())?;
-        if let Some(dir) = file.parent() {
-            fs::create_dir_all(dir).map_err(|e| format!("Couldn't save the device: {e}"))?;
-        }
-        fs::write(file, json).map_err(|e| format!("Couldn't save the device: {e}"))?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+    {
+        let mut current = host.device.lock().unwrap();
+        let device = Device { name, kind, synced: false, changed_at: now.max(current.changed_at + 1) };
+        persist_device(&host, &device)?;
+        *current = device;
     }
-    *host.device.lock().unwrap() = device;
+    if let Some(bridge) = host.current() { bridge.refresh(); }
     Ok(host.status())
 }
 
-/// The UI confirms the remote-setup: string and passes its decoded origin.
+fn persist_device(host: &Host, device: &Device) -> Result<(), String> {
+    if let Some(file) = &host.file {
+        let dir = file.parent().ok_or("Cannot locate device settings.")?;
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let temp = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
+        serde_json::to_writer_pretty(&temp, device).map_err(|e| e.to_string())?;
+        temp.persist(file).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn accepted_identity(current: &Device, data: &serde_json::Value) -> Option<Device> {
+    let name = data["name"].as_str()?.trim();
+    let kind = data["type"].as_str()?;
+    let changed_at = data["changedAt"].as_u64()?;
+    if !valid_name(name) || !DEVICE_TYPES.contains(&kind) || changed_at < current.changed_at || changed_at > 9_007_199_254_740_991 {
+        return None;
+    }
+    Some(Device { name: name.into(), kind: kind.into(), synced: true, changed_at })
+}
+
+fn sync_identity(data: &serde_json::Value) {
+    let Some(host) = APP.get().and_then(|app| app.try_state::<Host>()) else { return };
+    let mut current = host.device.lock().unwrap();
+    if let Some(next) = accepted_identity(&current, data) {
+        if persist_device(&host, &next).is_ok() { *current = next; }
+    }
+}
+
+/// Dashboards on the local network that answer discovery (dashboard.rs). The window lists them to pick from.
+#[tauri::command]
+async fn discover_dashboards() -> Result<Vec<String>, String> {
+    if fixed_origin().is_some() {
+        return Ok(vec![]);
+    }
+    tauri::async_runtime::spawn_blocking(dashboard::discover).await.map_err(|e| e.to_string())
+}
+
+/// The origin an address or long code typed under "Use a different dashboard" stands for, to confirm before saving.
+#[tauri::command]
+fn check_dashboard(address: String) -> Result<String, String> {
+    dashboard::parse_input(&address)
+}
+
+/// The dashboard to pair with, once the owner has confirmed its address: one picked from discovery, typed, or a
+/// long code (`remote-setup:` and the address) under "Use a different dashboard".
 #[tauri::command]
 fn set_dashboard(host: State<Host>, address: String) -> Result<Status, String> {
     if fixed_origin().is_some() {
-        return Err("REMOTE_ORIGIN sets the dashboard for this session.".into());
+        return Err("This app is set up for one dashboard and can't change it.".into());
     }
-    let origin = normalize(&address)?;
-    if reqwest::Url::parse(&address).ok().is_none_or(|u| u.origin().ascii_serialization() != address) {
-        return Err("Copy a valid setup string from the dashboard.".into());
-    }
+    let origin = dashboard::parse_input(&address)?;
     {
         let mut bridge = host.bridge.lock().unwrap();
         if bridge.as_ref().is_some_and(|b| b.state().paired) {
@@ -669,6 +757,18 @@ fn set_dashboard(host: State<Host>, address: String) -> Result<Status, String> {
         *bridge = Some(Arc::new(next));
     }
     Ok(host.status())
+}
+
+/// Pair on device: opens the dashboard's confirmation page for the code shown, in the default browser. A dashboard
+/// tab that is already open may be reused. The request id never reaches the window.
+#[tauri::command]
+fn open_pair_page(host: State<Host>) -> Result<(), String> {
+    let url = host.current().ok_or("Choose a dashboard first.")?.pair_page()?;
+    #[cfg(windows)]
+    std::process::Command::new("explorer").arg(url.as_str()).spawn().map_err(|e| format!("Couldn't open the browser: {e}"))?;
+    #[cfg(not(windows))]
+    let _ = url;
+    Ok(())
 }
 
 // ---------- updates ----------
@@ -683,7 +783,7 @@ fn set_dashboard(host: State<Host>, address: String) -> Result<Status, String> {
 const UPDATE_REPO: &str = "useremote/remote";
 
 /// The release key sets embedded at build time (build-host.mjs passes them through the environment). The stable set
-/// verifies stable releases only and the pre-release set beta and experimental ones only (updates::Trust).
+/// verifies stable releases only and the pre-release set Dev releases only (updates::Trust).
 fn release_trust() -> updates::Trust<'static> {
     updates::Trust {
         stable: updates::Trust::pins(option_env!("REMOTE_RELEASE_PUBLIC_KEY"), option_env!("REMOTE_RELEASE_MLDSA65_PUBLIC_KEY")),
@@ -747,7 +847,7 @@ struct ReleaseCheck {
     current: String,
     /// The channel followed: the person's choice.
     channel: channel::Channel,
-    /// What this build was made as: stable, beta, experimental or development.
+    /// What this build was made as: stable, dev or development.
     build_channel: &'static str,
     releases: Vec<Release>,
     installable: bool,
@@ -760,7 +860,7 @@ struct ReleaseCheck {
 
 type Version = (u64, u64, u64, String);
 
-/// Finds 1.2.3 (or 1.2.3-beta.1) anywhere in a tag, so v1.2.3 and remote-1.2.3 both work.
+/// Finds 1.2.3 (or 1.2.3-dev.1) anywhere in a tag, so v1.2.3 and remote-1.2.3 both work.
 fn parse_version(tag: &str) -> Option<Version> {
     let bytes = tag.as_bytes();
     for start in 0..bytes.len() {
@@ -794,7 +894,7 @@ fn release_version(tag: &str) -> Option<(Version, channel::Channel)> {
     Some((v, c))
 }
 
-/// Semantic version order: beta.10 is newer than beta.9, and a pre-release sorts before the release it leads up to.
+/// Semantic version order: dev.10 is newer than dev.9, and a pre-release sorts before the release it leads up to.
 fn compare_versions(a: &Version, b: &Version) -> std::cmp::Ordering {
     use std::cmp::Ordering::*;
     (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)).then_with(|| match (a.3.is_empty(), b.3.is_empty()) {
@@ -1123,7 +1223,7 @@ fn launch_notice(terminal: bool, power: &[power::Action]) -> Option<(String, Str
     if !body.is_empty() {
         body.push(' ');
     }
-    body.push_str("If you didn't turn this on, open Remote and turn it off in This computer.");
+    body.push_str("To turn it off, disconnect in Remote and open Settings.");
     Some((title.into(), body))
 }
 
@@ -1187,7 +1287,14 @@ fn watch(app: AppHandle) {
     });
 }
 
+fn obsolete_install_request(mut args: impl Iterator<Item = std::ffi::OsString>) -> bool {
+    args.any(|arg| arg == "--install-virtual-display")
+}
+
 fn main() {
+    if obsolete_install_request(std::env::args_os().skip(1)) {
+        std::process::exit(2);
+    }
     let minimized = std::env::args().any(|a| a == MINIMIZED_ARG);
     if !tray::claim_instance(minimized) {
         return;
@@ -1195,6 +1302,15 @@ fn main() {
     platform::mark_started();
     std::thread::spawn(updates::clean_stale);
     tauri::Builder::default()
+        .plugin(tauri::plugin::Builder::<tauri::Wry>::new("local-navigation")
+            .on_navigation(|_, url| {
+                matches!((url.scheme(), url.host_str()),
+                    ("tauri", Some("localhost")) | ("http" | "https", Some("tauri.localhost")))
+                    && matches!(url.path(), "/" | "/index.html")
+            }).build())
+        .plugin(tauri_plugin_global_shortcut::Builder::new().with_handler(|app, _, event| {
+            if event.state == ShortcutState::Pressed && !settings::locked() { tray_lock(app); }
+        }).build())
         .setup(move |app| {
             let _ = APP.set(app.handle().clone());
             let dir = app.path().app_config_dir().ok();
@@ -1212,6 +1328,13 @@ fn main() {
             }
             let file = dir.map(|d| d.join("device.json"));
             app.manage(Host::load(file));
+            let host = app.state::<Host>();
+            let saved = host.settings.lock().unwrap().lock_shortcut.clone();
+            if let Err(error) = shortcut(saved.as_deref()).and_then(|key| {
+                key.map_or(Ok(()), |k| app.global_shortcut().register(k).map_err(|e| e.to_string()))
+            }) {
+                *host.settings_problem.lock().unwrap() = Some(format!("Lock shortcut unavailable: {error}"));
+            }
             // Without a tray icon there is nowhere to come back from, so the window always shows then.
             let tray = tray::build(app.handle()).ok();
             let has_tray = tray.is_some();
@@ -1219,6 +1342,9 @@ fn main() {
                 app.manage(tray);
             }
             if let Some(window) = app.get_webview_window("main") {
+                configure_webview(&window)?;
+                let build = channel::build().map_or("Development", channel::Channel::label);
+                window.set_title(&format!("Remote ({build})"))?;
                 if !(minimized && has_tray) {
                     let _ = window.show();
                 }
@@ -1227,6 +1353,10 @@ fn main() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            if window.label() == "settings" {
+                if matches!(event, tauri::WindowEvent::Destroyed) { SETTINGS_OPEN.store(false, Ordering::SeqCst); }
+                return;
+            }
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 let app = window.app_handle();
                 let keep = app.try_state::<Host>().is_some_and(|h| h.settings.lock().unwrap().keep_in_tray);
@@ -1235,14 +1365,15 @@ fn main() {
                     let _ = window.hide();
                     static TOLD: AtomicBool = AtomicBool::new(false);
                     if !TOLD.swap(true, Ordering::SeqCst) {
-                        tray::notify(app, "Remote is still running".into(), "It stays in the notification area. Select Quit Remote there to exit.".into());
+                        tray::notify(app, "Remote is still running".into(), "Open Remote from the notification area.".into());
                     }
                 }
             }
         })
-        .invoke_handler(tauri::generate_handler![status, start, stop, pair, edit_device, set_dashboard,
+        .invoke_handler(tauri::generate_handler![status, start, stop, pair, edit_device, set_dashboard, check_dashboard, discover_dashboards, open_pair_page,
             unpair, forget_pairing, set_startup, export_diagnostics, check_update, install_update, open_release,
-            disconnect, reconnect, lock, unlock, save_settings, set_power_permission, set_terminal_permission, end_terminal, quit_app,
+            disconnect, reconnect, lock, unlock, save_settings, set_power_permission, set_terminal_permission, end_terminal, open_settings,
+            virtual_display_status, set_virtual_display, set_virtual_display_dashboard, open_driver_releases,
             transfer_status, set_transfer_policy, cancel_transfer, send_file])
         .run(tauri::generate_context!())
         .expect("Remote could not start");
@@ -1279,7 +1410,7 @@ mod tests {
         link.viewer = Some("private-viewer".into());
         link.problem = Some("private-problem".into());
         let status = Status {
-            device: Device { name: "private-device".into(), kind: "desktop".into(), synced: false },
+            device: Device { name: "private-device".into(), kind: "desktop".into(), synced: false, changed_at: 0 },
             system_name: "private-name".into(), stats: platform::Stats::default(), app_uptime: 0,
             startup: false, engine_version: None, link,
             dashboard: Some("https://private-host".into()), dashboard_fixed: false,
@@ -1330,7 +1461,7 @@ mod tests {
     fn reads_versions_from_tags() {
         assert_eq!(parse_version("v1.2.3"), Some((1, 2, 3, String::new())));
         assert_eq!(parse_version("remote-10.0.42"), Some((10, 0, 42, String::new())));
-        assert_eq!(parse_version("v2.0.0-beta.1"), Some((2, 0, 0, "beta.1".into())));
+        assert_eq!(parse_version("v2.0.0-dev.1"), Some((2, 0, 0, "dev.1".into())));
         assert_eq!(parse_version("latest"), None);
         assert_eq!(parse_version("v1.2"), None);
     }
@@ -1341,9 +1472,8 @@ mod tests {
         assert!(compare_versions(&v("0.10.0"), &v("0.9.9")).is_gt());
         assert!(compare_versions(&v("1.0.0"), &v("1.0.0-rc.1")).is_gt());
         assert!(compare_versions(&v("1.0.0"), &v("1.0.0")).is_eq());
-        assert!(compare_versions(&v("1.0.0-beta.10"), &v("1.0.0-beta.9")).is_gt(), "numeric parts compare as numbers");
-        assert!(compare_versions(&v("1.0.0-experimental.1"), &v("1.0.0-beta.9")).is_gt());
-        assert!(compare_versions(&v("1.0.1-beta.1"), &v("1.0.0")).is_gt());
+        assert!(compare_versions(&v("1.0.0-dev.10"), &v("1.0.0-dev.9")).is_gt(), "numeric parts compare as numbers");
+        assert!(compare_versions(&v("1.0.1-dev.1"), &v("1.0.0")).is_gt());
     }
 
     #[test]
@@ -1353,7 +1483,7 @@ mod tests {
             release("v0.3.0", false, false),
             release("v0.2.0", false, false),
             release("v0.4.0", true, false),
-            release("v0.5.0-beta.1", false, true),
+            release("v0.5.0-dev.1", false, true),
             release("nightly", false, false),
         ];
         let found = newer_releases("0.1.0", list, Channel::Stable);
@@ -1364,14 +1494,13 @@ mod tests {
     fn channel_list() -> Vec<GitHubRelease> {
         vec![
             release("v1.0.0", false, false),
-            release("v1.1.0-beta.2", false, true),
-            release("v1.1.0-beta.10", false, true),
-            release("v1.1.0-experimental.3", false, true),
-            release("v1.2.0-experimental.1", false, true),
+            release("v1.1.0-dev.2", false, true),
+            release("v1.1.0-dev.10", false, true),
+            release("v1.2.0-experimental.1", false, true), // Retired channel.
             release("v1.0.1", false, false),
-            // Never offered: a beta published as a full release, a stable one marked as a pre-release, a tag that
+            // Never offered: a dev published as a full release, a stable one marked as a pre-release, a tag that
             // isn't exactly its version, and a suffix of no channel.
-            release("v1.3.0-beta.1", false, false),
+            release("v1.3.0-dev.1", false, false),
             release("v1.3.0", false, true),
             release("remote-1.3.1", false, false),
             release("v1.3.2-rc.1", false, true),
@@ -1382,28 +1511,26 @@ mod tests {
     fn each_channel_takes_its_own_and_more_stable_releases() {
         let versions = |selected| newer_releases("1.0.0", channel_list(), selected).into_iter().map(|r| r.version).collect::<Vec<_>>();
         assert_eq!(versions(Channel::Stable), ["1.0.1"]);
-        assert_eq!(versions(Channel::Beta), ["1.1.0-beta.10", "1.1.0-beta.2", "1.0.1"]);
-        assert_eq!(versions(Channel::Experimental), ["1.2.0-experimental.1", "1.1.0-experimental.3", "1.1.0-beta.10", "1.1.0-beta.2", "1.0.1"]);
-        // The newest version wins across channels: a stable release newer than the beta replaces it.
-        assert_eq!(newer_releases("1.1.0-beta.10", vec![release("v1.1.0", false, false)], Channel::Beta)[0].version, "1.1.0");
+        assert_eq!(versions(Channel::Dev), ["1.1.0-dev.10", "1.1.0-dev.2", "1.0.1"]);
+        // The newest version wins across channels: a stable release newer than the dev replaces it.
+        assert_eq!(newer_releases("1.1.0-dev.10", vec![release("v1.1.0", false, false)], Channel::Dev)[0].version, "1.1.0");
     }
 
     #[test]
     fn switching_to_a_more_stable_channel_never_downgrades_silently() {
         let v = |s: &str| parse_version(s).unwrap();
-        let verified = vec![(v("1.0.0"), Channel::Stable, 1), (v("1.0.1"), Channel::Stable, datadir::DATA_SCHEMA), (v("1.1.0-beta.3"), Channel::Beta, 1)];
-        let beta = v("1.1.0-beta.3");
-        // On the beta build, now following stable: nothing is offered as an update. The newest stable is only an explicit choice.
-        assert_eq!(plan(&beta, Channel::Stable, &verified), Offer::Downgrade(1));
-        // Still following beta (or experimental): up to date, nothing older is named.
-        assert_eq!(plan(&beta, Channel::Beta, &verified), Offer::Nothing);
-        assert_eq!(plan(&beta, Channel::Experimental, &verified), Offer::Nothing);
+        let verified = vec![(v("1.0.0"), Channel::Stable, 1), (v("1.0.1"), Channel::Stable, datadir::DATA_SCHEMA), (v("1.1.0-dev.3"), Channel::Dev, 1)];
+        let dev = v("1.1.0-dev.3");
+        // On the dev build, now following stable: nothing is offered as an update. The newest stable is only an explicit choice.
+        assert_eq!(plan(&dev, Channel::Stable, &verified), Offer::Downgrade(1));
+        // Still following Dev: up to date, nothing older is named.
+        assert_eq!(plan(&dev, Channel::Dev, &verified), Offer::Nothing);
         // A stable release that can't read this computer's data is not offered at all.
         let old_data = vec![(v("1.0.1"), Channel::Stable, 0)];
-        assert_eq!(plan(&beta, Channel::Stable, &old_data), Offer::DowngradeBlocked(0));
+        assert_eq!(plan(&dev, Channel::Stable, &old_data), Offer::DowngradeBlocked(0));
         // Once stable has a newer version, it is an ordinary update.
         let newer = vec![(v("1.0.1"), Channel::Stable, 1), (v("1.1.0"), Channel::Stable, 1)];
-        assert_eq!(plan(&beta, Channel::Stable, &newer), Offer::Update(vec![1]));
+        assert_eq!(plan(&dev, Channel::Stable, &newer), Offer::Update(vec![1]));
         // A stable build following stable never sees older releases.
         assert_eq!(plan(&v("1.0.1"), Channel::Stable, &verified), Offer::Nothing);
     }
@@ -1412,24 +1539,23 @@ mod tests {
     fn installs_rerun_the_full_eligibility_rule() {
         let v = |s: &str| parse_version(s).unwrap();
         let schema = datadir::DATA_SCHEMA;
-        let beta = v("1.1.0-beta.3");
+        let dev = v("1.1.0-dev.3");
         // A newer release from a followed channel.
-        assert!(eligible(&beta, Channel::Beta, &v("1.1.0-beta.4"), Channel::Beta, 1, false, false).is_ok());
-        assert!(eligible(&beta, Channel::Stable, &v("1.1.0"), Channel::Stable, 1, false, false).is_ok());
+        assert!(eligible(&dev, Channel::Dev, &v("1.1.0-dev.4"), Channel::Dev, 1, false, false).is_ok());
+        assert!(eligible(&dev, Channel::Stable, &v("1.1.0"), Channel::Stable, 1, false, false).is_ok());
         // Not from a channel that is no longer followed.
-        assert!(eligible(&beta, Channel::Stable, &v("1.1.0-beta.4"), Channel::Beta, 1, false, false).is_err());
+        assert!(eligible(&dev, Channel::Stable, &v("1.1.0-dev.4"), Channel::Dev, 1, false, false).is_err());
         // Not the running version.
-        assert!(eligible(&beta, Channel::Beta, &beta, Channel::Beta, schema, true, true).is_err());
+        assert!(eligible(&dev, Channel::Dev, &dev, Channel::Dev, schema, true, true).is_err());
         // An older release: only when asked for, offered by the check, readable, and after leaving this build's channel.
         let old = v("1.0.1");
-        assert!(eligible(&beta, Channel::Stable, &old, Channel::Stable, schema, true, true).is_ok());
-        assert!(eligible(&beta, Channel::Stable, &old, Channel::Stable, schema, false, true).is_err(), "not asked for");
-        assert!(eligible(&beta, Channel::Stable, &old, Channel::Stable, schema, true, false).is_err(), "not the offered downgrade");
-        assert!(eligible(&beta, Channel::Stable, &old, Channel::Stable, schema - 1, true, true).is_err(), "can't read the data");
-        // Back on beta (the selection changed after the offer): the installed channel is followed again, so no downgrade.
-        let err = eligible(&beta, Channel::Beta, &old, Channel::Stable, schema, true, true).unwrap_err();
+        assert!(eligible(&dev, Channel::Stable, &old, Channel::Stable, schema, true, true).is_ok());
+        assert!(eligible(&dev, Channel::Stable, &old, Channel::Stable, schema, false, true).is_err(), "not asked for");
+        assert!(eligible(&dev, Channel::Stable, &old, Channel::Stable, schema, true, false).is_err(), "not the offered downgrade");
+        assert!(eligible(&dev, Channel::Stable, &old, Channel::Stable, schema - 1, true, true).is_err(), "can't read the data");
+        // Back on dev (the selection changed after the offer): the installed channel is followed again, so no downgrade.
+        let err = eligible(&dev, Channel::Dev, &old, Channel::Stable, schema, true, true).unwrap_err();
         assert!(err.contains("more stable channel"), "{err}");
-        assert!(eligible(&beta, Channel::Experimental, &old, Channel::Stable, schema, true, true).is_err());
     }
 
     #[test]
@@ -1442,18 +1568,51 @@ mod tests {
 
     #[test]
     fn tags_are_canonical_versions() {
-        assert!(release_version("v1.2.3").is_some() && release_version("v1.2.3-beta.4").is_some());
-        for bad in ["v01.2.3", "v1.02.3", "v1.2.3-beta.01", "v1000000000.0.0", "v1.2.3-"] {
+        assert!(release_version("v1.2.3").is_some() && release_version("v1.2.3-dev.4").is_some());
+        for bad in ["v01.2.3", "v1.02.3", "v1.2.3-dev.01", "v1000000000.0.0", "v1.2.3-"] {
             assert!(release_version(bad).is_none(), "{bad}");
         }
     }
 
     #[test]
-    fn moving_to_a_less_stable_channel_counts_as_widening() {
-        let stable = Settings { update_channel: Channel::Stable, ..Settings::default() };
-        let experimental = Settings { update_channel: Channel::Experimental, ..Settings::default() };
-        assert!(widens(&stable, &experimental));
-        assert!(!widens(&experimental, &stable));
+    fn driver_install_requests_are_refused_and_the_package_is_absent() {
+        assert!(obsolete_install_request(["--install-virtual-display".into(), "folder".into()].into_iter()));
+        assert!(!obsolete_install_request([MINIMIZED_ARG.into()].into_iter()));
+        let config: serde_json::Value = serde_json::from_str(include_str!("../tauri.installer.conf.json")).unwrap();
+        for path in config["bundle"]["resources"].as_object().unwrap().keys() {
+            assert!(!path.contains("virtual-display-driver"));
+        }
+    }
+
+    #[test]
+    fn local_identity_edits_require_a_disconnected_host() {
+        let mut link = bridge::LinkState::default();
+        assert!(check_local_edit(Some(link.clone())).is_ok());
+        link.connected = true;
+        assert!(check_local_edit(Some(link.clone())).is_err());
+        link.connected = false;
+        link.running = true;
+        assert!(check_local_edit(Some(link)).is_err());
+    }
+
+    #[test]
+    fn identity_ignores_old_or_invalid_edits() {
+        let current = Device { name: "Local".into(), kind: "vm".into(), synced: false, changed_at: 2 };
+        let mut data = serde_json::json!({"name":"Desk","type":"desktop","changedAt":1});
+        assert!(accepted_identity(&current, &data).is_none());
+        data["changedAt"] = 3.into();
+        let next = accepted_identity(&current, &data).unwrap();
+        assert!(next.synced && next.name == "Desk" && next.kind == "desktop");
+        data["type"] = "invalid".into();
+        assert!(accepted_identity(&current, &data).is_none());
+    }
+
+    #[test]
+    fn lock_shortcuts_require_a_modifier() {
+        assert!(shortcut(None).unwrap().is_none());
+        assert!(shortcut(Some("Ctrl+Alt+Shift+L")).unwrap().is_some());
+        assert!(shortcut(Some("L")).is_err());
+        assert!(shortcut(Some("Ctrl+NoSuchKey")).is_err());
     }
 
     /// Reads a real repository's releases. `cargo test -- --ignored` with network access.

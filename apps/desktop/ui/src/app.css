@@ -19,8 +19,7 @@ body {
   cursor: default;
 }
 
-/* Release notes are text people may want to copy. */
-.selectable {
+input, textarea {
   user-select: text;
   cursor: auto;
 }

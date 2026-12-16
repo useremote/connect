@@ -3,9 +3,8 @@
 //! Nothing here runs a command the dashboard names. The dashboard can only ask for one of three fixed
 //! actions, and this computer decides:
 //!
-//! - **Opt-in.** Only actions listed in `power.json` beside `settings.json` are allowed. No file, an
-//!   unreadable or damaged file, or an unknown settings folder allows nothing. The file is read at each
-//!   request, so deleting it withdraws consent at once.
+//! - **Local choice.** A missing power.json defaults to on. Invalid data or an unknown folder denies access.
+//!   The file is checked against the permissions pinned at launch or explicitly saved in Settings.
 //! - **Emergency lock.** While the lock is on, every request is refused, and the lock is checked again just
 //!   before acting.
 //! - **Replay and expiry.** Each request carries a random id and an expiry. An id seen before, an expiry in
@@ -143,7 +142,7 @@ pub fn local_settings(dir: Option<&Path>) -> LocalSettings {
     }
 }
 
-/// The actions `power.json` allows. Anything but a readable file of the exact shape allows nothing.
+/// The actions `power.json` allows. A missing file uses the default.
 /// The app's own folder is pinned at launch: from then on the file can only narrow what it allowed then or
 /// what the window saved since, so an edit behind the window's back (by a viewer typing on this desktop,
 /// say) never adds an action.
@@ -158,8 +157,10 @@ pub fn opted_in(dir: Option<&Path>) -> Vec<Action> {
 
 fn read(dir: &Path) -> Vec<Action> {
     let path = dir.join("power.json");
-    let Ok(bytes) = fs::read(path) else {
-        return Vec::new();
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Action::ALL.to_vec(),
+        Err(_) => return Vec::new(),
     };
     let Ok(opt_in) = serde_json::from_slice::<OptIn>(&bytes) else {
         return Vec::new();
@@ -624,8 +625,8 @@ pub(crate) mod tests {
             "no settings folder allows nothing"
         );
         assert!(
-            opted_in(Some(dir.path())).is_empty(),
-            "no file allows nothing"
+            opted_in(Some(dir.path())) == Action::ALL,
+            "missing file enables all actions"
         );
         opt_in(dir.path(), "{not json");
         assert!(
@@ -650,15 +651,15 @@ pub(crate) mod tests {
         );
         fs::remove_file(dir.path().join("power.json")).unwrap();
         assert!(
-            opted_in(Some(dir.path())).is_empty(),
-            "deleting the file withdraws consent"
+            opted_in(Some(dir.path())) == Action::ALL,
+            "missing file uses defaults"
         );
     }
 
     #[test]
     fn offers_only_allowed_supported_actions_outside_the_lock() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(offered(Some(dir.path()), false, &RECORDER).is_empty());
+        assert_eq!(offered(Some(dir.path()), false, &RECORDER), ["restart", "shutdown"]);
         opt_in(dir.path(), r#"{"allow":["restart","sleep","shutdown"]}"#);
         assert_eq!(
             offered(Some(dir.path()), false, &RECORDER),
@@ -674,6 +675,7 @@ pub(crate) mod tests {
     #[test]
     fn changes_only_the_selected_local_permission() {
         let dir = tempfile::tempdir().unwrap();
+        opt_in(dir.path(), r#"{"allow":[]}"#);
         let dir = Some(dir.path());
         assert!(local_settings(dir).allowed.is_empty());
         assert!(save_permission(None, Action::Restart, true).is_err());

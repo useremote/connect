@@ -1,7 +1,7 @@
 //! Clipboard text and files between this computer and the person streaming it.
 //!
 //! Nothing here happens unless three things allow it at once: the dashboard's permission for the stream
-//! (clipboard or files), the switch the person at this computer turned on in this app (transfer.json, all off
+//! (clipboard or files), this computer's setting (transfer.json, all on
 //! by default and never set by the dashboard), and no emergency lock. Every message is checked again here.
 //!
 //! - Text only. Text the viewer sends replaces the clipboard and is kept out of clipboard history and cloud sync.
@@ -35,7 +35,7 @@ const FRAME_DOWN: u8 = 0x11;
 const ACK_EVERY: u64 = 256 * 1024;
 const RECENT: usize = 20;
 
-/// The local opt-in. Saved as transfer.json beside device.json. Anything missing or unreadable is off.
+/// The local opt-in. Saved as transfer.json beside device.json. Only a missing file enables all directions.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Policy {
@@ -107,7 +107,12 @@ fn shared() -> std::sync::MutexGuard<'static, Shared> {
 /// Loads the local switches from `dir`/transfer.json. Call once at startup.
 pub fn init(dir: Option<&Path>) {
     let file = dir.map(|d| d.join("transfer.json"));
-    let policy = file.as_ref().and_then(|f| fs::read_to_string(f).ok()).and_then(|s| serde_json::from_str::<Policy>(&s).ok()).unwrap_or_default();
+    let policy = match file.as_ref().map(fs::read) {
+        Some(Err(e)) if e.kind() == std::io::ErrorKind::NotFound =>
+            Policy { clipboard_in: true, clipboard_out: true, files_in: true, files_out: true },
+        Some(Ok(bytes)) => serde_json::from_slice(&bytes).unwrap_or_default(),
+        _ => Policy::default(),
+    };
     let mut s = shared();
     s.file = file;
     s.policy = policy;
@@ -1054,9 +1059,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn switches_are_off_until_turned_on_and_bad_files_read_as_off() {
+    async fn missing_defaults_on_and_bad_files_read_as_off() {
         let _serial = SERIAL.lock().await;
         let dir = tempfile::tempdir().unwrap();
+        init(Some(dir.path()));
+        assert_eq!(policy(), ON);
         fs::write(dir.path().join("transfer.json"), "{\"clipboardIn\": \"yes\"").unwrap();
         init(Some(dir.path()));
         assert_eq!(policy(), Policy::default());

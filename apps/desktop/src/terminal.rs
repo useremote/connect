@@ -2,10 +2,8 @@
 //!
 //! The dashboard asks; this computer decides, every time:
 //!
-//! - **Opt-in.** Only while `terminal.json` beside `settings.json` says `{"allow": true}`, which only the window
-//!   writes, off by default, and only turned on while no dashboard link is up. No file, an unreadable or damaged
-//!   file, or an unknown settings folder allows nothing. It is read at each request, each input and once a second,
-//!   so turning it off or deleting the file ends a terminal at once.
+//! - **Local choice.** A missing terminal.json defaults to on. Invalid data or an unknown folder denies access.
+//!   The file is checked against the permissions pinned at launch or explicitly saved in Settings.
 //! - **Emergency lock and Disconnect.** Both drop the dashboard link, which ends the terminal, and the lock is also
 //!   checked before opening and at each input.
 //! - **Replay and expiry.** Each open request carries a random id and a lifetime. An id seen before, a lifetime in
@@ -114,9 +112,10 @@ fn pin(dir: &Path) {
 }
 
 fn read(dir: &Path) -> bool {
-    fs::read(dir.join("terminal.json"))
-        .ok()
-        .is_some_and(|bytes| serde_json::from_slice::<OptIn>(&bytes).is_ok_and(|o| o.allow))
+    match fs::read(dir.join("terminal.json")) {
+        Ok(bytes) => serde_json::from_slice::<OptIn>(&bytes).is_ok_and(|o| o.allow),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
 }
 
 fn dir() -> Option<&'static Path> {
@@ -129,7 +128,7 @@ struct OptIn {
     allow: bool,
 }
 
-/// Whether `terminal.json` allows a terminal. Anything but a readable file of the exact shape allows nothing.
+/// Whether `terminal.json` allows a terminal. A missing file uses the default.
 /// The app's own folder is pinned at launch: from then on the file can only narrow what it allowed then or
 /// what the window saved since, so an edit behind the window's back (by a viewer typing on this desktop,
 /// say) never turns it on.
@@ -1117,6 +1116,7 @@ pub(crate) mod tests {
     #[test]
     fn a_pinned_folder_is_never_widened_from_disk() {
         let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("terminal.json"), r#"{"allow":false}"#).unwrap();
         pin(dir.path());
         fs::write(dir.path().join("terminal.json"), r#"{"allow":true}"#).unwrap();
         assert!(!opted_in(Some(dir.path())), "an edit behind the window's back allows nothing");
@@ -1127,10 +1127,10 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn opt_in_fails_closed_and_defaults_off() {
+    fn missing_defaults_on_but_invalid_fails_closed() {
         let dir = tempfile::tempdir().unwrap();
         assert!(!opted_in(None), "no settings folder allows nothing");
-        assert!(!opted_in(Some(dir.path())), "off by default");
+        assert!(opted_in(Some(dir.path())), "on by default");
         for body in ["{not json", r#"{"allow":"yes"}"#, r#"{"allow":true,"extra":1}"#, "true", r#"{"allow":1}"#] {
             fs::write(dir.path().join("terminal.json"), body).unwrap();
             assert!(!opted_in(Some(dir.path())), "{body}");
@@ -1143,7 +1143,7 @@ pub(crate) mod tests {
         assert!(save_permission(None, true).is_err());
         save_permission(Some(dir.path()), true).unwrap();
         fs::remove_file(dir.path().join("terminal.json")).unwrap();
-        assert!(!opted_in(Some(dir.path())), "deleting the file withdraws consent");
+        assert!(opted_in(Some(dir.path())), "missing file uses the pinned choice");
         assert!(!local_settings(None).editable);
     }
 
@@ -1242,7 +1242,8 @@ pub(crate) mod tests {
         let mut data = open(100);
         data["expiresAt"] = json!(now_ms() + OPEN_MS);
 
-        // Off by default: refused, nothing started, and only a well-formed id is echoed.
+        // An explicit opt-out refuses the request and only a well-formed id is echoed.
+        save_permission(Some(dir.path()), false).unwrap();
         t.on_text("terminal-open", &data, true);
         let refused = reply(&mut t);
         assert_eq!((refused["op"].as_str(), refused["reason"].as_str()), (Some("terminal-closed"), Some("refused")));
@@ -1399,7 +1400,7 @@ pub(crate) mod tests {
         // The lock and a withdrawn opt-in, found by the once-a-second check.
         (t.idle, t.lifetime) = (Duration::from_secs(30), Duration::from_secs(30));
         start(&mut t, 4);
-        fs::remove_file(dir.path().join("terminal.json")).unwrap();
+        save_permission(Some(dir.path()), false).unwrap();
         let msg = ended(tokio::time::timeout(Duration::from_secs(3), t.next()).await.unwrap());
         assert_eq!(msg["reason"], "disabled");
         fs::write(dir.path().join("terminal.json"), r#"{"allow":true}"#).unwrap();

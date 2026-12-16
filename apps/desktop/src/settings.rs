@@ -63,11 +63,12 @@ pub fn set_locked_for_test(on: bool) {
 }
 
 /// Saved as settings.json. Each field has a default, so settings from older versions still read.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
     /// Accept streams as soon as the dashboard confirms this computer after launch.
     pub auto_engine: bool,
+    pub lock_shortcut: Option<String>,
     /// Closing the window keeps Remote running in the notification area.
     pub keep_in_tray: bool,
     /// A Windows notification when someone starts or ends a stream.
@@ -86,17 +87,23 @@ pub struct Settings {
 
 fn lenient_channel<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Channel, D::Error> {
     let value = serde_json::Value::deserialize(d)?;
-    Ok(value.as_str().and_then(Channel::parse).unwrap_or_else(crate::channel::default_channel))
+    let channel = match value.as_str() {
+        Some("beta" | "experimental") => Some(Channel::Dev),
+        Some(channel) => Channel::parse(channel),
+        None => None,
+    };
+    Ok(channel.unwrap_or_else(crate::channel::default_channel))
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            auto_engine: false,
+            auto_engine: true,
+            lock_shortcut: None,
             keep_in_tray: true,
             notify_viewers: true,
             share_health: true,
-            wake_others: false,
+            wake_others: true,
             allow: Permissions::ALL,
             update_channel: crate::channel::default_channel(),
         }
@@ -107,6 +114,7 @@ impl Settings {
     /// What an unreadable settings file means: nothing starts by itself and a viewer may only watch.
     pub const RESTRICTED: Self = Self {
         auto_engine: false,
+        lock_shortcut: None,
         keep_in_tray: true,
         notify_viewers: true,
         share_health: false,
@@ -177,7 +185,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = Settings::path(Some(dir.path()));
         assert_eq!(Settings::load(path.as_deref()), (Settings::default(), None));
-        let mine = Settings { auto_engine: true, share_health: false, allow: Permissions { audio: false, ..Permissions::ALL }, ..Settings::default() };
+        assert!(Settings::default().wake_others && Settings::default().auto_engine);
+        let mine = Settings { auto_engine: false, wake_others: false, lock_shortcut: Some("Ctrl+Alt+Shift+L".into()), share_health: false, allow: Permissions { audio: false, ..Permissions::ALL }, ..Settings::default() };
         mine.save(path.as_deref()).unwrap();
         assert_eq!(Settings::load(path.as_deref()).0, mine);
         fs::write(path.as_ref().unwrap(), r#"{"autoEngine":true}"#).unwrap();
@@ -194,10 +203,16 @@ mod tests {
     fn the_update_channel_is_kept_and_unknown_values_fall_back() {
         let dir = tempfile::tempdir().unwrap();
         let path = Settings::path(Some(dir.path()));
-        let beta = Settings { update_channel: Channel::Beta, ..Settings::default() };
-        beta.save(path.as_deref()).unwrap();
-        assert!(fs::read_to_string(path.as_ref().unwrap()).unwrap().contains("\"updateChannel\": \"beta\""));
-        assert_eq!(Settings::load(path.as_deref()), (beta, None));
+        let dev = Settings { update_channel: Channel::Dev, ..Settings::default() };
+        dev.save(path.as_deref()).unwrap();
+        assert!(fs::read_to_string(path.as_ref().unwrap()).unwrap().contains("\"updateChannel\": \"dev\""));
+        assert_eq!(Settings::load(path.as_deref()), (dev, None));
+        for legacy in ["beta", "experimental"] {
+            fs::write(path.as_ref().unwrap(), serde_json::json!({"updateChannel": legacy}).to_string()).unwrap();
+            let (loaded, problem) = Settings::load(path.as_deref());
+            assert!(problem.is_none());
+            assert_eq!(loaded.update_channel, Channel::Dev);
+        }
         fs::write(path.as_ref().unwrap(), r#"{"autoEngine":true,"updateChannel":"nightly"}"#).unwrap();
         let (odd, problem) = Settings::load(path.as_deref());
         assert!(problem.is_none() && odd.auto_engine);

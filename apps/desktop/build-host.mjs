@@ -4,8 +4,8 @@
 // `npm run host -- --installer` builds a per-user NSIS installer instead, with the engine and
 // ENGINE_COMMIT.txt bundled: apps/desktop/target/release/bundle/nsis/Remote_<version>_x64-setup.exe.
 // There is one app, "Remote", whichever release channel it follows (src/channel.rs). `--channel-stamp <channel>` stamps
-// what the build is made as: stable, beta or experimental, or development (the default, which takes no published
-// updates). Beta and experimental builds also need `--prerelease <N>` and carry the version 1.2.3-beta.N. The release
+// what the build is made as: stable, dev or development (the default, which takes no published
+// updates). Dev builds also need `--prerelease <N>` and carry the version 1.2.3-dev.N. The release
 // workflow derives both from the branch (.github/workflows/release.yml). REMOTE_CHANNEL_STAMP and REMOTE_PRERELEASE
 // work too.
 import { execFileSync, spawnSync } from "node:child_process";
@@ -21,10 +21,10 @@ let channel = process.env.REMOTE_CHANNEL_STAMP || "development";
 let prerelease = process.env.REMOTE_PRERELEASE || undefined;
 for (let i = 2; i < process.argv.length; i++) {
   const arg = process.argv[i];
-  if (arg === "--channel-stamp" && ["stable", "beta", "experimental", "development"].includes(process.argv[i + 1])) channel = process.argv[++i];
+  if (arg === "--channel-stamp" && ["stable", "dev", "development"].includes(process.argv[i + 1])) channel = process.argv[++i];
   else if (arg === "--prerelease" && /^\d+$/.test(process.argv[i + 1] ?? "")) prerelease = process.argv[++i];
   else if (arg !== "--installer") {
-    console.error("Unknown option " + arg + ". Use --installer, --channel-stamp stable|beta|experimental|development and --prerelease <N>.");
+    console.error("Unknown option " + arg + ". Use --installer, --channel-stamp stable|dev|development and --prerelease <N>.");
     process.exit(1);
   }
 }
@@ -37,7 +37,7 @@ try {
   console.error(e.message);
   process.exit(1);
 }
-// Read by cargo at build time (src/channel.rs). Anything but stable, beta or experimental is a development build.
+// Read by cargo at build time (src/channel.rs). Anything but stable or dev is a development build.
 process.env.REMOTE_BUILD_CHANNEL = channel === "development" ? "" : channel;
 // The version the app reports and the installer is named by. Tauri merges this over tauri.conf.json.
 const stamp = { version };
@@ -46,11 +46,27 @@ console.log(`Building Remote ${version} (${channel}).`);
 
 // Cargo and Tauri inherit both release key sets' public pins for option_env! (src/main.rs release_trust):
 // REMOTE_RELEASE_PUBLIC_KEY and REMOTE_RELEASE_MLDSA65_PUBLIC_KEY verify stable releases only, and
-// REMOTE_PRERELEASE_PUBLIC_KEY and REMOTE_PRERELEASE_MLDSA65_PUBLIC_KEY beta and experimental ones only. A build without
-// the pre-release pair never accepts a beta or experimental release. Say so when a set is only half there.
+// REMOTE_PRERELEASE_PUBLIC_KEY and REMOTE_PRERELEASE_MLDSA65_PUBLIC_KEY Dev releases only. A build without
+// the pre-release pair never accepts a Dev release. Say so when a set is only half there.
 for (const [label, ed, ml] of [["stable", "REMOTE_RELEASE_PUBLIC_KEY", "REMOTE_RELEASE_MLDSA65_PUBLIC_KEY"], ["pre-release", "REMOTE_PRERELEASE_PUBLIC_KEY", "REMOTE_PRERELEASE_MLDSA65_PUBLIC_KEY"]]) {
   if (process.env[ed] && !process.env[ml]) console.warn(`Warning: the ${label} key set has ${ed} but no ${ml}, so this build checks those releases with Ed25519 only, not post-quantum.`);
   if (!process.env[ed] && process.env[ml]) console.warn(`Warning: the ${label} key set has ${ml} but no ${ed}, so this build trusts none of those releases.`);
+}
+// REMOTE_DASHBOARD_ORIGIN builds the dashboard address into the app (src/dashboard.rs): pairing then needs only a code,
+// and the app can't be pointed at another dashboard. It must be an https origin, or http on this computer.
+const dashboardOrigin = process.env.REMOTE_DASHBOARD_ORIGIN?.trim();
+if (dashboardOrigin) {
+  let url;
+  try { url = new URL(dashboardOrigin); } catch {}
+  const loopback = url?.protocol === "http:" && ["localhost", "127.0.0.1"].includes(url.hostname);
+  if (!url || (url.protocol !== "https:" && !loopback) || url.origin !== dashboardOrigin.replace(/\/$/, "")) {
+    console.error("REMOTE_DASHBOARD_ORIGIN must be an https origin without a path, such as https://remote.example.com, or http://localhost:<port>.");
+    process.exit(1);
+  }
+  process.env.REMOTE_DASHBOARD_ORIGIN = url.origin;
+  console.log(`Pairing with ${url.origin}, built in.`);
+} else {
+  delete process.env.REMOTE_DASHBOARD_ORIGIN;
 }
 function run(cmd, args, cwd = root) {
   console.log("> " + [cmd, ...args].join(" "));
@@ -95,6 +111,7 @@ if (!existsSync(engine)) {
 }
 
 run("npm", ["run", "build", "-w", "apps/desktop/ui"]);
+
 if (installer) {
   // Tauri bundles the engine and this commit file through tauri.installer.conf.json.
   const commit = execFileSync("git", ["rev-parse", "HEAD:engine"], { cwd: root, encoding: "utf8" }).trim();
@@ -124,7 +141,8 @@ if (installer) {
   run("cargo", ["build", "--release", "--locked"], desktop);
   for (const profile of ["release", "debug"]) {
     const dir = join(desktop, "target", profile);
-    if (existsSync(join(dir, "remote-host.exe"))) copyFileSync(engine, join(dir, "remote-engine.exe"));
+    if (!existsSync(join(dir, "remote-host.exe"))) continue;
+    copyFileSync(engine, join(dir, "remote-engine.exe"));
   }
   console.log("\nBuilt " + join(desktop, "target", "release", "remote-host.exe") + " with remote-engine.exe beside it.");
 }

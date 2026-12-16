@@ -8,8 +8,8 @@
 //! (which needs its network known). Only the dashboard's owner sees them.
 //!
 //! **Relaying.** A magic packet is a UDP broadcast, so it has to come from the sleeping computer's own network.
-//! With "Let this computer wake others on its network" on (settings.rs, off by default, and turned on only while
-//! no dashboard link is up, like every other widening), the dashboard may ask this computer to send one. Nothing
+//! With "Let this computer wake others on its network" on (settings.rs, on by default and editable while
+//! disconnected), the dashboard may ask this computer to send one. Nothing
 //! else is sent, and this computer decides:
 //!
 //! - **Opt-in and lock.** Off, or under the emergency lock, refuses every request.

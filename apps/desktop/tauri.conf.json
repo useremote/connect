@@ -20,6 +20,7 @@
         "decorations": false,
         "shadow": true,
         "visible": false,
+        "zoomHotkeysEnabled": false,
         "backgroundColor": "#000000"
       }
     ],

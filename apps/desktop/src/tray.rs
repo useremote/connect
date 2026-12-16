@@ -70,7 +70,6 @@ pub fn build(app: &AppHandle) -> tauri::Result<Tray> {
     let disconnect = MenuItem::with_id(app, "disconnect", "Disconnect now", true, None::<&str>)?;
     let lock = MenuItem::with_id(app, "lock", "Emergency lock", true, None::<&str>)?;
     let end_terminal = MenuItem::with_id(app, "end-terminal", "End terminal", false, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "quit", "Quit Remote", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[
         &status,
         &PredefinedMenuItem::separator(app)?,
@@ -79,7 +78,6 @@ pub fn build(app: &AppHandle) -> tauri::Result<Tray> {
         &end_terminal,
         &lock,
         &PredefinedMenuItem::separator(app)?,
-        &quit,
     ])?;
     let mut builder = TrayIconBuilder::with_id("main")
         .tooltip("Remote")
@@ -90,7 +88,6 @@ pub fn build(app: &AppHandle) -> tauri::Result<Tray> {
             "disconnect" => crate::tray_disconnect(app),
             "lock" => crate::tray_lock(app),
             "end-terminal" => crate::tray_end_terminal(),
-            "quit" => crate::quit(app),
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {

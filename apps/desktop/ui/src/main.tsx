@@ -1,3 +1,4 @@
+import { Meter } from "@cloudflare/kumo/components/meter";
 import { render } from "preact";
 import { Fragment, useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { getVersion } from "@tauri-apps/api/app";
@@ -11,7 +12,6 @@ import { Dialog } from "@cloudflare/kumo/components/dialog";
 import { Input } from "@cloudflare/kumo/components/input";
 import { InputGroup } from "@cloudflare/kumo/components/input-group";
 import { LayerCard } from "@cloudflare/kumo/components/layer-card";
-import { Meter } from "@cloudflare/kumo/components/meter";
 import { Select } from "@cloudflare/kumo/components/select";
 import { Switch } from "@cloudflare/kumo/components/switch";
 import { Toasty, createKumoToastManager } from "@cloudflare/kumo/components/toast";
@@ -30,7 +30,7 @@ import {
   LockOpenIcon,
   PlugsIcon,
   PlugsConnectedIcon,
-  SignOutIcon,
+  GearIcon,
   CloudIcon,
   CpuIcon,
   DesktopIcon,
@@ -50,7 +50,7 @@ import {
   type Icon,
 } from "@phosphor-icons/react";
 import { startListMotion } from "@remote/ui/list-motion";
-import { CHANNELS, CHANNEL_INFO, buildLabel, isChannel, parseNotes, type BuildChannel, type Channel, type Inline, type Release, type ReleaseCheck } from "@remote/shared/releases";
+import { CHANNELS, CHANNEL_INFO, isChannel, parseNotes, type BuildChannel, type Channel, type Inline, type Release, type ReleaseCheck } from "@remote/shared/releases";
 
 /** What the Rust side reports. */
 type DeviceType = "desktop" | "laptop" | "server" | "mini-pc" | "monitor" | "tv" | "console" | "tablet" | "phone" | "vm";
@@ -58,7 +58,7 @@ type Device = { name: string; type: DeviceType; synced: boolean };
 /** What a viewer may do. The dashboard grants it per stream; this computer's allow list narrows it. */
 type Permissions = { input: boolean; elevated: boolean; displays: boolean; clipboard: boolean; files: boolean; audio: boolean };
 /** This computer's own choices (src/settings.rs). */
-type Settings = { autoEngine: boolean; keepInTray: boolean; notifyViewers: boolean; shareHealth: boolean; wakeOthers: boolean; allow: Permissions; updateChannel: Channel };
+type Settings = { lockShortcut?: string | null; autoEngine: boolean; keepInTray: boolean; notifyViewers: boolean; shareHealth: boolean; wakeOthers: boolean; allow: Permissions; updateChannel: Channel };
 /** This computer's network adapters and Windows' wake settings, as last read (src/wake.rs). Adapters are null until read. */
 type WakeStatus = { adapters: { mac: string; media: "wired" | "wifi" | "other"; ipv4: string; prefix: number; magic: "enabled" | "disabled" | "unsupported" | "unknown"; armed: boolean | null }[] | null; fastStartup: boolean | null };
 const powerActions = [["restart", "Allow restart"], ["sleep", "Allow sleep"], ["shutdown", "Allow shut down"]] as const;
@@ -103,12 +103,31 @@ type Status = {
   engineVersion?: string;
   code: string | null;
   codeExpiresIn: number | null;
+  /** The dashboard can confirm this code in the browser (Pair on this device). */
+  pairInBrowser?: boolean;
   problem: string | null;
   dashboard: string | null;
   dashboardFixed: boolean;
 };
 
 const appWindow = getCurrentWindow();
+const isSettings = appWindow.label === "settings";
+for (const event of ["contextmenu", "dragstart", "dragover", "drop", "auxclick"]) {
+  window.addEventListener(event, e => e.preventDefault(), true);
+}
+window.addEventListener("click", e => {
+  if (e.target instanceof Element && e.target.closest("a[href]")) e.preventDefault();
+}, true);
+window.addEventListener("wheel", e => {
+  if (e.ctrlKey) e.preventDefault();
+}, { passive: false, capture: true });
+window.addEventListener("keydown", e => {
+  const key = e.key.toLowerCase();
+  if (["f3", "f5", "f7", "f12", "browserback", "browserforward"].includes(key) ||
+      (e.altKey && ["arrowleft", "arrowright"].includes(key)) ||
+      ((e.ctrlKey || e.metaKey) && ["r", "p", "f", "g", "u", "s", "o", "j", "i", "0", "=", "+", "-", "_"].includes(key)) ||
+      (e.ctrlKey && e.shiftKey && key === "c")) e.preventDefault();
+}, true);
 
 /** Ordinary notices go after 5 seconds, as in the dashboard. Failures stay until closed. */
 const toasts = createKumoToastManager();
@@ -133,7 +152,7 @@ const deviceIcon = (type: DeviceType) => deviceIcons.find((d) => d.type === type
 
 /** Rust answers at once; keep a spinner up long enough to be seen. */
 /** Keep in step with NAME_LIMIT in src/main.rs. */
-const NAME_LIMIT = 32;
+const NAME_LIMIT = 60;
 
 const MIN_BUSY_MS = 600;
 async function atLeast<T>(work: Promise<T>): Promise<T> {
@@ -199,10 +218,8 @@ function WindowButton({ label, icon, danger, onClick }: { label: string; icon: R
 }
 
 /** The window has no system title bar, so the header drags the window and holds its controls. */
-function TitleBar({ paired, keepInTray }: { paired: boolean; keepInTray: boolean }) {
+function TitleBar({ paired, keepInTray, buildChannel }: { paired: boolean; keepInTray: boolean; buildChannel?: BuildChannel }) {
   const [maximized, setMaximized] = useState(false);
-  // One app, whichever release channel it follows: always "Remote".
-  const name = "Remote";
   useEffect(() => {
     const sync = () => void appWindow.isMaximized().then(setMaximized);
     sync();
@@ -213,7 +230,7 @@ function TitleBar({ paired, keepInTray }: { paired: boolean; keepInTray: boolean
     <header data-tauri-drag-region className="flex h-[58px] shrink-0 items-center gap-2.5 border-b border-kumo-line pr-3 pl-6">
       <BrandMark />
       <span data-tauri-drag-region className="text-base font-semibold text-kumo-default">
-        {name}
+        Remote{isSettings ? " settings" : buildChannel && (" (" + CHANNEL_INFO[buildChannel].label + ")")}
       </span>
       <div data-tauri-drag-region className="flex-1 self-stretch" />
       <Badge appearance="dot" variant="neutral">
@@ -227,12 +244,11 @@ function TitleBar({ paired, keepInTray }: { paired: boolean; keepInTray: boolean
           icon={maximized ? <RestoreGlyph /> : <MaximizeGlyph />}
           onClick={() => void appWindow.toggleMaximize()}
         />
-        {/* Close hides to the notification area when Keep running is on, and says so. Quit is in the tray menu and This computer. */}
         <Tooltip
-          content={keepInTray ? "Close to the notification area" : "Quit Remote"}
+          content={keepInTray ? "Close to the notification area" : "Close"}
           render={
             <span className="inline-flex">
-              <WindowButton label={keepInTray ? "Close to the notification area" : "Quit Remote"} danger icon={<CloseGlyph />} onClick={() => void appWindow.close()} />
+              <WindowButton label={keepInTray ? "Close to the notification area" : "Close"} danger icon={<CloseGlyph />} onClick={() => void appWindow.close()} />
             </span>
           }
         />
@@ -263,7 +279,7 @@ function Row({ children }: { children: ReactNode }) {
 }
 
 /** This computer's name as the dashboard will show it, with its icon and an edit button. */
-function DeviceHeading({ device, onEdit }: { device: Device; onEdit: () => void }) {
+function DeviceHeading({ device, linked, onEdit }: { device: Device; linked: boolean; onEdit: () => void }) {
   const I = deviceIcon(device.type);
   return (
     <div className="flex min-w-0 flex-1 items-center gap-2.5">
@@ -271,7 +287,7 @@ function DeviceHeading({ device, onEdit }: { device: Device; onEdit: () => void 
       <Text as="h1" variant="heading" size="lg" DANGEROUS_className="min-w-0 truncate text-2xl leading-8">
         {device.name}
       </Text>
-      <Button variant="ghost" shape="square" size="sm" aria-label="Edit device" icon={<PencilSimpleIcon />} onClick={onEdit} />
+      <Button variant="ghost" shape="square" size="sm" disabled={linked} aria-label="Edit device" icon={<PencilSimpleIcon />} onClick={onEdit} />
     </div>
   );
 }
@@ -288,136 +304,218 @@ function req(label: string) {
   );
 }
 
-// ---------- dashboard setup ----------
-// The Add device dialog in the dashboard gives out "remote-setup:" plus its canonical origin. Pasting that string
-// replaces typing an address. The origin it carries is shown for a trust decision before anything is saved.
+// ---------- pairing ----------
+// Pairing needs only a code. The dashboard address is built into the app, saved from before, or found on the local
+// network (src/dashboard.rs); typing it, or pasting a long code, is hidden behind "Use a different dashboard". Any
+// address that isn't built in is confirmed before it's saved. Pair on this device opens the dashboard's confirmation
+// page in the browser; the request id behind it stays in Rust.
 
-const SETUP_PREFIX = "remote-setup:";
+type PairView = "code" | "find" | "address" | "trust";
 
-/** The origin a setup string carries, or why the string can't be used. */
-function parseSetup(input: string): { origin: string } | { error: string } {
-  const text = input.trim();
-  if (!text.startsWith(SETUP_PREFIX)) return { error: `Paste the setup string from Add device. It starts with ${SETUP_PREFIX}` };
-  let url: URL;
-  try {
-    url = new URL(text.slice(SETUP_PREFIX.length));
-  } catch {
-    return { error: "The setup string doesn't hold a valid address. Copy it again from Add device." };
-  }
-  if (url.protocol !== "https:" && url.protocol !== "http:") return { error: "The setup string must hold an http or https address." };
-  if (url.username || url.password || url.search || url.hash || url.pathname !== "/") return { error: "The setup string must hold only the dashboard's origin. Copy it again from Add device." };
-  return { origin: url.origin };
-}
-
-/**
- * Pairing needs only the code this app shows once the dashboard is known. The saved dashboard stays untouched until the
- * origin in a pasted setup string is confirmed.
- */
-function DashboardDialog({ open, saved, onOpenChange, onSaved }: { open: boolean; saved: string | null; onOpenChange: (open: boolean) => void; onSaved: (s: Status) => void }) {
+function PairDialog({ open, status, onOpenChange, onStatus }: { open: boolean; status: Status | null; onOpenChange: (open: boolean) => void; onStatus: (s: Status) => void }) {
+  const [view, setView] = useState<PairView>("code");
+  const [found, setFound] = useState<string[] | null>(null);
   const [text, setText] = useState("");
   const [error, setError] = useState("");
   const [origin, setOrigin] = useState<string | null>(null);
-  const setupFile = useRef<HTMLInputElement>(null);
-  const [saving, setSaving] = useState(false);
+  const [busy, setBusy] = useState<"pair" | "browser" | "trust" | "check" | null>(null);
+  const dashboard = status?.dashboard ?? null;
+  const fixed = status?.dashboardFixed ?? false;
+
+  const pair = async () => {
+    setBusy("pair");
+    try {
+      onStatus(await atLeast(invoke<Status>("pair")));
+    } catch (e) {
+      fail("Couldn't get a pairing code", e);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const find = async () => {
+    setView("find");
+    setFound(null);
+    try {
+      setFound(await invoke<string[]>("discover_dashboards"));
+    } catch {
+      setFound([]);
+    }
+  };
+
+  // Opening shows the code at once when the dashboard is known, and looks for one when it isn't.
   useEffect(() => {
     if (!open) return;
     setText("");
     setError("");
     setOrigin(null);
+    if (dashboard) {
+      setView("code");
+      if (!status?.code && !status?.held) void pair();
+    } else void find();
   }, [open]);
 
-  const save = async () => {
+  // Paired, by code or in the browser: nothing left to do here.
+  useEffect(() => {
+    if (open && status?.paired) onOpenChange(false);
+  }, [open, status?.paired]);
+
+  const trust = async () => {
     if (!origin) return;
-    setSaving(true);
+    setBusy("trust");
     try {
-      onSaved(await invoke<Status>("set_dashboard", { address: origin }));
-      onOpenChange(false);
-    } catch (err) {
-      setError(message(err));
-      setOrigin(null);
-    } finally {
-      setSaving(false);
+      onStatus(await invoke<Status>("set_dashboard", { address: origin }));
+      setView("code");
+      setBusy(null);
+      await pair();
+    } catch (e) {
+      setError(message(e));
+      setView("address");
+      setBusy(null);
     }
   };
+
+  const different = !fixed && !status?.paired && (
+    <Button variant="ghost" size="sm" className="justify-self-start" onClick={() => { setError(""); setView("address"); }}>
+      Use a different dashboard
+    </Button>
+  );
+
+  let body: ReactNode;
+  if (view === "trust" && origin) {
+    body = (
+      <>
+        <div className="grid gap-1.5">
+          <Dialog.Title className="text-lg font-semibold">Trust this dashboard?</Dialog.Title>
+          <Dialog.Description className="text-sm text-kumo-subtle">
+            After you pair and start Remote, this dashboard can view and control your computer. Continue only if it's yours and you recognize this address.
+          </Dialog.Description>
+        </div>
+        <div className="selectable rounded-lg bg-kumo-recessed px-4 py-3 ring ring-kumo-line">
+          <span className="font-mono text-base break-all text-kumo-default">{origin}</span>
+        </div>
+        {dashboard && dashboard !== origin && <p className="m-0 text-sm text-kumo-subtle">It replaces {dashboard}.</p>}
+        <div className="flex justify-end gap-2">
+          <Button onClick={() => setView(found?.length ? "find" : "address")}>Back</Button>
+          <Button variant="primary" loading={busy === "trust"} onClick={() => void trust()}>Trust and pair</Button>
+        </div>
+      </>
+    );
+  } else if (view === "find") {
+    body = (
+      <>
+        <div className="grid gap-1.5">
+          <Dialog.Title className="text-lg font-semibold">Pair with your dashboard</Dialog.Title>
+          <Dialog.Description className="text-sm text-kumo-subtle">
+            {found === null ? "Looking for your dashboard on this network…" : found.length ? "Choose your dashboard." : "No dashboard answered on this network."}
+          </Dialog.Description>
+        </div>
+        {found && found.length > 0 && (
+          <div className="grid gap-2">
+            {found.map(o => (
+              <Button key={o} className="justify-start font-mono" onClick={() => { setOrigin(o); setView("trust"); }}>{o}</Button>
+            ))}
+          </div>
+        )}
+        {different}
+        <div className="flex justify-end gap-2">
+          <Button onClick={() => onOpenChange(false)}>Cancel</Button>
+          <Button loading={found === null} onClick={() => void find()}>Search again</Button>
+        </div>
+      </>
+    );
+  } else if (view === "address") {
+    body = (
+      <>
+        <div className="grid gap-1.5">
+          <Dialog.Title className="text-lg font-semibold">Use a different dashboard</Dialog.Title>
+          <Dialog.Description className="text-sm text-kumo-subtle">Enter your dashboard's address, or paste a long code from it.</Dialog.Description>
+        </div>
+        <form
+          id="dashboard-address"
+          onSubmit={async (e) => {
+            e.preventDefault();
+            setBusy("check");
+            try {
+              setOrigin(await invoke<string>("check_dashboard", { address: text }));
+              setError("");
+              setView("trust");
+            } catch (err) {
+              setError(message(err));
+            } finally {
+              setBusy(null);
+            }
+          }}
+        >
+          <Input
+            label="Dashboard"
+            placeholder="remote.example.com"
+            value={text}
+            onChange={(e) => { setText(e.currentTarget.value); setError(""); }}
+            required
+            autoComplete="off"
+            spellCheck={false}
+            error={error || undefined}
+          />
+        </form>
+        <div className="flex justify-end gap-2">
+          <Button onClick={() => (dashboard ? setView("code") : void find())}>Back</Button>
+          <Button variant="primary" type="submit" form="dashboard-address" loading={busy === "check"}>Continue</Button>
+        </div>
+      </>
+    );
+  } else {
+    const code = status?.code;
+    body = (
+      <>
+        <div className="grid gap-1.5">
+          <Dialog.Title className="text-lg font-semibold">Pair this computer</Dialog.Title>
+          <Dialog.Description className="text-sm text-kumo-subtle">
+            In the dashboard, choose Add device and enter this code. Or confirm it in your browser.
+          </Dialog.Description>
+        </div>
+        <div className="grid justify-items-center gap-1 rounded-lg bg-kumo-recessed px-4 py-5 ring ring-kumo-line">
+          <span className="selectable font-mono text-3xl font-semibold tracking-wider text-kumo-default" aria-label={code ? `Pairing code ${code.split("").join(" ")}` : undefined}>
+            {code ?? "     -     "}
+          </span>
+          <span role="timer" className="text-sm text-kumo-subtle">
+            {code ? `Expires in ${clock(status?.codeExpiresIn ?? 0)}` : busy === "pair" ? "Getting a code…" : status?.held ? "Reconnect to pair." : "No code yet."}
+          </span>
+        </div>
+        {dashboard && <p className="m-0 truncate text-sm text-kumo-subtle">Dashboard: {dashboard}</p>}
+        {different}
+        <div className="flex flex-wrap justify-end gap-2">
+          <Button icon={<ArrowsClockwiseIcon />} disabled={status?.held} loading={busy === "pair"} onClick={() => void pair()}>
+            New code
+          </Button>
+          <Button
+            variant="primary"
+            icon={<LinkIcon />}
+            disabled={!code || !status?.pairInBrowser}
+            title={code && !status?.pairInBrowser ? "This dashboard only takes the code" : undefined}
+            loading={busy === "browser"}
+            onClick={async () => {
+              setBusy("browser");
+              try {
+                await invoke("open_pair_page");
+              } catch (e) {
+                fail("Couldn't open the dashboard", e);
+              } finally {
+                setBusy(null);
+              }
+            }}
+          >
+            Pair on this device
+          </Button>
+        </div>
+      </>
+    );
+  }
 
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
       <Dialog size="lg" className="grid gap-6 p-8">
-        {origin ? (
-          <>
-            <div className="grid gap-1.5">
-              <Dialog.Title className="text-lg font-semibold">Trust this dashboard?</Dialog.Title>
-              <Dialog.Description className="text-base text-kumo-subtle">
-                After you pair and start Remote, this dashboard can view and control your computer. Continue only if you trust its owner and recognize this address.
-              </Dialog.Description>
-            </div>
-            <div className="selectable rounded-lg bg-kumo-recessed px-4 py-3 ring ring-kumo-line">
-              <span className="font-mono text-base break-all text-kumo-default">{origin}</span>
-            </div>
-            {saved && saved !== origin && <p className="m-0 text-base text-kumo-subtle">It replaces {saved}.</p>}
-            <div className="flex justify-end gap-2">
-              <Button onClick={() => setOrigin(null)}>Back</Button>
-              <Button variant="primary" loading={saving} onClick={() => void save()}>
-                Trust and save
-              </Button>
-            </div>
-          </>
-        ) : (
-          <>
-            <div className="grid gap-1.5">
-              <Dialog.Title className="text-lg font-semibold">Dashboard</Dialog.Title>
-              <Dialog.Description className="text-base text-kumo-subtle">In Add device, download the setup file or copy the setup string. Confirm the dashboard address before pairing.</Dialog.Description>
-            </div>
-            <form
-              id="dashboard"
-              className="grid gap-4"
-              onSubmit={(e) => {
-                e.preventDefault();
-                const parsed = parseSetup(text);
-                if ("error" in parsed) setError(parsed.error);
-                else {
-                  setError("");
-                  setOrigin(parsed.origin);
-                }
-              }}
-            >
-              <input hidden type="file" ref={setupFile} accept=".remote-setup" onChange={async e => {
-                const picker = e.currentTarget;
-                const file = picker.files?.[0];
-                picker.value = "";
-                if (!file) return;
-                if (file.size > 2048) return setError("Choose a Remote dashboard setup file smaller than 2 KB.");
-                try {
-                  const parsed = parseSetup(await file.text());
-                  if (!picker.isConnected) return;
-                  if ("error" in parsed) return setError(parsed.error);
-                  setError("");
-                  setOrigin(parsed.origin);
-                } catch { setError("Remote could not read this setup file."); }
-              }} />
-              <Button type="button" onClick={() => setupFile.current?.click()}>Open setup file</Button>
-              <Input
-                label={req("Setup string")}
-                placeholder={`${SETUP_PREFIX}https://remote.example.com`}
-                value={text}
-                onChange={(e) => {
-                  setText(e.currentTarget.value);
-                  setError("");
-                }}
-                required
-                autoComplete="off"
-                spellCheck={false}
-                error={error || undefined}
-              />
-            </form>
-            <div className="flex justify-end gap-2">
-              <Button onClick={() => onOpenChange(false)}>Cancel</Button>
-              <Button variant="primary" type="submit" form="dashboard">
-                Continue
-              </Button>
-            </div>
-          </>
-        )}
+        {body}
       </Dialog>
     </Dialog.Root>
   );
@@ -453,7 +551,7 @@ const clock = (seconds: number) => `${Math.floor(seconds / 60)}:${String(seconds
 function PairingStatus({ status }: { status: Status | null }) {
   if (status?.paired)
     return (
-      <span className="flex min-w-0 flex-1 items-center gap-2 text-base font-medium text-kumo-default" aria-live="polite">
+      <span className="flex min-w-0 flex-1 items-center gap-2 text-sm font-medium text-kumo-default" aria-live="polite">
         <span>Paired</span>
       </span>
     );
@@ -463,13 +561,13 @@ function PairingStatus({ status }: { status: Status | null }) {
         <span className="font-mono text-2xl font-semibold text-kumo-default" aria-label={`Pairing code ${status.code.split("").join(" ")}`}>
           {status.code}
         </span>
-        <span role="timer" className="text-base text-kumo-subtle">
+        <span role="timer" className="text-sm text-kumo-subtle">
           Enter it in Add device. Expires in {clock(status.codeExpiresIn ?? 0)}
         </span>
       </span>
     );
   return (
-    <span className="min-w-0 flex-1 truncate text-base font-medium text-kumo-default" aria-live="polite">
+    <span className="min-w-0 flex-1 truncate text-sm font-medium text-kumo-default" aria-live="polite">
       Not paired
     </span>
   );
@@ -482,7 +580,7 @@ function UnpairDialog({ open, onOpenChange, busy, offline, onConfirm }: { open: 
       <Dialog size="base" className="grid gap-6 p-8">
         <div className="grid gap-1.5">
           <Dialog.Title className="text-lg font-semibold">{offline ? "Unpair without the dashboard?" : "Unpair this computer?"}</Dialog.Title>
-          <Dialog.Description className="text-base text-kumo-subtle">
+          <Dialog.Description className="text-sm text-kumo-subtle">
             {offline
               ? "The dashboard can't be reached, so only this computer forgets the pairing. The dashboard still lists it until you remove it there, but it can no longer connect. Pair again with a new code to bring it back."
               : "The dashboard will no longer be able to reach it. Pair again with a new code to bring it back."}
@@ -569,7 +667,7 @@ function EditDeviceDialog({
             </InputGroup.Addon>
           </InputGroup>
           <div className="grid gap-1.5">
-            <span id="icon-label" className="text-base font-medium text-kumo-default">
+            <span id="icon-label" className="text-sm font-medium text-kumo-default">
               {req("Icon")}
             </span>
             <div role="radiogroup" aria-labelledby="icon-label" className="grid grid-cols-5 gap-2" onKeyDown={onKey}>
@@ -635,9 +733,9 @@ function NoteText({ parts }: { parts: Inline[] }) {
 
 function Notes({ markdown }: { markdown: string }) {
   const blocks = parseNotes(markdown);
-  if (!blocks.length) return <p className="m-0 text-base text-kumo-subtle">No notes for this release.</p>;
+  if (!blocks.length) return <p className="m-0 text-sm text-kumo-subtle">No notes for this release.</p>;
   return (
-    <div className="grid gap-2 text-base text-kumo-default">
+    <div className="grid gap-2 text-sm text-kumo-default">
       {blocks.map((b, i) =>
         b.kind === "heading" ? (
           <h4 key={i} className="m-0 pt-1 text-base font-semibold">
@@ -725,6 +823,7 @@ function useUpdates(running: boolean, engineVersion: string | undefined, onStatu
     else if (!result.releases.length) tell("No verified update is available", result.blocked);
   };
   useEffect(() => {
+    if (isSettings) return;
     void run(false);
     const timer = setInterval(() => void run(false), CHECK_EVERY_MS);
     return () => clearInterval(timer);
@@ -732,7 +831,7 @@ function useUpdates(running: boolean, engineVersion: string | undefined, onStatu
   // A new channel means a new check: the releases it takes differ.
   const firstChannel = useRef(channel);
   useEffect(() => {
-    if (channel === firstChannel.current) return;
+    if (isSettings || channel === firstChannel.current) return;
     firstChannel.current = channel;
     // What was offered belonged to the old channel: close any open confirmation, so installing asks again.
     setCheck((before) => (before ? { ...before, installable: false, releases: [], downgrade: undefined } : before));
@@ -767,53 +866,38 @@ function useUpdates(running: boolean, engineVersion: string | undefined, onStatu
   };
 
   const state = error ? (
-    <span role="status" className="flex min-w-0 items-start gap-2 text-base text-kumo-default">
+    <span role="status" className="flex min-w-0 items-start gap-2 text-sm text-kumo-default">
       <span className="flex h-lh items-center">
         <WarningCircleIcon aria-hidden className="text-kumo-warning" />
       </span>
       {error}
     </span>
   ) : releases.length ? (
-    <span role="status" className="flex items-center gap-2 text-base font-medium text-kumo-default">
+    <span role="status" className="flex items-center gap-2 text-sm font-medium text-kumo-default">
       <ArrowCircleUpIcon aria-hidden className="text-kumo-brand" />
       {`Remote ${releases[0]!.version} is available`}
     </span>
   ) : check ? (
-    <span role="status" className="flex items-center gap-2 text-base font-medium text-kumo-default">
+    <span role="status" className="flex items-center gap-2 text-sm font-medium text-kumo-default">
       {check.blocked ? <WarningCircleIcon aria-hidden className="text-kumo-warning" /> : <CheckCircleIcon aria-hidden className="text-kumo-success" />}
       {check.blocked ?? "No verified update available"}
     </span>
   ) : (
-    <span role="status" className="text-base text-kumo-subtle">
+    <span role="status" className="text-sm text-kumo-subtle">
       Checking
     </span>
   );
 
+  const build = buildChannel ?? check?.buildChannel ?? "development";
+  const version = installed || check?.current;
   const section = (
     <Section title="Updates">
       <Fact label="Remote">
-        {installed || check?.current ? buildLabel(installed || check!.current, buildChannel ?? check?.buildChannel ?? "development") : <span className="text-kumo-subtle">Unknown</span>}
+        <span className="inline-flex flex-wrap items-center gap-2">
+          {version ?? <span className="text-kumo-subtle">Unknown</span>}
+          <Badge variant={build === "dev" ? "info" : "secondary"}>{CHANNEL_INFO[build].label}</Badge>
+        </span>
       </Fact>
-      <Row>
-        <Select<Channel>
-          label="Update channel"
-          className="w-full max-w-80"
-          value={channel ?? "stable"}
-          disabled={!channel}
-          renderValue={(value) => CHANNEL_INFO[value].label}
-          description={buildChannel === "development" ? CHANNEL_INFO.development.description : CHANNEL_INFO[channel ?? "stable"].description}
-          onValueChange={(value) => isChannel(value) && value !== channel && onChannel(value)}
-        >
-          {CHANNELS.map((c) => (
-            <Select.Option key={c} value={c}>
-              <span className="grid gap-0.5 py-0.5">
-                <span>{CHANNEL_INFO[c].label}</span>
-                <span className="text-sm text-kumo-subtle">{CHANNEL_INFO[c].description}</span>
-              </span>
-            </Select.Option>
-          ))}
-        </Select>
-      </Row>
       <Fact label="Engine">{engineVersion?.slice(0, 12) || <span className="text-kumo-subtle">Not available</span>}</Fact>
       <Row>
         <div className="grid min-w-0 flex-1 gap-0.5">
@@ -838,7 +922,7 @@ function useUpdates(running: boolean, engineVersion: string | undefined, onStatu
         <Dialog size="lg" className="grid gap-6 p-8">
           <div className="grid gap-1.5">
             <Dialog.Title className="text-lg font-semibold">Update available</Dialog.Title>
-            <Dialog.Description className="text-base text-kumo-subtle">
+            <Dialog.Description className="text-sm text-kumo-subtle">
               {latest ? `Remote ${latest.version} is out. You're on ${check?.current || "an older version"}.` : ""}
             </Dialog.Description>
           </div>
@@ -870,7 +954,7 @@ function useUpdates(running: boolean, engineVersion: string | undefined, onStatu
         <Dialog size="base" className="grid gap-6 p-8">
           <div className="grid gap-1.5">
             <Dialog.Title className="text-lg font-semibold">{`Install ${downgrade?.version ?? "the older version"}?`}</Dialog.Title>
-            <Dialog.Description className="text-base text-kumo-subtle">
+            <Dialog.Description className="text-sm text-kumo-subtle">
               {`This replaces Remote ${check?.current ?? ""} with an older release from ${CHANNEL_INFO[downgrade?.channel ?? "stable"].label}. Your settings, pairing and history stay. ${running ? "Remote will reset while it installs." : ""}`}
             </Dialog.Description>
           </div>
@@ -886,7 +970,7 @@ function useUpdates(running: boolean, engineVersion: string | undefined, onStatu
         <Dialog size="base" className="grid gap-6 p-8">
           <div className="grid gap-1.5">
             <Dialog.Title className="text-lg font-semibold">{`Update to ${latest?.version ?? "the latest version"}?`}</Dialog.Title>
-            <Dialog.Description className="text-base text-kumo-subtle">
+            <Dialog.Description className="text-sm text-kumo-subtle">
               {running ? "Remote will reset while it updates." : "Remote will install the update."}
             </Dialog.Description>
           </div>
@@ -901,52 +985,51 @@ function useUpdates(running: boolean, engineVersion: string | undefined, onStatu
     </>
   );
 
-  return { section, dialogs };
+  const channelPicker = (
+      <Row>
+        <Select<Channel>
+          label="Update channel"
+          className="w-full max-w-80"
+          value={channel ?? "stable"}
+          disabled={!channel}
+          renderValue={(value) => CHANNEL_INFO[value].label}
+          description={buildChannel === "development" ? CHANNEL_INFO.development.description : CHANNEL_INFO[channel ?? "stable"].description}
+          onValueChange={(value) => isChannel(value) && value !== channel && onChannel(value)}
+        >
+          {CHANNELS.map((c) => (
+            <Select.Option key={c} value={c}>
+              <span className="grid gap-0.5 py-0.5">
+                <span>{CHANNEL_INFO[c].label}</span>
+                <span className="text-sm text-kumo-subtle">{CHANNEL_INFO[c].description}</span>
+              </span>
+            </Select.Option>
+          ))}
+        </Select>
+      </Row>
+  );
+  return { section, dialogs, channelPicker };
 }
 
 /** A labelled value in a section. */
 function Fact({ label, children }: { label: string; children: ReactNode }) {
   return (
     <Row>
-      <span className="w-32 shrink-0 text-base text-kumo-subtle">{label}</span>
-      <div className="flex min-w-0 flex-1 items-center gap-2 text-base text-kumo-default">{children}</div>
+      <span className="w-32 shrink-0 text-sm text-kumo-subtle">{label}</span>
+      <div className="flex min-w-0 flex-1 items-center gap-2 text-sm text-kumo-default">{children}</div>
     </Row>
   );
 }
 
-function uptimeText(seconds: number) {
-  const s = Math.max(0, Math.floor(seconds));
-  const d = Math.floor(s / 86400);
-  const h = Math.floor((s % 86400) / 3600);
-  const m = Math.floor((s % 3600) / 60);
-  if (d) return `${d}d ${h}h ${m}m`;
-  if (h) return `${h}h ${m}m`;
-  return m ? `${m}m ${s % 60}s` : `${s}s`;
-}
-
 const percent = (n: number) => Math.min(100, Math.max(0, Math.round(n)));
 
-/** System load as the host reports it. A reading the host can't take is said so, not drawn as zero. */
-function LoadMeter({ label, value }: { label: string; value?: number }) {
-  return value === undefined ? (
-    <div className="grid gap-1.5">
-      <span className="text-base text-kumo-default">{label}</span>
-      <span className="text-base text-kumo-subtle">Not available</span>
-    </div>
-  ) : (
-    <Meter label={label} value={percent(value)} />
-  );
-}
-
-/** A setting with its explanation and a switch at the end of the row. */
 function SettingRow({ id, label, description, checked, disabled, onChange }: { id: string; label: string; description: string; checked: boolean; disabled?: boolean; onChange: (on: boolean) => void }) {
   return (
     <Row>
       <span className="grid min-w-0 flex-1 gap-0.5">
-        <span id={`${id}-label`} className="text-base text-kumo-default">
+        <span id={`${id}-label`} className="text-sm text-kumo-default">
           {label}
         </span>
-        <span id={`${id}-description`} className="text-sm text-kumo-subtle">
+        <span id={`${id}-description`} className="sr-only">
           {description}
         </span>
       </span>
@@ -955,7 +1038,7 @@ function SettingRow({ id, label, description, checked, disabled, onChange }: { i
   );
 }
 
-/** The owner's remote terminal: off by default, turned on only while no dashboard link is up, off at any time. */
+/** The owner's remote terminal. */
 function TerminalSection({ status, running, busy, onAllow, onEnd }: { status: Status | null; running: boolean; busy: boolean; onAllow: (on: boolean) => void; onEnd: () => void }) {
   const config = status?.terminal;
   const allowed = config?.allowed ?? false;
@@ -964,18 +1047,14 @@ function TerminalSection({ status, running, busy, onAllow, onEnd }: { status: St
     : !config.editable ? "Remote couldn't locate its settings."
     : !config.supported ? "Unavailable on this computer."
     : config.elevated ? "Remote is running as administrator, so the terminal is refused. Restart Remote without administrator rights to use it."
-    : !allowed && linked ? "Disconnect from the dashboard to allow it."
     : undefined;
   return (
     <Section title="Remote terminal">
       <Row>
         <span className="grid min-w-0 flex-1 gap-0.5">
-          <span id="terminal-allow-label" className="text-base text-kumo-default">Allow the dashboard owner to open a terminal</span>
+          <span id="terminal-allow-label" className="text-sm text-kumo-default">Allow the dashboard owner to open a terminal</span>
           <span id="terminal-allow-description" className="text-sm text-kumo-subtle">
-            Allowing this lets the dashboard owner run anything as you, including changing Remote's own settings; on an
-            administrator account that includes administrator rights. It opens PowerShell as your Windows account, one
-            terminal at a time. It ends after 15 minutes without input, after 4 hours, and when you turn this off, lock or
-            disconnect.
+            The owner can run commands as your Windows account.
             {hint && ` ${hint}`}
           </span>
         </span>
@@ -999,8 +1078,8 @@ function ActionRow({ label, description, children }: { label: string; descriptio
   return (
     <Row>
       <span className="grid min-w-0 flex-1 gap-0.5">
-        <span className="text-base text-kumo-default">{label}</span>
-        <span className="text-sm text-kumo-subtle">{description}</span>
+        <span className="text-sm text-kumo-default">{label}</span>
+        <span className="sr-only">{description}</span>
       </span>
       {children}
     </Row>
@@ -1031,12 +1110,11 @@ function WakeSection({ status, running, busy, onChange }: { status: Status | nul
           {wake?.adapters?.length === 0 && <span className="text-kumo-subtle">No wired or Wi-Fi adapter with an IPv4 address is connected.</span>}
           {wake?.adapters?.map(a => (
             <span key={a.mac} className="text-kumo-subtle">
-              {WAKE_MEDIA[a.media]} <span className="font-mono text-xs">{a.mac}</span> on {a.ipv4}/{a.prefix} · {WAKE_MAGIC[a.magic]}
+              {WAKE_MEDIA[a.media]} <span className="font-mono text-sm">{a.mac}</span> on {a.ipv4}/{a.prefix} · {WAKE_MAGIC[a.magic]}
               {a.armed === false && " · not allowed to wake the computer"}
             </span>
           ))}
           {wake?.fastStartup && <span className="text-kumo-subtle">Fast Startup is on: after Shut down, many adapters can't wake this computer. Sleep works better.</span>}
-          <span className="text-kumo-subtle">To be woken, Wake on LAN must also be on in this computer's BIOS or UEFI settings.</span>
         </div>
       </Row>
     </Section>
@@ -1067,7 +1145,7 @@ function ResetPrivacyDialog({ open, onOpenChange, onConfirm }: { open: boolean; 
       <Dialog size="base" className="grid gap-6 p-8">
         <div className="grid gap-1.5">
           <Dialog.Title className="text-lg font-semibold">Reset privacy settings?</Dialog.Title>
-          <Dialog.Description className="text-base text-kumo-subtle">
+          <Dialog.Description className="text-sm text-kumo-subtle">
             Keyboard and mouse, administrator windows, displays, sound and system details go back to their defaults, which allow all of them. Pairing and sign-in are not changed.
           </Dialog.Description>
         </div>
@@ -1088,7 +1166,7 @@ function UnlockDialog({ open, onOpenChange, busy, onConfirm }: { open: boolean; 
       <Dialog size="base" className="grid gap-6 p-8">
         <div className="grid gap-1.5">
           <Dialog.Title className="text-lg font-semibold">Unlock remote access?</Dialog.Title>
-          <Dialog.Description className="text-base text-kumo-subtle">
+          <Dialog.Description className="text-sm text-kumo-subtle">
             Remote reconnects to the dashboard. Viewers can connect again once you select Start.
           </Dialog.Description>
         </div>
@@ -1103,7 +1181,7 @@ function UnlockDialog({ open, onOpenChange, busy, onConfirm }: { open: boolean; 
   );
 }
 
-/** Clipboard and file transfer switches (src/transfer.rs). All off until the person at this computer turns one on. */
+/** Clipboard and file transfer switches (src/transfer.rs). */
 type TransferPolicy = { clipboardIn: boolean; clipboardOut: boolean; filesIn: boolean; filesOut: boolean };
 type TransferStatus = {
   policy: TransferPolicy;
@@ -1113,6 +1191,77 @@ type TransferStatus = {
   recent: [number, string][];
 };
 const sizeText = (bytes: number) => (bytes < 1024 * 1024 ? `${Math.max(1, Math.round(bytes / 1024))} KB` : `${(bytes / 1024 / 1024).toFixed(1)} MB`);
+
+type VirtualDisplay = {
+  state: "missing" | "unavailable" | "off" | "on";
+  mode: string | null;
+  savedMode: string;
+  modes: string[];
+  dashboard: boolean;
+  supported: boolean;
+};
+const modeLabel = (mode: string) => mode.replace("x", " × ").replace("@", " at ") + " Hz";
+
+/** The virtual display (src/virtual_display.rs). Minimal for now: a switch, the mode and the dashboard opt-in. */
+function VirtualDisplaySection({ linked }: { linked: boolean }) {
+  const [vd, setVd] = useState<VirtualDisplay | null>(null);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    const read = () => void invoke<VirtualDisplay>("virtual_display_status").then(setVd, () => {});
+    read();
+    const timer = setInterval(read, 3000);
+    return () => clearInterval(timer);
+  }, []);
+  const run = async (command: string, failure: string, args?: Record<string, unknown>) => {
+    setBusy(true);
+    try {
+      setVd(await invoke<VirtualDisplay>(command, args));
+    } catch (e) {
+      fail(failure, e);
+    } finally {
+      setBusy(false);
+    }
+  };
+  if (!vd?.supported) return null;
+  const on = vd.state === "on";
+  const usable = on || vd.state === "off";
+  const mode = vd.mode ?? vd.savedMode;
+  return (
+    <Section title="Virtual display">
+      {vd.state === "missing" ? (
+        <Row>
+          <p className="text-sm text-kumo-subtle">
+            Install Virtual Display Driver with its{" "}
+            <a href="https://github.com/VirtualDrivers/Virtual-Display-Driver/releases" className="text-kumo-link underline"
+              onClick={() => void invoke("open_driver_releases").catch(e => fail("Couldn't open GitHub", e))}>official installer</a>.
+          </p>
+        </Row>
+      ) : (
+        <>
+          {!usable && <Row><p className="text-sm text-kumo-subtle">Windows hasn't started the driver. Restart this computer.</p></Row>}
+          <SettingRow id="virtual-display-on" label="Virtual display" description={on ? `On at ${modeLabel(mode)}.` : "Off."}
+            checked={on} disabled={busy || !usable} onChange={(next) => void run("set_virtual_display", "Couldn't change the virtual display", { on: next, mode: null })} />
+          <Row>
+            <Select<string>
+              label="Resolution and refresh rate"
+              className="w-full max-w-80"
+              value={mode}
+              disabled={busy || !usable}
+              renderValue={modeLabel}
+              onValueChange={(value) => typeof value === "string" && value !== mode && void run("set_virtual_display", "Couldn't change the virtual display", { on, mode: value })}
+            >
+              {vd.modes.map((m) => <Select.Option key={m} value={m}>{modeLabel(m)}</Select.Option>)}
+            </Select>
+          </Row>
+          <SettingRow id="virtual-display-dashboard" label="Let the dashboard switch it"
+            description="During a session the dashboard owner can turn it on or off from the display list, when the stream may switch displays. The emergency lock blocks this."
+            checked={vd.dashboard} disabled={busy || (!vd.dashboard && linked)}
+            onChange={(enabled) => void run("set_virtual_display_dashboard", "Couldn't save the setting", { enabled })} />
+        </>
+      )}
+    </Section>
+  );
+}
 
 function TransferSection({ locked }: { locked: boolean }) {
   const [transfer, setTransfer] = useState<TransferStatus | null>(null);
@@ -1145,8 +1294,7 @@ function TransferSection({ locked }: { locked: boolean }) {
     <Section title="Clipboard and files">
       <Row>
         <p className="text-sm text-kumo-subtle">
-          Everything here is off until you turn it on, and it works only while the dashboard allows it for that viewer. Text up to 64 KB and files up to 256 MB. The emergency lock stops all of it.
-          {transfer && ` Received files go to ${transfer.inbox}.`}
+          {transfer && "Received files: " + transfer.inbox}
         </p>
       </Row>
       {rows.map(([id, label, description, key]) => (
@@ -1189,7 +1337,7 @@ function App() {
     const timer = setInterval(() => void refresh(), 1000);
     return () => clearInterval(timer);
   }, []);
-  const [busy, setBusy] = useState<"power" | "pair" | "unpair" | "startup" | "export" | "link" | "lock" | "settings" | "quit" | null>(null);
+  const [busy, setBusy] = useState<"power" | "pair" | "unpair" | "startup" | "export" | "link" | "lock" | "settings" | null>(null);
   const [unlockOpen, setUnlockOpen] = useState(false);
   const [resetPrivacyOpen, setResetPrivacyOpen] = useState(false);
   const [editOpen, setEditOpen] = useState(false);
@@ -1279,17 +1427,6 @@ function App() {
     }
   };
 
-  const pair = async () => {
-    setBusy("pair");
-    try {
-      setStatus(await atLeast(invoke<Status>("pair")));
-    } catch (e) {
-      fail("Couldn't get a pairing code", e);
-    } finally {
-      setBusy(null);
-    }
-  };
-
   const unpair = async () => {
     setBusy("unpair");
     const offline = !status?.connected;
@@ -1335,11 +1472,15 @@ function App() {
 
   const engine = status?.locked ? "Locked" : !running ? "Stopped" : !status?.connected ? "Waiting for dashboard" : status.streaming ? "Streaming" : "Ready";
   const settings = status?.settings;
-  const settingsBusy = !status || busy === "settings";
+  const linked = running || !!status?.connected;
+  const settingsBusy = !status || linked || busy === "settings";
+  const [shortcut, setShortcut] = useState<string | undefined>();
+  const savedShortcut = settings?.lockShortcut ?? "";
 
   return (
     <div className="flex h-full flex-col">
-      <TitleBar paired={!!status?.paired} keepInTray={status?.settings.keepInTray ?? true} />
+      <TitleBar paired={!!status?.paired} keepInTray={!isSettings && (status?.settings.keepInTray ?? true)} buildChannel={status?.buildChannel} />
+      {isSettings && linked && <p role="status" className="border-b border-kumo-line px-8 py-3 text-sm text-kumo-default">Read-only. Disconnect from the dashboard to change settings.</p>}
       <main className="grid min-h-0 flex-1 content-start gap-6 overflow-y-auto px-8 pt-6 pb-8">
         {status?.locked && (
           <Banner
@@ -1367,8 +1508,9 @@ function App() {
             }
           />
         )}
-        <div className="flex min-h-9 items-center gap-4">
-          {status && <DeviceHeading device={status.device} onEdit={() => setEditOpen(true)} />}
+        {!isSettings && <>
+        <div className="flex min-h-9 items-center gap-2">
+          {status && <DeviceHeading linked={linked} device={status.device} onEdit={() => setEditOpen(true)} />}
           {status &&
             (running ? (
               <Button variant="destructive" icon={<PowerIcon />} loading={busy === "power"} onClick={power}>
@@ -1379,19 +1521,19 @@ function App() {
                 Start
               </Button>
             ))}
+          <Button shape="square" aria-label="Settings" title="Settings" icon={<GearIcon />}
+            onClick={() => void invoke("open_settings").catch(e => fail("Couldn't open settings", e))} />
         </div>
-        <Section title="Dashboard">
+        <Section title="Health">
           <Row>
-            <span className="min-w-0 flex-1 truncate text-base text-kumo-default">{status?.dashboard ?? <span className="text-kumo-subtle">Not set</span>}</span>
-            {status && !status.dashboardFixed && (
-              <Tooltip content="Unpair before changing dashboards" disabled={!status.paired} render={
-                <span>
-                  <Button disabled={status.paired} onClick={() => setDashboardOpen(true)}>
-                    {status.dashboard ? "Change" : "Set up"}
-                  </Button>
-                </span>
-              } />
-            )}
+            <Badge variant={status?.connected ? "primary" : "secondary"}>{status?.connected ? "Connected" : "Disconnected"}</Badge>
+            <span role="status" className="truncate text-sm">{engine}{status?.viewer && " ? " + status.viewer}</span>
+            {status?.permissions && <span className="truncate text-sm text-kumo-subtle">{permissionLabels(status.permissions).join(", ")}</span>}
+          </Row>
+        </Section>
+        <Section title="Pair">
+          <Row>
+            <span className="min-w-0 flex-1 truncate text-sm text-kumo-default">{status?.dashboard ?? <span className="text-kumo-subtle">Not set</span>}</span>
           </Row>
           <Row>
             <PairingStatus status={status} />
@@ -1399,20 +1541,18 @@ function App() {
               <Button variant="destructive" icon={<LinkBreakIcon />} onClick={() => setUnpairOpen(true)}>
                 Unpair
               </Button>
-            ) : status?.dashboard ? (
+            ) : status ? (
               <>
-                {status?.code && <CopyButton text={status.code} label="Copy" onFail={fail} />}
-                <Button variant={status?.code ? "secondary" : "primary"} disabled={status.held} title={status.locked ? "Unlock first" : status.held ? "Reconnect first" : undefined} icon={status?.code ? <ArrowsClockwiseIcon /> : <LinkIcon />} loading={busy === "pair"} onClick={pair}>
-                  {status?.code ? "Regenerate" : "Pair"}
+                {status.code && <CopyButton text={status.code} label="Copy" onFail={fail} />}
+                <Button variant={status.code ? "secondary" : "primary"} disabled={status.held} title={status.locked ? "Unlock first" : status.held ? "Reconnect first" : undefined} icon={<LinkIcon />} onClick={() => setDashboardOpen(true)}>
+                  {status.code ? "Show code" : "Pair"}
                 </Button>
               </>
-            ) : (
-              <span className="text-base text-kumo-subtle">Set up the dashboard to pair</span>
-            )}
+            ) : null}
           </Row>
           {status?.problem && (
             <Row>
-              <span role="status" className="flex min-w-0 flex-1 items-start gap-2 text-base text-kumo-default">
+              <span role="status" className="flex min-w-0 flex-1 items-start gap-2 text-sm text-kumo-default">
                 <span className="flex h-lh items-center"><WarningCircleIcon aria-hidden className="text-kumo-warning" /></span>
                 {status.problem}
               </span>
@@ -1421,7 +1561,7 @@ function App() {
         </Section>
         <Section title="Access">
           <ActionRow
-            label={status?.held && !status.locked ? "Disconnected" : "Disconnect now"}
+            label="Dashboard link"
             description={
               status?.locked
                 ? "The emergency lock keeps Remote disconnected."
@@ -1451,6 +1591,12 @@ function App() {
               </Button>
             )}
           </ActionRow>
+        </Section>
+        {updates.section}
+        </>}
+        {isSettings && <>
+        <fieldset disabled={linked || !status} className="grid min-w-0 gap-5 disabled:opacity-75">
+        <Section title="Access">
           <SettingRow
             id="auto-engine"
             label="Start automatically"
@@ -1467,45 +1613,15 @@ function App() {
             disabled={settingsBusy}
             onChange={(notifyViewers) => saveSettings({ notifyViewers })}
           />
-        </Section>
-        <Section title="Health">
-          <Fact label="Connection">
-            {!status?.paired ? (
-              <span className="text-kumo-subtle">Not connected</span>
-            ) : status.held ? (
-              <Badge variant="secondary">{status.locked ? "Locked" : "Disconnected"}</Badge>
-            ) : (
-              <Badge variant={status.connected ? "primary" : "secondary"}>{status.connected ? "Connected" : "Reconnecting"}</Badge>
-            )}
-          </Fact>
-          <Fact label="Engine">
-            <span role="status">{engine}</span>
-            {status?.engineVersion && <span className="text-kumo-subtle">{status.engineVersion.slice(0, 12)}</span>}
-          </Fact>
-          {running && status?.engineUptime != null && <Fact label="Engine uptime">{uptimeText(status.engineUptime)}</Fact>}
-          <Fact label="System uptime">{status ? uptimeText(status.uptime) : <span className="text-kumo-subtle">Not available</span>}</Fact>
           <Row>
-            <div className="grid min-w-0 flex-1 grid-cols-2 gap-6">
-              <LoadMeter label="CPU" value={status?.cpu} />
-              <LoadMeter label="Memory" value={status?.memory} />
-            </div>
+            <Input label="Emergency lock shortcut" placeholder="Ctrl+Alt+Shift+L" value={shortcut ?? savedShortcut}
+              onChange={e => setShortcut(e.currentTarget.value)} />
+            <Button disabled={settingsBusy || (shortcut ?? savedShortcut) === savedShortcut}
+              onClick={() => saveSettings({ lockShortcut: shortcut?.trim() || null })}>Save</Button>
           </Row>
-          <Fact label="Active viewer">
-            {!running ? (
-              <span className="text-kumo-subtle">Not running</span>
-            ) : status?.viewer ? (
-              <>
-                <span className="truncate">{status.viewer}</span>
-                {status.permissions ? permissionLabels(status.permissions).map((l) => <Badge key={l} variant="secondary">{l}</Badge>) : status.access && <Badge variant="secondary">{status.access}</Badge>}
-              </>
-            ) : status?.streaming ? (
-              "Someone is streaming this computer"
-            ) : (
-              <span className="text-kumo-subtle">No one is connected</span>
-            )}
-          </Fact>
         </Section>
         <Section title="This computer">
+          {updates.channelPicker}
           <SettingRow
             id="startup"
             label="Start with Windows"
@@ -1530,25 +1646,20 @@ function App() {
           <SettingRow
             id="keep-in-tray"
             label="Keep running when closed"
-            description="Closing the window leaves Remote in the notification area, connected. Quit there or below to exit."
+            description="Keep Remote in the notification area."
             checked={settings?.keepInTray ?? true}
             disabled={settingsBusy}
             onChange={(keepInTray) => saveSettings({ keepInTray })}
           />
           <Row>
             <span className="grid min-w-0 flex-1 gap-0.5">
-              <span className="text-base text-kumo-default">Diagnostics</span>
-              <span className="truncate text-sm text-kumo-subtle selectable">{exported ? `Saved to ${exported}` : "Save a report of this computer's status to a file."}</span>
+              <span className="text-sm text-kumo-default">Diagnostics</span>
+              <span className="truncate text-sm text-kumo-subtle selectable">{exported ? `Saved to ${exported}` : ""}</span>
             </span>
             <Button icon={<FileArrowDownIcon />} loading={busy === "export"} onClick={() => void exportDiagnostics()}>
               Export
             </Button>
           </Row>
-          <ActionRow label="Quit Remote" description="Ends any stream and closes Remote completely. No one can connect until it runs again.">
-            <Button icon={<SignOutIcon />} loading={busy === "quit"} onClick={() => { setBusy("quit"); void invoke("quit_app"); }}>
-              Quit
-            </Button>
-          </ActionRow>
         </Section>
         <Section title="Privacy" action={
           <Button variant="ghost" size="sm" aria-label="Reset Privacy section to defaults" disabled={settingsBusy || !settings || running || !!status?.connected || (settings.shareHealth === privacyDefaults.shareHealth && (Object.keys(privacyDefaults.allow) as (keyof Permissions)[]).every(k => settings.allow[k] === privacyDefaults.allow[k]))}
@@ -1556,10 +1667,9 @@ function App() {
             Reset section
           </Button>
         }>
-          <Row><p className="text-base text-kumo-subtle">Turning off input, administrator access, display switching or sound stops streaming. Select Start to resume with the new limits.{(running || status?.connected) && " While connected to the dashboard you can only turn things off. Disconnect to allow more or to reset this section."}</p></Row>
           {status?.settingsProblem && (
             <Row>
-              <span role="status" className="flex min-w-0 flex-1 items-start gap-2 text-base text-kumo-default">
+              <span role="status" className="flex min-w-0 flex-1 items-start gap-2 text-sm text-kumo-default">
                 <span className="flex h-lh items-center"><WarningCircleIcon aria-hidden className="text-kumo-warning" /></span>
                 {status.settingsProblem}
               </span>
@@ -1607,13 +1717,7 @@ function App() {
           />
         </Section>
         <Section title="Remote power">
-          <Row>
-            <p className="text-sm text-kumo-subtle">
-              The dashboard owner can request the actions you allow here. The emergency lock blocks all requests.
-              {(running || status?.connected) && " Disconnect from the dashboard to allow an action."}
-              {status?.powerSettings?.editable === false && " Remote couldn't locate its settings."}
-            </p>
-          </Row>
+          {status?.powerSettings?.editable === false && <Row>Remote couldn't locate its settings.</Row>}
           {powerActions.map(([action, label]) => {
             const config = status?.powerSettings;
             const allowed = config?.allowed.includes(action) ?? false;
@@ -1635,15 +1739,12 @@ function App() {
         <WakeSection status={status} running={running} busy={settingsBusy} onChange={wakeOthers => saveSettings({ wakeOthers })} />
         <TerminalSection status={status} running={running} busy={settingsBusy} onAllow={allowTerminal} onEnd={endTerminal} />
         <TransferSection locked={status?.locked ?? false} />
-        {updates.section}
+        <VirtualDisplaySection linked={linked} />
+        </fieldset>
+        </>}
       </main>
       {updates.dialogs}
-      <DashboardDialog
-        open={dashboardOpen}
-        saved={status?.dashboard ?? null}
-        onOpenChange={setDashboardOpen}
-        onSaved={setStatus}
-      />
+      <PairDialog open={dashboardOpen} status={status} onOpenChange={setDashboardOpen} onStatus={setStatus} />
       <EditDeviceDialog open={editOpen} device={status?.device ?? null} systemName={status?.systemName ?? ""} onOpenChange={setEditOpen} onSaved={setStatus} />
       <ResetPrivacyDialog open={resetPrivacyOpen} onOpenChange={setResetPrivacyOpen} onConfirm={() => saveSettings(privacyDefaults)} />
       <UnlockDialog open={unlockOpen} onOpenChange={setUnlockOpen} busy={busy === "lock"} onConfirm={() => void unlock()} />
