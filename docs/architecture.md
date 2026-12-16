@@ -26,7 +26,7 @@ Browser (Preact) ---- HTTPS ----> Reverse proxy ---- HTTP ----> Dashboard server
                                                               /api/terminal/*  owner terminal WebSocket (step-up re-verification)
                                                               /api/history, /api/browsers, /api/settings
                                                               /           built page
-                                                              state: .data/auth.json, activity journal beside it
+                                                              state: auth.json in a per-user data folder, activity journal beside it
 
 Host app window ---- Tauri IPC ----> Rust commands
                                      status, start, stop, pair, unpair, forget_pairing, edit_device,
@@ -60,14 +60,23 @@ Dashboard server (`apps/dashboard/server`), beyond sign-in and the device relay 
 - `history.ts`: the owner's deletion of ended session history. `activity.ts` holds the journal and its retention.
 - `browsers.ts`: a signed-in person's own browser sessions, which they can sign out.
 
-Host app (`apps/desktop/src`): `policy.rs` (viewer permissions), `power.rs` (power actions), `wake.rs` (adapter reports and magic packets), `terminal.rs` (the owner's terminal in a pseudoconsole), `settings.rs` (`settings.json` and the emergency lock), `transfer.rs` (clipboard and files) and `tray.rs` (notification area icon, notifications, single instance), beside `bridge.rs`, `credstore.rs`, `platform.rs` and `updates.rs`.
+Host app (`apps/desktop/src`): `policy.rs` (viewer permissions), `power.rs` (power actions), `wake.rs` (adapter reports and magic packets), `terminal.rs` (the owner's terminal in a pseudoconsole), `settings.rs` (`settings.json` and the emergency lock), `transfer.rs` (clipboard and files), `virtual_display.rs` (the virtual display, see [below](#virtual-display)) and `tray.rs` (notification area icon, notifications, single instance), beside `bridge.rs`, `credstore.rs`, `platform.rs` and `updates.rs`.
 
 Dashboard page (`apps/dashboard/src`): `pages/` for devices, sessions, the connect and session pages, history, users, settings and account; `lib/stream.ts` and `lib/stream-adapt.ts` for the viewer and its adaptation; `lib/shortcuts.ts` (custom shortcuts), `lib/native-touch.ts`, `lib/preferences.ts` (viewer settings backup) and `lib/vt.ts` (the terminal's small VT emulator).
+
+## Virtual display
+
+The host app can add a screen that isn't a physical monitor. Viewers stream it as another display, or as the only display while the monitors are off. Engines list it like any other display: the host re-reads Windows' display list at every health report (every five seconds, and right after a change), and the engine looks up the display again at every switch, so no restart is needed.
+
+- **Driver installation.** Install [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases) separately with its official installer. Settings links to the releases when the driver is missing. Remote no longer bundles the driver or elevates the per-user application to install it. The driver installer manages its own settings directory and XML file.
+- **On, off and modes.** Turning it on attaches the virtual monitor to the desktop, to the right of the others, at 1920 × 1080, 2560 × 1440 or 3840 × 2160 and 60, 120 or 144 Hz. Turning it off detaches it, like Windows' "Disconnect this display". Both are ordinary display settings for the signed-in user, with no administrator rights and no driver restart. The app won't turn it off while it is the only display on.
+- **From the dashboard.** During a session the dashboard's owner can turn it on at a mode or off from the session's monitor menu. The request is the viewer line `virtual on WIDTHxHEIGHT@HZ` or `virtual off`. The dashboard passes it only from the owner, only when the stream may switch displays, only for a mode the host offers, and at most every two seconds. The host checks again: the stream's `displays` permission after this computer's own limit, the host opt-in `virtual-display.json` beside `settings.json` (on unless turned off in the window; launch pins it, like `power.json`, so edits behind the window's back can't widen it), the emergency lock, an installed driver, and one change at a time. These lines never reach the engine. The health report has `virtualDisplay` only when the driver is installed and the opt-in is on, outside the lock.
+- **Uninstall.** Remote does not uninstall the driver. In Device Manager, open **Display adapters**, right-click **Virtual Display Driver**, choose **Uninstall device**, and select the option to remove the driver. Or, in an administrator terminal, run `pnputil /enum-devices /class Display` and `pnputil /remove-device <instance id>` for the Virtual Display Driver, then `pnputil /enum-drivers`, find the `oemNN.inf` whose original name is `mttvdd.inf`, and run `pnputil /delete-driver oemNN.inf /uninstall /force`. Then delete `C:\VirtualDisplayDriver`. Uninstalling Remote leaves the driver installed.
 
 ## Trust boundaries
 
 1. Browser to dashboard server. Every `/api` route except the public sign-in routes requires a valid server-side session cookie. State-changing requests must come from the dashboard's own origin. See [security.md](security.md).
-2. Dashboard server to disk. Account data lives in one file, `.data/auth.json`, outside version control.
+2. Dashboard server to disk. Account data lives in one file, `auth.json`, in a per-user data folder outside the checkout (see `REMOTE_AUTH_FILE`).
 3. Window to Rust in the host app. The window can call only the registered commands, and its CSP allows connections to Tauri IPC alone.
 4. Host to GitHub. Both apps read public release metadata and may send a token from the environment, see [configuration.md](configuration.md).
 5. Engine to the network. The shipped engine has no listener: it is a child process of the host app that talks over stdin and stdout, and the host app relays its records over the authenticated dashboard connection. [deploy/Caddyfile](../deploy/Caddyfile) is for a stock Moonlight Web server and is not part of this path.

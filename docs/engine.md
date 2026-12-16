@@ -79,4 +79,4 @@ Original Remote code is MIT licensed. The engine and the patch that binds its HT
 
 Open question, to settle with legal review before any public distribution: shipping the engine in one installer with the host app, and having the dashboard embed the engine's stream UI, might create a combined work under the GPL, or the pieces might be separate programs that communicate over HTTP. Separate repositories and submodules do not decide this. This document makes no conclusion.
 
-Third-party packages keep their own licenses. The dashboard and host UI builds copy the Inter font's license file into their assets as `inter-license.txt`. `@cloudflare/kumo` (MIT) is a dependency of both UIs, and Inter (`@fontsource-variable/inter`) is OFL-1.1 licensed.
+Third-party packages keep their own licenses. The dashboard and host UI builds copy the Inter font's license file into their assets as `inter-license.txt`. `@cloudflare/kumo` (MIT) is a dependency of both UIs, and Inter (`@fontsource-variable/inter`) is OFL-1.1 licensed. Virtual Display Driver is installed separately. See [architecture.md](architecture.md#virtual-display).

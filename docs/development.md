@@ -62,7 +62,7 @@ The version comes from `apps/desktop/tauri.conf.json`. The settings are in `bund
 | Silent install | `Remote_<version>_x64-setup.exe /S`. Add `/D=<folder>` last on the command line, with no quotes, to choose the folder |
 | Uninstall | Add or remove programs, or `<folder>\uninstall.exe /S` |
 | Uninstall registry entry | `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Remote` |
-| User settings | `%APPDATA%\dev.remote.host`, never removed. The hooks turn the uninstaller's "delete app data" option off, so `/DELETEAPPDATA` and the check box do nothing |
+| User settings | `%APPDATA%\dev.remote.host` and the pairing credential in Credential Manager. Uninstalling keeps them unless "Delete the application data" is ticked (or `/DELETEAPPDATA` is passed), which removes both. Updates never remove them |
 
 Installing a newer version over an existing one replaces the program files, the engine and `ENGINE_COMMIT.txt`, and keeps the folder, the settings and the shortcut. A copy made by hand, for example `%LOCALAPPDATA%\Programs\Remote\Remote.exe`, is not tracked by the installer. To replace it, install with `/D=%LOCALAPPDATA%\Programs\Remote`. The installer is unsigned, so Windows SmartScreen may warn on first run.
 
@@ -73,16 +73,15 @@ There is one app and one dashboard. Both are always "Remote": the app keeps the 
 | Channel | Branch | Releases | Takes |
 | --- | --- | --- | --- |
 | Stable | `main` | `vX.Y.Z` | stable |
-| Beta | `dev` | `vX.Y.Z-beta.N`, a GitHub pre-release | beta and stable |
-| Experimental | `experimental` | `vX.Y.Z-experimental.N`, a pre-release | all three |
+| Dev | `dev` | `vX.Y.Z-dev.N`, a GitHub pre-release | dev and stable |
 
-The newest version among the channels a person follows wins. The channel is a setting: in the app's Updates section (saved in `settings.json`, defaulting to the build's own channel, or stable), and for the dashboard in Settings, General, Updates (owner only, saved in `auth.json`, preset by `REMOTE_UPDATE_CHANNEL`). Both show the installed version and the channel it was built from, such as "Remote 1.4.0 · Beta". The app installs verified updates; the dashboard only tells the owner about them. In the app, choosing a less stable channel is a widening change, so it waits until no dashboard link is up, like other permissions.
+The newest version among the channels a person follows wins. The channel is a setting: in the app's Updates section (saved in `settings.json`, defaulting to the build's own channel, or stable), and for the dashboard in Settings, General, Updates (owner only, saved in `auth.json`, preset by `REMOTE_UPDATE_CHANNEL`). Both show the installed version and build channel. The dashboard header and desktop title also show the build channel. Existing saved Beta and Experimental preferences are read as Dev. The app installs verified updates; the dashboard only tells the owner about them. In the app, choosing a less stable channel is a widening change, so it waits until no dashboard link is up, like other permissions.
 
-Each build is stamped with what it was made as. `release.yml` derives it from the branch: `main` stable, `dev` beta (`X.Y.Z-beta.<run number>`), `experimental` experimental, and anything else development, which is never offered updates. Local builds are development unless stamped: `npm run host -- --installer --channel-stamp beta --prerelease 3`, or for the dashboard `npm run build -w apps/dashboard -- --channel-stamp stable`. A dashboard built from a checkout of a release tag is stamped as that release by itself. The signed release manifest records the channel, and both verifiers refuse a manifest whose channel disagrees with its version's suffix or with GitHub's pre-release flag, so a signed beta can't be passed off as stable.
+Each build is stamped with what it was made as. `release.yml` derives it from the branch: `main` for Stable, `dev` for Dev (`X.Y.Z-dev.<run number>`), and other branches for Development, which is never offered updates. Local builds are development unless stamped: `npm run host -- --installer --channel-stamp dev --prerelease 3`, or for the dashboard `npm run build -w apps/dashboard -- --channel-stamp stable`. A dashboard built from a checkout of a release tag is stamped as that release by itself. The signed release manifest records the channel, and both verifiers refuse a manifest whose channel disagrees with its version's suffix or with GitHub's pre-release flag, so a signed dev can't be passed off as stable.
 
-**Version order.** Versions are `X.Y.Z` with an optional `-beta.N` or `-experimental.N`, with no leading zeros, and both the app and the dashboard refuse any other form. They compare as semantic versions: the numbers first, then a pre-release sorts before the release with the same numbers, and `N` compares as a number (`beta.10` is newer than `beta.9`). Between the two pre-release kinds of the same `X.Y.Z`, `experimental` sorts after `beta` (by name), so someone following Experimental always gets the experimental build when both exist, and a beta made after its own stable release is never offered (bump `X.Y.Z` on `dev` after each stable release). Each check reads at most the five newest releases of the followed channels.
+**Version order.** Versions are `X.Y.Z` with an optional `-dev.N`, with no leading zeros, and both the app and the dashboard refuse any other form. They compare as semantic versions: the numbers first, then a pre-release sorts before the release with the same numbers, and `N` compares as a number (`dev.10` is newer than `dev.9`). Bump `X.Y.Z` on `dev` after each Stable release so subsequent Dev builds sort above it. Each check reads at most the five newest releases of the followed channels.
 
-**Dashboards run from a branch.** A dashboard built from a branch checkout, not a release tag, is a development build and lists no updates, so its owner won't hear of security releases. Stamp it for the channel you follow, for example `REMOTE_CHANNEL_STAMP=beta REMOTE_PRERELEASE=1 npm run build -w apps/dashboard`.
+**Dashboards run from a branch.** A dashboard built from a branch checkout, not a release tag, is a development build and lists no updates, so its owner won't hear of security releases. Stamp it for the channel you follow, for example `REMOTE_CHANNEL_STAMP=dev REMOTE_PRERELEASE=1 npm run build -w apps/dashboard`.
 
 Switching to a more stable channel never downgrades on its own. The current build stays until that channel has a newer version. Until then the app offers "Install <version> from <channel>", only when that release's manifest says it reads this computer's data (`dataSchema`).
 
@@ -104,7 +103,7 @@ Rust unit tests in `apps/desktop/src` cover version parsing, release filtering, 
 
 ## Continuous integration
 
-The project uses three long-lived branches: `dev` for development, `main` for stable releases and `experimental` for experiments. `remote` and `remote-engine` use the same names. Both repositories run CI on pushes to those branches and on every pull request. Dependabot opens its weekly pull requests against `dev`.
+The project uses two long-lived branches, `dev` for Dev pre-releases and `main` for Stable releases. `remote` and `remote-engine` use the same names. Both repositories run CI on pushes to those branches and on every pull request. Dependabot opens its weekly pull requests against `dev`.
 
 `.github/workflows/ci.yml`:
 
@@ -112,7 +111,7 @@ The project uses three long-lived branches: `dev` for development, `main` for st
 | --- | --- | --- |
 | Dashboard and desktop UI | Ubuntu | `npm ci`, `npm run check`, `node --test apps/dashboard/server/*.test.ts`, `npm run build` |
 | Desktop host | Windows | `npm ci`, desktop UI build, `cargo check --locked`, `cargo test --locked` |
-| Engine submodule | Ubuntu | Recursive checkout, no missing or modified submodule, pinned commit is in the history of `remote-engine` `main`, `dev` or `experimental` |
+| Engine submodule | Ubuntu | Recursive checkout, no missing or modified submodule, the pinned commit is in the history of `remote-engine` `main` for Stable, or `main` or `dev` for other targets |
 
 `remote-engine` is public, so the submodule needs no token.
 

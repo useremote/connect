@@ -115,7 +115,7 @@ npm run host               # builds the engine, the window UI and the host app
 npm run host -- --installer   # per-user NSIS installer
 ```
 
-In the dashboard choose **Devices**, then **Add device**, copy the setup string, and paste it into the host app. Pair with the one-time code, then choose **Start**. Full commands, tests and CI are in [docs/development.md](docs/development.md).
+In the host app choose **Pair**. Enter the code it shows in **Add device** in the dashboard, or choose **Pair on this device** to confirm in the browser, then choose **Start**. Without a built-in dashboard address, choose **Use a different dashboard** in the pair dialog and enter the dashboard's address. Full commands, tests and CI are in [docs/development.md](docs/development.md).
 
 | Command | Purpose |
 | --- | --- |
