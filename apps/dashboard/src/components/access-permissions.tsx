@@ -159,7 +159,7 @@ export function TemporaryPermissions() {
       <Text as="h2" id="temporary-permissions" variant="heading">Temporary permissions</Text>
       <Card>
         {active.length === 0
-          ? <Row className="text-base text-kumo-subtle">No active temporary permissions. Use a device’s Permissions menu to grant temporary access.</Row>
+          ? <Row className="text-base text-kumo-subtle">No active temporary permissions.</Row>
           : active.map(override => {
             const allowed = permissions.filter(key => override.permissions?.[key]).map(key => labels[key]);
             const summary = [override.access && accessLabel[override.access], ...allowed].filter(Boolean).join(", ");

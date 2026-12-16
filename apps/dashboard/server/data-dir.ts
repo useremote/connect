@@ -15,7 +15,7 @@ import { basename, dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 /** The auth.json schema this build reads and writes. Raise it, and add a step to MIGRATIONS, when the file changes shape. */
-export const AUTH_SCHEMA = 1;
+export const AUTH_SCHEMA = 2;
 /** How many auth.json backups are kept. */
 export const BACKUPS = 5;
 /** Backups older than this many days are deleted: they hold secrets and revocations that have since changed. */
@@ -32,6 +32,7 @@ export const activityFile = (authFile: string) => authFile + ".activity.sqlite";
 /** Each step takes the data from schema `i` to `i + 1`. Schema 0 is a file from before the field existed. */
 const MIGRATIONS: ((data: Record<string, unknown>) => void)[] = [
   () => {}, // 0 → 1: only the schema field is new.
+  () => {}, // 1 → 2: older dashboards must refuse PIN-protected and multi-device invites.
 ];
 
 export class DataError extends Error {}

@@ -262,3 +262,17 @@ test("the reset command refuses newer data, with or without a running dashboard,
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("schema 1 is backed up before enabling schema 2 invitations", () => {
+  const dir = folder();
+  try {
+    const file = join(dir, "auth.json");
+    const before = JSON.stringify({ schema: 1, grants: [{ id: "existing" }] });
+    writeFileSync(file, before);
+    const backup = prepareAuthFile(file);
+    assert.equal(readFileSync(backup, "utf8"), before);
+    assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), { schema: 2, grants: [{ id: "existing" }] });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

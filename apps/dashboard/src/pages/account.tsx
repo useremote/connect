@@ -4,8 +4,9 @@ import { Button } from "@cloudflare/kumo/components/button";
 import { Dialog } from "@cloudflare/kumo/components/dialog";
 import { DropdownMenu } from "@cloudflare/kumo/components/dropdown";
 import { Input } from "@cloudflare/kumo/components/input";
-import { DesktopIcon, DeviceMobileIcon, DotsThreeIcon, IdentificationCardIcon, KeyIcon, PasswordIcon, PencilSimpleIcon, PlusIcon, ShieldCheckIcon, TrashIcon, UsbIcon, VaultIcon } from "@phosphor-icons/react";
-import { actions, toasts, useStore } from "../lib/store";
+import { DesktopIcon, DeviceMobileIcon, DotsThreeIcon, IdentificationCardIcon, KeyIcon, PasswordIcon, PencilSimpleIcon, PlusIcon, ShieldCheckIcon, TrashIcon, UsbIcon, UserIcon, VaultIcon } from "@phosphor-icons/react";
+import { actions, failed, setState, toasts, useStore } from "../lib/store";
+import { call } from "../lib/remote-backend";
 import type { Passkey } from "../lib/types";
 import { Card, ConfirmDialog, Meta, PageHeader, Row, SectionHeading, req } from "../components/common";
 import { AppShell } from "../components/shell";
@@ -58,7 +59,7 @@ function DialogForm({
   children,
 }: {
   title: string;
-  description: ReactNode;
+  description?: ReactNode;
   submit: string;
   busy: boolean;
   onSubmit: () => void;
@@ -77,7 +78,7 @@ function DialogForm({
     >
       <div className="grid gap-1.5">
         <Dialog.Title className="text-lg font-semibold">{title}</Dialog.Title>
-        <Dialog.Description className="text-base text-kumo-subtle">{description}</Dialog.Description>
+        {description && <Dialog.Description className="text-base text-kumo-subtle">{description}</Dialog.Description>}
       </div>
       {children && <div className="grid gap-4">{children}</div>}
       <div className="flex flex-wrap items-center gap-2">
@@ -279,11 +280,165 @@ function SsoForm({ onDone }: { onDone: () => void }) {
   );
 }
 
+// ---------- profile ----------
+
+/** Mounts each time the dialog opens, so it always starts from the saved profile. */
+function ProfileForm({ onDone }: { onDone: () => void }) {
+  const me = useStore((s) => s.me);
+  // Password sign-in uses the email, so it's required once a password is set.
+  const emailRequired = useStore((s) => !!s.authSettings?.password);
+  const [name, setName] = useState(me?.name ?? "");
+  const [email, setEmail] = useState(me?.email ?? "");
+  const [busy, setBusy] = useState(false);
+  return (
+    <DialogForm
+      title="Edit profile"
+      submit="Save"
+      busy={busy}
+      onCancel={onDone}
+      onSubmit={async () => {
+        setBusy(true);
+        const saved = await actions.updateProfile(name.trim(), email.trim());
+        setBusy(false);
+        if (saved) onDone();
+      }}
+    >
+      <Input label={req("Name")} autoComplete="name" value={name} onChange={(e) => setName(e.currentTarget.value)} maxLength={80} required autoFocus />
+      <Input label={emailRequired ? req("Email") : "Email"} required={emailRequired || undefined} type="email" autoComplete="email" value={email} onChange={(e) => setEmail(e.currentTarget.value)} maxLength={254} />
+    </DialogForm>
+  );
+}
+
+function ProfileSection({ onEdit }: { onEdit: () => void }) {
+  const me = useStore((s) => s.me);
+  return (
+    <section className="grid grid-cols-[minmax(0,1fr)] gap-3">
+      <SectionHeading title="Profile" />
+      <Card>
+        <Method
+          icon={<UserIcon />}
+          name={me?.name ?? ""}
+          detail={me?.email || "No email"}
+          action={<Button icon={<PencilSimpleIcon />} onClick={onEdit}>Edit</Button>}
+        />
+      </Card>
+    </section>
+  );
+}
+
+// ---------- members ----------
+
+type MemberAccount = { name: string; email: string; password: { changedAt: string } | null };
+
+function MemberProfileForm({ account, onSaved, onDone }: { account: MemberAccount; onSaved: (a: MemberAccount) => void; onDone: () => void }) {
+  const [name, setName] = useState(account.name);
+  const [busy, setBusy] = useState(false);
+  return (
+    <DialogForm
+      title="Edit profile"
+      submit="Save"
+      busy={busy}
+      onCancel={onDone}
+      onSubmit={async () => {
+        setBusy(true);
+        try {
+          onSaved(await call<MemberAccount>("PATCH", "/api/member/profile", { name: name.trim() }));
+          toasts.add({ title: "Profile saved", timeout: 5000 });
+          onDone();
+        } catch (e) {
+          failed("Couldn't save your profile", e);
+        } finally {
+          setBusy(false);
+        }
+      }}
+    >
+      <Input label={req("Name")} autoComplete="name" value={name} onChange={(e) => setName(e.currentTarget.value)} maxLength={80} required autoFocus />
+    </DialogForm>
+  );
+}
+
+function MemberPasswordForm({ hasPassword, onSaved, onDone }: { hasPassword: boolean; onSaved: (a: MemberAccount) => void; onDone: () => void }) {
+  const [current, setCurrent] = useState("");
+  const [next, setNext] = useState("");
+  const [again, setAgain] = useState("");
+  const [busy, setBusy] = useState(false);
+  return (
+    <DialogForm
+      title={hasPassword ? "Change password" : "Set a password"}
+      description="At least 12 characters."
+      submit={hasPassword ? "Update password" : "Set password"}
+      busy={busy}
+      onCancel={onDone}
+      onSubmit={async () => {
+        if (next !== again) return toasts.add({ title: "The new passwords don't match", timeout: 5000 });
+        setBusy(true);
+        try {
+          onSaved(await call<MemberAccount>("PUT", "/api/member/password", { current, next }));
+          toasts.add({ title: hasPassword ? "Password updated" : "Password set", timeout: 5000 });
+          onDone();
+        } catch (e) {
+          failed("Couldn't save the password", e);
+        } finally {
+          setBusy(false);
+        }
+      }}
+    >
+      {hasPassword && <Input label={req("Current password")} type="password" autoComplete="current-password" value={current} onChange={(e) => setCurrent(e.currentTarget.value)} required autoFocus />}
+      <Input label={req("New password")} type="password" autoComplete="new-password" minLength={12} value={next} onChange={(e) => setNext(e.currentTarget.value)} required autoFocus={!hasPassword} />
+      <Input label={req("Confirm new password")} type="password" autoComplete="new-password" minLength={12} value={again} onChange={(e) => setAgain(e.currentTarget.value)} required />
+    </DialogForm>
+  );
+}
+
+/** An invited member's account: their name and password. Access itself is the owner's to change. */
+function MemberAccountPage() {
+  const me = useStore((s) => s.me);
+  const [account, setAccount] = useState<MemberAccount | null>(null);
+  const [open, setOpen] = useState<"profile" | "password" | null>(null);
+  const [shown, setShown] = useState<"profile" | "password" | null>(null);
+  useEffect(() => {
+    call<MemberAccount>("GET", "/api/member/account").then(setAccount, (e) => failed("Couldn't load your account", e));
+  }, []);
+  const saved = (a: MemberAccount) => {
+    setAccount(a);
+    if (me) setState({ me: { ...me, name: a.name, initials: initialsOf(a.name) } });
+  };
+  const show = (o: "profile" | "password") => { setShown(o); setOpen(o); };
+  const props = (o: "profile" | "password") => ({ open: open === o, onOpenChange: (next: boolean) => (next ? show(o) : setOpen(null)) });
+  return (
+    <AppShell crumbs={[{ label: "Account settings" }]}>
+      <PageHeader title="Account settings" />
+      <ProfileSection onEdit={() => account && show("profile")} />
+      <section className="grid grid-cols-[minmax(0,1fr)] gap-3">
+        <SectionHeading title="Sign-in methods" />
+        <Card>
+          <Method
+            icon={<PasswordIcon />}
+            name="Password"
+            detail={account?.password ? `Last changed ${dateFormat.format(new Date(account.password.changedAt))}` : "Not set"}
+            status={account?.password && on()}
+            action={<Button disabled={!account} onClick={() => show("password")}>{account?.password ? "Change password" : "Set password"}</Button>}
+          />
+        </Card>
+      </section>
+      <MethodDialog {...props("profile")}>{shown === "profile" && account && <MemberProfileForm account={account} onSaved={saved} onDone={() => setOpen(null)} />}</MethodDialog>
+      <MethodDialog {...props("password")}>{shown === "password" && account && <MemberPasswordForm hasPassword={!!account.password} onSaved={saved} onDone={() => setOpen(null)} />}</MethodDialog>
+    </AppShell>
+  );
+}
+
+const initialsOf = (name: string) => name.split(/\s+/).filter(Boolean).slice(0, 2).map((w) => w[0]!.toUpperCase()).join("") || "?";
+
 // ---------- page ----------
 
-type Open = "password" | "passkey" | "key" | "totp" | "sso" | null;
+type Open = "profile" | "password" | "passkey" | "key" | "totp" | "sso" | null;
 
 export function AccountPage() {
+  const isOwner = useStore((s) => s.me?.role === "Admin");
+  return isOwner ? <OwnerAccountPage /> : <MemberAccountPage />;
+}
+
+function OwnerAccountPage() {
   const all = useStore((s) => s.passkeys);
   const settings = useStore((s) => s.authSettings);
   const [open, setOpen] = useState<Open>(null);
@@ -349,8 +504,9 @@ export function AccountPage() {
   const ssoHost = sso ? new URL(sso.issuer).host : "";
 
   return (
-    <AppShell crumbs={[{ label: "Account" }, { label: "Authentication" }]}>
-      <PageHeader title="Authentication" description="How you sign in to Remote." />
+    <AppShell crumbs={[{ label: "Account settings" }]}>
+      <PageHeader title="Account settings" />
+      <ProfileSection onEdit={() => show("profile")} />
       <section className="grid grid-cols-[minmax(0,1fr)] gap-3">
         <SectionHeading title="Sign-in methods" />
         <Card>
@@ -403,6 +559,7 @@ export function AccountPage() {
         </Card>
       </section>
 
+      <MethodDialog {...dialogProps("profile")}>{shown === "profile" && <ProfileForm onDone={close} />}</MethodDialog>
       <MethodDialog {...dialogProps("password")}>{shown === "password" && <PasswordForm hasPassword={!!settings?.password} onDone={close} />}</MethodDialog>
       <MethodDialog {...dialogProps("passkey")}>{shown === "passkey" && <CredentialForm kind="passkey" onDone={close} />}</MethodDialog>
       <MethodDialog {...dialogProps("key")}>{shown === "key" && <CredentialForm kind="key" onDone={close} />}</MethodDialog>

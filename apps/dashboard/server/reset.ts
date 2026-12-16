@@ -38,6 +38,7 @@ changeCredentials(load().revision, (d) => {
   d.sessions = {};
   d.devices = [];
   d.grants = [];
+  d.members = [];
   d.server = {};
 });
 console.log(`Done. Open ${config.origin} to create the new account.`);

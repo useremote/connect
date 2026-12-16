@@ -44,6 +44,7 @@ export interface SsoSettings {
 
 export type Access = "full" | "user" | "view";
 export interface PairedDevice {
+  identityChangedAt?: number;
   organization?: { group: string; notes: string; notify: boolean };
   id: string;
   /** SHA-256 of the credential issued to this device at pairing. Removing the device revokes it. */
@@ -57,6 +58,7 @@ export interface PairedDevice {
   wake?: WakeInfo;
 }
 export interface Grant {
+  allDevices?: boolean;
   id: string;
   email: string;
   deviceId: string;
@@ -67,13 +69,33 @@ export interface Grant {
   accepted?: boolean;
   pendingApproval?: boolean;
   hours?: number;
+  /** Grants made by one invitation share it: one link for several devices, claimed and spent together (invites.ts). */
+  invite?: string;
+  /** scrypt hash of the invitation's PIN, kept on each grant of the invitation until it is claimed. */
+  pin?: string;
+  /** Confirmed wrong PINs. The invitation is revoked at the limit. */
+  pinTries?: number;
   /** Member switches (permissions.ts). New grants are saved with `elevated: false`; see normalizeElevated. */
   permissions?: { clipboard?: boolean; files?: boolean; elevated?: boolean };
+}
+
+/** An invited person's own sign-in, created when they accept an invitation. Their grants are found by email. */
+export interface MemberAccount {
+  /** Only a successful mailbox challenge proves a self-registered address. */
+  emailVerified?: boolean;
+  /** Lowercase. Unique among members and never the owner's. */
+  email: string;
+  name: string;
+  /** scrypt hash (password.ts). Members without one sign in with an emailed code. */
+  password?: { hash: string; changedAt: string };
+  createdAt: string;
 }
 
 export interface AuthData {
   devices: PairedDevice[];
   grants: Grant[];
+  /** Invited people's accounts. Missing in files written before member passwords. */
+  members?: MemberAccount[];
   server: Record<string, unknown>;
   /** Changes on credential edits and recovery, including resets by the CLI. */
   revision: string;
@@ -138,6 +160,8 @@ export function load(): AuthData {
     const key = `${config.authFile}:${stat.mtimeMs}:${stat.size}:${stat.ino}`;
     if (cached?.key !== key) {
       const data = JSON.parse(readFileSync(config.authFile, "utf8")) as Partial<AuthData>;
+      const storedChannel: unknown = data.updateChannel;
+      if (storedChannel === "beta" || storedChannel === "experimental") data.updateChannel = "dev";
       normalizeElevated(data);
       // Existing files predate revisions. Keep their sessions valid until an edit.
       cached = { key, data: { ...empty(), ...data, revision: data.revision ?? data.owner?.id ?? "" } };
@@ -150,6 +174,7 @@ export function load(): AuthData {
 }
 
 function save(data: AuthData) {
+  data.schema = AUTH_SCHEMA;
   const now = Date.now();
   for (const [hash, s] of Object.entries(data.sessions)) if (s.expiresAt <= now) delete data.sessions[hash];
   const tmp = `${config.authFile}.${process.pid}.tmp`;
@@ -220,16 +245,30 @@ export function identity(token: string | undefined, data = load()): Owner | null
   if (session.member === undefined) return data.owner;
   const email = session.member;
   if (!email || !data.grants.some(g => g.email === email && active(g))) return null;
-  return { id: hashToken(email), email, name: email };
+  return { id: hashToken(email), email, name: memberAccount(data, email)?.name || email };
+}
+
+export function memberAccount(data: AuthData, email: string): MemberAccount | undefined {
+  return email ? data.members?.find(m => m.email === email) : undefined;
+}
+
+/** Use the current name and stable address together in approval events. */
+export function memberLabel(data: AuthData, email: string) {
+  const member = memberAccount(data, email);
+  if (!member) return email;
+  const label = member.name === email ? email : member.name + " <" + email + ">";
+  return member.emailVerified ? label : label + " (Email not verified)";
 }
 
 export function active(g: Grant) {
   return (g.expiresAt === null || g.expiresAt > Date.now()) && (g.accepted || g.inviteUntil > Date.now());
 }
 
-export function memberSession(email: string, claim?: (d: AuthData) => void, ip = "", client = "") {
+export function memberSession(email: string, claim?: (d: AuthData) => void, ip = "", client = "", expectHash?: string) {
   const token = newToken();
   const owner = update(d => {
+    if (expectHash !== undefined && memberAccount(d, email)?.password?.hash !== expectHash)
+      throw new HttpError(401, "Sign in again with your current password.");
     claim?.(d);
     if (!d.owner || !d.grants.some(g => g.email === email && active(g))) throw new HttpError(403, "No current invitation.");
     const now = Date.now();

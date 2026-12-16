@@ -62,12 +62,12 @@ export function UsersPage() {
   const [removing, setRemoving] = useState<{ name: string; grants: Grant[] } | null>(null);
   const [removeOpen, setRemoveOpen] = useState(false);
   const revoke = (name: string, grants: Grant[]) => { setRemoving({ name, grants }); setRemoveOpen(true); };
-  const [approving, setApproving] = useState<{ email: string; grant: Grant } | null>(null);
+  const [approving, setApproving] = useState<{ email: string; name: string; emailVerified?: boolean; grant: Grant } | null>(null);
   const connected = useStore((s) => s.sessions.length);
   const q = search.toLowerCase();
   const shown = users.filter((u) => !q || [u.name, u.email, u.role, ...(u.grants ?? []).map((g) => g.device)].some((v) => v?.toLowerCase().includes(q)));
   const grantsOf = (u: User) => u.grants ?? [];
-  const approve = (u: User, grant: Grant) => setApproving({ email: u.email ?? "", grant });
+  const approve = (u: User, grant: Grant) => setApproving({ name: u.name, emailVerified: u.emailVerified, email: u.email ?? "", grant });
 
   return (
     <AppShell crumbs={[{ label: "Users" }]}>
@@ -121,6 +121,7 @@ export function UsersPage() {
                               {u.name} {u.you && <span className="text-kumo-subtle">(you)</span>}
                             </span>
                             {u.email && u.email !== u.name && <span className="wrap-anywhere text-base text-kumo-subtle">{u.email}</span>}
+                            {u.emailVerified === false && <Badge variant="warning">Email not verified</Badge>}
                             {lastSignIn && <span className="text-base text-kumo-subtle lg:hidden">Signed in {lastSignIn}</span>}
                             <div className="mt-1 md:hidden">{list}</div>
                           </div>
@@ -161,7 +162,7 @@ export function UsersPage() {
         open={!!approving}
         onOpenChange={(open) => { if (!open) setApproving(null); }}
         title="Approve device access?"
-        description={approving ? "Grant " + accessLabel[approving.grant.access] + " on " + (approving.grant.device ?? "this device") + " to " + approving.email + (approving.grant.hours ? " for " + approving.grant.hours + " hours?" : " without expiration?") : ""}
+        description={approving ? "Grant " + accessLabel[approving.grant.access] + " on " + (approving.grant.device ?? "this device") + " to " + approving.name + " <" + approving.email + ">" + (approving.grant.hours ? " for " + approving.grant.hours + " hours?" : " without expiration?") + (approving.emailVerified === false ? " Email not verified." : "") : ""}
         confirm="Approve access"
         tone="primary"
         onConfirm={() => approving && actions.approveInvite(approving.grant.id, approving.email)}

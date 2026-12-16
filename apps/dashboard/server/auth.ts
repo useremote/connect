@@ -42,7 +42,7 @@ import { checkNewPassword, DUMMY_HASH, hashPassword, verifyPassword } from "./pa
 import { accountLabel, groupSecret, newSecret, qrDataUrl, verifyCode } from "./totp.ts";
 import { discover, redirectUri, start as startSso } from "./oidc.ts";
 import { clientName, clientAddress, failedSignIn } from "./activity.ts";
-import { changeCredentials, createSession, requireRevision, endOtherSessions, endSession, freshVerification, load, identity, recentlyVerified, sessionIsValid, update, type AuthData, type Owner, type StoredPasskey } from "./store.ts";
+import { changeCredentials, createSession, requireRevision, endOtherSessions, endSession, freshVerification, load, identity, memberAccount, memberSession, recentlyVerified, sessionIsValid, update, type AuthData, type MemberAccount, type Owner, type StoredPasskey } from "./store.ts";
 
 // ---------- helpers ----------
 
@@ -143,7 +143,7 @@ async function verifyNew(response: RegistrationResponseJSON | undefined, p: Pend
 async function passkeyOptions(res: ServerResponse, session?: string) {
   const { owner, passkeys, revision } = load();
   if (!owner) throw noOwner();
-  if (!passkeys.length) throw new HttpError(409, "No passkey is set up yet. Sign in another way, then add one in Account > Authentication.");
+  if (!passkeys.length) throw new HttpError(409, "No passkey is set up yet. Sign in another way, then add one in Account settings.");
   const options = await generateAuthenticationOptions({
     rpID: config.rpID,
     allowCredentials: passkeys.map((p) => ({ id: p.id, transports: p.transports })),
@@ -213,13 +213,21 @@ export const publicRoutes: Routes = {
     // Hold a place in the limit before the slow hash, so simultaneous guesses count against it too.
     const release = reserve("Password");
     let ok: boolean, owner: Owner | null, password: AuthData["password"], totp: AuthData["totp"], revision: string;
+    let member: MemberAccount | undefined, anyPassword: boolean;
+    const email = text(body.email).toLowerCase();
     try {
-      ({ owner, password, totp, revision } = load());
-      const email = text(body.email).toLowerCase();
+      let members: AuthData["members"];
+      ({ owner, password, totp, revision, members } = load());
       const given = typeof body.password === "string" ? body.password : "";
       const emailMatches = !!owner?.email && owner.email.toLowerCase() === email;
-      ok = (await verifyPassword(given, password && emailMatches ? password.hash : DUMMY_HASH)) && !!password && emailMatches;
-      if (!ok) {
+      // Invited members sign in here too, with the password they made when they accepted. One hash either way.
+      member = emailMatches ? undefined : members?.find(m => m.email === email && m.password);
+      anyPassword = !!password || !!members?.some(m => m.password);
+      const stored = password && emailMatches ? password.hash : member?.password?.hash ?? DUMMY_HASH;
+      const right = await verifyPassword(given, stored);
+      ok = right && !!password && emailMatches;
+      if (!right) member = undefined;
+      if (!ok && !member) {
         // Only the email that was tried is kept, never the password.
         // Counted whether or not there is an owner yet, so guessing can't go faster before setup or after a reset.
         if (owner) recordFailure("Password", req, owner.id, email, "Password sign-in failed");
@@ -228,8 +236,13 @@ export const publicRoutes: Routes = {
     } finally {
       release();
     }
+    if (member) {
+      const token = memberSession(member.email, undefined, clientAddress(req), clientName(req.headers["user-agent"]), member.password!.hash);
+      const account = identity(token)!;
+      return send(res, 200, { me: { ...me(account), role: "User" } }, [cookie(config.sessionCookie, token, config.sessionMs / 1000), clearPending]);
+    }
     if (!ok) {
-      throw new HttpError(401, password ? "That email and password don't match." : "Password sign-in isn't set up. Sign in with a passkey, then set a password in Account > Authentication.");
+      throw new HttpError(401, anyPassword ? "That email and password don't match." : "Password sign-in isn't set up. Sign in with a passkey, then set a password in Account settings.");
     }
     if (totp) {
       // Wrong codes are limited across sign-ins too: while this network's or the account's limit is reached, no new code step starts.
@@ -387,7 +400,12 @@ export const protectedRoutes: Routes = {
   "PATCH /api/profile": async (req, res) => {
     const d0 = load();
     const details = profile(await jsonBody<{ name: string; email: string }>(req), !!d0.password);
-    const owner = changeAccount(req, d0.revision, (d) => (d.owner = { ...d.owner!, ...details }), details.email !== d0.owner?.email);
+    const owner = changeAccount(req, d0.revision, d => {
+      const email = details.email.toLowerCase();
+      if (email && (memberAccount(d, email) || d.grants.some(g => g.email.toLowerCase() === email)))
+        throw new HttpError(409, "A member or invitation already uses this email.");
+      return d.owner = { ...d.owner!, ...details };
+    }, details.email !== d0.owner?.email);
     send(res, 200, { me: me(owner) });
   },
 
@@ -442,7 +460,7 @@ export const protectedRoutes: Routes = {
   "PUT /api/password": async (req, res) => {
     const body = await jsonBody<{ current: string; next: string }>(req);
     const { password, owner, revision } = requireRecent(req);
-    if (!owner?.email) throw new HttpError(409, "Add your email in Edit profile first. You'll sign in with it.");
+    if (!owner?.email) throw new HttpError(409, "Add your email in Account settings first. You'll sign in with it.");
     if (password && !(await verifyPassword(typeof body.current === "string" ? body.current : "", password.hash))) {
       throw new HttpError(401, "Your current password isn't right.");
     }
