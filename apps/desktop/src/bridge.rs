@@ -41,6 +41,7 @@ async fn connect_async<R: IntoClientRequest + Unpin>(
 const REPLACED: u16 = 4000;
 const REMOVED: u16 = 4401;
 const CODE_EXPIRED: u16 = 4408;
+const PAIRING_DENIED: u16 = 4403;
 /// The version of the /api/host protocol this app speaks. Keep it equal to BRIDGE_PROTOCOL in
 /// packages/shared/releases.ts; a test checks.
 pub const BRIDGE_PROTOCOL: u32 = 1;
@@ -116,9 +117,14 @@ pub struct LinkState {
     removing: bool,
     pub code: Option<String>,
     pub code_expires_in: Option<u64>,
+    /// The dashboard offered Pair on device for the code shown: the window may offer to open it in the browser.
+    pub pair_in_browser: bool,
     pub problem: Option<String>,
     #[serde(skip)]
     code_until: Option<Instant>,
+    /// The Pair on device request id for the code shown. It stays in Rust: the window only asks to open the page.
+    #[serde(skip)]
+    request: Option<String>,
     /// Start the engine when the dashboard next confirms this computer. Set at launch when Start
     /// automatically is on; cleared by Stop, the lock and that first start.
     #[serde(skip)]
@@ -157,6 +163,12 @@ impl LinkState {
         self.running_since.filter(|_| self.running).map(|t| t.elapsed().as_secs())
     }
 
+    fn clear_code(&mut self) {
+        self.code = None;
+        self.code_until = None;
+        self.request = None;
+    }
+
     fn clear_stream(&mut self) {
         self.streaming = false;
         self.viewer = None;
@@ -168,6 +180,8 @@ impl LinkState {
 enum Control {
     Enabled(bool),
     Unpair(oneshot::Sender<()>),
+    /// Send a health report now: the displays changed (virtual_display.rs).
+    Refresh,
 }
 
 type Shared = Arc<Mutex<LinkState>>;
@@ -233,8 +247,7 @@ impl Bridge {
                 s.auto_pending = false;
                 s.set_running(false);
                 s.clear_stream();
-                s.code = None;
-                s.code_until = None;
+                s.clear_code();
             });
         }
         if self.hold.send_replace(on) != on {
@@ -250,6 +263,10 @@ impl Bridge {
     }
 
     /// A running engine cannot safely change its input or audio privileges in place.
+    pub fn refresh(&self) {
+        if let Some(tx) = &self.state.lock().unwrap().control { let _ = tx.send(Control::Refresh); }
+    }
+
     pub fn set_policy(&self, policy: Policy) {
         let mut s = self.state.lock().unwrap();
         let old = s.policy.allow;
@@ -267,10 +284,10 @@ impl Bridge {
     pub fn state(&self) -> LinkState {
         let mut s = self.state.lock().unwrap();
         if s.code_until.is_some_and(|until| until <= Instant::now()) {
-            s.code = None;
-            s.code_until = None;
+            s.clear_code();
         }
         let mut view = s.clone();
+        view.pair_in_browser = s.code.is_some() && s.request.is_some();
         view.engine_uptime = s.engine_seconds();
         view.code_expires_in = s.code_until.map(|u| u.saturating_duration_since(Instant::now()).as_millis().div_ceil(1000) as u64);
         view
@@ -358,7 +375,7 @@ impl Bridge {
         if credstore::load(&self.origin).is_some() {
             return Err("This computer is already paired. Remove it in the dashboard to pair again.".into());
         }
-        set(&self.state, |s| { s.code = None; s.code_until = None; s.problem = None; });
+        set(&self.state, |s| { s.clear_code(); s.problem = None; });
         let url = endpoint(&self.origin, "/api/enroll")?;
         let (mut socket, _) = timeout(Duration::from_secs(10), connect_async(url.as_str()))
             .await
@@ -380,14 +397,19 @@ impl Bridge {
                 _ => return Err("The dashboard did not send a code.".into()),
             }
         };
-        let (Some(code), Some(seconds)) = (reply["code"].as_str(), reply["expiresIn"].as_u64()) else {
+        let (Some(code), Some(seconds)) = (reply["code"].as_str().and_then(format_code), reply["expiresIn"].as_u64()) else {
             return Err("The dashboard did not send a code.".into());
         };
         if seconds == 0 || Instant::now().checked_add(Duration::from_secs(seconds)).is_none() {
             return Err("Invalid pairing code lifetime.".into());
         }
-        let code = code.to_owned();
-        set(&self.state, |s| { s.code = Some(code.clone()); s.code_until = Some(Instant::now() + Duration::from_secs(seconds)); });
+        // Older dashboards send no request: then only the code pairs.
+        let request = reply["request"].as_str().filter(|r| valid_request(r)).map(str::to_owned);
+        set(&self.state, |s| {
+            s.code = Some(code.clone());
+            s.code_until = Some(Instant::now() + Duration::from_secs(seconds));
+            s.request = request;
+        });
         let (origin, state, wake) = (self.origin.clone(), self.state.clone(), self.wake.clone());
         let mut held = self.hold.subscribe();
         let task = tauri::async_runtime::spawn(async move {
@@ -399,8 +421,7 @@ impl Bridge {
                     done.unwrap_or_else(|_| Err("The code expired. Select Pair for a new one.".into())),
             };
             set(&state, |s| {
-                s.code = None;
-                s.code_until = None;
+                s.clear_code();
                 match &outcome {
                     Ok(()) => { s.paired = true; s.problem = None; }
                     Err(problem) => s.problem = Some(problem.clone()),
@@ -413,6 +434,40 @@ impl Bridge {
         *enrollment = Some(task);
         Ok(code)
     }
+
+    /// The dashboard page where the owner confirms the code shown now (Pair on device).
+    pub fn pair_page(&self) -> Result<reqwest::Url, String> {
+        let request = self.state.lock().unwrap().request.clone()
+            .ok_or("Select Pair first. This dashboard may be too old to confirm in the browser: enter the code in Add device.")?;
+        pair_page(&self.origin, &request)
+    }
+}
+
+/// https://dashboard/devices/pair?request=<id>, on the dashboard's own origin.
+pub fn pair_page(origin: &str, request: &str) -> Result<reqwest::Url, String> {
+    if !valid_request(request) {
+        return Err("Invalid pairing request.".into());
+    }
+    endpoint(origin, "/")?;
+    let mut url = reqwest::Url::parse(origin.trim()).map_err(|_| "Invalid dashboard address.")?;
+    url.set_path("/devices/pair");
+    url.query_pairs_mut().append_pair("request", request);
+    Ok(url)
+}
+
+/// A Pair on device request id: 32 random bytes in unpadded base64url.
+fn valid_request(request: &str) -> bool {
+    request.len() == 43 && request.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Crockford base32, as the dashboard draws codes: no I, L, O or U.
+const CODE_ALPHABET: &str = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
+/// A pairing code as the window shows it, XXXXX-XXXXX, or None unless it is exactly 10 Crockford base32 characters.
+/// Spaces and dashes are ignored, and lower case is read as upper case.
+pub fn format_code(raw: &str) -> Option<String> {
+    let code: String = raw.chars().filter(|c| *c != '-' && !c.is_whitespace()).map(|c| c.to_ascii_uppercase()).collect();
+    (code.len() == 10 && code.chars().all(|c| CODE_ALPHABET.contains(c))).then(|| format!("{}-{}", &code[..5], &code[5..]))
 }
 
 /// Waits for the owner to enter the code. Pings are answered while waiting.
@@ -444,6 +499,9 @@ where
             }
             Ok(Some(Ok(Message::Close(Some(frame))))) if u16::from(frame.code) == CODE_EXPIRED => {
                 return Err("The code expired. Select Pair for a new one.".into());
+            }
+            Ok(Some(Ok(Message::Close(Some(frame))))) if u16::from(frame.code) == PAIRING_DENIED => {
+                return Err("Pairing was denied in the dashboard.".into());
             }
             Ok(Some(Ok(_))) => {}
             _ => return Err("Pairing was interrupted. Select Pair for a new code.".into()),
@@ -532,6 +590,11 @@ fn health(enabled: bool, state: &Shared) -> Message {
     let stats = crate::platform::stats();
     let mut report = if share { json!(stats) } else { json!({ "uptime": stats.uptime }) };
     report["op"] = json!("health");
+    use tauri::Manager;
+    if let Some(host) = crate::APP.get().and_then(|app| app.try_state::<crate::Host>()) {
+        let device = host.device.lock().unwrap();
+        report["identity"] = json!(&*device);
+    }
     report["enabled"] = json!(enabled);
     report["localAllow"] = json!({ "input": policy.allow.input, "elevated": policy.allow.elevated,
         "displays": policy.allow.displays, "audio": policy.allow.audio });
@@ -562,6 +625,8 @@ fn health(enabled: bool, state: &Shared) -> Message {
     // Network details for Wake-on-LAN and whether this computer relays (wake.rs). Absent unless Share system details
     // or waking others is on.
     if let Some(wake) = crate::wake::report(share) { report["wake"] = wake; }
+    // The virtual display the owner may switch (virtual_display.rs). Absent unless installed and allowed here.
+    if let Some(virtual_display) = crate::virtual_display::advertised() { report["virtualDisplay"] = virtual_display; }
     let mut monitors = crate::platform::monitors();
     monitors.truncate(64); // dashboard protocol limit
     report["monitors"] = json!(monitors);
@@ -676,6 +741,27 @@ fn engine_stats(raw: &[u8]) -> Option<String> {
 /// The longest statistics record forwarded. Keep it equal to ENGINE_STATS_MAX in packages/engine-client.
 const ENGINE_STATS_MAX: usize = 2048;
 
+fn settings_refusal(open: bool, op: &str, id: &str) -> Option<Message> {
+    if !open { return None; }
+    let reason = "Settings are open on this computer";
+    let reply = match op {
+        "start" => json!({"op":"stream-refused", "id":id, "reason":reason}),
+        "terminal-open" => json!({"op":"terminal-closed", "id":id, "reason":"refused", "detail":reason}),
+        "power" => json!({"op":"power-result", "id":id, "result":"refused", "reason":reason}),
+        _ => return None,
+    };
+    Some(Message::text(reply.to_string()))
+}
+
+#[test]
+fn settings_block_new_requests_but_allow_stop() {
+    for op in ["start", "terminal-open", "power"] {
+        assert!(settings_refusal(true, op, "request").unwrap().to_string().contains("Settings are open on this computer"));
+        assert!(settings_refusal(false, op, "request").is_none());
+    }
+    assert!(settings_refusal(true, "stop", "request").is_none());
+}
+
 async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, hold: &mut watch::Receiver<bool>) -> Ended {
     let Ok(url) = endpoint(origin, "/api/host") else { return Ended::Dropped("Invalid dashboard address.") };
     let Ok(mut request) = url.as_str().into_client_request() else { return Ended::Dropped("Invalid dashboard address.") };
@@ -757,6 +843,10 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                         deadline = tokio::time::Instant::now() + Duration::from_secs(10);
                         Message::text("unpair")
                     }
+                    Control::Refresh => {
+                        if !validated || removal.is_some() { continue; }
+                        health(enabled, state)
+                    }
                 }
             }
             _ = heartbeat.tick(), if validated && removal.is_none() => health(enabled, state),
@@ -802,6 +892,13 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                         let Ok(data) = serde_json::from_str::<Value>(&raw) else { continue; };
                         let id = data["id"].as_str().unwrap_or_default();
                         match data["op"].as_str() {
+                            Some("identity") if validated && removal.is_none() => {
+                                crate::sync_identity(&data);
+                                continue;
+                            }
+                            Some(op @ ("start" | "terminal-open" | "power")) if crate::SETTINGS_OPEN.load(std::sync::atomic::Ordering::SeqCst) => {
+                                settings_refusal(true, op, id).unwrap()
+                            }
                             Some("paired") if !validated => {
                                 validated = true;
                                 deadline = tokio::time::Instant::now() + SILENCE;
@@ -836,6 +933,15 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                                     if let (Ok(engine), Some(options)) = (engine_path(), options) {
                                         process = Engine::launch(&engine, id, access, &options, out.clone()).await;
                                     }
+                                    // Opening Settings while the engine starts must not admit a viewer.
+                                    if crate::SETTINGS_OPEN.load(std::sync::atomic::Ordering::SeqCst) {
+                                        process = None;
+                                        let refusal = settings_refusal(true, "start", id).unwrap();
+                                        if !matches!(timeout(Duration::from_secs(5), socket.send(refusal)).await, Ok(Ok(()))) {
+                                            return Ended::Dropped("Dashboard disconnected.");
+                                        }
+                                        continue;
+                                    }
                                     // Always shown here, whatever the dashboard asks: the person at this computer must know.
                                     set(state, |s| {
                                         if process.is_some() && s.running {
@@ -863,6 +969,26 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                             Some("input") => {
                                 if let Some(p) = process.as_mut().filter(|p| p.id == id) {
                                     let Some(line) = data["line"].as_str() else { continue; };
+                    // The owner switching the virtual display. Handled here, never passed to the engine.
+                    if line.starts_with("virtual ") {
+                        let held = *hold.borrow();
+                        let admitted = crate::virtual_display::Request::parse(line)
+                            .ok_or("Unknown request.")
+                            .and_then(|r| crate::virtual_display::admit_remote(r, allowed.displays, held));
+                        match admitted {
+                            Ok(job) => {
+                                set(state, |s| s.record(job.0.event()));
+                                let (state, tx) = (state.clone(), tx.clone());
+                                tokio::task::spawn_blocking(move || {
+                                    if job.run().is_err() { set(&state, |s| s.record("virtual display change failed")); }
+                                    // The display list changed: the dashboard hears it now, not at the next heartbeat.
+                                    let _ = tx.send(Control::Refresh);
+                                });
+                            }
+                            Err(_) => set(state, |s| s.record("virtual display request refused")),
+                        }
+                        continue;
+                    }
                                     // Input this stream may not send is dropped here, before the engine sees it.
                                     // Nothing queued behind an emergency lock or Disconnect reaches the engine.
                                     if !allowed.allows_line(line) || *hold.borrow() || crate::settings::locked() { continue; }
@@ -1118,6 +1244,61 @@ mod tests {
             sleep(Duration::from_millis(2100)).await;
             assert!(bridge.state().code.is_none());
             assert!(bridge.state().code_expires_in.is_none());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[test]
+    fn pairing_codes_show_as_two_groups_of_five() {
+        assert_eq!(format_code("ABCDE-FGHJK").as_deref(), Some("ABCDE-FGHJK"));
+        assert_eq!(format_code("abcde fghjk").as_deref(), Some("ABCDE-FGHJK"));
+        assert_eq!(format_code("0123456789").as_deref(), Some("01234-56789"));
+        // Exactly 10 Crockford base32 characters: 50 bits. Never I, L, O or U, nothing longer or shorter.
+        for bad in ["", "ABCDE-FGHJ", "ABCDE-FGHJKM", "ABCDE-FGHIK", "ABCDE-FGHLK", "ABCDO-FGHJK", "ABCDU-FGHJK", "ABCDE_FGHJK", "ÄBCDE-FGHJK"] {
+            assert_eq!(format_code(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_pair_page_is_on_the_dashboard_with_the_request() {
+        let request = "a".repeat(40) + "-_Z";
+        assert_eq!(pair_page("https://remote.example.com", &request).unwrap().as_str(),
+            format!("https://remote.example.com/devices/pair?request={request}"));
+        assert_eq!(pair_page("http://localhost:5173", &request).unwrap().as_str(),
+            format!("http://localhost:5173/devices/pair?request={request}"));
+        assert!(pair_page("https://remote.example.com", "short").is_err());
+        assert!(pair_page("https://remote.example.com", &("a".repeat(42) + "&")).is_err(), "nothing but base64url reaches the URL");
+        assert!(pair_page("http://remote.example.com", &request).is_err(), "plain http only on this computer");
+    }
+
+    #[tokio::test]
+    async fn pair_on_device_offers_the_browser_and_hears_a_denial() {
+        timeout(Duration::from_secs(8), async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let bridge = Bridge::start(&origin, Policy::default(), false, false).unwrap();
+            assert!(bridge.pair_page().is_err(), "no code, no page");
+            let request = "R".repeat(43);
+            let serve = async {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut server = tokio_tungstenite::accept_async(stream).await.unwrap();
+                server.next().await.unwrap().unwrap();
+                server.send(Message::text(json!({"op":"code","code":"abcde-fghjk","expiresIn":60,"request":request}).to_string())).await.unwrap();
+                server
+            };
+            let (code, mut server) = tokio::join!(bridge.pair("Test", "desktop"), serve);
+            assert_eq!(code.unwrap(), "ABCDE-FGHJK");
+            let state = bridge.state();
+            assert!(state.pair_in_browser);
+            assert_eq!(bridge.pair_page().unwrap().as_str(), format!("{}/devices/pair?request={request}", origin));
+            assert!(!serde_json::to_string(&state).unwrap().contains(&request), "the request id never reaches the window");
+            server.close(Some(CloseFrame { code: PAIRING_DENIED.into(), reason: "Pairing denied".into() })).await.unwrap();
+            while bridge.state().problem.is_none() { sleep(Duration::from_millis(20)).await; }
+            let state = bridge.state();
+            assert_eq!(state.problem.as_deref(), Some("Pairing was denied in the dashboard."));
+            assert!(state.code.is_none() && !state.pair_in_browser && !state.paired);
+            assert!(bridge.pair_page().is_err());
         })
         .await
         .unwrap();
