@@ -260,12 +260,13 @@ test("signing out the owner's other browsers needs a fresh verification, a membe
 });
 
 test("following a less stable update channel needs a fresh verification; a more stable one doesn't (I-1)", async () => {
-  update(d => { delete d.updateChannel; });
+  // An explicit start, so the test doesn't depend on the channel the local build was stamped with.
+  update(d => { d.updateChannel = "stable"; });
   try {
     const channel = async (value: string) => api("/api/update/channel", "PUT", { channel: value });
     stale();
     await expectReverify(await channel("beta"));
-    assert.equal(load().updateChannel, undefined, "nothing changed");
+    assert.equal(load().updateChannel, "stable", "nothing changed");
     await expectReverify(await channel("experimental"));
     fresh();
     assert.equal((await channel("experimental")).status, 200);

@@ -30,6 +30,8 @@ use tauri::{AppHandle, Manager, State};
 
 /// Windows startup passes this when Remote should start in the notification area without its window.
 pub const MINIMIZED_ARG: &str = "--minimized";
+/// Releases one update check verifies at most.
+const MAX_VERIFIED_RELEASES: usize = 5;
 /// Set once the app runs, for the tray menu and the second-launch signal.
 pub static APP: OnceLock<AppHandle> = OnceLock::new();
 /// Set by Quit and by an update, so closing the window then exits instead of hiding it.
@@ -956,8 +958,13 @@ async fn check_update(app: AppHandle, host: State<'_, Host>) -> Result<ReleaseCh
         // whose key set this build lacks are never accepted, so they are skipped unread.
         let moved = !channel::of_version(&now.3).is_some_and(|c| selected.accepts(c));
         let mut older = 0;
+        // At most five releases are read, newest first, like the dashboard: each costs GitHub requests, and a build
+        // far behind would otherwise run into GitHub's hourly limit and report releases as unverifiable (review N-2).
+        let mut read = 0;
         for (version, release_channel, release) in candidates(list, selected, &now) {
             if trust.for_channel(release_channel).is_none() { continue; }
+            if read == MAX_VERIFIED_RELEASES { break; }
+            read += 1;
             if compare_versions(&version, &now).is_lt() {
                 if !moved || !installers.is_empty() || older > 0 { break; }
                 older += 1;

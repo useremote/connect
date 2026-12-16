@@ -101,8 +101,10 @@ export function recordFailure(method: Method, req: IncomingMessage, owner: strin
 /** Count concurrent attempts while an asynchronous check is in progress. */
 export async function attempt<T>(method: Method, req: IncomingMessage, verify: () => Promise<T>): Promise<T> {
   const release = reserve(method);
-  const { owner } = load();
+  let owner: ReturnType<typeof load>["owner"] = null;
   try {
+    // Inside the try, so a failing read still gives the reserved place back (final review N-4).
+    owner = load().owner;
     return await verify();
   } catch (e) {
     if (owner && e instanceof HttpError && e.status < 500) {

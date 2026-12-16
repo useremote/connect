@@ -86,7 +86,7 @@ The release job signs the exact bytes of `remote-release.json` after the UTF-8 p
 ### Setup
 
 1. On a trusted offline machine with Node 26, run `node .github/release-manifest.mjs --generate-keys`. It prints both raw public keys in base64 and both private keys in PKCS #8 PEM. Keep the output out of logs, shell transcripts and Git. Store encrypted offline backups. For an existing deployment, retain the trusted Ed25519 key and use only the new ML-DSA pair from the output.
-2. Repeat key generation with independent keys for Beta and Experimental. They share a pre-release key set. Never reuse either Stable key for pre-releases.
+2. Run `node .github/release-manifest.mjs --generate-keys prerelease` for independent Beta and Experimental keys (the output names the `REMOTE_PRERELEASE_*` variables). Never reuse either Stable key for pre-releases. Beta and Experimental share this key set and the `release-prerelease` environment, so code on `experimental` can sign a release labelled beta that every computer following Beta would install: approve an experimental signing run only as you would a beta release.
 3. Protect two GitHub environments with required reviewers. Restrict `release` to `main` and `release-prerelease` to `dev` and `experimental`. Enforce these rules in GitHub because each branch can change its workflow. If the environments cannot be protected, keep the keys offline.
 4. Configure the public keys as repository variables and the private keys as secrets scoped to the matching environment. Use the full PKCS #8 PEM for each secret. Remove any repository-level copies of private keys.
 
