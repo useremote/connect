@@ -76,8 +76,15 @@ static DIR: OnceLock<PathBuf> = OnceLock::new();
 
 pub fn set_dir(dir: Option<&Path>) {
     if let Some(dir) = dir {
+        pin(dir);
         let _ = DIR.set(dir.to_path_buf());
     }
+}
+
+/// From now on the file at `dir` can only narrow what it allows now or what the window saves later.
+fn pin(dir: &Path) {
+    let now = read(dir);
+    ceiling().insert(dir.to_path_buf(), now);
 }
 
 #[derive(Deserialize, Serialize)]
@@ -110,7 +117,10 @@ pub fn save_permission(dir: Option<&Path>, action: Action, enabled: bool) -> Res
         file.persist(dir.join("power.json"))?;
         Ok(())
     };
-    write().map_err(|e| format!("Couldn't save the power setting: {e}"))
+    write().map_err(|e| format!("Couldn't save the power setting: {e}"))?;
+    let saved = Action::ALL.into_iter().filter(|a| config.allow.iter().any(|n| n == a.name())).collect();
+    ceiling().insert(dir.to_path_buf(), saved);
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -134,10 +144,20 @@ pub fn local_settings(dir: Option<&Path>) -> LocalSettings {
 }
 
 /// The actions `power.json` allows. Anything but a readable file of the exact shape allows nothing.
+/// The app's own folder is pinned at launch: from then on the file can only narrow what it allowed then or
+/// what the window saved since, so an edit behind the window's back (by a viewer typing on this desktop,
+/// say) never adds an action.
 pub fn opted_in(dir: Option<&Path>) -> Vec<Action> {
-    let Some(path) = dir.map(|d| d.join("power.json")) else {
-        return Vec::new();
-    };
+    let Some(dir) = dir else { return Vec::new() };
+    let on_disk = read(dir);
+    match ceiling().get(dir) {
+        Some(allowed) => on_disk.into_iter().filter(|a| allowed.contains(a)).collect(),
+        None => on_disk,
+    }
+}
+
+fn read(dir: &Path) -> Vec<Action> {
+    let path = dir.join("power.json");
     let Ok(bytes) = fs::read(path) else {
         return Vec::new();
     };
@@ -148,6 +168,11 @@ pub fn opted_in(dir: Option<&Path>) -> Vec<Action> {
         .into_iter()
         .filter(|a| opt_in.allow.iter().any(|n| n == a.name()))
         .collect()
+}
+
+fn ceiling() -> std::sync::MutexGuard<'static, std::collections::HashMap<PathBuf, Vec<Action>>> {
+    static CEILING: OnceLock<Mutex<std::collections::HashMap<PathBuf, Vec<Action>>>> = OnceLock::new();
+    CEILING.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// What performs an action. Tests use a recorder; only release and debug builds of the app get Windows'.
@@ -576,6 +601,19 @@ pub(crate) mod tests {
 
     fn opt_in(dir: &Path, body: &str) {
         fs::write(dir.join("power.json"), body).unwrap();
+    }
+
+    #[test]
+    fn a_pinned_folder_is_never_widened_from_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        opt_in(dir.path(), r#"{"allow":["restart"]}"#);
+        pin(dir.path());
+        opt_in(dir.path(), r#"{"allow":["restart","sleep","shutdown"]}"#);
+        assert_eq!(opted_in(Some(dir.path())), vec![Action::Restart], "an edit behind the window's back adds nothing");
+        opt_in(dir.path(), r#"{"allow":[]}"#);
+        assert!(opted_in(Some(dir.path())).is_empty(), "the file still narrows");
+        opt_in(dir.path(), r#"{"allow":["restart"]}"#);
+        assert_eq!(opted_in(Some(dir.path())), vec![Action::Restart]);
     }
 
     #[test]

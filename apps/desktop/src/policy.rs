@@ -87,11 +87,14 @@ impl Permissions {
 
     /// The engine's options line with audio switched off when it isn't allowed: field 5 is audio, field 11
     /// mutes this computer's speakers (which needs audio). Any other shape is refused: the engine would
-    /// refuse it too.
+    /// refuse it too. Two optional trailing fields choose the encoder GPU: its name as lowercase hex of
+    /// at most 128 UTF-8 bytes (or `-` for Auto) and its rank 1-16 among same-named GPUs.
     pub fn engine_options(self, options: &str) -> Option<String> {
         let mut fields: Vec<&str> = options.split_whitespace().collect();
-        if fields.len() != 25 {
-            return None;
+        match fields.len() {
+            25 => {}
+            27 if gpu_name_field(fields[25]) && gpu_rank_field(fields[26]) => {}
+            _ => return None,
         }
         if !self.audio {
             fields[4] = "0";
@@ -100,7 +103,8 @@ impl Permissions {
         Some(fields.join(" "))
     }
 
-    /// Whether a line from the viewer may reach the engine.
+    /// Whether a line from the viewer may reach the engine. Only the input vocabulary passes: engine
+    /// commands such as `stats` have their own ops with their own checks.
     pub fn allows_line(self, line: &str) -> bool {
         if line.starts_with("display ") {
             return self.displays;
@@ -108,8 +112,22 @@ impl Permissions {
         if line == "attention" {
             return self.elevated;
         }
-        self.input
+        let op = line.split(' ').next().unwrap_or_default();
+        const INPUT: [&str; 8] = ["down", "up", "press", "release", "wheel", "move", "relative", "touch"];
+        self.input && line.len() <= 128 && INPUT.contains(&op)
     }
+}
+
+fn gpu_name_field(field: &str) -> bool {
+    field == "-"
+        || (!field.is_empty()
+            && field.len() % 2 == 0
+            && field.len() <= 256
+            && field.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+}
+
+fn gpu_rank_field(field: &str) -> bool {
+    !field.starts_with('0') && matches!(field.parse::<u8>(), Ok(1..=16))
 }
 
 #[cfg(test)]
@@ -193,5 +211,32 @@ mod tests {
         // Native touch is input: View Only drops it, input permission lets it through.
         assert!(!view.allows_line("touch down 0 5000 5000") && !view.allows_line("touch up 9 0 0"));
         assert!(user.allows_line("touch down 0 5000 5000 512") && user.allows_line("touch cancel 9 0 10000"));
+    }
+
+    #[test]
+    fn only_input_commands_pass_as_input() {
+        for line in ["stats", "stats ", "downx 65", "", "probe", "full"] {
+            assert!(!Permissions::ALL.allows_line(line), "{line:?}");
+        }
+        for line in ["down 65", "up 65", "press 1", "release 1", "wheel -120", "move 1 2", "relative 3 4"] {
+            assert!(Permissions::ALL.allows_line(line), "{line:?}");
+        }
+        assert!(!Permissions::ALL.allows_line(&format!("move {}", "1".repeat(200))));
+    }
+
+    #[test]
+    fn a_chosen_encoder_gpu_passes_when_well_formed() {
+        let gpu = format!("{OPTIONS} 4e5649444941 2");
+        assert_eq!(Permissions::ALL.engine_options(&gpu).unwrap(), gpu);
+        let auto = format!("{OPTIONS} - 1");
+        assert_eq!(Permissions::ALL.engine_options(&auto).unwrap(), auto);
+        let quiet = Permissions { audio: false, ..Permissions::ALL };
+        assert!(quiet.engine_options(&gpu).unwrap().ends_with(" 4e5649444941 2"));
+        for bad in ["4E56 1", "4e5 1", "zz 1", "4e56 0", "4e56 17", "4e56 01", "4e56 x", "4e56"] {
+            assert!(Permissions::ALL.engine_options(&format!("{OPTIONS} {bad}")).is_none(), "{bad}");
+        }
+        let long = "61".repeat(129);
+        assert!(Permissions::ALL.engine_options(&format!("{OPTIONS} {long} 1")).is_none());
+        assert!(Permissions::ALL.engine_options(&format!("{OPTIONS} {} 1", "61".repeat(128))).is_some());
     }
 }

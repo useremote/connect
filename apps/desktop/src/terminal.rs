@@ -102,8 +102,21 @@ static DIR: OnceLock<PathBuf> = OnceLock::new();
 
 pub fn set_dir(dir: Option<&Path>) {
     if let Some(dir) = dir {
+        pin(dir);
         let _ = DIR.set(dir.to_path_buf());
     }
+}
+
+/// From now on the file at `dir` can only narrow what it allows now or what the window saves later.
+fn pin(dir: &Path) {
+    let now = read(dir);
+    ceiling().insert(dir.to_path_buf(), now);
+}
+
+fn read(dir: &Path) -> bool {
+    fs::read(dir.join("terminal.json"))
+        .ok()
+        .is_some_and(|bytes| serde_json::from_slice::<OptIn>(&bytes).is_ok_and(|o| o.allow))
 }
 
 fn dir() -> Option<&'static Path> {
@@ -117,9 +130,17 @@ struct OptIn {
 }
 
 /// Whether `terminal.json` allows a terminal. Anything but a readable file of the exact shape allows nothing.
+/// The app's own folder is pinned at launch: from then on the file can only narrow what it allowed then or
+/// what the window saved since, so an edit behind the window's back (by a viewer typing on this desktop,
+/// say) never turns it on.
 pub fn opted_in(dir: Option<&Path>) -> bool {
-    let Some(bytes) = dir.and_then(|d| fs::read(d.join("terminal.json")).ok()) else { return false };
-    serde_json::from_slice::<OptIn>(&bytes).is_ok_and(|o| o.allow)
+    let Some(dir) = dir else { return false };
+    read(dir) && ceiling().get(dir).copied().unwrap_or(true)
+}
+
+fn ceiling() -> MutexGuard<'static, std::collections::HashMap<PathBuf, bool>> {
+    static CEILING: OnceLock<Mutex<std::collections::HashMap<PathBuf, bool>>> = OnceLock::new();
+    CEILING.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Only called by the window, which refuses turning it on while a dashboard link is up and ends any open terminal
@@ -139,7 +160,9 @@ pub fn save_permission(dir: Option<&Path>, enabled: bool) -> Result<(), String> 
         file.persist(dir.join("terminal.json"))?;
         Ok(())
     };
-    write().map_err(|e| format!("Couldn't save the terminal setting: {e}"))
+    write().map_err(|e| format!("Couldn't save the terminal setting: {e}"))?;
+    ceiling().insert(dir.to_path_buf(), enabled);
+    Ok(())
 }
 
 /// What the window shows.
@@ -213,12 +236,13 @@ pub fn end_local(reason: Reason) -> bool {
 /// Open request ids already answered, so a repeated request is refused. Accepted ids are kept until they expire;
 /// refused ones make way for newer requests when the memory is full, so a run of refusals can't block a valid open.
 #[derive(Default)]
-struct Seen(HashMap<String, (u64, bool)>);
+/// Values: (remembered until, accepted, arrival order).
+struct Seen(HashMap<String, (u64, bool, u64)>, u64);
 
 impl Seen {
     /// Refuses an id already answered, forgetting those whose request can no longer be valid.
     fn check(&mut self, id: &str, now: u64) -> Result<(), &'static str> {
-        self.0.retain(|_, (until, _)| *until > now);
+        self.0.retain(|_, (until, _, _)| *until > now);
         if self.0.contains_key(id) {
             return Err("This request was already answered.");
         }
@@ -227,9 +251,10 @@ impl Seen {
 
     /// Remembers an answered id until its request expires (at least a minute).
     fn remember(&mut self, id: &str, now: u64, expires: u64, accepted: bool) -> Result<(), &'static str> {
-        self.0.retain(|_, (until, _)| *until > now);
+        self.0.retain(|_, (until, _, _)| *until > now);
         if self.0.len() >= REMEMBERED {
-            let oldest = self.0.iter().filter(|(_, (_, a))| !*a).min_by_key(|(_, (until, _))| *until).map(|(k, _)| k.clone());
+            // Ties (a burst in the same millisecond) go to the earliest arrival, so the newest refusals are kept.
+            let oldest = self.0.iter().filter(|(_, (_, a, _))| !*a).min_by_key(|(_, (until, _, order))| (*until, *order)).map(|(k, _)| k.clone());
             match oldest {
                 Some(k) => {
                     self.0.remove(&k);
@@ -237,7 +262,8 @@ impl Seen {
                 None => return Err("Too many terminal requests."),
             }
         }
-        self.0.insert(id.to_owned(), (expires.max(now.saturating_add(MAX_REQUEST_MS)), accepted));
+        self.1 += 1;
+        self.0.insert(id.to_owned(), (expires.max(now.saturating_add(MAX_REQUEST_MS)), accepted, self.1));
         Ok(())
     }
 }
@@ -1086,6 +1112,18 @@ pub(crate) mod tests {
             Reason::Exited, Reason::Error, Reason::Refused] {
             assert!(shared.contains(&format!("\"{}\"", reason.name())), "{}", reason.name());
         }
+    }
+
+    #[test]
+    fn a_pinned_folder_is_never_widened_from_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        pin(dir.path());
+        fs::write(dir.path().join("terminal.json"), r#"{"allow":true}"#).unwrap();
+        assert!(!opted_in(Some(dir.path())), "an edit behind the window's back allows nothing");
+        ceiling().insert(dir.path().to_path_buf(), true); // what save_permission(true) records
+        assert!(opted_in(Some(dir.path())));
+        fs::write(dir.path().join("terminal.json"), r#"{"allow":false}"#).unwrap();
+        assert!(!opted_in(Some(dir.path())), "the file still narrows");
     }
 
     #[test]
