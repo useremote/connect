@@ -70,17 +70,9 @@ jobs:
           fi
       # remote-engine is public, so no token is needed to fetch the submodule. The API token below only
       # raises the rate limit for the branch comparisons.
-      - name: Pinned commit is on a remote-engine branch
+      - name: Pinned commit is on a remote-engine branch this target may use
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          sha=$(git rev-parse HEAD:engine)
-          for branch in main dev experimental; do
-            status=$(gh api "repos/useremote/remote-engine/compare/$branch...$sha" --jq .status 2>/dev/null || echo missing)
-            echo "engine $sha is $status relative to remote-engine $branch"
-            case "$status" in
-              behind|identical) echo "Pinned engine commit is in the history of remote-engine $branch."; exit 0 ;;
-            esac
-          done
-          echo "The pinned engine commit is not in the history of remote-engine main, dev or experimental." >&2
-          exit 1
+          # Pull requests are judged by the branch they merge into; pushes by the branch pushed.
+          TARGET: ${{ github.base_ref || github.ref_name }}
+        run: .github/scripts/engine-pin.sh "$TARGET"

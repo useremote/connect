@@ -1,5 +1,5 @@
-# Free security scans. remote is private without GitHub Advanced Security, so CodeQL and secret
-# scanning are not available here. These jobs use open source tools run directly.
+# Dependency and supply-chain scans run with open source tools. CodeQL (default setup), secret scanning
+# with push protection, Dependabot alerts and security updates are turned on in the repository settings.
 name: Security
 
 on:
