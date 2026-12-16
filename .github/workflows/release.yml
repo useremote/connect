@@ -92,8 +92,6 @@ jobs:
           REMOTE_RELEASE_MLDSA65_PUBLIC_KEY: ${{ vars.REMOTE_RELEASE_MLDSA65_PUBLIC_KEY }}
           REMOTE_PRERELEASE_PUBLIC_KEY: ${{ vars.REMOTE_PRERELEASE_PUBLIC_KEY }}
           REMOTE_PRERELEASE_MLDSA65_PUBLIC_KEY: ${{ vars.REMOTE_PRERELEASE_MLDSA65_PUBLIC_KEY }}
-          # The dashboard the app pairs with, so pairing needs only a code (src/dashboard.rs). Empty: the owner chooses one.
-          REMOTE_DASHBOARD_ORIGIN: ${{ vars.REMOTE_DASHBOARD_ORIGIN }}
           REMOTE_CHANNEL_STAMP: ${{ steps.channel.outputs.channel }}
           REMOTE_PRERELEASE: ${{ steps.channel.outputs.prerelease }}
         run: npm run host -- --installer

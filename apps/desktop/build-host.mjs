@@ -52,22 +52,6 @@ for (const [label, ed, ml] of [["stable", "REMOTE_RELEASE_PUBLIC_KEY", "REMOTE_R
   if (process.env[ed] && !process.env[ml]) console.warn(`Warning: the ${label} key set has ${ed} but no ${ml}, so this build checks those releases with Ed25519 only, not post-quantum.`);
   if (!process.env[ed] && process.env[ml]) console.warn(`Warning: the ${label} key set has ${ml} but no ${ed}, so this build trusts none of those releases.`);
 }
-// REMOTE_DASHBOARD_ORIGIN builds the dashboard address into the app (src/dashboard.rs): pairing then needs only a code,
-// and the app can't be pointed at another dashboard. It must be an https origin, or http on this computer.
-const dashboardOrigin = process.env.REMOTE_DASHBOARD_ORIGIN?.trim();
-if (dashboardOrigin) {
-  let url;
-  try { url = new URL(dashboardOrigin); } catch {}
-  const loopback = url?.protocol === "http:" && ["localhost", "127.0.0.1"].includes(url.hostname);
-  if (!url || (url.protocol !== "https:" && !loopback) || url.origin !== dashboardOrigin.replace(/\/$/, "")) {
-    console.error("REMOTE_DASHBOARD_ORIGIN must be an https origin without a path, such as https://remote.example.com, or http://localhost:<port>.");
-    process.exit(1);
-  }
-  process.env.REMOTE_DASHBOARD_ORIGIN = url.origin;
-  console.log(`Pairing with ${url.origin}, built in.`);
-} else {
-  delete process.env.REMOTE_DASHBOARD_ORIGIN;
-}
 function run(cmd, args, cwd = root) {
   console.log("> " + [cmd, ...args].join(" "));
   // npm is a .cmd script on Windows, which only a shell can start. Its arguments here are fixed words.

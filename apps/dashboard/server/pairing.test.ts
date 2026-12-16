@@ -157,6 +157,65 @@ test("a request expires with its socket or after five minutes, and wrong ids are
   }
 });
 
+test("Add device's code carries the dashboard's address and pairs the app that enters it, once", async () => {
+  const { setupCode } = await import("./devices.ts");
+  assert.equal(setupCode("https://remote.example.com", "K7QM2XPA4R"), "remote.example.com/K7QM2-XPA4R");
+  assert.equal(setupCode("https://remote.example.com:8443", "K7QM2XPA4R"), "remote.example.com:8443/K7QM2-XPA4R");
+  assert.equal(setupCode("http://localhost:5173", "K7QM2XPA4R"), "localhost:5173/K7QM2-XPA4R");
+  assert.equal(setupCode("https://localhost:8443", "K7QM2XPA4R"), "https://localhost:8443/K7QM2-XPA4R", "a scheme that isn't implied stays");
+
+  // Only the owner, with a recent sign-in, gets one.
+  verify(Date.now());
+  assert.equal((await api("/api/devices/codes", {}, member)).status, 404);
+  verify(Date.now() - 24 * 3600_000);
+  const stale = await api("/api/devices/codes", {});
+  assert.equal(stale.status, 403);
+  assert.equal((await stale.json() as { reverify?: boolean }).reverify, true);
+  verify(Date.now());
+
+  const issue = async () => {
+    const response = await api("/api/devices/codes", {});
+    assert.equal(response.status, 201);
+    const { code, expiresIn } = await response.json() as { code: string; expiresIn: number };
+    assert.match(code, /^localhost:5173\/[0-9A-HJKMNP-TV-Z]{5}-[0-9A-HJKMNP-TV-Z]{5}$/);
+    assert.equal(expiresIn, 300);
+    return code.split("/")[1]!;
+  };
+  const enter = async (code: string, name = "By dashboard code") => {
+    const socket = new WebSocket(ws + "/api/enroll");
+    await once(socket, "open");
+    const closed = once(socket, "close", { signal: AbortSignal.timeout(3000) });
+    const reply = new Promise<{ op?: string; deviceId?: string; credential?: string }>(resolve => socket.once("message", data => resolve(JSON.parse(data.toString()))));
+    socket.send(JSON.stringify({ op: "enroll", name, type: "laptop", code }));
+    const [status] = await closed;
+    type Reply = { op?: string; deviceId?: string; credential?: string };
+    return { status: status as number, message: await Promise.race([reply, Promise.resolve({} as Reply)]) };
+  };
+
+  const replaced = await issue();
+  const code = await issue();
+  assert.equal((await enter(replaced)).status, 4003, "a new code replaces the last");
+  const saved = JSON.stringify(load());
+  assert.ok(!saved.includes(code.replace("-", "")), "only a digest is kept");
+  const paired = await enter(code.toLowerCase());
+  assert.equal(paired.status, 1000);
+  assert.equal(paired.message.op, "enrolled");
+  assert.match(paired.message.credential!, /^[A-Za-z0-9_-]{43}$/);
+  const device = load().devices.find(d => d.id === paired.message.deviceId);
+  assert.equal(device?.name, "By dashboard code");
+  assert.equal(device?.type, "laptop");
+  assert.equal((await enter(code)).status, 4003, "single use");
+
+  // Withdrawn when the dialog closes, and expired after five minutes.
+  const withdrawn = await issue();
+  assert.equal((await fetch(base + "/api/devices/codes", { method: "DELETE", headers: { origin, cookie: owner } })).status, 204);
+  assert.equal((await enter(withdrawn)).status, 4003);
+  const late = await issue();
+  offset += 300_001;
+  assert.equal((await enter(late)).status, 4003);
+  offset = 0;
+});
+
 test("LAN discovery answers only full-size probes, with https or loopback origins", () => {
   const probe = Buffer.alloc(PROBE_SIZE, 0x20);
   probe.write(PROBE_PREFIX);

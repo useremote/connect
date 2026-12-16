@@ -1,35 +1,20 @@
-//! Which dashboard this computer pairs with. Pairing itself needs only a code, so the address comes from, in order:
+//! Which dashboard this computer pairs with. The address comes from, in order:
 //!
 //! 1. `REMOTE_ORIGIN` at run time, for development. It fixes the address for that run.
-//! 2. The address built into the app: `REMOTE_DASHBOARD_ORIGIN` at build time (build-host.mjs, release.yml). It fixes
-//!    the address too, so nobody can talk the owner into pairing an official build with another dashboard.
-//! 3. The address saved in connection.json by an earlier pairing.
-//! 4. LAN discovery: the window asks dashboards on the local network that have REMOTE_DISCOVERY=1 (apps/dashboard/
+//! 2. The address saved in connection.json by an earlier pairing.
+//! 3. LAN discovery: the window asks dashboards on the local network that have REMOTE_DISCOVERY=1 (apps/dashboard/
 //!    server/discovery.ts), and the owner picks one.
-//! 5. Last resort, hidden behind "Use a different dashboard": the owner types the address or pastes a long code
-//!    (`remote-setup:` and the address) from an older dashboard.
+//! 4. The code from the dashboard's Add device, which carries the address: `host[:port]/XXXXX-XXXXX`, such as
+//!    `remote.example.com/K7QM2-XPA4R` or `localhost:5173/K7QM2-XPA4R`. https is implied, or http for localhost and
+//!    127.0.0.1; a code may also spell the scheme out. The window shows the address for confirmation before it connects.
 //!
-//! Every address must be https, or http on this computer only (bridge::endpoint).
+//! No address is built into the app: each self-hoster runs their own dashboard. Every address must be https, or http
+//! on this computer only (bridge::endpoint).
 use crate::bridge;
 use std::{
     net::{Ipv4Addr, SocketAddr, UdpSocket},
     time::{Duration, Instant},
 };
-
-/// Where the address in use came from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Source {
-    Runtime,
-    BuiltIn,
-    Saved,
-}
-
-impl Source {
-    /// The window cannot change a runtime or built-in address.
-    pub fn fixed(self) -> bool {
-        matches!(self, Self::Runtime | Self::BuiltIn)
-    }
-}
 
 /// A dashboard address reduced to its origin, or why it can't be used.
 pub fn normalize(address: &str) -> Result<String, String> {
@@ -37,37 +22,63 @@ pub fn normalize(address: &str) -> Result<String, String> {
     Ok(bridge::pin_loopback(address)?.origin().ascii_serialization())
 }
 
-/// The address built into this app, if any.
-pub fn built_in() -> Option<String> {
-    option_env!("REMOTE_DASHBOARD_ORIGIN").filter(|o| !o.trim().is_empty()).and_then(|o| normalize(o).ok())
+/// `REMOTE_ORIGIN`, if set and usable. The window cannot change it.
+pub fn runtime(value: Option<&str>) -> Option<String> {
+    normalize(value?).ok()
 }
 
-/// The first usable address of the run-time, built-in and saved ones, in that order.
-pub fn resolve(runtime: Option<&str>, built_in: Option<&str>, saved: Option<&str>) -> Option<(String, Source)> {
-    [(runtime, Source::Runtime), (built_in, Source::BuiltIn), (saved, Source::Saved)]
-        .into_iter()
-        .find_map(|(address, source)| Some((normalize(address?).ok()?, source)))
+/// A pairing code the owner entered: the dashboard's origin when the code carries one, and the code as XXXXX-XXXXX.
+#[derive(Debug, PartialEq, Eq)]
+pub struct PairingCode {
+    pub origin: Option<String>,
+    pub code: String,
 }
 
-/// The long code older dashboards gave out: this prefix and the dashboard's origin.
-const LONG_CODE_PREFIX: &str = "remote-setup:";
-
-/// What the owner typed under "Use a different dashboard": an address, with or without https://, or a long code.
-pub fn parse_input(input: &str) -> Result<String, String> {
+/// Reads `host[:port]/XXXXX-XXXXX` from Add device, or a bare `XXXXX-XXXXX` for the dashboard already chosen.
+pub fn parse_code(input: &str) -> Result<PairingCode, String> {
+    const INVALID: &str = "Enter the code from the dashboard's Add device, such as remote.example.com/K7QM2-XPA4R.";
     let text = input.trim();
-    let address = match text.get(..LONG_CODE_PREFIX.len()) {
-        Some(prefix) if prefix.eq_ignore_ascii_case(LONG_CODE_PREFIX) => text[LONG_CODE_PREFIX.len()..].trim(),
-        _ => text,
+    let (address, code) = match text.rsplit_once('/') {
+        Some((address, code)) => (Some(address.trim()), code),
+        None => (None, text),
     };
-    if address.is_empty() {
-        return Err("Enter the dashboard address, such as remote.example.com.".into());
+    let code = bridge::format_code(code).ok_or(INVALID)?;
+    let Some(address) = address else { return Ok(PairingCode { origin: None, code }) };
+    let address = if address.contains("://") {
+        address.to_owned()
+    } else {
+        let host = address.rsplit_once(':').map_or(address, |(host, _)| host).to_ascii_lowercase();
+        let scheme = if host == "localhost" || host == "127.0.0.1" { "http" } else { "https" };
+        format!("{scheme}://{address}")
+    };
+    let url = reqwest::Url::parse(&address).map_err(|_| INVALID)?;
+    if url.host_str().is_none_or(str::is_empty) || !url.username().is_empty() || url.password().is_some() || url.query().is_some()
+        || url.fragment().is_some() || url.path() != "/" {
+        return Err(INVALID.into());
     }
-    let address = if address.contains("://") { address.to_owned() } else { format!("https://{address}") };
-    let url = reqwest::Url::parse(&address).map_err(|_| "That isn't a dashboard address. Enter one such as remote.example.com.")?;
-    if !url.username().is_empty() || url.password().is_some() || url.query().is_some() || url.fragment().is_some() || url.path() != "/" {
-        return Err("Enter only the dashboard address, without a path.".into());
-    }
-    normalize(&address)
+    Ok(PairingCode { origin: Some(normalize(&address)?), code })
+}
+
+/// How long the window has to confirm "Pair with <host>?" after a code is checked.
+const CONFIRM_FOR: Duration = Duration::from_secs(120);
+
+/// The one code waiting for the owner's confirmation, by a random id. Pairing takes only the id, once, so it connects
+/// exactly where the confirmation said, whatever else the window sends.
+static PENDING: std::sync::Mutex<Option<(String, PairingCode, Instant)>> = std::sync::Mutex::new(None);
+
+/// Holds a checked code for confirmation and returns its id. A newer code replaces it.
+pub fn hold_for_confirmation(code: PairingCode) -> Result<String, String> {
+    let mut bytes = [0u8; 32];
+    aws_lc_rs::rand::fill(&mut bytes).map_err(|_| "Couldn't prepare the pairing.")?;
+    let id: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    *PENDING.lock().unwrap() = Some((id.clone(), code, Instant::now() + CONFIRM_FOR));
+    Ok(id)
+}
+
+/// The code a confirmation id stands for, used up whether it matches or not, or None when wrong or expired.
+pub fn confirmed(id: &str) -> Option<PairingCode> {
+    let (held, code, until) = PENDING.lock().unwrap().take()?;
+    (held == id && Instant::now() < until).then_some(code)
 }
 
 // ---------- LAN discovery ----------
@@ -133,30 +144,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resolves_runtime_then_built_in_then_saved() {
-        let saved = Some("https://saved.example.com");
-        let built = Some("https://built.example.com");
-        assert_eq!(resolve(None, None, None), None);
-        assert_eq!(resolve(None, None, saved), Some(("https://saved.example.com".into(), Source::Saved)));
-        assert_eq!(resolve(None, built, saved), Some(("https://built.example.com".into(), Source::BuiltIn)));
-        assert_eq!(resolve(Some("http://localhost:5173"), built, saved), Some(("http://127.0.0.1:5173".into(), Source::Runtime)));
-        // An unusable address is skipped, never trusted: plain http off this computer, or a path.
-        assert_eq!(resolve(None, Some("http://built.example.com"), saved).map(|r| r.1), Some(Source::Saved));
-        assert_eq!(resolve(Some("https://x.example.com/path"), None, saved).map(|r| r.1), Some(Source::Saved));
-        assert!(Source::BuiltIn.fixed() && Source::Runtime.fixed() && !Source::Saved.fixed());
+    fn reads_runtime_address() {
+        assert_eq!(runtime(None), None);
+        assert_eq!(runtime(Some("http://localhost:5173")), Some("http://127.0.0.1:5173".into()));
+        // An unusable address is ignored, never trusted: plain http off this computer, or a path.
+        assert_eq!(runtime(Some("http://remote.example.com")), None);
+        assert_eq!(runtime(Some("https://x.example.com/path")), None);
     }
 
     #[test]
-    fn reads_addresses_and_long_codes() {
-        assert_eq!(parse_input("remote.example.com").unwrap(), "https://remote.example.com");
-        assert_eq!(parse_input(" https://Remote.Example.com/ ").unwrap(), "https://remote.example.com");
-        assert_eq!(parse_input("remote-setup:https://remote.example.com:8443").unwrap(), "https://remote.example.com:8443");
-        assert_eq!(parse_input("REMOTE-SETUP: https://remote.example.com").unwrap(), "https://remote.example.com");
-        assert_eq!(parse_input("http://localhost:5173").unwrap(), "http://127.0.0.1:5173");
-        for bad in ["", "remote-setup:", "http://remote.example.com", "https://remote.example.com/path", "https://a@remote.example.com",
-            "https://remote.example.com/?x=1", "remote-setup:https://bad.example.test/path", "ftp://remote.example.com"] {
-            assert!(parse_input(bad).is_err(), "{bad}");
+    fn reads_pairing_codes_with_and_without_an_address() {
+        let code = |origin: Option<&str>| PairingCode { origin: origin.map(str::to_owned), code: "K7QM2-XPA4R".into() };
+        assert_eq!(parse_code("remote.example.com/K7QM2-XPA4R").unwrap(), code(Some("https://remote.example.com")));
+        assert_eq!(parse_code(" Remote.Example.com:8443/k7qm2xpa4r ").unwrap(), code(Some("https://remote.example.com:8443")));
+        assert_eq!(parse_code("localhost:5173/K7QM2-XPA4R").unwrap(), code(Some("http://127.0.0.1:5173")));
+        assert_eq!(parse_code("127.0.0.1:5173/K7QM2-XPA4R").unwrap(), code(Some("http://127.0.0.1:5173")));
+        assert_eq!(parse_code("https://localhost:8443/K7QM2-XPA4R").unwrap(), code(Some("https://localhost:8443")));
+        assert_eq!(parse_code("K7QM2-XPA4R").unwrap(), code(None));
+        for bad in ["", "remote.example.com", "remote.example.com/", "/K7QM2-XPA4R", "remote.example.com/K7QM2-XPA4", "http://remote.example.com/K7QM2-XPA4R",
+            "a@remote.example.com/K7QM2-XPA4R", "remote.example.com/path/K7QM2-XPA4R", "remote.example.com?x=1/K7QM2-XPA4R",
+            "ftp://remote.example.com/K7QM2-XPA4R", "192.168.1.5:5173/K7QM2-XPA4R".replace("192", "http://192").as_str()] {
+            assert!(parse_code(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_confirmation_is_one_use_and_bound_to_its_code() {
+        let code = parse_code("remote.example.com/K7QM2-XPA4R").unwrap();
+        let id = hold_for_confirmation(code).unwrap();
+        assert_eq!(id.len(), 64);
+        assert_eq!(confirmed("wrong"), None);
+        assert_eq!(confirmed(&id), None, "a wrong id uses it up");
+        let id = hold_for_confirmation(parse_code("remote.example.com/K7QM2-XPA4R").unwrap()).unwrap();
+        let replaced = hold_for_confirmation(parse_code("other.example.com/K7QM2-XPA4R").unwrap()).unwrap();
+        assert_ne!(id, replaced);
+        assert_eq!(confirmed(&id), None, "a newer code replaces it");
+        let replaced_again = hold_for_confirmation(parse_code("other.example.com/K7QM2-XPA4R").unwrap()).unwrap();
+        assert_eq!(confirmed(&replaced_again).unwrap().origin.as_deref(), Some("https://other.example.com"));
+        assert_eq!(confirmed(&replaced_again), None, "once");
     }
 
     #[test]

@@ -1,7 +1,7 @@
 // Local Windows integration test against the real desktop. Build first (`npm run host`, then `npm run build`),
 // or point REMOTE_HOST_EXE at an installed Remote.exe with remote-engine.exe beside it.
-// The host gets no address or credential from the environment. Its owner types the address under "Use a different
-// dashboard" (no address is built into a debug build and nothing answers discovery), then pairs with the code.
+// The host gets no address or credential from the environment. Nothing answers discovery, so its owner enters the code
+// from Add device, which carries the dashboard's address, confirms it, and later pairs with the app's own code.
 // The browser decodes the real desktop. Input moves the real cursor. No video is recorded.
 import nodemailer from "nodemailer";
 import { chromium } from "playwright-core";
@@ -178,21 +178,27 @@ try {
   assert.equal(status, 200);
   await page.goto(origin + "/devices");
 
-  // Add device has no setup string any more: the code is all the dashboard needs.
+  // Add device shows one code that carries this dashboard's address. The app confirms the address before connecting.
   await button(page, "Add device").click();
-  assert.equal(await page.getByText("remote-setup:", { exact: false }).count(), 0);
-  await page.keyboard.press("Escape");
+  const setup = await page.getByTestId("setup-code").filter({ hasText: "/" }).textContent();
+  assert.equal(setup.split("/")[0], new URL(origin).host);
   await button(app, "Pair").click();
   await app.getByText("No dashboard answered on this network.").waitFor();
-  await button(app, "Use a different dashboard").click();
-  await app.getByLabel("Dashboard", { exact: false }).fill("remote-setup:https://bad.example.test/path");
+  await button(app, "Enter a code from the dashboard").click();
+  await app.getByLabel("Pairing code", { exact: false }).fill("remote.example.com/path/" + setup.split("/")[1]);
   await button(app, "Continue").click();
-  await app.getByText("without a path", { exact: false }).waitFor();
-  // A long code from an older dashboard still works here.
-  await app.getByLabel("Dashboard", { exact: false }).fill("remote-setup:" + origin);
+  await app.getByText("Enter the code from the dashboard", { exact: false }).last().waitFor();
+  await app.getByLabel("Pairing code", { exact: false }).fill(setup);
   await button(app, "Continue").click();
   await app.getByText(hostOrigin, { exact: true }).waitFor();
-  await button(app, "Trust and pair").click();
+  await app.getByRole("dialog").getByRole("button", { name: "Pair", exact: true }).click();
+  await app.getByRole("main").getByText("Connected", { exact: true }).waitFor();
+  await page.keyboard.press("Escape");
+  const paired = await page.evaluate(async () => (await (await fetch("/api/dashboard")).json()).devices[0]);
+  assert.equal((await page.evaluate(async id => (await fetch("/api/devices/" + id, { method: "DELETE" })).status, paired.id)), 204);
+  console.log("Paired with the code from Add device");
+  await app.getByRole("main").getByText("Not paired", { exact: false }).first().waitFor();
+  await button(app, "Pair").click();
   const first = await showCode();
   assert.ok(await button(app, "Pair on this device").isEnabled(), "the dashboard offers Pair on device");
   await button(app, "New code").click();

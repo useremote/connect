@@ -45,6 +45,10 @@ export interface Backend {
   previewDevice(pairingCode: string): Promise<PairingPreview>;
   /** Pairs the computer showing this code. Its name and icon come from the Remote app. */
   addDevice(pairingCode: string): Promise<void>;
+  /** A code for the Remote app, with this dashboard's address in front (host[:port]/XXXXX-XXXXX). A new one replaces the last. May ask the owner to confirm it's them. */
+  createPairingCode(): Promise<{ code: string; expiresIn: number }>;
+  /** Withdraws the code from createPairingCode, if it is still unused. */
+  cancelPairingCode(): Promise<void>;
   /** The computer behind a Pair on device request. Nothing is used up. */
   previewPairingRequest(request: string): Promise<PairingRequestPreview>;
   /** Pairs the computer behind a Pair on device request. May ask the owner to confirm it's them. */

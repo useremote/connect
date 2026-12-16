@@ -1,7 +1,7 @@
 //! The host's link to its dashboard.
 //!
 //! Pair opens /api/enroll and shows the one-time code the dashboard issues. When the owner enters
-//! it, the dashboard sends this computer its own credential over that same connection, and
+//! it, or this computer enters the code from the dashboard's Add device, the dashboard sends this computer its own credential over that same connection, and
 //! Windows Credential Manager keeps it (see credstore.rs). The host then connects to /api/host
 //! with it and reconnects by itself after any drop. Removing the device in the dashboard revokes
 //! the credential, and the host forgets it. No shared key exists, and nothing secret reaches the
@@ -42,6 +42,8 @@ const REPLACED: u16 = 4000;
 const REMOVED: u16 = 4401;
 const CODE_EXPIRED: u16 = 4408;
 const PAIRING_DENIED: u16 = 4403;
+/// Close.denied: the dashboard refused an Add device code.
+const CODE_REFUSED: u16 = 4003;
 /// The version of the /api/host protocol this app speaks. Keep it equal to BRIDGE_PROTOCOL in
 /// packages/shared/releases.ts; a test checks.
 pub const BRIDGE_PROTOCOL: u32 = 1;
@@ -435,6 +437,46 @@ impl Bridge {
         Ok(code)
     }
 
+    /// The dashboard this bridge links to.
+    pub fn origin(&self) -> &str {
+        &self.origin
+    }
+
+    /// Pairs with a code from the dashboard's Add device: the dashboard checks it and sends the credential at once.
+    /// Any code this computer was showing stops working.
+    pub async fn pair_with_code(&self, name: &str, kind: &str, code: &str) -> Result<(), String> {
+        let mut enrollment = self.enrollment.lock().await;
+        if let Some(task) = enrollment.take() {
+            task.abort();
+            let _ = task.await;
+        }
+        if *self.hold.borrow() {
+            return Err("Reconnect to the dashboard before pairing.".into());
+        }
+        if credstore::load(&self.origin).is_some() {
+            return Err("This computer is already paired. Remove it in the dashboard to pair again.".into());
+        }
+        set(&self.state, |s| { s.clear_code(); s.problem = None; });
+        let url = endpoint(&self.origin, "/api/enroll")?;
+        let (mut socket, _) = timeout(Duration::from_secs(10), connect_async(url.as_str()))
+            .await
+            .map_err(|_| "The dashboard timed out.")?
+            .map_err(|e| match e {
+                tungstenite::Error::Http(r) if r.status() == 429 => "Too many attempts from this network. Try again in a few minutes.".to_string(),
+                _ => "Cannot reach the dashboard. Check that it is running.".to_string(),
+            })?;
+        socket
+            .send(Message::text(json!({ "op": "enroll", "name": name, "type": kind, "code": code }).to_string()))
+            .await
+            .map_err(|_| "The dashboard closed the connection.")?;
+        timeout(Duration::from_secs(15), await_enrollment(&mut socket, &self.origin))
+            .await
+            .unwrap_or_else(|_| Err("The dashboard did not answer. Try again.".into()))?;
+        set(&self.state, |s| { s.paired = true; s.problem = None; });
+        self.wake.notify_one();
+        Ok(())
+    }
+
     /// The dashboard page where the owner confirms the code shown now (Pair on device).
     pub fn pair_page(&self) -> Result<reqwest::Url, String> {
         let request = self.state.lock().unwrap().request.clone()
@@ -499,6 +541,12 @@ where
             }
             Ok(Some(Ok(Message::Close(Some(frame))))) if u16::from(frame.code) == CODE_EXPIRED => {
                 return Err("The code expired. Select Pair for a new one.".into());
+            }
+            Ok(Some(Ok(Message::Close(Some(frame))))) if u16::from(frame.code) == 1013 => {
+                return Err("Too many attempts from this network. Wait ten minutes, then try again.".into());
+            }
+            Ok(Some(Ok(Message::Close(Some(frame))))) if u16::from(frame.code) == CODE_REFUSED => {
+                return Err("That code is wrong, used or expired. Get a new one in the dashboard's Add device.".into());
             }
             Ok(Some(Ok(Message::Close(Some(frame))))) if u16::from(frame.code) == PAIRING_DENIED => {
                 return Err("Pairing was denied in the dashboard.".into());

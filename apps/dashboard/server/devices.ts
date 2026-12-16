@@ -178,6 +178,46 @@ function maskCode(code: Buffer, request: string) {
 
 export const formatCode = (code: string) => code.slice(0, 5) + "-" + code.slice(5);
 
+/**
+ * Add device's code, the other way round: this dashboard issues it to the signed-in owner, and the Remote app enters it
+ * with the dashboard's address in front, as host[:port]/XXXXX-XXXXX (src/dashboard.rs). https is implied, or http for
+ * localhost and 127.0.0.1; any other combination keeps its scheme. One is valid at a time, once, for CODE_MS, and only
+ * its digest is kept. The app confirms the address before it connects, so a code alone can't point it elsewhere.
+ */
+let issued: { digest: string; until: number } | undefined;
+const failedRedeems = new Limiter(10);
+
+export function setupCode(origin: string, code: string) {
+  const url = new URL(origin);
+  const implied = url.protocol === (["localhost", "127.0.0.1"].includes(url.hostname) ? "http:" : "https:");
+  return (implied ? url.host : url.origin) + "/" + formatCode(code);
+}
+
+/** A Remote app entering Add device's code: a right one pairs it at once, as the owner who issued the code. */
+function redeem(socket: WebSocket, ip: string, name: string, type: string, raw: unknown) {
+  const client = failureClient(ip);
+  if (failedRedeems.blocked(client)) return socket.close(1013, "Try again later");
+  const code = normalizeCode(raw);
+  const entry = issued;
+  if (!code || !entry || entry.until <= Date.now() || hashToken(code) !== entry.digest) {
+    failedRedeems.add(client);
+    return socket.close(Close.denied, "Invalid or expired pairing code");
+  }
+  issued = undefined;
+  const credential = randomBytes(32).toString("base64url");
+  const id = randomBytes(16).toString("hex");
+  let owner: { id: string; name: string };
+  try {
+    owner = update(d => {
+      if (!d.owner) throw denied();
+      d.devices.push({ id, credentialHash: hashToken(credential), name, type, settings: deviceDefaults(d.server) });
+      return d.owner;
+    });
+  } catch { return socket.close(1011, "Pairing failed"); }
+  activity(owner.id, owner.name, "Pairing", "Device paired", name, id, ip);
+  socket.send(JSON.stringify({ op: "enrolled", deviceId: id, credential }), () => socket.close(1000));
+}
+
 /** The highest mode this browser session may stream in on the device now. A session's own mode may be lower. */
 export const accessFor = maxAccess;
 
@@ -287,9 +327,13 @@ function enroll(socket: WebSocket, ip: string) {
   const timeout = setTimeout(() => socket.terminate(), HELLO_MS);
   socket.once("message", (data, binary) => {
     clearTimeout(timeout);
-    let hello: { op?: unknown; name?: unknown; type?: unknown };
+    let hello: { op?: unknown; name?: unknown; type?: unknown; code?: unknown };
     try { hello = JSON.parse(data.toString()); } catch { return socket.close(Close.denied); }
     if (binary || hello?.op !== "enroll") return socket.close(Close.denied);
+    if (hello.code !== undefined) {
+      const type = typeof hello.type === "string" && DEVICE_TYPES.includes(hello.type) ? hello.type : "desktop";
+      return redeem(socket, ip, text(hello.name).slice(0, 60) || "Computer", type, hello.code);
+    }
     if (codesByAddress.blocked(client) || codesByNetwork.count(network) >= enrollLimits.perNetworkHourly || enrollments.size >= enrollLimits.total)
       return socket.close(1013, "Try again later");
     codesByAddress.add(client);
@@ -907,6 +951,21 @@ export const deviceRoutes: Routes = {
     const { entry, digest } = waiting(req, token, body.pairingCode);
     const name = body.name === undefined ? entry.name : label(body.name);
     send(res, 201, pairWaiting(req, token, entry, digest, name));
+  },
+  // Add device's code for the Remote app to enter. A new one replaces the last; closing the dialog withdraws it.
+  "POST /api/devices/codes": async (req, res) => {
+    const token = session(req) ?? "";
+    requireOwner(token);
+    // Whoever enters the code pairs a computer: a fresh proof first, as for entering the computer's code.
+    requireStepUp(load(), token);
+    const code = newCode();
+    issued = { digest: hashToken(code), until: Date.now() + CODE_MS };
+    send(res, 201, { code: setupCode(config.origin, code), expiresIn: CODE_MS / 1000 });
+  },
+  "DELETE /api/devices/codes": async (req, res) => {
+    requireOwner(session(req) ?? "");
+    issued = undefined;
+    send(res, 204);
   },
   // Pair on device: the page the computer opened shows what is waiting, with its code to compare. Nothing is used up.
   "POST /api/devices/requests/preview": async (req, res) => {

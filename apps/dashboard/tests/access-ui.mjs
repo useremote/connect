@@ -45,6 +45,8 @@ try {
     await page.setViewportSize({ width, height: 800 });
     await button("Add device").click();
     const add = page.getByRole("dialog");
+    // One code for the Remote app, carrying this dashboard's address.
+    await add.getByTestId("setup-code").getByText(/^localhost:52791\/[0-9A-HJKMNP-TV-Z]{5}-[0-9A-HJKMNP-TV-Z]{5}$/).waitFor();
     assert.equal(await add.locator("input:not([readonly])").count(), 1, "the pairing code is the only field");
     await add.getByLabel("Pairing code", { exact: false }).fill("abcde fghjk");
     assert.equal(await add.getByLabel("Pairing code", { exact: false }).inputValue(), "ABCDE FGHJK");

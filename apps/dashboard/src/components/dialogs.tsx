@@ -21,7 +21,7 @@ import type { Access, Device, DeviceType } from "../lib/types";
 import { navigate } from "../lib/router";
 import { actions, toasts, closeDialog, deviceById, openDialog, useStore } from "../lib/store";
 import { deviceIcons } from "../lib/icons";
-import { ConfirmDialog, cx, req } from "./common";
+import { ConfirmDialog, CopyButton, cx, req } from "./common";
 import { DevicePowerDialog, DevicePowerItems } from "./device-power";
 import { DeviceWakeDialog } from "./device-wake";
 import { StepUpDialog } from "./confirm-identity";
@@ -227,17 +227,62 @@ function AddDeviceDialog() {
   const [error, setError] = useState("");
   // Pairing has two steps: the code shows which computer is waiting and where it connected from, then the owner pairs it.
   const [preview, setPreview] = useState<PairingPreview | null>(null);
+  // The code for the Remote app carries this dashboard's address. Closing the dialog withdraws it; `round` drops
+  // answers that arrive after that.
+  const [setup, setSetup] = useState<{ code: string; expiresIn: number } | null>(null);
+  const [setupError, setSetupError] = useState("");
+  const round = useRef(0);
+  const getSetup = async () => {
+    const mine = ++round.current;
+    setSetup(null);
+    setSetupError("");
+    try {
+      const next = await backend.createPairingCode();
+      if (round.current === mine) setSetup(next);
+      else void backend.cancelPairingCode().catch(() => {});
+    } catch (failure) {
+      if (round.current === mine) setSetupError(failure instanceof Error ? failure.message : "Couldn't get a code.");
+    }
+  };
   useLayoutEffect(() => {
     if (d.open) {
       setCode("");
       setError("");
       setPreview(null);
+      void getSetup();
+    } else if (round.current) {
+      round.current++;
+      setSetup(null);
+      void backend.cancelPairingCode().catch(() => {});
     }
   }, [d.open]);
   return (
     <Dialog.Root open={d.open} onOpenChange={d.onOpenChange}>
       <Dialog size="lg" className="grid gap-6 p-8">
-        <DialogHeader title="Add device" description="Select Pair in the Remote app on the computer, then enter its code." />
+        <DialogHeader title="Add device" description="In the Remote app on the computer, select Pair, then enter this code." />
+        <div className="grid gap-2">
+          <div className="flex min-h-14 items-center gap-2 rounded-lg bg-kumo-recessed px-4 py-2 ring ring-kumo-line">
+            <span className="min-w-0 flex-1 font-mono text-lg font-semibold [overflow-wrap:anywhere] select-all" data-testid="setup-code">
+              {setup ? <>{setup.code.slice(0, setup.code.lastIndexOf("/") + 1)}<wbr /><span className="whitespace-nowrap">{setup.code.slice(setup.code.lastIndexOf("/") + 1)}</span></> : (setupError ? "" : <span className="font-sans text-base font-normal text-kumo-subtle">Getting a code…</span>)}
+            </span>
+            {setup && <CopyButton text={setup.code} label="Copy code" />}
+          </div>
+          {setupError ? (
+            <div className="flex items-center justify-between gap-2">
+              <p role="alert" className="text-sm text-kumo-danger">{setupError}</p>
+              <Button size="sm" onClick={() => void getSetup()}>Try again</Button>
+            </div>
+          ) : (
+            <div className="flex items-center justify-between gap-2">
+              <p className="text-sm text-kumo-subtle">Works once, for {Math.round((setup?.expiresIn ?? 300) / 60)} minutes. The app asks you to confirm this address.</p>
+              <Button size="sm" variant="ghost" disabled={!setup} onClick={() => void getSetup()}>New code</Button>
+            </div>
+          )}
+        </div>
+        <div className="grid gap-1.5 border-t border-kumo-line pt-6">
+          <h3 className="text-base font-semibold">Computer showing a code?</h3>
+          <p className="text-base text-kumo-subtle">If the app already found this dashboard, enter the code it shows.</p>
+        </div>
         <form
           id="add-device"
           className="grid gap-4"
