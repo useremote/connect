@@ -7,6 +7,7 @@ import { dirname } from "node:path";
 import { randomUUID } from "node:crypto";
 import type { IncomingMessage } from "node:http";
 import { config } from "./config.ts";
+import { ACTIVITY_SCHEMA, activityFile, refuseNewerActivity } from "./data-dir.ts";
 
 /** The peer address. Behind a reverse proxy set REMOTE_TRUST_PROXY=1 to use the last X-Forwarded-For hop. */
 export function clientAddress(req: IncomingMessage) {
@@ -50,12 +51,15 @@ const ROUTINE_SQL = "(" + ROUTINE.map(([tag, text]) => `(tag='${tag}' AND text='
 const routine = (tag: string, text: string) => ROUTINE.some(([t, x]) => t === tag && x === text);
 /** Routine events in the owner's list, apart from the 1000 other security events so they can't push those out. */
 const ROUTINE_SHOWN = 200;
-const path = config.authFile + ".activity.sqlite";
+const path = activityFile(config.authFile);
 
 /** Every text failedSignIn records, for journals written before refused sign-ins were marked. */
 const FAILURE_TEXTS = ["Passkey sign-in failed", "Password sign-in failed", "Authenticator code refused", "Member sign-in code refused"];
 
 function setup(db: DatabaseSync) {
+  // A journal from a newer dashboard is never changed (data-dir.ts also checks this at startup).
+  const version = () => Number((db.prepare("PRAGMA user_version").get() as { user_version?: unknown } | undefined)?.user_version ?? 0);
+  refuseNewerActivity(path, version());
   db.exec(`
     CREATE TABLE IF NOT EXISTS activity (
       id TEXT PRIMARY KEY, owner TEXT, time TEXT, user TEXT, tag TEXT, text TEXT, target TEXT, ip TEXT, deviceId TEXT,
@@ -100,6 +104,7 @@ function setup(db: DatabaseSync) {
     CREATE INDEX IF NOT EXISTS failure_activity ON activity(owner, failure, time);
     CREATE INDEX IF NOT EXISTS failure_network ON activity(failure, network, time);
   `);
+  if (version() < ACTIVITY_SCHEMA) db.exec(`PRAGMA user_version = ${ACTIVITY_SCHEMA}`);
 }
 
 // The schema is set up once for each journal file, not on every call. A file replaced while the server runs
@@ -211,6 +216,8 @@ function prefix(ip: string, groups: number) {
 
 /** The address refused sign-ins are counted against: an IPv4 address, or the /64 network of an IPv6 address. */
 export const failureClient = (ip: string) => prefix(ip, 4);
+/** An address in one normal form, for comparing two exactly: IPv4-mapped IPv6 as IPv4, IPv6 in short form. */
+export const exactAddress = (ip: string) => prefix(ip, 8).replace(/\/128$/, "");
 /** The network refused sign-ins are also capped, kept and listed by: an IPv4 address, or the /48 of an IPv6 address. */
 export const failureNetwork = (ip: string) => prefix(ip, 3);
 

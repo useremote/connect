@@ -59,18 +59,18 @@ impl Shown {
 
     /// Windows cuts tooltips at 127 characters.
     pub fn tooltip(&self) -> String {
-        let text = format!("{}: {}", crate::channel::name(), self.line());
+        let text = format!("Remote: {}", self.line());
         if text.chars().count() <= 127 { text } else { text.chars().take(126).chain(['…']).collect() }
     }
 }
 
 pub fn build(app: &AppHandle) -> tauri::Result<Tray> {
     let status = MenuItem::with_id(app, "status", "Starting", false, None::<&str>)?;
-    let open = MenuItem::with_id(app, "open", format!("Open {}", crate::channel::name()), true, None::<&str>)?;
+    let open = MenuItem::with_id(app, "open", "Open Remote", true, None::<&str>)?;
     let disconnect = MenuItem::with_id(app, "disconnect", "Disconnect now", true, None::<&str>)?;
     let lock = MenuItem::with_id(app, "lock", "Emergency lock", true, None::<&str>)?;
     let end_terminal = MenuItem::with_id(app, "end-terminal", "End terminal", false, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "quit", format!("Quit {}", crate::channel::name()), true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "Quit Remote", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[
         &status,
         &PredefinedMenuItem::separator(app)?,
@@ -82,7 +82,7 @@ pub fn build(app: &AppHandle) -> tauri::Result<Tray> {
         &quit,
     ])?;
     let mut builder = TrayIconBuilder::with_id("main")
-        .tooltip(crate::channel::name())
+        .tooltip("Remote")
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {
@@ -168,8 +168,9 @@ fn toast(id: &str, title: &str, body: &str) -> windows::core::Result<()> {
     ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(id))?.Show(&toast)
 }
 
-/// One running copy per Windows user. A second launch asks the first to show its window and exits, so the
-/// window hidden in the notification area is never doubled by a copy that would take over the connection.
+/// One running copy per Windows user, whichever release channel it follows. A second launch asks the first to show
+/// and focus its window (show_main) and exits, so the window hidden in the notification area is never doubled by a
+/// copy that would take over the connection.
 /// Returns false when another copy runs. Debug test runs (REMOTE_TEST_DIR) use their own name.
 #[cfg(windows)]
 pub fn claim_instance(minimized: bool) -> bool {
@@ -177,7 +178,7 @@ pub fn claim_instance(minimized: bool) -> bool {
         Foundation::{ERROR_ALREADY_EXISTS, GetLastError},
         System::Threading::{CreateEventW, INFINITE, SetEvent, WaitForSingleObject},
     };
-    let mut name = format!("Local\\dev.remote.host{}.open", crate::channel::suffix());
+    let mut name = String::from("Local\\dev.remote.host.open");
     if cfg!(debug_assertions) {
         if let Some(dir) = std::env::var_os("REMOTE_TEST_DIR") {
             use std::hash::{Hash, Hasher};

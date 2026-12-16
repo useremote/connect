@@ -25,9 +25,17 @@ use tokio::{
     time::{sleep, timeout},
 };
 use tokio_tungstenite::{
-    connect_async,
-    tungstenite::{self, Message, client::IntoClientRequest},
+    Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config,
+    tungstenite::{self, Message, client::IntoClientRequest, handshake::client::Response},
 };
+
+/// Opens the dashboard link over the shared rustls configuration (src/tls.rs). Loopback `ws://` stays plain.
+async fn connect_async<R: IntoClientRequest + Unpin>(
+    request: R,
+) -> Result<(WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>, Response), tungstenite::Error> {
+    let config = crate::tls::client_config().map_err(|e| tungstenite::Error::Io(std::io::Error::other(e)))?;
+    connect_async_tls_with_config(request, None, false, Some(Connector::Rustls(config))).await
+}
 
 // Close codes from apps/dashboard/server/devices.ts.
 const REPLACED: u16 = 4000;

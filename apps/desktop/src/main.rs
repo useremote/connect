@@ -5,11 +5,13 @@
 mod bridge;
 mod channel;
 mod credstore;
+mod datadir;
 mod platform;
 mod policy;
 mod power;
 mod settings;
 mod terminal;
+mod tls;
 mod tray;
 mod transfer;
 mod updates;
@@ -63,7 +65,8 @@ struct Host {
     connection: Mutex<Option<Connection>>,
     device: Mutex<Device>,
     file: Option<PathBuf>,
-    verified: Mutex<Vec<updates::Installer>>,
+    /// What the last finished update check offered, and for which channel. Only these install.
+    verified: Mutex<Offers>,
     settings: Mutex<Settings>,
     /// Why the saved settings couldn't be read. Cleared by the next save.
     settings_problem: Mutex<Option<String>>,
@@ -102,6 +105,8 @@ struct Status {
     terminal: terminal::LocalSettings,
     /// This computer's network adapters and Windows' wake settings, as last read (wake.rs).
     wake: wake::LocalStatus,
+    /// What this build was made as: stable, beta, experimental or development (channel.rs).
+    build_channel: &'static str,
 }
 
 /// A dashboard address set for one run (REMOTE_ORIGIN). It replaces the saved one and cannot be changed in the app.
@@ -166,7 +171,7 @@ impl Host {
             connection: Mutex::new(connection),
             device: Mutex::new(device),
             file,
-            verified: Mutex::new(Vec::new()),
+            verified: Mutex::new(Offers::default()),
             settings: Mutex::new(saved),
             settings_problem: Mutex::new(problem),
             paused: AtomicBool::new(false),
@@ -276,6 +281,7 @@ impl Host {
             power_settings: power::local_settings(self.dir()),
             terminal: terminal::local_settings(self.dir()),
             wake: wake::local_status(),
+            build_channel: channel::build_id(),
         }
     }
 
@@ -436,7 +442,10 @@ fn save_settings(host: State<Host>, settings: Settings) -> Result<Status, String
         return Err("Disconnect from the dashboard before allowing more. You can still turn things off now.".into());
     }
     settings.save(Settings::path(host.dir()).as_deref())?;
-    *host.settings.lock().unwrap() = settings;
+    // A new channel voids what the last check offered: an offer belongs to the channel it was made for (review A-2).
+    if std::mem::replace(&mut *host.settings.lock().unwrap(), settings).update_channel != settings.update_channel {
+        host.verified.lock().unwrap().withdraw();
+    }
     wake::set_opt_in(settings.wake_others);
     *host.settings_problem.lock().unwrap() = None;
     if let Some(b) = host.current() {
@@ -461,6 +470,8 @@ fn widens(now: &Settings, next: &Settings) -> bool {
         || more(a.files, b.files)
         || more(a.audio, b.audio)
         || more(now.wake_others, next.wake_others)
+        // Less tested releases are a wider choice too.
+        || next.update_channel > now.update_channel
 }
 
 /// Grants one action from the local window after the dashboard session has closed.
@@ -584,7 +595,8 @@ fn diagnostics(s: &Status) -> serde_json::Value {
         "appUptime": s.app_uptime, "engineUptime": s.link.engine_uptime,
         "locked": s.locked, "held": s.held, "settingsReadable": s.settings_problem.is_none(),
         "settings": { "autoEngine": set.auto_engine, "keepInTray": set.keep_in_tray, "notifyViewers": set.notify_viewers,
-            "shareHealth": set.share_health, "allow": set.allow },
+            "shareHealth": set.share_health, "allow": set.allow, "updateChannel": set.update_channel },
+        "buildChannel": s.build_channel, "dataSchema": datadir::DATA_SCHEMA,
         "streamAccess": s.link.access, "streamPermissions": s.link.permissions,
         "events": s.link.events,
     })
@@ -658,11 +670,47 @@ fn set_dashboard(host: State<Host>, address: String) -> Result<Status, String> {
 }
 
 // ---------- updates ----------
-// Same rules as packages/shared/releases.ts in the dashboard: published, stable releases whose tag holds a
-// version newer than this app's (tauri.conf.json), newest first.
+// Same rules as packages/shared/releases.ts in the dashboard. The person picks a release channel (channel.rs); the
+// check offers verified releases from the channels it takes whose version is newer than this app's (tauri.conf.json),
+// newest first. Nothing older is ever offered as an update: after switching to a more stable channel, this build stays
+// until that channel has a newer version. Until then the check may name that channel's newest release as `downgrade`,
+// which installs only when the person asks for it by name, and only when that release reads this computer's data
+// (datadir.rs).
 
 /// The repository whose releases are checked. REMOTE_UPDATE_REPO overrides it.
 const UPDATE_REPO: &str = "useremote/remote";
+
+/// The release key sets embedded at build time (build-host.mjs passes them through the environment). The stable set
+/// verifies stable releases only and the pre-release set beta and experimental ones only (updates::Trust).
+fn release_trust() -> updates::Trust<'static> {
+    updates::Trust {
+        stable: updates::Trust::pins(option_env!("REMOTE_RELEASE_PUBLIC_KEY"), option_env!("REMOTE_RELEASE_MLDSA65_PUBLIC_KEY")),
+        prerelease: updates::Trust::pins(option_env!("REMOTE_PRERELEASE_PUBLIC_KEY"), option_env!("REMOTE_PRERELEASE_MLDSA65_PUBLIC_KEY")),
+    }
+}
+
+/// What one update check offered (review A-2). `check` numbers checks as they start; a check that finishes after a
+/// newer one started, or after the channel changed, is discarded. An install names the check it was confirmed from and
+/// must match `current` and `channel` both before the download and right before the installer launches.
+#[derive(Default)]
+struct Offers {
+    /// The newest check started.
+    started: u64,
+    /// The check these offers came from, and the channel it was made for. None when nothing is offered.
+    current: u64,
+    channel: Option<channel::Channel>,
+    installers: Vec<updates::Installer>,
+    /// The older release the check offered after a move to a more stable channel, by version.
+    downgrade: Option<String>,
+}
+
+impl Offers {
+    fn withdraw(&mut self) {
+        self.channel = None;
+        self.installers.clear();
+        self.downgrade = None;
+    }
+}
 
 #[derive(Deserialize)]
 struct GitHubRelease {
@@ -688,15 +736,24 @@ struct Release {
     notes: String,
     url: String,
     published_at: String,
+    channel: channel::Channel,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ReleaseCheck {
     current: String,
+    /// The channel followed: the person's choice.
+    channel: channel::Channel,
+    /// What this build was made as: stable, beta, experimental or development.
+    build_channel: &'static str,
     releases: Vec<Release>,
     installable: bool,
     blocked: Option<String>,
+    /// The followed channel's newest release when it is older than this build. Installed only on request.
+    downgrade: Option<Release>,
+    /// Which check this is. install_update must name it, so a confirmation never outlives its check.
+    check: u64,
 }
 
 type Version = (u64, u64, u64, String);
@@ -722,44 +779,124 @@ fn parse_version(tag: &str) -> Option<Version> {
     None
 }
 
+fn format_version(v: &Version) -> String {
+    if v.3.is_empty() { format!("{}.{}.{}", v.0, v.1, v.2) } else { format!("{}.{}.{}-{}", v.0, v.1, v.2, v.3) }
+}
+
+/// A release's version and channel, when its tag is exactly v<version> and the version names a channel.
+fn release_version(tag: &str) -> Option<(Version, channel::Channel)> {
+    let v = parse_version(tag)?;
+    let text = tag.strip_prefix('v').unwrap_or(tag);
+    (channel::canonical_version(text) && text == format_version(&v)).then_some(())?;
+    let c = channel::of_version(&v.3)?;
+    Some((v, c))
+}
+
+/// Semantic version order: beta.10 is newer than beta.9, and a pre-release sorts before the release it leads up to.
 fn compare_versions(a: &Version, b: &Version) -> std::cmp::Ordering {
     use std::cmp::Ordering::*;
     (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)).then_with(|| match (a.3.is_empty(), b.3.is_empty()) {
         (true, true) => Equal,
-        // A pre-release sorts before the release it leads up to.
         (true, false) => Greater,
         (false, true) => Less,
-        (false, false) => a.3.cmp(&b.3),
+        (false, false) => {
+            let (mut x, mut y) = (a.3.split('.'), b.3.split('.'));
+            loop {
+                match (x.next(), y.next()) {
+                    (None, None) => return Equal,
+                    (None, Some(_)) => return Less,
+                    (Some(_), None) => return Greater,
+                    (Some(p), Some(q)) if p == q => continue,
+                    (Some(p), Some(q)) => {
+                        let numeric = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+                        return match (numeric(p), numeric(q)) {
+                            (true, true) => p.len().cmp(&q.len()).then_with(|| p.cmp(q)),
+                            (true, false) => Less,
+                            (false, true) => Greater,
+                            (false, false) => p.cmp(q),
+                        };
+                    }
+                }
+            }
+        }
     })
 }
 
-fn newer_releases(current: &str, list: Vec<GitHubRelease>) -> Vec<Release> {
-    let Some(now) = parse_version(current) else { return Vec::new() };
-    let mut found: Vec<(Version, GitHubRelease)> = list
+/// Published releases from the channels `selected` takes, other than `now` itself, newest first. GitHub's pre-release
+/// flag must agree with the channel the version names.
+fn candidates(list: Vec<GitHubRelease>, selected: channel::Channel, now: &Version) -> Vec<(Version, channel::Channel, GitHubRelease)> {
+    let mut found: Vec<_> = list
         .into_iter()
-        .filter(|r| !r.draft && !r.prerelease)
+        .filter(|r| !r.draft)
         .filter_map(|r| {
-            let v = parse_version(&r.tag_name)?;
-            let plain = format!("{}.{}.{}", v.0, v.1, v.2);
-            (v.3.is_empty() && r.tag_name.strip_prefix('v').unwrap_or(&r.tag_name) == plain).then_some((v, r))
+            let (v, c) = release_version(&r.tag_name)?;
+            (selected.accepts(c) && r.prerelease == (c != channel::Channel::Stable)).then_some((v, c, r))
         })
-        .filter(|(v, _)| compare_versions(v, &now).is_gt())
+        .filter(|(v, _, _)| !compare_versions(v, now).is_eq())
         .collect();
     found.sort_by(|a, b| compare_versions(&b.0, &a.0));
     found
-        .into_iter()
-        .map(|(v, r)| Release {
-            version: if v.3.is_empty() { format!("{}.{}.{}", v.0, v.1, v.2) } else { format!("{}.{}.{}-{}", v.0, v.1, v.2, v.3) },
-            name: r.name.filter(|n| !n.trim().is_empty()).map(|n| n.trim().to_string()).unwrap_or_else(|| r.tag_name.clone()),
-            notes: r.body.unwrap_or_default(),
-            url: r.html_url,
-            published_at: r.published_at.unwrap_or_default(),
-        })
-        .collect()
+}
+
+/// The candidates newer than `current`, as the window lists them.
+#[cfg(test)]
+fn newer_releases(current: &str, list: Vec<GitHubRelease>, selected: channel::Channel) -> Vec<Release> {
+    let Some(now) = parse_version(current) else { return Vec::new() };
+    candidates(list, selected, &now).into_iter().filter(|(v, _, _)| compare_versions(v, &now).is_gt()).map(|(v, c, r)| to_release(&v, c, r)).collect()
+}
+
+fn to_release(v: &Version, channel: channel::Channel, r: GitHubRelease) -> Release {
+    Release {
+        version: format_version(v),
+        name: r.name.filter(|n| !n.trim().is_empty()).map(|n| n.trim().to_string()).unwrap_or_else(|| r.tag_name.clone()),
+        notes: r.body.unwrap_or_default(),
+        url: r.html_url,
+        published_at: r.published_at.unwrap_or_default(),
+        channel,
+    }
+}
+
+/// What a check offers, given the verified releases (version, channel, data schema) of the channels followed.
+#[derive(Debug, PartialEq)]
+enum Offer {
+    /// Newer releases, newest first (indexes into the list).
+    Update(Vec<usize>),
+    /// Nothing newer, and this build is from a channel no longer followed: the newest older release, which reads
+    /// this computer's data. Only an explicit request installs it.
+    Downgrade(usize),
+    /// As Downgrade, but that release can't read this computer's data, so it is not offered.
+    DowngradeBlocked(usize),
+    Nothing,
+}
+
+fn plan(current: &Version, selected: channel::Channel, verified: &[(Version, channel::Channel, u32)]) -> Offer {
+    let mut newer: Vec<usize> = (0..verified.len())
+        .filter(|&i| selected.accepts(verified[i].1) && compare_versions(&verified[i].0, current).is_gt())
+        .collect();
+    newer.sort_by(|&a, &b| compare_versions(&verified[b].0, &verified[a].0));
+    if !newer.is_empty() {
+        return Offer::Update(newer);
+    }
+    // Still on a followed channel: up to date.
+    if channel::of_version(&current.3).is_some_and(|c| selected.accepts(c)) {
+        return Offer::Nothing;
+    }
+    let older = (0..verified.len())
+        .filter(|&i| selected.accepts(verified[i].1) && compare_versions(&verified[i].0, current).is_lt())
+        .max_by(|&a, &b| compare_versions(&verified[a].0, &verified[b].0));
+    match older {
+        Some(i) if verified[i].2 >= datadir::DATA_SCHEMA => Offer::Downgrade(i),
+        Some(i) => Offer::DowngradeBlocked(i),
+        None => Offer::Nothing,
+    }
 }
 
 async fn fetch_releases(repo: &str, token: Option<&str>) -> Result<Vec<GitHubRelease>, String> {
+    // The same TLS configuration as every other connection (tls.rs), and HTTPS only, redirects included (review I-7).
+    let tls = tls::client_config().map_err(|_| "Cannot initialize HTTPS.")?.as_ref().clone();
     let client = reqwest::Client::builder()
+        .tls_backend_preconfigured(tls)
+        .https_only(true)
         .user_agent("Remote-host")
         .timeout(std::time::Duration::from_secs(10))
         .build()
@@ -789,10 +926,19 @@ async fn fetch_releases(repo: &str, token: Option<&str>) -> Result<Vec<GitHubRel
 
 #[tauri::command]
 async fn check_update(app: AppHandle, host: State<'_, Host>) -> Result<ReleaseCheck, String> {
-    if !channel::updates() {
-        return Err(format!("{} takes no published updates. Install a newer {} build instead.", channel::name(), channel::name()));
-    }
     let current = app.package_info().version.to_string();
+    let selected = host.settings.lock().unwrap().update_channel;
+    let id = { let mut offers = host.verified.lock().unwrap(); offers.started += 1; offers.started };
+    let mut check = ReleaseCheck {
+        current: current.clone(), channel: selected, build_channel: channel::build_id(),
+        releases: Vec::new(), installable: false, blocked: None, downgrade: None, check: id,
+    };
+    if channel::build().is_none() {
+        host.verified.lock().unwrap().withdraw();
+        check.blocked = Some("This is a development build, which takes no published updates. Install a release to follow a channel.".into());
+        return Ok(check);
+    }
+    let Some(now) = parse_version(&current) else { return Err("This build has no valid version.".into()) };
     let repo = std::env::var("REMOTE_UPDATE_REPO").unwrap_or_else(|_| UPDATE_REPO.into());
     let token = std::env::var("REMOTE_UPDATE_TOKEN").or_else(|_| std::env::var("GITHUB_TOKEN")).ok();
     let list = fetch_releases(&repo, token.as_deref()).await?;
@@ -803,47 +949,123 @@ async fn check_update(app: AppHandle, host: State<'_, Host>) -> Result<ReleaseCh
     let mut incompatible = false;
     let mut valid = Vec::new();
     let mut installers = Vec::new();
-    let key = option_env!("REMOTE_RELEASE_PUBLIC_KEY").filter(|s| !s.is_empty());
-    if let Some(key) = key {
-        for release in list.into_iter().filter(|r| !r.draft && !r.prerelease) {
-            let Some(version) = parse_version(&release.tag_name) else { continue };
-            let plain = format!("{}.{}.{}", version.0, version.1, version.2);
-            if release.tag_name.strip_prefix('v').unwrap_or(&release.tag_name) != plain ||
-                !parse_version(&current).is_some_and(|now| compare_versions(&version, &now).is_gt()) { continue; }
-            if let Ok(installer) = updates::verify(&repo, &release, &plain, key, token.as_deref()).await {
-                if installer.protocol != protocol {
-                    incompatible = true;
-                    continue;
+    let trust = release_trust();
+    if trust.any() {
+        // Candidates from the followed channels, newest first. Every newer one is verified; of the older ones only the
+        // newest, and only when this build's channel is no longer followed (a possible downgrade). Releases of a channel
+        // whose key set this build lacks are never accepted, so they are skipped unread.
+        let moved = !channel::of_version(&now.3).is_some_and(|c| selected.accepts(c));
+        let mut older = 0;
+        for (version, release_channel, release) in candidates(list, selected, &now) {
+            if trust.for_channel(release_channel).is_none() { continue; }
+            if compare_versions(&version, &now).is_lt() {
+                if !moved || !installers.is_empty() || older > 0 { break; }
+                older += 1;
+            }
+            match updates::verify(&repo, &release, &format_version(&version), &trust, token.as_deref()).await {
+                Ok(installer) if installer.protocol != protocol => incompatible = true,
+                Ok(installer) => {
+                    installers.push(installer);
+                    valid.push((version, release));
                 }
-                installers.push(installer);
-                valid.push(release);
-            } else {
-                rejected = true;
+                Err(_) => rejected = true,
             }
         }
     }
-    let releases = newer_releases(&current, valid);
-    *host.verified.lock().unwrap() = installers;
-    let blocked = if key.is_none() {
-        Some("No release signing key is configured.".into())
-    } else if releases.is_empty() && incompatible {
-        Some(if dashboard.is_some() { "A newer Remote needs a different dashboard version. Update the dashboard first." }
-            else { "A newer Remote needs a different dashboard version. Connect to the dashboard to check it." }.into())
-    } else if releases.is_empty() && rejected {
-        Some("A newer release could not be verified. Check the release signature and installer files.".into())
-    } else { None };
-    Ok(ReleaseCheck { current, installable: !releases.is_empty(), releases, blocked })
+    let verified: Vec<(Version, channel::Channel, u32)> =
+        valid.iter().zip(&installers).map(|((v, _), i)| (v.clone(), i.channel, i.data_schema)).collect();
+    let offer = plan(&now, selected, &verified);
+    let mut releases: Vec<Option<(Version, GitHubRelease)>> = valid.into_iter().map(Some).collect();
+    let mut take = |i: usize| releases[i].take().map(|(v, r)| to_release(&v, verified[i].1, r));
+    match &offer {
+        Offer::Update(newer) => check.releases = newer.iter().filter_map(|&i| take(i)).collect(),
+        Offer::Downgrade(i) => check.downgrade = take(*i),
+        Offer::DowngradeBlocked(i) => {
+            check.blocked = Some(format!("{} {} can't read the settings this version saved, so Remote stays on {current} until {} has a newer version.",
+                verified[*i].1.label(), format_version(&verified[*i].0), selected.label()));
+        }
+        Offer::Nothing => {}
+    }
+    // Only what is offered can be installed, and only from this check while it is the newest and its channel is still
+    // the one followed. A check overtaken by a newer one, or by a channel change, offers nothing (review A-2).
+    let offered: Vec<String> = check.releases.iter().chain(&check.downgrade).map(|r| r.version.clone()).collect();
+    {
+        let mut offers = host.verified.lock().unwrap();
+        if offers.started != id || host.settings.lock().unwrap().update_channel != selected {
+            return Err("A newer update check replaced this one.".into());
+        }
+        *offers = Offers {
+            started: id, current: id, channel: Some(selected),
+            installers: installers.into_iter().filter(|i| offered.contains(&i.version)).collect(),
+            downgrade: check.downgrade.as_ref().map(|r| r.version.clone()),
+        };
+    }
+    check.installable = !offered.is_empty();
+    if check.blocked.is_none() {
+        check.blocked = if !trust.any() {
+            Some("No release signing key is configured.".into())
+        } else if offered.is_empty() && incompatible {
+            Some(if dashboard.is_some() { "A newer Remote needs a different dashboard version. Update the dashboard first." }
+                else { "A newer Remote needs a different dashboard version. Connect to the dashboard to check it." }.into())
+        } else if offered.is_empty() && rejected {
+            Some("A newer release could not be verified. Check the release signature and installer files.".into())
+        } else { None };
+    }
+    Ok(check)
 }
 
-#[tauri::command]
-async fn install_update(version: String, app: AppHandle, host: State<'_, Host>) -> Result<Status, String> {
-    if !channel::updates() {
-        return Err(format!("{} takes no published updates.", channel::name()));
+/// Whether a release may be installed now, the full rule (review A-2). It runs before the download and again right
+/// before the installer launches. A newer release from a followed channel always qualifies. An older one only when the
+/// person asked for it (`downgrade`), the check offered exactly it (`offered_downgrade`), this build's own channel is no
+/// longer followed, and the release reads this computer's data.
+fn eligible(now: &Version, selected: channel::Channel, target: &Version, target_channel: channel::Channel, data_schema: u32,
+    downgrade: bool, offered_downgrade: bool) -> Result<(), String> {
+    use std::cmp::Ordering::*;
+    if !selected.accepts(target_channel) {
+        return Err("The update channel changed. Check for updates again.".into());
     }
-    let installer = host.verified.lock().unwrap().iter().find(|i| i.version == version)
-        .cloned().ok_or("Check for a verified update first.")?;
+    match compare_versions(target, now) {
+        Greater => Ok(()),
+        Equal => Err("That release isn't newer than this version.".into()),
+        Less if !downgrade => Err("That release isn't newer than this version.".into()),
+        Less if channel::of_version(&now.3).is_some_and(|c| selected.accepts(c)) =>
+            Err("Remote installs an older release only after you move to a more stable channel.".into()),
+        Less if !offered_downgrade => Err("That older release wasn't offered by the last check. Check for updates again.".into()),
+        Less if data_schema < datadir::DATA_SCHEMA => Err(format!("Remote {} can't read the settings this version saved.", format_version(target))),
+        Less => Ok(()),
+    }
+}
+
+/// The installer `version` from check `check`, when that check is still the current one for the followed channel and
+/// the release passes `eligible`. Run before the download and again right before launch.
+fn confirmed(host: &Host, now: &Version, version: &str, check: Option<u64>, downgrade: bool) -> Result<updates::Installer, String> {
+    let offers = host.verified.lock().unwrap();
+    let selected = host.settings.lock().unwrap().update_channel;
+    if offers.channel != Some(selected) || check != Some(offers.current) {
+        return Err("The update channel or the offered releases changed. Check for updates again and confirm.".into());
+    }
+    let installer = offers.installers.iter().find(|i| i.version == version).cloned().ok_or("Check for a verified update first.")?;
+    let target = parse_version(&installer.version).ok_or("Invalid version.")?;
+    eligible(now, selected, &target, installer.channel, installer.data_schema, downgrade, offers.downgrade.as_deref() == Some(version))?;
+    Ok(installer)
+}
+
+/// Installs a verified release from the last check. `check` is the check the person confirmed it from. An older
+/// release (`downgrade`) installs only when asked for by name, only after a move to a more stable channel, and only
+/// when it reads this computer's data.
+#[tauri::command]
+async fn install_update(version: String, downgrade: Option<bool>, check: Option<u64>, app: AppHandle, host: State<'_, Host>) -> Result<Status, String> {
+    if channel::build().is_none() {
+        return Err("This is a development build, which takes no published updates.".into());
+    }
+    let current = app.package_info().version.to_string();
+    let now = parse_version(&current).ok_or("Invalid version.")?;
+    let downgrade = downgrade == Some(true);
+    let installer = confirmed(&host, &now, &version, check, downgrade)?;
     let token = std::env::var("REMOTE_UPDATE_TOKEN").or_else(|_| std::env::var("GITHUB_TOKEN")).ok();
     let (dir, file) = installer.download(token.as_deref()).await?;
+    // The download takes a while: the channel or the offers may have changed meanwhile. Check everything again.
+    confirmed(&host, &now, &version, check, downgrade)?;
     let link = host.status().link;
     if link.streaming { return Err("End the active session before updating.".into()); }
     if installer.protocol != link.dashboard_protocol.unwrap_or(bridge::BRIDGE_PROTOCOL) {
@@ -862,12 +1084,40 @@ async fn install_update(version: String, app: AppHandle, host: State<'_, Host>) 
 /// Opens a release page from the last check in the default browser.
 #[tauri::command]
 fn open_release(host: State<Host>, url: String) -> Result<(), String> {
-    if !host.verified.lock().unwrap().iter().any(|i| i.page == url) {
+    if !host.verified.lock().unwrap().installers.iter().any(|i| i.page == url) {
         return Err("That isn't a release from the last update check.".into());
     }
     #[cfg(windows)]
     std::process::Command::new("explorer").arg(&url).spawn().map_err(|e| format!("Couldn't open the browser: {e}"))?;
     Ok(())
+}
+
+/// The notification shown once at launch when the terminal or a power action is allowed. The opt-in files are read
+/// again at each launch, and anyone who could edit them (a viewer with keyboard control, say) could also restart
+/// Remote, so the person here is told what is on rather than trusting the files silently (docs/security.md).
+fn launch_notice(terminal: bool, power: &[power::Action]) -> Option<(String, String)> {
+    let actions: Vec<&str> = power.iter().map(|a| match a {
+        power::Action::Restart => "restart",
+        power::Action::Sleep => "sleep",
+        power::Action::Shutdown => "shut down",
+    }).collect();
+    let power = match actions.as_slice() {
+        [] => None,
+        [one] => Some(format!("The dashboard owner can {one} this computer.")),
+        [rest @ .., last] => Some(format!("The dashboard owner can {} or {last} this computer.", rest.join(", "))),
+    };
+    let (title, lines) = match (terminal, power) {
+        (false, None) => return None,
+        (true, None) => ("Terminal access from the dashboard is on", vec![]),
+        (false, Some(p)) => ("Power controls from the dashboard are on", vec![p]),
+        (true, Some(p)) => ("Terminal access from the dashboard is on", vec![p]),
+    };
+    let mut body = lines.join(" ");
+    if !body.is_empty() {
+        body.push(' ');
+    }
+    body.push_str("If you didn't turn this on, open Remote and turn it off in This computer.");
+    Some((title.into(), body))
 }
 
 /// What a viewer may do, said plainly for the notification.
@@ -943,6 +1193,16 @@ fn main() {
             let dir = app.path().app_config_dir().ok();
             #[cfg(debug_assertions)]
             let dir = std::env::var_os("REMOTE_TEST_DIR").map(PathBuf::from).or(dir);
+            // Data saved by a newer Remote is never touched: refuse to run before anything reads or writes it.
+            if let Some(dir) = dir.as_deref() {
+                if let Err(error) = datadir::prepare(dir) {
+                    datadir::refuse(dir, &error);
+                }
+            }
+            // Shown whatever the notification setting, like an open terminal: what these allow is this account.
+            if let Some((title, body)) = dir.as_deref().and_then(|d| launch_notice(terminal::opted_in(Some(d)), &power::opted_in(Some(d)))) {
+                tray::notify(app.handle(), title, body);
+            }
             let file = dir.map(|d| d.join("device.json"));
             app.manage(Host::load(file));
             // Without a tray icon there is nowhere to come back from, so the window always shows then.
@@ -984,6 +1244,26 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use channel::Channel;
+
+    #[test]
+    fn launch_says_when_the_terminal_or_power_is_on() {
+        use power::Action;
+        assert_eq!(launch_notice(false, &[]), None);
+        let (title, body) = launch_notice(true, &[]).unwrap();
+        assert_eq!(title, "Terminal access from the dashboard is on");
+        assert!(body.contains("turn it off"));
+        let (title, body) = launch_notice(false, &[Action::Restart, Action::Sleep, Action::Shutdown]).unwrap();
+        assert_eq!(title, "Power controls from the dashboard are on");
+        assert!(body.starts_with("The dashboard owner can restart, sleep or shut down this computer."), "{body}");
+        let (title, body) = launch_notice(true, &[Action::Sleep]).unwrap();
+        assert_eq!(title, "Terminal access from the dashboard is on");
+        assert!(body.contains("can sleep this computer"));
+        // Read from the files as a launch does.
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("terminal.json"), "{\"allow\":true}").unwrap();
+        assert!(launch_notice(terminal::opted_in(Some(dir.path())), &power::opted_in(Some(dir.path()))).is_some());
+    }
 
     #[test]
     fn diagnostics_exclude_private_fields() {
@@ -1001,6 +1281,7 @@ mod tests {
             power_settings: power::local_settings(None),
             terminal: terminal::local_settings(None),
             wake: wake::local_status(),
+            build_channel: "development",
         };
         let report = diagnostics(&status);
         assert!(!report.to_string().contains("private"));
@@ -1053,6 +1334,9 @@ mod tests {
         assert!(compare_versions(&v("0.10.0"), &v("0.9.9")).is_gt());
         assert!(compare_versions(&v("1.0.0"), &v("1.0.0-rc.1")).is_gt());
         assert!(compare_versions(&v("1.0.0"), &v("1.0.0")).is_eq());
+        assert!(compare_versions(&v("1.0.0-beta.10"), &v("1.0.0-beta.9")).is_gt(), "numeric parts compare as numbers");
+        assert!(compare_versions(&v("1.0.0-experimental.1"), &v("1.0.0-beta.9")).is_gt());
+        assert!(compare_versions(&v("1.0.1-beta.1"), &v("1.0.0")).is_gt());
     }
 
     #[test]
@@ -1065,9 +1349,104 @@ mod tests {
             release("v0.5.0-beta.1", false, true),
             release("nightly", false, false),
         ];
-        let found = newer_releases("0.1.0", list);
+        let found = newer_releases("0.1.0", list, Channel::Stable);
         assert_eq!(found.iter().map(|r| r.version.as_str()).collect::<Vec<_>>(), ["0.3.0", "0.2.0"]);
         assert_eq!(found[0].name, "v0.3.0");
+    }
+
+    fn channel_list() -> Vec<GitHubRelease> {
+        vec![
+            release("v1.0.0", false, false),
+            release("v1.1.0-beta.2", false, true),
+            release("v1.1.0-beta.10", false, true),
+            release("v1.1.0-experimental.3", false, true),
+            release("v1.2.0-experimental.1", false, true),
+            release("v1.0.1", false, false),
+            // Never offered: a beta published as a full release, a stable one marked as a pre-release, a tag that
+            // isn't exactly its version, and a suffix of no channel.
+            release("v1.3.0-beta.1", false, false),
+            release("v1.3.0", false, true),
+            release("remote-1.3.1", false, false),
+            release("v1.3.2-rc.1", false, true),
+        ]
+    }
+
+    #[test]
+    fn each_channel_takes_its_own_and_more_stable_releases() {
+        let versions = |selected| newer_releases("1.0.0", channel_list(), selected).into_iter().map(|r| r.version).collect::<Vec<_>>();
+        assert_eq!(versions(Channel::Stable), ["1.0.1"]);
+        assert_eq!(versions(Channel::Beta), ["1.1.0-beta.10", "1.1.0-beta.2", "1.0.1"]);
+        assert_eq!(versions(Channel::Experimental), ["1.2.0-experimental.1", "1.1.0-experimental.3", "1.1.0-beta.10", "1.1.0-beta.2", "1.0.1"]);
+        // The newest version wins across channels: a stable release newer than the beta replaces it.
+        assert_eq!(newer_releases("1.1.0-beta.10", vec![release("v1.1.0", false, false)], Channel::Beta)[0].version, "1.1.0");
+    }
+
+    #[test]
+    fn switching_to_a_more_stable_channel_never_downgrades_silently() {
+        let v = |s: &str| parse_version(s).unwrap();
+        let verified = vec![(v("1.0.0"), Channel::Stable, 1), (v("1.0.1"), Channel::Stable, datadir::DATA_SCHEMA), (v("1.1.0-beta.3"), Channel::Beta, 1)];
+        let beta = v("1.1.0-beta.3");
+        // On the beta build, now following stable: nothing is offered as an update. The newest stable is only an explicit choice.
+        assert_eq!(plan(&beta, Channel::Stable, &verified), Offer::Downgrade(1));
+        // Still following beta (or experimental): up to date, nothing older is named.
+        assert_eq!(plan(&beta, Channel::Beta, &verified), Offer::Nothing);
+        assert_eq!(plan(&beta, Channel::Experimental, &verified), Offer::Nothing);
+        // A stable release that can't read this computer's data is not offered at all.
+        let old_data = vec![(v("1.0.1"), Channel::Stable, 0)];
+        assert_eq!(plan(&beta, Channel::Stable, &old_data), Offer::DowngradeBlocked(0));
+        // Once stable has a newer version, it is an ordinary update.
+        let newer = vec![(v("1.0.1"), Channel::Stable, 1), (v("1.1.0"), Channel::Stable, 1)];
+        assert_eq!(plan(&beta, Channel::Stable, &newer), Offer::Update(vec![1]));
+        // A stable build following stable never sees older releases.
+        assert_eq!(plan(&v("1.0.1"), Channel::Stable, &verified), Offer::Nothing);
+    }
+
+    #[test]
+    fn installs_rerun_the_full_eligibility_rule() {
+        let v = |s: &str| parse_version(s).unwrap();
+        let schema = datadir::DATA_SCHEMA;
+        let beta = v("1.1.0-beta.3");
+        // A newer release from a followed channel.
+        assert!(eligible(&beta, Channel::Beta, &v("1.1.0-beta.4"), Channel::Beta, 1, false, false).is_ok());
+        assert!(eligible(&beta, Channel::Stable, &v("1.1.0"), Channel::Stable, 1, false, false).is_ok());
+        // Not from a channel that is no longer followed.
+        assert!(eligible(&beta, Channel::Stable, &v("1.1.0-beta.4"), Channel::Beta, 1, false, false).is_err());
+        // Not the running version.
+        assert!(eligible(&beta, Channel::Beta, &beta, Channel::Beta, schema, true, true).is_err());
+        // An older release: only when asked for, offered by the check, readable, and after leaving this build's channel.
+        let old = v("1.0.1");
+        assert!(eligible(&beta, Channel::Stable, &old, Channel::Stable, schema, true, true).is_ok());
+        assert!(eligible(&beta, Channel::Stable, &old, Channel::Stable, schema, false, true).is_err(), "not asked for");
+        assert!(eligible(&beta, Channel::Stable, &old, Channel::Stable, schema, true, false).is_err(), "not the offered downgrade");
+        assert!(eligible(&beta, Channel::Stable, &old, Channel::Stable, schema - 1, true, true).is_err(), "can't read the data");
+        // Back on beta (the selection changed after the offer): the installed channel is followed again, so no downgrade.
+        let err = eligible(&beta, Channel::Beta, &old, Channel::Stable, schema, true, true).unwrap_err();
+        assert!(err.contains("more stable channel"), "{err}");
+        assert!(eligible(&beta, Channel::Experimental, &old, Channel::Stable, schema, true, true).is_err());
+    }
+
+    #[test]
+    fn offers_belong_to_one_check_and_one_channel() {
+        let mut offers = Offers { started: 3, current: 3, channel: Some(Channel::Stable), installers: Vec::new(), downgrade: Some("1.0.1".into()) };
+        offers.withdraw();
+        assert_eq!((offers.channel, offers.downgrade.as_deref(), offers.installers.len()), (None, None, 0), "a channel change withdraws every offer");
+        assert_eq!((offers.started, offers.current), (3, 3), "check numbers keep counting");
+    }
+
+    #[test]
+    fn tags_are_canonical_versions() {
+        assert!(release_version("v1.2.3").is_some() && release_version("v1.2.3-beta.4").is_some());
+        for bad in ["v01.2.3", "v1.02.3", "v1.2.3-beta.01", "v1000000000.0.0", "v1.2.3-"] {
+            assert!(release_version(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn moving_to_a_less_stable_channel_counts_as_widening() {
+        let stable = Settings { update_channel: Channel::Stable, ..Settings::default() };
+        let experimental = Settings { update_channel: Channel::Experimental, ..Settings::default() };
+        assert!(widens(&stable, &experimental));
+        assert!(!widens(&experimental, &stable));
     }
 
     /// Reads a real repository's releases. `cargo test -- --ignored` with network access.

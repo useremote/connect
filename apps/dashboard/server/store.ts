@@ -9,6 +9,8 @@ import { dirname } from "node:path";
 import { HttpError } from "./http.ts";
 import { config } from "./config.ts";
 import type { WakeInfo } from "@remote/shared/wake";
+import type { Channel } from "@remote/shared/releases";
+import { AUTH_SCHEMA } from "./data-dir.ts";
 
 export interface Owner {
   /** WebAuthn user handle, base64url. */
@@ -65,6 +67,8 @@ export interface Grant {
   accepted?: boolean;
   pendingApproval?: boolean;
   hours?: number;
+  /** Member switches (permissions.ts). New grants are saved with `elevated: false`; see normalizeElevated. */
+  permissions?: { clipboard?: boolean; files?: boolean; elevated?: boolean };
 }
 
 export interface AuthData {
@@ -81,9 +85,34 @@ export interface AuthData {
   totp: { secret: string; enabledAt: string; lastStep: number } | null;
   sso: SsoSettings | null;
   sessions: Record<string, { createdAt: number; verifiedAt?: number; expiresAt: number; client?: string; member?: string }>;
+  /**
+   * Elevated keys are opt-in for members, like file transfers. Files written before that have no marker: their
+   * grants are given `elevated: true` once, when loaded, so existing members keep what they had. Grants without a
+   * value in a marked file are given `elevated: false` (normalizeElevated).
+   */
+  elevatedOptIn?: true;
+  /** The data schema that wrote the file (data-dir.ts checks and migrates it at startup). */
+  schema?: number;
+  /** The release channel the owner follows (update.ts). Unset: REMOTE_UPDATE_CHANNEL, then the build's own. */
+  updateChannel?: Channel;
 }
 
-const empty = (): AuthData => ({ devices: [], grants: [], server: {}, revision: "", owner: null, passkeys: [], password: null, totp: null, sso: null, sessions: {} });
+const empty = (): AuthData => ({ devices: [], grants: [], server: {}, revision: "", owner: null, passkeys: [], password: null, totp: null, sso: null, sessions: {}, elevatedOptIn: true, schema: AUTH_SCHEMA });
+
+/**
+ * Every grant gets an explicit `elevated` value, so builds that read a missing value differently agree (A-1: dashboards
+ * from before the marker read missing as on). Without the marker, a missing value meant on, and the grant keeps it.
+ * With the marker, a missing value means off, and is written as false. Explicit values are never changed. Runs on
+ * every load; the next save persists the result.
+ */
+export function normalizeElevated(data: Partial<AuthData>) {
+  const legacy = data.elevatedOptIn !== true;
+  for (const grant of data.grants ?? []) {
+    const g = grant as Grant & { permissions?: Record<string, unknown> };
+    if (typeof g.permissions?.elevated !== "boolean") g.permissions = { ...g.permissions, elevated: legacy };
+  }
+  data.elevatedOptIn = true;
+}
 
 const newToken = () => randomBytes(32).toString("base64url");
 export const hashToken = (token: string) => createHash("sha256").update(token).digest("base64url");
@@ -109,6 +138,7 @@ export function load(): AuthData {
     const key = `${config.authFile}:${stat.mtimeMs}:${stat.size}:${stat.ino}`;
     if (cached?.key !== key) {
       const data = JSON.parse(readFileSync(config.authFile, "utf8")) as Partial<AuthData>;
+      normalizeElevated(data);
       // Existing files predate revisions. Keep their sessions valid until an edit.
       cached = { key, data: { ...empty(), ...data, revision: data.revision ?? data.owner?.id ?? "" } };
     }
@@ -223,6 +253,14 @@ export function freshVerification(at: number | undefined) {
 
 export function recentlyVerified(data: AuthData, token: string) {
   return freshVerification(data.sessions[hashToken(token)]?.verifiedAt);
+}
+
+/**
+ * Actions that create lasting access (invitations, approvals, wider permissions, pairing) need the owner to have
+ * proved who they are in the last few minutes, as the terminal does. The dashboard asks and retries on `reverify`.
+ */
+export function requireStepUp(data: AuthData, token: string | undefined) {
+  if (!token || !recentlyVerified(data, token)) throw new HttpError(403, "Confirm it's you to continue.", { reverify: true });
 }
 
 export function endSession(token: string | undefined, ip = "") {

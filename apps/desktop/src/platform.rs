@@ -202,9 +202,9 @@ mod win {
     }
 
     const RUN: *const u16 = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
-    /// The Run value's name, the app's channel name so channels never replace each other's entry.
+    /// The Run value's name. One entry, whichever release channel the app follows.
     fn entry() -> Vec<u16> {
-        crate::channel::name().encode_utf16().chain([0]).collect()
+        "Remote".encode_utf16().chain([0]).collect()
     }
 
     /// The Run value: the quoted path, and MINIMIZED_ARG when Remote should start in the notification area.

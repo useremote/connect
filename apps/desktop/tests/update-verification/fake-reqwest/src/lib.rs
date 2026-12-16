@@ -49,6 +49,7 @@ impl std::error::Error for Error {}
 pub struct ClientBuilder { https_only: bool, user_agent: Option<String>, timeout: Option<Duration> }
 
 impl ClientBuilder {
+    pub fn tls_backend_preconfigured(self, _tls: impl std::any::Any) -> Self { self }
     pub fn https_only(mut self, on: bool) -> Self { self.https_only = on; self }
     pub fn user_agent<V: Into<String>>(mut self, value: V) -> Self { self.user_agent = Some(value.into()); self }
     pub fn timeout(mut self, timeout: Duration) -> Self { self.timeout = Some(timeout); self }

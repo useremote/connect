@@ -1,8 +1,13 @@
 // Builds the Remote dashboard into dist/.
 //   node build.mjs          production build
 //   node build.mjs --serve  rebuild on change and serve the app and its auth API on http://localhost:5173
+//   --channel-stamp <stable|beta|experimental|development> [--prerelease <N>]
+//                           what the build is made as, written to dist/build-info.json with its version (1.2.3, or
+//                           1.2.3-beta.N). Also REMOTE_CHANNEL_STAMP and REMOTE_PRERELEASE. Without either, a checkout
+//                           of a release tag (v1.2.3, v1.2.3-beta.N, v1.2.3-experimental.N) is stamped as that release,
+//                           and anything else is a development build, which is never offered updates.
 import * as esbuild from "esbuild";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { copyFile, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
@@ -54,9 +59,30 @@ async function buildCss(metafile) {
   return name;
 }
 
-// REMOTE_CHANNEL names a dev or experimental build in the page (src/lib/brand.ts).
-const channel = /^(dev|experimental)$/.test(process.env.REMOTE_CHANNEL ?? "") ? process.env.REMOTE_CHANNEL : "";
-const brand = channel ? `Remote (${channel})` : "Remote";
+// The build stamp: what this build is and which release channel it came from (server/config.ts reads it).
+async function buildStamp() {
+  const { channelOfVersion, stampVersion } = await import("../../packages/shared/releases.ts");
+  const base = JSON.parse(await readFile(join(root, "package.json"), "utf8")).version;
+  const flag = (name) => {
+    const i = process.argv.indexOf(name);
+    return i > 0 ? process.argv[i + 1] : undefined;
+  };
+  const channel = flag("--channel-stamp") ?? process.env.REMOTE_CHANNEL_STAMP;
+  const prerelease = flag("--prerelease") ?? process.env.REMOTE_PRERELEASE;
+  if (channel) return { channel, version: stampVersion(base, channel, prerelease) };
+  if (serve) return { channel: "development", version: base };
+  try {
+    const tags = execFileSync("git", ["tag", "--points-at", "HEAD"], { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).split(/\s+/);
+    for (const tag of tags) {
+      const version = tag.replace(/^v/, "");
+      const channel = channelOfVersion(tag);
+      if (tag.startsWith("v") && channel && version.split("-")[0] === base) return { channel, version };
+    }
+  } catch {}
+  return { channel: "development", version: base };
+}
+const stamp = await buildStamp();
+const brand = "Remote";
 
 async function writeHtml(jsName, cssName, preload = []) {
   const html = `<!doctype html>
@@ -123,7 +149,7 @@ const options = {
   minify: !serve,
   sourcemap: serve ? "inline" : false,
   legalComments: "linked",
-  define: { "process.env.NODE_ENV": serve ? '"development"' : '"production"', __REMOTE_CHANNEL__: JSON.stringify(channel) },
+  define: { "process.env.NODE_ENV": serve ? '"development"' : '"production"' },
   metafile: true,
   plugins: [trimPhosphor],
   logLevel: "warning",
@@ -132,6 +158,8 @@ const options = {
 await rm(dist, { recursive: true, force: true });
 await mkdir(assets, { recursive: true });
 await copyStatic();
+await writeFile(join(dist, "build-info.json"), JSON.stringify(stamp, null, 2) + "\n");
+console.log(`Remote dashboard ${stamp.version} (${stamp.channel})`);
 
 if (!serve) {
   const result = await esbuild.build(options);
@@ -177,7 +205,9 @@ if (!serve) {
   await ctx.watch();
   // The auth server serves dist/ too, so the pages and /api share one origin, as in production.
   const { config } = await import("./server/config.ts");
+  const { prepareDataDir } = await import("./server/data-dir.ts");
   const { startServer } = await import("./server/app.ts");
+  prepareDataDir(config.authFile);
   await startServer({ dev: true });
   console.log(`Remote dashboard on ${config.origin}`);
 }

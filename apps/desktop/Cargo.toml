@@ -13,19 +13,25 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 base64 = "0.22"
+# Allow AWS-LC bundled assembly objects when NASM is missing on Windows.
+aws-lc-rs = { version = "1.20.0", features = ["prebuilt-nasm"] }
 ed25519-dalek = "3"
 sha2 = "0.10"
 tempfile = "3"
 tokio = { version = "1", features = ["io-util", "process", "sync", "time", "macros", "rt-multi-thread"] }
-tokio-tungstenite = { version = "0.28", features = ["native-tls"] }
+# TLS for the dashboard link and the update check is rustls with AWS-LC, which offers the hybrid post-quantum
+# key exchange X25519MLKEM768 first and falls back to X25519. Certificates are checked by Windows (src/tls.rs).
+tokio-tungstenite = { version = "0.28", features = ["rustls-tls-native-roots"] }
+rustls = { version = "0.23.31", default-features = false, features = ["aws_lc_rs", "std", "tls12", "logging"] }
+rustls-platform-verifier = "0.6"
 futures-util = "0.3"
 # custom-protocol embeds ui/dist, so a plain `cargo build` runs without a dev server.
 # tray-icon draws the notification area icon and its menu.
 tauri = { version = "2", features = ["custom-protocol", "tray-icon"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-# The update check reads GitHub's releases. Windows' own TLS (schannel), so no extra build tools.
-reqwest = { version = "0.13", default-features = false, features = ["native-tls", "json"] }
+# The update check reads GitHub's releases over the same rustls configuration.
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
 
 [target.'cfg(windows)'.dependencies]
 # Data_Xml_Dom and UI_Notifications show Windows notifications when someone connects.

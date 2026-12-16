@@ -3,10 +3,12 @@ import { Badge } from "@cloudflare/kumo/components/badge";
 import { Banner } from "@cloudflare/kumo/components/banner";
 import { Button, LinkButton } from "@cloudflare/kumo/components/button";
 import { Dialog } from "@cloudflare/kumo/components/dialog";
+import { Select } from "@cloudflare/kumo/components/select";
 import { Tooltip } from "@cloudflare/kumo/components/tooltip";
 import { ArrowCircleUpIcon, ArrowClockwiseIcon, WarningCircleIcon } from "@phosphor-icons/react";
-import { parseNotes, type Inline } from "@remote/shared/releases";
-import { call } from "../lib/remote-backend";
+import { CHANNELS, CHANNEL_INFO, buildLabel, isChannel, parseNotes, type Channel, type Inline } from "@remote/shared/releases";
+import { Card, Row, SectionHeading } from "./common";
+import { call, withStepUp } from "../lib/remote-backend";
 import { actions, setState, useStore } from "../lib/store";
 import type { Release, ReleaseCheck } from "../lib/types";
 
@@ -164,7 +166,7 @@ export function UpdateButton() {
             <dt className="text-kumo-subtle">Latest</dt>
             <dd className="m-0 text-kumo-default">{latest?.version ?? (check && !error && !noKey ? check.current : "Unknown")}</dd>
             <dt className="text-kumo-subtle">Channel</dt>
-            <dd className="m-0 text-kumo-default">{check?.channel === "stable" || !check?.channel ? "Stable" : check.channel}</dd>
+            <dd className="m-0 text-kumo-default">{CHANNEL_INFO[check?.channel ?? "stable"].label}</dd>
             <dt className="text-kumo-subtle">Last checked</dt>
             <dd className="m-0 text-kumo-default">{checking ? "Checking now" : checkedWhen(check?.checkedAt)}</dd>
           </dl>
@@ -189,5 +191,70 @@ export function UpdateButton() {
         </Dialog>
       </Dialog.Root>
     </>
+  );
+}
+
+/**
+ * Settings > General, owner only: the installed version and the channel it was built from, and the release channel to
+ * follow. Switching to a more stable channel offers nothing older: the dashboard keeps its version until that channel
+ * has a newer one.
+ */
+export function UpdateChannelSection() {
+  const check = useStore((s) => s.releases);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    if (!check?.channel) void call<ReleaseCheck>("GET", "/api/update").then((releases) => setState({ releases }), () => {});
+  }, []);
+  const channel: Channel = check?.channel ?? "stable";
+  const build = check?.buildChannel;
+
+  const choose = async (value: unknown) => {
+    if (!isChannel(value) || value === channel) return;
+    setSaving(true);
+    setError("");
+    try {
+      // A less stable channel needs a recent sign-in; the server asks and this retries once after confirming.
+      const put = () => call<ReleaseCheck>("PUT", "/api/update/channel", { channel: value });
+      setState({ releases: await withStepUp(put, "Following less tested releases needs a recent sign-in.") });
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <section className="grid gap-3">
+      <SectionHeading title="Updates" description="Which releases this dashboard tells you about. It never installs itself." />
+      <Card>
+        <Row className="justify-between">
+          <span className="text-kumo-subtle">Installed</span>
+          <span>{check?.current && build ? buildLabel(check.current, build) : "Unknown"}</span>
+        </Row>
+        <Row className="flex-wrap py-3">
+          <Select<Channel>
+            label="Update channel"
+            className="w-full max-w-80"
+            value={channel}
+            disabled={saving || !check?.channel}
+            loading={saving}
+            renderValue={(value) => CHANNEL_INFO[value].label}
+            description={build === "development" ? CHANNEL_INFO.development.description : CHANNEL_INFO[channel].description}
+            error={error || undefined}
+            onValueChange={(value) => void choose(value)}
+          >
+            {CHANNELS.map((c) => (
+              <Select.Option key={c} value={c}>
+                <span className="grid gap-0.5 py-0.5">
+                  <span>{CHANNEL_INFO[c].label}</span>
+                  <span className="text-sm text-kumo-subtle">{CHANNEL_INFO[c].description}</span>
+                </span>
+              </Select.Option>
+            ))}
+          </Select>
+        </Row>
+      </Card>
+    </section>
   );
 }

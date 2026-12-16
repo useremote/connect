@@ -3,8 +3,11 @@
 //
 // What runs for real:
 // - .github/release-manifest.mjs, the release CLI, in throwaway git repositories whose versions are bumped (0.1.1,
-//   and 0.2.0 with bridge protocol 2), and once on this checkout as is. It signs with a disposable Ed25519 key
-//   made here. It also has to refuse a signing key that doesn't match the public key and versions that disagree.
+//   and 0.2.0 with bridge protocol 2), and once on this checkout as is. It signs with disposable Ed25519 and ML-DSA-65 keys
+//   made here, one pair per key set: stable releases with the stable set, beta and experimental with the pre-release set.
+//   It also has to refuse a signing key that doesn't match the public key of its channel's set and versions that disagree.
+//   Both verifiers must refuse a stable manifest signed by the pre-release keys and a beta manifest signed by the stable
+//   keys, and a client without pre-release keys must refuse every beta.
 // - apps/desktop/src/updates.rs, unchanged, built by ./harness without Tauri: updates::verify, Installer::download
 //   and updates::clean_stale, over a fake GitHub (./fake-reqwest) that serves the fixture bytes.
 // - apps/dashboard/server/update.ts verifyCandidate on the same releases, to compare the two verifiers.
@@ -18,7 +21,7 @@
 // GITHUB_* are removed from every child's environment. Nothing reaches the network.
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { createHash, generateKeyPairSync, sign as edSign } from "node:crypto";
+import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -32,8 +35,8 @@ const REPO = "useremote/remote";
 const TOKEN = "fixture-token-not-a-real-credential";
 
 // Nothing from the real environment that could name a key, a token, a repository or a branch.
-const scrub = (env) => Object.fromEntries(Object.entries(env).filter(([k]) => !/^(REMOTE_RELEASE_|REMOTE_UPDATE_|GITHUB_|GH_|GIT_)/i.test(k)));
-for (const k of Object.keys(process.env)) if (/^(REMOTE_RELEASE_|REMOTE_UPDATE_)/i.test(k)) delete process.env[k];
+const scrub = (env) => Object.fromEntries(Object.entries(env).filter(([k]) => !/^(REMOTE_RELEASE_|REMOTE_PRERELEASE_|REMOTE_UPDATE_|GITHUB_|GH_|GIT_)/i.test(k)));
+for (const k of Object.keys(process.env)) if (/^(REMOTE_RELEASE_|REMOTE_PRERELEASE_|REMOTE_UPDATE_)/i.test(k)) delete process.env[k];
 
 const root = mkdtempSync(join(tmpdir(), "remote-upgrade-test-"));
 const temp = join(root, "temp");
@@ -41,14 +44,29 @@ mkdirSync(temp);
 writeFileSync(join(root, "gitconfig"), "");
 const gitEnv = { ...scrub(process.env), GIT_CONFIG_GLOBAL: join(root, "gitconfig"), GIT_CONFIG_NOSYSTEM: "1" };
 const sha256 = (b) => createHash("sha256").update(b).digest("hex");
-const keypair = () => {
-  const { privateKey, publicKey } = generateKeyPairSync("ed25519");
-  return { privateKey, pem: privateKey.export({ format: "pem", type: "pkcs8" }).toString(), pub: publicKey.export({ format: "der", type: "spki" }).subarray(-32).toString("base64") };
+const keypair = (algorithm = "ed25519") => {
+  const { privateKey, publicKey } = generateKeyPairSync(algorithm);
+  return { privateKey, pem: privateKey.export({ format: "pem", type: "pkcs8" }).toString(), pub: publicKey.export({ format: "raw-public" }).toString("base64") };
 };
 const trusted = keypair();
 const attacker = keypair();
+const ml = keypair("ml-dsa-65");
+const otherML = keypair("ml-dsa-65");
+// The pre-release key set, for beta and experimental releases.
+const pre = keypair();
+const preML = keypair("ml-dsa-65");
+const mlName = "remote-release.json.mldsa65.sig";
+// Both sets' public pins, as every build carries them.
+const pinsEnv = {
+  REMOTE_RELEASE_PUBLIC_KEY: trusted.pub, REMOTE_RELEASE_MLDSA65_PUBLIC_KEY: ml.pub,
+  REMOTE_PRERELEASE_PUBLIC_KEY: pre.pub, REMOTE_PRERELEASE_MLDSA65_PUBLIC_KEY: preML.pub,
+};
+// The sign job in `release` (main) holds the stable keys; in `release-prerelease` (dev, experimental) the pre-release keys,
+// under the same secret names.
+const signingEnv = { ...pinsEnv, REMOTE_RELEASE_SIGNING_KEY: trusted.pem, REMOTE_RELEASE_MLDSA65_SIGNING_KEY: ml.pem };
+const preSigningEnv = { ...pinsEnv, REMOTE_RELEASE_SIGNING_KEY: pre.pem, REMOTE_RELEASE_MLDSA65_SIGNING_KEY: preML.pem };
 const CONTEXT = "remote-release-manifest-v1\n";
-const signWith = (bytes, key, context = CONTEXT) => edSign(null, Buffer.concat([Buffer.from(context), bytes]), key.privateKey).toString("base64") + "\n";
+const signWith = (bytes, key, context = CONTEXT) => sign(null, Buffer.concat([Buffer.from(context), bytes]), key.privateKey).toString("base64") + "\n";
 const evidence = [];
 const log = (s) => { console.log(s); evidence.push(s); };
 
@@ -58,7 +76,7 @@ try {
   /** A throwaway copy of the files the release CLI reads, at `version`, committed with `engine` as the submodule pin. */
   function releaseRepo(version, { protocol = 1, cargoVersion = version } = {}) {
     const dir = join(root, `repo-${version}-p${protocol}-${cargoVersion}`);
-    for (const f of [".github/release-manifest.mjs", "packages/shared/releases.ts", "apps/desktop/tauri.conf.json", "apps/desktop/Cargo.toml", "apps/dashboard/package.json"]) {
+    for (const f of [".github/release-manifest.mjs", "packages/shared/releases.ts", "apps/desktop/tauri.conf.json", "apps/desktop/Cargo.toml", "apps/dashboard/package.json", "apps/desktop/src/datadir.rs"]) {
       mkdirSync(dirname(join(dir, f)), { recursive: true });
       cpSync(join(repoRoot, f), join(dir, f));
     }
@@ -92,14 +110,14 @@ try {
     writeFileSync(join(out, "ENGINE_COMMIT.txt"), marker);
     return out;
   }
-  const signed = (repo, out) => cli(repo, out, { GITHUB_REF: "refs/heads/main", REMOTE_RELEASE_SIGNING_KEY: trusted.pem, REMOTE_RELEASE_PUBLIC_KEY: trusted.pub });
+  const signed = (repo, out) => cli(repo, out, { GITHUB_REF: "refs/heads/main", ...signingEnv });
   const read = (out, f) => readFileSync(join(out, f));
 
   // ---------- the release CLI ----------
   const v011 = releaseRepo("0.1.1");
   const out011 = built("0.1.1", "0.1.1");
   // release.yml: the build job writes the manifest unsigned, then the sign job rebuilds it, compares and signs.
-  let r = cli(v011, out011, { GITHUB_REF: "refs/heads/main", REMOTE_RELEASE_SIGN_LATER: "1", REMOTE_RELEASE_PUBLIC_KEY: trusted.pub });
+  let r = cli(v011, out011, { GITHUB_REF: "refs/heads/main", REMOTE_RELEASE_SIGN_LATER: "1", REMOTE_RELEASE_PUBLIC_KEY: trusted.pub, REMOTE_RELEASE_MLDSA65_PUBLIC_KEY: ml.pub });
   assert.equal(r.status, 0, r.out);
   const buildJob = read(out011, "remote-release.json");
   r = signed(v011, out011);
@@ -114,26 +132,56 @@ try {
 
   // On this checkout, unchanged: the real version and commit.
   const outHere = built("current", JSON.parse(readFileSync(join(desktop, "tauri.conf.json"), "utf8")).version);
-  r = cli(repoRoot, outHere, { GITHUB_REF: "refs/heads/main", REMOTE_RELEASE_SIGNING_KEY: trusted.pem, REMOTE_RELEASE_PUBLIC_KEY: trusted.pub });
+  r = cli(repoRoot, outHere, { GITHUB_REF: "refs/heads/main", ...signingEnv });
   assert.equal(r.status, 0, r.out);
   const hereManifest = JSON.parse(read(outHere, "remote-release.json"));
   log(`cli: this checkout signed as ${hereManifest.version} commit ${hereManifest.commit.slice(0, 8)} engine ${hereManifest.engineCommit.slice(0, 8)} protocol ${hereManifest.protocol}`);
 
-  // A dev branch build: development channel, never signed.
-  const outDev = built("dev", "0.1.1");
-  r = cli(v011, outDev, { GITHUB_REF: "refs/heads/dev", REMOTE_RELEASE_SIGNING_KEY: trusted.pem, REMOTE_RELEASE_PUBLIC_KEY: trusted.pub });
+  // A feature branch build: development channel, never signed.
+  const outDev = built("feature", "0.1.1");
+  r = cli(v011, outDev, { GITHUB_REF: "refs/heads/feature/x", ...signingEnv });
   assert.equal(r.status, 0, r.out);
   assert.equal(JSON.parse(read(outDev, "remote-release.json")).channel, "development");
   assert.throws(() => read(outDev, "remote-release.json.sig"), "a development build is left unsigned even with the key present");
 
+  // A dev branch build is beta: version 0.1.1-beta.N, signed with the pre-release set, and its channel and suffix agree.
+  const outBeta = built("beta", "0.1.1-beta.4");
+  r = cli(v011, built("beta-stablekeys", "0.1.1-beta.4"), { GITHUB_REF: "refs/heads/dev", REMOTE_PRERELEASE: "4", ...signingEnv });
+  assert.equal(r.status, 1, "the stable keys never sign a beta");
+  assert.match(r.out, /does not match the public key/);
+  r = cli(v011, built("stable-prekeys", "0.1.1"), { GITHUB_REF: "refs/heads/main", ...preSigningEnv });
+  assert.equal(r.status, 1, "the pre-release keys never sign a stable release");
+  assert.match(r.out, /does not match the public key/);
+  r = cli(v011, outBeta, { GITHUB_REF: "refs/heads/dev", REMOTE_PRERELEASE: "4", ...preSigningEnv });
+  assert.equal(r.status, 0, r.out);
+  const betaManifest = JSON.parse(read(outBeta, "remote-release.json"));
+  assert.deepEqual([betaManifest.channel, betaManifest.version], ["beta", "0.1.1-beta.4"]);
+  assert.ok(Number.isSafeInteger(betaManifest.dataSchema) && betaManifest.dataSchema >= 1, "the manifest records the data schema");
+  assert.ok(read(outBeta, "remote-release.json.sig"));
+  // Without its pre-release number a beta build is refused rather than stamped as stable.
+  r = cli(v011, built("beta-nonumber", "0.1.1"), { GITHUB_REF: "refs/heads/dev", ...preSigningEnv });
+  assert.equal(r.status, 1);
+  assert.match(r.out, /needs a pre-release number/);
+
   // Refusals.
-  r = cli(v011, built("wrongkey", "0.1.1"), { GITHUB_REF: "refs/heads/main", REMOTE_RELEASE_SIGNING_KEY: attacker.pem, REMOTE_RELEASE_PUBLIC_KEY: trusted.pub });
+  let nextInvalid = 0;
+  for (const [variable, value] of [
+    ["REMOTE_RELEASE_SIGNING_KEY", ""], ["REMOTE_RELEASE_MLDSA65_SIGNING_KEY", ""],
+    ["REMOTE_RELEASE_MLDSA65_SIGNING_KEY", otherML.pem], ["REMOTE_RELEASE_MLDSA65_SIGNING_KEY", trusted.pem],
+    ["REMOTE_RELEASE_PUBLIC_KEY", ""], ["REMOTE_RELEASE_MLDSA65_PUBLIC_KEY", ""],
+  ]) {
+    const dir = built("invalid-" + nextInvalid++, "0.1.1");
+    r = cli(v011, dir, { GITHUB_REF: "refs/heads/main", ...signingEnv, [variable]: value });
+    assert.equal(r.status, 1, variable);
+    for (const name of ["remote-release.json.sig", mlName]) assert.ok(!existsSync(join(dir, name)));
+  }
+  r = cli(v011, built("wrongkey", "0.1.1"), { GITHUB_REF: "refs/heads/main", ...signingEnv, REMOTE_RELEASE_SIGNING_KEY: attacker.pem });
   assert.equal(r.status, 1);
   assert.match(r.out, /does not match the public key/);
-  r = cli(releaseRepo("0.1.1", { cargoVersion: "0.1.0" }), built("disagree", "0.1.1"), { GITHUB_REF: "refs/heads/main", REMOTE_RELEASE_SIGNING_KEY: trusted.pem, REMOTE_RELEASE_PUBLIC_KEY: trusted.pub });
+  r = cli(releaseRepo("0.1.1", { cargoVersion: "0.1.0" }), built("disagree", "0.1.1"), { GITHUB_REF: "refs/heads/main", ...signingEnv });
   assert.equal(r.status, 1);
   assert.match(r.out, /Versions disagree/);
-  log("cli: refuses a signing key that isn't the bundled public key, and versions that disagree; dev builds stay unsigned");
+  log("cli: refuses a signing key that isn't the bundled public key of its channel's set, and versions that disagree; feature-branch builds stay unsigned; beta builds carry their number");
 
   const outPin = built("pin", "0.1.1", { marker: `${"f".repeat(40)}\n` });
   assert.notEqual(signed(v011, outPin).status, 0);
@@ -145,17 +193,27 @@ try {
   /** A GitHub release built from a CLI output folder, with damage applied by `edit`. */
   function release(name, out, version, expect, edit = () => {}) {
     const files = {};
-    for (const f of [`Remote_${version}_x64-setup.exe`, "ENGINE_COMMIT.txt", "remote-release.json", "remote-release.json.sig"]) {
+    for (const f of [`Remote_${version}_x64-setup.exe`, "ENGINE_COMMIT.txt", "remote-release.json", "remote-release.json.sig", mlName]) {
       try { files[f] = read(out, f); } catch { /* unsigned */ }
     }
     const assets = Object.entries(files).map(([n, data]) => ({ name: n, size: data.length, url: `https://api.github.com/repos/${REPO}/releases/assets/${nextId++}`, digest: `sha256:${sha256(data)}`, data }));
-    const rel = { tag_name: `v${version}`, name: `Remote ${version}`, body: "fixture", html_url: `https://github.com/${REPO}/releases/tag/v${version}`, published_at: "2026-12-01T00:00:00Z", draft: false, prerelease: false, assets };
+    const rel = { tag_name: `v${version}`, name: `Remote ${version}`, body: "fixture", html_url: `https://github.com/${REPO}/releases/tag/v${version}`, published_at: "2026-12-01T00:00:00Z", draft: false, prerelease: version.includes("-"), assets };
     const byName = (n) => assets.find((a) => a.name === n);
     edit({ rel, byName, assets, version });
     const serve = Object.fromEntries(assets.filter((a) => a.serve !== null).map((a) => [a.url, (a.serve ?? a.data).toString("base64")]));
     cases.push({ name, version: edit.version ?? version, release: { ...rel, assets: assets.map(({ name, size, url, digest }) => ({ name, size, url, digest })) }, serve, ...expect });
   }
-  const resign = (a, bytes, key = trusted) => { const m = a.byName("remote-release.json"); m.data = bytes; m.size = bytes.length; m.digest = `sha256:${sha256(bytes)}`; const s = a.byName("remote-release.json.sig"); s.data = Buffer.from(signWith(bytes, key)); s.size = s.data.length; };
+  const resign = (a, bytes, key = trusted, mlKey = ml) => {
+    const m = a.byName("remote-release.json");
+    m.data = bytes;
+    m.size = bytes.length;
+    m.digest = "sha256:" + sha256(bytes);
+    for (const [name, signer] of [["remote-release.json.sig", key], [mlName, mlKey]]) {
+      const s = a.byName(name);
+      s.data = Buffer.from(signWith(bytes, signer));
+      s.size = s.data.length;
+    }
+  };
   const manifestOf = (a) => JSON.parse(a.byName("remote-release.json").data);
   const json = (m) => Buffer.from(JSON.stringify(m, null, 2) + "\n");
   const inst = (a) => a.byName(`Remote_${a.version}_x64-setup.exe`);
@@ -167,7 +225,25 @@ try {
   release("upgrade 0.1.0 -> 0.2.0 (protocol 2)", out020, "0.2.0", { verify: "ok", protocol: 2, dashboard: "ok", ...okDownload(out020, "0.2.0") });
   release(`this checkout ${hereManifest.version}`, outHere, hereManifest.version, { verify: "ok", protocol: hereManifest.protocol, dashboard: "ok", ...okDownload(outHere, hereManifest.version) });
   release("dev build, unsigned", outDev, "0.1.1", { verify: "Invalid release asset.", dashboard: "reject" });
-  release("dev build, signed anyway", outDev, "0.1.1", { verify: UNTRUSTED, dashboard: "reject" }, (a) => { a.assets.push({ name: "remote-release.json.sig", url: `https://api.github.com/repos/${REPO}/releases/assets/${nextId++}`, digest: null, data: Buffer.from(signWith(a.byName("remote-release.json").data, trusted)) }); a.assets.at(-1).size = a.assets.at(-1).data.length; });
+  release("dev build, signed anyway", outDev, "0.1.1", { verify: UNTRUSTED, dashboard: "reject" }, (a) => {
+    for (const name of ["remote-release.json.sig", mlName]) a.assets.push({ name, url: "https://api.github.com/repos/" + REPO + "/releases/assets/" + nextId++ });
+    resign(a, a.byName("remote-release.json").data);
+  });
+  const invalidAsset = { verify: "Invalid release asset.", dashboard: "reject" };
+  const untrusted = { verify: UNTRUSTED, dashboard: "reject" };
+  const legacy = { legacy: true, verify: "ok", protocol: 1, dashboard: "ok" };
+  const stripML = (a) => a.assets.splice(a.assets.indexOf(a.byName(mlName)), 1);
+  release("Ed-only client, both signatures", out011, "0.1.1", legacy);
+  release("Ed-only client, Ed-only release", out011, "0.1.1", legacy, stripML);
+  release("dual client, Ed-only release", out011, "0.1.1", invalidAsset, stripML);
+  release("ML-DSA sidecar unavailable", out011, "0.1.1", { verify: "Release asset unavailable.", dashboard: "reject" }, (a) => { a.byName(mlName).serve = null; });
+  release("ML-DSA wrong signing key", out011, "0.1.1", untrusted, (a) => { a.byName(mlName).data = Buffer.from(signWith(a.byName("remote-release.json").data, otherML)); });
+  release("ML-DSA without prefix", out011, "0.1.1", untrusted, (a) => { a.byName(mlName).data = Buffer.from(signWith(a.byName("remote-release.json").data, ml, "")); });
+  release("ML-DSA oversized body", out011, "0.1.1", { verify: "Release asset too large.", dashboard: "reject" }, (a) => { a.byName(mlName).serve = Buffer.alloc(8193); });
+  for (const name of ["remote-release.json.sig", mlName]) {
+    release("duplicate " + name, out011, "0.1.1", invalidAsset, (a) => a.assets.push({ ...a.byName(name) }));
+    release("noncanonical " + name, out011, "0.1.1", untrusted, (a) => { a.byName(name).data = Buffer.concat([Buffer.from(" "), a.byName(name).data]); });
+  }
   release("signed by another key", out011, "0.1.1", { verify: UNTRUSTED, dashboard: "reject" }, (a) => resign(a, a.byName("remote-release.json").data, attacker));
   release("manifest changed after signing", out011, "0.1.1", { verify: UNTRUSTED, dashboard: "reject" }, (a) => { const m = a.byName("remote-release.json"); m.data = Buffer.concat([m.data, Buffer.from(" ")]); m.size++; });
   release("signature without the context", out011, "0.1.1", { verify: UNTRUSTED, dashboard: "reject" }, (a) => { const s = a.byName("remote-release.json.sig"); s.data = Buffer.from(signWith(a.byName("remote-release.json").data, trusted, "")); });
@@ -194,10 +270,20 @@ try {
     a.assets.push({ name: "SHA256SUMS.txt", size: extra.length, url: `https://api.github.com/repos/${REPO}/releases/assets/${nextId++}`, digest: `sha256:${sha256(extra)}`, data: extra }); resign(a, json(m));
   });
   release("manifest commit in upper case", out011, "0.1.1", { verify: UNTRUSTED, dashboard: "reject" }, (a) => { const m = manifestOf(a); m.commit = m.commit.toUpperCase(); resign(a, json(m)); });
+  // Key sets (review M-1): each channel verifies only against its own set.
+  release("beta signed by the pre-release set", outBeta, "0.1.1-beta.4", { verify: "ok", protocol: 1, dashboard: "ok", ...okDownload(outBeta, "0.1.1-beta.4") });
+  release("stable signed by the pre-release set", out011, "0.1.1", untrusted, (a) => resign(a, a.byName("remote-release.json").data, pre, preML));
+  release("stable, pre-release Ed25519 only", out011, "0.1.1", untrusted, (a) => resign(a, a.byName("remote-release.json").data, pre, ml));
+  release("stable, pre-release ML-DSA only", out011, "0.1.1", untrusted, (a) => resign(a, a.byName("remote-release.json").data, trusted, preML));
+  release("beta signed by the stable set", outBeta, "0.1.1-beta.4", untrusted, (a) => resign(a, a.byName("remote-release.json").data, trusted, ml));
+  release("beta, stable ML-DSA only", outBeta, "0.1.1-beta.4", untrusted, (a) => resign(a, a.byName("remote-release.json").data, pre, ml));
+  release("beta relabelled stable, pre-release set", outBeta, "0.1.1-beta.4", untrusted, (a) => { const m = manifestOf(a); m.channel = "stable"; resign(a, json(m), pre, preML); });
+  release("beta, client without pre-release keys", outBeta, "0.1.1-beta.4", { noPrerelease: true, verify: "No trusted key for this channel.", dashboard: "reject" });
+  release("tag with a leading zero", out011, "0.1.1", { verify: "Invalid release version.", dashboard: "reject" }, (a) => { a.rel.tag_name = "v00.1.1"; a.rel.html_url = `https://github.com/${REPO}/releases/tag/v00.1.1`; });
 
   // ---------- the dashboard's verifier on the same releases ----------
   const { verifyCandidate } = await import(pathToFileURL(join(repoRoot, "apps/dashboard/server/update.ts")).href);
-  const { trustedKeys } = await import(pathToFileURL(join(repoRoot, "apps/dashboard/server/update-trust.ts")).href);
+  const { releaseTrust } = await import(pathToFileURL(join(repoRoot, "apps/dashboard/server/update-trust.ts")).href);
   const { installableCandidates } = await import(pathToFileURL(join(repoRoot, "packages/shared/releases.ts")).href);
   const mismatched = [];
   for (const c of cases) {
@@ -208,8 +294,12 @@ try {
       if (asset.size > max || data.length > max) throw new Error(`${asset.name} is larger than expected.`);
       return data;
     };
-    const [candidate] = installableCandidates("0.0.0", [c.release]);
-    const result = candidate ? await verifyCandidate(candidate, trustedKeys([trusted.pub]), reader).catch((e) => e.message) : "not a candidate";
+    const [candidate] = installableCandidates("0.0.0", [c.release], "experimental");
+    const trust = releaseTrust({
+      stable: { ed: [trusted.pub], ml: c.legacy ? undefined : ml.pub },
+      prerelease: { ed: c.noPrerelease ? [] : [pre.pub], ml: c.legacy || c.noPrerelease ? undefined : preML.pub },
+    });
+    const result = candidate ? await verifyCandidate(candidate, trust, reader).catch((e) => e.message) : "not a candidate";
     const verdict = typeof result === "string" ? "reject" : "ok";
     c.dashboardResult = typeof result === "string" ? result : "ok";
     if (verdict !== c.dashboard) mismatched.push(`${c.name}: dashboard ${verdict} (${c.dashboardResult}), expected ${c.dashboard}`);
@@ -219,7 +309,7 @@ try {
 
   // ---------- the host's verifier, staging and cleanup ----------
   const fixtures = join(root, "fixtures.json");
-  writeFileSync(fixtures, JSON.stringify({ repo: REPO, publicKey: trusted.pub, token: TOKEN, root, cases: cases.map(({ dashboard, dashboardResult, ...c }) => c) }, null, 1));
+  writeFileSync(fixtures, JSON.stringify({ repo: REPO, publicKey: trusted.pub, mlPublicKey: ml.pub, prereleasePublicKey: pre.pub, prereleaseMlPublicKey: preML.pub, token: TOKEN, root, cases: cases.map(({ dashboard, dashboardResult, ...c }) => c) }, null, 1));
   const harness = join(here, "harness");
   const rustup = join(homedir(), ".cargo", "bin", process.platform === "win32" ? "cargo.exe" : "cargo");
   const cargo = spawnSync(process.env.CARGO ?? (existsSync(rustup) ? rustup : "cargo"), ["test", "--quiet", "--", "--nocapture", "--test-threads=1"], {

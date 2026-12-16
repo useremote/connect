@@ -1,15 +1,85 @@
 // Release checks shared by the dashboard (server and page) and the host app's window.
 // No imports and no DOM, so the Node server, the browser and the Tauri window can all use it.
 //
-// A release counts only when it is installable: a published, stable GitHub release whose tag is a
-// plain version (v1.2.3), carrying a release manifest (remote-release.json) and its Ed25519 signature
-// (remote-release.json.sig), where the manifest names the same product, channel and version and lists
-// the files with their SHA-256. Who verifies the signature: the dashboard server (update-trust.ts).
+// A release counts only when it is installable: a published GitHub release whose tag is exactly its version
+// (v1.2.3, v1.2.3-beta.4 or v1.2.3-experimental.4), carrying a release manifest (remote-release.json) and its
+// Ed25519 signature (remote-release.json.sig), where the manifest names the same product, channel and version and
+// lists the files with their SHA-256. The dashboard also requires remote-release.json.mldsa65.sig when its
+// ML-DSA-65 public key is configured (update-trust.ts).
+//
+// Two key sets sign releases (keySetFor): the stable set signs stable releases only, from main, and the pre-release set
+// signs beta and experimental ones, from dev and experimental. A manifest is accepted only when the key set of its own
+// channel signed it, so a pre-release key can never produce a stable release. A copy with no pre-release keys never
+// accepts beta or experimental releases. See docs/security.md#release-signing.
 // The host independently verifies the signed manifest and the downloaded bytes before installation.
+//
+// Release channels. One app and one dashboard follow whichever channel their owner picks:
+//   stable        main          v1.2.3                     accepts stable
+//   beta          dev           v1.2.3-beta.N (prerelease)  accepts beta and stable
+//   experimental  experimental  v1.2.3-experimental.N       accepts all three
+// The newest version among the accepted channels wins. A build made from any other branch is "development" and is
+// never offered updates. apps/desktop/src/channel.rs keeps the same rules for the host app.
 
-/** The only release channel. There is no setting to choose another. */
-export const RELEASE_CHANNEL = "stable";
+export const CHANNELS = ["stable", "beta", "experimental"] as const;
+export type Channel = (typeof CHANNELS)[number];
+/** What a build was made as. Development builds (local, or another branch) take no published updates. */
+export type BuildChannel = Channel | "development";
+
+export const isChannel = (value: unknown): value is Channel => typeof value === "string" && (CHANNELS as readonly string[]).includes(value);
+
+/** Names and one-line descriptions for the channel picker, the same in the dashboard and the host app. */
+export const CHANNEL_INFO: Record<BuildChannel, { label: string; description: string }> = {
+  stable: { label: "Stable", description: "Tested releases from main. Recommended." },
+  beta: { label: "Beta", description: "Upcoming features from dev, and stable releases when they are newer." },
+  experimental: { label: "Experimental", description: "Early, unfinished work. May break. Also takes beta and stable releases." },
+  development: { label: "Development", description: "Built locally or from another branch. Takes no published updates." },
+};
+
+/** "Remote 1.4.0 · Beta". */
+export const buildLabel = (version: string, channel: BuildChannel) => `Remote ${version} · ${CHANNEL_INFO[channel].label}`;
+
+/** The channel a branch releases to. Anything but main, dev and experimental is a development build. */
+export function channelForBranch(branch: string): BuildChannel {
+  return branch === "main" ? "stable" : branch === "dev" ? "beta" : branch === "experimental" ? "experimental" : "development";
+}
+
+/** The channel a release version belongs to: no pre-release part is stable, "beta.N" beta, "experimental.N" experimental. */
+export function channelOfVersion(version: string): Channel | null {
+  const v = parseTag(version);
+  if (!v) return null;
+  if (!v[3]) return "stable";
+  const m = /^(beta|experimental)\.(0|[1-9]\d{0,8})$/.exec(v[3]);
+  return m ? (m[1] as Channel) : null;
+}
+
+/** The release channels a selected channel takes: each channel also takes every more stable one. */
+export function acceptedChannels(selected: Channel): Channel[] {
+  return CHANNELS.slice(0, CHANNELS.indexOf(selected) + 1);
+}
+
+export const acceptsChannel = (selected: Channel, release: Channel) => acceptedChannels(selected).includes(release);
+
+/**
+ * The version a build of `base` (tauri.conf.json's plain 1.2.3) carries on a channel: beta and experimental builds
+ * add their pre-release number (1.2.3-beta.7), stable and development builds keep the plain version. Throws when the
+ * channel and the pre-release number don't go together, so no build is stamped with a version of another channel.
+ */
+export function stampVersion(base: string, channel: BuildChannel, prerelease?: string | number): string {
+  if (!isCanonicalVersion(base) || base.includes("-")) throw new Error(`${base} isn't a plain release version.`);
+  const n = prerelease === undefined || prerelease === "" ? undefined : String(prerelease);
+  if (channel === "beta" || channel === "experimental") {
+    if (!n || !/^(0|[1-9]\d{0,8})$/.test(n)) throw new Error(`A ${channel} build needs a pre-release number.`);
+    return `${base}-${channel}.${n}`;
+  }
+  if (channel !== "stable" && channel !== "development") throw new Error(`Unknown channel ${String(channel)}.`);
+  if (n) throw new Error(`A ${channel} build has no pre-release number.`);
+  return base;
+}
+
+/** The channel a build follows by default: its own, or stable for a development build. */
+export const defaultChannel = (build: BuildChannel): Channel => (build === "development" ? "stable" : build);
 export const MANIFEST_NAME = "remote-release.json";
+export const ML_SIGNATURE_NAME = "remote-release.json.mldsa65.sig";
 export const SIGNATURE_NAME = "remote-release.json.sig";
 /** Signed bytes are this prefix followed by the manifest file's exact bytes, so a signature can't be reused for anything else. */
 export const SIGNATURE_CONTEXT = "remote-release-manifest-v1\n";
@@ -19,6 +89,13 @@ export const SIGNATURE_CONTEXT = "remote-release-manifest-v1\n";
  * The desktop embeds REMOTE_RELEASE_PUBLIC_KEY at build time.
  */
 export const RELEASE_SIGNING_KEYS: readonly string[] = [];
+/** The pre-release set's Ed25519 keys, for beta and experimental releases. The desktop embeds REMOTE_PRERELEASE_PUBLIC_KEY. */
+export const PRERELEASE_SIGNING_KEYS: readonly string[] = [];
+
+/** Which key set signs a channel's releases. */
+export type KeySet = "stable" | "prerelease";
+export const KEY_SETS: readonly KeySet[] = ["stable", "prerelease"];
+export const keySetFor = (channel: Channel): KeySet => (channel === "stable" ? "stable" : "prerelease");
 /**
  * The version of the link between the host app and the dashboard (/api/host). Raise it when either side
  * changes it incompatibly. Each release manifest records its protocol, and the dashboard sends its own when
@@ -46,12 +123,16 @@ export interface Release {
   verified?: boolean;
   /** The host app's installer from the manifest, when there is one. */
   installer?: ReleaseFile;
+  /** The release channel, from the signed manifest. */
+  channel?: Channel;
 }
 
 export interface ReleaseCheck {
   current: string;
-  /** Always "stable" today. */
-  channel?: string;
+  /** The channel whose releases were checked: the owner's choice. */
+  channel?: Channel;
+  /** What the running build was made as. */
+  buildChannel?: BuildChannel;
   /** When GitHub was last asked, in milliseconds since 1970. Missing when no check has finished. */
   checkedAt?: number;
   /** Installable releases newer than `current`, newest first. Empty when up to date. */
@@ -60,6 +141,12 @@ export interface ReleaseCheck {
   error?: string;
   /** Why the listed releases can't be installed here, such as no trusted signing key. Install stays off while set. */
   blocked?: string;
+  /**
+   * The host app only: after switching to a more stable channel, its newest release when that is older than this
+   * build. Never installed by itself, only by an explicit "Install <version> from <channel>", and only offered when
+   * that release can read this computer's data (its manifest's dataSchema).
+   */
+  downgrade?: Release;
 }
 
 /** What to tell people when GitHub refuses the check. It answers 404 for a private repository it can't read. */
@@ -100,13 +187,23 @@ export function parseVersion(tag: string): Version | null {
   return m ? [Number(m[1]), Number(m[2]), Number(m[3]), m[4] ?? ""] : null;
 }
 
+/** Semantic version order: beta.10 is newer than beta.9, and a pre-release sorts before the release it leads up to. */
 export function compareVersions(a: Version, b: Version) {
   for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return (a[i] as number) - (b[i] as number);
-  // A pre-release sorts before the release it leads up to.
   if (a[3] === b[3]) return 0;
   if (!a[3]) return 1;
   if (!b[3]) return -1;
-  return a[3] < b[3] ? -1 : 1;
+  const x = a[3].split("."), y = b[3].split(".");
+  for (let i = 0; i < Math.min(x.length, y.length); i++) {
+    const p = x[i]!, q = y[i]!;
+    if (p === q) continue;
+    const pn = /^\d+$/.test(p), qn = /^\d+$/.test(q);
+    // Numeric identifiers compare as numbers and sort before alphanumeric ones.
+    if (pn && qn) return p.length !== q.length ? p.length - q.length : p < q ? -1 : 1;
+    if (pn !== qn) return pn ? -1 : 1;
+    return p < q ? -1 : 1;
+  }
+  return x.length - y.length;
 }
 
 /** Published, stable releases newer than `current`, newest first, installable or not. Kept for older callers. */
@@ -129,9 +226,20 @@ export function newerReleases(current: string, list: GitHubRelease[]): Release[]
 
 // ---------- installable releases ----------
 
-/** A tag that is exactly a version: 1.2.3 or v1.2.3, with an optional pre-release. Nothing else around it. */
+// The canonical version grammar, the same as canonical_version in apps/desktop/src/channel.rs: major.minor.patch, each
+// 0 or a number of up to 9 digits without a leading zero, then optionally "-" and dot-separated identifiers. A numeric
+// identifier follows the same rule; any other is letters, digits and "-". 01.2.3, 1.2.3-beta.01 and 1.2.3- are refused.
+const NUMBER = "(?:0|[1-9]\\d{0,8})";
+const IDENTIFIER = `(?:${NUMBER}|\\d*[A-Za-z-][0-9A-Za-z-]*)`;
+const CANONICAL = new RegExp(`^${NUMBER}\\.${NUMBER}\\.${NUMBER}(?:-${IDENTIFIER}(?:\\.${IDENTIFIER})*)?$`);
+
+/** Whether `version` (without a leading v) is written in the canonical grammar. */
+export const isCanonicalVersion = (version: string) => CANONICAL.test(version);
+
+/** A tag that is exactly a canonical version: 1.2.3 or v1.2.3, with an optional pre-release. Nothing else around it. */
 export function parseTag(tag: string): Version | null {
-  return /^v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(tag) ? parseVersion(tag) : null;
+  const version = tag.startsWith("v") ? tag.slice(1) : tag;
+  return isCanonicalVersion(version) ? parseVersion(version) : null;
 }
 
 export const formatVersion = (v: Version) => `${v[0]}.${v[1]}.${v[2]}${v[3] ? `-${v[3]}` : ""}`;
@@ -147,6 +255,8 @@ export interface ReleaseManifest {
   engineCommit: string;
   /** BRIDGE_PROTOCOL of the release. Manifests from before this field speak protocol 1. */
   protocol?: number;
+  /** The newest host data schema the release reads (apps/desktop/src/datadir.rs). Manifests from before the field read 1. */
+  dataSchema?: number;
   files: ReleaseFile[];
 }
 
@@ -178,6 +288,7 @@ export function parseManifest(text: string): ReleaseManifest | string {
   if (typeof m.channel !== "string" || typeof m.version !== "string" || !parseTag(m.version) || m.version.startsWith("v")) return "The release manifest has no valid channel and version.";
   if (typeof m.commit !== "string" || !hex(40).test(m.commit) || typeof m.engineCommit !== "string" || !hex(40).test(m.engineCommit)) return "The release manifest has no valid commits.";
   if (m.protocol !== undefined && (!Number.isSafeInteger(m.protocol) || m.protocol < 1)) return "The release manifest has no valid protocol.";
+  if (m.dataSchema !== undefined && (!Number.isSafeInteger(m.dataSchema) || m.dataSchema < 1)) return "The release manifest has no valid data schema.";
   if (!Array.isArray(m.files) || !m.files.length || m.files.length > 32) return "The release manifest lists no files.";
   const names = new Set<string>();
   for (const f of m.files as Partial<ReleaseFile>[]) {
@@ -192,7 +303,8 @@ export function parseManifest(text: string): ReleaseManifest | string {
 export function manifestMismatch(manifest: ReleaseManifest, release: GitHubRelease): string {
   const tag = parseTag(release.tag_name);
   if (!tag || formatVersion(tag) !== manifest.version) return `The manifest is for ${manifest.version}, but the release is tagged ${release.tag_name}.`;
-  if (manifest.channel !== RELEASE_CHANNEL) return `The manifest is for the ${manifest.channel} channel.`;
+  const mismatch = channelMismatch(manifest.channel, manifest.version, release.prerelease);
+  if (mismatch) return mismatch;
   if (!manifest.files.some(f => f.name === hostInstallerName(manifest.version)) ||
       !manifest.files.some(f => f.name === "ENGINE_COMMIT.txt")) return "Incomplete engine or installer assets.";
   for (const f of manifest.files) {
@@ -205,28 +317,46 @@ export function manifestMismatch(manifest: ReleaseManifest, release: GitHubRelea
   return "";
 }
 
+/**
+ * Why a signed channel and version disagree, or "". The suffix is part of the signed version, so a signed beta can't be
+ * relabelled stable (or the other way round), and GitHub's pre-release flag must say the same.
+ */
+export function channelMismatch(channel: unknown, version: string, prerelease?: boolean): string {
+  if (!isChannel(channel)) return `The manifest is for the ${String(channel)} channel, which no copy of Remote takes.`;
+  if (channelOfVersion(version) !== channel) return `The manifest says ${channel}, but ${version} isn't a ${channel} version.`;
+  if (prerelease !== undefined && prerelease !== (channel !== "stable")) return `${version} is marked as ${prerelease ? "a pre-release" : "a full release"} on GitHub, which doesn't match the ${channel} channel.`;
+  return "";
+}
+
 /** A release that has the files an install needs. The manifest itself is still unread. */
 export interface Candidate {
   release: GitHubRelease;
   version: string;
   manifest: GitHubAsset;
   signature: GitHubAsset;
+  mlSignature?: GitHubAsset;
 }
 
-/** Published, stable releases newer than `current` with a plain version tag and a manifest and signature, newest first. */
-export function installableCandidates(current: string, list: GitHubRelease[]): Candidate[] {
+/**
+ * Published releases newer than `current` from the channels `selected` takes, with a tag that is exactly their version
+ * and a manifest and signature, newest first. A release's channel comes from its version, and GitHub's pre-release
+ * flag must agree with it (stable is never a pre-release, beta and experimental always are).
+ */
+export function installableCandidates(current: string, list: GitHubRelease[], selected: Channel = "stable"): Candidate[] {
   const now = parseVersion(current);
   if (!now) return [];
   const out: { v: Version; c: Candidate }[] = [];
   for (const r of list) {
-    if (r.draft || r.prerelease) continue;
+    if (r.draft) continue;
     const v = parseTag(r.tag_name);
-    // Stable means no pre-release part, whatever GitHub's flag says.
-    if (!v || v[3] || compareVersions(v, now) <= 0) continue;
-    const manifest = r.assets?.find((a) => a.name === MANIFEST_NAME);
-    const signature = r.assets?.find((a) => a.name === SIGNATURE_NAME);
-    if (!manifest || !signature) continue;
-    out.push({ v, c: { release: r, version: formatVersion(v), manifest, signature } });
+    const channel = channelOfVersion(r.tag_name);
+    if (!v || !channel || !acceptsChannel(selected, channel) || r.prerelease !== (channel !== "stable") || compareVersions(v, now) <= 0) continue;
+    const named = (name: string) => r.assets?.filter((a) => a.name === name) ?? [];
+    const manifests = named(MANIFEST_NAME);
+    const signatures = named(SIGNATURE_NAME);
+    const mlSignatures = named(ML_SIGNATURE_NAME);
+    if (manifests.length !== 1 || signatures.length !== 1 || mlSignatures.length > 1) continue;
+    out.push({ v, c: { release: r, version: formatVersion(v), manifest: manifests[0], signature: signatures[0], mlSignature: mlSignatures[0] } });
   }
   return out.sort((a, b) => compareVersions(b.v, a.v)).map((x) => x.c);
 }
@@ -241,6 +371,7 @@ export function toRelease(c: Candidate, verified: boolean, manifest?: ReleaseMan
     publishedAt: c.release.published_at ?? "",
     verified,
     ...(installer && { installer }),
+    ...(manifest && isChannel(manifest.channel) && { channel: manifest.channel }),
   };
 }
 

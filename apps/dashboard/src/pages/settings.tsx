@@ -9,6 +9,7 @@ import { changeSetting, globalFields } from "../lib/settings";
 import { Card, PageHeader, Row, SearchInput, SectionHeading } from "../components/common";
 import { NotAvailable } from "../components/dialogs";
 import { ScopeSettings } from "../components/scope-settings";
+import { UpdateChannelSection } from "../components/update";
 import { AppShell } from "../components/shell";
 
 type Tab = "general" | "health";
@@ -57,6 +58,7 @@ function General() {
           </Button>
         </div>
       )}
+      {isOwner && <UpdateChannelSection />}
     </>
   );
 }

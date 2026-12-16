@@ -1,10 +1,12 @@
 //! Authenticate release metadata before advertising a Windows installer. Only the
 //! trusted Rust process handles asset URLs, hashes, and executable paths.
+use aws_lc_rs::signature::{ML_DSA_65, UnparsedPublicKey};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ed25519_dalek::{VerifyingKey, Signature};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{path::PathBuf, time::Duration};
+use crate::channel::Channel;
 
 #[derive(Deserialize)]
 pub struct Asset {
@@ -26,6 +28,9 @@ struct Manifest {
     /// The bridge protocol the release speaks (BRIDGE_PROTOCOL). Manifests from before the field speak 1.
     #[serde(default = "first_protocol")]
     protocol: u32,
+    /// The newest data schema the release reads (datadir.rs). Manifests from before the field read 1.
+    #[serde(default = "first_protocol")]
+    data_schema: u32,
     files: Vec<File>,
 }
 
@@ -40,24 +45,84 @@ pub struct Installer {
     pub page: String,
     /// From the signed manifest. The update check offers only releases whose protocol the dashboard speaks.
     pub protocol: u32,
+    /// From the signed manifest, and agreeing with the version's suffix.
+    pub channel: Channel,
+    /// From the signed manifest: an older release is offered only when it reads this computer's data.
+    pub data_schema: u32,
     asset: String,
     file: File,
 }
 
-fn authenticate(bytes: &[u8], signature: &[u8], key: &str, version: &str) -> Option<Manifest> {
+const ML_SIGNATURE: &str = "remote-release.json.mldsa65.sig";
+
+/// The public pins of one release key set: base64 of the raw Ed25519 key, and of the ML-DSA-65 key when it is pinned.
+#[derive(Clone, Copy, Debug)]
+pub struct KeySet<'a> {
+    pub ed: &'a str,
+    pub ml: Option<&'a str>,
+}
+
+/// The key sets this build trusts. The stable set signs stable releases only (from main, in the `release` environment),
+/// the pre-release set signs beta and experimental ones only (from dev and experimental, in `release-prerelease`). A
+/// manifest verifies only against the set of its own channel, so a pre-release key can never make a stable release,
+/// and a build without pre-release keys never accepts a beta or experimental release.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Trust<'a> {
+    pub stable: Option<KeySet<'a>>,
+    pub prerelease: Option<KeySet<'a>>,
+}
+
+impl<'a> Trust<'a> {
+    /// A set from build-time pins. An empty Ed25519 pin leaves the set out; an empty ML-DSA pin means Ed25519 only.
+    pub fn pins(ed: Option<&'a str>, ml: Option<&'a str>) -> Option<KeySet<'a>> {
+        ed.filter(|s| !s.is_empty()).map(|ed| KeySet { ed, ml: ml.filter(|s| !s.is_empty()) })
+    }
+
+    /// The set that signs `channel`'s releases, when this build has it.
+    pub fn for_channel(&self, channel: Channel) -> Option<KeySet<'a>> {
+        if channel == Channel::Stable { self.stable } else { self.prerelease }
+    }
+
+    pub fn any(&self) -> bool { self.stable.is_some() || self.prerelease.is_some() }
+}
+
+fn sidecar(bytes: &[u8], length: usize) -> Option<Vec<u8>> {
+    // The signing CLI writes one final LF. STANDARD requires canonical padding and trailing bits.
+    let decoded = STANDARD.decode(bytes.strip_suffix(b"\n").unwrap_or(bytes)).ok()?;
+    (decoded.len() == length).then_some(decoded)
+}
+
+/// Only the embedded pins determine which signatures are required.
+fn signed(bytes: &[u8], signature: &[u8], key: &str, ml: Option<(&str, &[u8])>) -> Option<()> {
     let key = VerifyingKey::from_bytes(&STANDARD.decode(key).ok()?.try_into().ok()?).ok()?;
-    let decoded = STANDARD.decode(std::str::from_utf8(signature).ok()?.trim()).ok()?;
-    let sig = Signature::from_slice(&decoded).ok()?;
+    let sig = Signature::from_slice(&sidecar(signature, 64)?).ok()?;
     let message = [b"remote-release-manifest-v1\n".as_slice(), bytes].concat();
     key.verify_strict(&message, &sig).ok()?;
+    if let Some((pin, signature)) = ml {
+        let raw = STANDARD.decode(pin).ok()?;
+        if raw.len() != 1952 { return None; }
+        let sig = sidecar(signature, 3309)?;
+        UnparsedPublicKey::new(&ML_DSA_65, raw).verify(&message, &sig).ok()?;
+    }
+    Some(())
+}
+
+/// The signed manifest for `version`, when its signature and every signed field check out. The channel must agree
+/// with the version's suffix, and with GitHub's pre-release flag when `prerelease` gives it, so a signed beta can't be
+/// relabelled stable.
+fn authenticate(bytes: &[u8], signature: &[u8], key: &str, ml: Option<(&str, &[u8])>, version: &str, prerelease: Option<bool>) -> Option<(Manifest, Channel)> {
+    signed(bytes, signature, key, ml)?;
     let m: Manifest = serde_json::from_slice(bytes).ok()?;
     let hash = |s: &str| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
-    (m.schema == 1 && m.product == "remote" && m.channel == "stable" && m.version == version && m.protocol >= 1 &&
-        hash(&m.engine_commit) && hash(&m.commit) && m.files.len() == 2).then_some(m)
+    let pre = version.split_once('-').map_or("", |(_, pre)| pre);
+    let channel = crate::channel::agrees(&m.channel, pre, prerelease)?;
+    (m.schema == 1 && m.product == "remote" && m.version == version && m.protocol >= 1 && m.data_schema >= 1 &&
+        hash(&m.engine_commit) && hash(&m.commit) && m.files.len() == 2).then_some((m, channel))
 }
 
 async fn read(url: &str, token: Option<&str>, max: usize) -> Result<Vec<u8>, String> {
-    let client = reqwest::Client::builder().https_only(true).user_agent("Remote-host")
+    let tls = crate::tls::client_config().map_err(|_| "Cannot initialize HTTPS.")?.as_ref().clone();
+    let client = reqwest::Client::builder().tls_backend_preconfigured(tls).https_only(true).user_agent("Remote-host")
         .timeout(Duration::from_secs(90)).build().map_err(|_| "Cannot initialize HTTPS.")?;
     let mut request = client.get(url).header("Accept", "application/octet-stream");
     if let Some(token) = token { request = request.bearer_auth(token); }
@@ -74,18 +139,40 @@ fn check(file: &File, bytes: &[u8]) -> bool {
     file.size == bytes.len() && format!("{:x}", Sha256::digest(bytes)) == file.sha256
 }
 
-pub async fn verify(repo: &str, release: &super::GitHubRelease, version: &str, key: &str, token: Option<&str>) -> Result<Installer, String> {
+pub async fn verify(repo: &str, release: &super::GitHubRelease, version: &str, trust: &Trust<'_>, token: Option<&str>) -> Result<Installer, String> {
+    // The key set comes from the channel the version names. authenticate then requires the signed manifest to name
+    // that same channel, so the set that verified it is always the set of the manifest's own channel.
+    let tag_version = release.tag_name.strip_prefix('v').unwrap_or(&release.tag_name);
+    if tag_version != version || !crate::channel::canonical_version(version) {
+        return Err("Invalid release version.".into());
+    }
+    let version_channel = crate::channel::of_version(version.split_once('-').map_or("", |(_, pre)| pre)).ok_or("Invalid release version.")?;
+    let set = trust.for_channel(version_channel).ok_or("No trusted key for this channel.")?;
     let page = format!("https://github.com/{repo}/releases/tag/{}", release.tag_name);
     if release.html_url != page { return Err("Invalid release origin.".into()); }
     let prefix = format!("https://api.github.com/repos/{repo}/releases/assets/");
-    let asset = |name: &str| release.assets.iter().find(|a| a.name == name &&
-        a.url.strip_prefix(&prefix).is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())))
-        .ok_or("Invalid release asset.");
+    let asset = |name: &str| {
+        let mut matches = release.assets.iter().filter(|a| a.name == name);
+        let a = matches.next().ok_or("Invalid release asset.")?;
+        if matches.next().is_some() || !a.url.strip_prefix(&prefix).is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())) {
+            return Err("Invalid release asset.");
+        }
+        Ok::<_, &str>(a)
+    };
     let manifest = asset("remote-release.json")?;
     let signature = asset("remote-release.json.sig")?;
+    if signature.size > 1024 { return Err("Release asset too large.".into()); }
     let bytes = read(&manifest.url, token, 65536).await?;
     let sig = read(&signature.url, token, 1024).await?;
-    let m = authenticate(&bytes, &sig, key, version).ok_or("Untrusted release.")?;
+    let ml_sig;
+    let ml = if let Some(pin) = set.ml {
+        let a = asset(ML_SIGNATURE)?;
+        if a.size > 8192 { return Err("Release asset too large.".into()); }
+        ml_sig = read(&a.url, token, 8192).await?;
+        Some((pin, ml_sig.as_slice()))
+    } else { None };
+    let (m, channel) = authenticate(&bytes, &sig, set.ed, ml, version, Some(release.prerelease)).ok_or("Untrusted release.")?;
+    if channel != version_channel { return Err("Untrusted release.".into()); }
     let matching = |name: &str| {
         let a = asset(name)?;
         let f = m.files.iter().find(|f| f.name == name).ok_or("Missing signed file.")?;
@@ -101,7 +188,7 @@ pub async fn verify(repo: &str, release: &super::GitHubRelease, version: &str, k
     }
     let (exe, file) = matching(&format!("Remote_{version}_x64-setup.exe"))?;
     if exe.size > 256 * 1024 * 1024 { return Err("Installer too large.".into()); }
-    Ok(Installer { version: version.to_owned(), page, protocol: m.protocol, asset: exe.url.clone(), file: file.clone() })
+    Ok(Installer { version: version.to_owned(), page, protocol: m.protocol, channel, data_schema: m.data_schema, asset: exe.url.clone(), file: file.clone() })
 }
 
 impl Installer {
@@ -175,6 +262,20 @@ fn stale_update_folders_are_removed_safely() {
 }
 
 #[test]
+fn each_channel_has_its_own_key_set() {
+    let trust = Trust { stable: Trust::pins(Some("s"), Some("sm")), prerelease: Trust::pins(Some("p"), Some("pm")) };
+    assert_eq!(trust.for_channel(Channel::Stable).map(|k| (k.ed, k.ml)), Some(("s", Some("sm"))));
+    assert_eq!(trust.for_channel(Channel::Beta).map(|k| (k.ed, k.ml)), Some(("p", Some("pm"))));
+    assert_eq!(trust.for_channel(Channel::Experimental).map(|k| k.ed), Some("p"));
+    // Without pre-release keys, beta and experimental releases have no key set at all.
+    let stable_only = Trust { stable: Trust::pins(Some("s"), None), prerelease: Trust::pins(None, Some("pm")) };
+    assert!(stable_only.any() && stable_only.for_channel(Channel::Beta).is_none() && stable_only.for_channel(Channel::Experimental).is_none());
+    assert!(Trust::pins(Some(""), Some("m")).is_none(), "an ML-DSA pin alone trusts nothing");
+    assert_eq!(Trust::pins(Some("e"), Some("")).map(|k| k.ml), Some(None), "an empty ML-DSA pin means Ed25519 only");
+    assert!(!Trust::default().any());
+}
+
+#[test]
 fn signed_metadata_and_file_integrity() {
     use ed25519_dalek::{Signer, SigningKey};
     let signing = SigningKey::from_bytes(&[42; 32]);
@@ -185,13 +286,13 @@ fn signed_metadata_and_file_integrity() {
         "files":[{"name":"ENGINE_COMMIT.txt","size":1,"sha256":"a"},{"name":"Remote_1.2.3_x64-setup.exe","size":1,"sha256":"b"}]
     })).unwrap();
     let signature = STANDARD.encode(signing.sign(&[b"remote-release-manifest-v1\n".as_slice(), &bytes].concat()).to_bytes());
-    assert_eq!(authenticate(&bytes, signature.as_bytes(), &key, "1.2.3").map(|m| m.protocol), Some(1), "older manifests speak protocol 1");
-    assert!(authenticate(&bytes, signature.as_bytes(), &key, "1.2.4").is_none());
-    assert!(authenticate(b"{}", signature.as_bytes(), &key, "1.2.3").is_none());
+    assert_eq!(authenticate(&bytes, signature.as_bytes(), &key, None, "1.2.3", None).map(|(m, _)| (m.protocol, m.data_schema)), Some((1, 1)), "older manifests speak protocol 1 and read data schema 1");
+    assert!(authenticate(&bytes, signature.as_bytes(), &key, None, "1.2.4", None).is_none());
+    assert!(authenticate(b"{}", signature.as_bytes(), &key, None, "1.2.3", None).is_none());
     let sign = |value: serde_json::Value| {
         let bytes = serde_json::to_vec(&value).unwrap();
         let signature = STANDARD.encode(signing.sign(&[b"remote-release-manifest-v1\n".as_slice(), &bytes].concat()).to_bytes());
-        authenticate(&bytes, signature.as_bytes(), &key, "1.2.3").map(|m| m.protocol)
+        authenticate(&bytes, signature.as_bytes(), &key, None, "1.2.3", None).map(|(m, _)| m.protocol)
     };
     let mut manifest: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     manifest["protocol"] = 2.into();
@@ -206,12 +307,32 @@ fn signed_metadata_and_file_integrity() {
     };
     assert_eq!(tamper(&|_| {}), Some(1), "the untouched manifest is accepted");
     assert_eq!(tamper(&|m| m["channel"] = "development".into()), None, "channel");
+    assert_eq!(tamper(&|m| m["channel"] = "beta".into()), None, "a stable version relabelled beta");
+    assert_eq!(tamper(&|m| m["dataSchema"] = 0.into()), None, "data schema");
     assert_eq!(tamper(&|m| m["product"] = "other".into()), None, "product");
     assert_eq!(tamper(&|m| m["schema"] = 2.into()), None, "schema");
     assert_eq!(tamper(&|m| { m["files"].as_array_mut().unwrap().pop(); }), None, "fewer files");
     assert_eq!(tamper(&|m| { let f = m["files"][0].clone(); m["files"].as_array_mut().unwrap().push(f); }), None, "more files");
     let other_key = STANDARD.encode(SigningKey::from_bytes(&[7; 32]).verifying_key().as_bytes());
-    assert!(authenticate(&bytes, signature.as_bytes(), &other_key, "1.2.3").is_none(), "signing key");
+    assert!(authenticate(&bytes, signature.as_bytes(), &other_key, None, "1.2.3", None).is_none(), "signing key");
+    // Channel and version suffix must agree, and GitHub's pre-release flag with them.
+    let release = |channel: &str, version: &str, prerelease: Option<bool>| {
+        let mut m: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        m["channel"] = channel.into();
+        m["version"] = version.into();
+        m["dataSchema"] = 3.into();
+        let bytes = serde_json::to_vec(&m).unwrap();
+        let signature = STANDARD.encode(signing.sign(&[b"remote-release-manifest-v1\n".as_slice(), &bytes].concat()).to_bytes());
+        authenticate(&bytes, signature.as_bytes(), &key, None, version, prerelease).map(|(m, c)| (c, m.data_schema))
+    };
+    assert_eq!(release("beta", "1.3.0-beta.2", Some(true)), Some((Channel::Beta, 3)));
+    assert_eq!(release("experimental", "1.3.0-experimental.9", Some(true)), Some((Channel::Experimental, 3)));
+    assert_eq!(release("stable", "1.3.0-beta.2", Some(true)), None, "a signed beta relabelled stable");
+    assert_eq!(release("stable", "1.3.0-experimental.1", None), None);
+    assert_eq!(release("beta", "1.3.0-experimental.1", Some(true)), None);
+    assert_eq!(release("beta", "1.3.0-beta.2", Some(false)), None, "beta published as a full release");
+    assert_eq!(release("stable", "1.3.0", Some(true)), None, "stable published as a pre-release");
+    assert_eq!(release("beta", "1.3.0-rc.1", Some(true)), None, "a suffix of no channel");
     let file = File {name:"setup".into(),size:2,sha256:format!("{:x}",Sha256::digest(b"ok"))};
     assert!(check(&file,b"ok") && !check(&file,b"no"));
 }
@@ -246,8 +367,11 @@ fn node_signed_manifest_verifies_strictly() {
         "  ]\n",
         "}\n",
     ).as_bytes();
-    let accept = |bytes: &[u8], sig: &[u8], key: &str| authenticate(bytes, sig, key, "1.2.3").map(|m| (m.protocol, m.files.len()));
+    let accept = |bytes: &[u8], sig: &[u8], key: &str| authenticate(bytes, sig, key, None, "1.2.3", Some(false)).map(|(m, _)| (m.protocol, m.files.len()));
     assert_eq!(accept(bytes, format!("{SIG}\n").as_bytes(), KEY), Some((1, 2)), "Node's signature file verifies");
+    assert_eq!(accept(bytes, format!(" {SIG}").as_bytes(), KEY), None);
+    assert_eq!(accept(bytes, format!("{SIG}\n\n").as_bytes(), KEY), None);
+    assert!(signed(bytes, SIG.as_bytes(), KEY, Some((&STANDARD.encode([0; 1952]), b"AA=="))).is_none());
     // Ed25519 is deterministic: the same seed gives the same key and the same signature here.
     let signing = SigningKey::from_bytes(&[0x11; 32]);
     let context = |bytes: &[u8]| [b"remote-release-manifest-v1\n".as_slice(), bytes].concat();

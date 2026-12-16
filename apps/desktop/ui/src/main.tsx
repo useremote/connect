@@ -12,6 +12,7 @@ import { Input } from "@cloudflare/kumo/components/input";
 import { InputGroup } from "@cloudflare/kumo/components/input-group";
 import { LayerCard } from "@cloudflare/kumo/components/layer-card";
 import { Meter } from "@cloudflare/kumo/components/meter";
+import { Select } from "@cloudflare/kumo/components/select";
 import { Switch } from "@cloudflare/kumo/components/switch";
 import { Toasty, createKumoToastManager } from "@cloudflare/kumo/components/toast";
 import { Text } from "@cloudflare/kumo/components/text";
@@ -49,7 +50,7 @@ import {
   type Icon,
 } from "@phosphor-icons/react";
 import { startListMotion } from "@remote/ui/list-motion";
-import { parseNotes, type Inline, type Release, type ReleaseCheck } from "@remote/shared/releases";
+import { CHANNELS, CHANNEL_INFO, buildLabel, isChannel, parseNotes, type BuildChannel, type Channel, type Inline, type Release, type ReleaseCheck } from "@remote/shared/releases";
 
 /** What the Rust side reports. */
 type DeviceType = "desktop" | "laptop" | "server" | "mini-pc" | "monitor" | "tv" | "console" | "tablet" | "phone" | "vm";
@@ -57,7 +58,7 @@ type Device = { name: string; type: DeviceType; synced: boolean };
 /** What a viewer may do. The dashboard grants it per stream; this computer's allow list narrows it. */
 type Permissions = { input: boolean; elevated: boolean; displays: boolean; clipboard: boolean; files: boolean; audio: boolean };
 /** This computer's own choices (src/settings.rs). */
-type Settings = { autoEngine: boolean; keepInTray: boolean; notifyViewers: boolean; shareHealth: boolean; wakeOthers: boolean; allow: Permissions };
+type Settings = { autoEngine: boolean; keepInTray: boolean; notifyViewers: boolean; shareHealth: boolean; wakeOthers: boolean; allow: Permissions; updateChannel: Channel };
 /** This computer's network adapters and Windows' wake settings, as last read (src/wake.rs). Adapters are null until read. */
 type WakeStatus = { adapters: { mac: string; media: "wired" | "wifi" | "other"; ipv4: string; prefix: number; magic: "enabled" | "disabled" | "unsupported" | "unknown"; armed: boolean | null }[] | null; fastStartup: boolean | null };
 const powerActions = [["restart", "Allow restart"], ["sleep", "Allow sleep"], ["shutdown", "Allow shut down"]] as const;
@@ -94,6 +95,8 @@ type Status = {
   held: boolean;
   settings: Settings;
   settingsProblem: string | null;
+  /** What this build was made as (src/channel.rs). */
+  buildChannel: BuildChannel;
   powerSettings: { editable: boolean; allowed: PowerAction[]; supported: PowerAction[] };
   terminal?: TerminalSettings;
   wake?: WakeStatus;
@@ -198,9 +201,8 @@ function WindowButton({ label, icon, danger, onClick }: { label: string; icon: R
 /** The window has no system title bar, so the header drags the window and holds its controls. */
 function TitleBar({ paired, keepInTray }: { paired: boolean; keepInTray: boolean }) {
   const [maximized, setMaximized] = useState(false);
-  // The window title carries the install channel, such as "Remote (dev)" (build-host.mjs --channel).
-  const [name, setName] = useState("Remote");
-  useEffect(() => void appWindow.title().then((t) => t && setName(t)).catch(() => {}), []);
+  // One app, whichever release channel it follows: always "Remote".
+  const name = "Remote";
   useEffect(() => {
     const sync = () => void appWindow.isMaximized().then(setMaximized);
     sync();
@@ -677,8 +679,11 @@ function ReleaseLog({ releases }: { releases: Release[] }) {
   );
 }
 
-/** The shared check, plus whether this build can install the update itself. Without it, the release is only shown. */
-type Check = ReleaseCheck & { installable?: boolean };
+/**
+ * The shared check, plus whether this build can install the update itself (without it, the release is only shown) and
+ * which check it was. An install names that check, so a confirmation never outlives the check it was made from.
+ */
+type Check = ReleaseCheck & { installable?: boolean; check?: number };
 
 const timeFormat = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
 
@@ -686,7 +691,8 @@ const timeFormat = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute:
  * The Updates section is always visible: versions, the last check and a refresh button. Notes open when a newer release
  * exists. Installing is offered only when the check says it can be done, and asks first. Nothing is installed otherwise.
  */
-function useUpdates(running: boolean, engineVersion: string | undefined, onStatus: (s: Status) => void, report: (title: string, error: unknown) => void, tell: (title: string, description?: string) => void) {
+function useUpdates(running: boolean, engineVersion: string | undefined, onStatus: (s: Status) => void, report: (title: string, error: unknown) => void, tell: (title: string, description?: string) => void,
+  channel: Channel | undefined, buildChannel: BuildChannel | undefined, onChannel: (channel: Channel) => void) {
   const [check, setCheck] = useState<Check | null>(null);
   const [installed, setInstalled] = useState("");
   useEffect(() => { void getVersion().then(setInstalled, () => {}); }, []);
@@ -696,9 +702,13 @@ function useUpdates(running: boolean, engineVersion: string | undefined, onStatu
   const [logOpen, setLogOpen] = useState(false);
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [installing, setInstalling] = useState(false);
+  const [downgradeOpen, setDowngradeOpen] = useState(false);
 
   /** A failed check (offline, or a private repository without a token) is shown in the section, which says why. */
+  // Only the newest check's answer counts: an earlier one may finish later, for a channel no longer followed.
+  const runs = useRef(0);
   const run = async (manual: boolean) => {
+    const id = ++runs.current;
     setChecking(true);
     let result: Check;
     try {
@@ -706,6 +716,7 @@ function useUpdates(running: boolean, engineVersion: string | undefined, onStatu
     } catch (e) {
       result = { current: "", releases: [], error: message(e) };
     }
+    if (id !== runs.current) return;
     setCheck((before) => (result.error && before?.current ? { ...result, current: before.current } : result));
     setCheckedAt(new Date());
     setChecking(false);
@@ -718,6 +729,18 @@ function useUpdates(running: boolean, engineVersion: string | undefined, onStatu
     const timer = setInterval(() => void run(false), CHECK_EVERY_MS);
     return () => clearInterval(timer);
   }, []);
+  // A new channel means a new check: the releases it takes differ.
+  const firstChannel = useRef(channel);
+  useEffect(() => {
+    if (channel === firstChannel.current) return;
+    firstChannel.current = channel;
+    // What was offered belonged to the old channel: close any open confirmation, so installing asks again.
+    setCheck((before) => (before ? { ...before, installable: false, releases: [], downgrade: undefined } : before));
+    setConfirmOpen(false);
+    setDowngradeOpen(false);
+    void run(false);
+  }, [channel]);
+  const downgrade = check?.installable ? check.downgrade : undefined;
   useEffect(() => {
     // Keep the last list while the dialogs animate closed, even if a later check clears it.
     setShown(check?.installable ? check.releases : []);
@@ -728,17 +751,18 @@ function useUpdates(running: boolean, engineVersion: string | undefined, onStatu
   const error = releases.length ? "" : (check?.error ?? "");
   const installable = check?.installable === true;
 
-  const install = async () => {
-    if (!latest) return;
+  const install = async (target = latest, older = false) => {
+    if (!target) return;
     setInstalling(true);
     try {
-      onStatus(await atLeast(invoke<Status>("install_update", { version: latest.version })));
+      onStatus(await atLeast(invoke<Status>("install_update", { version: target.version, downgrade: older, check: check?.check })));
     } catch (e) {
       report("Couldn't update Remote", e);
     } finally {
       setInstalling(false);
       setLogOpen(false);
       setConfirmOpen(false);
+      setDowngradeOpen(false);
     }
   };
 
@@ -767,7 +791,29 @@ function useUpdates(running: boolean, engineVersion: string | undefined, onStatu
 
   const section = (
     <Section title="Updates">
-      <Fact label="Remote">{installed || check?.current || <span className="text-kumo-subtle">Unknown</span>}</Fact>
+      <Fact label="Remote">
+        {installed || check?.current ? buildLabel(installed || check!.current, buildChannel ?? check?.buildChannel ?? "development") : <span className="text-kumo-subtle">Unknown</span>}
+      </Fact>
+      <Row>
+        <Select<Channel>
+          label="Update channel"
+          className="w-full max-w-80"
+          value={channel ?? "stable"}
+          disabled={!channel}
+          renderValue={(value) => CHANNEL_INFO[value].label}
+          description={buildChannel === "development" ? CHANNEL_INFO.development.description : CHANNEL_INFO[channel ?? "stable"].description}
+          onValueChange={(value) => isChannel(value) && value !== channel && onChannel(value)}
+        >
+          {CHANNELS.map((c) => (
+            <Select.Option key={c} value={c}>
+              <span className="grid gap-0.5 py-0.5">
+                <span>{CHANNEL_INFO[c].label}</span>
+                <span className="text-sm text-kumo-subtle">{CHANNEL_INFO[c].description}</span>
+              </span>
+            </Select.Option>
+          ))}
+        </Select>
+      </Row>
       <Fact label="Engine">{engineVersion?.slice(0, 12) || <span className="text-kumo-subtle">Not available</span>}</Fact>
       <Row>
         <div className="grid min-w-0 flex-1 gap-0.5">
@@ -775,6 +821,9 @@ function useUpdates(running: boolean, engineVersion: string | undefined, onStatu
           <span className="text-sm text-kumo-subtle">{checkedAt ? `Last checked at ${timeFormat.format(checkedAt)}` : "Not checked yet"}</span>
         </div>
         {releases.length > 0 && <Button onClick={() => setLogOpen(true)}>View notes</Button>}
+        {!releases.length && downgrade && (
+          <Button onClick={() => setDowngradeOpen(true)}>{`Install ${downgrade.version} from ${CHANNEL_INFO[downgrade.channel ?? "stable"].label}`}</Button>
+        )}
         <Tooltip
           content="Check for updates"
           render={<Button variant="secondary" shape="square" aria-label="Check for updates" icon={<ArrowsClockwiseIcon />} loading={checking} disabled={checking} onClick={() => void run(true)} />}
@@ -814,6 +863,22 @@ function useUpdates(running: boolean, engineVersion: string | undefined, onStatu
                 Update
               </Button>
             )}
+          </div>
+        </Dialog>
+      </Dialog.Root>
+      <Dialog.Root open={downgradeOpen} onOpenChange={setDowngradeOpen}>
+        <Dialog size="base" className="grid gap-6 p-8">
+          <div className="grid gap-1.5">
+            <Dialog.Title className="text-lg font-semibold">{`Install ${downgrade?.version ?? "the older version"}?`}</Dialog.Title>
+            <Dialog.Description className="text-base text-kumo-subtle">
+              {`This replaces Remote ${check?.current ?? ""} with an older release from ${CHANNEL_INFO[downgrade?.channel ?? "stable"].label}. Your settings, pairing and history stay. ${running ? "Remote will reset while it installs." : ""}`}
+            </Dialog.Description>
+          </div>
+          <div className="flex justify-end gap-2">
+            <Button onClick={() => setDowngradeOpen(false)}>Cancel</Button>
+            <Button variant="primary" loading={installing} onClick={() => void install(downgrade, true)}>
+              Install
+            </Button>
           </div>
         </Dialog>
       </Dialog.Root>
@@ -1137,7 +1202,8 @@ function App() {
   }, []);
 
   const running = status?.running ?? false;
-  const updates = useUpdates(running, status?.engineVersion, setStatus, fail, tell);
+  const updates = useUpdates(running, status?.engineVersion, setStatus, fail, tell, status?.settings.updateChannel, status?.buildChannel,
+    (updateChannel) => saveSettings({ updateChannel }));
 
   // Said here as well as in Windows notifications, for when the window is open.
   const streamingBefore = useRef<boolean | null>(null);

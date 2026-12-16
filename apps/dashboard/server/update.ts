@@ -1,6 +1,12 @@
 // Update check: compares this dashboard's version with the installable releases on GitHub. Owner only (app.ts).
 //   GET  /api/update          the installable releases newer than this version, newest first (empty when up to date)
 //   POST /api/update/check    the same, asking GitHub again now (at most once every 15 seconds)
+//   PUT  /api/update/channel  { channel: "stable" | "beta" | "experimental" }: the release channel to follow. Moving
+//                             to a less stable channel needs a recent sign-in (requireStepUp); a more stable one doesn't.
+// The channel is kept in auth.json. Stable takes stable releases, beta also takes beta ones and experimental takes all
+// three (packages/shared/releases.ts). Only newer versions are listed: choosing a more stable channel never offers an
+// older release, so the dashboard stays on its version until that channel has a newer one. A development build (not
+// made from a release branch or tag) is never offered updates.
 // The dashboard runs from its own deployment and cannot replace itself, so there is no install route.
 // `blocked` on a check says so.
 // Cache successful checks for 30 minutes and failures for 5 minutes. The next request after expiry
@@ -8,12 +14,21 @@
 //
 // A release is listed only when it carries a signed manifest (packages/shared/releases.ts). With a
 // trusted key, only releases whose signature, version, channel and file sizes and checksums all agree
-// are listed. Untrusted releases are excluded.
-import { config } from "./config.ts";
-import { send, type Routes } from "./http.ts";
+// are listed. Untrusted releases are excluded. Stable releases verify only against the stable key set and beta and
+// experimental ones only against the pre-release set (config.ts releasePins), so a pre-release key can't make a stable
+// release. Without pre-release keys, beta and experimental releases are never listed.
+import { config, releasePins } from "./config.ts";
+import { HttpError, cookies, jsonBody, send, type Routes } from "./http.ts";
+import { load, requireStepUp, update } from "./store.ts";
 import {
-  RELEASE_CHANNEL,
-  RELEASE_SIGNING_KEYS,
+  CHANNELS,
+  CHANNEL_INFO,
+  channelOfVersion,
+  defaultChannel,
+  keySetFor,
+  isChannel,
+  type BuildChannel,
+  type Channel,
   checkFailure,
   installableCandidates,
   isReleaseAsset,
@@ -26,7 +41,10 @@ import {
   type Release,
   type ReleaseCheck,
 } from "@remote/shared/releases";
-import { sha256, trustedKeys, verifyManifest } from "./update-trust.ts";
+import { releaseTrust, sha256, trustWarnings, verifyManifest, type ReleasePins, type ReleaseTrust } from "./update-trust.ts";
+
+// Review L-4: a key set with an Ed25519 pin and no ML-DSA pin verifies without post-quantum protection. Say so at startup.
+for (const warning of trustWarnings(releasePins())) console.warn(`Warning: ${warning}`);
 
 const FRESH_MS = 30 * 60 * 1000;
 const RETRY_MS = 5 * 60 * 1000;
@@ -39,8 +57,12 @@ export const NO_KEY =
 export const DASHBOARD_INSTALL =
   "The dashboard runs from your own deployment, so it can't replace itself. Update the deployment to the new release tag and restart the dashboard server.";
 
-let cached: { at: number; ttl: number; check: ReleaseCheck } | null = null;
-let pending: Promise<ReleaseCheck> | null = null;
+export const DEVELOPMENT_BUILD =
+  "This is a development build, which takes no published updates. Deploy a release tag to follow a channel.";
+
+// Keyed by channel, so a check for one channel never answers for another (review A-5).
+const cached = new Map<Channel, { at: number; ttl: number; check: ReleaseCheck }>();
+const pending = new Map<Channel, Promise<ReleaseCheck>>();
 
 function headers(accept: string): Record<string, string> {
   const h: Record<string, string> = { Accept: accept, "User-Agent": "Remote-dashboard", "X-GitHub-Api-Version": "2022-11-28" };
@@ -72,12 +94,24 @@ async function readAsset(asset: GitHubAsset, max: number): Promise<Buffer> {
 }
 
 /** The candidate as a verified release, or why it isn't one. */
-export async function verifyCandidate(c: Candidate, keys: ReturnType<typeof trustedKeys>, read = readAsset): Promise<Release | string> {
+export async function verifyCandidate(c: Candidate, trust: ReleaseTrust, read = readAsset): Promise<Release | string> {
   if (c.release.html_url !== "https://github.com/" + config.updateRepo + "/releases/tag/" + c.release.tag_name) return "Unexpected release origin.";
-  const [manifestBytes, signature] = await Promise.all([read(c.manifest, 64 * 1024), read(c.signature, 1024)]);
-  if (!verifyManifest(manifestBytes, signature.toString("utf8"), keys)) return `The signature of ${c.version} doesn't match a trusted key.`;
+  // The key set comes from the channel the version names, and the signed manifest must name a channel of the same set.
+  const channel = channelOfVersion(c.version);
+  if (!channel) return `${c.version} belongs to no release channel.`;
+  const set = keySetFor(channel);
+  const keys = trust[set];
+  if (!keys.length) return `No ${set} release key is configured, so ${channel} releases aren't accepted.`;
+  const requireML = keys.some((k) => k.ml);
+  if (requireML && !c.mlSignature) return "Missing ML-DSA-65 signature.";
+  const [manifestBytes, signature, mlSignature] = await Promise.all([
+    read(c.manifest, 64 * 1024), read(c.signature, 1024),
+    requireML && c.mlSignature ? read(c.mlSignature, 8192) : undefined,
+  ]);
+  if (!verifyManifest(manifestBytes, signature.toString("utf8"), keys, mlSignature?.toString("utf8"))) return `The signature of ${c.version} doesn't match a trusted key.`;
   const manifest = parseManifest(manifestBytes.toString("utf8"));
   if (typeof manifest === "string") return manifest;
+  if (!isChannel(manifest.channel) || keySetFor(manifest.channel) !== set) return `The ${String(manifest.channel)} manifest of ${c.version} isn't signed by the ${set} key set.`;
   if (!c.release.assets?.every(asset => isReleaseAsset(asset.url, config.updateRepo))) return "Unexpected asset origin.";
   if (manifest.files.length !== 2 || manifest.files.some(f => f.size > 256 * 1024 * 1024)) return "Unexpected release files or size.";
   const mismatch = manifestMismatch(manifest, c.release);
@@ -89,42 +123,82 @@ export async function verifyCandidate(c: Candidate, keys: ReturnType<typeof trus
   return { ...toRelease(c, true, manifest), url: "https://github.com/" + config.updateRepo + "/releases/tag/" + c.release.tag_name };
 }
 
+/** The channel the owner follows: their choice, then REMOTE_UPDATE_CHANNEL, then the build's own (stable for development). */
+export function selectedChannel(stored = load().updateChannel): Channel {
+  return channelFrom(stored);
+}
+
+const channelFrom = (stored: unknown): Channel => (isChannel(stored) ? stored : config.updateChannel ?? defaultChannel(config.buildChannel));
+
 /** Builds a check from GitHub's release list. Exported for tests, which pass their own list and reader. */
-export async function buildCheck(current: string, list: GitHubRelease[], keyList: readonly string[] = process.env.REMOTE_RELEASE_PUBLIC_KEY ? [process.env.REMOTE_RELEASE_PUBLIC_KEY] : RELEASE_SIGNING_KEYS, read = readAsset): Promise<ReleaseCheck> {
-  const candidates = installableCandidates(current, list).slice(0, READ_LIMIT);
-  const base = { current, channel: RELEASE_CHANNEL, checkedAt: Date.now() };
-  const keys = trustedKeys(keyList);
-  if (!keys.length) return { ...base, releases: [], blocked: NO_KEY };
+export async function buildCheck(current: string, list: GitHubRelease[], pins: ReleasePins = releasePins(), read = readAsset, channel: Channel = "stable", buildChannel: BuildChannel = "stable"): Promise<ReleaseCheck> {
+  const base = { current, channel, buildChannel, checkedAt: Date.now() };
+  if (buildChannel === "development") return { ...base, releases: [], blocked: DEVELOPMENT_BUILD };
+  const trust = releaseTrust(pins);
+  if (!trust.stable.length && !trust.prerelease.length) return { ...base, releases: [], blocked: NO_KEY };
+  // Releases of a channel whose key set isn't configured are left out without reading them.
+  const candidates = installableCandidates(current, list, channel).filter((c) => trust[keySetFor(channelOfVersion(c.version)!)].length).slice(0, READ_LIMIT);
   const releases: Release[] = [];
   for (const c of candidates) {
-    const result = await verifyCandidate(c, keys, read).catch((e: unknown) => (e instanceof Error ? e.message : String(e)));
+    const result = await verifyCandidate(c, trust, read).catch((e: unknown) => (e instanceof Error ? e.message : String(e)));
     if (typeof result === "string") console.warn(`Skipped release ${c.version}: ${result}`);
     else releases.push(result);
   }
   return { ...base, releases, blocked: DASHBOARD_INSTALL };
 }
 
-async function runCheck(): Promise<ReleaseCheck> {
+/** Exported for tests, which pass their own list. */
+export async function runCheck(channel: Channel, list: () => Promise<GitHubRelease[]> = fetchReleases, buildChannel: BuildChannel = config.buildChannel): Promise<ReleaseCheck> {
+  let entry: { at: number; ttl: number; check: ReleaseCheck };
   try {
-    const check = await buildCheck(config.version, await fetchReleases());
-    cached = { at: Date.now(), ttl: FRESH_MS, check };
+    const releases = buildChannel === "development" ? [] : await list();
+    const check = await buildCheck(config.version, releases, undefined, undefined, channel, buildChannel);
+    entry = { at: Date.now(), ttl: FRESH_MS, check };
   } catch (e) {
     const error = e instanceof Error && e.name !== "TimeoutError" && !(e instanceof TypeError) ? e.message : "Couldn't reach GitHub to check for updates.";
     console.warn(`Update check failed: ${error}`);
-    cached = { at: Date.now(), ttl: RETRY_MS, check: { current: config.version, channel: RELEASE_CHANNEL, checkedAt: Date.now(), releases: [], error } };
+    entry = { at: Date.now(), ttl: RETRY_MS, check: { current: config.version, channel, buildChannel, checkedAt: Date.now(), releases: [], error } };
   }
-  return cached.check;
+  cached.set(channel, entry);
+  return entry.check;
 }
 
-/** The cached check, or a new one when it has expired or `force` asks and the last one is old enough. Concurrent callers share one request. */
-export async function checkForUpdates(force = false): Promise<ReleaseCheck> {
-  if (cached && Date.now() - cached.at < (force ? MANUAL_MS : cached.ttl)) return cached.check;
-  pending ??= runCheck().finally(() => (pending = null));
-  return pending;
+/**
+ * The cached check for the selected channel, or a new one when it has expired or `force` asks and the last one is
+ * old enough. Concurrent callers for the same channel share one request; a check for another channel never answers.
+ */
+export async function checkForUpdates(force = false, run: (channel: Channel) => Promise<ReleaseCheck> = runCheck, channel: Channel = selectedChannel()): Promise<ReleaseCheck> {
+  const hit = cached.get(channel);
+  if (hit && Date.now() - hit.at < (force ? MANUAL_MS : hit.ttl)) return hit.check;
+  let request = pending.get(channel);
+  if (!request) {
+    request = run(channel).finally(() => pending.delete(channel));
+    pending.set(channel, request);
+  }
+  return request;
+}
+
+/** Forgets every cached and pending check. For tests. */
+export function resetUpdateChecks() {
+  cached.clear();
+  pending.clear();
 }
 
 export const updateRoutes: Routes = {
   "GET /api/update": async (_req, res) => send(res, 200, await checkForUpdates()),
 
   "POST /api/update/check": async (_req, res) => send(res, 200, await checkForUpdates(true)),
+
+  "PUT /api/update/channel": async (req, res) => {
+    const { channel } = await jsonBody<{ channel: Channel }>(req);
+    if (!isChannel(channel)) throw new HttpError(400, "Choose stable, beta or experimental.");
+    update((data) => {
+      // Following a less stable channel widens what this dashboard offers, so it needs a recent sign-in, like the
+      // other widening actions. Moving to a more stable channel is always free (review I-1).
+      if (CHANNELS.indexOf(channel) > CHANNELS.indexOf(channelFrom(data.updateChannel))) requireStepUp(data, cookies(req)[config.sessionCookie]);
+      data.updateChannel = channel;
+    });
+    console.log(`Update channel set to ${CHANNEL_INFO[channel].label}.`);
+    send(res, 200, await checkForUpdates());
+  },
 };

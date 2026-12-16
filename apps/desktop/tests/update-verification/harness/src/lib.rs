@@ -20,9 +20,20 @@ pub struct GitHubRelease {
     prerelease: bool,
 }
 
+#[path = "../../../../src/channel.rs"]
+#[allow(dead_code)]
+pub mod channel;
+
 #[path = "../../../../src/updates.rs"]
 #[allow(dead_code)]
 pub mod updates;
+
+/// Stands in for src/tls.rs: fake-reqwest makes no connections, so it needs no TLS configuration.
+pub mod tls {
+    pub fn client_config() -> Result<std::sync::Arc<()>, String> {
+        Ok(std::sync::Arc::new(()))
+    }
+}
 
 #[cfg(test)]
 mod fixtures;

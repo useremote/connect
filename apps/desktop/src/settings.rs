@@ -4,7 +4,7 @@
 //! the app does not connect to the dashboard, run the engine or pair. Any file at its path, readable or not,
 //! keeps it on, and only Unlock in the window removes it. An unreadable settings file reads as the most
 //! restrictive choices, not the defaults.
-use crate::policy::Permissions;
+use crate::{channel::Channel, policy::Permissions};
 use serde::{Deserialize, Serialize};
 use std::{
     fs, io,
@@ -78,11 +78,28 @@ pub struct Settings {
     pub wake_others: bool,
     /// The most a viewer may do here, whatever the dashboard grants. Clipboard and files are ignored: transfer.rs owns them.
     pub allow: Permissions,
+    /// The release channel the update check follows (channel.rs). Defaults to the build's own channel, or stable.
+    /// A value this build doesn't know reads as that default rather than making the whole file unreadable.
+    #[serde(deserialize_with = "lenient_channel")]
+    pub update_channel: Channel,
+}
+
+fn lenient_channel<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Channel, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    Ok(value.as_str().and_then(Channel::parse).unwrap_or_else(crate::channel::default_channel))
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { auto_engine: false, keep_in_tray: true, notify_viewers: true, share_health: true, wake_others: false, allow: Permissions::ALL }
+        Self {
+            auto_engine: false,
+            keep_in_tray: true,
+            notify_viewers: true,
+            share_health: true,
+            wake_others: false,
+            allow: Permissions::ALL,
+            update_channel: crate::channel::default_channel(),
+        }
     }
 }
 
@@ -95,6 +112,7 @@ impl Settings {
         share_health: false,
         wake_others: false,
         allow: Permissions { input: false, elevated: false, displays: false, clipboard: false, files: false, audio: false },
+        update_channel: Channel::Stable,
     };
 
     pub fn path(dir: Option<&Path>) -> Option<PathBuf> {
@@ -170,5 +188,19 @@ mod tests {
         assert_eq!(damaged, Settings::RESTRICTED);
         assert!(problem.is_some() && !damaged.auto_engine && !damaged.allow.input);
         assert_eq!(Settings::load(None).0, Settings::RESTRICTED);
+    }
+
+    #[test]
+    fn the_update_channel_is_kept_and_unknown_values_fall_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = Settings::path(Some(dir.path()));
+        let beta = Settings { update_channel: Channel::Beta, ..Settings::default() };
+        beta.save(path.as_deref()).unwrap();
+        assert!(fs::read_to_string(path.as_ref().unwrap()).unwrap().contains("\"updateChannel\": \"beta\""));
+        assert_eq!(Settings::load(path.as_deref()), (beta, None));
+        fs::write(path.as_ref().unwrap(), r#"{"autoEngine":true,"updateChannel":"nightly"}"#).unwrap();
+        let (odd, problem) = Settings::load(path.as_deref());
+        assert!(problem.is_none() && odd.auto_engine);
+        assert_eq!(odd.update_channel, crate::channel::default_channel());
     }
 }

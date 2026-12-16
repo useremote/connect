@@ -55,6 +55,7 @@ async function api(req: IncomingMessage, res: ServerResponse, path: string, url:
     const ip = clientAddress(req);
     if (path === "/api/profile") activity(data.owner.id, data.owner.name, "User", "Profile updated", "", "", ip);
     if (path === "/api/settings") activity(data.owner.id, data.owner.name, "Settings", "Global settings updated", "", "", ip);
+    if (path === "/api/update/channel") activity(data.owner.id, data.owner.name, "Settings", `Update channel set to ${load().updateChannel ?? "stable"}`, "", "", ip);
     if (/^\/api\/(passkeys|password|totp|sso)(\/|$)/.test(path) && !path.endsWith("/options") && !path.endsWith("/setup"))
       activity(data.owner.id, data.owner.name, "Sign-in", "Sign-in settings changed", "", "", ip);
   }
@@ -117,7 +118,7 @@ export function createApp({ dev = false } = {}): Server {
       else await staticFile(req, res, path, dev);
     } catch (e) {
       if (res.headersSent) return res.destroy();
-      if (e instanceof HttpError) return send(res, e.status, { error: e.message });
+      if (e instanceof HttpError) return send(res, e.status, { ...e.details, error: e.message });
       console.error("Request failed", e instanceof Error ? e.name : "Error");
       send(res, 500, { error: "Something went wrong on the server." });
     } finally {

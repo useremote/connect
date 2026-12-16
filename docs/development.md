@@ -66,20 +66,29 @@ The version comes from `apps/desktop/tauri.conf.json`. The settings are in `bund
 
 Installing a newer version over an existing one replaces the program files, the engine and `ENGINE_COMMIT.txt`, and keeps the folder, the settings and the shortcut. A copy made by hand, for example `%LOCALAPPDATA%\Programs\Remote\Remote.exe`, is not tracked by the installer. To replace it, install with `/D=%LOCALAPPDATA%\Programs\Remote`. The installer is unsigned, so Windows SmartScreen may warn on first run.
 
-### Install channels
+### Release channels
 
-Stable, dev and experimental builds can be installed side by side, so one computer can keep the stable app and try a dev build. Build a channel with `npm run host -- --installer --channel dev` or `--channel experimental`. Without `--channel` the build is the stable app.
+There is one app and one dashboard. Both are always "Remote": the app keeps the identifier `dev.remote.host`, one settings folder in `%APPDATA%`, one Credential Manager entry, one startup entry and one running copy (a second launch shows and focuses the first). Switching channels keeps accounts, pairing, the device credential, settings, permissions and history. Nothing is paired again.
 
-| | Stable | Dev | Experimental |
+| Channel | Branch | Releases | Takes |
 | --- | --- | --- | --- |
-| App and Start Menu name | Remote | Remote (dev) | Remote (experimental) |
-| Executable | `Remote.exe` | `Remote-dev.exe` | `Remote-experimental.exe` |
-| Identifier and settings folder | `dev.remote.host` | `dev.remote.host.dev` | `dev.remote.host.experimental` |
-| Received files | `Downloads\Remote` | `Downloads\Remote (dev)` | `Downloads\Remote (experimental)` |
+| Stable | `main` | `vX.Y.Z` | stable |
+| Beta | `dev` | `vX.Y.Z-beta.N`, a GitHub pre-release | beta and stable |
+| Experimental | `experimental` | `vX.Y.Z-experimental.N`, a pre-release | all three |
 
-Each channel also has its own Windows startup entry and single-instance event, so each pairs, starts and runs on its own. Channel builds take no published updates, which are stable builds. The channel is compiled in from `REMOTE_CHANNEL` (`apps/desktop/src/channel.rs`); the window title comes from the build's Tauri config.
+The newest version among the channels a person follows wins. The channel is a setting: in the app's Updates section (saved in `settings.json`, defaulting to the build's own channel, or stable), and for the dashboard in Settings, General, Updates (owner only, saved in `auth.json`, preset by `REMOTE_UPDATE_CHANNEL`). Both show the installed version and the channel it was built from, such as "Remote 1.4.0 · Beta". The app installs verified updates; the dashboard only tells the owner about them. In the app, choosing a less stable channel is a widening change, so it waits until no dashboard link is up, like other permissions.
 
-The dashboard names its channel the same way when built with `REMOTE_CHANNEL=dev npm run build -w apps/dashboard`: the sidebar and page titles read "Remote (dev)". To run dashboards side by side, give each its own `REMOTE_PORT`, `REMOTE_ORIGIN` and `REMOTE_AUTH_FILE`, and pair each channel's app with its own dashboard.
+Each build is stamped with what it was made as. `release.yml` derives it from the branch: `main` stable, `dev` beta (`X.Y.Z-beta.<run number>`), `experimental` experimental, and anything else development, which is never offered updates. Local builds are development unless stamped: `npm run host -- --installer --channel-stamp beta --prerelease 3`, or for the dashboard `npm run build -w apps/dashboard -- --channel-stamp stable`. A dashboard built from a checkout of a release tag is stamped as that release by itself. The signed release manifest records the channel, and both verifiers refuse a manifest whose channel disagrees with its version's suffix or with GitHub's pre-release flag, so a signed beta can't be passed off as stable.
+
+Switching to a more stable channel never downgrades on its own. The current build stays until that channel has a newer version. Until then the app offers "Install <version> from <channel>", only when that release's manifest says it reads this computer's data (`dataSchema`).
+
+### Data versions and rollback
+
+The app writes `data-version.json` (data schema N, `apps/desktop/src/datadir.rs`) to its settings folder. The dashboard records `schema` in `auth.json` (`apps/dashboard/server/data-dir.ts`). At startup, a build that finds newer data refuses to start and says why, so an older build never rewrites data it doesn't understand. A build that finds older data backs it up before migrating it: the app copies its settings and opt-in files to `backups\<schema>-<time>\`, the dashboard copies `auth.json` to `auth.json.backup-<schema>-<time>`, and each keeps the newest five. The app's backups stay inside its settings folder: it refuses to back up (and so to migrate) when the folder, `backups\` or the new backup is a link or junction, copies only plain files, and leaves the obsolete key out of `connection.json`. The dashboard's backups are owner-only on POSIX systems and are deleted after 30 days (see [security](security.md#dashboard-server)). The dashboard's activity journal (`auth.json.activity.sqlite`) records its schema in SQLite's `user_version`; a build older than the journal refuses to start in the same way. The reset command (`npm run reset-passkeys`) also refuses newer data.
+
+The dashboard also takes `dashboard.lock` in its data folder, so two dashboard servers never use the same `auth.json`. The lock is created atomically and records the process id, the computer and a random value; the running server touches it every 10 seconds. A lock whose process has ended, or that hasn't been touched for 60 seconds (so a process id reused after a crash doesn't keep it), is taken over, by one starting server at a time (`dashboard.lock.takeover` serializes it), so two servers starting together can't both run. A lock written on another computer (a shared folder) is never taken over: the error names that computer, and once no dashboard runs there, delete `dashboard.lock` by hand. A `dashboard.lock.takeover` older than a minute was left by a server that stopped while taking over; delete it when no dashboard is starting. The reset command takes the same lock when no dashboard runs, and otherwise writes beside the running one through the per-write lock.
+
+To roll back, install the previous version. If it refuses to start because the data is newer, either install the newer version again, or stop Remote and restore the backup made before the upgrade (copy the files from the backup folder over the settings folder, or the backup over `auth.json`), then start the older version. Changes made since that backup are lost.
 
 ## Tests
 
@@ -103,7 +112,7 @@ The project uses three long-lived branches: `dev` for development, `main` for st
 
 `remote-engine` is public, so the submodule needs no token.
 
-`.github/workflows/release.yml` is manual. It runs `npm run host -- --installer` on Windows Server 2022 with Visual Studio 2022 and CMake, so the engine is built from the pinned submodule and bundled into the installer. It uploads the installer, `SHA256SUMS.txt`, `ENGINE_COMMIT.txt` and an unsigned `remote-release.json` as the `remote-windows-installer` workflow artifact. For `main`, a second job in the `release` environment signs the manifest and replaces the artifact with the signed copy. See [release signing](security.md#release-signing). It attests build provenance only when the repository is public, because attestations are not available for private repositories on the current plan. It does not publish a release.
+`.github/workflows/release.yml` is manual. It runs `npm run host -- --installer` on Windows Server 2022 with Visual Studio 2022 and CMake, so the engine is built from the pinned submodule and bundled into the installer. It uploads the installer, `SHA256SUMS.txt`, `ENGINE_COMMIT.txt` and an unsigned `remote-release.json` as the `remote-windows-installer` workflow artifact. The signing job uses independent Stable and pre-release keys in protected environments. On public repositories it verifies build provenance before signing. A successful signed build prepares a draft for manual publication. See [release signing](security.md#release-signing).
 
 The two engine update workflows are described in [engine.md](engine.md#update-pipeline).
 

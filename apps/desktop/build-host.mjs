@@ -3,8 +3,11 @@
 // Needs Visual Studio Build Tools with C++ and CMake, and rustup. Run `npm run host` from the repo root.
 // `npm run host -- --installer` builds a per-user NSIS installer instead, with the engine and
 // ENGINE_COMMIT.txt bundled: apps/desktop/target/release/bundle/nsis/Remote_<version>_x64-setup.exe.
-// `--channel dev` or `--channel experimental` builds a separate app beside the stable one: "Remote (dev)" with its
-// own identifier, settings folder, Start Menu entry and executable name (src/channel.rs). Without it the build is "Remote".
+// There is one app, "Remote", whichever release channel it follows (src/channel.rs). `--channel-stamp <channel>` stamps
+// what the build is made as: stable, beta or experimental, or development (the default, which takes no published
+// updates). Beta and experimental builds also need `--prerelease <N>` and carry the version 1.2.3-beta.N. The release
+// workflow derives both from the branch (.github/workflows/release.yml). REMOTE_CHANNEL_STAMP and REMOTE_PRERELEASE
+// work too.
 import { execFileSync, spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { delimiter, join } from "node:path";
@@ -14,18 +17,41 @@ const root = fileURLToPath(new URL("../..", import.meta.url));
 const desktop = join(root, "apps", "desktop");
 const engineBuild = join(desktop, "target", "engine");
 const installer = process.argv.includes("--installer");
-let channel;
+let channel = process.env.REMOTE_CHANNEL_STAMP || "development";
+let prerelease = process.env.REMOTE_PRERELEASE || undefined;
 for (let i = 2; i < process.argv.length; i++) {
   const arg = process.argv[i];
-  if (arg === "--channel" && ["dev", "experimental"].includes(process.argv[i + 1])) channel = process.argv[++i];
+  if (arg === "--channel-stamp" && ["stable", "beta", "experimental", "development"].includes(process.argv[i + 1])) channel = process.argv[++i];
+  else if (arg === "--prerelease" && /^\d+$/.test(process.argv[i + 1] ?? "")) prerelease = process.argv[++i];
   else if (arg !== "--installer") {
-    console.error("Unknown option " + arg + ". Use --installer and --channel dev or --channel experimental.");
+    console.error("Unknown option " + arg + ". Use --installer, --channel-stamp stable|beta|experimental|development and --prerelease <N>.");
     process.exit(1);
   }
 }
-// Read by cargo at build time (src/channel.rs). An empty value is the stable build.
-process.env.REMOTE_CHANNEL = channel ?? "";
+const { stampVersion } = await import("../../packages/shared/releases.ts");
+const baseVersion = JSON.parse(readFileSync(join(desktop, "tauri.conf.json"), "utf8")).version;
+let version;
+try {
+  version = stampVersion(baseVersion, channel, prerelease);
+} catch (e) {
+  console.error(e.message);
+  process.exit(1);
+}
+// Read by cargo at build time (src/channel.rs). Anything but stable, beta or experimental is a development build.
+process.env.REMOTE_BUILD_CHANNEL = channel === "development" ? "" : channel;
+// The version the app reports and the installer is named by. Tauri merges this over tauri.conf.json.
+const stamp = { version };
+if (version !== baseVersion) process.env.TAURI_CONFIG = JSON.stringify(stamp);
+console.log(`Building Remote ${version} (${channel}).`);
 
+// Cargo and Tauri inherit both release key sets' public pins for option_env! (src/main.rs release_trust):
+// REMOTE_RELEASE_PUBLIC_KEY and REMOTE_RELEASE_MLDSA65_PUBLIC_KEY verify stable releases only, and
+// REMOTE_PRERELEASE_PUBLIC_KEY and REMOTE_PRERELEASE_MLDSA65_PUBLIC_KEY beta and experimental ones only. A build without
+// the pre-release pair never accepts a beta or experimental release. Say so when a set is only half there.
+for (const [label, ed, ml] of [["stable", "REMOTE_RELEASE_PUBLIC_KEY", "REMOTE_RELEASE_MLDSA65_PUBLIC_KEY"], ["pre-release", "REMOTE_PRERELEASE_PUBLIC_KEY", "REMOTE_PRERELEASE_MLDSA65_PUBLIC_KEY"]]) {
+  if (process.env[ed] && !process.env[ml]) console.warn(`Warning: the ${label} key set has ${ed} but no ${ml}, so this build checks those releases with Ed25519 only, not post-quantum.`);
+  if (!process.env[ed] && process.env[ml]) console.warn(`Warning: the ${label} key set has ${ml} but no ${ed}, so this build trusts none of those releases.`);
+}
 function run(cmd, args, cwd = root) {
   console.log("> " + [cmd, ...args].join(" "));
   // npm is a .cmd script on Windows, which only a shell can start. Its arguments here are fixed words.
@@ -80,29 +106,20 @@ if (installer) {
     process.exit(1);
   }
   const configs = ["--config", "tauri.installer.conf.json"];
-  if (channel) {
-    // The window list is replaced whole by a merged config, so it is copied from tauri.conf.json with the new title.
-    const base = JSON.parse(readFileSync(join(desktop, "tauri.conf.json"), "utf8"));
-    const name = channel === "dev" ? "Remote (dev)" : "Remote (experimental)";
-    const override = {
-      productName: name,
-      mainBinaryName: "Remote-" + channel,
-      identifier: base.identifier + "." + channel,
-      app: { windows: base.app.windows.map((w) => ({ ...w, title: name })) },
-    };
-    const file = join(desktop, "target", "installer", "channel.conf.json");
-    writeFileSync(file, JSON.stringify(override, null, 2));
+  if (version !== baseVersion) {
+    const file = join(desktop, "target", "installer", "version.conf.json");
+    writeFileSync(file, JSON.stringify(stamp, null, 2));
     configs.push("--config", file);
   }
   run(process.execPath, [tauri, "build", "--bundles", "nsis", ...configs, "--ci", "--", "--locked"], desktop);
   const dir = join(desktop, "target", "release", "bundle", "nsis");
-  const setups = readdirSync(dir).filter((f) => f.endsWith("-setup.exe")).map((f) => join(dir, f));
+  const setups = readdirSync(dir).filter((f) => f === `Remote_${version}_x64-setup.exe`).map((f) => join(dir, f));
   setups.sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs);
   if (setups.length === 0) {
     console.error("The bundler finished without an installer in " + dir + ".");
     process.exit(1);
   }
-  console.log("\nBuilt installer " + setups[0] + " (engine " + commit + (channel ? ", channel " + channel : "") + ").");
+  console.log("\nBuilt installer " + setups[0] + " (Remote " + version + ", " + channel + ", engine " + commit + ").");
 } else {
   run("cargo", ["build", "--release", "--locked"], desktop);
   for (const profile of ["release", "debug"]) {

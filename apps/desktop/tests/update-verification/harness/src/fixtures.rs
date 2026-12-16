@@ -12,6 +12,9 @@ use std::{collections::BTreeMap, path::Path};
 struct Fixtures {
     repo: String,
     public_key: String,
+    ml_public_key: String,
+    prerelease_public_key: String,
+    prerelease_ml_public_key: String,
     token: String,
     /// The disposable folder everything lives in. The process temp folder must be inside it.
     root: String,
@@ -26,6 +29,11 @@ struct Case {
     release: serde_json::Value,
     /// URL to base64 bytes: what the fake GitHub serves.
     serve: BTreeMap<String, String>,
+    #[serde(default)]
+    legacy: bool,
+    /// A client built without the pre-release key set.
+    #[serde(default)]
+    no_prerelease: bool,
     verify: String,
     protocol: Option<u32>,
     download: Option<Download>,
@@ -65,7 +73,11 @@ fn signed_release_fixtures() {
         let release: GitHubRelease = serde_json::from_value(case.release.clone()).unwrap();
         let serve = case.serve.iter().map(|(u, b)| (u.clone(), STANDARD.decode(b).unwrap())).collect();
         reqwest::fake::serve(serve);
-        let verified = rt.block_on(updates::verify(&f.repo, &release, &case.version, &f.public_key, Some(&f.token)));
+        let trust = updates::Trust {
+            stable: Some(updates::KeySet { ed: &f.public_key, ml: (!case.legacy).then_some(f.ml_public_key.as_str()) }),
+            prerelease: (!case.no_prerelease).then_some(updates::KeySet { ed: &f.prerelease_public_key, ml: (!case.legacy).then_some(f.prerelease_ml_public_key.as_str()) }),
+        };
+        let verified = rt.block_on(updates::verify(&f.repo, &release, &case.version, &trust, Some(&f.token)));
         let outcome = match &verified { Ok(_) => "ok".to_owned(), Err(e) => e.clone() };
         let mut line = format!("{:<34} verify={outcome}", case.name);
         if outcome != case.verify { fail(&mut failures, &case.name, format!("verify gave {outcome:?}, expected {:?}", case.verify)); }
