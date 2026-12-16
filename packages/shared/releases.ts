@@ -2,25 +2,24 @@
 // No imports and no DOM, so the Node server, the browser and the Tauri window can all use it.
 //
 // A release counts only when it is installable: a published GitHub release whose tag is exactly its version
-// (v1.2.3, v1.2.3-beta.4 or v1.2.3-experimental.4), carrying a release manifest (remote-release.json) and its
+// (v1.2.3 or v1.2.3-dev.4), carrying a release manifest (remote-release.json) and its
 // Ed25519 signature (remote-release.json.sig), where the manifest names the same product, channel and version and
 // lists the files with their SHA-256. The dashboard also requires remote-release.json.mldsa65.sig when its
 // ML-DSA-65 public key is configured (update-trust.ts).
 //
 // Two key sets sign releases (keySetFor): the stable set signs stable releases only, from main, and the pre-release set
-// signs beta and experimental ones, from dev and experimental. A manifest is accepted only when the key set of its own
+// signs Dev releases, from dev. A manifest is accepted only when the key set of its own
 // channel signed it, so a pre-release key can never produce a stable release. A copy with no pre-release keys never
-// accepts beta or experimental releases. See docs/security.md#release-signing.
+// accepts Dev releases. See docs/security.md#release-signing.
 // The host independently verifies the signed manifest and the downloaded bytes before installation.
 //
 // Release channels. One app and one dashboard follow whichever channel their owner picks:
 //   stable        main          v1.2.3                     accepts stable
-//   beta          dev           v1.2.3-beta.N (prerelease)  accepts beta and stable
-//   experimental  experimental  v1.2.3-experimental.N       accepts all three
+//   dev          dev           v1.2.3-dev.N (prerelease)  accepts dev and stable
 // The newest version among the accepted channels wins. A build made from any other branch is "development" and is
 // never offered updates. apps/desktop/src/channel.rs keeps the same rules for the host app.
 
-export const CHANNELS = ["stable", "beta", "experimental"] as const;
+export const CHANNELS = ["stable", "dev"] as const;
 export type Channel = (typeof CHANNELS)[number];
 /** What a build was made as. Development builds (local, or another branch) take no published updates. */
 export type BuildChannel = Channel | "development";
@@ -30,26 +29,24 @@ export const isChannel = (value: unknown): value is Channel => typeof value === 
 /** Names and one-line descriptions for the channel picker, the same in the dashboard and the host app. */
 export const CHANNEL_INFO: Record<BuildChannel, { label: string; description: string }> = {
   stable: { label: "Stable", description: "Tested releases from main. Recommended." },
-  beta: { label: "Beta", description: "Upcoming features from dev, and stable releases when they are newer." },
-  experimental: { label: "Experimental", description: "Early, unfinished work. May break. Also takes beta and stable releases." },
+  dev: { label: "Dev", description: "Upcoming features from dev, and stable releases when they are newer." },
   development: { label: "Development", description: "Built locally or from another branch. Takes no published updates." },
 };
 
-/** "Remote 1.4.0 · Beta". */
-export const buildLabel = (version: string, channel: BuildChannel) => `Remote ${version} · ${CHANNEL_INFO[channel].label}`;
+/** "Remote 1.4.0 (Dev)". */
+export const buildLabel = (version: string, channel: BuildChannel) => `Remote ${version} (${CHANNEL_INFO[channel].label})`;
 
-/** The channel a branch releases to. Anything but main, dev and experimental is a development build. */
+/** The channel a branch releases to. Anything but main and dev is a development build. */
 export function channelForBranch(branch: string): BuildChannel {
-  return branch === "main" ? "stable" : branch === "dev" ? "beta" : branch === "experimental" ? "experimental" : "development";
+  return branch === "main" ? "stable" : branch === "dev" ? "dev" : "development";
 }
 
-/** The channel a release version belongs to: no pre-release part is stable, "beta.N" beta, "experimental.N" experimental. */
+/** The channel a release version belongs to: no pre-release part is stable, "dev.N" is Dev. */
 export function channelOfVersion(version: string): Channel | null {
   const v = parseTag(version);
   if (!v) return null;
   if (!v[3]) return "stable";
-  const m = /^(beta|experimental)\.(0|[1-9]\d{0,8})$/.exec(v[3]);
-  return m ? (m[1] as Channel) : null;
+  return /^dev\.(0|[1-9]\d{0,8})$/.test(v[3]) ? "dev" : null;
 }
 
 /** The release channels a selected channel takes: each channel also takes every more stable one. */
@@ -60,14 +57,14 @@ export function acceptedChannels(selected: Channel): Channel[] {
 export const acceptsChannel = (selected: Channel, release: Channel) => acceptedChannels(selected).includes(release);
 
 /**
- * The version a build of `base` (tauri.conf.json's plain 1.2.3) carries on a channel: beta and experimental builds
- * add their pre-release number (1.2.3-beta.7), stable and development builds keep the plain version. Throws when the
+ * The version a build of `base` (tauri.conf.json's plain 1.2.3) carries on a channel: Dev builds
+ * add their pre-release number (1.2.3-dev.7), stable and development builds keep the plain version. Throws when the
  * channel and the pre-release number don't go together, so no build is stamped with a version of another channel.
  */
 export function stampVersion(base: string, channel: BuildChannel, prerelease?: string | number): string {
   if (!isCanonicalVersion(base) || base.includes("-")) throw new Error(`${base} isn't a plain release version.`);
   const n = prerelease === undefined || prerelease === "" ? undefined : String(prerelease);
-  if (channel === "beta" || channel === "experimental") {
+  if (channel === "dev") {
     if (!n || !/^(0|[1-9]\d{0,8})$/.test(n)) throw new Error(`A ${channel} build needs a pre-release number.`);
     return `${base}-${channel}.${n}`;
   }
@@ -89,7 +86,7 @@ export const SIGNATURE_CONTEXT = "remote-release-manifest-v1\n";
  * The desktop embeds REMOTE_RELEASE_PUBLIC_KEY at build time.
  */
 export const RELEASE_SIGNING_KEYS: readonly string[] = [];
-/** The pre-release set's Ed25519 keys, for beta and experimental releases. The desktop embeds REMOTE_PRERELEASE_PUBLIC_KEY. */
+/** The pre-release set's Ed25519 keys, for Dev releases. The desktop embeds REMOTE_PRERELEASE_PUBLIC_KEY. */
 export const PRERELEASE_SIGNING_KEYS: readonly string[] = [];
 
 /** Which key set signs a channel's releases. */
@@ -181,13 +178,13 @@ export interface GitHubAsset {
 
 export type Version = [major: number, minor: number, patch: number, pre: string];
 
-/** Finds 1.2.3 (or 1.2.3-beta.1) anywhere in a tag, so v1.2.3 and remote-1.2.3 both work. */
+/** Finds 1.2.3 (or 1.2.3-dev.1) anywhere in a tag, so v1.2.3 and remote-1.2.3 both work. */
 export function parseVersion(tag: string): Version | null {
   const m = /(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?/.exec(tag);
   return m ? [Number(m[1]), Number(m[2]), Number(m[3]), m[4] ?? ""] : null;
 }
 
-/** Semantic version order: beta.10 is newer than beta.9, and a pre-release sorts before the release it leads up to. */
+/** Semantic version order: dev.10 is newer than dev.9, and a pre-release sorts before the release it leads up to. */
 export function compareVersions(a: Version, b: Version) {
   for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return (a[i] as number) - (b[i] as number);
   if (a[3] === b[3]) return 0;
@@ -228,7 +225,7 @@ export function newerReleases(current: string, list: GitHubRelease[]): Release[]
 
 // The canonical version grammar, the same as canonical_version in apps/desktop/src/channel.rs: major.minor.patch, each
 // 0 or a number of up to 9 digits without a leading zero, then optionally "-" and dot-separated identifiers. A numeric
-// identifier follows the same rule; any other is letters, digits and "-". 01.2.3, 1.2.3-beta.01 and 1.2.3- are refused.
+// identifier follows the same rule; any other is letters, digits and "-". 01.2.3, 1.2.3-dev.01 and 1.2.3- are refused.
 const NUMBER = "(?:0|[1-9]\\d{0,8})";
 const IDENTIFIER = `(?:${NUMBER}|\\d*[A-Za-z-][0-9A-Za-z-]*)`;
 const CANONICAL = new RegExp(`^${NUMBER}\\.${NUMBER}\\.${NUMBER}(?:-${IDENTIFIER}(?:\\.${IDENTIFIER})*)?$`);
@@ -318,7 +315,7 @@ export function manifestMismatch(manifest: ReleaseManifest, release: GitHubRelea
 }
 
 /**
- * Why a signed channel and version disagree, or "". The suffix is part of the signed version, so a signed beta can't be
+ * Why a signed channel and version disagree, or "". The suffix is part of the signed version, so a signed dev can't be
  * relabelled stable (or the other way round), and GitHub's pre-release flag must say the same.
  */
 export function channelMismatch(channel: unknown, version: string, prerelease?: boolean): string {
@@ -340,7 +337,7 @@ export interface Candidate {
 /**
  * Published releases newer than `current` from the channels `selected` takes, with a tag that is exactly their version
  * and a manifest and signature, newest first. A release's channel comes from its version, and GitHub's pre-release
- * flag must agree with it (stable is never a pre-release, beta and experimental always are).
+ * flag must agree with it (stable is never a pre-release, Dev always is).
  */
 export function installableCandidates(current: string, list: GitHubRelease[], selected: Channel = "stable"): Candidate[] {
   const now = parseVersion(current);

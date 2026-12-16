@@ -4,8 +4,8 @@
 // their sizes and SHA-256. The version comes from apps/desktop/tauri.conf.json, and the build stops
 // when apps/desktop/Cargo.toml or apps/dashboard/package.json disagree with it.
 //
-// The channel comes from the branch (GITHUB_REF): main is stable (v1.2.3), dev is beta and experimental is
-// experimental, whose versions carry REMOTE_PRERELEASE as 1.2.3-beta.N. Any other branch is a development build,
+// The channel comes from the branch (GITHUB_REF): main is stable (v1.2.3), dev is Dev (v1.2.3-dev.N, with N from
+// REMOTE_PRERELEASE). Any other branch is a development build,
 // whose manifest is never signed. The manifest also records the host's data schema (apps/desktop/src/datadir.rs), so
 // an app only offers an older release that can read its data.
 //
@@ -14,7 +14,7 @@
 //
 // The protected sign job supplies both PKCS#8 secrets and the same raw public pins as the build. There are two key sets:
 // stable releases are signed with the stable set (environment `release`, main only) and checked against
-// REMOTE_RELEASE_PUBLIC_KEY and REMOTE_RELEASE_MLDSA65_PUBLIC_KEY; beta and experimental releases with the pre-release
+// REMOTE_RELEASE_PUBLIC_KEY and REMOTE_RELEASE_MLDSA65_PUBLIC_KEY; Dev releases with the pre-release
 // set (environment `release-prerelease`) and checked against REMOTE_PRERELEASE_PUBLIC_KEY and
 // REMOTE_PRERELEASE_MLDSA65_PUBLIC_KEY. Both environments name their secrets REMOTE_RELEASE_SIGNING_KEY and
 // REMOTE_RELEASE_MLDSA65_SIGNING_KEY. Run --generate-keys [stable|prerelease] only offline. See docs/security.md#release-signing.
@@ -116,7 +116,7 @@ function main() {
     const mlPem = process.env.REMOTE_RELEASE_MLDSA65_SIGNING_KEY;
     const pins = expectedPins(manifest.channel);
     if (manifest.channel === "development") {
-      console.log(`::notice::This is a development build (not main, dev or experimental), so the manifest is left unsigned. Remote won't treat it as installable.`);
+      console.log(`::notice::This is a development build (not main or dev), so the manifest is left unsigned. Remote won't treat it as installable.`);
     } else if (!!pem !== !!mlPem) {
       throw new Error("Both Ed25519 and ML-DSA-65 signing keys are required.");
     } else if (!pem && process.env.REMOTE_RELEASE_SIGN_LATER === "1" && (pins.ed || pins.ml)) {
@@ -124,7 +124,7 @@ function main() {
     } else if (!pem) {
       console.log(`::warning::REMOTE_RELEASE_SIGNING_KEY isn't set, so the manifest is unsigned. Remote won't treat this build as installable.`);
     } else {
-      // The keys must be the pins of this channel's own set, so the stable environment's keys never sign a beta and the
+      // The keys must be the pins of this channel's own set, so the stable environment's keys never sign a dev and the
       // pre-release environment's keys never sign a stable release.
       const set = manifest.channel === "stable" ? "stable" : "pre-release";
       const ed = signManifest(bytes, pem, "ed25519", pins.ed);

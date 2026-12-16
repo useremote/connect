@@ -1,14 +1,13 @@
 #!/usr/bin/env bash
 # Checks that the pinned engine commit comes from a remote-engine branch the target branch may use.
-# Stable (main) only ships reviewed engine code from remote-engine main. Beta (dev) may also use
-# remote-engine dev. Experimental and feature branches may use any of the three.
+# Stable (main) only ships reviewed engine code from remote-engine main. All other branches may also
+# use remote-engine dev.
 # Usage: engine-pin.sh <target branch>   (needs GH_TOKEN for the API rate limit)
 set -euo pipefail
 target="${1:?target branch}"
 case "$target" in
   main) allowed="main" ;;
-  dev) allowed="main dev" ;;
-  *) allowed="main dev experimental" ;;
+  *) allowed="main dev" ;;
 esac
 sha=$(git rev-parse HEAD:engine)
 for branch in $allowed; do

@@ -20,7 +20,7 @@ const other = generateKeyPairSync("ed25519").privateKey.export({ format: "pem", 
 const ml = generateKeyPairSync("ml-dsa-65");
 const mlPem = ml.privateKey.export({ format: "pem", type: "pkcs8" }).toString();
 const mlPin = ml.publicKey.export({ format: "raw-public" }).toString("base64");
-// The pre-release key set: its own Ed25519 and ML-DSA-65 pair, for beta and experimental releases.
+// The pre-release key set: its own Ed25519 and ML-DSA-65 pair, for Dev releases.
 const prePem = generateKeyPairSync("ed25519").privateKey.export({ format: "pem", type: "pkcs8" }).toString();
 const preMl = generateKeyPairSync("ml-dsa-65");
 const preMlPem = preMl.privateKey.export({ format: "pem", type: "pkcs8" }).toString();
@@ -80,11 +80,11 @@ test("strict tags: only plain versions count", () => {
 
 // Review I-3: the same canonical grammar as canonical_version in apps/desktop/src/channel.rs.
 test("versions must be canonical: no leading zeros, at most 9 digits, no empty identifiers", () => {
-  for (const ok of ["0.0.0", "1.2.3", "10.20.30", "999999999.0.0", "1.2.3-beta.0", "1.2.3-beta.10", "1.2.3-rc-1.x7", "1.2.3-0a"]) {
+  for (const ok of ["0.0.0", "1.2.3", "10.20.30", "999999999.0.0", "1.2.3-dev.0", "1.2.3-dev.10", "1.2.3-rc-1.x7", "1.2.3-0a"]) {
     assert.ok(isCanonicalVersion(ok), ok);
     assert.ok(parseTag("v" + ok), ok);
   }
-  for (const bad of ["01.2.3", "1.02.3", "1.2.03", "1.2.3-beta.01", "1.2.3-00", "1000000000.0.0", "1.2.3-beta.1234567890", "1.2.3-", "1.2.3-beta..1", "1.2.3-beta.", "1.2", "vv1.2.3", " 1.2.3"]) {
+  for (const bad of ["01.2.3", "1.02.3", "1.2.03", "1.2.3-dev.01", "1.2.3-00", "1000000000.0.0", "1.2.3-dev.1234567890", "1.2.3-", "1.2.3-dev..1", "1.2.3-dev.", "1.2", "vv1.2.3", " 1.2.3"]) {
     assert.ok(!isCanonicalVersion(bad), bad);
     assert.equal(parseTag(bad), null, bad);
   }
@@ -94,25 +94,25 @@ test("versions must be canonical: no leading zeros, at most 9 digits, no empty i
   assert.equal(typeof parseManifest(JSON.stringify({ ...good, version: "1.00.0" })), "string", "a manifest version must be canonical");
 });
 
-// Review M-1: stable releases are signed only by the stable key set, beta and experimental only by the pre-release set.
+// Review M-1: stable releases are signed only by the stable key set, Dev releases only by the pre-release set.
 test("each channel verifies only against its own key set", async () => {
   const list = [
     release("2.0.0", { dual: true }),
     release("2.0.1", { dual: true, key: prePem, mlKey: preMlPem }),
     release("2.0.2", { dual: true, mlKey: preMlPem }),
-    release("2.1.0-beta.1", { dual: true, prerelease: true }),
-    release("2.1.0-beta.2", { dual: true, prerelease: true, key: pem, mlKey: mlPem }),
-    release("2.1.0-beta.3", { dual: true, prerelease: true, mlKey: mlPem }),
-    release("2.2.0-experimental.1", { dual: true, prerelease: true }),
-    release("2.2.0-experimental.2", { dual: true, prerelease: true, key: pem, mlKey: mlPem }),
+    release("2.1.0-dev.1", { dual: true, prerelease: true }),
+    release("2.1.0-dev.2", { dual: true, prerelease: true, key: pem, mlKey: mlPem }),
+    release("2.1.0-dev.3", { dual: true, prerelease: true, mlKey: mlPem }),
+    release("2.2.0-dev.1", { dual: true, prerelease: true }),
+    release("2.2.0-dev.2", { dual: true, prerelease: true, key: pem, mlKey: mlPem }),
   ];
   const pins = trust({ ml: mlPin, preMl: preMlPin });
-  const versions = async (p: ReleasePins, channel: Channel = "experimental") => (await buildCheck("1.0.0", list, p, reader(list), channel)).releases.map((r) => r.version);
+  const versions = async (p: ReleasePins, channel: Channel = "dev") => (await buildCheck("1.0.0", list, p, reader(list), channel)).releases.map((r) => r.version);
   // At most five candidates are read per check, so stable and pre-release are checked apart.
   assert.deepEqual(await versions(pins, "stable"), ["2.0.0"], "a stable manifest signed by pre-release keys is refused");
-  assert.deepEqual(await versions(pins), ["2.2.0-experimental.1", "2.1.0-beta.1"], "beta and experimental manifests signed by stable keys are refused");
-  // A copy with no pre-release keys simply never lists beta or experimental releases.
-  const stableOnly = await buildCheck("1.0.0", list, trust({ ml: mlPin, noPre: true }), reader(list), "experimental");
+  assert.deepEqual(await versions(pins), ["2.2.0-dev.1", "2.1.0-dev.1"], "Dev manifests signed by stable keys are refused");
+  // A copy with no pre-release keys simply never lists Dev releases.
+  const stableOnly = await buildCheck("1.0.0", list, trust({ ml: mlPin, noPre: true }), reader(list), "dev");
   assert.deepEqual(stableOnly.releases.map((r) => r.version), ["2.0.0"]);
   assert.equal(stableOnly.blocked, DASHBOARD_INSTALL);
   // Without stable keys, stable releases aren't listed either.
@@ -145,18 +145,18 @@ test("concurrent checks are kept per channel", async () => {
     };
     const stable = checkForUpdates(false, run, "stable");
     const sameStable = checkForUpdates(false, run, "stable");
-    const beta = checkForUpdates(false, run, "beta");
-    assert.equal((await beta).channel, "beta", "the beta request doesn't wait for or take the stable one");
+    const dev = checkForUpdates(false, run, "dev");
+    assert.equal((await dev).channel, "dev", "the dev request doesn't wait for or take the stable one");
     open();
     assert.equal((await stable).channel, "stable");
     assert.equal(await sameStable, await stable, "requests for the same channel share one check");
     assert.equal(runs, 2);
     // Finished checks are cached per channel too.
     await runCheck("stable", async () => [], "development");
-    await runCheck("beta", async () => [], "development");
+    await runCheck("dev", async () => [], "development");
     const never = async (): Promise<ReleaseCheck> => assert.fail("a cached channel is not checked again");
     assert.equal((await checkForUpdates(false, never, "stable")).channel, "stable");
-    assert.equal((await checkForUpdates(false, never, "beta")).channel, "beta");
+    assert.equal((await checkForUpdates(false, never, "dev")).channel, "dev");
   } finally {
     resetUpdateChecks();
   }
@@ -186,7 +186,7 @@ test("with a trusted key, only releases whose signature, tag, channel and checks
   const list = [
     release("0.2.0"),
     release("0.3.0", { key: other }),
-    release("0.4.0", { channel: "beta" }),
+    release("0.4.0", { channel: "dev" }),
     release("0.5.0", { digest: `sha256:${"0".repeat(64)}` }),
   ];
   const check = await buildCheck("0.1.0", list, trust(), reader(list));
@@ -296,63 +296,60 @@ test("the build job says the sign job will sign only when the public key lets th
 
 test("versions name their channel, and each channel takes itself and the more stable ones", () => {
   assert.equal(channelOfVersion("1.2.3"), "stable");
-  assert.equal(channelOfVersion("1.2.3-beta.4"), "beta");
-  assert.equal(channelOfVersion("v1.2.3-experimental.12"), "experimental");
-  for (const odd of ["1.2.3-rc.1", "1.2.3-beta", "1.2.3-beta.01", "1.2.3-dev.1", "1.2.3-beta.1.2"]) assert.equal(channelOfVersion(odd), null, odd);
-  assert.deepEqual([acceptsChannel("stable", "stable"), acceptsChannel("stable", "beta"), acceptsChannel("stable", "experimental")], [true, false, false]);
-  assert.deepEqual([acceptsChannel("beta", "stable"), acceptsChannel("beta", "beta"), acceptsChannel("beta", "experimental")], [true, true, false]);
-  assert.deepEqual([acceptsChannel("experimental", "stable"), acceptsChannel("experimental", "beta"), acceptsChannel("experimental", "experimental")], [true, true, true]);
-  assert.deepEqual(["main", "dev", "experimental", "feature/x"].map(channelForBranch), ["stable", "beta", "experimental", "development"]);
-  assert.ok(compareVersions(parseVersion("1.0.0-beta.10")!, parseVersion("1.0.0-beta.9")!) > 0, "numeric pre-release parts");
-  assert.ok(compareVersions(parseVersion("1.0.0")!, parseVersion("1.0.0-beta.9")!) > 0);
+  assert.equal(channelOfVersion("1.2.3-dev.4"), "dev");
+  for (const odd of ["1.2.3-rc.1", "1.2.3-dev", "1.2.3-dev.01", "1.2.3-beta.1", "1.2.3-experimental.1", "1.2.3-dev.1.2"]) assert.equal(channelOfVersion(odd), null, odd);
+  assert.deepEqual([acceptsChannel("stable", "stable"), acceptsChannel("stable", "dev")], [true, false]);
+  assert.deepEqual([acceptsChannel("dev", "stable"), acceptsChannel("dev", "dev")], [true, true]);
+  assert.deepEqual(["main", "dev", "experimental", "feature/x"].map(channelForBranch), ["stable", "dev", "development", "development"]);
+  assert.ok(compareVersions(parseVersion("1.0.0-dev.10")!, parseVersion("1.0.0-dev.9")!) > 0, "numeric pre-release parts");
+  assert.ok(compareVersions(parseVersion("1.0.0")!, parseVersion("1.0.0-dev.9")!) > 0);
 });
 
-test("build stamps: beta and experimental carry their number, stable and development none", () => {
+test("build stamps: Dev builds carry their number, stable and development none", () => {
   assert.equal(stampVersion("1.4.0", "stable"), "1.4.0");
-  assert.equal(stampVersion("1.4.0", "beta", 7), "1.4.0-beta.7");
-  assert.equal(stampVersion("1.4.0", "experimental", "3"), "1.4.0-experimental.3");
+  assert.equal(stampVersion("1.4.0", "dev", 7), "1.4.0-dev.7");
+  assert.equal(stampVersion("1.4.0", "dev", "3"), "1.4.0-dev.3");
   assert.equal(stampVersion("1.4.0", "development"), "1.4.0");
-  assert.throws(() => stampVersion("1.4.0", "beta"));
+  assert.throws(() => stampVersion("1.4.0", "dev"));
   assert.throws(() => stampVersion("1.4.0", "stable", 2));
-  assert.throws(() => stampVersion("1.4.0-beta.1", "stable"));
+  assert.throws(() => stampVersion("1.4.0-dev.1", "stable"));
 });
 
 test("candidates follow the selected channel, and GitHub's pre-release flag must match it", () => {
-  const list = [release("1.0.1"), release("1.1.0-beta.2", { prerelease: true }), release("1.1.0-beta.10", { prerelease: true }), release("1.2.0-experimental.1", { prerelease: true }),
-    release("1.3.0-beta.1"), release("1.3.0", { prerelease: true })];
-  const versions = (channel: "stable" | "beta" | "experimental") => installableCandidates("1.0.0", list, channel).map((c) => c.version);
+  const list = [release("1.0.1"), release("1.1.0-dev.2", { prerelease: true }), release("1.1.0-dev.10", { prerelease: true }), release("1.2.0-dev.1", { tag: "v1.2.0-experimental.1", prerelease: true }),
+    release("1.3.0-dev.1"), release("1.3.0", { prerelease: true })];
+  const versions = (channel: "stable" | "dev") => installableCandidates("1.0.0", list, channel).map((c) => c.version);
   assert.deepEqual(versions("stable"), ["1.0.1"]);
-  assert.deepEqual(versions("beta"), ["1.1.0-beta.10", "1.1.0-beta.2", "1.0.1"]);
-  assert.deepEqual(versions("experimental"), ["1.2.0-experimental.1", "1.1.0-beta.10", "1.1.0-beta.2", "1.0.1"]);
+  assert.deepEqual(versions("dev"), ["1.1.0-dev.10", "1.1.0-dev.2", "1.0.1"]);
 });
 
 test("a signed manifest whose channel disagrees with its version suffix is refused", async () => {
-  assert.match(channelMismatch("stable", "1.2.0-beta.1"), /isn't a stable version/);
-  assert.match(channelMismatch("beta", "1.2.0"), /isn't a beta version/);
+  assert.match(channelMismatch("stable", "1.2.0-dev.1"), /isn't a stable version/);
+  assert.match(channelMismatch("dev", "1.2.0"), /isn't a dev version/);
   assert.match(channelMismatch("development", "1.2.0"), /no copy of Remote takes/);
-  assert.match(channelMismatch("beta", "1.2.0-beta.1", false), /full release/);
-  assert.equal(channelMismatch("experimental", "1.2.0-experimental.1", true), "");
-  // A beta, signed and published as a pre-release, whose manifest was relabelled stable.
-  const relabelled = release("0.2.0-beta.1", { prerelease: true, channel: "stable" });
-  const good = release("0.2.0-beta.2", { prerelease: true });
+  assert.match(channelMismatch("dev", "1.2.0-dev.1", false), /full release/);
+  assert.equal(channelMismatch("dev", "1.2.0-dev.1", true), "");
+  // A dev, signed and published as a pre-release, whose manifest was relabelled stable.
+  const relabelled = release("0.2.0-dev.1", { prerelease: true, channel: "stable" });
+  const good = release("0.2.0-dev.2", { prerelease: true });
   const list = [relabelled, good];
-  const check = await buildCheck("0.1.0", list, trust(), reader(list), "beta");
-  assert.deepEqual(check.releases.map((r) => [r.version, r.channel]), [["0.2.0-beta.2", "beta"]]);
-  assert.equal(check.channel, "beta");
+  const check = await buildCheck("0.1.0", list, trust(), reader(list), "dev");
+  assert.deepEqual(check.releases.map((r) => [r.version, r.channel]), [["0.2.0-dev.2", "dev"]]);
+  assert.equal(check.channel, "dev");
 });
 
 test("switching to a more stable channel never offers an older release", async () => {
-  const list = [release("1.0.0"), release("1.0.1"), release("1.1.0-beta.3", { prerelease: true })];
-  const onBeta = await buildCheck("1.1.0-beta.3", list, trust(), reader(list), "stable", "beta");
-  assert.deepEqual(onBeta.releases, [], "the beta build stays until stable is newer");
+  const list = [release("1.0.0"), release("1.0.1"), release("1.1.0-dev.3", { prerelease: true })];
+  const onDev = await buildCheck("1.1.0-dev.3", list, trust(), reader(list), "stable", "dev");
+  assert.deepEqual(onDev.releases, [], "the dev build stays until stable is newer");
   const newer = [...list, release("1.1.0")];
-  const later = await buildCheck("1.1.0-beta.3", newer, trust(), reader(newer), "stable", "beta");
+  const later = await buildCheck("1.1.0-dev.3", newer, trust(), reader(newer), "stable", "dev");
   assert.deepEqual(later.releases.map((r) => r.version), ["1.1.0"]);
 });
 
 test("a development build is never offered updates", async () => {
   const list = [release("9.0.0")];
-  const check = await buildCheck("0.1.0", list, trust(), reader(list), "experimental", "development");
+  const check = await buildCheck("0.1.0", list, trust(), reader(list), "dev", "development");
   assert.deepEqual(check.releases, []);
   assert.equal(check.blocked, DEVELOPMENT_BUILD);
   assert.equal(check.buildChannel, "development");

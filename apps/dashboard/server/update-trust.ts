@@ -23,7 +23,7 @@ export interface Pins {
   ml?: string;
 }
 export type ReleasePins = Record<KeySet, Pins>;
-/** The parsed keys of both sets. Stable releases verify only against `stable`, beta and experimental only against `prerelease`. */
+/** The parsed keys of both sets. Stable releases verify only against `stable`, Dev releases only against `prerelease`. */
 export type ReleaseTrust = Record<KeySet, TrustedKeys>;
 
 /** An ML-DSA pin without an Ed25519 pin trusts nothing: that set is left empty rather than half-configured. */
@@ -33,7 +33,7 @@ export function releaseTrust(pins: ReleasePins): ReleaseTrust {
 
 const SET_NAMES: Record<KeySet, { label: string; ed: string; ml: string }> = {
   stable: { label: "stable", ed: "REMOTE_RELEASE_PUBLIC_KEY", ml: "REMOTE_RELEASE_MLDSA65_PUBLIC_KEY" },
-  prerelease: { label: "pre-release (beta and experimental)", ed: "REMOTE_PRERELEASE_PUBLIC_KEY", ml: "REMOTE_PRERELEASE_MLDSA65_PUBLIC_KEY" },
+  prerelease: { label: "Dev pre-release", ed: "REMOTE_PRERELEASE_PUBLIC_KEY", ml: "REMOTE_PRERELEASE_MLDSA65_PUBLIC_KEY" },
 };
 
 /** Startup warnings for key sets that are configured only in part (review L-4). */

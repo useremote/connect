@@ -5,30 +5,28 @@
 #
 # The release channel comes from the branch the run is started on, never from an input:
 #   main          stable        v<version>                        a full release
-#   dev           beta          v<version>-beta.<run number>      a pre-release
-#   experimental  experimental  v<version>-experimental.<run>     a pre-release
+#   dev           dev          v<version>-dev.<run number>      a pre-release
 #   anything else development   no channel: built and uploaded, never signed or drafted
 # The build stamps the channel into the app (npm run host -- --channel-stamp) and the manifest, and the engine pin is
 # checked for the same branch: stable may only ship engine commits from remote-engine main
-# (.github/scripts/engine-pin.sh), so a stable build can never carry a dev or experimental engine.
+# (.github/scripts/engine-pin.sh), so a stable build can never carry a dev engine.
 #
 # It also writes remote-release.json, the release manifest that the update checks require. Two jobs:
 # - build compiles everything and never sees the signing key. It writes the manifest unsigned, so a run
 #   from any branch works and never waits for the release environment. An unsigned manifest is one no
 #   copy of Remote treats as installable.
-# - sign runs only for main, dev and experimental, with one of two key sets. A run from main uses the GitHub Environment
-#   `release` (main only, required reviewer), which holds the stable keys; a run from dev or experimental uses
-#   `release-prerelease` (those two branches only, required reviewer), which holds the pre-release keys. Both name their
+# - sign runs only for main and dev, with one of two key sets. A run from main uses the GitHub Environment
+#   `release` (main only, required reviewer), which holds the stable keys; a run from dev uses
+#   `release-prerelease` (dev only, required reviewer), which holds the pre-release keys. Both name their
 #   secrets REMOTE_RELEASE_SIGNING_KEY and REMOTE_RELEASE_MLDSA65_SIGNING_KEY. Apps accept a stable release only when
-#   the stable keys signed it, and beta or experimental only with the pre-release keys, so dev or experimental code can
+#   the stable keys signed it, and Dev releases only with the pre-release keys, so dev code can
 #   never produce a stable release. The environments' branch rules are what enforce this: branch checks in this file are
 #   a second line only, because anyone who can push a branch can rewrite this file there. sign derives the channel from
 #   github.ref_name before it reads anything from the branch, verifies the build's attestation, checks out the same
 #   commit, runs no npm install and no build, rebuilds the manifest from the built files, stops unless it matches the one
 #   build wrote and attested and names the derived channel, and replaces the artifact with the signed copy.
 #   Setup: docs/security.md#release-signing.
-# - draft creates a draft release tagged v<version> from the signed artifact (marked as a pre-release for beta and
-#   experimental), never a published one: it uploads only the files it lists and fails (deleting the release) unless
+# - draft creates a draft release tagged v<version> from the signed artifact (marked as a pre-release for Dev), never a published one: it uploads only the files it lists and fails (deleting the release) unless
 #   GitHub reports a draft. Publishing the draft, by a maintainer, creates the tag. See .github/release-manifest.mjs.
 #
 # The build is `npm run host -- --installer`, the same command used locally: it initializes the engine
@@ -62,8 +60,7 @@ jobs:
         run: |
           case "$REF_TYPE/$BRANCH" in
             branch/main) channel=stable; prerelease= ;;
-            branch/dev) channel=beta; prerelease="$RUN" ;;
-            branch/experimental) channel=experimental; prerelease="$RUN" ;;
+            branch/dev) channel=dev; prerelease="$RUN" ;;
             *) channel=development; prerelease= ;;
           esac
           echo "channel=$channel" >> "$GITHUB_OUTPUT"
@@ -90,12 +87,13 @@ jobs:
         run: .github/scripts/engine-pin.sh "$TARGET"
       - name: Build the engine and the installer
         env:
-          # Every build embeds both key sets' public pins: stable releases verify only against the first pair, beta and
-          # experimental only against the second.
+          # Every build embeds both key sets' public pins: stable releases verify only against the first pair, Dev releases only against the second.
           REMOTE_RELEASE_PUBLIC_KEY: ${{ vars.REMOTE_RELEASE_PUBLIC_KEY }}
           REMOTE_RELEASE_MLDSA65_PUBLIC_KEY: ${{ vars.REMOTE_RELEASE_MLDSA65_PUBLIC_KEY }}
           REMOTE_PRERELEASE_PUBLIC_KEY: ${{ vars.REMOTE_PRERELEASE_PUBLIC_KEY }}
           REMOTE_PRERELEASE_MLDSA65_PUBLIC_KEY: ${{ vars.REMOTE_PRERELEASE_MLDSA65_PUBLIC_KEY }}
+          # The dashboard the app pairs with, so pairing needs only a code (src/dashboard.rs). Empty: the owner chooses one.
+          REMOTE_DASHBOARD_ORIGIN: ${{ vars.REMOTE_DASHBOARD_ORIGIN }}
           REMOTE_CHANNEL_STAMP: ${{ steps.channel.outputs.channel }}
           REMOTE_PRERELEASE: ${{ steps.channel.outputs.prerelease }}
         run: npm run host -- --installer
@@ -140,9 +138,9 @@ jobs:
   # Skipped, without asking for an environment, on every other branch and when the channel's key set has no public key.
   sign:
     needs: build
-    if: (github.ref == 'refs/heads/main' && (vars.REMOTE_RELEASE_PUBLIC_KEY != '' || vars.REMOTE_RELEASE_MLDSA65_PUBLIC_KEY != '')) || ((github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/experimental') && (vars.REMOTE_PRERELEASE_PUBLIC_KEY != '' || vars.REMOTE_PRERELEASE_MLDSA65_PUBLIC_KEY != ''))
+    if: (github.ref == 'refs/heads/main' && (vars.REMOTE_RELEASE_PUBLIC_KEY != '' || vars.REMOTE_RELEASE_MLDSA65_PUBLIC_KEY != '')) || (github.ref == 'refs/heads/dev' && (vars.REMOTE_PRERELEASE_PUBLIC_KEY != '' || vars.REMOTE_PRERELEASE_MLDSA65_PUBLIC_KEY != ''))
     runs-on: ubuntu-24.04
-    # Stable keys only in `release` (main only); pre-release keys only in `release-prerelease` (dev and experimental).
+    # Stable keys only in `release` (main only); pre-release keys only in `release-prerelease` (dev).
     environment: ${{ github.ref == 'refs/heads/main' && 'release' || 'release-prerelease' }}
     permissions:
       contents: read
@@ -160,9 +158,8 @@ jobs:
         run: |
           case "$REF_TYPE/$BRANCH" in
             branch/main) channel=stable ;;
-            branch/dev) channel=beta ;;
-            branch/experimental) channel=experimental ;;
-            *) echo "::error::Only main, dev and experimental releases are signed."; exit 1 ;;
+            branch/dev) channel=dev ;;
+            *) echo "::error::Only main and dev releases are signed."; exit 1 ;;
           esac
           echo "channel=$channel" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -202,8 +199,8 @@ jobs:
           REMOTE_RELEASE_MLDSA65_PUBLIC_KEY: ${{ vars.REMOTE_RELEASE_MLDSA65_PUBLIC_KEY }}
           REMOTE_PRERELEASE_PUBLIC_KEY: ${{ vars.REMOTE_PRERELEASE_PUBLIC_KEY }}
           REMOTE_PRERELEASE_MLDSA65_PUBLIC_KEY: ${{ vars.REMOTE_PRERELEASE_MLDSA65_PUBLIC_KEY }}
-          REMOTE_RELEASE_SIGNING_KEY: ${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/experimental') && secrets.REMOTE_RELEASE_SIGNING_KEY || '' }}
-          REMOTE_RELEASE_MLDSA65_SIGNING_KEY: ${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/experimental') && secrets.REMOTE_RELEASE_MLDSA65_SIGNING_KEY || '' }}
+          REMOTE_RELEASE_SIGNING_KEY: ${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') && secrets.REMOTE_RELEASE_SIGNING_KEY || '' }}
+          REMOTE_RELEASE_MLDSA65_SIGNING_KEY: ${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') && secrets.REMOTE_RELEASE_MLDSA65_SIGNING_KEY || '' }}
           # The same pre-release number as the build job, so both write the same manifest.
           REMOTE_PRERELEASE: ${{ github.ref != 'refs/heads/main' && github.run_number || '' }}
         run: |
@@ -227,11 +224,11 @@ jobs:
           overwrite: true
 
   # Prepares a draft release from the signed artifact, never a published one. Publishing the draft (a maintainer, on
-  # GitHub) creates the tag. Beta and experimental drafts are pre-releases, as the apps require of those channels. It checks
+  # GitHub) creates the tag. Dev drafts are marked as pre-releases. It checks
   # out no code and runs nothing from the branch; contents: write is the least permission that creates a release.
   draft:
     needs: sign
-    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/experimental'
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -248,9 +245,8 @@ jobs:
         run: |
           case "$REF_TYPE/$BRANCH" in
             branch/main) channel=stable ;;
-            branch/dev) channel=beta ;;
-            branch/experimental) channel=experimental ;;
-            *) echo "::error::Only main, dev and experimental releases are signed."; exit 1 ;;
+            branch/dev) channel=dev ;;
+            *) echo "::error::Only main and dev releases are signed."; exit 1 ;;
           esac
           echo "channel=$channel" >> "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -276,7 +272,7 @@ jobs:
           case "$channel/$version" in
             stable/*-*) echo "::error::A stable release has no pre-release part: $version."; exit 1 ;;
             stable/*) flags=() ;;
-            beta/*-beta.*|experimental/*-experimental.*) flags=(--prerelease) ;;
+            dev/*-dev.*) flags=(--prerelease) ;;
             *) echo "::error::Unexpected channel $channel for $version."; exit 1 ;;
           esac
           case "$version" in *[!0-9A-Za-z.-]*) echo "::error::Invalid version $version."; exit 1 ;; esac

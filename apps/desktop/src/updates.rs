@@ -63,9 +63,9 @@ pub struct KeySet<'a> {
 }
 
 /// The key sets this build trusts. The stable set signs stable releases only (from main, in the `release` environment),
-/// the pre-release set signs beta and experimental ones only (from dev and experimental, in `release-prerelease`). A
+/// the pre-release set signs Dev releases only (from dev, in `release-prerelease`). A
 /// manifest verifies only against the set of its own channel, so a pre-release key can never make a stable release,
-/// and a build without pre-release keys never accepts a beta or experimental release.
+/// and a build without pre-release keys never accepts a Dev release.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Trust<'a> {
     pub stable: Option<KeySet<'a>>,
@@ -108,7 +108,7 @@ fn signed(bytes: &[u8], signature: &[u8], key: &str, ml: Option<(&str, &[u8])>) 
 }
 
 /// The signed manifest for `version`, when its signature and every signed field check out. The channel must agree
-/// with the version's suffix, and with GitHub's pre-release flag when `prerelease` gives it, so a signed beta can't be
+/// with the version's suffix, and with GitHub's pre-release flag when `prerelease` gives it, so a signed dev can't be
 /// relabelled stable.
 fn authenticate(bytes: &[u8], signature: &[u8], key: &str, ml: Option<(&str, &[u8])>, version: &str, prerelease: Option<bool>) -> Option<(Manifest, Channel)> {
     signed(bytes, signature, key, ml)?;
@@ -265,11 +265,10 @@ fn stale_update_folders_are_removed_safely() {
 fn each_channel_has_its_own_key_set() {
     let trust = Trust { stable: Trust::pins(Some("s"), Some("sm")), prerelease: Trust::pins(Some("p"), Some("pm")) };
     assert_eq!(trust.for_channel(Channel::Stable).map(|k| (k.ed, k.ml)), Some(("s", Some("sm"))));
-    assert_eq!(trust.for_channel(Channel::Beta).map(|k| (k.ed, k.ml)), Some(("p", Some("pm"))));
-    assert_eq!(trust.for_channel(Channel::Experimental).map(|k| k.ed), Some("p"));
-    // Without pre-release keys, beta and experimental releases have no key set at all.
+    assert_eq!(trust.for_channel(Channel::Dev).map(|k| (k.ed, k.ml)), Some(("p", Some("pm"))));
+    // Without pre-release keys, Dev releases have no key set at all.
     let stable_only = Trust { stable: Trust::pins(Some("s"), None), prerelease: Trust::pins(None, Some("pm")) };
-    assert!(stable_only.any() && stable_only.for_channel(Channel::Beta).is_none() && stable_only.for_channel(Channel::Experimental).is_none());
+    assert!(stable_only.any() && stable_only.for_channel(Channel::Dev).is_none());
     assert!(Trust::pins(Some(""), Some("m")).is_none(), "an ML-DSA pin alone trusts nothing");
     assert_eq!(Trust::pins(Some("e"), Some("")).map(|k| k.ml), Some(None), "an empty ML-DSA pin means Ed25519 only");
     assert!(!Trust::default().any());
@@ -307,7 +306,7 @@ fn signed_metadata_and_file_integrity() {
     };
     assert_eq!(tamper(&|_| {}), Some(1), "the untouched manifest is accepted");
     assert_eq!(tamper(&|m| m["channel"] = "development".into()), None, "channel");
-    assert_eq!(tamper(&|m| m["channel"] = "beta".into()), None, "a stable version relabelled beta");
+    assert_eq!(tamper(&|m| m["channel"] = "dev".into()), None, "a stable version relabelled dev");
     assert_eq!(tamper(&|m| m["dataSchema"] = 0.into()), None, "data schema");
     assert_eq!(tamper(&|m| m["product"] = "other".into()), None, "product");
     assert_eq!(tamper(&|m| m["schema"] = 2.into()), None, "schema");
@@ -325,14 +324,14 @@ fn signed_metadata_and_file_integrity() {
         let signature = STANDARD.encode(signing.sign(&[b"remote-release-manifest-v1\n".as_slice(), &bytes].concat()).to_bytes());
         authenticate(&bytes, signature.as_bytes(), &key, None, version, prerelease).map(|(m, c)| (c, m.data_schema))
     };
-    assert_eq!(release("beta", "1.3.0-beta.2", Some(true)), Some((Channel::Beta, 3)));
-    assert_eq!(release("experimental", "1.3.0-experimental.9", Some(true)), Some((Channel::Experimental, 3)));
-    assert_eq!(release("stable", "1.3.0-beta.2", Some(true)), None, "a signed beta relabelled stable");
+    assert_eq!(release("dev", "1.3.0-dev.2", Some(true)), Some((Channel::Dev, 3)));
+    assert_eq!(release("experimental", "1.3.0-experimental.9", Some(true)), None);
+    assert_eq!(release("stable", "1.3.0-dev.2", Some(true)), None, "a signed dev relabelled stable");
     assert_eq!(release("stable", "1.3.0-experimental.1", None), None);
-    assert_eq!(release("beta", "1.3.0-experimental.1", Some(true)), None);
-    assert_eq!(release("beta", "1.3.0-beta.2", Some(false)), None, "beta published as a full release");
+    assert_eq!(release("dev", "1.3.0-experimental.1", Some(true)), None);
+    assert_eq!(release("dev", "1.3.0-dev.2", Some(false)), None, "dev published as a full release");
     assert_eq!(release("stable", "1.3.0", Some(true)), None, "stable published as a pre-release");
-    assert_eq!(release("beta", "1.3.0-rc.1", Some(true)), None, "a suffix of no channel");
+    assert_eq!(release("dev", "1.3.0-rc.1", Some(true)), None, "a suffix of no channel");
     let file = File {name:"setup".into(),size:2,sha256:format!("{:x}",Sha256::digest(b"ok"))};
     assert!(check(&file,b"ok") && !check(&file,b"no"));
 }

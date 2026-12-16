@@ -4,10 +4,10 @@
 // What runs for real:
 // - .github/release-manifest.mjs, the release CLI, in throwaway git repositories whose versions are bumped (0.1.1,
 //   and 0.2.0 with bridge protocol 2), and once on this checkout as is. It signs with disposable Ed25519 and ML-DSA-65 keys
-//   made here, one pair per key set: stable releases with the stable set, beta and experimental with the pre-release set.
+//   made here, one pair per key set: stable releases with the stable set, Dev releases with the pre-release set.
 //   It also has to refuse a signing key that doesn't match the public key of its channel's set and versions that disagree.
-//   Both verifiers must refuse a stable manifest signed by the pre-release keys and a beta manifest signed by the stable
-//   keys, and a client without pre-release keys must refuse every beta.
+//   Both verifiers must refuse a stable manifest signed by the pre-release keys and a dev manifest signed by the stable
+//   keys, and a client without pre-release keys must refuse every dev.
 // - apps/desktop/src/updates.rs, unchanged, built by ./harness without Tauri: updates::verify, Installer::download
 //   and updates::clean_stale, over a fake GitHub (./fake-reqwest) that serves the fixture bytes.
 // - apps/dashboard/server/update.ts verifyCandidate on the same releases, to compare the two verifiers.
@@ -52,7 +52,7 @@ const trusted = keypair();
 const attacker = keypair();
 const ml = keypair("ml-dsa-65");
 const otherML = keypair("ml-dsa-65");
-// The pre-release key set, for beta and experimental releases.
+// The pre-release key set, for Dev releases.
 const pre = keypair();
 const preML = keypair("ml-dsa-65");
 const mlName = "remote-release.json.mldsa65.sig";
@@ -61,7 +61,7 @@ const pinsEnv = {
   REMOTE_RELEASE_PUBLIC_KEY: trusted.pub, REMOTE_RELEASE_MLDSA65_PUBLIC_KEY: ml.pub,
   REMOTE_PRERELEASE_PUBLIC_KEY: pre.pub, REMOTE_PRERELEASE_MLDSA65_PUBLIC_KEY: preML.pub,
 };
-// The sign job in `release` (main) holds the stable keys; in `release-prerelease` (dev, experimental) the pre-release keys,
+// The sign job in `release` (main) holds the stable keys; in `release-prerelease` (dev) the pre-release keys,
 // under the same secret names.
 const signingEnv = { ...pinsEnv, REMOTE_RELEASE_SIGNING_KEY: trusted.pem, REMOTE_RELEASE_MLDSA65_SIGNING_KEY: ml.pem };
 const preSigningEnv = { ...pinsEnv, REMOTE_RELEASE_SIGNING_KEY: pre.pem, REMOTE_RELEASE_MLDSA65_SIGNING_KEY: preML.pem };
@@ -138,28 +138,28 @@ try {
   log(`cli: this checkout signed as ${hereManifest.version} commit ${hereManifest.commit.slice(0, 8)} engine ${hereManifest.engineCommit.slice(0, 8)} protocol ${hereManifest.protocol}`);
 
   // A feature branch build: development channel, never signed.
-  const outDev = built("feature", "0.1.1");
-  r = cli(v011, outDev, { GITHUB_REF: "refs/heads/feature/x", ...signingEnv });
+  const outDevelopment = built("feature", "0.1.1");
+  r = cli(v011, outDevelopment, { GITHUB_REF: "refs/heads/feature/x", ...signingEnv });
   assert.equal(r.status, 0, r.out);
-  assert.equal(JSON.parse(read(outDev, "remote-release.json")).channel, "development");
-  assert.throws(() => read(outDev, "remote-release.json.sig"), "a development build is left unsigned even with the key present");
+  assert.equal(JSON.parse(read(outDevelopment, "remote-release.json")).channel, "development");
+  assert.throws(() => read(outDevelopment, "remote-release.json.sig"), "a development build is left unsigned even with the key present");
 
-  // A dev branch build is beta: version 0.1.1-beta.N, signed with the pre-release set, and its channel and suffix agree.
-  const outBeta = built("beta", "0.1.1-beta.4");
-  r = cli(v011, built("beta-stablekeys", "0.1.1-beta.4"), { GITHUB_REF: "refs/heads/dev", REMOTE_PRERELEASE: "4", ...signingEnv });
-  assert.equal(r.status, 1, "the stable keys never sign a beta");
+  // The dev branch produces Dev builds with version 0.1.1-dev.N, signed with the pre-release set, and its channel and suffix agree.
+  const outDev = built("dev", "0.1.1-dev.4");
+  r = cli(v011, built("dev-stablekeys", "0.1.1-dev.4"), { GITHUB_REF: "refs/heads/dev", REMOTE_PRERELEASE: "4", ...signingEnv });
+  assert.equal(r.status, 1, "the stable keys never sign a dev");
   assert.match(r.out, /does not match the public key/);
   r = cli(v011, built("stable-prekeys", "0.1.1"), { GITHUB_REF: "refs/heads/main", ...preSigningEnv });
   assert.equal(r.status, 1, "the pre-release keys never sign a stable release");
   assert.match(r.out, /does not match the public key/);
-  r = cli(v011, outBeta, { GITHUB_REF: "refs/heads/dev", REMOTE_PRERELEASE: "4", ...preSigningEnv });
+  r = cli(v011, outDev, { GITHUB_REF: "refs/heads/dev", REMOTE_PRERELEASE: "4", ...preSigningEnv });
   assert.equal(r.status, 0, r.out);
-  const betaManifest = JSON.parse(read(outBeta, "remote-release.json"));
-  assert.deepEqual([betaManifest.channel, betaManifest.version], ["beta", "0.1.1-beta.4"]);
-  assert.ok(Number.isSafeInteger(betaManifest.dataSchema) && betaManifest.dataSchema >= 1, "the manifest records the data schema");
-  assert.ok(read(outBeta, "remote-release.json.sig"));
-  // Without its pre-release number a beta build is refused rather than stamped as stable.
-  r = cli(v011, built("beta-nonumber", "0.1.1"), { GITHUB_REF: "refs/heads/dev", ...preSigningEnv });
+  const devManifest = JSON.parse(read(outDev, "remote-release.json"));
+  assert.deepEqual([devManifest.channel, devManifest.version], ["dev", "0.1.1-dev.4"]);
+  assert.ok(Number.isSafeInteger(devManifest.dataSchema) && devManifest.dataSchema >= 1, "the manifest records the data schema");
+  assert.ok(read(outDev, "remote-release.json.sig"));
+  // Without its pre-release number a dev build is refused rather than stamped as stable.
+  r = cli(v011, built("dev-nonumber", "0.1.1"), { GITHUB_REF: "refs/heads/dev", ...preSigningEnv });
   assert.equal(r.status, 1);
   assert.match(r.out, /needs a pre-release number/);
 
@@ -181,7 +181,7 @@ try {
   r = cli(releaseRepo("0.1.1", { cargoVersion: "0.1.0" }), built("disagree", "0.1.1"), { GITHUB_REF: "refs/heads/main", ...signingEnv });
   assert.equal(r.status, 1);
   assert.match(r.out, /Versions disagree/);
-  log("cli: refuses a signing key that isn't the bundled public key of its channel's set, and versions that disagree; feature-branch builds stay unsigned; beta builds carry their number");
+  log("cli: refuses a signing key that isn't the bundled public key of its channel's set, and versions that disagree; feature-branch builds stay unsigned; dev builds carry their number");
 
   const outPin = built("pin", "0.1.1", { marker: `${"f".repeat(40)}\n` });
   assert.notEqual(signed(v011, outPin).status, 0);
@@ -224,8 +224,8 @@ try {
   release("upgrade 0.1.0 -> 0.1.1", out011, "0.1.1", { verify: "ok", protocol: 1, dashboard: "ok", ...okDownload(out011, "0.1.1") });
   release("upgrade 0.1.0 -> 0.2.0 (protocol 2)", out020, "0.2.0", { verify: "ok", protocol: 2, dashboard: "ok", ...okDownload(out020, "0.2.0") });
   release(`this checkout ${hereManifest.version}`, outHere, hereManifest.version, { verify: "ok", protocol: hereManifest.protocol, dashboard: "ok", ...okDownload(outHere, hereManifest.version) });
-  release("dev build, unsigned", outDev, "0.1.1", { verify: "Invalid release asset.", dashboard: "reject" });
-  release("dev build, signed anyway", outDev, "0.1.1", { verify: UNTRUSTED, dashboard: "reject" }, (a) => {
+  release("development build, unsigned", outDevelopment, "0.1.1", { verify: "Invalid release asset.", dashboard: "reject" });
+  release("development build, signed anyway", outDevelopment, "0.1.1", { verify: UNTRUSTED, dashboard: "reject" }, (a) => {
     for (const name of ["remote-release.json.sig", mlName]) a.assets.push({ name, url: "https://api.github.com/repos/" + REPO + "/releases/assets/" + nextId++ });
     resign(a, a.byName("remote-release.json").data);
   });
@@ -271,14 +271,14 @@ try {
   });
   release("manifest commit in upper case", out011, "0.1.1", { verify: UNTRUSTED, dashboard: "reject" }, (a) => { const m = manifestOf(a); m.commit = m.commit.toUpperCase(); resign(a, json(m)); });
   // Key sets (review M-1): each channel verifies only against its own set.
-  release("beta signed by the pre-release set", outBeta, "0.1.1-beta.4", { verify: "ok", protocol: 1, dashboard: "ok", ...okDownload(outBeta, "0.1.1-beta.4") });
+  release("dev signed by the pre-release set", outDev, "0.1.1-dev.4", { verify: "ok", protocol: 1, dashboard: "ok", ...okDownload(outDev, "0.1.1-dev.4") });
   release("stable signed by the pre-release set", out011, "0.1.1", untrusted, (a) => resign(a, a.byName("remote-release.json").data, pre, preML));
   release("stable, pre-release Ed25519 only", out011, "0.1.1", untrusted, (a) => resign(a, a.byName("remote-release.json").data, pre, ml));
   release("stable, pre-release ML-DSA only", out011, "0.1.1", untrusted, (a) => resign(a, a.byName("remote-release.json").data, trusted, preML));
-  release("beta signed by the stable set", outBeta, "0.1.1-beta.4", untrusted, (a) => resign(a, a.byName("remote-release.json").data, trusted, ml));
-  release("beta, stable ML-DSA only", outBeta, "0.1.1-beta.4", untrusted, (a) => resign(a, a.byName("remote-release.json").data, pre, ml));
-  release("beta relabelled stable, pre-release set", outBeta, "0.1.1-beta.4", untrusted, (a) => { const m = manifestOf(a); m.channel = "stable"; resign(a, json(m), pre, preML); });
-  release("beta, client without pre-release keys", outBeta, "0.1.1-beta.4", { noPrerelease: true, verify: "No trusted key for this channel.", dashboard: "reject" });
+  release("dev signed by the stable set", outDev, "0.1.1-dev.4", untrusted, (a) => resign(a, a.byName("remote-release.json").data, trusted, ml));
+  release("dev, stable ML-DSA only", outDev, "0.1.1-dev.4", untrusted, (a) => resign(a, a.byName("remote-release.json").data, pre, ml));
+  release("dev relabelled stable, pre-release set", outDev, "0.1.1-dev.4", untrusted, (a) => { const m = manifestOf(a); m.channel = "stable"; resign(a, json(m), pre, preML); });
+  release("dev, client without pre-release keys", outDev, "0.1.1-dev.4", { noPrerelease: true, verify: "No trusted key for this channel.", dashboard: "reject" });
   release("tag with a leading zero", out011, "0.1.1", { verify: "Invalid release version.", dashboard: "reject" }, (a) => { a.rel.tag_name = "v00.1.1"; a.rel.html_url = `https://github.com/${REPO}/releases/tag/v00.1.1`; });
 
   // ---------- the dashboard's verifier on the same releases ----------
@@ -294,7 +294,7 @@ try {
       if (asset.size > max || data.length > max) throw new Error(`${asset.name} is larger than expected.`);
       return data;
     };
-    const [candidate] = installableCandidates("0.0.0", [c.release], "experimental");
+    const [candidate] = installableCandidates("0.0.0", [c.release], "dev");
     const trust = releaseTrust({
       stable: { ed: [trusted.pub], ml: c.legacy ? undefined : ml.pub },
       prerelease: { ed: c.noPrerelease ? [] : [pre.pub], ml: c.legacy || c.noPrerelease ? undefined : preML.pub },

@@ -1,10 +1,10 @@
 // Builds the Remote dashboard into dist/.
 //   node build.mjs          production build
 //   node build.mjs --serve  rebuild on change and serve the app and its auth API on http://localhost:5173
-//   --channel-stamp <stable|beta|experimental|development> [--prerelease <N>]
+//   --channel-stamp <stable|dev|development> [--prerelease <N>]
 //                           what the build is made as, written to dist/build-info.json with its version (1.2.3, or
-//                           1.2.3-beta.N). Also REMOTE_CHANNEL_STAMP and REMOTE_PRERELEASE. Without either, a checkout
-//                           of a release tag (v1.2.3, v1.2.3-beta.N, v1.2.3-experimental.N) is stamped as that release,
+//                           1.2.3-dev.N). Also REMOTE_CHANNEL_STAMP and REMOTE_PRERELEASE. Without either, a checkout
+//                           of a release tag (v1.2.3 or v1.2.3-dev.N) is stamped as that release,
 //                           and anything else is a development build, which is never offered updates.
 import * as esbuild from "esbuild";
 import { execFileSync, spawn } from "node:child_process";
@@ -86,7 +86,7 @@ const brand = "Remote";
 
 async function writeHtml(jsName, cssName, preload = []) {
   const html = `<!doctype html>
-<html lang="en" data-mode="dark" data-theme="kumo">
+<html lang="en" data-mode="dark" data-theme="kumo" data-build-channel="${stamp.channel}">
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">

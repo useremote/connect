@@ -1,10 +1,9 @@
 // Update check: compares this dashboard's version with the installable releases on GitHub. Owner only (app.ts).
 //   GET  /api/update          the installable releases newer than this version, newest first (empty when up to date)
 //   POST /api/update/check    the same, asking GitHub again now (at most once every 15 seconds)
-//   PUT  /api/update/channel  { channel: "stable" | "beta" | "experimental" }: the release channel to follow. Moving
+//   PUT  /api/update/channel  { channel: "stable" | "dev" }: the release channel to follow. Moving
 //                             to a less stable channel needs a recent sign-in (requireStepUp); a more stable one doesn't.
-// The channel is kept in auth.json. Stable takes stable releases, beta also takes beta ones and experimental takes all
-// three (packages/shared/releases.ts). Only newer versions are listed: choosing a more stable channel never offers an
+// The channel is kept in auth.json. Stable follows stable releases. Dev follows both release channels (packages/shared/releases.ts). Only newer versions are listed: choosing a more stable channel never offers an
 // older release, so the dashboard stays on its version until that channel has a newer one. A development build (not
 // made from a release branch or tag) is never offered updates.
 // The dashboard runs from its own deployment and cannot replace itself, so there is no install route.
@@ -14,9 +13,8 @@
 //
 // A release is listed only when it carries a signed manifest (packages/shared/releases.ts). With a
 // trusted key, only releases whose signature, version, channel and file sizes and checksums all agree
-// are listed. Untrusted releases are excluded. Stable releases verify only against the stable key set and beta and
-// experimental ones only against the pre-release set (config.ts releasePins), so a pre-release key can't make a stable
-// release. Without pre-release keys, beta and experimental releases are never listed.
+// are listed. Untrusted releases are excluded. Stable releases verify only against the stable key set and Dev releases only against the pre-release set (config.ts releasePins), so a pre-release key can't make a stable
+// release. Without pre-release keys, Dev releases are never listed.
 import { config, releasePins } from "./config.ts";
 import { HttpError, cookies, jsonBody, send, type Routes } from "./http.ts";
 import { load, requireStepUp, update } from "./store.ts";
@@ -191,7 +189,7 @@ export const updateRoutes: Routes = {
 
   "PUT /api/update/channel": async (req, res) => {
     const { channel } = await jsonBody<{ channel: Channel }>(req);
-    if (!isChannel(channel)) throw new HttpError(400, "Choose stable, beta or experimental.");
+    if (!isChannel(channel)) throw new HttpError(400, "Choose Stable or Dev.");
     update((data) => {
       // Following a less stable channel widens what this dashboard offers, so it needs a recent sign-in, like the
       // other widening actions. Moving to a more stable channel is always free (review I-1).
