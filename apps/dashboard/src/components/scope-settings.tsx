@@ -7,13 +7,12 @@ import { Slider } from "@cloudflare/kumo/components/slider";
 import { Switch } from "@cloudflare/kumo/components/switch";
 import { Tooltip } from "@cloudflare/kumo/components/tooltip";
 import { ArrowCounterClockwiseIcon } from "@phosphor-icons/react";
-import { differingKeys, isActive, sectionsOf, unavailableKeys, type Field } from "../lib/settings";
+import { differingKeys, isActive, sectionsOf, type Field } from "../lib/settings";
 import type { EncoderGpu, SettingValue } from "../lib/types";
 import { ConfirmDialog, NoMatches, SettingRow, SettingsSearchScope, SettingsSection } from "./common";
 
 /** Why the browser cannot use a control, or undefined when it can. */
 function unavailable(field: Field): string | undefined {
-  if (unavailableKeys.has(field.key)) return "Unavailable with the headless native host.";
   if (field.needs === "touch" && !(navigator.maxTouchPoints > 0)) return "This screen has no touch input.";
   if (field.needs === "tearing" && !(/chrome\/\d+/i.test(navigator.userAgent) && !/mobi|android|tablet/i.test(navigator.userAgent))) return "Only Chromium on a computer can do this.";
   if (field.needs === "microphone" && !navigator.mediaDevices?.getUserMedia) return "This browser cannot open a microphone.";
@@ -71,6 +70,12 @@ function Control({ field, value, disabled, onChange, gpus }: { field: Field; val
       <Slider size="sm" className="w-56" min={field.min} max={field.max} step={field.step} disabled={disabled} value={value as number}
         format={{ style: "unit", unit: "percent", maximumFractionDigits: 0 }} getAriaLabel={() => field.label}
         onValueChange={v => onChange(Array.isArray(v) ? v[0] : (v as number))} />
+    );
+  if (field.key === "mouse_sensitivity")
+    return (
+      <Slider size="sm" className="w-56" min={field.min} max={field.max} step={field.step} disabled={disabled} value={value as number}
+        format={{ style: "decimal", minimumFractionDigits: 1, maximumFractionDigits: 1 }} getAriaLabel={() => field.label}
+        onValueChange={v => onChange(Math.round((Array.isArray(v) ? v[0] : (v as number)) * 10) / 10)} />
     );
   if (field.key === "audio_source") {
     const source = String(value);
@@ -131,10 +136,7 @@ export function NoSettingsDialog({ open, onOpenChange }: { open: boolean; onOpen
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
       <Dialog size="sm" className="grid gap-6 p-8">
-        <div className="grid gap-1.5">
-          <Dialog.Title className="text-lg font-semibold">No settings found.</Dialog.Title>
-          <Dialog.Description className="text-base text-kumo-subtle">There is nothing to change here.</Dialog.Description>
-        </div>
+        <Dialog.Title className="text-lg font-semibold">No settings found.</Dialog.Title>
         <div className="flex justify-end">
           <Button variant="primary" onClick={() => onOpenChange(false)}>
             OK
@@ -153,10 +155,9 @@ export function ScopeSettings({ fields, values, onChange, query, columns = 2, de
   const [resetting, setResetting] = useState<{ title: string; entries: Record<string, SettingValue> }>();
   const [popup, setPopup] = useState(fields.length === 0);
   useEffect(() => setPopup(fields.length === 0), [fields.length]);
-  const sections = sectionsOf(fields.filter(field => !unavailableKeys.has(field.key)));
-  const unavailableFields = fields.filter(field => unavailableKeys.has(field.key));
+  const sections = sectionsOf(fields);
   const q = query.trim().toLowerCase();
-  const anyMatch = !q || unavailableFields.some(f => f.label.toLowerCase().includes(q)) || sections.some((s) => s.title.toLowerCase().includes(q) || s.fields.some((f) => `${f.label} ${f.help ?? ""}`.toLowerCase().includes(q)));
+  const anyMatch = !q || sections.some((s) => s.title.toLowerCase().includes(q) || s.fields.some((f) => `${f.label} ${f.help ?? ""}`.toLowerCase().includes(q)));
 
   if (fields.length === 0)
     return (
@@ -204,20 +205,10 @@ export function ScopeSettings({ fields, values, onChange, query, columns = 2, de
         open={!!resetting}
         onOpenChange={o => !o && setResetting(undefined)}
         title={`Reset ${resetting?.title ?? ""} settings?`}
-        description={`${Object.keys(resetting?.entries ?? {}).length} setting${Object.keys(resetting?.entries ?? {}).length === 1 ? "" : "s"} in this section go back to their defaults.`}
         confirm="Reset"
         tone="primary"
         onConfirm={() => resetting && onResetMany?.(resetting.entries)}
       />
-      {unavailableFields.length > 0 && (
-        <details open={!!q} className="text-base text-kumo-subtle">
-          <summary className="cursor-pointer py-2 text-kumo-default">Unavailable on this host</summary>
-          <p className="mb-2">These Moonlight Web settings need services outside the native stream.</p>
-          <ul className="grid gap-1 sm:grid-cols-2">
-            {unavailableFields.filter(f => !q || f.label.toLowerCase().includes(q)).map(f => <li key={f.key}>{f.label}</li>)}
-          </ul>
-        </details>
-      )}
     </SettingsSearchScope>
   );
 }

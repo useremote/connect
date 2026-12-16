@@ -6,6 +6,7 @@ import { transferFrame, transferMessage } from "./transfer";
 import { StreamMeter, type TelemetrySample } from "./stream-telemetry";
 import { Adapter, autoBitrateKbps, type AdaptOverrides, type Pressure } from "./stream-adapt";
 import { readEngineStats, streamBitratePreset, STREAM_RESTART_CLOSE, type EngineStats } from "@remote/engine-client";
+import { RelativeMotion } from "./relative-motion";
 import { nativeTouchOn, NativeTouches, onPicture } from "./native-touch";
 
 export type ViewerPhase = "Connecting" | "Approval" | "Connected" | "Adapting" | "Reconnecting" | "Disconnected";
@@ -192,6 +193,14 @@ export function selectDisplay(id: string, display: string) {
   p.send("display " + display);
 }
 
+/** Turns the host's virtual display on at a mode it offers, or off. The dashboard and the host check it again. */
+export function setVirtualDisplay(id: string, mode: string | null) {
+  const p = players.get(id);
+  const offer = deviceById(id)?.health?.virtualDisplay;
+  if (!p?.permissions.displays || !offer || offer.state === "unavailable" || (mode !== null && !offer.modes.includes(mode))) return;
+  p.send(mode === null ? "virtual off" : "virtual on " + mode);
+}
+
 /** Apply this device's playback, scaling and enhancement settings to its open stream. */
 export function applyViewerSettings(id: string) {
   players.get(id)?.apply();
@@ -227,6 +236,12 @@ function input(id: string, player: Player) {
   const buttons = new Set<number>();
   const shortcuts = new Set<string>();
   const key = (e: KeyboardEvent) => {
+    // Ctrl+Shift+Alt+X leaves full screen. The page handles it; the computer never gets the X.
+    if (e.type === "keydown" && e.code === "KeyX" && e.ctrlKey && e.shiftKey && e.altKey && document.fullscreenElement) {
+      shortcuts.add(e.code);
+      e.preventDefault();
+      return;
+    }
     if (shortcuts.has(e.code)) {
       e.preventDefault();
       if (e.type === "keyup") shortcuts.delete(e.code);
@@ -252,7 +267,10 @@ function input(id: string, player: Player) {
   const fingers = new NativeTouches(send);
   const native = (e: PointerEvent) => e.pointerType === "touch" && (fingers.owns(e.pointerId) || nativeTouchOn(prefs().touch_input, player.nativeTouch));
   const target = (e: PointerEvent) => pointerTarget(e.clientX, e.clientY, canvas.getBoundingClientRect(), canvas.width, canvas.height, prefs().stream_scale === "fill");
+  const motion = new RelativeMotion();
+  document.addEventListener("pointerlockchange", motion.reset);
   canvas.onblur = () => {
+    motion.reset();
     fingers.cancelAll(allowed());
     if (allowed()) {
       for (const vk of held) send("up " + vk);
@@ -269,11 +287,13 @@ function input(id: string, player: Player) {
     const s = prefs();
     const touch = e.pointerType === "touch";
     if (document.pointerLockElement || (touch && !s.touch_screen)) {
-      const scale = touch ? s.touch_sensitivity : s.mouse_sensitivity;
+      const scale = touch ? s.touch_sensitivity : Math.min(3, Math.max(0.1, s.mouse_sensitivity));
       const dx = touch ? e.clientX - x : e.movementX;
       const dy = touch ? e.clientY - y : e.movementY;
-      send("relative " + Math.round(dx * scale) + " " + Math.round(dy * scale));
+      const [mx, my] = motion.move(dx, dy, scale);
+      if (mx || my) send("relative " + mx + " " + my);
     } else {
+      motion.reset();
       const [px, py] = pointerTarget(e.clientX, e.clientY, canvas.getBoundingClientRect(), canvas.width, canvas.height, s.stream_scale === "fill");
       send("move " + px + " " + py);
     }
@@ -293,6 +313,7 @@ function input(id: string, player: Player) {
       const inside = onPicture(e.clientX, e.clientY, canvas.getBoundingClientRect(), canvas.width, canvas.height, cover);
       return fingers.down(e.pointerId, ...target(e), e.pressure, inside);
     }
+    if (e.pointerType === "touch") motion.reset();
     x = e.clientX;
     y = e.clientY;
     move(e);
@@ -322,6 +343,7 @@ function input(id: string, player: Player) {
     shortcuts.clear();
     held.clear();
     buttons.clear();
+    document.removeEventListener("pointerlockchange", motion.reset);
     fingers.cancelAll(false);
     if (document.pointerLockElement === canvas) document.exitPointerLock?.();
   };
@@ -465,6 +487,7 @@ export async function connectStream(id: string, requestedAccess: Access = "view"
       if (closed) return;
       closed = true;
       clearInterval(interval);
+      releaseInput?.();
       resize.disconnect();
       if (started && !keep) publish(id, { phase: "Disconnected", endedReason: retry ? undefined : reason, message: retry ? undefined : reason });
       clearTimeout(timeout);
@@ -633,7 +656,7 @@ export async function connectStream(id: string, requestedAccess: Access = "view"
     function setPermissions(next: StreamPermissions) {
       const had = player.permissions;
       player.permissions = next;
-      if (had.input && !next.input) releaseInput?.();
+      if (had.input && !next.input) { releaseInput?.(); releaseInput = undefined; }
       if (next.input && player.access !== "view" && !releaseInput) releaseInput = input(id, player);
       if (next.audio) startAudio();
       report();
@@ -655,7 +678,7 @@ export async function connectStream(id: string, requestedAccess: Access = "view"
         drop();
         return;
       }
-      finish(closeReason(event.code, pending), retry, event.code);
+      finish(event.reason === "Settings are open on this computer" ? event.reason : closeReason(event.code, pending), retry, event.code);
     };
     // An error is always followed by close, which carries the reason.
     socket.onerror = () => {};

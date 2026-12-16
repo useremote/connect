@@ -48,13 +48,10 @@ try {
     assert.equal(await add.locator("input:not([readonly])").count(), 1, "the pairing code is the only field");
     await add.getByLabel("Pairing code", { exact: false }).fill("abcde fghjk");
     assert.equal(await add.getByLabel("Pairing code", { exact: false }).inputValue(), "ABCDE FGHJK");
-    for (const gone of ["Dashboard address", "Host key"]) assert.equal(await add.getByText(gone).count(), 0, gone);
+    // The code is all pairing needs: no address, setup string or key to copy to the computer.
+    for (const gone of ["Dashboard address", "Host key", "Dashboard setup", "Copy setup", "Download setup", "remote-setup:"])
+      assert.equal(await add.getByText(gone).count() + await add.getByRole("button", { name: gone }).count(), 0, gone);
     await shot("add-device-" + width);
-    const download = page.waitForEvent("download");
-    await button("Download setup").click();
-    const file = await download;
-    assert.equal(file.suggestedFilename(), "dashboard.remote-setup");
-    assert.equal((await import("node:fs")).readFileSync(await file.path(), "utf8"), "remote-setup:" + origin);
     await add.getByRole("button", { name: "Continue" }).click();
     await add.getByRole("alert").getByText("Invalid or expired pairing code.").waitFor();
     await page.keyboard.press("Escape");
@@ -86,6 +83,45 @@ try {
   await page.getByText("Device paired").first().waitFor();
   assert.ok(load().devices.some(d => d.name === "Support laptop"));
   enrolling.terminate();
+  // Pair on device: the computer opens /devices/pair?request=<id>. The page shows the same code as the computer, where
+  // it connected from, and Confirm or Deny. Confirm sends the credential over the computer's own connection.
+  const requestPage = async name => {
+    const socket = new WebSocket(origin.replace("http:", "ws:") + "/api/enroll");
+    await once(socket, "open");
+    const reply = once(socket, "message");
+    socket.send(JSON.stringify({ op: "enroll", name, type: "desktop" }));
+    const { code, request } = JSON.parse((await reply)[0].toString());
+    await page.goto(origin + "/devices/pair?request=" + encodeURIComponent(request));
+    await page.getByTestId("pairing-request-code").getByText(code).waitFor();
+    await page.getByTestId("pairing-ip").getByText("127.0.0.1").waitFor();
+    await page.getByText(name, { exact: true }).waitFor();
+    return { socket, request };
+  };
+  for (const width of [1280, 390]) {
+    await page.setViewportSize({ width, height: 800 });
+    const { socket } = await requestPage("Denied laptop");
+    await shot("pair-request-" + width);
+    const closed = once(socket, "close");
+    await button("Deny").click();
+    assert.equal((await closed)[0], 4403);
+    await page.getByText("Pairing denied").first().waitFor();
+    assert.ok(!load().devices.some(d => d.name === "Denied laptop"));
+  }
+  await page.setViewportSize({ width: 1280, height: 800 });
+  const confirming = await requestPage("Studio desktop");
+  update(d => { for (const s of Object.values(d.sessions)) delete s.verifiedAt; });
+  const requestEnrolled = once(confirming.socket, "message");
+  await button("Confirm").click();
+  const stepUp = page.getByRole("dialog", { name: "Confirm it's you" });
+  await stepUp.getByLabel("Password", { exact: false }).fill(password);
+  await stepUp.getByRole("button", { name: "Confirm" }).click();
+  assert.equal(JSON.parse((await requestEnrolled)[0].toString()).op, "enrolled");
+  await page.getByText("Device paired").first().waitFor();
+  assert.ok(load().devices.some(d => d.name === "Studio desktop"));
+  // Used up: opening the same link again says so.
+  await page.goto(origin + "/devices/pair?request=" + encodeURIComponent(confirming.request));
+  await page.getByText("This pairing request isn't available").waitFor();
+  confirming.socket.terminate();
   await page.setViewportSize({ width: 1280, height: 720 });
   await page.goto(origin + "/devices/" + "a".repeat(32));
   await button("Edit Test desktop").click();
@@ -110,7 +146,6 @@ try {
   await button("Invite user").click();
   const dialog = page.getByRole("dialog");
   await dialog.waitFor();
-  assert.equal(await dialog.getByPlaceholder("name@example.com").count(), 1, "email in the first step");
   assert.ok(await button("Create invite").isDisabled());
   const accessSelect = dialog.getByRole("combobox", { name: "Access", exact: false }).first();
   const labels = await dialog.locator("label, [id$='-label']").allInnerTexts();
@@ -118,18 +153,40 @@ try {
   assert.match(await accessSelect.innerText(), /Choose access/);
   const duration = dialog.getByLabel("Access duration");
   assert.equal(await duration.getAttribute("inputmode"), "numeric");
-  await dialog.getByText("Leave empty for no expiration.", { exact: false }).waitFor();
   await shot("invite-empty");
   await accessSelect.click();
   await page.getByRole("option", { name: "User Access", exact: true }).waitFor();
   assert.deepEqual(await page.getByRole("option").allInnerTexts(), ["Full Access", "User Access", "View Only"]);
   await shot("invite-access-open");
   await page.getByRole("option", { name: "User Access", exact: true }).click();
-  assert.ok(await button("Create invite").isDisabled());
-  await dialog.getByPlaceholder("name@example.com").fill("friend@example.test");
+  // Email, PIN and devices are optional: access is enough.
   assert.ok(await button("Create invite").isEnabled());
+  const devicesButton = dialog.getByRole("button", { name: /^Devices/ });
+  assert.match(await devicesButton.innerText(), /All devices/);
+  await devicesButton.click();
+  const deviceItems = page.getByRole("menuitemcheckbox");
+  await deviceItems.first().waitFor();
+  assert.deepEqual((await deviceItems.allInnerTexts()).sort(), ["Studio desktop", "Support laptop", "Test desktop"]);
+  await page.getByRole("menuitemcheckbox", { name: "Test desktop" }).click();
+  await page.getByRole("menuitemcheckbox", { name: "Studio desktop" }).click();
+  await shot("invite-devices-open");
+  await page.keyboard.press("Escape");
+  assert.match(await devicesButton.innerText(), /2 devices/);
+  // The latest poll loses a selection. Preserve it and block creation until the owner reselects or it returns.
+  const removed = update(d => d.devices.splice(d.devices.findIndex(x => x.name === "Test desktop"), 1)[0]);
+  await dialog.getByText(/A selected device is no longer available/).waitFor({ timeout: 15000 });
+  assert.ok(await button("Create invite").isDisabled());
+  update(d => d.devices.unshift(removed));
+  await dialog.getByText(/A selected device is no longer available/).waitFor({ state: "hidden", timeout: 15000 });
+  assert.match(await devicesButton.innerText(), /2 devices/);
+  const pinField = dialog.getByLabel("PIN", { exact: true });
+  await pinField.fill("ab12c");
+  await dialog.getByText("6 letters or digits.", { exact: true }).waitFor();
+  assert.ok(await button("Create invite").isDisabled());
+  await pinField.fill("ab12cd");
+  assert.equal(await pinField.inputValue(), "AB12CD");
   await duration.fill("0");
-  await dialog.getByText("Enter a whole number of hours from 1 to 8760.", { exact: true }).waitFor();
+  await dialog.getByText("1 to 8760 hours.", { exact: true }).waitFor();
   assert.ok(await button("Create invite").isDisabled());
   await shot("invite-duration-error");
   await duration.fill("2");
@@ -138,19 +195,48 @@ try {
   await shot("invite-mobile");
   await button("Create invite").tap();
   await page.getByText("Invite link ready", { exact: true }).waitFor();
-  assert.equal(await dialog.getByPlaceholder("name@example.com").count(), 0, "email stays hidden until requested");
   await dialog.getByText("7 days", { exact: false }).waitFor();
   await shot("invite-mobile-link-ready");
-  assert.equal(load().grants[0].access, "user");
+  const link = await dialog.getByLabel("Invite link").inputValue();
   assert.equal(invitationBody.access, "user");
   assert.equal(invitationBody.hours, 2);
-  assert.equal(invitationBody.email, "friend@example.test");
+  assert.equal(invitationBody.allDevices, false);
+  assert.equal(invitationBody.email, "");
+  assert.equal(invitationBody.pin, "AB12CD");
+  assert.deepEqual([...invitationBody.deviceIds].sort(), load().devices.filter(d => ["Test desktop", "Studio desktop"].includes(d.name)).map(d => d.id).sort());
   assert.equal("role" in invitationBody, false);
-  assert.ok(await button("Send email").isDisabled());
+  assert.equal(await button("Send email").count(), 0, "no email delivery");
   await page.keyboard.press("Escape");
   await dialog.waitFor({ state: "hidden" });
+  // The recipient has no account: they make one, with a password, and enter the PIN.
+  const guest = await browser.newContext({ reducedMotion: "reduce" });
+  const recipient = await guest.newPage();
+  recipient.setDefaultTimeout(4500);
+  await recipient.goto(link);
+  await recipient.getByLabel("PIN", { exact: true }).waitFor();
+  await recipient.getByLabel("Name", { exact: true }).fill("Invited Friend");
+  await recipient.getByLabel("Email", { exact: true }).fill("friend@example.test");
+  await recipient.getByLabel("Password", { exact: true }).fill("a long enough password");
+  await recipient.getByLabel("Confirm password", { exact: true }).fill("a long enough password");
+  await recipient.getByLabel("PIN", { exact: true }).fill("zzzzzz");
+  await recipient.getByRole("button", { name: "Create account" }).click();
+  await recipient.getByRole("alert").getByText("That PIN isn't right.").waitFor();
+  await recipient.getByLabel("PIN", { exact: true }).fill("ab12cd");
+  await recipient.getByRole("button", { name: "Create account" }).click();
+  await recipient.getByText("Waiting for the owner to approve.").waitFor();
+  await guest.close();
+  const claimed = load().grants.filter(g => g.email === "friend@example.test");
+  assert.equal(claimed.length, 2);
+  assert.ok(claimed.every(g => g.pendingApproval && !g.pin));
+  assert.equal(load().members.find(m => m.email === "friend@example.test").name, "Invited Friend");
   for (const width of [1280, 390]) {
     await page.setViewportSize({ width, height: 800 });
+    await page.getByText("Email not verified", { exact: true }).first().waitFor();
+    await button("Approve").first().click();
+    await page.getByText(/^Grant .*Invited Friend.*friend@example.test.*Email not verified/).waitFor();
+    await shot("approval-" + width);
+    await page.keyboard.press("Escape");
+    await page.getByText("Approve device access?").waitFor({ state: "hidden" });
     await button("Invite user").click();
     await dialog.waitFor();
     await shot("invite-start-" + width);
@@ -158,7 +244,7 @@ try {
     await page.getByRole("option", { name: "View Only", exact: true }).waitFor();
     await shot("invite-select-open-" + width);
     await page.getByRole("option", { name: "View Only", exact: true }).click();
-    await dialog.getByPlaceholder("name@example.com").fill("friend" + width + "@example.test");
+    await dialog.getByLabel("Email", { exact: true }).fill("friend" + width + "@example.test");
     await dialog.getByLabel("Access duration").fill("24");
     await shot("invite-filled-" + width);
     await button("Create invite").scrollIntoViewIfNeeded();
@@ -167,10 +253,29 @@ try {
     await page.getByText("Invite link ready", { exact: true }).waitFor();
     assert.ok(await button("Copy link").isVisible());
     await shot("invite-link-ready-" + width);
-    assert.ok(await button("Send email").isDisabled());
+    assert.equal(invitationBody.email, "friend" + width + "@example.test");
+    assert.deepEqual(invitationBody.deviceIds, []);
+    assert.equal(invitationBody.allDevices, true);
     await page.keyboard.press("Escape");
     await dialog.waitFor({ state: "hidden" });
   }
+  // The account menu has only Account settings and Sign out; the page holds the profile and sign-in methods.
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await button("Account menu").click();
+  await page.getByRole("menuitem").first().waitFor();
+  assert.deepEqual(await page.getByRole("menuitem").allInnerTexts(), ["Account settings", "Sign out"]);
+  await shot("account-menu");
+  await page.getByRole("menuitem", { name: "Account settings" }).click();
+  await page.getByRole("heading", { name: "Account settings", level: 1 }).waitFor();
+  await page.getByRole("heading", { name: "Profile" }).waitFor();
+  await page.getByRole("heading", { name: "Sign-in methods" }).waitFor();
+  await button("Edit").click();
+  const profile = page.getByRole("dialog", { name: "Edit profile" });
+  await profile.getByLabel("Name", { exact: false }).fill("Owner Renamed");
+  await profile.getByRole("button", { name: "Save" }).click();
+  await page.getByText("Profile saved").first().waitFor();
+  assert.equal(load().owner.name, "Owner Renamed");
+  await shot("account-settings");
   await page.goto(origin + "/settings", { waitUntil: "networkidle" });
   await page.getByLabel("Server name", { exact: true }).first().fill("Lab");
   await shot("global-mobile");
@@ -218,12 +323,6 @@ try {
     await page.getByText("Not available yet in Remote.", { exact: true }).waitFor();
     await shot("disabled-tooltip-" + width);
     await page.keyboard.press("Escape");
-    await page.goto(origin + "/settings/health");
-    const restart = page.getByRole("button", { name: "Restart", exact: true });
-    assert.ok(await restart.isDisabled());
-    await restart.locator("xpath=..").focus();
-    await page.getByText("Not available yet in Remote.", { exact: false }).waitFor();
-    await shot("disabled-restart-" + width);
   }
   // Device-wide settings belong to the owner, including when a member can use Full Access mode.
   await page.setViewportSize({ width: 1280, height: 800 });

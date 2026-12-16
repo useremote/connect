@@ -265,18 +265,23 @@ test("following a less stable update channel needs a fresh verification; a more 
   try {
     const channel = async (value: string) => api("/api/update/channel", "PUT", { channel: value });
     stale();
-    await expectReverify(await channel("beta"));
+    await expectReverify(await channel("dev"));
     assert.equal(load().updateChannel, "stable", "nothing changed");
-    await expectReverify(await channel("experimental"));
     fresh();
-    assert.equal((await channel("experimental")).status, 200);
-    assert.equal(load().updateChannel, "experimental");
+    assert.equal((await channel("dev")).status, 200);
+    assert.equal(load().updateChannel, "dev");
     stale();
-    assert.equal((await channel("beta")).status, 200, "a more stable channel is free");
-    assert.equal((await channel("stable")).status, 200);
+    assert.equal((await channel("stable")).status, 200, "a more stable channel is free");
     assert.equal((await channel("stable")).status, 200, "unchanged is not widening");
     assert.equal(load().updateChannel, "stable");
-    await expectReverify(await channel("beta"));
+    await expectReverify(await channel("dev"));
+    for (const legacy of ["beta", "experimental"]) {
+      const data = JSON.parse(readFileSync(file, "utf8"));
+      writeFileSync(file, JSON.stringify({ ...data, updateChannel: legacy }));
+      assert.equal(load().updateChannel, "dev", "legacy preferences load as Dev");
+      assert.equal((await channel("dev")).status, 200, "keeping Dev is not widening");
+      assert.equal(JSON.parse(readFileSync(file, "utf8")).updateChannel, "dev");
+    }
   } finally {
     update(d => { delete d.updateChannel; });
   }

@@ -1,4 +1,4 @@
-﻿import { sessionFields, unavailableKeys } from "./settings.ts";
+﻿import { sessionFields } from "./settings.ts";
 import type { SessionSettings } from "./types.ts";
 
 // Only portable presentation and input preferences. Never serialize an account, device, or server object.
@@ -9,7 +9,7 @@ const portable = new Set([
 ]);
 
 function valid(key: string, value: unknown) {
-  if (!portable.has(key) || unavailableKeys.has(key)) return false;
+  if (!portable.has(key)) return false;
   const field = sessionFields.find(f => f.key === key);
   if (!field) return false;
   if (field.control === "switch") return typeof value === "boolean";

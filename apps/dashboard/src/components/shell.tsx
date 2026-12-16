@@ -1,10 +1,9 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { BuildChannelBadge } from "./build-channel-badge";
+import { useEffect, type ReactNode } from "react";
 import { Badge } from "@cloudflare/kumo/components/badge";
 import { Breadcrumbs } from "@cloudflare/kumo/components/breadcrumbs";
 import { Button } from "@cloudflare/kumo/components/button";
-import { Dialog } from "@cloudflare/kumo/components/dialog";
 import { DropdownMenu } from "@cloudflare/kumo/components/dropdown";
-import { Input } from "@cloudflare/kumo/components/input";
 import { Sidebar } from "@cloudflare/kumo/components/sidebar";
 import { Tooltip } from "@cloudflare/kumo/components/tooltip";
 import {
@@ -13,17 +12,16 @@ import {
   ClockCounterClockwiseIcon,
   DesktopIcon,
   GearSixIcon,
-  KeyIcon,
   MagnifyingGlassIcon,
   MonitorIcon,
-  PencilSimpleIcon,
   SignOutIcon,
+  UserGearIcon,
   UsersIcon,
 } from "@phosphor-icons/react";
 import { navigate, useLocation } from "../lib/router";
 import { actions, setState, useStore } from "../lib/store";
 import { deviceIcon } from "../lib/icons";
-import { Avatar, cx, req } from "./common";
+import { Avatar, cx } from "./common";
 import { UpdateButton } from "./update";
 import { BRAND } from "../lib/brand";
 
@@ -59,61 +57,10 @@ function SearchTrigger() {
   );
 }
 
-function EditProfileDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (open: boolean) => void }) {
-  return (
-    <Dialog.Root open={open} onOpenChange={onOpenChange}>
-      <Dialog size="base" className="p-8">
-        <ProfileForm onDone={() => onOpenChange(false)} />
-      </Dialog>
-    </Dialog.Root>
-  );
-}
-
-/** Mounts each time the dialog opens, so it always starts from the saved profile. */
-function ProfileForm({ onDone }: { onDone: () => void }) {
-  const me = useStore((s) => s.me);
-  // Password sign-in uses the email, so it's required once a password is set.
-  const emailRequired = useStore((s) => !!s.authSettings?.password);
-  const [name, setName] = useState(me?.name ?? "");
-  const [email, setEmail] = useState(me?.email ?? "");
-  const [saving, setSaving] = useState(false);
-  return (
-    <form
-      className="grid gap-6"
-      onSubmit={async (e) => {
-        e.preventDefault();
-        setSaving(true);
-        const saved = await actions.updateProfile(name.trim(), email.trim());
-        setSaving(false);
-        if (saved) onDone();
-      }}
-    >
-      <div className="grid gap-1.5">
-        <Dialog.Title className="text-lg font-semibold">Edit profile</Dialog.Title>
-        <Dialog.Description className="text-base text-kumo-subtle">How you appear in Remote.</Dialog.Description>
-      </div>
-      <div className="grid gap-4">
-        <Input label={req("Name")} autoComplete="name" value={name} onChange={(e) => setName(e.currentTarget.value)} maxLength={80} required autoFocus />
-        <Input label={emailRequired ? req("Email") : "Email"} required={emailRequired || undefined} type="email" autoComplete="email" value={email} onChange={(e) => setEmail(e.currentTarget.value)} maxLength={254} />
-      </div>
-      <div className="flex justify-end gap-2">
-        <Button type="button" onClick={onDone}>
-          Cancel
-        </Button>
-        <Button type="submit" variant="primary" loading={saving} disabled={!name.trim()}>
-          Save
-        </Button>
-      </div>
-    </form>
-  );
-}
-
 function AccountMenu() {
   const me = useStore((s) => s.me);
-  const [editing, setEditing] = useState(false);
   return (
     <>
-      <EditProfileDialog open={editing} onOpenChange={setEditing} />
       <DropdownMenu>
         <DropdownMenu.Trigger
           render={
@@ -141,11 +88,8 @@ function AccountMenu() {
             </div>
           </div>
           <DropdownMenu.Separator />
-          <DropdownMenu.Item icon={<PencilSimpleIcon />} onClick={() => setEditing(true)}>
-            Edit profile
-          </DropdownMenu.Item>
-          <DropdownMenu.Item icon={<KeyIcon />} onClick={() => navigate("/account/authentication")}>
-            Authentication
+          <DropdownMenu.Item icon={<UserGearIcon />} onClick={() => navigate("/account")}>
+            Account settings
           </DropdownMenu.Item>
           <DropdownMenu.Item icon={<SignOutIcon />} onClick={() => actions.signOut()}>
             Sign out
@@ -167,9 +111,10 @@ function AppSidebar() {
   return (
     <Sidebar>
       <Sidebar.Header className="h-[58px] border-b border-kumo-line px-4">
-        <a href="/devices" onClick={(e) => (e.preventDefault(), navigate("/devices"))} className="flex items-center gap-2.5 text-base font-semibold text-kumo-default">
+        <a href="/devices" onClick={(e) => (e.preventDefault(), navigate("/devices"))} className="flex min-w-0 items-center gap-2 text-base font-semibold text-kumo-default">
           <BrandMark />
-          {name || BRAND}
+          <span className="truncate">{name || BRAND}</span>
+          <BuildChannelBadge />
         </a>
       </Sidebar.Header>
       <Sidebar.Content>
@@ -223,6 +168,7 @@ function AppSidebar() {
 }
 
 export function AppShell({ crumbs, children }: { crumbs: Crumb[]; children: ReactNode }) {
+  const name = useStore(s => s.server.instance_name);
   const title = crumbs[crumbs.length - 1]?.label;
   useEffect(() => {
     document.title = title ? `${title} | ${BRAND}` : BRAND;
@@ -233,6 +179,10 @@ export function AppShell({ crumbs, children }: { crumbs: Crumb[]; children: Reac
       <div className="flex h-svh min-w-0 flex-1 flex-col bg-kumo-canvas">
         <header className="flex h-[58px] shrink-0 items-center gap-2 border-b border-kumo-line px-4 md:px-8">
           <Sidebar.Trigger className="md:hidden" />
+          <div className="flex min-w-0 items-center gap-2 md:hidden">
+            <span className="truncate text-sm font-medium">{name || BRAND}</span>
+            <BuildChannelBadge />
+          </div>
           <Breadcrumbs>
             {crumbs.map((c, i) => (
               <span key={i} className="contents">

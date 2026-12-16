@@ -146,7 +146,7 @@ const auth: AuthPart = {
 
   async signIn(method, email, password) {
     if (method === "sso") {
-      if (!status.methods.sso) throw new Error("Single sign-on isn't set up yet. Sign in another way, then configure it in Account > Authentication.");
+      if (!status.methods.sso) throw new Error("Single sign-on isn't set up yet. Sign in another way, then configure it in Account settings.");
       const next = new URLSearchParams(window.location.search).get("next") ?? "";
       window.location.assign(`/api/auth/sso/start?next=${encodeURIComponent(next)}`);
       return "redirecting";
@@ -273,6 +273,10 @@ const devices = {
   previewDevice: pairingCode => call("POST", "/api/devices/preview", { pairingCode }),
   addDevice: pairingCode => withStepUp(() => change("POST", "/api/devices", { pairingCode }),
     "Pairing lets this computer connect to your dashboard, so confirm your identity first."),
+  previewPairingRequest: request => call("POST", "/api/devices/requests/preview", { request }),
+  confirmPairingRequest: request => withStepUp(() => change("POST", "/api/devices/requests/confirm", { request }),
+    "Pairing lets this computer connect to your dashboard, so confirm your identity first."),
+  denyPairingRequest: request => call("POST", "/api/devices/requests/deny", { request }),
   removeDevice: id => change("DELETE", "/api/devices/" + id),
   editDevice: (id, name, type, organization) => change("PATCH", "/api/devices/" + id, { name, type, organization }),
   saveDeviceSettings: (id, settings, name) => change("PATCH", "/api/devices/" + id, { settings, name }),

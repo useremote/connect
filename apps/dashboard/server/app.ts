@@ -13,6 +13,7 @@ import { updateRoutes } from "./update.ts";
 import { callback as ssoCallback } from "./oidc.ts";
 import { mountEngine, deviceRoutes, memberDevices, revalidate } from "./devices.ts";
 import { inviteRoutes, acceptRoutes, loginRoutes } from "./invites.ts";
+import { memberRoutes } from "./members.ts";
 import { historyRoutes } from "./history.ts";
 import { permissionRoutes } from "./permissions.ts";
 import { powerRoutes } from "./power.ts";
@@ -36,7 +37,7 @@ function findRoute(routes: Routes, method: string, path: string) {
 // What invited members may call. The update check is the owner's: members would only learn the server's version
 // and errors from it, and could force checks against GitHub's rate limit. Asking for a terminal is listed so a
 // member's attempt is refused and recorded in terminal.ts, never granted.
-const common: Routes = { ...browserRoutes, ...acceptRoutes, ...memberTerminalRoutes, ...Object.fromEntries(Object.entries(deviceRoutes).filter(([key]) => memberDevices.has(key))) };
+const common: Routes = { ...browserRoutes, ...acceptRoutes, ...memberRoutes, ...memberTerminalRoutes, ...Object.fromEntries(Object.entries(deviceRoutes).filter(([key]) => memberDevices.has(key))) };
 const protectedRoutes: Routes = { ...browserRoutes, ...authRoutes, ...updateRoutes, ...deviceRoutes, ...inviteRoutes, ...acceptRoutes, ...historyRoutes, ...permissionRoutes, ...powerRoutes, ...wakeRoutes, ...terminalRoutes };
 
 async function api(req: IncomingMessage, res: ServerResponse, path: string, url: URL) {

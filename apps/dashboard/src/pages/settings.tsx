@@ -1,34 +1,18 @@
 import { useEffect, useState } from "react";
-import { Badge } from "@cloudflare/kumo/components/badge";
 import { Button } from "@cloudflare/kumo/components/button";
-import { Tabs } from "@cloudflare/kumo/components/tabs";
 import { defaultGlobalSettings, type ServerSettings } from "../lib/types";
-import { navigate } from "../lib/router";
 import { actions, useStore } from "../lib/store";
 import { changeSetting, globalFields } from "../lib/settings";
-import { Card, PageHeader, Row, SearchInput, SectionHeading } from "../components/common";
-import { NotAvailable } from "../components/dialogs";
+import { PageHeader, SearchInput } from "../components/common";
 import { ScopeSettings } from "../components/scope-settings";
 import { UpdateChannelSection } from "../components/update";
 import { AppShell } from "../components/shell";
 
-type Tab = "general" | "health";
-
-export function SettingsPage({ tab }: { tab: Tab }) {
+export function SettingsPage() {
   return (
     <AppShell crumbs={[{ label: "Settings" }]}>
-      <PageHeader title="Settings" description="Applies to every device and user on this server." />
-      <Tabs
-        variant="underline"
-        value={tab}
-        onValueChange={(v) => navigate(v === "general" ? "/settings" : `/settings/${v}`)}
-        tabs={[
-          { value: "general", label: "General" },
-          { value: "health", label: "Health" },
-        ]}
-        listClassName="w-full border-b border-kumo-line"
-      />
-      {tab === "general" ? <General /> : <Health />}
+      <PageHeader title="Settings" />
+      <General />
     </AppShell>
   );
 }
@@ -59,43 +43,6 @@ function General() {
         </div>
       )}
       {isOwner && <UpdateChannelSection />}
-    </>
-  );
-}
-
-// ---------- health ----------
-
-function Health() {
-  const services = useStore(s => s.services);
-  const hostInfo = useStore(s => s.hostInfo);
-  return (
-    <>
-      <section className="grid gap-3">
-        <SectionHeading title="Dashboard" />
-        <Card>
-          {services.map(service => (
-            <Row key={service.id} className="flex-wrap gap-y-2 py-3">
-              <span className="flex-1">{service.name} {service.version}</span>
-              <Badge appearance="dot" variant="success">Running</Badge>
-              <span className="text-kumo-subtle">Up {service.uptime}</span>
-              <NotAvailable reason="Not available yet in Remote. Restart the dashboard through your hosting service.">
-                <Button disabled>Restart</Button>
-              </NotAvailable>
-            </Row>
-          ))}
-        </Card>
-      </section>
-      <section className="grid gap-3">
-        <SectionHeading title="Streaming" />
-        <Card>
-          {hostInfo.map(([k, v]) => (
-            <Row key={k} className="justify-between">
-              <span className="text-kumo-subtle">{k}</span>
-              <span>{v}</span>
-            </Row>
-          ))}
-        </Card>
-      </section>
     </>
   );
 }

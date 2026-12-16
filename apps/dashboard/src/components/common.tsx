@@ -209,7 +209,7 @@ export function ConfirmDialog({
   open: boolean;
   onOpenChange: (o: boolean) => void;
   title: string;
-  description: ReactNode;
+  description?: ReactNode;
   confirm: string;
   tone?: "destructive" | "primary";
   onConfirm: () => void;
@@ -219,7 +219,7 @@ export function ConfirmDialog({
       <Dialog size="base" className="grid gap-6 p-8">
         <div className="grid gap-1.5">
           <Dialog.Title className="text-lg font-semibold">{title}</Dialog.Title>
-          <Dialog.Description className="text-base text-kumo-subtle">{description}</Dialog.Description>
+          {description && <Dialog.Description className="text-base text-kumo-subtle">{description}</Dialog.Description>}
         </div>
         <div className="flex justify-end gap-2">
           <Button onClick={() => onOpenChange(false)}>Cancel</Button>

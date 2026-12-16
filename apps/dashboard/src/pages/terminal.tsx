@@ -58,7 +58,7 @@ export function TerminalPage({ id }: { id: string }) {
   if (!device)
     return (
       <AppShell crumbs={crumbs}>
-        <Empty title="This device isn't on the server" description="It may have been removed." contents={<Button onClick={() => navigate("/devices")}>Back to devices</Button>} />
+        <Empty title="This device isn't on the server" contents={<Button onClick={() => navigate("/devices")}>Back to devices</Button>} />
       </AppShell>
     );
   if (!owner)

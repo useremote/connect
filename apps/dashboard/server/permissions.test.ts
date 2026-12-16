@@ -285,19 +285,23 @@ test("optional approval holds a member's stream until the owner decides, and sur
   const { host, id, take, queue } = await pair("Approval");
   assert.equal((await api("/api/devices/" + id + "/policy", "PUT", { requireApproval: true })).status, 204);
   const member = grant("approve@example.test", id, "full");
+  update(d => { (d.members ??= []).push({ email: "approve@example.test", name: "Same Name", emailVerified: false, createdAt: new Date().toISOString() }); });
   const waiting = await connect(id, member, "user");
   assert.deepEqual(waiting.first, { pending: "approval" });
   waiting.viewer.send("move 1 2");
   await new Promise(resolve => setTimeout(resolve, 300));
   assert.equal(queue.length, 0, "nothing reaches the host before approval");
-  const snapshot = await (await api("/api/dashboard")).json() as { sessions: { id: string; pending: boolean }[] };
+  const snapshot = await (await api("/api/dashboard")).json() as { sessions: { id: string; pending: boolean; email: string; emailVerified: boolean; user: string }[] };
   const pending = snapshot.sessions.find(s => s.pending)!;
   assert.ok(pending);
+  assert.deepEqual([pending.user, pending.email, pending.emailVerified], ["Same Name", "approve@example.test", false]);
   assert.equal((await api("/api/sessions/" + pending.id + "/approve", "POST", {}, member)).status, 404);
   const intro = receive(waiting.viewer);
   assert.equal((await api("/api/sessions/" + pending.id + "/approve", "POST", {})).status, 204);
   assert.equal((await intro).access, "user");
   await take("start");
+  const audit = await (await api("/api/dashboard")).json() as { events: { text: string }[] };
+  assert.ok(audit.events.some(e => e.text.includes("Approved Same Name <approve@example.test> (Email not verified)")));
   // A dropped connection reconnects without asking again.
   waiting.viewer.terminate();
   await take("stop");

@@ -1,3 +1,4 @@
+import { BuildChannelBadge } from "../components/build-channel-badge";
 import { PreferenceBackup } from "../components/preference-backup";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { Badge } from "@cloudflare/kumo/components/badge";
@@ -23,7 +24,7 @@ import {
 } from "@phosphor-icons/react";
 import type { Access, SessionSettings } from "../lib/types";
 import { accessLabel, defaultConnectAccess } from "../lib/access";
-import { applyViewerSettings, hasPendingStreamSettings, monitorOptions, restartStream, selectDisplay, type ViewerStats } from "../lib/stream";
+import { applyViewerSettings, hasPendingStreamSettings, monitorOptions, restartStream, selectDisplay, setVirtualDisplay, type ViewerStats } from "../lib/stream";
 import { backend } from "../lib/backend";
 import { Redirect, navigate } from "../lib/router";
 import { actions, deviceById, differsFromDefaults, getState, toasts, useStore } from "../lib/store";
@@ -100,9 +101,7 @@ function SessionSettingsDialog({ open, onOpenChange, deviceId, deviceName, stats
           <div className="flex items-start justify-between gap-4 px-8 pt-7 pb-5">
             <div className="grid gap-1.5">
               <Dialog.Title className="text-lg font-semibold">Session settings</Dialog.Title>
-              <Dialog.Description className="text-base text-kumo-subtle">
-                {deviceName}. Video format changes apply on reconnect. {differ === 0 ? "Everything matches your server defaults." : `${differ} ${differ === 1 ? "setting differs" : "settings differ"} from your server defaults.`}
-              </Dialog.Description>
+              <Dialog.Description className="text-base text-kumo-subtle">{deviceName}</Dialog.Description>
             </div>
             <Button variant="ghost" shape="square" aria-label="Close" icon={<XIcon />} onClick={cancel} />
           </div>
@@ -141,7 +140,6 @@ function SessionSettingsDialog({ open, onOpenChange, deviceId, deviceName, stats
         onOpenChange={setConfirmReset}
         tone="primary"
         title="Reset session settings?"
-        description="Every session setting goes back to the defaults in Settings."
         confirm="Reset"
         onConfirm={() => {
           actions.resetSessionSettings(deviceId);
@@ -163,6 +161,7 @@ export function SessionPage({ id, requestedAccess = defaultConnectAccess }: { id
   const canInput = connected && stats.permissions?.input === true;
   const canSendKeys = canInput && access === "full" && stats.permissions?.elevated === true;
   const displays = monitorOptions(id);
+  const virtualDisplay = device?.health?.virtualDisplay;
   const selected = stats?.displayId ?? device?.settings.displayId ?? -1;
   const me = useStore((s) => s.me);
   const streamRef = useRef<HTMLDivElement>(null);
@@ -242,10 +241,15 @@ export function SessionPage({ id, requestedAccess = defaultConnectAccess }: { id
     };
   }, []);
 
-  // Hold Esc for 1 s in full screen to bring the toolbar back and free the mouse.
+  // In full screen: Ctrl+Shift+Alt+X leaves it, and holding Esc for 1 s brings the toolbar back and frees the mouse.
   useEffect(() => {
     if (!fullscreen) return;
     const down = (e: KeyboardEvent) => {
+      if (e.code === "KeyX" && e.ctrlKey && e.shiftKey && e.altKey) {
+        e.preventDefault();
+        exitFullscreen();
+        return;
+      }
       if (e.key !== "Escape" || e.repeat || holdTimer.current) return;
       setHolding(true);
       holdTimer.current = setTimeout(() => {
@@ -315,6 +319,10 @@ export function SessionPage({ id, requestedAccess = defaultConnectAccess }: { id
       )}
       {!toolbarHidden && (
         <header className="flex h-[52px] shrink-0 items-center gap-1.5 border-b border-kumo-line px-2 sm:gap-3 sm:px-4">
+          <div className="flex shrink-0 items-center gap-1.5 text-sm font-medium">
+            {BRAND}
+            <BuildChannelBadge />
+          </div>
           <DevIcon size={16} className="text-kumo-subtle" aria-hidden />
           <Text as="h1" bold truncate DANGEROUS_className="min-w-0">
             {device.name}
@@ -331,9 +339,9 @@ export function SessionPage({ id, requestedAccess = defaultConnectAccess }: { id
             </Meta>
           )}
           <span className="flex-1" />
-          {displays.length > 0 && (
+          {(displays.length > 0 || virtualDisplay) && (
             <DropdownMenu>
-              <DropdownMenu.Trigger render={<Button variant="ghost" shape="square" aria-label="Select monitor" disabled={!connected || stats.permissions?.displays !== true || displays.length < 2} icon={<MonitorIcon />} />} />
+              <DropdownMenu.Trigger render={<Button variant="ghost" shape="square" aria-label="Select monitor" disabled={!connected || stats.permissions?.displays !== true || (displays.length < 2 && !virtualDisplay)} icon={<MonitorIcon />} />} />
               <DropdownMenu.Content align="end" className="w-60">
                 {displays.map(display => (
                   <DropdownMenu.Item key={display.id} selected={Number(display.id) === selected}
@@ -341,6 +349,20 @@ export function SessionPage({ id, requestedAccess = defaultConnectAccess }: { id
                     <span className="truncate">{display.label}</span>
                   </DropdownMenu.Item>
                 ))}
+                {virtualDisplay && virtualDisplay.state !== "unavailable" && (
+                  <>
+                    <DropdownMenu.Separator />
+                    {virtualDisplay.state === "on" && (
+                      <DropdownMenu.Item onClick={() => setVirtualDisplay(id, null)}>Turn off virtual display</DropdownMenu.Item>
+                    )}
+                    {virtualDisplay.modes.map(mode => (
+                      <DropdownMenu.Item key={mode} selected={virtualDisplay.state === "on" && virtualDisplay.mode === mode}
+                        onClick={() => setVirtualDisplay(id, mode)}>
+                        <span className="truncate">Virtual display {mode.replace("x", " × ").replace("@", " at ")} Hz</span>
+                      </DropdownMenu.Item>
+                    ))}
+                  </>
+                )}
               </DropdownMenu.Content>
             </DropdownMenu>
           )}
@@ -405,7 +427,11 @@ export function SessionPage({ id, requestedAccess = defaultConnectAccess }: { id
       <div
         ref={screenRef}
         className={cx("relative z-0 min-h-0 flex-1 overflow-hidden bg-[radial-gradient(ellipse_at_top_left,#1b1e4a_0%,#0b0b1f_45%,#000_100%)]", locked && "cursor-none")}
-        onClick={() => fullscreen && toolbarHidden === false && lock()}
+        onClick={() => {
+          if (fullscreen && toolbarHidden === false) lock();
+          // Gaming mode captures the mouse in a window too.
+          else if (!fullscreen && settings.gaming_mode && canInput && !document.pointerLockElement) screenRef.current?.requestPointerLock?.()?.catch?.(() => {});
+        }}
         aria-label={`Remote screen of ${device.name}`}
         role="application"
       >
@@ -422,7 +448,7 @@ export function SessionPage({ id, requestedAccess = defaultConnectAccess }: { id
 
         {hint && (
           <div className="absolute top-14 left-1/2 z-10 -translate-x-1/2 rounded-lg bg-kumo-base px-4 py-2.5 text-base text-kumo-default shadow-lg ring ring-kumo-line" role="status">
-            Full screen. Hold Esc to show the toolbar and free the mouse.
+            Full screen. Ctrl+Shift+Alt+X exits. Hold Esc to free the mouse.
           </div>
         )}
         {holding && (
@@ -449,7 +475,6 @@ export function SessionPage({ id, requestedAccess = defaultConnectAccess }: { id
         open={confirmDisconnect}
         onOpenChange={setConfirmDisconnect}
         title={`Disconnect from ${device.name}?`}
-        description="The session ends. You can connect again from Devices."
         confirm="Disconnect"
         onConfirm={end}
       />

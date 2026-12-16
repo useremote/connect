@@ -1,3 +1,4 @@
+import { BuildChannelBadge } from "../components/build-channel-badge";
 import { useEffect, useState } from "react";
 import { Button } from "@cloudflare/kumo/components/button";
 import { Input } from "@cloudflare/kumo/components/input";
@@ -98,7 +99,11 @@ export function SignInPage() {
     <main className="flex h-dvh items-center justify-center overflow-auto bg-kumo-canvas p-4">
       <LayerCard className="grid w-full max-w-sm gap-6 px-6 py-6">
         <div className="grid gap-4">
-          <BrandMark />
+          <header className="flex items-center gap-2 text-sm font-medium">
+            <BrandMark />
+            {BRAND}
+            <BuildChannelBadge />
+          </header>
           <div className="grid gap-1">
             <Text as="h1" variant="heading" size="lg">
               {heading}

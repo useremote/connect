@@ -74,7 +74,7 @@ export function ShortcutReferenceDialog({ open, onOpenChange, deviceId }: { open
               </p>
             </div>
             {bindings.length === 0 ? (
-              <p className="text-base text-kumo-subtle">None set. Add one in Session settings under Keyboard and mouse.</p>
+              <p className="text-base text-kumo-subtle">None set.</p>
             ) : (
               <div className="overflow-x-auto">
                 <Table aria-label="Remote shortcuts">

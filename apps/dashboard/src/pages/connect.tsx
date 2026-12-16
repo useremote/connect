@@ -1,3 +1,4 @@
+import { BuildChannelBadge } from "../components/build-channel-badge";
 import { useEffect, useState } from "react";
 import { Button } from "@cloudflare/kumo/components/button";
 import { Text } from "@cloudflare/kumo/components/text";
@@ -150,6 +151,10 @@ export function ConnectPage({ id, requestedAccess }: { id: string; requestedAcce
 function Centered({ children }: { children: React.ReactNode }) {
   return (
     <main className="flex h-svh flex-col items-center justify-center gap-5 bg-kumo-canvas px-6">
+      <header className="flex items-center gap-2 text-sm font-medium">
+        {BRAND}
+        <BuildChannelBadge />
+      </header>
       <div className="flex w-full max-w-md flex-col items-center gap-5">{children}</div>
     </main>
   );

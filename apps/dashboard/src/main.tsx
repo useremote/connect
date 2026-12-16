@@ -13,6 +13,7 @@ import { AppCommandPalette } from "./components/command-palette";
 import { GlobalDialogs } from "./components/dialogs";
 import { AppShell } from "./components/shell";
 import { DevicesPage } from "./pages/devices";
+import { PairRequestPage } from "./pages/pair";
 import { DeviceOverviewPage, DeviceSettingsPage } from "./pages/device";
 import { ConnectPage } from "./pages/connect";
 import { InvitationPage } from "./pages/invitation";
@@ -46,7 +47,7 @@ else setTimeout(prefetch, 1500);
 function NotFound() {
   return (
     <AppShell crumbs={[{ label: "Not found" }]}>
-      <Empty title="This page doesn't exist" description="The link may be old, or the device was removed." contents={<Button onClick={() => navigate("/devices")}>Go to devices</Button>} />
+      <Empty title="This page doesn't exist" contents={<Button onClick={() => navigate("/devices")}>Go to devices</Button>} />
     </AppShell>
   );
 }
@@ -73,6 +74,7 @@ function Routes() {
   if (path === "/sign-in") return <Redirect to={nextPath(query)} />;
   if (path === "/") return <Redirect to="/devices" />;
   if (path === "/devices") return <DevicesPage />;
+  if (path === "/devices/pair") return <PairRequestPage key={query.get("request") ?? ""} request={query.get("request") ?? ""} />;
   if ((m = match("/devices/:id", path))) return <DeviceOverviewPage key={m.id} id={m.id} />;
   if ((m = match("/devices/:id/settings", path))) return <DeviceSettingsPage key={m.id} id={m.id} />;
   if ((m = match("/devices/:id/terminal", path))) return <TerminalPage key={m.id} id={m.id} />;
@@ -81,8 +83,7 @@ function Routes() {
   if (path === "/history") return <HistoryPage tab="sessions" />;
   if (path === "/history/events") return <HistoryPage tab="activity" />;
   if (path === "/history/security") return <HistoryPage tab="security" />;
-  if (path === "/settings") return <SettingsPage tab="general" />;
-  if (path === "/settings/health") return <SettingsPage tab="health" />;
+  if (path === "/settings") return <SettingsPage />;
   if (path === "/account" || path === "/account/authentication") return <AccountPage />;
   const access = query.get("access");
   const requestedAccess = isAccess(access) ? access : defaultConnectAccess;

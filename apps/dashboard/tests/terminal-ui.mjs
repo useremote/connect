@@ -300,7 +300,7 @@ async function desktop(connected, width) {
     window.calls = [];
     window.openTerminal = () => (status.terminal.active = { owner: "Owner", since: Math.floor(Date.now() / 1000) });
     window.__TAURI_INTERNALS__ = {
-      metadata: { currentWindow: { label: "main" } }, transformCallback: () => 1,
+      metadata: { currentWindow: { label: "settings" } }, transformCallback: () => 1,
       invoke: async (command, args) => {
         if (command === "status") return structuredClone(status);
         if (command === "set_terminal_permission") {
@@ -327,10 +327,10 @@ async function desktop(connected, width) {
   const allow = page.getByRole("switch", { name: "Allow the dashboard owner to open a terminal" });
   await page.getByText("Remote terminal", { exact: true }).waitFor();
   await allow.scrollIntoViewIfNeeded();
-  assert.equal(await allow.isChecked(), false, "off by default");
+  assert.equal(await allow.isChecked(), false, "saved opt-out");
   if (connected) {
     assert.equal(await allow.isDisabled(), true, "can't be turned on while a dashboard link is up");
-    await page.getByText(/Disconnect from the dashboard to allow it/).waitFor();
+    await page.getByText(/Disconnect from the dashboard to change settings/).waitFor();
     await capture(page, "desktop-terminal-connected");
   } else {
     await allow.click();

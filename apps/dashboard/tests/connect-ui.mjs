@@ -174,6 +174,7 @@ try {
   }
 
   const owner = await openPage(ownerToken, 1280);
+  update(d => { d.members = [{ email: email("full"), name: "Test Member", emailVerified: false, createdAt: new Date().toISOString() }]; });
   const member = await openPage(memberSession(email("full")), 1280);
   const policyStatus = await owner.evaluate(id => fetch(`/api/devices/${id}/policy`, {
     method: "PUT",
@@ -193,6 +194,8 @@ try {
   await owner.getByText("Awaiting approval", { exact: true }).waitFor();
   for (const width of [1280, 390]) {
     await owner.setViewportSize({ width, height: 800 });
+    for (const text of ["Test Member", email("full"), "Email not verified"])
+      await owner.getByText(text, { exact: true }).filter({ visible: true }).waitFor();
     for (const name of ["Approve", "Deny"]) {
       const control = owner.getByRole("button", { name, exact: true });
       const box = await control.boundingBox();

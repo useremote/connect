@@ -16,6 +16,8 @@ export interface Health {
   memory?: number;
   /** What the engine encodes (owner only). `gpus` lists the GPUs that encode, from engines that report them. */
   codecs?: { gpus?: EncoderGpu[] };
+  /** The host's virtual display, when the owner may switch it (owner only). Modes are `WIDTHxHEIGHT@HZ`. */
+  virtualDisplay?: { state: "on" | "off" | "unavailable"; mode?: string; savedMode?: string; modes: string[] };
 }
 
 export interface EncoderGpu {
@@ -92,6 +94,8 @@ export interface StreamPermissions {
 }
 
 export interface Session {
+  email?: string;
+  emailVerified?: boolean;
   id: string;
   deviceId: string;
   userId?: string;
@@ -120,6 +124,7 @@ export interface Grant {
 }
 
 export interface User {
+  emailVerified?: boolean;
   id: string;
   name: string;
   initials: string;
@@ -243,31 +248,6 @@ export const defaultGlobalSettings = {
   max_allowed_bitrate: 0,
   max_allowed_stream_resolution: "0x0",
   native_host_enabled: true,
-  http_port: 80,
-  https_port: 443,
-  autostart_enabled: false,
-  cert_auth_enabled: false,
-  pair_request_internet: false,
-  // Network
-  internet_access_enabled: false,
-  upnp_enabled: true,
-  ice_udp_mux: true,
-  stun_server: "",
-  transport_mode: "auto",
-  packet_marking: true,
-  auto_ip_detection: true,
-  lan_http_short_approval: true,
-  lan_http_short_hours: 8,
-  // Sessions
-  multi_session_enabled: false,
-  multi_session_level: "full",
-  viewer_mic_allowed: true,
-  virtual_display_exclusive: false,
-  remote_desktop_return: true,
-  keyboard_host_layout: false,
-  // Diagnostics
-  debug_mode: false,
-  verbose_logs: false,
   // Defaults for new browsers and devices
   stream_preset: "balanced",
   stream_resolution: "auto-balanced",
@@ -311,8 +291,6 @@ export const defaultDeviceSettings = {
   chroma_444_enabled: false,
   mute_host_audio: false,
   audio_source: "all",
-  quit_app_on_stop: false,
-  others_off: false,
 };
 
 export type DeviceSettings = typeof defaultDeviceSettings;
@@ -353,14 +331,7 @@ export const defaultSessionSettings = {
   touch_input: "emulation",
   touch_screen: false,
   touch_sensitivity: 2.2,
-  touch_pad_mode: "auto",
-  touch_pad_scale: 0.85,
-  touch_pad_opacity: 0.7,
-  touch_pad_vibrate: true,
-  touch_pad_outside: "mouse",
   power_save: false,
-  mic_enabled: false,
-  mic_quality: "voice",
 };
 
 export type SessionSettings = typeof defaultSessionSettings;

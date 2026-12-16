@@ -101,12 +101,12 @@ async function dashboard() {
   await member.close();
 }
 
-async function desktop(running, width) {
+async function desktop(running, width, label = "settings") {
   const page = await pageFor(width);
   const dist = fileURLToPath(new URL("../../desktop/ui/dist/", import.meta.url));
   await page.route("**/mock-desktop-power", route => route.fulfill({ path: join(dist, "index.html") }));
   await page.route(/\/assets\/(app\.js|app\.css|inter\.woff2)$/, route => route.fulfill({ path: join(dist, "assets", new URL(route.request().url()).pathname.split("/").at(-1)) }));
-  await page.addInitScript(({ running, name }) => {
+  await page.addInitScript(({ running, name, label }) => {
     const status = {
       device: { name, type: "desktop", synced: true }, systemName: name,
       running, connected: running, paired: true, streaming: false, uptime: 0, appUptime: 0, startup: false,
@@ -116,9 +116,12 @@ async function desktop(running, width) {
     };
     window.powerChanges = [];
     window.__TAURI_INTERNALS__ = {
-      metadata: { currentWindow: { label: "main" } }, transformCallback: () => 1,
+      metadata: { currentWindow: { label } }, transformCallback: () => 1,
       invoke: async (command, args) => {
+        if (command === "open_settings") { window.openedSettings = true; return; }
         if (command === "status") return structuredClone(status);
+        if (command === "virtual_display_status") return { supported: true, state: "missing" };
+        if (command === "open_driver_releases") { window.openedReleases = true; return; }
         if (command === "set_power_permission") {
           window.powerChanges.push(args);
           status.powerSettings.allowed = args.enabled ? [args.action] : [];
@@ -132,16 +135,33 @@ async function desktop(running, width) {
         throw Error(`Unexpected desktop command ${command}`);
       },
     };
-  }, { running, name });
+  }, { running, name, label });
   await page.goto(origin + "/mock-desktop-power");
+  if (label === "main") {
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    const gear = page.getByRole("button", { name: "Settings", exact: true });
+    await gear.waitFor();
+    assert.equal(await page.getByRole("button", { name: "Edit device" }).isDisabled(), running);
+    assert.deepEqual(await page.locator("main section h2").allTextContents(), ["Health", "Pair", "Access", "Updates"]);
+    await gear.focus();
+    await page.keyboard.press("Enter");
+    await page.waitForFunction(() => window.openedSettings);
+    assert.equal(await page.evaluate(() => [
+      new MouseEvent("contextmenu"), new WheelEvent("wheel", { ctrlKey: true }), new Event("drop"),
+      ...["F5", "r", "p", "f", "+", "-"].map(key => new KeyboardEvent("keydown", { key, ctrlKey: true })),
+    ].every(e => !window.dispatchEvent(new e.constructor(e.type, { key: e.key, ctrlKey: e.ctrlKey, cancelable: true })))), true);
+    await capture(page, "desktop-main-" + width);
+    await page.close();
+    return;
+  }
   const restart = page.getByRole("switch", { name: "Allow restart" });
   await page.getByText("Remote power", { exact: true }).waitFor();
   await restart.scrollIntoViewIfNeeded();
-  assert.equal(await restart.isChecked(), false, "opt-in is off by default");
+  assert.equal(await restart.isChecked(), false, "saved opt-out");
   assert.equal(await page.getByRole("switch", { name: "Allow sleep" }).isDisabled(), true);
   if (running) {
     assert.equal(await restart.isDisabled(), true);
-    await page.getByText(/Disconnect from the dashboard to allow an action/).waitFor();
+    await page.getByText(/Disconnect from the dashboard to change settings/).waitFor();
   } else {
     await restart.focus();
     await page.keyboard.press("Space");
@@ -151,6 +171,14 @@ async function desktop(running, width) {
     assert.equal(await restart.isChecked(), true);
   }
   await capture(page, `desktop-power-${running ? "running" : "opted-in"}`);
+  const releases = page.getByRole("link", { name: "official installer" });
+  await releases.scrollIntoViewIfNeeded();
+  assert.equal(await page.getByRole("button", { name: "Install", exact: true }).count(), 0);
+  await capture(page, "driver-missing-" + width);
+  assert.equal(await releases.getAttribute("href"), "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases");
+  await releases.focus();
+  await page.keyboard.press("Enter");
+  await page.waitForFunction(() => window.openedReleases);
   await page.close();
 }
 
@@ -169,6 +197,8 @@ try {
   host.send(JSON.stringify({ op: "health", enabled: false, uptime: 1, monitors: [], power: ["restart"] }));
   browser = await chromium.launch({ executablePath: process.env.REMOTE_CHROMIUM });
   await dashboard();
+  await desktop(true, 960, "main");
+  await desktop(false, 560, "main");
   await desktop(false, 1050);
   await desktop(true, 480);
   console.log("Power UI verified with mock host and mock desktop IPC.");

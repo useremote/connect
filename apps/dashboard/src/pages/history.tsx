@@ -51,11 +51,11 @@ const tagChoices: Record<EventKind, Record<string, string>> = {
 
 const modeLabel: Record<Access | "", string> = { full: "Full Access", user: "User Access", view: "View Only", "": "Not recorded" };
 
-function NoRows({ empty, text }: { empty: boolean; text: string }) {
+function NoRows({ empty }: { empty: boolean }) {
   return empty ? (
-    <Empty size="sm" icon={<ClockCounterClockwiseIcon size={32} className="text-kumo-inactive" />} title="Nothing here yet" description={text} className="py-12" />
+    <Empty size="sm" icon={<ClockCounterClockwiseIcon size={32} className="text-kumo-inactive" />} title="Nothing here yet" className="py-12" />
   ) : (
-    <Empty size="sm" icon={<ClockCounterClockwiseIcon size={32} className="text-kumo-inactive" />} title="Nothing matches" description="Try another search or filter." className="py-12" />
+    <Empty size="sm" icon={<ClockCounterClockwiseIcon size={32} className="text-kumo-inactive" />} title="Nothing matches" className="py-12" />
   );
 }
 
@@ -134,7 +134,7 @@ function SessionHistory({ owner }: { owner: boolean }) {
       </div>
       <Card>
         {rows.length === 0 ? (
-          <NoRows empty={history.length === 0} text="Sessions appear here once they end." />
+          <NoRows empty={history.length === 0} />
         ) : (
           <div className="overflow-x-auto whitespace-nowrap">
             <Table>
@@ -285,7 +285,6 @@ function Events({ kind }: { kind: EventKind }) {
         {rows.length === 0 ? (
           <NoRows
             empty={events.length === 0}
-            text={kind === "security" ? "Sign-ins, pairing, access, settings, power and history changes appear here." : "Sessions and device connections appear here."}
           />
         ) : (
           <div className="overflow-x-auto whitespace-nowrap">

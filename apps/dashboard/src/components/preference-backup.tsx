@@ -15,7 +15,6 @@ export function PreferenceBackup({ deviceId }: { deviceId: string }) {
   };
   return <div className="mt-5 grid gap-2 text-base">
     <h3 className="font-medium">Viewer settings backup</h3>
-    <p className="text-kumo-subtle">Save picture and mouse preferences for this browser. Account and host settings stay private.</p>
     <div className="flex flex-wrap gap-2">
       <Button onClick={download}>Export settings</Button>
       <Button onClick={() => input.current?.click()}>Import settings</Button>

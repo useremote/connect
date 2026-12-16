@@ -9,8 +9,8 @@ import { InputGroup } from "@cloudflare/kumo/components/input-group";
 import { Select } from "@cloudflare/kumo/components/select";
 import { Tooltip } from "@cloudflare/kumo/components/tooltip";
 import {
+  CaretDownIcon,
   CheckIcon,
-  EnvelopeSimpleIcon,
   DotsThreeVerticalIcon,
   FolderIcon,
   LinkIcon,
@@ -113,7 +113,7 @@ function DeviceConfirms() {
       <ConfirmDialog
         {...remove}
         title="Remove device?"
-        description="The device leaves this server and any active session ends. You can pair it again later."
+        description="The device leaves this server and any active session ends."
         confirm="Remove device"
         onConfirm={() => {
           if (!xd) return;
@@ -238,23 +238,6 @@ function AddDeviceDialog() {
     <Dialog.Root open={d.open} onOpenChange={d.onOpenChange}>
       <Dialog size="lg" className="grid gap-6 p-8">
         <DialogHeader title="Add device" description="Select Pair in the Remote app on the computer, then enter its code." />
-        <div className="grid gap-2">
-          <p className="text-base text-kumo-subtle">Copy the setup string or open the downloaded setup file in Remote. Confirm the address before pairing.</p>
-          <Input label="Dashboard setup" readOnly value={"remote-setup:" + location.origin} onFocus={e => e.currentTarget.select()} />
-          <div className="flex flex-wrap gap-2">
-            <Button onClick={() => void navigator.clipboard.writeText("remote-setup:" + location.origin).then(
-              () => toasts.add({ title: "Setup copied", timeout: 5000 }),
-              () => toasts.add({ title: "Select and copy the setup text manually", timeout: 5000 })
-            )}>Copy setup</Button>
-            <Button onClick={() => {
-              const link = document.createElement("a");
-              link.href = URL.createObjectURL(new Blob(["remote-setup:" + location.origin], { type: "text/plain" }));
-              link.download = "dashboard.remote-setup";
-              link.click();
-              setTimeout(() => URL.revokeObjectURL(link.href), 1000);
-            }}>Download setup</Button>
-          </div>
-        </div>
         <form
           id="add-device"
           className="grid gap-4"
@@ -328,23 +311,65 @@ const accessChoices: Record<Access, string> = { full: "Full Access", user: "User
 
 const MAX_HOURS = 8760;
 
+/** A dropdown of checkboxes. Nothing checked means every device. */
+function DevicePicker({ devices, value, onChange }: { devices: Device[]; value: string[]; onChange: (ids: string[]) => void }) {
+  const chosen = devices.filter((x) => value.includes(x.id));
+  const summary = chosen.length !== value.length ? "Device unavailable" : chosen.length === 0 ? "All devices" : chosen.length === 1 ? chosen[0]!.name : `${chosen.length} devices`;
+  return (
+    <div className="grid gap-1.5">
+      <span id="invite-devices-label" className="text-base font-medium text-kumo-default">Devices</span>
+      <DropdownMenu>
+        <DropdownMenu.Trigger
+          render={
+            <button
+              type="button"
+              aria-labelledby="invite-devices-label invite-devices-value"
+              disabled={devices.length === 0}
+              className="flex h-9 w-full items-center justify-between gap-2 rounded-lg bg-kumo-control px-3 text-left text-base text-kumo-default ring ring-kumo-line focus-visible:ring-2 focus-visible:ring-kumo-brand focus-visible:outline-none disabled:opacity-50"
+            >
+              <span id="invite-devices-value" className="truncate">{devices.length === 0 ? "No devices" : summary}</span>
+              <CaretDownIcon size={14} className="text-kumo-subtle" />
+            </button>
+          }
+        />
+        <DropdownMenu.Content align="start" className="max-h-72 min-w-(--anchor-width) overflow-y-auto">
+          {devices.map((x) => (
+            <DropdownMenu.CheckboxItem
+              key={x.id}
+              closeOnClick={false}
+              checked={value.includes(x.id)}
+              onCheckedChange={(on) => onChange(on ? [...value, x.id] : value.filter((id) => id !== x.id))}
+            >
+              {x.name}
+            </DropdownMenu.CheckboxItem>
+          ))}
+        </DropdownMenu.Content>
+      </DropdownMenu>
+    </div>
+  );
+}
+
+const PIN_PATTERN = /^[A-Za-z0-9]{6}$/;
+
 function InviteDialog() {
   const d = useDialog("invite");
   const isOwner = useStore((s) => s.me?.role === "Admin");
   const devices = useStore((s) => s.devices);
   const [email, setEmail] = useState("");
-  const [deviceId, setDeviceId] = useState("");
+  const [deviceIds, setDeviceIds] = useState<string[]>([]);
   const [access, setAccess] = useState<Access | null>(null);
   const [hours, setHours] = useState("");
+  const [pin, setPin] = useState("");
   const [busy, setBusy] = useState(false);
   const [invite, setInvite] = useState<{ url: string } | null>(null);
   const [copied, setCopied] = useState(false);
   useLayoutEffect(() => {
     if (d.open) {
       setEmail("");
-      setDeviceId(d.payload.deviceId || devices[0]?.id || "");
+      setDeviceIds(d.payload.deviceId ? [d.payload.deviceId] : []);
       setAccess(null);
       setHours("");
+      setPin("");
       setInvite(null);
       setCopied(false);
     }
@@ -353,12 +378,14 @@ function InviteDialog() {
   const trimmed = hours.trim();
   const hoursValue = trimmed === "" ? undefined : Number(trimmed);
   const hoursBad = hoursValue !== undefined && (!Number.isInteger(hoursValue) || hoursValue < 1 || hoursValue > MAX_HOURS);
-  const ready = !!deviceId && !!access && !!email.trim() && !hoursBad;
+  const pinBad = pin !== "" && !PIN_PATTERN.test(pin);
+  const missing = deviceIds.some(id => !devices.some(device => device.id === id));
+  const ready = !missing && devices.length > 0 && !!access && !hoursBad && !pinBad;
 
   const create = async () => {
     if (!access || !ready || busy) return;
     setBusy(true);
-    const result = await actions.inviteUser({ email: email.trim(), deviceId, access, hours: hoursValue, delivery: "copy" });
+    const result = await actions.inviteUser({ email: email.trim(), deviceIds, allDevices: deviceIds.length === 0, access, hours: hoursValue, pin: pin || undefined, delivery: "copy" });
     setBusy(false);
     if (result?.url) setInvite({ url: result.url });
   };
@@ -368,10 +395,7 @@ function InviteDialog() {
       <Dialog size="lg" className="grid max-h-[calc(100dvh-2rem)] gap-6 overflow-y-auto p-6 sm:p-8">
         {invite ? (
           <>
-            <DialogHeader
-              title="Invite link ready"
-              description={"Share this link with " + email.trim() + ". It expires in 7 days. Approve the request in Users after they sign in. Email delivery is disabled."}
-            />
+            <DialogHeader title="Invite link ready" description="Expires in 7 days." />
             <div className="flex items-center gap-2">
               <Input aria-label="Invite link" value={invite.url} readOnly className="min-w-0 flex-1" onFocus={(e) => e.currentTarget.select()} />
               <Button
@@ -384,8 +408,7 @@ function InviteDialog() {
                 {copied ? "Copied" : "Copy link"}
               </Button>
             </div>
-            <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
-              <Button icon={<EnvelopeSimpleIcon />} disabled>Send email</Button>
+            <div className="flex justify-end">
               <Button variant="primary" onClick={closeDialog}>
                 Done
               </Button>
@@ -393,7 +416,7 @@ function InviteDialog() {
           </>
         ) : (
           <>
-            <DialogHeader title="Invite user" description="Create a link for one device. Recipients sign in before they get access." />
+            <DialogHeader title="Invite user" />
             <form
               id="invite"
               className="grid gap-4"
@@ -410,12 +433,19 @@ function InviteDialog() {
                 onValueChange={(v) => setAccess(v as Access)}
                 items={accessChoices}
               />
-              <Input label={req("Email")} type="email" placeholder="name@example.com" value={email}
-                onChange={(e) => setEmail(e.currentTarget.value)} required maxLength={254} autoComplete="off" />
+              <DevicePicker devices={devices} value={deviceIds} onChange={setDeviceIds} />
+              {missing && <p role="alert" className="text-sm text-kumo-danger">
+                A selected device is no longer available.{" "}
+                <button type="button" className="underline" onClick={() => setDeviceIds([])}>Reset to all devices</button>
+              </p>}
+              <Input label="Email" type="email" placeholder="Optional" value={email}
+                onChange={(e) => setEmail(e.currentTarget.value)} maxLength={254} autoComplete="off" />
+              <Input label="PIN" placeholder="Optional" value={pin} maxLength={6} autoComplete="off" spellCheck={false}
+                onChange={(e) => setPin(e.currentTarget.value.replace(/[^A-Za-z0-9]/g, "").toUpperCase())}
+                error={pinBad ? { message: "6 letters or digits.", match: true } : undefined} />
               <InputGroup
                 label="Access duration"
-                description="Leave empty for no expiration. The link itself always expires after 7 days."
-                error={hoursBad ? { message: `Enter a whole number of hours from 1 to ${MAX_HOURS}.`, match: true } : undefined}
+                error={hoursBad ? { message: `1 to ${MAX_HOURS} hours.`, match: true } : undefined}
               >
                 <InputGroup.Input
                   inputMode="numeric"
@@ -427,15 +457,6 @@ function InviteDialog() {
                 />
                 <InputGroup.Addon align="end">hours</InputGroup.Addon>
               </InputGroup>
-              <Select
-                className="w-full min-w-0"
-                label={req("Device")}
-                value={deviceId}
-                disabled={devices.length === 0}
-                onValueChange={(v) => setDeviceId(v as string)}
-                items={Object.fromEntries(devices.map((x) => [x.id, x.name]))}
-                description={devices.length === 0 ? "Add a device first." : undefined}
-              />
             </form>
             <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
               <Button onClick={closeDialog}>Cancel</Button>

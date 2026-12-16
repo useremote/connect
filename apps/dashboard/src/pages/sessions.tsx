@@ -51,7 +51,7 @@ export function SessionsPage() {
 
   const rows = sessions
     .map((s) => ({ s, d: devices.find((d) => d.id === s.deviceId) }))
-    .filter(({ s, d }) => !search || [s.user, s.client, s.ip, d?.name ?? ""].some((v) => v.toLowerCase().includes(search.toLowerCase())));
+    .filter(({ s, d }) => !search || [s.user, s.email ?? "", s.client, s.ip, d?.name ?? ""].some((v) => v.toLowerCase().includes(search.toLowerCase())));
   const pending = sessions.filter(s => s.pending).length;
   const active = sessions.length - pending;
 
@@ -87,7 +87,6 @@ export function SessionsPage() {
             size="sm"
             icon={<CellSignalHighIcon size={32} className="text-kumo-inactive" />}
             title={sessions.length ? "No sessions match" : "Nobody is connected"}
-            description={sessions.length ? "Try another search." : "Active sessions show up here."}
             className="py-12"
           />
         ) : (
@@ -118,6 +117,8 @@ export function SessionsPage() {
                             <span className="text-base text-kumo-default">{d?.name}</span>
                             {d?.os && <span className="hidden text-base text-kumo-subtle sm:inline">{d.os}</span>}
                             <span className="text-base text-kumo-subtle sm:hidden">{s.user}</span>
+                            {s.email && s.email !== s.user && <span className="wrap-anywhere text-sm text-kumo-subtle sm:hidden">{s.email}</span>}
+                            {s.emailVerified === false && <span className="text-sm sm:hidden">Email not verified</span>}
                             <span className="text-base text-kumo-subtle xl:hidden">{accessLabel[s.access]}</span>
                             {s.pending && <div><Badge variant="warning">Awaiting approval</Badge></div>}
                           </div>
@@ -128,6 +129,8 @@ export function SessionsPage() {
                           <Avatar initials={s.initials} />
                           <div className="grid justify-items-start gap-0.5">
                             <span className="text-base text-kumo-default">{s.user}</span>
+                            {s.email && s.email !== s.user && <span className="wrap-anywhere text-sm text-kumo-subtle">{s.email}</span>}
+                            {s.emailVerified === false && <Badge variant="warning">Email not verified</Badge>}
                             <RoleBadge role={s.role} />
                           </div>
                         </div>

@@ -83,7 +83,6 @@ export function DevicesPage() {
             size="sm"
             icon={<DesktopIcon size={32} className="text-kumo-inactive" />}
             title={devices.length === 0 ? "No devices yet" : "No devices match"}
-            description={devices.length === 0 ? owner ? "Add a computer to start connecting to it." : "Accept an invitation to see a device here." : "Try another search or status."}
             contents={
               owner && devices.length === 0 ? (
                 <Button variant="primary" icon={<PlusIcon />} onClick={() => openDialog("add-device")}>

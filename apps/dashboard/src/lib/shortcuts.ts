@@ -136,7 +136,8 @@ export interface BuiltIn {
 export const builtInShortcuts: readonly BuiltIn[] = [
   { keys: "?", does: "Open this reference", where: "Outside the picture" },
   { keys: "Ctrl+K", does: "Open the command palette", where: "Anywhere" },
+  { keys: "Ctrl+Shift+Alt+X", does: "Exit full screen. The computer does not receive the X", where: "Full screen" },
   { keys: "Hold Esc for 1 second", does: "Show the toolbar and free the mouse", where: "Full screen" },
   { keys: "Esc", does: "Goes to the computer. A single press does not leave full screen when the browser allows holding the key", where: "Full screen" },
-  { keys: "Click the picture", does: "Hide the toolbar and, with gaming mode, lock the mouse", where: "Full screen" },
+  { keys: "Click the picture", does: "Hide the toolbar and, with Gaming mode, capture the mouse", where: "Full screen" },
 ];

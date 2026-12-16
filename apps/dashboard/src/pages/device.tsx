@@ -75,7 +75,7 @@ function DeviceHeader({ device, tab }: { device: Device; tab: "overview" | "sett
 function NotFound() {
   return (
     <AppShell crumbs={[{ label: "Devices", href: "/devices" }, { label: "Not found" }]}>
-      <Empty title="This device isn't on the server" description="It may have been removed." contents={<Button onClick={() => navigate("/devices")}>Back to devices</Button>} />
+      <Empty title="This device isn't on the server" contents={<Button onClick={() => navigate("/devices")}>Back to devices</Button>} />
     </AppShell>
   );
 }
@@ -133,7 +133,6 @@ export function DeviceOverviewPage({ id }: { id: string }) {
               <Empty
                 size="sm"
                 title="Health data unavailable"
-                description={offline ? "This device is offline." : "This device hasn’t reported health data."}
                 className="py-8"
               />
             ) : (

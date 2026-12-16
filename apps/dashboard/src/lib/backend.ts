@@ -15,14 +15,24 @@ export interface PairingPreview {
   expiresAt: string;
 }
 
+/** A computer that asked to be paired in this browser (Pair on device), with the code it shows, to compare. */
+export interface PairingRequestPreview extends PairingPreview {
+  code: string;
+}
+
 /** A password sign-in may need the authenticator code next; single sign-on leaves the page. */
 export type SignInResult = Me | "needs-code" | "redirecting";
 
 /** An invitation. Only the owner may send one. The invited account is always a User. */
 export interface InviteRequest {
+  /** Optional. Empty, the first account to accept the link claims it. */
   email: string;
-  /** The device the invited person may use. */
-  deviceId: string;
+  /** Include all currently paired devices only when explicitly requested. */
+  allDevices: boolean;
+  /** Explicit selections. */
+  deviceIds: string[];
+  /** Optional: six letters or digits the recipient enters to accept. */
+  pin?: string;
   access: Access;
   /** A whole number from 1 to 8760. Set, the person is a Temporary User and loses access after that many hours. */
   hours?: number;
@@ -35,6 +45,12 @@ export interface Backend {
   previewDevice(pairingCode: string): Promise<PairingPreview>;
   /** Pairs the computer showing this code. Its name and icon come from the Remote app. */
   addDevice(pairingCode: string): Promise<void>;
+  /** The computer behind a Pair on device request. Nothing is used up. */
+  previewPairingRequest(request: string): Promise<PairingRequestPreview>;
+  /** Pairs the computer behind a Pair on device request. May ask the owner to confirm it's them. */
+  confirmPairingRequest(request: string): Promise<void>;
+  /** Ends a Pair on device request without pairing. */
+  denyPairingRequest(request: string): Promise<void>;
   editDevice(id: string, name: string, type: DeviceType, organization: Device["organization"]): Promise<void>;
   saveDeviceSettings(id: string, settings: DeviceSettings, name: string): Promise<void>;
   saveDevicePolicy(id: string, policy: DevicePolicy): Promise<void>;

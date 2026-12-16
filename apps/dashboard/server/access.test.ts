@@ -524,7 +524,10 @@ test("engine boundary rejects injected, binary-equivalent and elevated commands"
 test("email-bound links bind once after email verification and need explicit owner approval", async () => {
   const { host, id, credential } = await pair("Studio");
   const email = "recipient@example.test";
-  assert.equal((await api("/api/invitations", "POST", { deviceId: id, access: "view", delivery: "copy" })).status, 400);
+  // Email is optional: without one, the first account to accept claims the link.
+  assert.equal((await api("/api/invitations", "POST", { deviceId: id, access: "view", delivery: "copy" })).status, 201);
+  assert.equal(load().grants.at(-1)!.email, "");
+  assert.equal((await api("/api/invitations/" + load().grants.at(-1)!.id, "DELETE")).status, 204);
   const create = async (recipient = email) => {
     const response = await api("/api/invitations", "POST", { deviceId: id, email: recipient.toUpperCase(), access: "view", delivery: "copy", hours: 2 });
     assert.equal(response.status, 201);
@@ -592,6 +595,32 @@ test("email-bound links bind once after email verification and need explicit own
   await refused(id, signed);
   await rejected(hostSocket(id, credential), /401/);
   assert.ok((await snapshot()).history.some(h => h.id === session.id));
+});
+
+test("the owner may switch a host's virtual display, only to a mode it offers and not too often", async () => {
+  const { host, id } = await pair("Virtual");
+  host.send(JSON.stringify({ op: "health", enabled: true, uptime: 1, monitors: [{ id: 0, name: "A" }, { id: 1, name: "B" }],
+    virtualDisplay: { state: "off", savedMode: "1920x1080@60", modes: ["1920x1080@60", "2560x1440@120"] } }));
+  await new Promise(r => setTimeout(r, 25));
+  const viewer = await open(host, id, owner, "full");
+  let next = receive(host);
+  viewer.send("virtual on 3840x2160@144"); // not offered: dropped
+  viewer.send("virtual install"); // not a request: input denied would end the stream, so it must be dropped first
+  viewer.send("virtual on 2560x1440@120");
+  assert.deepEqual((await next).line, "virtual on 2560x1440@120");
+  next = receive(host);
+  viewer.send("virtual off"); // within two seconds of the last: dropped
+  viewer.send("display 1");
+  assert.equal((await next).line, "display 1");
+  // A host that stops offering it (its opt-in, the lock) takes the switch away at once.
+  host.send(JSON.stringify({ op: "health", enabled: true, uptime: 2, monitors: [{ id: 0, name: "A" }] }));
+  await new Promise(r => setTimeout(r, 2100));
+  next = receive(host);
+  viewer.send("virtual off");
+  viewer.send("display 0");
+  assert.equal((await next).line, "display 0");
+  viewer.close();
+  host.close();
 });
 
 test("users list one row per person, the owner for everyone, and real host and viewer details", async () => {
@@ -713,7 +742,7 @@ test("only the owner can read or start the update check", async (t) => {
     const signed = await member(email);
     assert.equal((await api("/api/update", "GET", undefined, signed)).status, 404);
     assert.equal((await api("/api/update/check", "POST", {}, signed)).status, 404);
-    assert.equal((await api("/api/update/channel", "PUT", { channel: "experimental" }, signed)).status, 404);
+    assert.equal((await api("/api/update/channel", "PUT", { channel: "dev" }, signed)).status, 404);
     assert.equal(load().updateChannel, undefined, "a member can't choose the channel");
     assert.equal(toGitHub(), 0, "a member never makes the dashboard ask GitHub");
     const owned = await api("/api/update");
@@ -725,10 +754,10 @@ test("only the owner can read or start the update check", async (t) => {
     if (check.buildChannel === "development") assert.equal(toGitHub(), 0);
     else assert.ok(toGitHub() >= 1);
     assert.equal((await api("/api/update/channel", "PUT", { channel: "nightly" })).status, 400);
-    const chosen = await api("/api/update/channel", "PUT", { channel: "beta" });
+    const chosen = await api("/api/update/channel", "PUT", { channel: "dev" });
     assert.equal(chosen.status, 200);
-    assert.equal((await chosen.json() as { channel: string }).channel, "beta");
-    assert.equal(load().updateChannel, "beta");
+    assert.equal((await chosen.json() as { channel: string }).channel, "dev");
+    assert.equal(load().updateChannel, "dev");
   } finally {
     update(d => { d.grants = d.grants.filter(g => g.id !== "updates"); delete d.updateChannel; });
     host.terminate();
