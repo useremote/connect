@@ -3,15 +3,13 @@
 import { memo, useCallback, useEffect, useRef, useState, type ClipboardEvent, type CompositionEvent, type FormEvent, type KeyboardEvent } from "react";
 import { Banner } from "@cloudflare/kumo/components/banner";
 import { Button } from "@cloudflare/kumo/components/button";
-import { Dialog } from "@cloudflare/kumo/components/dialog";
 import { Empty } from "@cloudflare/kumo/components/empty";
-import { FingerprintIcon, IdentificationCardIcon, StopIcon, TerminalWindowIcon } from "@phosphor-icons/react";
+import { StopIcon, TerminalWindowIcon } from "@phosphor-icons/react";
 import {
   Bucket, INPUT_BURST_BYTES, INPUT_BYTES_PER_SECOND, INPUT_MAX_BYTES, MAX_COLS, MAX_ROWS, MIN_COLS, MIN_ROWS, PASTE_MAX_BYTES, utf8Bytes,
 } from "@remote/shared/terminal";
-import { authenticatePasskey, call, ReverificationRequired } from "../lib/remote-backend";
-import type { AuthSettings } from "../lib/types";
-import { AuthenticatorCode, CurrentPassword } from "./sign-in";
+import { call, ReverificationRequired } from "../lib/remote-backend";
+import { ConfirmIdentity, type Methods } from "../components/confirm-identity";
 import { navigate } from "../lib/router";
 import { toasts, useStore } from "../lib/store";
 import { chunks, keyInput, LEAVE_KEY, leavesTerminal, PALETTE, Screen, type Cell, type Style } from "../lib/vt";
@@ -21,70 +19,6 @@ import { AppShell } from "../components/shell";
 type Active = { id: string; device: string; user: string; client: string; since: string; state: "open" | "opening"; idleEndsAt: string; endsAt: string };
 type Availability = { available: boolean; reason?: string; limits: { idleMinutes: number; hours: number }; active?: Active };
 type Phase = "checking" | "idle" | "opening" | "open" | "ended";
-type Methods = AuthSettings & { passkeys: unknown[] };
-
-function ConfirmIdentity({ methods, name, cancel, retry }: { methods?: Methods; name: string; cancel: () => void; retry: () => void }) {
-  const [busy, setBusy] = useState<"passkey" | "password" | "sso" | null>(null);
-  const [password, setPassword] = useState("");
-  const [code, setCode] = useState("");
-  const [error, setError] = useState("");
-  const close = () => {
-    setPassword("");
-    setCode("");
-    setError("");
-    cancel();
-  };
-  const confirm = async (method: NonNullable<typeof busy>) => {
-    if (busy) return;
-    setBusy(method);
-    setError("");
-    try {
-      if (method === "sso") {
-        const { url } = await call<{ url: string }>("POST", "/api/auth/reverify/sso", { next: location.pathname });
-        location.assign(url);
-        return;
-      }
-      if (method === "passkey") await authenticatePasskey("reverify");
-      else await call("POST", "/api/auth/reverify/password", { password, code });
-      close();
-      retry();
-    } catch (e) {
-      setCode("");
-      setError(e instanceof Error ? e.message : "Couldn't confirm your identity. Try again.");
-    } finally {
-      setBusy(null);
-    }
-  };
-  return (
-    <Dialog.Root open={!!methods} onOpenChange={open => { if (!open && !busy) close(); }}>
-      <Dialog size="base" className="grid gap-5 p-6">
-        <div className="grid gap-1.5">
-          <Dialog.Title className="text-lg font-semibold">Confirm it's you</Dialog.Title>
-          <Dialog.Description className="text-sm text-kumo-subtle">Verify your identity to open a terminal on {name}.</Dialog.Description>
-        </div>
-        {methods?.password && (
-          <form className="grid gap-4" onSubmit={e => { e.preventDefault(); void confirm("password"); }}>
-            <CurrentPassword value={password} onChange={setPassword} />
-            {methods.totp && <AuthenticatorCode value={code} onChange={setCode} />}
-            <Button className="w-full justify-center" variant="primary" type="submit" disabled={!!busy} loading={busy === "password"}>Confirm</Button>
-          </form>
-        )}
-        {error && <p role="alert" className="text-sm text-kumo-danger">{error}</p>}
-        <div className="grid gap-2">
-          {!!methods?.passkeys.length && (
-            <Button className="w-full justify-center" variant={methods.password ? "secondary" : "primary"} icon={<FingerprintIcon />} disabled={!!busy} loading={busy === "passkey"} onClick={() => void confirm("passkey")}>
-              Continue with passkey
-            </Button>
-          )}
-          {methods?.sso?.linked && (
-            <Button className="w-full justify-center" icon={<IdentificationCardIcon />} disabled={!!busy} loading={busy === "sso"} onClick={() => void confirm("sso")}>Single sign-on</Button>
-          )}
-          <Button className="w-full justify-center" variant="ghost" disabled={!!busy} onClick={close}>Cancel</Button>
-        </div>
-      </Dialog>
-    </Dialog.Root>
-  );
-}
 
 const FG = PALETTE[7];
 const BG = "#0d1117";
@@ -446,7 +380,8 @@ function TerminalView({ id, name }: { id: string; name: string }) {
           )
         }
       />
-      <ConfirmIdentity methods={methods} name={name} cancel={() => setMethods(undefined)} retry={() => void open()} />
+      <ConfirmIdentity methods={methods} description={`Verify your identity to open a terminal on ${name}.`} ssoNext={location.pathname}
+        cancel={() => setMethods(undefined)} retry={() => { setMethods(undefined); void open(); }} />
       {problem && <Banner variant="error" title="Couldn't check this computer" description={problem} />}
       {other && (
         <Banner

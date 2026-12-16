@@ -1,7 +1,7 @@
 ﻿import { useEffect, useState } from "react";
 import { Button } from "@cloudflare/kumo/components/button";
 import { Text } from "@cloudflare/kumo/components/text";
-import { call } from "../lib/remote-backend";
+import { call, withStepUp } from "../lib/remote-backend";
 import { Card, LocalTimestamp, Row } from "./common";
 
 type Browser = { id: string; current: boolean; client: string; created: string; expires: string };
@@ -15,7 +15,7 @@ export function BrowserSessions() {
     setMessage("");
     try {
       if (revoke) {
-        await call("DELETE", "/api/browsers/" + revoke);
+        await withStepUp(() => call("DELETE", "/api/browsers/" + revoke), "Signing out another browser needs a recent sign-in.");
         setRows(old => old.filter(row => row.id !== revoke));
         setMessage("Browser signed out.");
       }

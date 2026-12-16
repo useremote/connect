@@ -33,7 +33,11 @@ after(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
+/** These tests move the clock: keep the owner's sign-in recently verified, as the dashboard's "Confirm it's you" would. */
+const fresh = () => update(d => { for (const s of Object.values(d.sessions)) if (s.member === undefined) s.verifiedAt = Date.now(); });
+
 function api(path: string, method = "GET", body?: object, cookie = owner, from = origin) {
+  if (method !== "GET") fresh();
   return fetch(base + path, { method, headers: { origin: from, cookie, "content-type": "application/json" }, body: body && JSON.stringify(body) });
 }
 

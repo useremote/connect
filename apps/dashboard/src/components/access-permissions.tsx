@@ -15,7 +15,8 @@ import { Card, ConfirmDialog, LocalTimestamp, Row } from "./common";
 const labels = { clipboard: "Clipboard sync", files: "File transfers", elevated: "Elevated keys" } as const;
 type Permission = keyof typeof labels;
 const permissions = Object.keys(labels) as Permission[];
-const defaults: Required<GrantPermissions> = { clipboard: true, files: false, elevated: true };
+// Matches the server: file transfers and elevated keys are opt-in for each person.
+const defaults: Required<GrantPermissions> = { clipboard: true, files: false, elevated: false };
 const maxMinutes = 7 * 24 * 60;
 
 function permissionLimit(key: Permission, access: Access, privacy?: DevicePolicy["privacy"]) {

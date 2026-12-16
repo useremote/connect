@@ -4,7 +4,7 @@ import { randomBytes, randomInt, timingSafeEqual } from "node:crypto";
 import nodemailer from "nodemailer";
 import { config } from "./config.ts";
 import { HttpError, cookie, cookies, jsonBody, send, text, type Routes } from "./http.ts";
-import { active, hashToken, identity, load, memberSession, update, type Access, type AuthData, type Grant } from "./store.ts";
+import { active, hashToken, identity, load, memberSession, requireStepUp, update, type Access, type AuthData, type Grant } from "./store.ts";
 
 function address(value: unknown) {
   const email = text(value).toLowerCase();
@@ -157,9 +157,13 @@ export const inviteRoutes: Routes = {
       id: randomBytes(16).toString("hex"), deviceId: text(body.deviceId), email, access,
       digest: hashToken(token), inviteUntil: Date.now() + 7 * 86400_000,
       expiresAt: null, hours,
+      // Explicit, so a dashboard that reads a missing value as on (before elevated keys were opt-in) agrees (A-1).
+      permissions: { elevated: false },
     };
     const owner = update(d => {
-      if (!d.owner || identity(cookies(req)[config.sessionCookie], d)?.id !== d.owner.id) throw invalid();
+      const token = cookies(req)[config.sessionCookie];
+      if (!d.owner || identity(token, d)?.id !== d.owner.id) throw invalid();
+      requireStepUp(d, token);
       if (!d.devices.some(device => device.id === grant.deviceId)) throw new HttpError(404, "Device not found.");
       if (email && (email === d.owner.email.toLowerCase() || d.grants.some(g => g.email === email && g.deviceId === grant.deviceId && active(g)))) {
         throw new HttpError(409, "This person already has access or a pending invitation.");
@@ -175,9 +179,11 @@ export const inviteRoutes: Routes = {
   "POST /api/invitations/:id/approve": async (req, res, params) => {
     const email = address((await jsonBody<{ email: string }>(req)).email);
     const approved = update(d => {
-      if (!d.owner || identity(cookies(req)[config.sessionCookie], d)?.id !== d.owner.id) throw invalid();
+      const token = cookies(req)[config.sessionCookie];
+      if (!d.owner || identity(token, d)?.id !== d.owner.id) throw invalid();
       const g = d.grants.find(g => g.id === params.id);
       if (!g?.pendingApproval || g.email !== email || !active(g) || !d.devices.some(x => x.id === g.deviceId)) throw invalid();
+      requireStepUp(d, token);
       activate(g);
       return { owner: d.owner, deviceId: g.deviceId };
     });

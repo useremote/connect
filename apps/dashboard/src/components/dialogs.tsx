@@ -1,4 +1,5 @@
 import { Switch } from "@cloudflare/kumo/components/switch";
+import { Banner } from "@cloudflare/kumo/components/banner";
 import { useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
 import { Button } from "@cloudflare/kumo/components/button";
 import { Dialog } from "@cloudflare/kumo/components/dialog";
@@ -23,6 +24,8 @@ import { deviceIcons } from "../lib/icons";
 import { ConfirmDialog, cx, req } from "./common";
 import { DevicePowerDialog, DevicePowerItems } from "./device-power";
 import { DeviceWakeDialog } from "./device-wake";
+import { StepUpDialog } from "./confirm-identity";
+import { backend, type PairingPreview } from "../lib/backend";
 
 // ---------- features Remote doesn't have yet ----------
 
@@ -221,8 +224,15 @@ function AddDeviceDialog() {
   const d = useDialog("add-device");
   const [code, setCode] = useState("");
   const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  // Pairing has two steps: the code shows which computer is waiting and where it connected from, then the owner pairs it.
+  const [preview, setPreview] = useState<PairingPreview | null>(null);
   useLayoutEffect(() => {
-    if (d.open) setCode("");
+    if (d.open) {
+      setCode("");
+      setError("");
+      setPreview(null);
+    }
   }, [d.open]);
   return (
     <Dialog.Root open={d.open} onOpenChange={d.onOpenChange}>
@@ -250,7 +260,18 @@ function AddDeviceDialog() {
           className="grid gap-4"
           onSubmit={async (e) => {
             e.preventDefault();
+            if (busy) return;
             setBusy(true);
+            setError("");
+            if (!preview) {
+              try {
+                setPreview(await backend.previewDevice(code.trim()));
+              } catch (failure) {
+                setError(failure instanceof Error ? failure.message : "Couldn't check that code.");
+              }
+              setBusy(false);
+              return;
+            }
             const ok = await actions.addDevice(code.trim());
             setBusy(false);
             if (ok) closeDialog();
@@ -260,18 +281,42 @@ function AddDeviceDialog() {
             label={req("Pairing code")}
             placeholder="XXXXX-XXXXX"
             value={code}
-            onChange={(e) => setCode(e.currentTarget.value.toUpperCase())}
+            onChange={(e) => {
+              setCode(e.currentTarget.value.toUpperCase());
+              setPreview(null);
+              setError("");
+            }}
             autoComplete="off"
             autoCapitalize="characters"
             spellCheck={false}
             maxLength={13}
             required
           />
+          {error && <p role="alert" className="text-sm text-kumo-danger">{error}</p>}
+          {preview && (
+            <div className="grid gap-3" aria-live="polite">
+              <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 text-base">
+                <dt className="text-kumo-subtle">Computer</dt>
+                <dd className="truncate font-medium">{preview.name}</dd>
+                <dt className="text-kumo-subtle">Connected from</dt>
+                <dd className="font-mono break-all" data-testid="pairing-ip">
+                  {preview.ip}{preview.sameAddress ? <span className="font-sans text-kumo-subtle"> (same address as this browser)</span>
+                    : preview.sameNetwork && <span className="font-sans text-kumo-subtle"> (same network as this browser)</span>}
+                </dd>
+              </dl>
+              <Banner
+                variant="alert"
+                size="sm"
+                title="Only pair a code from your own computer"
+                description="Pairing lets this computer connect to your dashboard and receive your keystrokes when you control it. Never enter a code someone sent you or read out to you. If you don't recognize the address, cancel."
+              />
+            </div>
+          )}
         </form>
         <Actions>
           <Button onClick={closeDialog}>Cancel</Button>
           <Button variant="primary" type="submit" form="add-device" loading={busy}>
-            Pair device
+            {preview ? "Pair device" : "Continue"}
           </Button>
         </Actions>
       </Dialog>
@@ -434,6 +479,7 @@ export function GlobalDialogs() {
       <DeviceConfirms />
       <EditDeviceDialog />
       <AddDeviceDialog />
+      <StepUpDialog />
       <InviteDialog />
       <SimpleConfirms />
     </>

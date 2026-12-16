@@ -15,9 +15,11 @@
 // the packet. Nothing confirms the computer woke: it shows as online once it has started and connected.
 //
 // REMOTE_WAKE_DIRECT=1 lets this server send the packet itself when no relay is available. Use it only when the
-// dashboard runs on the same network as the computers: broadcasts don't cross routers.
+// dashboard runs on the same network as the computers: broadcasts don't cross routers. It sends only to the broadcast
+// address of one of this server's own IPv4 networks, so a computer's report can't aim packets anywhere else.
 import { randomBytes } from "node:crypto";
 import { createSocket } from "node:dgram";
+import { networkInterfaces } from "node:os";
 import type { IncomingMessage } from "node:http";
 import { WebSocket } from "ws";
 import {
@@ -214,12 +216,28 @@ function warnings(info: WakeInfo | undefined): string[] {
   return out;
 }
 
+/** This server's own IPv4 networks. Tests list theirs in REMOTE_TEST_WAKE_INTERFACES, as "192.168.1.2/24,...". */
+function ownNetworks(): { ipv4: string; prefix: number }[] {
+  const test = process.env.REMOTE_TEST_WAKE_INTERFACES;
+  if (test !== undefined) return test.split(",").filter(Boolean).map(x => ({ ipv4: x.split("/")[0]!, prefix: Number(x.split("/")[1]) }));
+  return Object.values(networkInterfaces()).flat().flatMap(i =>
+    i && i.family === "IPv4" && !i.internal && i.cidr ? [{ ipv4: i.address, prefix: Number(i.cidr.split("/")[1]) }] : []);
+}
+
+/** In direct mode, the target's best adapter on a network this server is on itself, or undefined. */
+function directAdapter(target: PairedDevice): WakeAdapter | undefined {
+  if (!direct()) return;
+  const own = ownNetworks().filter(o => validPrefix(o.prefix));
+  return [...(target.wake?.adapters ?? [])].sort((a, b) => rank(a) - rank(b))
+    .find(a => own.some(o => sameSubnet(o, a) && broadcastAddress(o.ipv4, o.prefix) === a.broadcast));
+}
+
 /** Why the computer can't be woken now, or undefined when it can be asked. */
 function blocked(d: AuthData, target: PairedDevice, plans: Plan[]): string | undefined {
   if (online(d, target.id)) return `${target.name} is already online.`;
   if (!target.wake?.adapters.length)
     return `The dashboard doesn’t know ${target.name}’s network adapter. Connect it once with an up-to-date Remote and Share system details on.`;
-  if (plans.length || direct()) return;
+  if (plans.length || directAdapter(target)) return;
   const relays = d.devices.filter(x => x.id !== target.id && links.get(x.id)?.relay && online(d, x.id));
   return relays.length
     ? `No relay is on ${target.name}’s network. ${relays.map(r => r.name).join(", ")} can wake computers, but on a different network.`
@@ -298,7 +316,7 @@ export const wakeRoutes: Routes = {
     const reason = blocked(d, target, plans);
     send(res, 200, {
       available: !reason, ...(reason ? { reason } : {}), online: online(d, target.id),
-      relays: plans.map(p => ({ id: p.relay.id, name: p.relay.name })), direct: direct() && !plans.length,
+      relays: plans.map(p => ({ id: p.relay.id, name: p.relay.name })), direct: !plans.length && !!directAdapter(target),
       info: pick(target.wake) ?? null, warnings: warnings(target.wake),
     });
   },
@@ -332,7 +350,11 @@ export const wakeRoutes: Routes = {
     if (!plan) {
       // Direct mode, only when no relay is on the computer's network.
       const adapters = [...target.wake!.adapters].sort((a, b) => rank(a) - rank(b));
-      const network = adapters[0]!;
+      const network = directAdapter(target);
+      if (!network) {
+        audit("Wake request refused: the dashboard server isn't on this computer's network");
+        throw new HttpError(409, `The dashboard server isn’t on ${target.name}’s network, so it can’t send the wake packet.`);
+      }
       const macs = adapters.filter(a => sameSubnet(a, network)).map(a => a.mac).slice(0, WAKE_MAX_MACS);
       try {
         const packets = await sendMagicPackets(macs, directDestinations(network.broadcast));

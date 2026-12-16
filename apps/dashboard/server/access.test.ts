@@ -39,7 +39,11 @@ after(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
+/** These tests move the clock: keep the owner's sign-in recently verified, as the dashboard's "Confirm it's you" would. */
+const fresh = () => update(d => { for (const s of Object.values(d.sessions)) if (s.member === undefined) s.verifiedAt = Date.now(); });
+
 function api(path: string, method = "GET", body?: object, cookie = owner) {
+  if (method !== "GET") fresh();
   return fetch(base + path, { method, headers: { origin, cookie, "content-type": "application/json" }, body: JSON.stringify(body) });
 }
 
@@ -233,6 +237,21 @@ test("mail-bound invitations, member isolation, live expiry and revocation", { t
     assert.equal((await accept(signed)).status, 200);
     await refused(id, signed);
     assert.equal((await api("/api/invitations/" + grant.id + "/approve", "POST", { email })).status, 204);
+    // Elevated keys are opt-in: a Full Access invitation alone streams without them, and its engine runs below full.
+    if (access === "full") {
+      const plain = new WebSocket(ws + "/api/stream/" + id, { headers: { origin, cookie: signed } });
+      const message = receive(host);
+      await once(plain, "open");
+      const hello = receive(plain);
+      plain.send(JSON.stringify({ access: "full", allowElevatedInput: true }));
+      assert.equal((await message).access, "user");
+      const first = await hello;
+      assert.deepEqual([first.access, first.permissions?.elevated], ["full", false]);
+      const stopped = receive(host);
+      plain.close();
+      assert.equal((await stopped).op, "stop");
+      assert.equal((await api("/api/grants/" + grant.id + "/permissions", "PUT", { elevated: true })).status, 204);
+    }
     assert.equal((await accept(signed)).status, 403);
     assert.equal((await api("/api/invitations", "POST", {}, signed)).status, 404);
     assert.equal((await api("/api/auth/settings", "GET", undefined, signed)).status, 404);
@@ -694,14 +713,24 @@ test("only the owner can read or start the update check", async (t) => {
     const signed = await member(email);
     assert.equal((await api("/api/update", "GET", undefined, signed)).status, 404);
     assert.equal((await api("/api/update/check", "POST", {}, signed)).status, 404);
+    assert.equal((await api("/api/update/channel", "PUT", { channel: "experimental" }, signed)).status, 404);
+    assert.equal(load().updateChannel, undefined, "a member can't choose the channel");
     assert.equal(toGitHub(), 0, "a member never makes the dashboard ask GitHub");
     const owned = await api("/api/update");
     assert.equal(owned.status, 200);
-    assert.ok(Array.isArray((await owned.json() as { releases: unknown[] }).releases));
+    const check = await owned.json() as { releases: unknown[]; buildChannel: string; channel: string };
+    assert.ok(Array.isArray(check.releases));
     assert.equal((await api("/api/update/check", "POST", {})).status, 200);
-    assert.ok(toGitHub() >= 1);
+    // A development build (tests run without a build stamp) never asks GitHub; a stamped build does.
+    if (check.buildChannel === "development") assert.equal(toGitHub(), 0);
+    else assert.ok(toGitHub() >= 1);
+    assert.equal((await api("/api/update/channel", "PUT", { channel: "nightly" })).status, 400);
+    const chosen = await api("/api/update/channel", "PUT", { channel: "beta" });
+    assert.equal(chosen.status, 200);
+    assert.equal((await chosen.json() as { channel: string }).channel, "beta");
+    assert.equal(load().updateChannel, "beta");
   } finally {
-    update(d => { d.grants = d.grants.filter(g => g.id !== "updates"); });
+    update(d => { d.grants = d.grants.filter(g => g.id !== "updates"); delete d.updateChannel; });
     host.terminate();
     await api("/api/devices/" + id, "DELETE");
   }

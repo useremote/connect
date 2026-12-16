@@ -17,6 +17,30 @@ type ServerSettings = AuthSettings & { passkeys: ServerCredential[] };
 
 export class ReverificationRequired extends Error {}
 
+type StepUpHandler = (reason: string) => Promise<boolean>;
+let stepUpHandler: StepUpHandler | null = null;
+
+/** The mounted "Confirm it's you" dialog registers here. Returns the function that unregisters it. */
+export function setStepUpHandler(handler: StepUpHandler) {
+  stepUpHandler = handler;
+  return () => {
+    if (stepUpHandler === handler) stepUpHandler = null;
+  };
+}
+
+const LASTING = "This gives someone lasting access, so confirm your identity first.";
+
+/** Runs an action that may need a recent sign-in. If the server asks for one, the owner confirms and it runs once more. */
+export async function withStepUp<T>(action: () => Promise<T>, reason = LASTING): Promise<T> {
+  try {
+    return await action();
+  } catch (e) {
+    if (!(e instanceof ReverificationRequired) || !stepUpHandler) throw e;
+    if (!(await stepUpHandler(reason))) throw new Error("You didn't confirm it's you, so nothing changed.");
+    return action();
+  }
+}
+
 export async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
   const res = await fetch(path, {
     method,
@@ -237,15 +261,18 @@ async function change(method: string, path: string, body?: unknown) {
 }
 
 async function changePermissions(method: string, path: string, body?: unknown) {
-  await call(method, path, body);
+  // Narrowing goes through at once. Widening may ask the owner to confirm it's them first.
+  await withStepUp(() => call(method, path, body));
   // A successful write must not be retried because the subsequent snapshot could not load.
   await dashboard().catch(error => failed("Couldn't refresh the dashboard after updating permissions", error));
 }
 
 const devices = {
   refreshDashboard: dashboard,
-  approveInvite: (id, email) => change("POST", "/api/invitations/" + id + "/approve", { email }),
-  addDevice: pairingCode => change("POST", "/api/devices", { pairingCode }),
+  approveInvite: (id, email) => withStepUp(() => change("POST", "/api/invitations/" + id + "/approve", { email })),
+  previewDevice: pairingCode => call("POST", "/api/devices/preview", { pairingCode }),
+  addDevice: pairingCode => withStepUp(() => change("POST", "/api/devices", { pairingCode }),
+    "Pairing lets this computer connect to your dashboard, so confirm your identity first."),
   removeDevice: id => change("DELETE", "/api/devices/" + id),
   editDevice: (id, name, type, organization) => change("PATCH", "/api/devices/" + id, { name, type, organization }),
   saveDeviceSettings: (id, settings, name) => change("PATCH", "/api/devices/" + id, { settings, name }),
@@ -255,7 +282,7 @@ const devices = {
   revokeTemporaryPermission: id => changePermissions("DELETE", "/api/overrides/" + encodeURIComponent(id)),
   saveServer: settings => change("PUT", "/api/settings", settings),
   async inviteUser(req) {
-    const result = await call<{ url: string }>("POST", "/api/invitations", req);
+    const result = await withStepUp(() => call<{ url: string }>("POST", "/api/invitations", req));
     await dashboard();
     return result;
   },

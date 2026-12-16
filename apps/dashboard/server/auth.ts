@@ -34,7 +34,7 @@ import {
   type AuthenticationResponseJSON,
   type RegistrationResponseJSON,
 } from "@simplewebauthn/server";
-import { attempt, checkRate, checkStart, countFailure, recordFailure, reverified, sessionHash } from "./reverify.ts";
+import { attempt, checkCodeRate, checkStart, countFailure, recordCodeFailure, recordFailure, reserve, reverified, sessionHash } from "./reverify.ts";
 import { config } from "./config.ts";
 import { HttpError, cookie, cookies, jsonBody, send, text, type Routes } from "./http.ts";
 import { clearPending, peekPending, startPending, takePending, type Pending } from "./pending.ts";
@@ -210,20 +210,30 @@ export const publicRoutes: Routes = {
 
   "POST /api/auth/login/password": async (req, res) => {
     const body = await jsonBody<{ email: string; password: string }>(req);
-    checkRate("Password");
-    const { owner, password, totp, revision } = load();
-    const email = text(body.email).toLowerCase();
-    const given = typeof body.password === "string" ? body.password : "";
-    const emailMatches = !!owner?.email && owner.email.toLowerCase() === email;
-    const ok = (await verifyPassword(given, password && emailMatches ? password.hash : DUMMY_HASH)) && !!password && emailMatches;
+    // Hold a place in the limit before the slow hash, so simultaneous guesses count against it too.
+    const release = reserve("Password");
+    let ok: boolean, owner: Owner | null, password: AuthData["password"], totp: AuthData["totp"], revision: string;
+    try {
+      ({ owner, password, totp, revision } = load());
+      const email = text(body.email).toLowerCase();
+      const given = typeof body.password === "string" ? body.password : "";
+      const emailMatches = !!owner?.email && owner.email.toLowerCase() === email;
+      ok = (await verifyPassword(given, password && emailMatches ? password.hash : DUMMY_HASH)) && !!password && emailMatches;
+      if (!ok) {
+        // Only the email that was tried is kept, never the password.
+        // Counted whether or not there is an owner yet, so guessing can't go faster before setup or after a reset.
+        if (owner) recordFailure("Password", req, owner.id, email, "Password sign-in failed");
+        else countFailure("Password");
+      }
+    } finally {
+      release();
+    }
     if (!ok) {
-      // Only the email that was tried is kept, never the password.
-      // Counted whether or not there is an owner yet, so guessing can't go faster before setup or after a reset.
-      if (owner) recordFailure("Password", req, owner.id, email, "Password sign-in failed");
-      else countFailure("Password");
       throw new HttpError(401, password ? "That email and password don't match." : "Password sign-in isn't set up. Sign in with a passkey, then set a password in Account > Authentication.");
     }
     if (totp) {
+      // Wrong codes are limited across sign-ins too: while this network's or the account's limit is reached, no new code step starts.
+      checkCodeRate(req, owner!.id);
       requireRevision(load(), revision);
       return send(res, 200, { needsCode: true }, [startPending({ kind: "code", revision })]);
     }
@@ -235,9 +245,16 @@ export const publicRoutes: Routes = {
     const step = peekPending(req, "code");
     const { owner, totp } = load();
     if (!owner || !totp) throw new HttpError(409, "The authenticator app was turned off. Sign in again.");
+    // One budget for wrong codes across every sign-in from this network, not only this one's five tries (reverify.ts).
+    try {
+      checkCodeRate(req, owner.id);
+    } catch (e) {
+      step.done();
+      throw e;
+    }
     const used = verifyCode(totp.secret, code, totp.lastStep);
     if (used === null) {
-      failedSignIn(owner.id, owner.email || owner.name, "Authenticator code refused", clientAddress(req));
+      recordCodeFailure(req, owner.id, owner.email || owner.name);
       step.fail("That code isn't right. Check your authenticator app and try again.");
     }
     step.done();

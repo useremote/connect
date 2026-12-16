@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { WebSocket } from "ws";
 import { STREAM_RESTART_CLOSE } from "@remote/engine-client";
+import type { Grant } from "./store.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "remote-permissions-"));
 const origin = "http://localhost:5173";
@@ -30,8 +31,10 @@ after(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
+/** These tests move the clock: keep the owner's sign-in recently verified, as the dashboard's "Confirm it's you" would. */
+const fresh = () => update(d => { for (const s of Object.values(d.sessions)) if (s.member === undefined) s.verifiedAt = Date.now(); });
 const api = (path: string, method = "GET", body?: object, as = owner) =>
-  fetch(base + path, { method, headers: { origin, cookie: as, "content-type": "application/json" }, body: body && JSON.stringify(body) });
+  (method !== "GET" && fresh(), fetch(base + path, { method, headers: { origin, cookie: as, "content-type": "application/json" }, body: body && JSON.stringify(body) }));
 
 async function receive(socket: WebSocket, ms = 3000) {
   const [payload] = await once(socket, "message", { signal: AbortSignal.timeout(ms) });
@@ -80,7 +83,9 @@ async function pair(name: string) {
 }
 
 function grant(email: string, deviceId: string, access: "full" | "user" | "view") {
-  update(d => { d.grants.push({ id: "g-" + email + deviceId, email, deviceId, access, expiresAt: null, inviteUntil: Date.now() + 60_000, accepted: true }); });
+  // Elevated keys are opt-in for members: these grants turn them on, as the owner would for Full Access.
+  update(d => { d.grants.push({ id: "g-" + email + deviceId, email, deviceId, access, expiresAt: null, inviteUntil: Date.now() + 60_000, accepted: true,
+    permissions: { elevated: true } } as Grant); });
   return cookie(memberSession(email));
 }
 

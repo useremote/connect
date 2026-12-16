@@ -5,6 +5,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import assert from "node:assert/strict";
+import { WebSocket } from "ws";
 
 const temp = mkdtempSync(join(tmpdir(), "remote-ui-"));
 process.env.REMOTE_AUTH_FILE = join(temp, "auth.json");
@@ -33,10 +34,11 @@ const shot = async name => {
 try {
   await page.route("**/api/update", route => route.fulfill({ json: { current: "0.1.0", releases: [] } }));
   await page.goto(origin);
-  await page.evaluate(async () => fetch("/api/auth/setup/password", {
+  const password = crypto.randomUUID();
+  await page.evaluate(async password => fetch("/api/auth/setup/password", {
     method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ email: "owner@example.test", name: "Owner", password: crypto.randomUUID() })
-  }).then(r => r.status));
+    body: JSON.stringify({ email: "owner@example.test", name: "Owner", password })
+  }).then(r => r.status), password);
   update(d => d.devices.push({ id: "a".repeat(32), fingerprint: "local", type: "desktop", name: "Test desktop", settings: {} }));
   await page.goto(origin + "/devices");
   for (const width of [1280, 390]) {
@@ -53,10 +55,37 @@ try {
     const file = await download;
     assert.equal(file.suggestedFilename(), "dashboard.remote-setup");
     assert.equal((await import("node:fs")).readFileSync(await file.path(), "utf8"), "remote-setup:" + origin);
-    await add.getByRole("button", { name: "Pair device" }).click();
-    await page.getByText("Invalid or expired pairing code.").first().waitFor();
+    await add.getByRole("button", { name: "Continue" }).click();
+    await add.getByRole("alert").getByText("Invalid or expired pairing code.").waitFor();
     await page.keyboard.press("Escape");
   }
+  // A real code first shows where the waiting computer connected from, with a warning. A sign-in more than a few
+  // minutes old is confirmed in "Confirm it's you", then pairing goes ahead.
+  const enrolling = new WebSocket(origin.replace("http:", "ws:") + "/api/enroll");
+  await once(enrolling, "open");
+  const codeReply = once(enrolling, "message");
+  enrolling.send(JSON.stringify({ op: "enroll", name: "Support laptop", type: "laptop" }));
+  const { code } = JSON.parse((await codeReply)[0].toString());
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await button("Add device").click();
+  const pairing = page.getByRole("dialog");
+  await pairing.getByLabel("Pairing code", { exact: false }).fill(code);
+  await pairing.getByRole("button", { name: "Continue" }).click();
+  await pairing.getByTestId("pairing-ip").getByText("127.0.0.1").waitFor();
+  await pairing.getByText("Only pair a code from your own computer").waitFor();
+  await pairing.getByText("Support laptop").waitFor();
+  await shot("add-device-preview");
+  update(d => { for (const s of Object.values(d.sessions)) delete s.verifiedAt; });
+  const enrolled = once(enrolling, "message");
+  await pairing.getByRole("button", { name: "Pair device" }).click();
+  const confirm = page.getByRole("dialog", { name: "Confirm it's you" });
+  await confirm.getByLabel("Password", { exact: false }).fill(password);
+  await shot("add-device-confirm");
+  await confirm.getByRole("button", { name: "Confirm" }).click();
+  assert.equal(JSON.parse((await enrolled)[0].toString()).op, "enrolled");
+  await page.getByText("Device paired").first().waitFor();
+  assert.ok(load().devices.some(d => d.name === "Support laptop"));
+  enrolling.terminate();
   await page.setViewportSize({ width: 1280, height: 720 });
   await page.goto(origin + "/devices/" + "a".repeat(32));
   await button("Edit Test desktop").click();

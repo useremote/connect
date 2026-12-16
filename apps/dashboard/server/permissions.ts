@@ -6,7 +6,7 @@
 import { randomBytes } from "node:crypto";
 import type { IncomingMessage } from "node:http";
 import { cookies, HttpError, jsonBody, send, text, type Routes } from "./http.ts";
-import { active, identity, update, type Access, type AuthData, type Grant } from "./store.ts";
+import { active, identity, requireStepUp, update, type Access, type AuthData, type Grant } from "./store.ts";
 import { config } from "./config.ts";
 import { activity, clientAddress } from "./activity.ts";
 
@@ -87,9 +87,9 @@ export function capabilities(d: AuthData, token: string | undefined, deviceId: s
   let granted: Required<GrantPermissions> = { clipboard: true, files: true, elevated: true };
   if (person && person.id !== d.owner?.id) {
     const grant = grantFor(d, person.email, deviceId);
-    const own = grant?.permissions ?? {};
-    // Least privilege for files: only an explicit grant or override allows them.
-    granted = { clipboard: own.clipboard !== false, files: own.files === true, elevated: own.elevated !== false };
+    // Least privilege for files and elevated keys: only an explicit grant or override allows them.
+    // Grants from before elevated keys were opt-in were given elevated: true when loaded (store.ts).
+    granted = grantPermissions(grant ?? ({} as Grant));
     for (const o of overrideFor(d, person.email, deviceId)) for (const key of PERMISSION_KEYS) if (o.permissions?.[key] === true) granted[key] = true;
   }
   return {
@@ -134,9 +134,9 @@ export function prunePermissions(d: AuthData) {
   if (s.overrides) s.overrides = s.overrides.filter(o => ids.has(o.deviceId) && o.expiresAt > Date.now() && grantFor(d, o.email, o.deviceId)?.id === o.grantId);
 }
 
-export function grantPermissions(g: Grant) {
+export function grantPermissions(g: Grant): Required<GrantPermissions> {
   const own = (g as StoredGrant).permissions ?? {};
-  return { clipboard: own.clipboard !== false, files: own.files === true, elevated: own.elevated !== false };
+  return { clipboard: own.clipboard !== false, files: own.files === true, elevated: own.elevated === true };
 }
 
 const session = (req: IncomingMessage) => cookies(req)[config.sessionCookie];
@@ -161,6 +161,9 @@ export const permissionRoutes: Routes = {
       const before = policy(d, device.id);
       if (body.requireApproval === undefined) next.requireApproval = before.requireApproval;
       for (const key of PRIVACY_KEYS) if (body.privacy?.[key] === undefined) next.privacy[key] = before.privacy[key];
+      // Narrowing needs no fresh verification. Dropping approval or allowing a blocked capability does.
+      if ((before.requireApproval && !next.requireApproval) || PRIVACY_KEYS.some(k => !before.privacy[k] && next.privacy[k]))
+        requireStepUp(d, session(req));
       const s = d as Stored;
       s.policies = { ...s.policies, [device.id]: next };
       const changes = [
@@ -179,6 +182,8 @@ export const permissionRoutes: Routes = {
       const owner = ownerOnly(d, session(req));
       const grant = d.grants.find(g => g.id === params.id) as StoredGrant | undefined;
       if (!grant) throw new HttpError(404, "Not found.");
+      const current = grantPermissions(grant);
+      if (PERMISSION_KEYS.some(k => perms[k] === true && !current[k])) requireStepUp(d, session(req));
       grant.permissions = { ...grant.permissions, ...perms };
       return { owner, grant, device: d.devices.find(x => x.id === grant.deviceId) };
     });
@@ -204,6 +209,8 @@ export const permissionRoutes: Routes = {
       if (!device || !grant) throw new HttpError(400, "Overrides add to an active grant. Invite this person to the device first.");
       if (body.access && rank(body.access as Access) <= rank(grant.access) && !Object.values(permissions).some(Boolean))
         throw new HttpError(400, "That person already has this access.");
+      // An override only ever adds access.
+      requireStepUp(d, session(req));
       const now = Date.now();
       const entry: Override = { grantId: grant.id, id: randomBytes(12).toString("hex"), email, deviceId: device.id, createdAt: now, expiresAt: now + minutes * 60_000,
         ...(body.access ? { access: body.access as Access } : {}), ...(Object.keys(permissions).length ? { permissions } : {}) };

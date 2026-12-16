@@ -351,6 +351,8 @@ test("REMOTE_WAKE_DIRECT lets the dashboard send the packet itself when no relay
   listener.on("message", data => got.push(data));
   process.env.REMOTE_WAKE_DIRECT = "1";
   process.env.REMOTE_TEST_WAKE_DIRECT_TO = "127.0.0.1:" + listener.address().port;
+  // The dashboard server sends only to a network it is on itself.
+  process.env.REMOTE_TEST_WAKE_INTERFACES = "10.9.0.2/16,192.168.90.20/24";
   try {
     const s = await state(target.id);
     assert.equal(s.available, true);
@@ -365,6 +367,40 @@ test("REMOTE_WAKE_DIRECT lets the dashboard send the packet itself when no relay
   } finally {
     delete process.env.REMOTE_WAKE_DIRECT;
     delete process.env.REMOTE_TEST_WAKE_DIRECT_TO;
+    delete process.env.REMOTE_TEST_WAKE_INTERFACES;
+    listener.close();
+  }
+});
+
+test("REMOTE_WAKE_DIRECT refuses a broadcast address that isn't on one of the dashboard server's own networks", async () => {
+  const target = await pair("Elsewhere");
+  // A /30 the computer reports can name nearly any address as its broadcast: here, one on the internet.
+  await closed(await connect(target.id, target.credential, { adapters: [adapter("02:fe:00:00:00:31", "203.0.113.5", 30)] }));
+  const listener = createSocket("udp4");
+  await new Promise<void>(resolve => listener.bind(0, "127.0.0.1", resolve));
+  const got: Buffer[] = [];
+  listener.on("message", data => got.push(data));
+  process.env.REMOTE_WAKE_DIRECT = "1";
+  process.env.REMOTE_TEST_WAKE_DIRECT_TO = "127.0.0.1:" + listener.address().port;
+  process.env.REMOTE_TEST_WAKE_INTERFACES = "192.168.90.20/24";
+  try {
+    const s = await state(target.id);
+    assert.equal(s.available, false);
+    assert.equal(s.direct, false);
+    const res = await wake(target.id);
+    assert.equal(res.status, 409);
+    await new Promise(resolve => setTimeout(resolve, 100));
+    assert.equal(got.length, 0, "nothing is sent");
+    // The same server on that network may send to it.
+    process.env.REMOTE_TEST_WAKE_INTERFACES = "192.168.90.20/24,203.0.113.6/30";
+    assert.equal((await state(target.id)).direct, true);
+    // With no interfaces at all, direct mode is never available.
+    process.env.REMOTE_TEST_WAKE_INTERFACES = "";
+    assert.equal((await state(target.id)).available, false);
+  } finally {
+    delete process.env.REMOTE_WAKE_DIRECT;
+    delete process.env.REMOTE_TEST_WAKE_DIRECT_TO;
+    delete process.env.REMOTE_TEST_WAKE_INTERFACES;
     listener.close();
   }
 });

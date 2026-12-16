@@ -4,9 +4,12 @@ import { config } from "./config.ts";
 
 export class HttpError extends Error {
   status: number;
-  constructor(status: number, message: string) {
+  /** Extra fields for the JSON answer, such as `reverify: true`. */
+  details?: Record<string, unknown>;
+  constructor(status: number, message: string, details?: Record<string, unknown>) {
     super(message);
     this.status = status;
+    this.details = details;
   }
 }
 
@@ -71,8 +74,22 @@ export function checkSameOrigin(req: IncomingMessage) {
 
 export const text = (value: unknown) => (typeof value === "string" ? value.trim() : "");
 
-/** A path inside Remote to return to after signing in, or /devices. */
+/**
+ * A path inside Remote to return to after signing in, or /devices. Browsers drop tabs and newlines and read a backslash
+ * as "/" when they parse a Location. So refuse those characters, parse the rest the same way, and keep only its path,
+ * query and fragment.
+ */
 export function safeNext(value: unknown) {
-  const next = typeof value === "string" ? value : "";
-  return next.startsWith("/") && !next.startsWith("//") && !next.startsWith("/\\") && !next.startsWith("/sign-in") ? next : "/devices";
+  const fallback = "/devices";
+  if (typeof value !== "string" || value.length > 2048 || !value.startsWith("/") || /[\u0000-\u0020\u007f\\]/.test(value)) return fallback;
+  let url: URL;
+  try {
+    url = new URL(value, config.origin);
+  } catch {
+    return fallback;
+  }
+  const next = url.pathname + url.search + url.hash;
+  // "//host" in what is sent back would itself leave the origin, for example from "/.//host".
+  if (url.origin !== config.origin || next.startsWith("//") || /^\/sign-in(?:[/?#]|$)/.test(next)) return fallback;
+  return next;
 }

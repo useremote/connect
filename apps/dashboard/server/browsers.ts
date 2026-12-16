@@ -1,7 +1,7 @@
 ﻿import { activity, clientAddress } from "./activity.ts";
 import { config } from "./config.ts";
 import { cookies, HttpError, send, type Routes } from "./http.ts";
-import { hashToken, identity, load, update, type AuthData } from "./store.ts";
+import { hashToken, identity, load, requireStepUp, update, type AuthData } from "./store.ts";
 
 // Never send either the cookie or its stored digest to a browser.
 function browsers(data: AuthData, token: string) {
@@ -26,6 +26,9 @@ export const browserRoutes: Routes = {
       const target = browsers(data, token).find(b => b.id === params.id && !b.current);
       if (!target) throw new HttpError(404, "Browser session unavailable.");
       const actor = identity(token, data)!;
+      // A stale or stolen owner session must not sign the owner out elsewhere. Members can't re-verify (they sign in
+      // by emailed code, which itself proves the address), so this applies to the owner's sessions only.
+      if (actor.id === data.owner!.id) requireStepUp(data, token);
       delete data.sessions[target.key];
       return { owner: data.owner!.id, actor: actor.name, client: target.client };
     });

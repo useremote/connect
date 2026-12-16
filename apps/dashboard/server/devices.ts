@@ -5,9 +5,9 @@ import { allowedInput, ENGINE_STATS_MAX, readDecoders, readEncoders, readEngineS
 import { config } from "./config.ts";
 import { checkSameOrigin, cookies, HttpError, jsonBody, send, text, type Routes } from "./http.ts";
 import { BRIDGE_PROTOCOL } from "@remote/shared/releases";
-import { active, hashToken, identity, load, update, type Access, type AuthData, type Grant } from "./store.ts";
+import { active, hashToken, identity, load, requireStepUp, update, type Access, type AuthData, type Grant } from "./store.ts";
 import { checkedSettings, deviceDefaults, publicDefaults, viewerSettings } from "./settings.ts";
-import { activity, beginStream, clientAddress, clientName, finishStream, recoverStreams, records } from "./activity.ts";
+import { activity, beginStream, clientAddress, clientName, exactAddress, failureClient, failureNetwork, finishStream, recoverStreams, records } from "./activity.ts";
 import { pruneSessions } from "./invites.ts";
 import { closeRelay, hostTransfer, hostTransferFrame, openRelay, transferBacklog, viewerTransfer, VIEWER_MAX_PAYLOAD } from "./transfer.ts";
 import { powerHost, powerMessage } from "./power.ts";
@@ -79,7 +79,9 @@ const session = (req: IncomingMessage) => cookies(req)[config.sessionCookie];
 const DEVICE_TYPES = ["desktop", "laptop", "server", "mini-pc", "monitor", "tv", "console", "tablet", "phone", "vm"];
 const CODE_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"; // Crockford base32: no I, L, O or U
 const CODE_LENGTH = 10; // 50 bits
-const CODE_MS = 600_000;
+/** How long a pairing code stays valid while its computer waits, and how long that computer has to ask for one. */
+const CODE_MS = 300_000;
+const HELLO_MS = 5_000;
 const WINDOW_MS = 600_000;
 
 /** Sliding-window counters, one per key, so one client cannot lock out another. */
@@ -91,11 +93,15 @@ class Limiter {
     this.limit = limit;
     this.windowMs = windowMs;
   }
-  blocked(key: string) {
+  /** Hits within the window. */
+  count(key: string) {
     const now = Date.now();
     const list = (this.hits.get(key) ?? []).filter(t => t > now - this.windowMs);
     if (list.length) this.hits.set(key, list); else this.hits.delete(key);
-    return list.length >= this.limit;
+    return list.length;
+  }
+  blocked(key: string) {
+    return this.count(key) >= this.limit;
   }
   add(key: string) {
     this.blocked(key);
@@ -104,10 +110,30 @@ class Limiter {
 }
 const failedBySession = new Limiter(10);
 const failedByAddress = new Limiter(30);
+// Pairing limits count by client: an IPv4 address or an IPv6 /64, so one host can't take many addresses' places.
+// A wider cap per network (IPv6 /48) stops one site from filling the global limit on its own.
 const codesByAddress = new Limiter(20);
-const MAX_ENROLLING_PER_ADDRESS = 5;
-const MAX_ENROLLING = 500;
+/** REMOTE_ENROLL_SHARE: the percentage of open enrollments that networks' second and later ones may hold. Default 50. */
+function enrollShare(raw: string | undefined) {
+  const percent = Number(raw);
+  return raw && Number.isFinite(percent) && percent >= 1 && percent <= 100 ? percent / 100 : 0.5;
+}
+/**
+ * Computers waiting for their code to be entered (I-6). A network is an IPv6 /48 or an IPv4 address.
+ * - perAddress, perNetwork: open at once per client (IPv4 address or IPv6 /64) and per network.
+ * - perNetworkHourly: codes given to one network in an hour, across all its /64s, so closing and reopening can't churn.
+ * - total: open at once in all.
+ * - share: of `total`, what networks' second and later open enrollments may hold together. Each network's first always
+ *   fits under `total`, so 25 networks of 20 can take at most share × total places, and the rest stay free for one
+ *   computer per other network. A sender with more networks than total × (1 − share) can still fill it: an
+ *   owner-issued enrollment token would close that, and the code still has to be entered by the signed-in owner.
+ * Tests lower them.
+ */
+export const enrollLimits = { perAddress: 5, perNetwork: 20, perNetworkHourly: 100, total: 500, share: enrollShare(process.env.REMOTE_ENROLL_SHARE) };
+const codesByNetwork = new Limiter(Infinity, 3600_000);
 const enrollingByAddress = new Map<string, number>();
+/** Open enrollments, and networks with at least one: their difference is what the networks' extra ones hold. */
+const open = { total: 0, networks: 0 };
 
 export { clientAddress };
 
@@ -227,14 +253,17 @@ export function revalidate() {
 
 /** A host app waiting for its code to be entered in the dashboard. */
 function enroll(socket: WebSocket, ip: string) {
-  const timeout = setTimeout(() => socket.terminate(), 10_000);
+  const client = failureClient(ip), network = failureNetwork(ip);
+  const timeout = setTimeout(() => socket.terminate(), HELLO_MS);
   socket.once("message", (data, binary) => {
     clearTimeout(timeout);
     let hello: { op?: unknown; name?: unknown; type?: unknown };
     try { hello = JSON.parse(data.toString()); } catch { return socket.close(Close.denied); }
     if (binary || hello?.op !== "enroll") return socket.close(Close.denied);
-    if (codesByAddress.blocked(ip) || enrollments.size >= MAX_ENROLLING) return socket.close(1013, "Try again later");
-    codesByAddress.add(ip);
+    if (codesByAddress.blocked(client) || codesByNetwork.count(network) >= enrollLimits.perNetworkHourly || enrollments.size >= enrollLimits.total)
+      return socket.close(1013, "Try again later");
+    codesByAddress.add(client);
+    codesByNetwork.add(network);
     const name = text(hello.name).slice(0, 60) || "Computer";
     const type = typeof hello.type === "string" && DEVICE_TYPES.includes(hello.type) ? hello.type : "desktop";
     let code: string, digest: string;
@@ -539,12 +568,24 @@ export function mountEngine(server: Server) {
       }
       if (url === "/api/enroll") {
         const ip = clientAddress(req);
-        if ((enrollingByAddress.get(ip) ?? 0) >= MAX_ENROLLING_PER_ADDRESS || enrolling.clients.size >= MAX_ENROLLING) return reject("429 Too Many Requests");
-        enrollingByAddress.set(ip, (enrollingByAddress.get(ip) ?? 0) + 1);
+        const client = "client " + failureClient(ip), network = "network " + failureNetwork(ip);
+        // An IPv4 address is its own client and network: count it once.
+        const keys = client.slice(7) === network.slice(8) ? [client] : [client, network];
+        const held = enrollingByAddress.get(keys.at(-1)!) ?? 0;
+        if ((enrollingByAddress.get(client) ?? 0) >= enrollLimits.perAddress || held >= enrollLimits.perNetwork ||
+            open.total >= enrollLimits.total || enrolling.clients.size >= enrollLimits.total ||
+            (held > 0 && open.total - open.networks >= Math.floor(enrollLimits.total * enrollLimits.share))) return reject("429 Too Many Requests");
+        for (const key of keys) enrollingByAddress.set(key, (enrollingByAddress.get(key) ?? 0) + 1);
+        open.total++;
+        if (!held) open.networks++;
         // Counted on the raw socket, so a handshake ws refuses still gives its place back.
         socket.once("close", () => {
-          const left = (enrollingByAddress.get(ip) ?? 1) - 1;
-          if (left > 0) enrollingByAddress.set(ip, left); else enrollingByAddress.delete(ip);
+          for (const key of keys) {
+            const left = (enrollingByAddress.get(key) ?? 1) - 1;
+            if (left > 0) enrollingByAddress.set(key, left); else enrollingByAddress.delete(key);
+          }
+          open.total--;
+          if (!enrollingByAddress.has(keys.at(-1)!)) open.networks--;
         });
         enrolling.handleUpgrade(req, socket, head, ws => {
           ws.on("error", () => ws.terminate());
@@ -640,6 +681,21 @@ function removeDevice(d: AuthData, id: string) {
   prunePermissions(d);
 }
 
+/** The computer waiting with this code, counting a wrong or expired code against the session and address. */
+function waiting(req: IncomingMessage, token: string, raw: unknown) {
+  const sessionKey = hashToken(token), ip = failureClient(clientAddress(req));
+  if (failedBySession.blocked(sessionKey) || failedByAddress.blocked(ip)) throw new HttpError(429, "Too many attempts. Wait ten minutes.");
+  const code = normalizeCode(raw);
+  const digest = code && hashToken(code);
+  const entry = digest ? enrollments.get(digest) : undefined;
+  if (!entry || entry.until <= Date.now() || entry.socket.readyState !== WebSocket.OPEN) {
+    failedBySession.add(sessionKey);
+    failedByAddress.add(ip);
+    throw new HttpError(400, "Invalid or expired pairing code.");
+  }
+  return { entry, digest };
+}
+
 export const deviceRoutes: Routes = {
   "GET /api/dashboard": async (req, res) => {
     const d = load();
@@ -687,20 +743,27 @@ export const deviceRoutes: Routes = {
     const temporary = overrideRows(d, owner ? undefined : account.email);
     send(res, 200, { devices, users, sessions, overrides: temporary, history, events, services, hostInfo, server: owner ? d.server : publicDefaults(d.server) });
   },
+  // Before pairing, the owner sees where the waiting computer connected from. The code is not used up.
+  "POST /api/devices/preview": async (req, res) => {
+    const body = await jsonBody<{ pairingCode: string }>(req);
+    const token = session(req) ?? "";
+    const d = load();
+    if (!d.owner || identity(token, d)?.id !== d.owner.id) throw denied();
+    const { entry } = waiting(req, token, body.pairingCode);
+    const ip = clientAddress(req);
+    // The same address only when it is exactly this browser's; an IPv6 address in the same /64 is the same network.
+    const sameAddress = exactAddress(entry.ip) === exactAddress(ip);
+    send(res, 200, { name: entry.name, type: entry.type, ip: entry.ip, sameAddress, sameNetwork: !sameAddress && failureClient(entry.ip) === failureClient(ip),
+      expiresAt: new Date(entry.until).toISOString() });
+  },
   // The pairing code is the only input. It is single use, expires, and is limited per session and address.
   "POST /api/devices": async (req, res) => {
     const body = await jsonBody<{ pairingCode: string; name?: string }>(req);
     const token = session(req) ?? "";
-    const sessionKey = hashToken(token), ip = clientAddress(req);
-    if (failedBySession.blocked(sessionKey) || failedByAddress.blocked(ip)) throw new HttpError(429, "Too many attempts. Wait ten minutes.");
-    const code = normalizeCode(body.pairingCode);
-    const digest = code && hashToken(code);
-    const entry = digest ? enrollments.get(digest) : undefined;
-    if (!entry || entry.until <= Date.now() || entry.socket.readyState !== WebSocket.OPEN) {
-      failedBySession.add(sessionKey);
-      failedByAddress.add(ip);
-      throw new HttpError(400, "Invalid or expired pairing code.");
-    }
+    const ip = clientAddress(req);
+    // Pairing creates lasting access to this dashboard: a fresh proof first, before a code is tried.
+    requireStepUp(load(), token);
+    const { entry, digest } = waiting(req, token, body.pairingCode);
     const name = body.name === undefined ? entry.name : label(body.name);
     const credential = randomBytes(32).toString("base64url");
     const id = randomBytes(16).toString("hex");
@@ -708,6 +771,7 @@ export const deviceRoutes: Routes = {
     // It is used up only once the device is saved: a refused or failed save leaves it valid.
     const owner = update(d => {
       if (!d.owner || identity(token, d)?.id !== d.owner.id) throw denied();
+      requireStepUp(d, token);
       d.devices.push({ id, credentialHash: hashToken(credential), name, type: entry.type, settings: deviceDefaults(d.server) });
       return d.owner;
     });

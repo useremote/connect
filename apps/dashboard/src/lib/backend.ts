@@ -2,6 +2,19 @@
 import type { Access, ConnectPhase, Device, DeviceSettings, DeviceType, Me, ReleaseCheck, ServerSettings, SignInMethods, SsoConfig } from "./types";
 import type { DevicePolicy, GrantPermissions, TemporaryPermissionRequest } from "./types";
 
+/** A computer waiting to be paired, as the dashboard server saw it connect. Only the owner sees this. */
+export interface PairingPreview {
+  name: string;
+  type: DeviceType;
+  /** The address its pairing request came from. */
+  ip: string;
+  /** Whether that is exactly this browser's own address. */
+  sameAddress: boolean;
+  /** Whether it shares this browser's network without being the same address: the same IPv6 /64. */
+  sameNetwork: boolean;
+  expiresAt: string;
+}
+
 /** A password sign-in may need the authenticator code next; single sign-on leaves the page. */
 export type SignInResult = Me | "needs-code" | "redirecting";
 
@@ -18,6 +31,8 @@ export interface InviteRequest {
 
 export interface Backend {
   // devices
+  /** The computer waiting with this code and the address it connected from, without pairing it or using the code up. */
+  previewDevice(pairingCode: string): Promise<PairingPreview>;
   /** Pairs the computer showing this code. Its name and icon come from the Remote app. */
   addDevice(pairingCode: string): Promise<void>;
   editDevice(id: string, name: string, type: DeviceType, organization: Device["organization"]): Promise<void>;

@@ -27,8 +27,9 @@ update(d => {
   d.devices.push({ id, name, type: "desktop", credentialHash: hashToken(credential), settings: {} });
   d.server.video_enhancement = "off";
   for (const access of members) {
+    // Elevated keys are opt-in for members: the Full Access member has them turned on.
     d.grants.push({ id: access, deviceId: id, email: email(access), access, accepted: true,
-      expiresAt: access === "user" ? Date.now() + 600_000 : null, inviteUntil: 0 });
+      expiresAt: access === "user" ? Date.now() + 600_000 : null, inviteUntil: 0, ...(access === "full" ? { permissions: { elevated: true } } : {}) });
   }
 });
 const ownerToken = createSession(load().revision);
