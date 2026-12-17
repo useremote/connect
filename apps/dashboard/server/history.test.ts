@@ -20,12 +20,13 @@ assert.ok(addr && typeof addr === "object");
 const base = "http://127.0.0.1:" + addr.port;
 
 update(d => {
-  d.owner = { id: "owner", name: "Owner", email: "owner@example.test" };
+  d.owner = { id: "owner", name: "Owner", username: "owner" };
   d.devices.push({ id: "desk", name: "Desk", type: "desktop", credentialHash: "", settings: {} } as never);
-  d.grants.push({ id: "grant", deviceId: "desk", email: "member@example.test", access: "view", accepted: true, expiresAt: null, inviteUntil: 0 } as never);
+  d.grants.push({ id: "grant", deviceId: "desk", userId: "member", access: "view", accepted: true, expiresAt: null, inviteUntil: 0 } as never);
+  (d.members ??= []).push({ id: "member", username: "member", name: "member", createdAt: new Date().toISOString() });
 });
 const owner = "__Host-remote_session=" + createSession(load().revision);
-const member = "__Host-remote_session=" + memberSession("member@example.test");
+const member = "__Host-remote_session=" + memberSession("member");
 
 after(() => {
   server.close();
@@ -39,7 +40,7 @@ function api(path: string, method = "GET", body?: object, cookie = owner, from =
 let n = 0;
 function stream(access?: "full" | "user" | "view", ended = true, userId = "owner") {
   const id = (++n).toString(16).padStart(32, "0");
-  beginStream("owner", id, userId, userId === "owner" ? "Owner" : "member@example.test", "Desk", Date.now() - 60_000, "Edge on Windows", access);
+  beginStream("owner", id, userId, userId === "owner" ? "Owner" : "member", "Desk", Date.now() - 60_000, "Edge on Windows", access);
   if (ended) finishStream(id, "Viewer disconnected");
   return id;
 }
@@ -58,7 +59,7 @@ test("ended sessions list the mode they ran with, and older or invalid modes are
 });
 
 test("members cannot delete or clear history, and their own list still shows only their sessions", async () => {
-  const mine = stream("view", true, hashToken("member@example.test"));
+  const mine = stream("view", true, "member");
   const ownerOnly = stream("full");
   assert.equal((await api("/api/history/sessions/" + ownerOnly, "DELETE", undefined, member)).status, 404, "members never reach the route");
   assert.equal((await api("/api/history/sessions", "DELETE", { confirm: "clear" }, member)).status, 404);
@@ -110,4 +111,57 @@ test("clearing needs confirmation, keeps every event, and records how many sessi
   const count = historyEvents().length;
   assert.equal((await api("/api/history/sessions", "DELETE", { confirm: "clear" })).status, 200, "clearing an empty history succeeds");
   assert.equal(historyEvents().length, count, "and records nothing");
+});
+
+test("clearing history needs a recent confirmation, and the grace period setting decides how recent", async () => {
+  const stale = "__Host-remote_session=" + createSession(load().revision, undefined, "", "", null);
+  stream("full");
+  for (const [path, body] of [["/api/history/sessions", { confirm: "clear" }], ["/api/history/activity", { confirm: "clear" }]] as const) {
+    const res = await api(path, "DELETE", body, stale);
+    assert.equal(res.status, 403);
+    assert.equal(((await res.json()) as { reverify?: boolean }).reverify, true);
+  }
+  // A confirmation 3 minutes ago is fresh under the 5 minute default, stale under "1 minute" and "every time".
+  const at = Date.now() - 3 * 60_000;
+  update(d => { d.sessions[hashToken(stale.split("=")[1]!)]!.verifiedAt = at; });
+  const seen = async (minutes?: number) => {
+    update(d => { d.server = minutes === undefined ? {} : { reverify_minutes: minutes }; });
+    return (await api("/api/history/activity", "DELETE", { confirm: "nope" }, stale)).status;
+  };
+  assert.equal(await seen(), 400, "default is 5 minutes");
+  assert.equal(await seen(15), 400);
+  assert.equal(await seen(1), 403);
+  assert.equal(await seen(0), 403);
+  update(d => { d.server = {}; });
+});
+
+test("only the owner changes the grace period, and a longer one needs a fresh confirmation", async () => {
+  const stale = "__Host-remote_session=" + createSession(load().revision, undefined, "", "", null);
+  assert.equal((await api("/api/settings", "PUT", { reverify_minutes: 15 }, stale)).status, 403);
+  assert.equal((await api("/api/settings", "PUT", { reverify_minutes: 7 })).status, 400, "only listed values");
+  assert.equal((await api("/api/settings", "PUT", { reverify_minutes: 1 }, stale)).status, 204, "a shorter one is always allowed");
+  assert.equal(load().server.reverify_minutes, 1);
+  assert.equal((await api("/api/settings", "PUT", { reverify_minutes: 5 })).status, 204);
+  update(d => { d.server = {}; });
+});
+
+test("clearing activity deletes only activity events, keeps security and failed sign-ins, and records who did it", async () => {
+  const { activity, failedSignIn } = await import("./activity.ts");
+  activity("owner", "Owner", "Session", "Session started", "Desk", "desk");
+  activity("owner", "Owner", "Device", "Device updated", "Desk", "desk");
+  activity("owner", "Owner", "User", "Changed session access to full", "Desk", "desk");
+  activity("owner", "Owner", "Settings", "Changed a setting", "", "");
+  failedSignIn("owner", "someone", "Password sign-in failed", "203.0.113.5");
+  const tags = () => records("owner").events.map(e => e.tag);
+  assert.ok(tags().includes("Session") && tags().includes("Device"));
+  const member = await api("/api/history/activity", "DELETE", { confirm: "clear" }, "__Host-remote_session=" + memberSession("member"));
+  assert.equal(member.status, 404, "members never reach the route");
+  assert.equal((await api("/api/history/activity", "DELETE", {})).status, 400);
+  const res = await api("/api/history/activity", "DELETE", { confirm: "clear" });
+  assert.equal(res.status, 200);
+  assert.ok(((await res.json()) as { deleted: number }).deleted >= 2);
+  const left = records("owner").events;
+  assert.ok(left.every(e => e.kind === "security" || e.text === "Password sign-in failed"), "no activity events remain");
+  for (const text of ["Changed session access to full", "Changed a setting", "Password sign-in failed"]) assert.ok(left.some(e => e.text === text), text + " is kept");
+  assert.ok(left.some(e => e.tag === "History" && e.text === "Activity cleared" && e.user === "Owner"), "the clearing is recorded");
 });

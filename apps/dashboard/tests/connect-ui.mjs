@@ -19,16 +19,17 @@ const { createSession, hashToken, load, memberSession, update } = await import("
 const id = "a".repeat(32);
 const name = "Lab desktop";
 const credential = randomBytes(32).toString("base64url");
-const modes = { full: "Full Access", user: "User Access", view: "View Only" };
+const modes = { full: "Admin Control", user: "Control", view: "View Only" };
 const members = Object.keys(modes);
-const email = access => `${access}@example.test`;
+const username = access => access;
 update(d => {
-  d.owner = { id: "owner", name: "Owner", email: "owner@example.test" };
+  d.owner = { id: "owner", name: "Owner", username: "owner" };
   d.devices.push({ id, name, type: "desktop", credentialHash: hashToken(credential), settings: {} });
   d.server.video_enhancement = "off";
   for (const access of members) {
-    // Elevated keys are opt-in for members: the Full Access member has them turned on.
-    d.grants.push({ id: access, deviceId: id, email: email(access), access, accepted: true,
+    // Elevated keys are opt-in for members: the Admin Control member has them turned on.
+    (d.members ??= []).push({ id: username(access), username: username(access), name: access === "full" ? "Test Member" : access + " member", createdAt: new Date().toISOString() });
+    d.grants.push({ id: access, deviceId: id, userId: username(access), access, accepted: true,
       expiresAt: access === "user" ? Date.now() + 600_000 : null, inviteUntil: 0, ...(access === "full" ? { permissions: { elevated: true } } : {}) });
   }
 });
@@ -85,7 +86,12 @@ async function openPage(token, width) {
 const chooseAccess = page => page.getByRole("button", { name: `Choose access for ${name}` });
 const modeItem = (page, access) => page.getByRole("menuitem", { name: modes[access], exact: true });
 const viewer = page => page.getByRole("application", { name: `Remote screen of ${name}` });
-const activeMode = (page, access) => viewer(page).getByText(modes[access], { exact: true });
+const disconnect = async page => {
+  await page.getByRole("button", { name: "Disconnect", exact: true }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "Disconnect", exact: true }).click();
+};
+// The viewer no longer names its access level. The start request, checked after each wait, carries it.
+const activeMode = page => viewer(page).locator("canvas");
 async function capture(page, file) {
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
   if (process.env.REMOTE_EVIDENCE) await page.screenshot({ path: join(process.env.REMOTE_EVIDENCE, file + ".png"), animations: "disabled" });
@@ -101,7 +107,7 @@ try {
     { key: "user-member", grant: "user", access: "user", width: 1280 },
     { key: "view-member", grant: "view", access: "view", width: 390 },
   ];
-  for (const { key, grant, access, width, token = memberSession(email(grant)) } of cases) {
+  for (const { key, grant, access, width, token = memberSession(username(grant)) } of cases) {
     const page = await openPage(token, width);
     const errors = [];
     page.on("pageerror", error => errors.push(error.message));
@@ -126,6 +132,17 @@ try {
       await modeItem(page, "view").waitFor({ state: "hidden" });
       assert.ok(await trigger.evaluate(el => el === document.activeElement), "Escape restores focus");
     }
+    // The search bar has one Connect entry for the device, at the default access and never above what this person has.
+    await page.keyboard.press("Control+k");
+    await page.getByPlaceholder("Search devices, pages and actions").fill(name);
+    const entry = page.getByText(`Connect to ${name}`, { exact: true });
+    await entry.first().waitFor();
+    assert.equal(await entry.count(), 1, `${key}: one palette entry per device`);
+    const entryText = await entry.evaluate(el => el.closest("[role=option]")?.textContent ?? "");
+    assert.match(entryText, new RegExp(modes.view), `${key}: the palette connects at the default access`);
+    for (const other of ["full", "user"]) assert.doesNotMatch(entryText, new RegExp(`${modes[other]}$`), `${key}: no ${modes[other]} entry`);
+    await page.keyboard.press("Escape");
+    await entry.first().waitFor({ state: "hidden" });
     assert.equal(await page.getByRole("button", { name: `More actions for ${name}` }).count(), key === "owner" ? 1 : 0);
     if (key === "owner") {
       await page.getByRole("button", { name: `Connect to ${name} in View Only mode` }).click();
@@ -167,15 +184,68 @@ try {
       assert.equal(starts.at(-1).access, "view", "reconnect keeps the selected cap");
     }
     await capture(page, `${key}-session`);
-    await viewer(page).getByRole("button", { name: "Stop", exact: true }).click();
+    await disconnect(page);
     await page.waitForURL(`**/devices/${id}`);
     assert.deepEqual(errors, []);
     await page.context().close();
   }
 
+  // The personal "Default access" setting drives the main Connect button and the search bar, lowered per device.
+  const paletteHint = async page => {
+    await page.keyboard.press("Control+k");
+    await page.getByPlaceholder("Search devices, pages and actions").fill(name);
+    const entry = page.getByText(`Connect to ${name}`, { exact: true });
+    await entry.first().waitFor();
+    const text = await entry.evaluate(el => el.closest("[role=option]")?.textContent ?? "");
+    await page.keyboard.press("Escape");
+    await entry.first().waitFor({ state: "hidden" });
+    return text;
+  };
+  const savePreference = (page, body) => page.evaluate(body => fetch("/api/preferences", {
+    method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+  }).then(res => res.status), body);
+  {
+    const page = await openPage(ownerToken, 1280);
+    await page.goto(origin + "/settings");
+    await page.getByRole("combobox", { name: "Default access" }).click();
+    assert.deepEqual(await page.getByRole("option").allInnerTexts(), [modes.full, modes.user, modes.view], "an admin can pick every level");
+    await page.getByRole("option", { name: modes.user, exact: true }).click();
+    await page.getByRole("button", { name: "Save changes" }).click();
+    await page.getByText("Settings saved").first().waitFor();
+    await page.goto(origin + "/devices");
+    await page.getByRole("button", { name: `Connect to ${name} in Control mode` }).waitFor();
+    assert.match(await paletteHint(page), new RegExp(`${modes.user}$`), "the palette follows the default access");
+    await page.getByRole("button", { name: `Connect to ${name} in Control mode` }).click();
+    await page.waitForURL(`**/session/${id}?access=user`);
+    await activeMode(page).waitFor();
+    assert.equal(starts.at(-1).access, "user", "the main button connects at the default access");
+    await disconnect(page);
+    await page.waitForURL(`**/devices/${id}`);
+    assert.equal(await savePreference(page, { connect_access: "view" }), 200);
+    await page.context().close();
+
+    // A person who may only view: their default of Control is lowered to View Only on this device, and they are never offered Admin Control.
+    const viewer = await openPage(memberSession(username("view")), 1280);
+    await viewer.goto(origin + "/settings");
+    await viewer.getByRole("combobox", { name: "Default access" }).click();
+    assert.deepEqual(await viewer.getByRole("option").allInnerTexts(), [modes.user, modes.view], "a user is not offered Admin Control");
+    await viewer.keyboard.press("Escape");
+    assert.equal(await savePreference(viewer, { connect_access: "full" }), 400, "the server refuses Admin Control for a user");
+    assert.equal(await savePreference(viewer, { connect_access: "bogus" }), 400);
+    assert.equal(await savePreference(viewer, { connect_access: "user" }), 200);
+    await viewer.goto(origin + "/devices");
+    await viewer.getByRole("button", { name: `Connect to ${name} in View Only mode` }).waitFor();
+    assert.match(await paletteHint(viewer), new RegExp(`${modes.view}$`), "the palette lowers the default to what the device allows");
+    await viewer.getByRole("button", { name: `Connect to ${name} in View Only mode` }).click();
+    await viewer.waitForURL(`**/session/${id}?access=view`);
+    await activeMode(viewer).waitFor();
+    assert.equal(starts.at(-1).access, "view");
+    await disconnect(viewer);
+    await viewer.context().close();
+  }
+
   const owner = await openPage(ownerToken, 1280);
-  update(d => { d.members = [{ email: email("full"), name: "Test Member", emailVerified: false, createdAt: new Date().toISOString() }]; });
-  const member = await openPage(memberSession(email("full")), 1280);
+  const member = await openPage(memberSession(username("full")), 1280);
   const policyStatus = await owner.evaluate(id => fetch(`/api/devices/${id}/policy`, {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
@@ -185,16 +255,14 @@ try {
   member.setDefaultTimeout(12000);
   await member.goto(origin + "/devices");
   await chooseAccess(member).waitFor();
-  await member.keyboard.press("Control+k");
-  await member.getByPlaceholder("Search devices, pages and actions").fill("User Access");
-  await member.keyboard.press("ArrowDown");
-  await member.keyboard.press("Enter");
+  await chooseAccess(member).click();
+  await modeItem(member, "user").click();
   await member.getByRole("heading", { name: "Waiting for approval" }).waitFor();
   await owner.goto(origin + "/sessions");
   await owner.getByText("Awaiting approval", { exact: true }).waitFor();
   for (const width of [1280, 390]) {
     await owner.setViewportSize({ width, height: 800 });
-    for (const text of ["Test Member", email("full"), "Email not verified"])
+    for (const text of ["Test Member", username("full")])
       await owner.getByText(text, { exact: true }).filter({ visible: true }).waitFor();
     for (const name of ["Approve", "Deny"]) {
       const control = owner.getByRole("button", { name, exact: true });
@@ -211,8 +279,28 @@ try {
   await member.getByRole("heading", { name: "Waiting for approval" }).waitFor();
   await owner.getByRole("button", { name: "Approve", exact: true }).click();
   await activeMode(member, "user").waitFor();
-  assert.equal(starts.at(-1).access, "user");
-  await viewer(member).getByRole("button", { name: "Stop", exact: true }).click();
+  // This member holds elevated keys, so the Control stream runs the engine in elevated mode, never full.
+  assert.equal(starts.at(-1).access, "elevated");
+  // From Devices the admin can cancel or confirm replacing this exact session.
+  await owner.goto(origin + "/devices");
+  const connect = owner.getByRole("button", { name: `Connect to ${name} in View Only mode` });
+  await connect.focus();
+  await owner.keyboard.press("Enter");
+  const takeover = owner.getByRole("dialog", { name: "Disconnect and connect?" });
+  await takeover.waitFor();
+  await capture(owner, "takeover-confirmation-mobile");
+  const before = starts.length;
+  await owner.keyboard.press("Escape");
+  await takeover.waitFor({ state: "hidden" });
+  assert.equal(starts.length, before);
+  await activeMode(member, "user").waitFor();
+  await connect.click();
+  await takeover.getByRole("button", { name: "Disconnect and connect" }).click();
+  await owner.waitForURL(`**/session/${id}?access=view`);
+  await activeMode(owner, "view").waitFor();
+  assert.equal(starts.length, before + 1);
+  await activeMode(member, "user").waitFor({ state: "hidden" });
+  await disconnect(owner);
   await owner.goto(origin + `/devices/${id}/settings`);
   await owner.getByRole("button", { name: "Save changes" }).waitFor();
   console.log("Connect access passed for all four roles, including keyboard, touch, reconnect and owner approval.");

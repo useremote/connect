@@ -22,7 +22,7 @@ const addr = server.address();
 assert.ok(addr && typeof addr === "object");
 const base = "http://127.0.0.1:" + addr.port;
 const ws = base.replace("http:", "ws:");
-update(d => { d.owner = { id: "owner", name: "Owner", email: "owner@example.test" }; });
+update(d => { d.owner = { id: "owner", name: "Owner", username: "owner" }; });
 const ownerToken = createSession(load().revision);
 const owner = "__Host-remote_session=" + ownerToken;
 const realNow = Date.now;
@@ -102,10 +102,10 @@ async function browser(id: string, ticketId: string | undefined, cookie = owner,
 }
 
 /** Opens a terminal the host accepts. Returns the browser and the terminal id the host saw. */
-async function open(id: string, host: WebSocket) {
-  const t = (await ticket(id)).body.ticket!;
+async function open(id: string, host: WebSocket, cookie = owner) {
+  const t = (await ticket(id, cookie)).body.ticket!;
   const asked = next(host, 1000, "terminal-open");
-  const b = await browser(id, t);
+  const b = await browser(id, t, cookie);
   const request = (await asked)!;
   host.send(JSON.stringify({ op: "terminal-opened", id: request.id }));
   for (let i = 0; i < 50 && b.texts.length < 2; i++) await wait(10);
@@ -137,19 +137,20 @@ test("members, even with Full Access, and people without a session never reach a
   const host = await connect(id, credential, true);
   assert.equal((await api(`/api/devices/${id}/terminal`, "POST", {}, "")).status, 401);
   assert.equal((await api(`/api/devices/${id}/terminal`, "POST", {}, owner, "https://evil.example")).status, 403);
-  const member = memberSession("m@example.test", d => {
-    d.grants.push({ id: "g1", email: "m@example.test", deviceId: id, access: "full", accepted: true, inviteUntil: 0, expiresAt: null });
+  const member = memberSession("m-u", d => {
+    (d.members ??= []).push({ id: "m-u", username: "m-u", name: "m-u", createdAt: new Date().toISOString() }); d.grants.push({ id: "g1", userId: "m-u", deviceId: id, access: "full", accepted: true, inviteUntil: 0, expiresAt: null });
   });
   const cookie = "__Host-remote_session=" + member;
   assert.equal((await api("/api/dashboard", "GET", undefined, cookie)).status, 200, "signed-in member");
-  for (const path of ["options", "verify", "password", "sso", "sso/finish"]) {
-    assert.equal((await api("/api/auth/reverify/" + path, "POST", {}, cookie)).status, 404);
+  // Members confirm themselves with their own factors, so these routes answer them. They still never open a terminal.
+  for (const [path, status] of [["options", 409], ["verify", 400], ["password", 401]] as const) {
+    assert.equal((await api("/api/auth/reverify/" + path, "POST", {}, cookie)).status, status);
   }
   const asked = await ticket(id, cookie);
   assert.equal(asked.status, 403);
-  assert.match(asked.body.error ?? "", /Only the owner/);
-  assert.equal((await api(`/api/devices/${id}/terminal`, "GET", undefined, cookie)).status, 404);
-  assert.equal((await api("/api/terminals", "GET", undefined, cookie)).status, 404);
+  assert.match(asked.body.error ?? "", /doesn.t include the terminal/);
+  assert.equal((await api(`/api/devices/${id}/terminal`, "GET", undefined, cookie)).status, 403);
+  assert.equal((await api("/api/terminals", "GET", undefined, cookie)).status, 403);
   // The socket is refused before the upgrade, with or without a real ticket.
   const real = (await ticket(id)).body.ticket!;
   const refused = new WebSocket(ws + "/api/terminal/" + id, { headers: { origin, cookie } });
@@ -164,7 +165,7 @@ test("members, even with Full Access, and people without a session never reach a
   b.socket.close();
   await b.closed;
   const log = (await events()).filter(e => e.tag === "Terminal");
-  assert.ok(log.some(e => e.text === "Terminal refused: not the owner" && e.kind === "security"), "the member's attempt is a security event");
+  assert.ok(log.some(e => e.text === "Terminal refused: not allowed" && e.kind === "security"), "the member's attempt is a security event");
   host.close();
 });
 
@@ -464,5 +465,93 @@ test("removing the device or turning hosting off ends the terminal", async () =>
   ({ b } = await open(id, host));
   assert.equal((await api(`/api/devices/${id}`, "DELETE")).status, 204);
   assert.match((await b.closed).reason, /removed/);
+  host.close();
+});
+
+test("Admins, and Users who were given the terminal, open one; other Users and View Only never do", async () => {
+  const { id, credential } = await pair("Roles");
+  const host = await connect(id, credential, true);
+  const person = (username: string, access: "view" | "user" | "full", permissions: Record<string, boolean>, role?: "Admin") =>
+    "__Host-remote_session=" + memberSession(username, d => {
+      (d.members ??= []).push({ id: username, username, name: username, createdAt: new Date().toISOString(), ...(role ? { role } : {}) });
+      d.grants.push({ id: "g-" + username, userId: username, deviceId: id, access, accepted: true, inviteUntil: 0, expiresAt: null, permissions,
+        ...(role ? { allDevices: true } : {}) } as never);
+    });
+  const admin = person("terminal-admin", "full", { clipboard: true, files: true, elevated: true, terminal: true }, "Admin");
+  const allowed = person("terminal-user", "user", { terminal: true });
+  const plain = person("plain-user", "user", { terminal: false });
+  const looking = person("looking-user", "view", { terminal: true });
+
+  assert.equal((await ticket(id, admin)).status, 201, "an Admin has the terminal");
+  assert.equal((await ticket(id, allowed)).status, 201, "a User with Control and the permission has it");
+  for (const cookie of [plain, looking]) {
+    const refused = await ticket(id, cookie);
+    assert.equal(refused.status, 403);
+    assert.match(refused.body.error ?? "", /doesn.t include the terminal/);
+    assert.equal((await api("/api/terminals", "GET", undefined, cookie)).status, 403);
+  }
+  assert.equal((await api("/api/terminals", "GET", undefined, allowed)).status, 200);
+
+  // A User's terminal really opens, ends when the permission is withdrawn, and is recorded under their name.
+  const { b } = await open(id, host, allowed);
+  update(d => { d.grants.find(g => g.userId === "terminal-user")!.permissions = { terminal: false }; });
+  assert.match((await b.closed).reason, /signed out|sign-in ended|no longer/i);
+  // An Admin's opens too; the Admin and the Owner can end each other's terminal.
+  const { b: theirs } = await open(id, host, admin);
+  theirs.socket.close();
+  await theirs.closed;
+  // A device that asks for approval each time keeps a User's terminal out, as it keeps their files out.
+  update(d => { d.grants.find(g => g.userId === "terminal-user")!.permissions = { terminal: true }; (d as unknown as { policies: Record<string, unknown> }).policies = { [id]: { requireApproval: true } }; });
+  assert.equal((await ticket(id, allowed)).status, 403);
+  assert.equal((await ticket(id, admin)).status, 201, "Admins and the Owner are never asked");
+  update(d => { (d as unknown as { policies: Record<string, unknown> }).policies = {}; });
+  // A User sees who has a terminal open, but another person's address and client are for Admins and the Owner.
+  const { b: adminTerm } = await open(id, host, admin);
+  type Row = { userId: string; ip: string; client: string };
+  const byUser = (await (await api("/api/terminals", "GET", undefined, allowed)).json() as Row[]).find(t => t.userId === "terminal-admin");
+  assert.ok(byUser, "the User sees the Admin's terminal on a device they reach");
+  assert.deepEqual([byUser.ip, byUser.client], ["", ""], "without the Admin's address or client");
+  const byOwner = (await (await api("/api/terminals")).json() as Row[]).find(t => t.userId === "terminal-admin");
+  assert.ok(byOwner?.ip, "the Owner sees the address");
+  // Nor does a User see terminals on devices they can't reach.
+  update(d => { d.grants.find(g => g.userId === "terminal-user")!.deviceId = "elsewhere"; d.devices.push({ id: "elsewhere", name: "Elsewhere", type: "laptop", settings: {} } as never); });
+  const elsewhere = await api("/api/terminals", "GET", undefined, allowed);
+  assert.equal(elsewhere.status, 200);
+  assert.deepEqual(await elsewhere.json(), [], "the terminal on a device they don't reach isn't listed");
+  update(d => { d.grants.find(g => g.userId === "terminal-user")!.deviceId = id; d.devices = d.devices.filter(x => x.id !== "elsewhere"); });
+  adminTerm.socket.close();
+  await adminTerm.closed;
+  const log = (await events()).filter(e => e.tag === "Terminal");
+  assert.ok(log.some(e => /terminal-user|Terminal/.test(e.text)));
+  host.close();
+});
+
+test("revoking access ends an open terminal at once: View Only, the permission, an end date, or the account itself", async () => {
+  const { id, credential } = await pair("Revoked");
+  const host = await connect(id, credential, true);
+  const person = (username: string) => "__Host-remote_session=" + memberSession(username, d => {
+    (d.members ??= []).push({ id: username, username, name: username, createdAt: new Date().toISOString() });
+    d.grants.push({ id: "g-" + username, userId: username, deviceId: id, access: "user", accepted: true, inviteUntil: 0, expiresAt: null, permissions: { terminal: true } } as never);
+  });
+  const revoke: [string, (d: ReturnType<typeof load>, username: string) => void][] = [
+    ["moved to View Only", (d, u) => { d.grants.find(g => g.userId === u)!.access = "view"; }],
+    ["the terminal permission removed", (d, u) => { d.grants.find(g => g.userId === u)!.permissions = { terminal: false }; }],
+    ["access ended", (d, u) => { d.grants.find(g => g.userId === u)!.expiresAt = Date.now() - 1; }],
+    ["the account deleted", (d, u) => { d.grants = d.grants.filter(g => g.userId !== u); d.members = d.members!.filter(m => m.id !== u); for (const [k, s] of Object.entries(d.sessions)) if (s.member === u) delete d.sessions[k]; }],
+    ["the device unshared", (d, u) => { d.grants = d.grants.filter(g => g.userId !== u); }],
+  ];
+  for (const [why, change] of revoke) {
+    const username = "revoked-" + why.replace(/\W+/g, "-");
+    const cookie = person(username);
+    const { b } = await open(id, host, cookie);
+    const before = Date.now();
+    update(d => change(d, username));
+    // The next message is refused, and the page is told straight away without waiting for the clock.
+    const ended = await Promise.race([b.closed, wait(2000).then(() => undefined)]);
+    assert.ok(ended, why + ": the terminal closed");
+    assert.ok(Date.now() - before < 2000, why + ": at once");
+    assert.equal((await ticket(id, cookie)).status === 201, false, why + ": no new terminal");
+    assert.equal((await api(`/api/devices/${id}/allowed?action=terminal`, "GET", undefined, cookie)).status === 204, false, why + ": the page is told");
+  }
   host.close();
 });

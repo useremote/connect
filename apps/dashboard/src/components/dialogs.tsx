@@ -2,6 +2,7 @@ import { Switch } from "@cloudflare/kumo/components/switch";
 import { Banner } from "@cloudflare/kumo/components/banner";
 import { useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
 import { Button } from "@cloudflare/kumo/components/button";
+import { Checkbox } from "@cloudflare/kumo/components/checkbox";
 import { Dialog } from "@cloudflare/kumo/components/dialog";
 import { DropdownMenu } from "@cloudflare/kumo/components/dropdown";
 import { Input } from "@cloudflare/kumo/components/input";
@@ -11,13 +12,14 @@ import { Tooltip } from "@cloudflare/kumo/components/tooltip";
 import {
   CaretDownIcon,
   CheckIcon,
-  DotsThreeVerticalIcon,
+  DotsThreeIcon,
   FolderIcon,
   LinkIcon,
   TerminalWindowIcon,
   TrashIcon,
 } from "@phosphor-icons/react";
-import type { Access, Device, DeviceType } from "../lib/types";
+import { isAdmin, isOwner as isOwnerRole, userAccessLabel } from "../lib/access";
+import type { Device, DeviceType } from "../lib/types";
 import { navigate } from "../lib/router";
 import { actions, toasts, closeDialog, deviceById, openDialog, useStore } from "../lib/store";
 import { deviceIcons } from "../lib/icons";
@@ -43,39 +45,27 @@ export function NotAvailable({ children, reason = NOT_AVAILABLE }: { children: R
   );
 }
 
-/**
- * A disabled menu item. Kumo sets pointer-events: none on disabled items, so the tooltip hangs off a wrapper
- * that still receives hover. Arrow keys skip disabled items, so keyboard users never land on them.
- */
-function NotAvailableItem({ icon, label }: { icon: React.ReactElement; label: string }) {
-  return (
-    <Tooltip side="left" content={NOT_AVAILABLE} render={<div className="rounded-md" />}>
-      <DropdownMenu.Item icon={icon} disabled>
-        {label}
-      </DropdownMenu.Item>
-    </Tooltip>
-  );
-}
-
 // ---------- the More menu used in rows and the device header ----------
 
 export function DeviceMenu({ device, trigger = "ghost" }: { device: Device; trigger?: "ghost" | "secondary" }) {
-  const owner = useStore(s => s.me?.role === "Admin");
+  const owner = useStore(s => isAdmin(s.me));
   if (!owner) return null;
   return (
     <DropdownMenu>
-      <DropdownMenu.Trigger render={<Button variant={trigger} shape="square" aria-label={`More actions for ${device.name}`} icon={<DotsThreeVerticalIcon weight="bold" />} />} />
+      <DropdownMenu.Trigger render={<Button variant={trigger} shape="square" aria-label={`More actions for ${device.name}`} icon={<DotsThreeIcon />} />} />
       <DropdownMenu.Content align="end" className="w-56">
         {/* The terminal page says whether this computer allows it now (server/terminal.ts). */}
         <DropdownMenu.Item icon={<TerminalWindowIcon />} onClick={() => navigate(`/devices/${device.id}/terminal`)}>
           Open terminal
         </DropdownMenu.Item>
-        <NotAvailableItem icon={<FolderIcon />} label="Transfer files" />
+        <DropdownMenu.Item icon={<FolderIcon />} disabled={device.policy?.privacy.files === false} onClick={() => navigate(`/devices/${device.id}/files`)}>
+          {device.policy?.privacy.files === false ? "Transfer files. Off for this device" : "Transfer files"}
+        </DropdownMenu.Item>
         <DropdownMenu.Separator />
         <DevicePowerItems device={device} />
         <DropdownMenu.Separator />
         <DropdownMenu.Item icon={<TrashIcon />} variant="danger" onClick={() => openDialog("remove", { deviceId: device.id })}>
-          Remove device
+          Delete device
         </DropdownMenu.Item>
       </DropdownMenu.Content>
     </DropdownMenu>
@@ -112,9 +102,9 @@ function DeviceConfirms() {
     <>
       <ConfirmDialog
         {...remove}
-        title="Remove device?"
+        title="Delete device?"
         description="The device leaves this server and any active session ends."
-        confirm="Remove device"
+        confirm="Delete device"
         onConfirm={() => {
           if (!xd) return;
           if (window.location.pathname.startsWith(`/devices/${xd.id}`)) navigate("/devices");
@@ -352,9 +342,17 @@ function AddDeviceDialog() {
   );
 }
 
-const accessChoices: Record<Access, string> = { full: "Full Access", user: "User Access", view: "View Only" };
-
 const MAX_HOURS = 8760;
+
+/** What a new User can be given besides viewing or controlling. All off until chosen. */
+const inviteSwitches = [
+  { key: "clipboard", label: "Clipboard sync" },
+  { key: "files", label: "File transfers" },
+  { key: "elevated", label: "Elevated keys", needsControl: true },
+  { key: "terminal", label: "Terminal", needsControl: true },
+] as const;
+type InviteSwitch = (typeof inviteSwitches)[number]["key"];
+const noSwitches: Record<InviteSwitch, boolean> = { clipboard: false, files: false, elevated: false, terminal: false };
 
 /** A dropdown of checkboxes. Nothing checked means every device. */
 function DevicePicker({ devices, value, onChange }: { devices: Device[]; value: string[]; onChange: (ids: string[]) => void }) {
@@ -398,11 +396,13 @@ const PIN_PATTERN = /^[A-Za-z0-9]{6}$/;
 
 function InviteDialog() {
   const d = useDialog("invite");
-  const isOwner = useStore((s) => s.me?.role === "Admin");
+  const admin = useStore((s) => isAdmin(s.me));
+  const owner = useStore((s) => isOwnerRole(s.me));
   const devices = useStore((s) => s.devices);
-  const [email, setEmail] = useState("");
+  const [role, setRole] = useState<"User" | "Admin">("User");
+  const [switches, setSwitches] = useState(noSwitches);
   const [deviceIds, setDeviceIds] = useState<string[]>([]);
-  const [access, setAccess] = useState<Access | null>(null);
+  const [access, setAccess] = useState<"user" | "view" | null>(null);
   const [hours, setHours] = useState("");
   const [pin, setPin] = useState("");
   const [busy, setBusy] = useState(false);
@@ -410,7 +410,8 @@ function InviteDialog() {
   const [copied, setCopied] = useState(false);
   useLayoutEffect(() => {
     if (d.open) {
-      setEmail("");
+      setRole("User");
+      setSwitches(noSwitches);
       setDeviceIds(d.payload.deviceId ? [d.payload.deviceId] : []);
       setAccess(null);
       setHours("");
@@ -425,22 +426,27 @@ function InviteDialog() {
   const hoursBad = hoursValue !== undefined && (!Number.isInteger(hoursValue) || hoursValue < 1 || hoursValue > MAX_HOURS);
   const pinBad = pin !== "" && !PIN_PATTERN.test(pin);
   const missing = deviceIds.some(id => !devices.some(device => device.id === id));
-  const ready = !missing && devices.length > 0 && !!access && !hoursBad && !pinBad;
+  const makingAdmin = role === "Admin";
+  const ready = !missing && devices.length > 0 && (makingAdmin || !!access) && !hoursBad && !pinBad;
 
   const create = async () => {
-    if (!access || !ready || busy) return;
+    if (!ready || busy) return;
     setBusy(true);
-    const result = await actions.inviteUser({ email: email.trim(), deviceIds, allDevices: deviceIds.length === 0, access, hours: hoursValue, pin: pin || undefined, delivery: "copy" });
+    // An Admin has every permission on every device, so none of that is sent for one.
+    const result = await actions.inviteUser(makingAdmin
+      ? { role: "Admin", deviceIds: [], allDevices: true, access: "user", hours: hoursValue, pin: pin || undefined, delivery: "copy" }
+      : { role: "User", deviceIds, allDevices: deviceIds.length === 0, access: access!, permissions: access === "view" ? { ...switches, elevated: false, terminal: false } : switches,
+        hours: hoursValue, pin: pin || undefined, delivery: "copy" });
     setBusy(false);
     if (result?.url) setInvite({ url: result.url });
   };
 
   return (
-    <Dialog.Root open={d.open && isOwner} onOpenChange={d.onOpenChange}>
+    <Dialog.Root open={d.open && admin} onOpenChange={d.onOpenChange}>
       <Dialog size="lg" className="grid max-h-[calc(100dvh-2rem)] gap-6 overflow-y-auto p-6 sm:p-8">
         {invite ? (
           <>
-            <DialogHeader title="Invite link ready" description="Expires in 7 days." />
+            <DialogHeader title="Invite link ready" description="Send it privately. It works once and expires in 10 minutes." />
             <div className="flex items-center gap-2">
               <Input aria-label="Invite link" value={invite.url} readOnly className="min-w-0 flex-1" onFocus={(e) => e.currentTarget.select()} />
               <Button
@@ -470,21 +476,37 @@ function InviteDialog() {
                 void create();
               }}
             >
-              <Select
-                className="w-full min-w-0"
-                label={req("Access")}
-                placeholder="Choose access"
-                value={access}
-                onValueChange={(v) => setAccess(v as Access)}
-                items={accessChoices}
-              />
-              <DevicePicker devices={devices} value={deviceIds} onChange={setDeviceIds} />
-              {missing && <p role="alert" className="text-sm text-kumo-danger">
-                A selected device is no longer available.{" "}
-                <button type="button" className="underline" onClick={() => setDeviceIds([])}>Reset to all devices</button>
-              </p>}
-              <Input label="Email" type="email" placeholder="Optional" value={email}
-                onChange={(e) => setEmail(e.currentTarget.value)} maxLength={254} autoComplete="off" />
+              {owner && (
+                <Select className="w-full min-w-0" label="Role" value={role} onValueChange={(v) => setRole(v === "Admin" ? "Admin" : "User")}
+                  items={{ User: "User", Admin: "Admin" }} />
+              )}
+              {makingAdmin ? (
+                <p className="text-base text-kumo-subtle">An Admin has full control and every permission on every device, including devices paired later. Only invite someone you trust with the whole server.</p>
+              ) : (
+                <>
+                  <Select
+                    className="w-full min-w-0"
+                    label={req("Access")}
+                    placeholder="Choose access"
+                    value={access}
+                    onValueChange={(v) => setAccess(v === "view" ? "view" : "user")}
+                    items={userAccessLabel}
+                  />
+                  <fieldset className="grid gap-2 border-0 p-0">
+                    <legend className="mb-1 text-base font-medium text-kumo-default">Permissions</legend>
+                    {inviteSwitches.map(({ key, label, ...rest }) => (
+                      <Checkbox key={key} label={label} checked={switches[key] && !(access === "view" && "needsControl" in rest)}
+                        disabled={access === "view" && "needsControl" in rest}
+                        onCheckedChange={(checked) => setSwitches((s) => ({ ...s, [key]: checked === true }))} />
+                    ))}
+                  </fieldset>
+                  <DevicePicker devices={devices} value={deviceIds} onChange={setDeviceIds} />
+                  {missing && <p role="alert" className="text-sm text-kumo-danger">
+                    A selected device is no longer available.{" "}
+                    <button type="button" className="underline" onClick={() => setDeviceIds([])}>Reset to all devices</button>
+                  </p>}
+                </>
+              )}
               <Input label="PIN" placeholder="Optional" value={pin} maxLength={6} autoComplete="off" spellCheck={false}
                 onChange={(e) => setPin(e.currentTarget.value.replace(/[^A-Za-z0-9]/g, "").toUpperCase())}
                 error={pinBad ? { message: "6 letters or digits.", match: true } : undefined} />

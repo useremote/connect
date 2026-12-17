@@ -1,19 +1,19 @@
+import { Keys } from "@remote/ui/keys";
 import { BuildChannelBadge } from "./build-channel-badge";
-import { useEffect, type ReactNode } from "react";
-import { Badge } from "@cloudflare/kumo/components/badge";
+import { useEffect, useState, type ReactNode } from "react";
 import { Breadcrumbs } from "@cloudflare/kumo/components/breadcrumbs";
 import { Button } from "@cloudflare/kumo/components/button";
 import { DropdownMenu } from "@cloudflare/kumo/components/dropdown";
-import { Sidebar } from "@cloudflare/kumo/components/sidebar";
+import { Sidebar, useSidebar } from "@cloudflare/kumo/components/sidebar";
 import { Tooltip } from "@cloudflare/kumo/components/tooltip";
 import {
   CaretUpIcon,
-  CellSignalHighIcon,
   ClockCounterClockwiseIcon,
   DesktopIcon,
   GearSixIcon,
   MagnifyingGlassIcon,
   MonitorIcon,
+  MonitorPlayIcon,
   SignOutIcon,
   UserGearIcon,
   UsersIcon,
@@ -22,14 +22,37 @@ import { navigate, useLocation } from "../lib/router";
 import { actions, setState, useStore } from "../lib/store";
 import { deviceIcon } from "../lib/icons";
 import { Avatar, cx } from "./common";
+import { AccessCountdown } from "./access-countdown";
+import { RoleBadge } from "./role-badge";
 import { UpdateButton } from "./update";
 import { BRAND } from "../lib/brand";
 
 export type Crumb = { label: string; href?: string };
 
+const SIDEBAR_KEY = "remote.sidebar";
+/** This browser's choice for the sidebar: icons only, or open. Each browser keeps its own. */
+const storedCollapsed = () => {
+  try { return localStorage.getItem(SIDEBAR_KEY) === "collapsed"; } catch { return false; }
+};
+const keepCollapsed = (collapsed: boolean) => {
+  try { localStorage.setItem(SIDEBAR_KEY, collapsed ? "collapsed" : "open"); } catch { /* Not kept: it opens the next time. */ }
+};
+
+/** True while the sidebar is shrunk to icons. Never on a phone, where it is a sheet that opens over the page. */
+function useCollapsed() {
+  const { state, isMobile } = useSidebar();
+  return !isMobile && state === "collapsed";
+}
+
+/**
+ * Content that keeps its open width while the sidebar's own width animates, so a label is clipped as it closes and
+ * revealed as it opens, never squeezed or re-wrapped. 28px is the sidebar's side padding.
+ */
+const FULL_WIDTH = "w-[calc(var(--sidebar-width)-28px)] shrink-0";
+
 const nav = [
   { href: "/devices", label: "Devices", icon: DesktopIcon, match: ["/devices", "/connect", "/session"] },
-  { href: "/sessions", label: "Sessions", icon: CellSignalHighIcon, match: ["/sessions"] },
+  { href: "/sessions", label: "Sessions", icon: MonitorPlayIcon, match: ["/sessions"] },
   { href: "/users", label: "Users", icon: UsersIcon, match: ["/users"] },
   { href: "/history", label: "History", icon: ClockCounterClockwiseIcon, match: ["/history"] },
 ];
@@ -42,112 +65,158 @@ export function BrandMark() {
   );
 }
 
-function SearchTrigger() {
+function SearchTrigger({ collapsed }: { collapsed: boolean }) {
+  const open = () => setState({ paletteOpen: true });
+  if (collapsed) return (
+    <Tooltip
+      content="Search (Ctrl+K)"
+      side="right"
+      render={
+        <button
+          type="button"
+          data-kumo-component="SearchTrigger"
+          aria-label="Search"
+          aria-keyshortcuts="Control+K"
+          onClick={open}
+          className="flex size-[34px] items-center justify-center rounded-lg bg-kumo-control text-kumo-subtle ring ring-kumo-line hover:bg-kumo-tint focus-visible:ring-2 focus-visible:ring-kumo-brand focus-visible:outline-none"
+        >
+          <MagnifyingGlassIcon size={14} />
+        </button>
+      }
+    />
+  );
   return (
     <button
       type="button"
       data-kumo-component="SearchTrigger"
-      onClick={() => setState({ paletteOpen: true })}
-      className="flex h-[34px] w-full items-center gap-2 rounded-lg bg-kumo-control pr-1.5 pl-2.5 text-left text-base text-kumo-subtle ring ring-kumo-line hover:bg-kumo-tint focus-visible:ring-2 focus-visible:ring-kumo-brand focus-visible:outline-none"
+      onClick={open}
+      className={cx(FULL_WIDTH, "flex h-[34px] items-center gap-2 rounded-lg bg-kumo-control pr-1.5 pl-2.5 text-left text-base text-kumo-subtle ring ring-kumo-line hover:bg-kumo-tint focus-visible:ring-2 focus-visible:ring-kumo-brand focus-visible:outline-none")}
     >
       <MagnifyingGlassIcon size={14} />
       <span className="flex-1">Search</span>
-      <kbd className="kbd">Ctrl K</kbd>
+      <Keys keys="Ctrl+K" />
     </button>
   );
 }
 
-function AccountMenu() {
+function AccountMenu({ collapsed }: { collapsed: boolean }) {
   const me = useStore((s) => s.me);
+  const trigger = (
+    <button
+      type="button"
+      className={cx(
+        "flex h-9 items-center rounded-lg text-left text-base font-medium text-kumo-default hover:bg-kumo-tint focus-visible:ring-2 focus-visible:ring-kumo-brand focus-visible:outline-none",
+        collapsed ? "w-9 shrink-0 justify-center" : "min-w-0 flex-1 gap-2.5 px-2",
+      )}
+      aria-label="Account menu"
+    >
+      <Avatar initials={me?.initials ?? "?"} />
+      {!collapsed && (
+        <>
+          <span className="flex-1 truncate">{me?.name ?? "Account"}</span>
+          <CaretUpIcon size={14}className="text-kumo-subtle" />
+        </>
+      )}
+    </button>
+  );
   return (
-    <>
-      <DropdownMenu>
-        <DropdownMenu.Trigger
-          render={
-            <button
-              type="button"
-              className="flex h-9 min-w-0 flex-1 items-center gap-2.5 rounded-lg px-2 text-left text-base font-medium text-kumo-default hover:bg-kumo-tint focus-visible:ring-2 focus-visible:ring-kumo-brand focus-visible:outline-none"
-              aria-label="Account menu"
-            >
-              <Avatar initials={me?.initials ?? "?"} />
-              <span className="flex-1 truncate">{me?.name ?? "Account"}</span>
-              <CaretUpIcon size={16} className="text-kumo-subtle" />
-            </button>
-          }
-        />
-        <DropdownMenu.Content side="top" align="start" className="w-60">
-          <div className="flex items-center gap-2.5 px-2 py-2">
-            <Avatar initials={me?.initials ?? "?"} />
-            <div className="grid min-w-0 gap-0.5">
-              <span className="truncate text-base text-kumo-default">{me ? me.email || me.name : "Not signed in"}</span>
-              {me && (
-                <span>
-                  <Badge variant={me.role === "Admin" ? "info" : "secondary"}>{me.role}</Badge>
-                </span>
-              )}
-            </div>
+    <DropdownMenu>
+      <Tooltip content={me?.name ?? "Account"} side="right" disabled={!collapsed} render={<DropdownMenu.Trigger render={trigger} />} />
+      <DropdownMenu.Content side={collapsed ? "right" : "top"} align={collapsed ? "end" : "start"} className="w-60">
+        <div className="flex items-center gap-2.5 px-2 py-2">
+          <Avatar initials={me?.initials ?? "?"} />
+          <div className="grid min-w-0 gap-0.5">
+            <span className="truncate text-base text-kumo-default">{me ? me.username || me.name : "Not signed in"}</span>
+            {me && (
+              <span className="flex flex-wrap items-center gap-1.5">
+                <RoleBadge role={me.role} />
+                <AccessCountdown expiresAt={me.expiresAt} />
+              </span>
+            )}
           </div>
-          <DropdownMenu.Separator />
-          <DropdownMenu.Item icon={<UserGearIcon />} onClick={() => navigate("/account")}>
-            Account settings
-          </DropdownMenu.Item>
-          <DropdownMenu.Item icon={<SignOutIcon />} onClick={() => actions.signOut()}>
-            Sign out
-          </DropdownMenu.Item>
-        </DropdownMenu.Content>
-      </DropdownMenu>
-    </>
+        </div>
+        <DropdownMenu.Separator />
+        <DropdownMenu.Item icon={<UserGearIcon />} onClick={() => navigate("/account")}>
+          Account settings
+        </DropdownMenu.Item>
+        <DropdownMenu.Item icon={<SignOutIcon />} onClick={() => actions.signOut()}>
+          Sign out
+        </DropdownMenu.Item>
+      </DropdownMenu.Content>
+    </DropdownMenu>
   );
 }
+
+/** A label that keeps its open width (see FULL_WIDTH) and is cut off with an ellipsis only when it is really too long. */
+const Label = ({ children }: { children: ReactNode }) => <span className="block w-[calc(var(--sidebar-width)-5rem)] shrink-0 truncate">{children}</span>;
 
 function AppSidebar() {
   const name = useStore(s => s.server.instance_name);
   const { path } = useLocation();
   const devices = useStore((s) => s.devices);
+  const collapsed = useCollapsed();
   const pinned = devices.filter((d) => d.pinned);
   const onSettings = path.startsWith("/settings");
+  const brand = name || BRAND;
   // The update check is the owner's. The server refuses it for members.
-  const isOwner = useStore((s) => s.me?.role === "Admin");
   return (
     <Sidebar>
       <Sidebar.Header className="h-[58px] border-b border-kumo-line px-4">
-        <a href="/devices" onClick={(e) => (e.preventDefault(), navigate("/devices"))} className="flex min-w-0 items-center gap-2 text-base font-semibold text-kumo-default">
-          <BrandMark />
-          <span className="truncate">{name || BRAND}</span>
-          <BuildChannelBadge />
-        </a>
+        <Tooltip
+          content={brand}
+          side="right"
+          disabled={!collapsed}
+          render={
+            <a
+              href="/devices"
+              aria-label={collapsed ? brand : undefined}
+              onClick={(e) => (e.preventDefault(), navigate("/devices"))}
+              className={cx("flex items-center gap-2 rounded-md text-base font-semibold text-kumo-default focus-visible:ring-2 focus-visible:ring-kumo-brand focus-visible:outline-none", collapsed ? "shrink-0" : "w-[calc(var(--sidebar-width)-2rem)] min-w-0 shrink-0")}
+            >
+              <BrandMark />
+              {!collapsed && (
+                <>
+                  <span className="truncate">{brand}</span>
+                  <BuildChannelBadge />
+                </>
+              )}
+            </a>
+          }
+        />
       </Sidebar.Header>
       <Sidebar.Content>
         <div className="pb-[9px]">
-          <SearchTrigger />
+          <SearchTrigger collapsed={collapsed} />
         </div>
         <Sidebar.Group>
           <Sidebar.Menu>
             {nav.map((n) => (
-              <Sidebar.MenuButton key={n.href} href={n.href} icon={n.icon} active={n.match.some((m) => path === m || path.startsWith(m + "/"))}>
-                {n.label}
+              <Sidebar.MenuButton key={n.href} href={n.href} icon={n.icon} tooltip={n.label} active={n.match.some((m) => path === m || path.startsWith(m + "/"))}>
+                <Label>{n.label}</Label>
               </Sidebar.MenuButton>
             ))}
           </Sidebar.Menu>
         </Sidebar.Group>
         {pinned.length > 0 && (
           <Sidebar.Group>
-            <div className="pt-4 pb-1 pl-3 text-xs font-medium text-kumo-subtle">Pinned</div>
+            {collapsed ? <div className="mx-2 my-3 h-px bg-kumo-line" role="separator" /> : <div className="pt-4 pb-1 pl-3 text-xs font-medium text-kumo-subtle">Pinned</div>}
             <Sidebar.Menu>
               {pinned.map((d) => (
-                <Sidebar.MenuButton key={d.id} href={`/devices/${d.id}`} icon={deviceIcon(d.type)} active={path === `/devices/${d.id}` || path === `/devices/${d.id}/settings`}>
-                  {d.name}
+                <Sidebar.MenuButton key={d.id} href={`/devices/${d.id}`} icon={deviceIcon(d.type)} tooltip={d.name} active={path === `/devices/${d.id}` || path === `/devices/${d.id}/settings`}>
+                  <Label>{d.name}</Label>
                 </Sidebar.MenuButton>
               ))}
             </Sidebar.Menu>
           </Sidebar.Group>
         )}
       </Sidebar.Content>
-      <Sidebar.Footer className="border-t border-kumo-line">
-        <div className="flex w-full items-center gap-1">
-          <AccountMenu />
+      {/* Open: account, settings and updates in a row. Icons only: the same three, stacked. */}
+      <Sidebar.Footer className={cx("border-t border-kumo-line", collapsed && "h-auto items-start gap-1 px-[10px] py-2")}>
+        <div className={cx("flex items-center gap-1", collapsed ? "w-9 shrink-0 flex-col" : "w-[calc(var(--sidebar-width)-2rem)] shrink-0")}>
+          <AccountMenu collapsed={collapsed} />
           <Tooltip
             content="Settings"
+            side={collapsed ? "right" : undefined}
             render={
               <Button
                 variant="ghost"
@@ -160,25 +229,35 @@ function AppSidebar() {
               />
             }
           />
-          {isOwner && <UpdateButton />}
+          <UpdateButton tooltipSide={collapsed ? "right" : undefined} />
         </div>
       </Sidebar.Footer>
     </Sidebar>
   );
 }
 
+/** Opens and closes the sidebar: icons only on a desktop, the sheet on a phone. A button, so the keyboard reaches it. */
+function SidebarToggle() {
+  const { open, openMobile, isMobile } = useSidebar();
+  const expanded = isMobile ? openMobile : open;
+  return <Tooltip content={expanded ? "Collapse sidebar" : "Expand sidebar"} disabled={isMobile} render={<Sidebar.Trigger />} />;
+}
+
 export function AppShell({ crumbs, children }: { crumbs: Crumb[]; children: ReactNode }) {
   const name = useStore(s => s.server.instance_name);
+  const endsAt = useStore(s => s.me?.expiresAt);
   const title = crumbs[crumbs.length - 1]?.label;
+  // Read once per page, so a page that opens in the remembered state doesn't animate into it.
+  const [startOpen] = useState(() => !storedCollapsed());
   useEffect(() => {
     document.title = title ? `${title} | ${BRAND}` : BRAND;
   }, [title]);
   return (
-    <Sidebar.Provider defaultOpen mobileBreakpoint={768} className="h-svh">
+    <Sidebar.Provider defaultOpen={startOpen} onOpenChange={(open) => keepCollapsed(!open)} mobileBreakpoint={768} className="h-svh">
       <AppSidebar />
       <div className="flex h-svh min-w-0 flex-1 flex-col bg-kumo-canvas">
         <header className="flex h-[58px] shrink-0 items-center gap-2 border-b border-kumo-line px-4 md:px-8">
-          <Sidebar.Trigger className="md:hidden" />
+          <SidebarToggle />
           <div className="flex min-w-0 items-center gap-2 md:hidden">
             <span className="truncate text-sm font-medium">{name || BRAND}</span>
             <BuildChannelBadge />
@@ -191,6 +270,8 @@ export function AppShell({ crumbs, children }: { crumbs: Crumb[]; children: Reac
               </span>
             ))}
           </Breadcrumbs>
+          {/* An account with an end date sees the countdown wherever it goes. The Owner never has one. */}
+          {endsAt && <div className="ml-auto shrink-0"><AccessCountdown expiresAt={endsAt} /></div>}
         </header>
         <main className="min-h-0 flex-1 overflow-y-auto">
           <div className="mx-auto grid w-full max-w-[1100px] grid-cols-[minmax(0,1fr)] gap-6 px-4 pt-6 pb-10 md:px-8">{children}</div>

@@ -20,12 +20,13 @@ const id = "b".repeat(32);
 const name = "Lab desktop";
 const credential = randomBytes(32).toString("base64url");
 update(d => {
-  d.owner = { id: "owner", name: "Owner", email: "owner@example.test" };
+  d.owner = { id: "owner", name: "Owner", username: "owner" };
   d.devices.push({ id, name, type: "desktop", credentialHash: hashToken(credential), settings: {} });
-  d.grants.push({ id: "member", deviceId: id, email: "member@example.test", access: "full", accepted: true, expiresAt: null, inviteUntil: 0 });
+  d.members = [{ id: "member", username: "member", name: "Member", createdAt: new Date().toISOString() }];
+  d.grants.push({ id: "member", deviceId: id, userId: "member", access: "full", accepted: true, expiresAt: null, inviteUntil: 0 });
 });
 const ownerToken = createSession(load().revision);
-const memberToken = memberSession("member@example.test");
+const memberToken = memberSession("member");
 const server = createApp().listen(port, "127.0.0.1");
 const requests = [];
 let browser, host;
@@ -109,7 +110,7 @@ async function desktop(running, width, label = "settings") {
   await page.addInitScript(({ running, name, label }) => {
     const status = {
       device: { name, type: "desktop", synced: true }, systemName: name,
-      running, connected: running, paired: true, streaming: false, uptime: 0, appUptime: 0, startup: false,
+      running, connected: running, paired: true, setupComplete: true, streaming: false, uptime: 0, appUptime: 0, startup: false,
       startupMinimized: false, locked: false, held: false, dashboard: location.origin, dashboardFixed: false,
       settings: { autoEngine: false, keepInTray: true, notifyViewers: true, shareHealth: false, allow: {} },
       settingsProblem: null, powerSettings: { editable: true, allowed: [], supported: ["restart", "shutdown"] },
@@ -120,6 +121,7 @@ async function desktop(running, width, label = "settings") {
       invoke: async (command, args) => {
         if (command === "open_settings") { window.openedSettings = true; return; }
         if (command === "status") return structuredClone(status);
+        if (command === "vdd_status") return "not_installed";
         if (command === "virtual_display_status") return { supported: true, state: "missing" };
         if (command === "set_power_permission") {
           window.powerChanges.push(args);
@@ -141,7 +143,7 @@ async function desktop(running, width, label = "settings") {
     const gear = page.getByRole("button", { name: "Settings", exact: true });
     await gear.waitFor();
     assert.equal(await page.getByRole("button", { name: "Edit device" }).isDisabled(), running);
-    assert.deepEqual(await page.locator("main section h2").allTextContents(), ["Health", "Pair", "Access", "Updates"]);
+    assert.deepEqual(await page.locator("main section h2").allTextContents(), ["Pairing", "Access", "Updates"]);
     await gear.focus();
     await page.keyboard.press("Enter");
     await page.waitForFunction(() => window.openedSettings);
@@ -154,13 +156,15 @@ async function desktop(running, width, label = "settings") {
     return;
   }
   const restart = page.getByRole("switch", { name: "Allow restart" });
+  // Settings is one page: nothing waits behind Advanced.
+  assert.equal(await page.getByRole("button", { name: "Advanced" }).count(), 0);
   await page.getByText("Remote power", { exact: true }).waitFor();
   await restart.scrollIntoViewIfNeeded();
   assert.equal(await restart.isChecked(), false, "saved opt-out");
   assert.equal(await page.getByRole("switch", { name: "Allow sleep" }).isDisabled(), true);
   if (running) {
     assert.equal(await restart.isDisabled(), true);
-    await page.getByText(/Disconnect from the dashboard to change settings/).waitFor();
+    await page.getByText(/Click Stop/).first().waitFor();
   } else {
     await restart.focus();
     await page.keyboard.press("Space");
@@ -170,11 +174,14 @@ async function desktop(running, width, label = "settings") {
     assert.equal(await restart.isChecked(), true);
   }
   await capture(page, `desktop-power-${running ? "running" : "opted-in"}`);
-  // The installer adds the driver; the app offers no install button and no download link.
-  const missing = page.getByText("Run the Remote installer again to add it.", { exact: false });
-  await missing.scrollIntoViewIfNeeded();
-  assert.equal(await page.getByRole("button", { name: "Install", exact: true }).count(), 0);
-  assert.equal(await page.getByRole("link", { name: "official installer" }).count(), 0);
+  // Settings has one driver row: its status and Install or Delete.
+  if (label === "settings") {
+    const install = page.getByRole("button", { name: "Install", exact: true });
+    await install.scrollIntoViewIfNeeded();
+    await page.getByText("Not installed", { exact: true }).waitFor();
+    assert.equal(await install.isDisabled(), running);
+  }
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   await capture(page, "driver-missing-" + width);
   await page.close();
 }

@@ -1,0 +1,113 @@
+// The collapsible sidebar, in the dashboard, with temporary data: icons only, tooltips, kept per browser, stacked footer, keyboard.
+import { chromium } from "playwright-core";
+import { once } from "node:events";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import assert from "node:assert/strict";
+
+const temp = mkdtempSync(join(tmpdir(), "remote-sidebar-ui-"));
+process.env.REMOTE_AUTH_FILE = join(temp, "auth.json");
+process.env.REMOTE_ORIGIN = "http://localhost:52794";
+const { createApp } = await import("../server/app.ts");
+const server = createApp().listen(52794, "127.0.0.1");
+await once(server, "listening");
+const browser = await chromium.launch({ executablePath: process.env.REMOTE_CHROMIUM });
+const origin = process.env.REMOTE_ORIGIN;
+const errors = [];
+
+/** A fresh browser profile: its own local storage, signed in as a new Owner on the first call. */
+async function open(width, signUp = false) {
+  const context = await browser.newContext({ reducedMotion: "reduce", viewport: { width, height: 900 } });
+  const page = await context.newPage();
+  page.setDefaultTimeout(6000);
+  page.on("pageerror", e => errors.push(e.message));
+  await page.route("**/api/update", route => route.fulfill({ json: { current: "0.1.0", releases: [] } }));
+  await page.goto(origin);
+  if (signUp) await page.evaluate(async password => fetch("/api/auth/setup/password", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ username: "owner", name: "Owner", password }),
+  }).then(r => r.status), crypto.randomUUID());
+  return { context, page };
+}
+const sidebarWidth = page => page.locator("aside[data-sidebar=sidebar]").evaluate(el => Math.round(el.getBoundingClientRect().width));
+
+try {
+  const { context, page } = await open(1280, true);
+  await page.goto(origin + "/users");
+  await page.getByRole("heading", { name: "Users", exact: true }).waitFor();
+  const toggle = page.getByRole("button", { name: /^(Collapse|Expand) sidebar$/ });
+  assert.equal(await toggle.getAttribute("aria-label"), "Collapse sidebar");
+  assert.ok(await sidebarWidth(page) > 200, "open by default");
+  await page.getByRole("link", { name: "Sessions", exact: true }).waitFor();
+
+  // Collapse: icons only, the choice is kept, the footer stacks.
+  await toggle.click();
+  await page.locator("aside[data-state=collapsed]").waitFor();
+  await page.waitForFunction(() => document.querySelector("aside[data-sidebar=sidebar]").getBoundingClientRect().width < 70);
+  assert.equal(await toggle.getAttribute("aria-label"), "Expand sidebar");
+  assert.equal(await page.evaluate(() => localStorage.getItem("remote.sidebar")), "collapsed");
+  assert.equal(await page.getByText("Pinned", { exact: true }).count(), 0);
+  const spot = async name => { const box = await page.getByRole("button", { name, exact: true }).boundingBox(); return { x: Math.round(box.x), y: box.y }; };
+  const [account, settings, updates] = [await spot("Account menu"), await spot("Settings"), await spot("Check for updates")];
+  assert.ok(account.y < settings.y && settings.y < updates.y, "account, settings and updates are stacked");
+  assert.ok(Math.abs(account.x - settings.x) <= 2 && Math.abs(settings.x - updates.x) <= 2, "in one column");
+  // Every item still has its name for a screen reader, and shows it in a tooltip.
+  await page.getByRole("link", { name: "Sessions", exact: true }).hover();
+  await page.locator(".kumo-tooltip-popup", { hasText: "Sessions" }).waitFor();
+  await page.mouse.move(700, 500);
+  await page.getByRole("button", { name: "Settings", exact: true }).hover();
+  await page.locator(".kumo-tooltip-popup", { hasText: "Settings" }).waitFor();
+  await page.mouse.move(700, 500);
+
+  // Kept per browser: the same browser reloads collapsed, another browser starts open.
+  await page.reload();
+  await page.getByRole("heading", { name: "Users", exact: true }).waitFor();
+  assert.equal(await toggle.getAttribute("aria-label"), "Expand sidebar");
+  assert.ok(await sidebarWidth(page) < 70, "still icons only after a reload");
+  await page.goto(origin + "/sessions");
+  await page.getByRole("heading", { name: "Sessions", exact: true }).waitFor();
+  assert.ok(await sidebarWidth(page) < 70, "and on the next page");
+  const other = await open(1280);
+  await other.context.addCookies(await context.cookies());
+  await other.page.goto(origin + "/users");
+  await other.page.getByRole("button", { name: "Collapse sidebar" }).waitFor();
+  await other.context.close();
+
+  // The keyboard: the toggle works with Enter and keeps focus; items are reachable with Tab, and a focused icon shows its name.
+  await toggle.focus();
+  await page.keyboard.press("Enter");
+  await page.waitForFunction(() => document.querySelector("aside[data-sidebar=sidebar]").getBoundingClientRect().width > 200);
+  assert.equal(await toggle.getAttribute("aria-label"), "Collapse sidebar");
+  assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-sidebar")), "trigger", "focus stays on the toggle");
+  assert.equal(await page.evaluate(() => localStorage.getItem("remote.sidebar")), "open");
+  await page.keyboard.press("Enter");
+  await page.waitForFunction(() => document.querySelector("aside[data-sidebar=sidebar]").getBoundingClientRect().width < 70);
+  await page.locator("body").click({ position: { x: 800, y: 600 } });
+  const focused = [];
+  for (let i = 0; i < 14 && focused.at(-1) !== "Sessions"; i++) {
+    await page.keyboard.press("Tab");
+    focused.push(await page.evaluate(() => document.activeElement?.getAttribute("aria-label") || document.activeElement?.textContent?.trim().slice(0, 40)));
+  }
+  assert.deepEqual(focused.slice(-3), ["Search", "Devices", "Sessions"], "the collapsed items take focus in order: " + focused.join(" | "));
+  await page.locator(".kumo-tooltip-popup", { hasText: "Sessions" }).waitFor();
+  await page.keyboard.press("Escape");
+  await page.getByRole("button", { name: "Account menu" }).focus();
+  await page.keyboard.press("Enter");
+  await page.getByRole("menuitem", { name: "Account settings" }).waitFor();
+  await page.keyboard.press("Escape");
+
+  // A phone keeps the sheet: the stored choice doesn't turn it into icons.
+  await page.setViewportSize({ width: 390, height: 800 });
+  await page.reload();
+  await page.getByRole("heading", { name: "Sessions", exact: true }).waitFor();
+  await page.getByRole("button", { name: /sidebar$/ }).click();
+  await page.getByRole("link", { name: "Users", exact: true }).waitFor();
+  assert.equal(await page.getByRole("link", { name: "Users", exact: true }).innerText(), "Users", "labels show in the sheet");
+  assert.deepEqual(errors, []);
+  await context.close();
+  console.log("Sidebar passed: icons only, tooltips, kept per browser, stacked footer, keyboard and phone sheet.");
+} finally {
+  await browser.close();
+  await new Promise(resolve => server.close(resolve));
+  rmSync(temp, { recursive: true, force: true });
+}

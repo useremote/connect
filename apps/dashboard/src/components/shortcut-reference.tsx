@@ -3,7 +3,8 @@ import { Button } from "@cloudflare/kumo/components/button";
 import { Dialog } from "@cloudflare/kumo/components/dialog";
 import { Select } from "@cloudflare/kumo/components/select";
 import { Table } from "@cloudflare/kumo/components/table";
-import { KeyboardIcon, PlusIcon, TrashIcon, XIcon } from "@phosphor-icons/react";
+import { CommandIcon, PlusIcon, TrashIcon, XIcon } from "@phosphor-icons/react";
+import { Keys as KeyChips } from "@remote/ui/keys";
 import { actions, useStore } from "../lib/store";
 import {
   bindingError, bindingsOf, builtInShortcuts, comboById, combos, freeTrigger, maxBindings, serializeBindings, triggers, type Binding,
@@ -11,16 +12,17 @@ import {
 import type { ViewerStats } from "../lib/stream";
 import { Row, SettingsSection } from "./common";
 
-/** Whether this session lets the viewer send key combinations: Full Access with elevated keys. */
+/** Whether this session lets the viewer send key combinations: Control with elevated keys. */
 export function useCanSendKeys(deviceId: string) {
   return useStore(s => {
     const stats = s.streamStats[deviceId] as ViewerStats | undefined;
-    return stats?.phase === "Connected" && stats.access === "full" && stats.permissions?.input === true && stats.permissions?.elevated === true;
+    return stats?.phase === "Connected" && stats.access !== "view" && stats.permissions?.input === true && stats.permissions?.elevated === true;
   });
 }
 
+/** A shortcut as chips, or plain text for a row that is not a key (such as "Click the picture"). */
 function Keys({ children }: { children: string }) {
-  return <kbd className="rounded-md px-1.5 py-0.5 font-mono text-[0.9em] whitespace-nowrap ring ring-kumo-line">{children}</kbd>;
+  return /\s/.test(children) ? <>{children}</> : <KeyChips keys={children} />;
 }
 
 const triggerLabel = (id: string) => triggers.find(t => t.id === id)?.label ?? id;
@@ -92,7 +94,7 @@ export function ShortcutReferenceDialog({ open, onOpenChange, deviceId }: { open
                         <Table.Row key={b.trigger}>
                           <Table.Cell><Keys>{triggerLabel(b.trigger)}</Keys></Table.Cell>
                           <Table.Cell>{combo?.label} <Keys>{b.action}</Keys></Table.Cell>
-                          <Table.Cell>{canSend ? "Ready" : "Needs a Full Access session with elevated keys"}</Table.Cell>
+                          <Table.Cell>{canSend ? "Ready" : "Needs a Control session with elevated keys"}</Table.Cell>
                         </Table.Row>
                       );
                     })}
@@ -139,7 +141,7 @@ export function ShortcutSettings({ deviceId, onReference }: { deviceId: string; 
   const triggerItems = Object.fromEntries(triggers.map(t => [t.id, t.label]));
   const actionItems = Object.fromEntries(combos.map(c => [c.id, {
     label: `${c.label} (${c.id})`,
-    ...(c.id === "Ctrl+Alt+Del" && !canSend ? { disabled: true, disabledReason: "Needs a Full Access session with elevated keys." } : {}),
+    ...(c.id === "Ctrl+Alt+Del" && !canSend ? { disabled: true, disabledReason: "Needs a Control session with elevated keys." } : {}),
   }]));
   const warn = rows.map(b => comboById(b.action)?.warning).find(Boolean);
 
@@ -147,7 +149,7 @@ export function ShortcutSettings({ deviceId, onReference }: { deviceId: string; 
     <SettingsSection title="Remote shortcuts" labels={["Remote shortcuts", "Keyboard shortcut reference", "Send to host", "Add a shortcut"]}>
       <Row className="flex-wrap">
         <p className="min-w-0 flex-1 basis-48 text-sm text-kumo-subtle">
-          Full Access with elevated keys only. A key you pick here is taken from the computer while the picture has focus, so choose one you do not need there.
+          Control with elevated keys only. A key you pick here is taken from the computer while the picture has focus, so choose one you do not need there.
           Browser and system shortcuts such as F5, F11 and F12 are not offered.
         </p>
       </Row>
@@ -173,7 +175,7 @@ export function ShortcutSettings({ deviceId, onReference }: { deviceId: string; 
         </Button>
         {rows.length >= maxBindings && <span className="text-sm text-kumo-subtle">Up to {maxBindings} shortcuts.</span>}
         <span className="flex-1" />
-        <Button variant="ghost" icon={<KeyboardIcon />} onClick={onReference}>Keyboard shortcut reference</Button>
+        <Button variant="ghost" icon={<CommandIcon />} onClick={onReference}>Keyboard shortcut reference</Button>
       </Row>
     </SettingsSection>
   );

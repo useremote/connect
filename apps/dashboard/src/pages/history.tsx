@@ -11,6 +11,8 @@ import { ClockCounterClockwiseIcon, DownloadSimpleIcon, TrashIcon } from "@phosp
 import type { Access, AuditEvent, HistoryEntry } from "../lib/types";
 import { navigate } from "../lib/router";
 import { actions, useStore } from "../lib/store";
+import { useClock } from "../lib/clock";
+import { isAdmin } from "../lib/access";
 import { Card, ConfirmDialog, PageHeader, SearchInput } from "../components/common";
 import { AppShell } from "../components/shell";
 
@@ -41,15 +43,16 @@ const tagVariant: Record<AuditEvent["tag"], "secondary" | "info" | "warning"> = 
   User: "secondary",
   History: "warning",
   Power: "warning",
+  Files: "warning",
 };
 
 /** The event types each view lists. The server sorts events into the two kinds. */
 const tagChoices: Record<EventKind, Record<string, string>> = {
   activity: { all: "All activity", Session: "Sessions", Device: "Devices" },
-  security: { all: "All security", "Sign-in": "Sign-ins", Pairing: "Pairing", Invite: "Invites", User: "Access", Settings: "Settings", Power: "Power", History: "History changes" },
+  security: { all: "All security", "Sign-in": "Sign-ins", Pairing: "Pairing", Invite: "Invites", User: "Access", Settings: "Settings", Power: "Power", Files: "Files", History: "History changes" },
 };
 
-const modeLabel: Record<Access | "", string> = { full: "Full Access", user: "User Access", view: "View Only", "": "Not recorded" };
+const modeLabel: Record<Access | "", string> = { full: "Admin Control", user: "Control", view: "View Only", "": "Not recorded" };
 
 function NoRows({ empty }: { empty: boolean }) {
   return empty ? (
@@ -60,7 +63,7 @@ function NoRows({ empty }: { empty: boolean }) {
 }
 
 export function HistoryPage({ tab }: { tab: Tab }) {
-  const owner = useStore((s) => s.me?.role === "Admin");
+  const owner = useStore((s) => isAdmin(s.me));
   // Members see only their own sessions: the server sends them no events.
   const shown = owner ? tab : "sessions";
   return (
@@ -75,6 +78,7 @@ export function HistoryPage({ tab }: { tab: Tab }) {
 const includes = (values: string[], search: string) => !search || values.some((v) => v.toLowerCase().includes(search.toLowerCase()));
 
 function SessionHistory({ owner }: { owner: boolean }) {
+  const { dateTime } = useClock();
   const history = useStore((s) => s.history);
   const [search, setSearch] = useState("");
   const [day, setDay] = useState("");
@@ -164,9 +168,9 @@ function SessionHistory({ owner }: { owner: boolean }) {
                       <span className={h.access ? undefined : "text-kumo-subtle"}>{modeLabel[h.access]}</span>
                     </Table.Cell>
                     <Table.Cell>
-                      <span className="text-kumo-subtle">{new Date(h.started).toLocaleString()}</span>
+                      <span className="text-kumo-subtle">{dateTime(h.started)}</span>
                     </Table.Cell>
-                    <Table.Cell>{new Date(h.ended).toLocaleString()}</Table.Cell>
+                    <Table.Cell>{dateTime(h.ended)}</Table.Cell>
                     <Table.Cell>{h.duration}</Table.Cell>
                     <Table.Cell>
                       <span className="text-kumo-subtle">{h.client}</span>
@@ -185,7 +189,7 @@ function SessionHistory({ owner }: { owner: boolean }) {
                               variant="ghost"
                               size="sm"
                               shape="square"
-                              aria-label={`Delete the ${h.device} session of ${new Date(h.started).toLocaleString()} from history`}
+                              aria-label={`Delete the ${h.device} session of ${dateTime(h.started)} from history`}
                               icon={<TrashIcon />}
                               onClick={() => setDeleting(h)}
                             />
@@ -207,7 +211,7 @@ function SessionHistory({ owner }: { owner: boolean }) {
         description={
           deleting && (
             <>
-              The {deleting.device} session by {deleting.user}, started {new Date(deleting.started).toLocaleString()}, is removed for good. Activity and security
+              The {deleting.device} session by {deleting.user}, started {dateTime(deleting.started)}, is deleted for good. Activity and security
               events are kept, and the deletion is recorded as a security event.
             </>
           )
@@ -219,7 +223,7 @@ function SessionHistory({ owner }: { owner: boolean }) {
         open={clearing}
         onOpenChange={setClearing}
         title="Clear the session history?"
-        description={`All ${history.length} ended ${history.length === 1 ? "session is" : "sessions are"} removed for good, including any hidden by filters. Running sessions, activity and security events are kept, and the clearing is recorded as a security event.`}
+        description={`All ${history.length} ended ${history.length === 1 ? "session is" : "sessions are"} deleted for good, including any hidden by filters. Running sessions, activity and security events are kept, and the clearing is recorded as a security event.`}
         confirm="Clear history"
         onConfirm={() => void actions.clearHistory()}
       />
@@ -257,10 +261,12 @@ function exportSessions(rows: HistoryEntry[]) {
 }
 
 function Events({ kind }: { kind: EventKind }) {
+  const { dateTime } = useClock();
   const all = useStore((s) => s.events);
   const events = all.filter((e) => e.kind === kind);
   const [search, setSearch] = useState("");
   const [tag, setTag] = useState("all");
+  const [clearing, setClearing] = useState(false);
   const rows = events.filter((e) => (tag === "all" || e.tag === tag) && includes([e.user, e.tag, e.text, e.target, e.ip], search));
   const noun = kind === "security" ? "security event" : "event";
   return (
@@ -279,8 +285,21 @@ function Events({ kind }: { kind: EventKind }) {
           >
             Export CSV
           </Button>
+          {kind === "activity" && (
+            <Button variant="secondary-destructive" icon={<TrashIcon />} disabled={events.length === 0} onClick={() => setClearing(true)}>
+              Clear activity
+            </Button>
+          )}
         </div>
       </div>
+      <ConfirmDialog
+        open={clearing}
+        onOpenChange={setClearing}
+        title="Clear the activity?"
+        description={`All ${events.length} activity ${events.length === 1 ? "event is" : "events are"} deleted for good, including any hidden by filters. Security events and session history are kept, and the clearing is recorded as a security event.`}
+        confirm="Clear activity"
+        onConfirm={() => void actions.clearActivity()}
+      />
       <Card>
         {rows.length === 0 ? (
           <NoRows
@@ -302,7 +321,7 @@ function Events({ kind }: { kind: EventKind }) {
                 {rows.map((e) => (
                   <Table.Row key={e.id}>
                     <Table.Cell>
-                      <span className="whitespace-nowrap text-kumo-subtle">{new Date(e.time).toLocaleString()}</span>
+                      <span className="whitespace-nowrap text-kumo-subtle">{dateTime(e.time)}</span>
                     </Table.Cell>
                     <Table.Cell>{e.user}</Table.Cell>
                     <Table.Cell>

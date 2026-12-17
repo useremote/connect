@@ -58,6 +58,46 @@ button {
 }
 
 /*
+ * Keyboard shortcuts (keys.tsx). A key is a small raised chip in Kumo's control colours. It is a <kbd>, so it is
+ * never clickable: no hover, no pointer cursor, no focus.
+ */
+.kbd {
+  display: inline-flex;
+  min-width: 1.25rem;
+  height: 1.25rem;
+  align-items: center;
+  justify-content: center;
+  padding-inline: 0.375rem;
+  border-radius: 0.375rem;
+  background: var(--color-kumo-control);
+  color: var(--text-color-kumo-default);
+  box-shadow: 0 0 0 1px var(--color-kumo-line), 0 1px 0 1px var(--color-kumo-line);
+  font-family: var(--font-sans);
+  font-size: 0.75rem;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  user-select: none;
+  cursor: default;
+  pointer-events: none;
+}
+.kbd-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  vertical-align: middle;
+}
+.kbd-part {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+}
+.kbd-plus {
+  color: var(--text-color-kumo-subtle);
+  font-size: 0.75rem;
+}
+
+/*
  * Icon sizes. Phosphor icons default to 1em, which leaves an icon alone in a square button at
  * 14px with a hairline stroke. Square buttons draw it at 16px, the size of the sidebar's nav
  * icons (18px read too large), and 18px in large buttons. Icons beside a label stay at 1em.
@@ -109,4 +149,15 @@ button {
     animation-duration: 0.01ms !important;
     transition-duration: 0.01ms !important;
   }
+}
+
+/* Number inputs are typed into, never stepped with arrows: hide the spinner in every engine. */
+input[type="number"] {
+  -moz-appearance: textfield;
+  appearance: textfield;
+}
+input[type="number"]::-webkit-inner-spin-button,
+input[type="number"]::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
 }

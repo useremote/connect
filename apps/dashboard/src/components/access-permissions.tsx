@@ -1,189 +1,164 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Button } from "@cloudflare/kumo/components/button";
 import { Checkbox } from "@cloudflare/kumo/components/checkbox";
 import { Dialog } from "@cloudflare/kumo/components/dialog";
-import { DropdownMenu } from "@cloudflare/kumo/components/dropdown";
-import { Input } from "@cloudflare/kumo/components/input";
+import { Radio } from "@cloudflare/kumo/components/radio";
 import { Select } from "@cloudflare/kumo/components/select";
 import { Text } from "@cloudflare/kumo/components/text";
-import { CaretDownIcon } from "@phosphor-icons/react";
-import { accessAtMost, accessLabel, accessModes, isAccess } from "../lib/access";
+import { isOwner, userAccessLabel } from "../lib/access";
 import { actions, useStore } from "../lib/store";
-import type { Access, DevicePolicy, Grant, GrantPermissions, TemporaryPermission } from "../lib/types";
-import { Card, ConfirmDialog, LocalTimestamp, Row } from "./common";
+import type { GrantPermissions, User, UserPermissionEdit } from "../lib/types";
+import { AccessEnd, type EndChoice } from "./access-end";
 
-const labels = { clipboard: "Clipboard sync", files: "File transfers", elevated: "Elevated keys" } as const;
-type Permission = keyof typeof labels;
-const permissions = Object.keys(labels) as Permission[];
-// Matches the server: file transfers and elevated keys are opt-in for each person.
-const defaults: Required<GrantPermissions> = { clipboard: true, files: false, elevated: false };
-const maxMinutes = 7 * 24 * 60;
+type Switches = Required<GrantPermissions>;
+const labels: Record<keyof Switches, string> = { clipboard: "Clipboard sync", files: "File transfers", elevated: "Elevated keys", terminal: "Terminal" };
+const help: Record<keyof Switches, string> = {
+  clipboard: "Copy and paste between this computer and the device.",
+  files: "Browse, download and upload files. Needs Control.",
+  elevated: "Ctrl+Alt+Del and other keys that need extra rights. Needs Control.",
+  terminal: "A command line on the device. Needs Control.",
+};
+const keys = Object.keys(labels) as (keyof Switches)[];
+const none: Switches = { clipboard: false, files: false, elevated: false, terminal: false };
+const roles = { User: "User", Admin: "Admin" } as const;
+/** File transfers, elevated keys and the terminal act on the computer, so they need Control. The server refuses them for View only. */
+const needsControl: (keyof Switches)[] = ["files", "elevated", "terminal"];
 
-function permissionLimit(key: Permission, access: Access, privacy?: DevicePolicy["privacy"]) {
-  if (privacy?.[key] === false) return "Blocked by device privacy.";
-  if (key === "elevated" && access !== "full") return "Requires Full Access.";
-  if (access === "view") return "Requires User Access or Full Access.";
+/** What a User has now, read from their device grants (they all carry the same access and permissions). */
+function current(user: User) {
+  const live = (user.grants ?? []).filter(g => g.status !== "Expired");
+  const first = live[0];
+  const access: "user" | "view" = first?.access === "view" ? "view" : "user";
+  const permissions: Switches = { ...none, ...first?.permissions } as Switches;
+  // A View only grant has none of the Control-only ones, whatever an older file still says.
+  if (access === "view") for (const key of needsControl) permissions[key] = false;
+  return { access, permissions, devices: live.map(g => g.deviceId) };
 }
 
-export function GrantPermissionsMenu({ grant, name, email }: { grant: Grant; name: string; email?: string }) {
-  const [open, setOpen] = useState(false);
-  const [temporary, setTemporary] = useState(false);
-  const [edits, setEdits] = useState<GrantPermissions>({});
-  const [upgrade, setUpgrade] = useState<Access | "current">("current");
-  const [minutes, setMinutes] = useState("");
+/** The permissions dialog for one person. The Users page opens it from the row's menu, so it has no button of its own. */
+export function UserPermissions({ user, open, onOpenChange }: { user: User; open: boolean; onOpenChange: (open: boolean) => void }) {
+  const owner = useStore(s => isOwner(s.me));
+  const devices = useStore(s => s.devices);
   const [saving, setSaving] = useState(false);
-  const policy = useStore(s => s.devices.find(device => device.id === grant.deviceId)?.policy);
-  const currentAccess = useStore(s => s.overrides.reduce((highest, override) => {
-    if (!override.active || override.email !== email || override.deviceId !== grant.deviceId || !override.access) return highest;
-    return accessAtMost(override.access, highest) ? highest : override.access;
-  }, grant.access));
-  const saved = { ...defaults, ...grant.permissions };
-  const changes: GrantPermissions = {};
-  const limits: Partial<Record<Permission, string>> = {};
-  const access = upgrade === "current" || accessAtMost(upgrade, currentAccess) ? currentAccess : upgrade;
-  for (const key of permissions) {
-    const limit = temporary
-      ? permissionLimit(key, access, policy?.privacy) ?? (saved[key] ? "Already allowed by this grant." : undefined)
-      : undefined;
-    limits[key] = limit;
-    if (temporary ? !limit && edits[key] : edits[key] !== undefined && edits[key] !== saved[key]) {
-      changes[key] = edits[key];
-    }
-  }
-  const duration = Number(minutes);
-  const durationValid = /^\d+$/.test(minutes) && Number.isInteger(duration) && duration >= 1 && duration <= maxMinutes;
-  const hasChanges = Object.keys(changes).length > 0;
-  const canGrantTemporary = !!email && grant.status === "Active";
-  const ready = temporary ? canGrantTemporary && durationValid && (hasChanges || upgrade !== "current") : hasChanges;
-  const deviceName = grant.device ?? "this device";
-  const modes = accessModes.filter(mode => !accessAtMost(mode, grant.access));
+  const [role, setRole] = useState<"Admin" | "User">(user.role === "Admin" ? "Admin" : "User");
+  const [access, setAccess] = useState<"user" | "view">("user");
+  const [permissions, setPermissions] = useState<Switches>(none);
+  const [reach, setReach] = useState<"all" | "chosen">("chosen");
+  const [chosen, setChosen] = useState<string[]>([]);
+  const [end, setEnd] = useState<EndChoice>({ touched: false, minutes: null, error: "" });
+  const [endKey, setEndKey] = useState(0);
+  const now = current(user);
+  const active = (user.grants ?? []).some(g => g.status === "Active");
+  const roleChanged = role !== user.role;
+  const admin = role === "Admin";
 
-  function start(isTemporary: boolean) {
-    setTemporary(isTemporary);
-    setEdits({});
-    setUpgrade("current");
-    setMinutes("");
-    setOpen(true);
+  // Each time it opens it starts from what the person has now.
+  useEffect(() => {
+    if (!open) return;
+    setRole(user.role === "Admin" ? "Admin" : "User");
+    setAccess(now.access);
+    setPermissions(now.permissions);
+    setReach(user.allDevices ? "all" : "chosen");
+    setChosen(now.devices.filter(Boolean));
+    setEnd({ touched: false, minutes: null, error: "" });
+    setEndKey(n => n + 1);
+  }, [open]);
+
+  function show(next: boolean) {
+    if (saving) return;
+    onOpenChange(next);
   }
+
+  const view = access === "view";
+  const visible = (key: keyof Switches) => !(view && needsControl.includes(key));
+  const shown = (key: keyof Switches) => (visible(key) ? permissions[key] : false);
+  const sameDevices = (a: string[], b: string[]) => a.length === b.length && a.every(x => b.includes(x));
+  const accessChanged = access !== now.access;
+  // Moving to View only clears the Control-only ones on the server, so only what can still be set is sent.
+  const changedKeys = keys.filter(key => visible(key) && shown(key) !== now.permissions[key]);
+  const devicesChanged = reach === "all" ? !user.allDevices : user.allDevices || !sameDevices(chosen, now.devices.filter(Boolean));
+  const endChanged = end.touched;
+  const dirty = roleChanged || endChanged || (!admin && (accessChanged || changedKeys.length > 0 || devicesChanged));
 
   async function save() {
-    if (!ready || saving) return;
+    if (!user.accountId || !dirty) return;
+    const edit: UserPermissionEdit = {};
+    if (roleChanged) edit.role = role;
+    // An Admin has every permission on every device, so there is nothing else to set for one.
+    if (!admin && !roleChanged) {
+      if (accessChanged) edit.access = access;
+      if (changedKeys.length) edit.permissions = Object.fromEntries(changedKeys.map(key => [key, shown(key)]));
+      if (devicesChanged) edit.devices = reach === "all" ? "all" : chosen;
+    }
+    if (endChanged) edit.expiresInMinutes = end.minutes;
     setSaving(true);
-    const ok = temporary && email
-      ? await actions.grantTemporaryPermission({
-        deviceId: grant.deviceId,
-        email,
-        minutes: duration,
-        access: upgrade === "current" ? undefined : upgrade,
-        permissions: hasChanges ? changes : undefined,
-      })
-      : await actions.saveGrantPermissions(grant.id, changes);
+    if (await actions.saveUserPermissions(user.accountId, edit)) onOpenChange(false);
     setSaving(false);
-    if (ok) setOpen(false);
   }
 
   return (
     <>
-      <DropdownMenu>
-        <DropdownMenu.Trigger render={
-          <Button size="sm" variant="ghost" aria-label={`Permissions for ${name} on ${deviceName}`}>
-            Permissions <CaretDownIcon aria-hidden />
-          </Button>
-        } />
-        <DropdownMenu.Content align="start">
-          <DropdownMenu.Item onClick={() => start(false)}>Edit permissions</DropdownMenu.Item>
-          {canGrantTemporary && <DropdownMenu.Item onClick={() => start(true)}>Grant temporary access</DropdownMenu.Item>}
-        </DropdownMenu.Content>
-      </DropdownMenu>
-      <Dialog.Root open={open} onOpenChange={value => { if (!saving) setOpen(value); }}>
-        <Dialog size="lg" className="grid max-h-[calc(100dvh-4rem)] gap-5 overflow-y-auto p-5 sm:p-6">
-          <div className="grid gap-1.5">
-            <Dialog.Title className="text-lg font-semibold">{temporary ? "Grant temporary access" : "Edit permissions"}</Dialog.Title>
-            <Dialog.Description className="wrap-anywhere text-base text-kumo-subtle">
-              {name} on {deviceName}. {temporary
-                ? "Add access or permissions for a limited time."
-                : "Device privacy and the selected session access level also apply."}
-            </Dialog.Description>
+      <Dialog.Root open={open} onOpenChange={show}>
+        <Dialog size="base" className="grid max-h-[90svh] gap-5 overflow-y-auto p-6">
+          <div className="grid gap-1">
+            <Dialog.Title className="text-lg font-semibold">Permissions for {user.name}</Dialog.Title>
+            {user.username && <Dialog.Description className="text-base text-kumo-subtle">{user.username}</Dialog.Description>}
           </div>
-          <form className="grid gap-4" onSubmit={event => { event.preventDefault(); void save(); }}>
-            {temporary && modes.length > 0 && (
-              <Select label="Access level" className="w-full min-w-0" value={upgrade} disabled={saving}
-                items={{ current: "No access level change", ...Object.fromEntries(modes.map(mode => [mode, accessLabel[mode]])) }}
-                onValueChange={value => setUpgrade(isAccess(value) ? value : "current")} />
-            )}
-            <fieldset className="grid gap-2">
-              <legend className="mb-2 text-base font-medium">{temporary ? "Additional permissions" : "Allowed permissions"}</legend>
-              {permissions.map(key => (
-                <Checkbox key={key}
-                  label={<span className="text-base">{labels[key]}{limits[key] && <span className="block text-kumo-subtle">{limits[key]}</span>}</span>}
-                  checked={temporary ? !limits[key] && edits[key] === true : edits[key] ?? saved[key]}
-                  disabled={saving || !!limits[key]}
-                  onCheckedChange={checked => setEdits(previous => ({ ...previous, [key]: checked }))} />
-              ))}
-            </fieldset>
-            {temporary && (
-              <Input label="Duration in minutes" inputMode="numeric" placeholder="60" value={minutes} disabled={saving}
-                description="Enter a whole number from 1 to 10,080 minutes (7 days)."
-                error={minutes && !durationValid ? "Enter a valid duration." : undefined}
-                onChange={event => setMinutes(event.currentTarget.value)} />
-            )}
-            <div className="flex flex-wrap justify-end gap-2">
-              <Button type="button" disabled={saving} onClick={() => setOpen(false)}>Cancel</Button>
-              <Button type="submit" variant="primary" disabled={!ready || saving} loading={saving}>
-                {temporary ? "Grant access" : "Save permissions"}
-              </Button>
-            </div>
-          </form>
+
+          {owner && user.canChangeRole && (
+            <Select label="Role" value={role} items={roles} disabled={saving}
+              onValueChange={value => (value === "Admin" || value === "User") && setRole(value)} />
+          )}
+
+          {admin ? (
+            <Text variant="secondary">Admins have full control and every permission on every device, including devices paired later.</Text>
+          ) : (
+            <>
+              <Select label="Access" value={access} items={userAccessLabel} disabled={saving}
+                onValueChange={value => (value === "user" || value === "view") && setAccess(value)} />
+
+              <fieldset className="grid gap-3 border-0 p-0">
+                <legend className="mb-1 text-base font-medium">Permissions</legend>
+                {keys.filter(visible).map(key => (
+                  <div key={key} className="grid gap-0.5">
+                    <Checkbox label={labels[key]} checked={shown(key)} data-testid={"permission-" + key}
+                      disabled={saving}
+                      onCheckedChange={checked => setPermissions(next => ({ ...next, [key]: checked === true }))} />
+                    <span className="pl-6 text-sm text-kumo-subtle">{help[key]}</span>
+                  </div>
+                ))}
+              </fieldset>
+
+              <Radio.Group legend="Devices" value={reach} disabled={saving} onValueChange={value => setReach(value === "all" ? "all" : "chosen")}>
+                <Radio.Item value="all" label="All devices, including ones paired later" />
+                <Radio.Item value="chosen" label="Only the devices I choose" />
+              </Radio.Group>
+              {reach === "chosen" && (
+                <div className="grid gap-2 pl-6" role="group" aria-label="Chosen devices">
+                  {devices.length === 0 && <Text variant="secondary">No devices are paired yet.</Text>}
+                  {devices.map(device => (
+                    <Checkbox key={device.id} label={device.name} checked={chosen.includes(device.id)} disabled={saving}
+                      onCheckedChange={checked => setChosen(list => checked === true ? [...list, device.id] : list.filter(id => id !== device.id))} />
+                  ))}
+                </div>
+              )}
+            </>
+          )}
+
+          {active ? (
+            <AccessEnd key={endKey} expiresAt={user.expiresAt} disabled={saving} onChange={setEnd} />
+          ) : (
+            <Text variant="secondary">Approve this person before setting when their access ends.</Text>
+          )}
+
+          <div className="flex justify-end gap-2">
+            <Button disabled={saving} onClick={() => show(false)}>Cancel</Button>
+            <Button variant="primary" loading={saving} disabled={saving || !dirty || !!end.error || (!admin && reach === "chosen" && chosen.length === 0)} onClick={() => void save()}>
+              Save permissions
+            </Button>
+          </div>
         </Dialog>
       </Dialog.Root>
     </>
-  );
-}
-
-export function TemporaryPermissions() {
-  const overrides = useStore(s => s.overrides);
-  const [selected, setSelected] = useState<TemporaryPermission>();
-  const [open, setOpen] = useState(false);
-  const [revoking, setRevoking] = useState(false);
-  const active = overrides.filter(override => override.active);
-
-  async function revoke() {
-    if (!selected || revoking) return;
-    setRevoking(true);
-    await actions.revokeTemporaryPermission(selected.id);
-    setRevoking(false);
-  }
-
-  return (
-    <section aria-labelledby="temporary-permissions" className="grid min-w-0 gap-2.5">
-      <Text as="h2" id="temporary-permissions" variant="heading">Temporary permissions</Text>
-      <Card>
-        {active.length === 0
-          ? <Row className="text-base text-kumo-subtle">No active temporary permissions.</Row>
-          : active.map(override => {
-            const allowed = permissions.filter(key => override.permissions?.[key]).map(key => labels[key]);
-            const summary = [override.access && accessLabel[override.access], ...allowed].filter(Boolean).join(", ");
-            const device = override.device ?? "this device";
-            return (
-              <Row key={override.id} className="flex-wrap justify-between gap-y-2">
-                <div className="grid min-w-0 gap-0.5 text-base wrap-anywhere">
-                  <span className="font-medium">{override.email} on {device}</span>
-                  <span id={`temporary-details-${override.id}`} className="grid gap-0.5 text-kumo-subtle">
-                    <span>{summary}</span>
-                    <span>Expires <LocalTimestamp timestamp={override.expires} /></span>
-                  </span>
-                </div>
-                <Button size="sm" variant="secondary-destructive" disabled={revoking}
-                  aria-label={`Revoke temporary permissions for ${override.email} on ${device}`}
-                  aria-describedby={`temporary-details-${override.id}`}
-                  onClick={() => { setSelected(override); setOpen(true); }}>Revoke</Button>
-              </Row>
-            );
-          })}
-      </Card>
-      <ConfirmDialog open={open} onOpenChange={setOpen} title="Revoke temporary permissions?"
-        description={selected && `Remove this temporary access for ${selected.email} on ${selected.device ?? "this device"} now?`}
-        confirm="Revoke temporary permissions" onConfirm={revoke} />
-    </section>
   );
 }

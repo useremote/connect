@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { build } from "esbuild";
 import { chromium } from "playwright-core";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import { resolve } from "node:path";
 
 const root = resolve(import.meta.dirname, "..");
@@ -80,9 +80,9 @@ try {
   }, permissions);
   await page.locator("canvas").waitFor();
 
-  const menu = page.getByRole("button", { name: "Clipboard and files" });
+  const menu = page.getByRole("button", { name: "Clipboard", exact: true });
   await menu.click();
-  await page.getByText("has not turned on clipboard or file sharing").waitFor();
+  await page.getByText("has not turned on clipboard sharing").waitFor();
   await shot("menu-off");
   assert.equal(await page.getByRole("menuitem", { name: "Send text to the computer" }).getAttribute("aria-disabled"), "true", "off until the host says so");
   await page.keyboard.press("Escape");
@@ -112,53 +112,16 @@ try {
   await shown.getByRole("button", { name: "Close" }).click();
   await shown.waitFor({ state: "hidden" });
 
-  // A file to the computer: picked in the browser, offered, then sent in window-limited chunks.
-  const size = 80 * 1024;
-  const payload = Buffer.alloc(size, 0x5a);
+  // Files are not part of a stream any more (the Files tab has the file manager): no menu item, and an offer from
+  // the computer is declined without asking, and nothing downloads.
   await menu.click();
-  const chooser = page.waitForEvent("filechooser");
-  await page.getByRole("menuitem", { name: "Send a file" }).click();
-  await (await chooser).setFiles({ name: "../notes:v2.txt", mimeType: "text/plain", buffer: payload });
-  const offer = await page.evaluate(() => ws.transfers().at(-1));
-  assert.equal(offer.t, "offer");
-  assert.equal(offer.name, "notes_v2.txt");
-  assert.equal(offer.size, size);
-  await page.getByText("Waiting for the computer to accept").waitFor();
-  await shot("progress");
-  assert.equal(await page.evaluate(() => ws.frames().length), 0, "no bytes before the computer accepts");
-  await page.evaluate(xid => ws.receive({ transfer: { t: "accept", xid } }), offer.xid);
-  await page.waitForFunction(() => ws.transfers().at(-1).t === "done");
-  const frames = await page.evaluate(() => ws.frames());
-  assert.equal(frames.length, 3);
-  assert.ok(frames.every(f => f[0] === 0x10 && f.length <= 32 * 1024 + 9));
-  assert.equal(frames.reduce((n, f) => n + f.length - 9, 0), size);
-  await page.evaluate(xid => { ws.receive({ transfer: { t: "ack", xid, bytes: 80 * 1024 } }); ws.receive({ transfer: { t: "complete", xid, name: "notes_v2 (1).txt" } }); }, offer.xid);
-  await page.waitForFunction(() => toastTitles.includes("notes_v2.txt was saved on the computer as notes_v2 (1).txt"));
-
-  // A file from the computer: nothing is received before the viewer accepts, and it only downloads.
-  const xid = "00112233445566ff";
-  await page.evaluate(xid => ws.receive({ transfer: { t: "offer", xid, name: "report.pdf", size: 5 } }), xid);
-  const ask = page.getByRole("dialog", { name: "Download a file from Office PC?" });
-  await ask.getByText("nothing opens it").waitFor();
-  await shot("offer");
-  await ask.getByRole("button", { name: "Download" }).click();
-  assert.deepEqual(await page.evaluate(() => ws.transfers().at(-1)), { t: "accept", xid });
-  const download = page.waitForEvent("download");
-  await page.evaluate(xid => {
-    const id = xid.match(/../g).map(h => parseInt(h, 16));
-    ws.binary([0x11, ...id, 104, 101, 108, 108, 111]);
-    ws.receive({ transfer: { t: "done", xid } });
-  }, xid);
-  const file = await download;
-  assert.equal(file.suggestedFilename(), "report.pdf");
-  assert.equal(readFileSync(await file.path(), "utf8"), "hello");
-  const answers = await page.evaluate(() => ws.transfers().slice(-2));
-  assert.deepEqual(answers, [{ t: "ack", xid, bytes: 5 }, { t: "complete", xid, name: "report.pdf" }]);
-
-  // Declining sends nothing back but the refusal, and a lost permission hides the menu.
+  assert.equal(await page.getByRole("menuitem", { name: "Send a file" }).count(), 0);
+  await page.keyboard.press("Escape");
   await page.evaluate(() => ws.receive({ transfer: { t: "offer", xid: "aaaaaaaaaaaaaaaa", name: "setup.exe", size: 10 } }));
-  await page.getByRole("dialog", { name: "Download a file from Office PC?" }).getByRole("button", { name: "Decline" }).click();
-  assert.deepEqual(await page.evaluate(() => ws.transfers().at(-1)), { t: "reject", xid: "aaaaaaaaaaaaaaaa", reason: "cancelled" });
+  assert.deepEqual(await page.evaluate(() => ws.transfers().at(-1)), { t: "reject", xid: "aaaaaaaaaaaaaaaa", reason: "unavailable" });
+  assert.equal(await page.getByRole("dialog", { name: "Download a file from Office PC?" }).count(), 0);
+
+  // A lost permission hides the menu.
   await page.evaluate(p => ws.receive({ permissions: { ...p, clipboard: false, files: false } }), permissions);
   await menu.waitFor({ state: "detached" });
 

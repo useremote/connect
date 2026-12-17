@@ -10,11 +10,12 @@ import { AppShell } from "../components/shell";
 import { backend, type PairingRequestPreview } from "../lib/backend";
 import { navigate } from "../lib/router";
 import { failed, toasts, useStore } from "../lib/store";
+import { isAdmin } from "../lib/access";
 
 const crumbs = [{ label: "Devices", href: "/devices" }, { label: "Pair device" }];
 
 export function PairRequestPage({ request }: { request: string }) {
-  const owner = useStore(s => s.me?.role === "Admin");
+  const owner = useStore(s => isAdmin(s.me));
   const [preview, setPreview] = useState<PairingRequestPreview | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState<"confirm" | "deny" | null>(null);

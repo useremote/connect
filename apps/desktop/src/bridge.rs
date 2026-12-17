@@ -6,7 +6,7 @@
 //! with it and reconnects by itself after any drop. Removing the device in the dashboard revokes
 //! the credential, and the host forgets it. No shared key exists, and nothing secret reaches the
 //! webview.
-use crate::credstore::{self, DeviceCredential};
+use crate::{credstore::DeviceCredential, revocations::Queue};
 use crate::policy::Permissions;
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
@@ -21,7 +21,7 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     process::Command,
-    sync::{Notify, mpsc, oneshot, watch},
+    sync::{Notify, mpsc, watch},
     time::{sleep, timeout},
 };
 use tokio_tungstenite::{
@@ -30,7 +30,7 @@ use tokio_tungstenite::{
 };
 
 /// Opens the dashboard link over the shared rustls configuration (src/tls.rs). Loopback `ws://` stays plain.
-async fn connect_async<R: IntoClientRequest + Unpin>(
+pub(crate) async fn connect_async<R: IntoClientRequest + Unpin>(
     request: R,
 ) -> Result<(WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>, Response), tungstenite::Error> {
     let config = crate::tls::client_config().map_err(|e| tungstenite::Error::Io(std::io::Error::other(e)))?;
@@ -115,8 +115,6 @@ pub struct LinkState {
     pub events: std::collections::VecDeque<(u64, &'static str)>,
     #[serde(skip)]
     control: Option<mpsc::UnboundedSender<Control>>,
-    #[serde(skip)]
-    removing: bool,
     pub code: Option<String>,
     pub code_expires_in: Option<u64>,
     /// The dashboard offered Pair on device for the code shown: the window may offer to open it in the browser.
@@ -181,9 +179,9 @@ impl LinkState {
 
 enum Control {
     Enabled(bool),
-    Unpair(oneshot::Sender<()>),
     /// Send a health report now: the displays changed (virtual_display.rs).
     Refresh,
+    DisplaysChanged(String, Option<String>),
 }
 
 type Shared = Arc<Mutex<LinkState>>;
@@ -209,6 +207,7 @@ fn set(state: &Shared, change: impl FnOnce(&mut LinkState)) {
 pub struct Bridge {
     origin: String,
     state: Shared,
+    revocations: Arc<Queue>,
     wake: Arc<Notify>,
     /// True while this computer keeps the link down: Disconnect in the window, or the emergency lock.
     hold: watch::Sender<bool>,
@@ -227,19 +226,19 @@ impl Drop for Bridge {
 
 impl Bridge {
     /// `held` starts the bridge with the link down (the lock or a disconnect), `auto` arms Start automatically.
-    pub fn start(origin: &str, policy: Policy, held: bool, auto: bool) -> Result<Self, String> {
+    pub fn start(origin: &str, policy: Policy, held: bool, auto: bool, revocations: Arc<Queue>) -> Result<Self, String> {
         endpoint(origin, "/api/host")?;
 
         let state: Shared = Arc::new(Mutex::new(LinkState {
-            paired: credstore::load(origin).is_some(),
+            paired: revocations.active(origin).is_some(),
             policy,
             auto_pending: auto && !held,
             ..Default::default()
         }));
         let wake = Arc::new(Notify::new());
         let (hold, held_rx) = watch::channel(held);
-        let supervisor = tauri::async_runtime::spawn(supervise(origin.to_owned(), state.clone(), wake.clone(), held_rx));
-        Ok(Self { origin: origin.to_owned(), state, wake, hold, supervisor, enrollment: tokio::sync::Mutex::new(None) })
+        let supervisor = tauri::async_runtime::spawn(supervise(origin.to_owned(), state.clone(), wake.clone(), held_rx, revocations.clone()));
+        Ok(Self { origin: origin.to_owned(), state, wake, hold, supervisor, revocations, enrollment: tokio::sync::Mutex::new(None) })
     }
 
     /// Drops the link at once, ending any stream, and keeps it down until released. Releasing reconnects.
@@ -304,7 +303,7 @@ impl Bridge {
             if *self.hold.borrow() {
                 return Err("Reconnect to the dashboard first.".into());
             }
-            if !s.connected || s.removing {
+            if !s.connected {
                 return Err("Wait for the dashboard to confirm pairing before starting.".into());
             }
             engine_path()?;
@@ -321,40 +320,15 @@ impl Bridge {
         Ok(())
     }
 
-    pub async fn unpair(&self) -> Result<(), String> {
-        let (tx, rx) = oneshot::channel();
-        {
-            let mut s = self.state.lock().unwrap();
-            if s.removing { return Err("Unpairing is already in progress.".into()); }
-            s.control.as_ref().ok_or("Reconnect to the dashboard before unpairing.")?
-                .send(Control::Unpair(tx)).map_err(|_| "Dashboard disconnected.")?;
-            s.record("unpair requested");
-            s.removing = true;
-            s.set_running(false);
-            s.clear_stream();
-        }
-        rx.await.map_err(|_| "The dashboard did not confirm removal. Reconnect and try again.".to_string())
-    }
-
-    /// Unpairs without the dashboard, while it can't be reached: this computer forgets its credential. The
-    /// dashboard keeps listing the device until it is removed there, and nobody holds the credential any more.
-    /// Stops this bridge: start a new one for the same dashboard afterwards.
-    pub fn forget(&self) -> Result<(), String> {
-        {
-            let s = self.state.lock().unwrap();
-            if s.connected || s.removing {
-                return Err("The dashboard is connected. Use Unpair so it removes this computer too.".into());
-            }
-        }
+    /// Saves a revocation before bringing down the current host link.
+    pub fn unpair(&self) -> Result<(), String> {
+        self.revocations.enqueue(&self.origin)?;
+        self.hold(true);
         self.supervisor.abort();
-        if !credstore::delete(&self.origin) {
-            return Err("Windows could not clear the saved credential.".into());
-        }
         set(&self.state, |s| {
-            s.record("forgotten while offline");
+            s.record("unpair requested");
             s.paired = false;
-            s.set_running(false);
-            s.clear_stream();
+            s.connected = false;
             s.control = None;
             s.problem = None;
         });
@@ -374,7 +348,7 @@ impl Bridge {
         if *self.hold.borrow() {
             return Err("Reconnect to the dashboard before pairing.".into());
         }
-        if credstore::load(&self.origin).is_some() {
+        if self.revocations.active(&self.origin).is_some() {
             return Err("This computer is already paired. Remove it in the dashboard to pair again.".into());
         }
         set(&self.state, |s| { s.clear_code(); s.problem = None; });
@@ -412,6 +386,8 @@ impl Bridge {
             s.code_until = Some(Instant::now() + Duration::from_secs(seconds));
             s.request = request;
         });
+        self.revocations.dashboard_contact(&self.origin);
+        let revocations = self.revocations.clone();
         let (origin, state, wake) = (self.origin.clone(), self.state.clone(), self.wake.clone());
         let mut held = self.hold.subscribe();
         let task = tauri::async_runtime::spawn(async move {
@@ -419,7 +395,7 @@ impl Bridge {
             let outcome = tokio::select! {
                 biased;
                 _ = held.wait_for(|on| *on) => Err("Pairing was cancelled on this computer.".to_string()),
-                done = timeout(Duration::from_secs(seconds), await_enrollment(&mut socket, &origin)) =>
+                done = timeout(Duration::from_secs(seconds), await_enrollment(&mut socket, &origin, &revocations)) =>
                     done.unwrap_or_else(|_| Err("The code expired. Select Pair for a new one.".into())),
             };
             set(&state, |s| {
@@ -453,7 +429,7 @@ impl Bridge {
         if *self.hold.borrow() {
             return Err("Reconnect to the dashboard before pairing.".into());
         }
-        if credstore::load(&self.origin).is_some() {
+        if self.revocations.active(&self.origin).is_some() {
             return Err("This computer is already paired. Remove it in the dashboard to pair again.".into());
         }
         set(&self.state, |s| { s.clear_code(); s.problem = None; });
@@ -469,10 +445,11 @@ impl Bridge {
             .send(Message::text(json!({ "op": "enroll", "name": name, "type": kind, "code": code }).to_string()))
             .await
             .map_err(|_| "The dashboard closed the connection.")?;
-        timeout(Duration::from_secs(15), await_enrollment(&mut socket, &self.origin))
+        timeout(Duration::from_secs(15), await_enrollment(&mut socket, &self.origin, &self.revocations))
             .await
             .unwrap_or_else(|_| Err("The dashboard did not answer. Try again.".into()))?;
         set(&self.state, |s| { s.paired = true; s.problem = None; });
+        self.revocations.dashboard_contact(&self.origin);
         self.wake.notify_one();
         Ok(())
     }
@@ -492,6 +469,12 @@ pub fn pair_page(origin: &str, request: &str) -> Result<reqwest::Url, String> {
     }
     endpoint(origin, "/")?;
     let mut url = reqwest::Url::parse(origin.trim()).map_err(|_| "Invalid dashboard address.")?;
+    // The app reaches a local dashboard at 127.0.0.1, but the browser must open the address the dashboard was set up
+    // with: plain http is only allowed for `localhost` (REMOTE_ORIGIN), and the dashboard refuses a sign-in or other
+    // change whose Origin is any other spelling, such as http://127.0.0.1:5173.
+    if url.scheme() == "http" && url.host_str() == Some("127.0.0.1") {
+        url.set_host(Some("localhost")).map_err(|_| "Invalid dashboard address.")?;
+    }
     url.set_path("/devices/pair");
     url.query_pairs_mut().append_pair("request", request);
     Ok(url)
@@ -513,7 +496,7 @@ pub fn format_code(raw: &str) -> Option<String> {
 }
 
 /// Waits for the owner to enter the code. Pings are answered while waiting.
-async fn await_enrollment<S>(socket: &mut S, origin: &str) -> Result<(), String>
+async fn await_enrollment<S>(socket: &mut S, origin: &str, revocations: &Queue) -> Result<(), String>
 where
     S: StreamExt<Item = Result<Message, tungstenite::Error>> + SinkExt<Message> + Unpin,
 {
@@ -534,7 +517,7 @@ where
                 if crate::settings::locked() {
                     return Err("Remote access is locked on this computer. Unlock it, then pair again.".into());
                 }
-                return credstore::save(origin, &credential);
+                return revocations.save_active(origin, &credential);
             }
             Ok(Some(Ok(Message::Ping(_)))) => {
                 let _ = socket.flush().await;
@@ -558,7 +541,7 @@ where
 }
 
 enum Ended {
-    Revoked(Option<oneshot::Sender<()>>),
+    Revoked,
     Replaced,
     Dropped(&'static str),
     /// This computer dropped the link: Disconnect or the emergency lock.
@@ -566,13 +549,13 @@ enum Ended {
 }
 
 /// Keeps the host connected while Remote runs: reconnects with backoff, forgets a revoked credential.
-async fn supervise(origin: String, state: Shared, wake: Arc<Notify>, mut hold: watch::Receiver<bool>) {
+async fn supervise(origin: String, state: Shared, wake: Arc<Notify>, mut hold: watch::Receiver<bool>, revocations: Arc<Queue>) {
     let mut backoff = 1u64;
     loop {
         // Held (Disconnect or the lock): no connection at all until released. The lock is checked too, so a
         // bridge never connects while it is on, whatever its own flag says.
         if *hold.borrow() || crate::settings::locked() {
-            set(&state, |s| { s.connected = false; s.control = None; s.removing = false; s.clear_stream(); s.set_running(false); });
+            set(&state, |s| { s.connected = false; s.control = None; s.clear_stream(); s.set_running(false); });
             if *hold.borrow() {
                 if hold.wait_for(|h| !*h).await.is_err() { return; }
             } else {
@@ -583,26 +566,25 @@ async fn supervise(origin: String, state: Shared, wake: Arc<Notify>, mut hold: w
             }
             continue;
         }
-        let Some(credential) = credstore::load(&origin) else {
-            set(&state, |s| { s.paired = false; s.connected = false; s.control = None; s.removing = false; s.clear_stream(); });
+        let Some(credential) = revocations.active(&origin) else {
+            set(&state, |s| { s.paired = false; s.connected = false; s.control = None; s.clear_stream(); });
             wake.notified().await;
             continue;
         };
         set(&state, |s| s.paired = true);
         let started = Instant::now();
-        let ended = session(&origin, &credential, &state, &mut hold).await;
-        set(&state, |s| { s.connected = false; s.control = None; s.removing = false; s.clear_stream(); });
+        let ended = session(&origin, &credential, &state, &mut hold, Some(&revocations)).await;
+        set(&state, |s| { s.connected = false; s.control = None; s.clear_stream(); });
         match ended {
-            Ended::Revoked(ack) => {
-                let deleted = credstore::delete(&origin);
+            Ended::Revoked => {
+                let deleted = revocations.clear_active(&origin, &credential.device_id);
                 set(&state, |s| {
                     s.paired = false;
                     s.set_running(false);
-                    s.problem = ack.is_none().then(|| "This computer was removed from the dashboard. Select Pair to add it again.".into());
+                    s.problem = Some("This computer was removed from the dashboard. Select Pair to add it again.".into());
                 });
-                if let Some(ack) = ack { let _ = ack.send(()); }
                 if !deleted {
-                    set(&state, |s| s.problem = Some("Removed from the dashboard. Could not clear the saved credential. Retrying...".into()));
+                    set(&state, |s| s.problem = Some("Deleted from the dashboard. Could not clear the saved credential. Retrying...".into()));
                     sleep(Duration::from_secs(10)).await;
                 }
             }
@@ -666,16 +648,21 @@ fn health(enabled: bool, state: &Shared) -> Message {
     // native touch) makes them a touch screen. Dashboards send fingers as native touch only to hosts that say so;
     // older hosts, which drop the lines, keep their viewers on mouse emulation.
     report["nativeTouch"] = json!(true);
+    report["liveAccess"] = json!(true);
+    // This app and its engine take `tune` (bridge.rs tune_line): bitrate, frame rate and picture size change on a
+    // running stream. Dashboards use it, instead of reconnecting, to adapt to the connection and to a hidden tab.
+    report["liveTune"] = json!(true);
     // Power actions this computer allows now (power.rs). Empty unless opted in here and outside the lock.
     report["power"] = json!(crate::power::advertised());
     // Whether the owner may open a terminal now (terminal.rs). False unless allowed here and outside the lock.
     report["terminal"] = json!(crate::terminal::advertised());
+    // What the dashboard's file manager may do now (files.rs): browse and download, and add and change files.
+    report["files"] = crate::files::advertised();
     // Network details for Wake-on-LAN and whether this computer relays (wake.rs). Absent unless Share system details
     // or waking others is on.
     if let Some(wake) = crate::wake::report(share) { report["wake"] = wake; }
-    // The virtual display the owner may switch (virtual_display.rs). Absent unless installed and allowed here.
-    if let Some(virtual_display) = crate::virtual_display::advertised() { report["virtualDisplay"] = virtual_display; }
     let mut monitors = crate::platform::monitors();
+    report["virtualDisplay"] = crate::virtual_display::report(&monitors);
     monitors.truncate(64); // dashboard protocol limit
     report["monitors"] = json!(monitors);
     Message::text(report.to_string())
@@ -734,14 +721,15 @@ fn probe_codecs(path: &Path) -> Option<Value> {
 /// Only the fields and codec names the dashboard reads, so nothing else the engine prints can reach it.
 fn codec_report(raw: &str) -> Option<Value> {
     let report: Value = serde_json::from_str(raw).ok()?;
-    let list = |key: &str| -> Option<Vec<&str>> {
-        let items = report.get(key)?.as_array()?;
-        let names: Vec<&str> = items.iter().filter_map(Value::as_str).filter(|c| matches!(*c, "av1" | "hevc" | "h264")).collect();
+    let list = |object: &Value, key: &str| -> Option<Vec<String>> {
+        let items = object.get(key)?.as_array()?;
+        let names: Vec<String> = items.iter().filter_map(Value::as_str).filter(|c| matches!(*c, "av1" | "hevc" | "h264")).map(str::to_owned).collect();
         (names.len() == items.len() && items.len() <= 3).then_some(names)
     };
-    let codecs = list("codecs")?;
-    let yuv444 = list("yuv444")?;
+    let codecs = list(&report, "codecs")?;
+    let yuv444 = list(&report, "yuv444")?;
     let mut out = json!({ "codecs": codecs, "hardware": report.get("hardware")?.as_bool()?, "yuv444": yuv444, "hdr": report.get("hdr")?.as_bool()? });
+    if let Some(hdr) = list(&report, "hdrCodecs") { out["hdrCodecs"] = json!(hdr); }
     // The GPUs that encode, for the owner's encoder GPU choice (engine README "Encoder GPU choice"). Older engines list
     // none, and a malformed list is dropped whole, without costing the codecs.
     let gpus = report.get("gpus").and_then(Value::as_array).and_then(|items| {
@@ -752,7 +740,12 @@ fn codec_report(raw: &str) -> Option<Value> {
             let own: Vec<&str> = gpu.get("codecs")?.as_array()?.iter().filter_map(Value::as_str).filter(|c| matches!(*c, "av1" | "hevc" | "h264")).collect();
             let ok = !name.is_empty() && name.len() <= 128 && !name.chars().any(char::is_control) && (1..=16).contains(&number)
                 && !own.is_empty() && own.len() == gpu.get("codecs")?.as_array()?.len() && own.len() <= 3;
-            ok.then(|| json!({ "name": name, "number": number, "codecs": own }))
+            ok.then(|| {
+                let mut gpu_report = json!({ "name": name, "number": number, "codecs": own });
+                if let Some(hdr) = list(gpu, "hdrCodecs") { gpu_report["hdrCodecs"] = json!(hdr); }
+                if let Some(chroma) = list(gpu, "yuv444") { gpu_report["yuv444"] = json!(chroma); }
+                gpu_report
+            })
         }).collect::<Option<Vec<Value>>>()
     });
     if let Some(gpus) = gpus {
@@ -793,7 +786,6 @@ fn settings_refusal(open: bool, op: &str, id: &str) -> Option<Message> {
     if !open { return None; }
     let reason = "Settings are open on this computer";
     let reply = match op {
-        "start" => json!({"op":"stream-refused", "id":id, "reason":reason}),
         "terminal-open" => json!({"op":"terminal-closed", "id":id, "reason":"refused", "detail":reason}),
         "power" => json!({"op":"power-result", "id":id, "result":"refused", "reason":reason}),
         _ => return None,
@@ -802,41 +794,52 @@ fn settings_refusal(open: bool, op: &str, id: &str) -> Option<Message> {
 }
 
 #[test]
-fn settings_block_new_requests_but_allow_stop() {
-    for op in ["start", "terminal-open", "power"] {
+fn settings_allow_streams_and_files_but_block_terminal_and_power() {
+    for op in ["terminal-open", "power"] {
         assert!(settings_refusal(true, op, "request").unwrap().to_string().contains("Settings are open on this computer"));
         assert!(settings_refusal(false, op, "request").is_none());
     }
+    assert!(settings_refusal(true, "start", "request").is_none());
     assert!(settings_refusal(true, "stop", "request").is_none());
+    for op in ["files-open", "files", "transfer"] {
+        assert!(settings_refusal(true, op, "request").is_none());
+    }
 }
 
-async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, hold: &mut watch::Receiver<bool>) -> Ended {
-    let Ok(url) = endpoint(origin, "/api/host") else { return Ended::Dropped("Invalid dashboard address.") };
-    let Ok(mut request) = url.as_str().into_client_request() else { return Ended::Dropped("Invalid dashboard address.") };
-    let (Ok(auth), Ok(id)) = (format!("Bearer {}", credential.credential).parse(), credential.device_id.parse()) else {
-        return Ended::Revoked(None);
-    };
+pub(crate) fn host_request(origin: &str, path: &str, credential: &DeviceCredential) -> Result<tungstenite::handshake::client::Request, String> {
+    let url = endpoint(origin, path)?;
+    let mut request = url.as_str().into_client_request().map_err(|_| "Invalid dashboard address.")?;
+    let auth = format!("Bearer {}", credential.credential).parse().map_err(|_| "Invalid host credential.")?;
+    let id = credential.device_id.parse().map_err(|_| "Invalid host device ID.")?;
     request.headers_mut().insert("Authorization", auth);
     request.headers_mut().insert("X-Remote-Device", id);
+    Ok(request)
+}
+
+async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, hold: &mut watch::Receiver<bool>, revocations: Option<&Queue>) -> Ended {
+    if !credential.valid() { return Ended::Revoked; }
+    let Ok(request) = host_request(origin, "/api/host", credential) else { return Ended::Dropped("Invalid dashboard address.") };
     let mut socket = match timeout(Duration::from_secs(10), connect_async(request)).await {
         Ok(Ok((socket, _))) => socket,
         // Only the dashboard's explicit answer means the device was removed. Any other refusal (a proxy, a
         // dashboard started with the wrong account file) is retried and the credential is kept.
         Ok(Err(tungstenite::Error::Http(r)))
-            if r.status() == 401 && r.headers().get("x-remote-credential").is_some_and(|v| v == "revoked") => return Ended::Revoked(None),
+            if r.status() == 401 && r.headers().get("x-remote-credential").is_some_and(|v| v == "revoked") => return Ended::Revoked,
         Ok(Err(tungstenite::Error::Http(_))) => return Ended::Dropped("The dashboard refused the connection. Retrying…"),
         _ => return Ended::Dropped("Cannot reach the dashboard. Reconnecting…"),
     };
     let (tx, mut commands) = mpsc::unbounded_channel();
     let mut validated = false;
     let mut enabled = false;
-    let mut removal = None;
     let mut heartbeat = tokio::time::interval(Duration::from_secs(5));
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut pending_power: Option<crate::power::Scheduled> = None;
     // Outbound frames and health reports must never reset the inbound watchdog.
     let mut deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut privacy = crate::tray::Privacy::default();
     let mut process: Option<Engine> = None;
+    let mut options = String::new();
+    let mut recovering = None::<Instant>;
     // What the active stream may do. Set at each start, before the engine launches.
     let mut allowed = Permissions::NONE;
     // The access the dashboard sent with the start, to read a later permissions change the same way.
@@ -847,8 +850,14 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
     let mut transfers = crate::transfer::Transfers::new(crate::settings::locked);
     // The owner's terminal (terminal.rs). It ends when this session does, whatever the reason.
     let mut terminals = crate::terminal::Terminals::new(crate::settings::locked);
+    // The dashboard's file manager (files.rs). Dropping it with this session removes partial uploads.
+    let mut files = crate::files::Files::new();
     loop {
         // Whatever ended the stream (stop, removal, hold, a failed engine) ends its transfer and removes partial files.
+        if process.is_none() {
+            recovering = None;
+            privacy = Default::default();
+        }
         transfers.sync(process.as_ref().map(|p| p.id.as_str()));
         let reply = tokio::select! {
             _ = tokio::time::sleep_until(deadline) => return Ended::Dropped("Dashboard timed out. Reconnecting..."),
@@ -884,22 +893,35 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                         }
                         health(enabled, state)
                     }
-                    Control::Unpair(ack) => {
-                        process = None;
-                        terminals.end(crate::terminal::Reason::Disconnected, None);
-                        removal = Some(ack);
-                        deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-                        Message::text("unpair")
+                    Control::DisplaysChanged(id, device) => {
+                        if process.as_ref().is_some_and(|p| p.id == id) && !*hold.borrow() && !crate::settings::locked() {
+                            // A capture can still be waiting for a removed output. Probe again on the
+                            // same session, preserving its codec and falling back to the primary display.
+                            recovering = Some(Instant::now());
+                            if let Some(device) = device {
+                                let monitors = crate::platform::monitors();
+                                let display = remap_output(&device, monitors.iter().map(|m| m.device.as_str()));
+                                options = select_output(&options, display);
+                            }
+                            process = Engine::replace(process.take(), &id, allowed, &granted_access, &options, out.clone()).await;
+                            if process.is_none() {
+                                set(state, LinkState::clear_stream);
+                                if socket.send(Message::text(format!("ended {id}"))).await.is_err() {
+                                    return Ended::Dropped("Dashboard disconnected.");
+                                }
+                            }
+                        }
+                        health(enabled, state)
                     }
                     Control::Refresh => {
-                        if !validated || removal.is_some() { continue; }
+                        if !validated { continue; }
                         health(enabled, state)
                     }
                 }
             }
-            _ = heartbeat.tick(), if validated && removal.is_none() => health(enabled, state),
+            _ = heartbeat.tick(), if validated => health(enabled, state),
             _ = async { tokio::time::sleep_until(pending_power.as_ref().unwrap().ready).await },
-                if pending_power.is_some() && removal.is_none() => {
+                if pending_power.is_some() => {
                 let request = pending_power.take().unwrap();
                 let state = state.clone();
                 let hold = hold.clone();
@@ -911,18 +933,30 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                 });
                 continue;
             }
-            text = terminals.next(), if validated && removal.is_none() => Message::text(text),
-            frame = transfers.next(), if validated && removal.is_none() && process.is_some() => match frame {
+            text = terminals.next(), if validated => Message::text(text),
+            frame = files.next(), if validated => match frame {
+                crate::transfer::Out::Text(text) => Message::text(text),
+                crate::transfer::Out::Binary(bytes) => Message::binary(bytes),
+            },
+            frame = transfers.next(), if validated && process.is_some() => match frame {
                 crate::transfer::Out::Text(text) => Message::text(text),
                 crate::transfer::Out::Binary(bytes) => Message::binary(bytes),
             },
             Some((id, frame)) = frames.recv() => {
-                if process.as_ref().is_none_or(|p| p.id != id.as_ref()) { continue; }
+                if process.as_ref().is_none_or(|p| !Arc::ptr_eq(&p.generation, &id)) { continue; }
                 if let Some(bytes) = frame { Message::binary(bytes) }
+                else if recovering.is_some_and(|at| at.elapsed() < Duration::from_secs(20)) &&
+                    !*hold.borrow() && !crate::settings::locked() {
+                    sleep(Duration::from_millis(500)).await;
+                    process = Engine::replace(process.take(), &id, allowed, &granted_access, &options, out.clone()).await;
+                    if process.is_some() { continue; }
+                    set(state, LinkState::clear_stream);
+                    Message::text(format!("ended {id}"))
+                }
                 else { process = None; set(state, LinkState::clear_stream); Message::text(format!("ended {id}")) }
             }
             msg = socket.next() => {
-                if validated && removal.is_none() { deadline = tokio::time::Instant::now() + SILENCE; }
+                if validated { deadline = tokio::time::Instant::now() + SILENCE; }
                 let msg = match msg {
                     Some(Ok(msg)) => msg,
                     _ => return Ended::Dropped("Lost the connection to the dashboard. Reconnecting…"),
@@ -931,7 +965,7 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                     Message::Ping(_) => { if !matches!(timeout(Duration::from_secs(5), socket.flush()).await, Ok(Ok(()))) { return Ended::Dropped("Lost the connection to the dashboard. Reconnecting…"); } continue; }
                     Message::Close(frame) => {
                         return match frame.map(|f| u16::from(f.code)) {
-                            Some(REMOVED) => Ended::Revoked(removal),
+                            Some(REMOVED) => Ended::Revoked,
                             Some(REPLACED) => Ended::Replaced,
                             _ => Ended::Dropped("The dashboard closed the connection. Reconnecting…"),
                         };
@@ -940,14 +974,15 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                         let Ok(data) = serde_json::from_str::<Value>(&raw) else { continue; };
                         let id = data["id"].as_str().unwrap_or_default();
                         match data["op"].as_str() {
-                            Some("identity") if validated && removal.is_none() => {
+                            Some("identity") if validated => {
                                 crate::sync_identity(&data);
                                 continue;
                             }
-                            Some(op @ ("start" | "terminal-open" | "power")) if crate::SETTINGS_OPEN.load(std::sync::atomic::Ordering::SeqCst) => {
+                            Some(op @ ("terminal-open" | "power")) if crate::SETTINGS_OPEN.load(std::sync::atomic::Ordering::SeqCst) => {
                                 settings_refusal(true, op, id).unwrap()
                             }
                             Some("paired") if !validated => {
+                                if let Some(queue) = revocations { queue.dashboard_contact(origin); }
                                 validated = true;
                                 deadline = tokio::time::Instant::now() + SILENCE;
                                 // Dashboards from before the field speak protocol 1.
@@ -970,25 +1005,16 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                             }
                             Some("start") => {
                                 let (running, local) = { let s = state.lock().unwrap(); (s.running, s.policy.allow) };
-                                if !validated || !enabled || removal.is_some() || process.is_some() || !running || crate::settings::locked() {
+                                if !validated || !enabled || process.is_some() || !running || crate::settings::locked() {
                                     Message::text(format!("ended {id}"))
                                 } else {
                                     // The dashboard's grant, narrowed by this computer. Anything it can't read counts as refused.
                                     granted_access = data["access"].as_str().unwrap_or_default().to_owned();
                                     allowed = Permissions::granted(&granted_access, &data["permissions"]).and(local);
-                                    let access = allowed.engine_access();
-                                    let options = allowed.engine_options(data["options"].as_str().unwrap_or_default());
-                                    if let (Ok(engine), Some(options)) = (engine_path(), options) {
-                                        process = Engine::launch(&engine, id, access, &options, out.clone()).await;
-                                    }
-                                    // Opening Settings while the engine starts must not admit a viewer.
-                                    if crate::SETTINGS_OPEN.load(std::sync::atomic::Ordering::SeqCst) {
-                                        process = None;
-                                        let refusal = settings_refusal(true, "start", id).unwrap();
-                                        if !matches!(timeout(Duration::from_secs(5), socket.send(refusal)).await, Ok(Ok(()))) {
-                                            return Ended::Dropped("Dashboard disconnected.");
-                                        }
-                                        continue;
+                                    let access = allowed.engine_access_for(&granted_access);
+                                    options = data["options"].as_str().unwrap_or_default().to_owned();
+                                    if privacy.apply(access).await.is_ok() {
+                                        process = Engine::replace(None, id, allowed, &granted_access, &options, out.clone()).await;
                                     }
                                     // Always shown here, whatever the dashboard asks: the person at this computer must know.
                                     set(state, |s| {
@@ -1025,22 +1051,38 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                             .and_then(|r| crate::virtual_display::admit_remote(r, allowed.displays, held));
                         match admitted {
                             Ok(job) => {
+                                recovering = Some(Instant::now());
+                                let session = id.to_owned();
+                                let device = options.split_whitespace().nth(6).and_then(|n| n.parse::<usize>().ok())
+                                    .map(|index| crate::platform::monitors().get(index).map(|m| m.device.clone()).unwrap_or_default());
                                 set(state, |s| s.record(job.0.event()));
                                 let (state, tx) = (state.clone(), tx.clone());
                                 tokio::task::spawn_blocking(move || {
-                                    if job.run().is_err() { set(&state, |s| s.record("virtual display change failed")); }
+                                    if job.run().is_ok() {
+                                        let _ = tx.send(Control::DisplaysChanged(session, device));
+                                        return;
+                                    }
+                                    set(&state, |s| s.record("virtual display change failed"));
                                     // The display list changed: the dashboard hears it now, not at the next heartbeat.
                                     let _ = tx.send(Control::Refresh);
                                 });
                             }
-                            Err(_) => set(state, |s| s.record("virtual display request refused")),
+                            Err(reason) => {
+                                crate::virtual_display::record_error(Some(reason.into()));
+                                set(state, |s| s.record("virtual display request refused"));
+                                let _ = tx.send(Control::Refresh);
+                            }
                         }
                         continue;
                     }
+                                    if let Some(display) = line.strip_prefix("display ").and_then(|s| s.parse::<i32>().ok()) {
+                                        if allowed.displays { options = select_output(&options, display); }
+                                    }
                                     // Input this stream may not send is dropped here, before the engine sees it.
                                     // Nothing queued behind an emergency lock or Disconnect reaches the engine.
                                     if !allowed.allows_line(line) || *hold.borrow() || crate::settings::locked() { continue; }
                                     if line.len() > 64 || line.contains(['\n', '\r']) || !matches!(timeout(Duration::from_secs(1), p.input.write_all(format!("{line}\n").as_bytes())).await, Ok(Ok(()))) {
+                                        if recovering.is_some_and(|at| at.elapsed() < Duration::from_secs(20)) { continue; }
                                         process = None;
                                         set(state, LinkState::clear_stream);
                                         Message::text(format!("ended {id}"))
@@ -1057,11 +1099,50 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                                         || p.asked_stats.is_some_and(|at| at.elapsed() < Duration::from_millis(500)) { continue; }
                                     p.asked_stats = Some(Instant::now());
                                     if !matches!(timeout(Duration::from_secs(1), p.input.write_all(b"stats\n")).await, Ok(Ok(()))) {
+                                        if recovering.is_some_and(|at| at.elapsed() < Duration::from_secs(20)) { continue; }
                                         process = None;
                                         set(state, LinkState::clear_stream);
                                         Message::text(format!("ended {id}"))
                                     } else { continue; }
                                 } else { continue; }
+                            }
+                            Some("tune") => {
+                                // The viewer's runtime quality (bitrate, frame rate, picture size), passed on as one
+                                // checked line. Not input and not private: any stream may ask, at most about five times
+                                // a second. Engines from before it ignore the line and the stream keeps its quality.
+                                if let Some(p) = process.as_mut().filter(|p| p.id == id) {
+                                    let Some(line) = tune_line(&data, &options) else { continue; };
+                                    if *hold.borrow() || crate::settings::locked()
+                                        || p.asked_tune.is_some_and(|at| at.elapsed() < Duration::from_millis(200)) { continue; }
+                                    p.asked_tune = Some(Instant::now());
+                                    if !matches!(timeout(Duration::from_secs(1), p.input.write_all(format!("{line}\n").as_bytes())).await, Ok(Ok(()))) {
+                                        if recovering.is_some_and(|at| at.elapsed() < Duration::from_secs(20)) { continue; }
+                                        process = None;
+                                        set(state, LinkState::clear_stream);
+                                        Message::text(format!("ended {id}"))
+                                    } else { p.tune = Some(line); continue; }
+                                } else { continue; }
+                            }
+                            Some("access") => {
+                                if !validated || *hold.borrow() || crate::settings::locked()
+                                    || !process.as_ref().is_some_and(|p| p.id == id) { continue; }
+                                let local = state.lock().unwrap().policy.allow;
+                                granted_access = data["access"].as_str().unwrap_or_default().to_owned();
+                                allowed = Permissions::granted(&granted_access, &data["permissions"]).and(local);
+                                let access = allowed.engine_access_for(&granted_access);
+                                transfers.permissions(id, &json!({ "clipboard": allowed.clipboard, "files": allowed.files }));
+                                process = if privacy.apply(access).await.is_ok() {
+                                    Engine::replace(process.take(), id, allowed, &granted_access, &options, out.clone()).await
+                                } else { None };
+                                if process.is_some() {
+                                    set(state, |s| {
+                                        s.access = Some(access.to_owned());
+                                        s.permissions = Some(allowed);
+                                    });
+                                    continue;
+                                }
+                                set(state, LinkState::clear_stream);
+                                Message::text(format!("ended {id}"))
                             }
                             Some("permissions") => {
                                 // A live change to this stream's permissions, applied at once: a transfer it no longer
@@ -1076,25 +1157,30 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                                 continue;
                             }
                             Some("transfer") => {
-                                if validated && removal.is_none() { transfers.on_text(id, &data["msg"]); }
+                                if validated { transfers.on_text(id, &data["msg"]); }
+                                continue;
+                            }
+                            Some(op @ ("files-open" | "files-close" | "files")) => {
+                                // Checked by files.rs against this computer's switches, the lock and its folder rules.
+                                files.on_text(op, &data, validated && !*hold.borrow() && !crate::settings::locked());
                                 continue;
                             }
                             Some(op) if op.starts_with("terminal-") => {
                                 // Checked by terminal.rs against the opt-in, the lock, replay and its limits.
-                                terminals.on_text(op, &data, validated && removal.is_none() && !*hold.borrow());
+                                terminals.on_text(op, &data, validated && !*hold.borrow());
                                 continue;
                             }
                             Some("wake") => {
                                 // A magic packet for another computer on this network, checked by wake.rs against the
                                 // opt-in, the lock, replay, its rate limit and this computer's own networks.
-                                let (answer, event) = crate::wake::handle(&data, validated && removal.is_none() && !*hold.borrow());
+                                let (answer, event) = crate::wake::handle(&data, validated && !*hold.borrow());
                                 if let Some(event) = event { set(state, |s| s.record(event)); }
                                 Message::text(answer)
                             }
                             Some("power") => {
                                 // One of three fixed actions, checked by power.rs against the opt-in, the lock and replay.
                                 // Schedule only after sending the answer. This connection owns the grace period.
-                                let (answer, action) = crate::power::handle(&data, validated && removal.is_none() && !*hold.borrow(), pending_power.is_some());
+                                let (answer, action) = crate::power::handle(&data, validated && !*hold.borrow(), pending_power.is_some());
                                 if !matches!(timeout(Duration::from_secs(5), socket.send(Message::text(answer))).await, Ok(Ok(()))) {
                                     return Ended::Dropped("Lost the connection to the dashboard. Reconnecting…");
                                 }
@@ -1108,7 +1194,9 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                         }
                     }
                     Message::Binary(frame) => {
-                        if validated && removal.is_none() { transfers.on_binary(&frame); }
+                        if validated {
+                            if frame.get(16) == Some(&0x12) { files.on_binary(&frame); } else { transfers.on_binary(&frame); }
+                        }
                         continue;
                     }
                     _ => continue,
@@ -1124,10 +1212,15 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
 // Dropping the session kills capture, including on disconnect, Stop and app exit.
 struct Engine {
     id: String,
+    generation: Arc<str>,
     child: Option<tokio::process::Child>,
     input: tokio::process::ChildStdin,
     /// When the engine was last asked for statistics.
     asked_stats: Option<Instant>,
+    /// The viewer's last runtime quality line (`adapt <kbps> <fps> <scale>`), written again to an engine that replaces this one.
+    tune: Option<String>,
+    /// When the engine was last given one, so a viewer cannot flood it.
+    asked_tune: Option<Instant>,
 }
 
 impl Drop for Engine {
@@ -1142,7 +1235,88 @@ impl Drop for Engine {
     }
 }
 
+fn remap_output<'a>(device: &str, mut outputs: impl Iterator<Item = &'a str>) -> i32 {
+    outputs.position(|name| name == device).map_or(-1, |index| index as i32)
+}
+
+#[test]
+fn follow_display_across_reordering_or_removal() {
+    assert_eq!(remap_output("A", ["B", "A"].into_iter()), 1);
+    assert_eq!(remap_output("A", ["B"].into_iter()), -1);
+    assert_eq!(select_output("1 2 3 4 5 6 1 h264", -1), "1 2 3 4 5 6 -1 h264");
+}
+
+/// The engine line for the viewer's runtime quality change, or nothing when the request asks for more than the stream
+/// started with or is out of range. The dashboard checks the same limits first; this keeps the engine safe from a
+/// dashboard that does not. The start options are the settings line: field 2 is the frame rate, field 3 the bitrate.
+fn tune_line(data: &Value, options: &str) -> Option<String> {
+    let fields: Vec<&str> = options.split_whitespace().collect();
+    let start_fps: u64 = fields.get(2)?.parse().ok()?;
+    let start_kbps: u64 = fields.get(3)?.parse().ok()?;
+    let kbps = data["kbps"].as_u64().filter(|n| (500..=start_kbps.min(250_000)).contains(n))?;
+    let fps = match data["fps"].as_u64()? {
+        0 => 0,
+        n if (5..=240).contains(&n) && (start_fps == 0 || n <= start_fps) => n,
+        _ => return None,
+    };
+    let scale = data["scale"].as_u64().filter(|n| (25..=100).contains(n))?;
+    Some(format!("adapt {kbps} {fps} {scale}"))
+}
+
+#[test]
+fn tune_lines_stay_inside_the_stream_settings() {
+    let options = "1920 1080 60 20000 1 1 -1 h264";
+    let line = |v: Value| tune_line(&v, options);
+    assert_eq!(line(json!({"kbps": 6000, "fps": 30, "scale": 50})).as_deref(), Some("adapt 6000 30 50"));
+    assert_eq!(line(json!({"kbps": 20000, "fps": 0, "scale": 100})).as_deref(), Some("adapt 20000 0 100"));
+    assert_eq!(line(json!({"kbps": 20001, "fps": 30, "scale": 50})), None, "more than the stream started with");
+    assert_eq!(line(json!({"kbps": 499, "fps": 30, "scale": 50})), None);
+    assert_eq!(line(json!({"kbps": 6000, "fps": 61, "scale": 50})), None, "faster than the stream started");
+    assert_eq!(line(json!({"kbps": 6000, "fps": 4, "scale": 50})), None);
+    assert_eq!(line(json!({"kbps": 6000, "fps": 30, "scale": 24})), None);
+    assert_eq!(line(json!({"kbps": 6000, "fps": 30, "scale": 101})), None);
+    assert_eq!(line(json!({"kbps": "6000", "fps": 30, "scale": 50})), None);
+    assert_eq!(line(json!({"kbps": 6000, "fps": 30})), None);
+    // A stream that follows the display (0 fps) may be capped at any rate in range.
+    assert_eq!(tune_line(&json!({"kbps": 6000, "fps": 144, "scale": 50}), "1920 1080 0 20000 1 1").as_deref(), Some("adapt 6000 144 50"));
+    assert_eq!(tune_line(&json!({"kbps": 6000, "fps": 30, "scale": 50}), "bad"), None);
+}
+
+fn select_output(options: &str, display: i32) -> String {
+    let mut fields: Vec<_> = options.split_whitespace().collect();
+    let number = display.to_string();
+    if let Some(output) = fields.get_mut(6) { *output = &number; }
+    fields.join(" ")
+}
+
 impl Engine {
+    async fn replace(old: Option<Self>, id: &str, allowed: Permissions, granted: &str, options: &str,
+        out: mpsc::Sender<(Arc<str>, Option<Vec<u8>>)>) -> Option<Self> {
+        let mut tune = None;
+        if let Some(mut old) = old {
+            tune = old.tune.take();
+            let mut child = old.child.take()?;
+            drop(old); // EOF releases held keys before another engine can read input.
+            if timeout(Duration::from_secs(1), child.wait()).await.is_err() {
+                let _ = child.kill().await;
+            }
+        }
+        let mut options = allowed.engine_options(options)?;
+        if !allowed.elevated {
+            let mut fields: Vec<_> = options.split_whitespace().collect();
+            fields[10] = "0";
+            options = fields.join(" ");
+        }
+        let mut engine = Self::launch(&engine_path().ok()?, id, allowed.engine_access_for(granted), &options, out).await?;
+        // The quality the viewer had settled on survives the engine being replaced under the same stream.
+        if let Some(line) = tune {
+            if matches!(timeout(Duration::from_secs(1), engine.input.write_all(format!("{line}\n").as_bytes())).await, Ok(Ok(()))) {
+                engine.tune = Some(line);
+            }
+        }
+        Some(engine)
+    }
+
     async fn launch(
         path: &Path,
         id: &str,
@@ -1150,7 +1324,7 @@ impl Engine {
         options: &str,
         out: mpsc::Sender<(Arc<str>, Option<Vec<u8>>)>,
     ) -> Option<Self> {
-        if !matches!(access, "full" | "user" | "view")
+        if !matches!(access, "full" | "elevated" | "user" | "view")
             || id.len() != 32
             || !id.is_ascii()
             || options.len() > 1024
@@ -1165,15 +1339,16 @@ impl Engine {
         let mut cmd = Command::new(path);
         #[cfg(windows)]
         cmd.creation_flags(0x08000000);
-        let mut child = cmd
-            .arg(access)
-            .env_remove("REMOTE_UPDATE_TOKEN")
+        cmd.arg(access);
+        // Older engines reject the extra argument. A restricted stream needs both the cover and input filter.
+        #[cfg(windows)]
+        if access != "full" { cmd.arg(std::process::id().to_string()); }
+        cmd.env_remove("REMOTE_UPDATE_TOKEN")
             .env_remove("GITHUB_TOKEN")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .ok()?;
+            .kill_on_drop(true);
+        let mut child = crate::tray::spawn_engine(&mut cmd).ok()?;
         let mut input = child.stdin.take()?;
         let mut stdout = child.stdout.take()?;
         input
@@ -1181,6 +1356,7 @@ impl Engine {
             .await
             .ok()?;
         let stream: Arc<str> = Arc::from(id);
+        let generation = stream.clone();
         tokio::spawn(async move {
             while let Ok(n) = stdout.read_u32().await {
                 if !(2..=16_777_217).contains(&n) {
@@ -1205,9 +1381,12 @@ impl Engine {
         });
         Some(Self {
             id: id.to_owned(),
+            generation,
             input,
             child: Some(child),
             asked_stats: None,
+            tune: None,
+            asked_tune: None,
         })
     }
 }
@@ -1240,31 +1419,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn offline_unpair_forgets_locally_and_stops_the_bridge() {
-        // A port nobody listens on: the bridge stays disconnected.
-        let origin = {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            format!("http://{}", listener.local_addr().unwrap())
-        };
-        let bridge = Bridge::start(&origin, Policy::default(), false, false).unwrap();
-        set(&bridge.state, |s| { s.paired = true; s.set_running(true); });
-        assert!(bridge.unpair().await.is_err(), "the online path still needs the dashboard");
-        bridge.forget().unwrap();
-        let s = bridge.state();
-        assert!(!s.paired && !s.running && s.engine_uptime.is_none());
-        assert!(credstore::load(&origin).is_none());
-        set(&bridge.state, |s| s.connected = true);
-        assert!(bridge.forget().is_err(), "a connected dashboard removes the device itself");
-    }
-
-    #[tokio::test]
     async fn regenerating_closes_previous_enrollment_and_counts_down() {
         timeout(Duration::from_secs(8), async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let origin = format!("http://{}", listener.local_addr().unwrap());
-            let bridge = Bridge::start(&origin, Policy::default(), false, false).unwrap();
+            let bridge = Bridge::start(&origin, Policy::default(), false, false, Queue::load(None)).unwrap();
             assert!(bridge.enable(true).is_err());
-            assert!(bridge.unpair().await.is_err());
+            assert!(bridge.unpair().is_err());
             let listener = &listener;
             let serve_code = |code: &'static str| async move {
                 let (stream, _) = listener.accept().await.unwrap();
@@ -1315,9 +1476,18 @@ mod tests {
             format!("https://remote.example.com/devices/pair?request={request}"));
         assert_eq!(pair_page("http://localhost:5173", &request).unwrap().as_str(),
             format!("http://localhost:5173/devices/pair?request={request}"));
+        // The app stores a local dashboard as 127.0.0.1, but the page must open on `localhost`, the one origin the
+        // dashboard accepts changes from (its Origin check). Opening 127.0.0.1 made every sign-in there fail.
+        assert_eq!(pair_page("http://127.0.0.1:5173", &request).unwrap().as_str(),
+            format!("http://localhost:5173/devices/pair?request={request}"));
+        assert_eq!(pair_page(&pin_loopback("http://localhost:5173").unwrap().to_string(), &request).unwrap().as_str(),
+            format!("http://localhost:5173/devices/pair?request={request}"));
         assert!(pair_page("https://remote.example.com", "short").is_err());
         assert!(pair_page("https://remote.example.com", &("a".repeat(42) + "&")).is_err(), "nothing but base64url reaches the URL");
         assert!(pair_page("http://remote.example.com", &request).is_err(), "plain http only on this computer");
+        for origin in ["", "remote.example.com", "file:///C:/Users/Public/Documents", "https://remote.example.com/path", "ws://localhost:5173"] {
+            assert!(pair_page(origin, &request).is_err(), "{origin} must never reach the browser opener");
+        }
     }
 
     #[tokio::test]
@@ -1325,7 +1495,7 @@ mod tests {
         timeout(Duration::from_secs(8), async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let origin = format!("http://{}", listener.local_addr().unwrap());
-            let bridge = Bridge::start(&origin, Policy::default(), false, false).unwrap();
+            let bridge = Bridge::start(&origin, Policy::default(), false, false, Queue::load(None)).unwrap();
             assert!(bridge.pair_page().is_err(), "no code, no page");
             let request = "R".repeat(43);
             let serve = async {
@@ -1339,7 +1509,7 @@ mod tests {
             assert_eq!(code.unwrap(), "ABCDE-FGHJK");
             let state = bridge.state();
             assert!(state.pair_in_browser);
-            assert_eq!(bridge.pair_page().unwrap().as_str(), format!("{}/devices/pair?request={request}", origin));
+            assert_eq!(bridge.pair_page().unwrap().as_str(), format!("{}/devices/pair?request={request}", origin.replace("127.0.0.1", "localhost")));
             assert!(!serde_json::to_string(&state).unwrap().contains(&request), "the request id never reaches the window");
             server.close(Some(CloseFrame { code: PAIRING_DENIED.into(), reason: "Pairing denied".into() })).await.unwrap();
             while bridge.state().problem.is_none() { sleep(Duration::from_millis(20)).await; }
@@ -1364,7 +1534,7 @@ mod tests {
                         credential: "b".repeat(43),
                     };
                     let (_hold, mut held) = watch::channel(false);
-                    session(&origin, &credential, &Shared::default(), &mut held).await
+                    session(&origin, &credential, &Shared::default(), &mut held, None).await
                 });
                 let (stream, _) = listener.accept().await.unwrap();
                 let mut server = tokio_tungstenite::accept_async(stream).await.unwrap();
@@ -1389,7 +1559,7 @@ mod tests {
                     .unwrap();
                 let ended = task.await.unwrap();
                 if close == REMOVED {
-                    assert!(matches!(ended, Ended::Revoked(None)));
+                    assert!(matches!(ended, Ended::Revoked));
                 } else {
                     assert!(matches!(ended, Ended::Dropped(_)));
                 }
@@ -1453,7 +1623,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn control_survives_stop_and_requires_removal_ack() {
+    async fn control_survives_stop_and_accepts_dashboard_revocation() {
         timeout(Duration::from_secs(15), async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -1466,7 +1636,7 @@ mod tests {
                     credential: "b".repeat(43),
                 };
                 let (_hold, mut held) = watch::channel(false);
-                session(&origin, &credential, &shared, &mut held).await
+                session(&origin, &credential, &shared, &mut held, None).await
             });
             let (stream, _) = listener.accept().await.unwrap();
             let mut server =
@@ -1513,16 +1683,6 @@ mod tests {
                 Message::text("ended blocked")
             );
             report(server.next().await.unwrap().unwrap(), false);
-            let (tx, mut rx) = oneshot::channel();
-            control.send(Control::Unpair(tx)).unwrap();
-            assert_eq!(
-                server.next().await.unwrap().unwrap(),
-                Message::text("unpair")
-            );
-            assert!(matches!(
-                rx.try_recv(),
-                Err(oneshot::error::TryRecvError::Empty)
-            ));
             server
                 .close(Some(CloseFrame {
                     code: REMOVED.into(),
@@ -1530,11 +1690,7 @@ mod tests {
                 }))
                 .await
                 .unwrap();
-            let Ended::Revoked(Some(ack)) = task.await.unwrap() else {
-                panic!("missing confirmation")
-            };
-            ack.send(()).unwrap();
-            rx.await.unwrap();
+            assert!(matches!(task.await.unwrap(), Ended::Revoked));
         })
         .await
         .unwrap();
@@ -1550,7 +1706,7 @@ mod tests {
             let (hold, mut held) = watch::channel(false);
             let task = tokio::spawn(async move {
                 let credential = DeviceCredential { device_id: "a".repeat(32), credential: "b".repeat(43) };
-                session(&origin, &credential, &shared, &mut held).await
+                session(&origin, &credential, &shared, &mut held, None).await
             });
             let (stream, _) = listener.accept().await.unwrap();
             let mut server = tokio_tungstenite::accept_async(stream).await.unwrap();
@@ -1577,7 +1733,7 @@ mod tests {
     async fn a_held_bridge_never_connects_or_pairs() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
-        let bridge = Bridge::start(&origin, Policy::default(), true, true).unwrap();
+        let bridge = Bridge::start(&origin, Policy::default(), true, true, Queue::load(None)).unwrap();
         assert!(bridge.held());
         assert!(!bridge.state.lock().unwrap().auto_pending, "a held start never arms Start automatically");
         assert!(bridge.pair("Test", "desktop").await.is_err());

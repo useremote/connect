@@ -14,11 +14,8 @@ export type Cell = { ch: string; style: Style };
 export type Run = { text: string; style: Style };
 
 const PLAIN: Style = Object.freeze({});
-/** The 16 colours, tuned for a dark background. */
-export const PALETTE = [
-  "#1e1e1e", "#e5534b", "#57ab5a", "#c69026", "#539bf5", "#b083f0", "#39c5cf", "#d0d7de",
-  "#6e7681", "#ff7b72", "#7ee787", "#e3b341", "#79c0ff", "#d2a8ff", "#56d4dd", "#ffffff",
-];
+/** The 16 colours, as CSS variables the page defines per theme (--term-0 to --term-15 in app.css). */
+export const PALETTE = Array.from({ length: 16 }, (_, i) => `var(--term-${i})`);
 export const SCROLLBACK = 2000;
 
 function color256(n: number) {

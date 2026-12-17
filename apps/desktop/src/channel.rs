@@ -48,6 +48,11 @@ pub fn build() -> Option<Channel> {
     option_env!("REMOTE_BUILD_CHANNEL").and_then(Channel::parse)
 }
 
+/// The display name for this build. Installation and data use the same identity on both channels.
+pub fn display_name() -> &'static str {
+    if build() == Some(Channel::Dev) { "Remote (Dev)" } else { "Remote" }
+}
+
 /// The build's id for the window: stable, dev or development.
 pub fn build_id() -> &'static str {
     match build() {

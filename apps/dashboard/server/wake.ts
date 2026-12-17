@@ -28,7 +28,7 @@ import {
 } from "@remote/shared/wake";
 import { config } from "./config.ts";
 import { cookies, HttpError, jsonBody, send, type Routes } from "./http.ts";
-import { identity, load, sessionIsValid, update, type AuthData, type PairedDevice } from "./store.ts";
+import { identity, load, ownerUserId, sessionIsValid, update, type AuthData, type PairedDevice } from "./store.ts";
 import { activity, clientAddress, powerRequested } from "./activity.ts";
 
 /** How long a relay may act on a request, and how long to wait for its answer. */
@@ -169,7 +169,7 @@ function owner(req: IncomingMessage) {
   const d = load();
   const token = cookies(req)[config.sessionCookie];
   const person = identity(token, d);
-  if (!token || !d.owner || !sessionIsValid(token, d) || person?.id !== d.owner.id) throw new HttpError(403, "Only the owner can do this.");
+  if (!token || !d.owner || !sessionIsValid(token, d) || person?.id !== ownerUserId(d)) throw new HttpError(403, "Only the owner can do this.");
   return { d, owner: d.owner };
 }
 

@@ -1,12 +1,13 @@
-// The owner's remote terminal on a paired computer. The owner only, and only where the computer allows it.
+// The remote terminal on a paired computer. For the Owner and Admins, and for a User only when the terminal permission
+// was turned on for them and they have Control; only where the computer allows it.
 //
 // A terminal needs, at once and for as long as it runs:
-// - the owner's own, unexpired sign-in session, checked again on every message and four times a second, so signing
-//   out or revoking that browser ends the terminal; members never reach it, whatever their access;
+// - the person's own, unexpired sign-in session, checked again on every message and four times a second, so signing
+//   out, revoking that browser or ending their access ends the terminal;
 // - the device's current host connection, with the credential the device is registered with, and hosting on;
 // - the computer's own opt-in, which it reports in each health report and turns off under its emergency lock or
 //   Disconnect (both also drop the connection), and which the computer checks again itself;
-// - a single-use ticket the owner's page asked for in a same-origin request, bound to the session, device and host
+// - a single-use ticket the person's page asked for in a same-origin request, bound to the session, device and host
 //   connection, that expires;
 // - no other terminal on that computer.
 // The dashboard relays bytes and stores none of them. The activity journal records the opening, every refusal and
@@ -21,7 +22,8 @@ import {
 } from "@remote/shared/terminal";
 import { config } from "./config.ts";
 import { checkSameOrigin, cookies, HttpError, send, type Routes } from "./http.ts";
-import { authStamp, hashToken, identity, load, recentlyVerified, sessionIsValid, type AuthData } from "./store.ts";
+import { administrator, authStamp, hashToken, identity, load, mayDisconnect, pendingApproval, recentlyVerified, roleOf, sessionRole, type AuthData } from "./store.ts";
+import { mayTerminal, maxAccess } from "./permissions.ts";
 import { activity, clientAddress, clientName, terminalAudit } from "./activity.ts";
 
 /** Close codes the page reads: ended for good, refused, or the computer went away. */
@@ -45,7 +47,7 @@ const RESIZE_EVERY_MS = 100;
 
 type Link = { socket: WebSocket; credentialHash: string; available: boolean; terminal?: Term };
 type Term = {
-  id: string; deviceId: string; device: string; token: string; owner: { id: string; name: string }; browser: WebSocket; link: Link;
+  id: string; deviceId: string; device: string; token: string; person: { id: string; name: string }; /** The activity journal's key: the Owner's id. */ journal: string; browser: WebSocket; link: Link;
   ip: string; client: string; started: number; lastInput: number; open: boolean; timer?: NodeJS.Timeout; input: Bucket; ended: boolean;
   messages: Bucket;
   /** The account file and session expiry the last full check saw: until either changes, it still holds. */
@@ -80,12 +82,13 @@ function refused(d: AuthData, who: string, key: string, reason: string, device =
   activity(d.owner.id, who, "Terminal", `Terminal refused: ${reason}`, device, deviceId, ip);
 }
 
-/** The owner's own, unexpired session, or undefined. */
-function ownerSession(d: AuthData, token: string | undefined) {
-  return token && d.owner && sessionIsValid(token, d) && identity(token, d)?.id === d.owner.id ? d.owner : undefined;
+/** Who holds this unexpired session, when they may use a terminal on the device: the Owner, an Admin, or a User given it. */
+function terminalPerson(d: AuthData, token: string | undefined, deviceId: string | undefined) {
+  const person = identity(token, d);
+  return token && deviceId && d.owner && person && !pendingApproval(d, token) && mayTerminal(d, token, deviceId) ? person : undefined;
 }
 
-/** Why the owner can't open a terminal on the device now, or undefined when they can. */
+/** Why a terminal can't be opened on the device now, or undefined when it can. */
 function unavailable(d: AuthData, deviceId: string): { status: number; reason: string } | undefined {
   const device = d.devices.find(x => x.id === deviceId);
   if (!device) return { status: 404, reason: "Device not found." };
@@ -153,7 +156,7 @@ const hostDetail = (value: unknown) =>
 /** The computer confirmed: record it before anything is relayed. A terminal that can't be recorded is closed. */
 function opened(term: Term) {
   clearTimeout(term.timer);
-  try { terminalAudit(term.owner.id, term.owner.name, "Terminal opened", term.device, term.deviceId, term.ip); }
+  try { terminalAudit(term.journal, term.person.name, "Terminal opened", term.device, term.deviceId, term.ip); }
   catch { return end(term, "error", "the activity log is unavailable"); }
   term.open = true;
   term.started = term.lastInput = Date.now();
@@ -201,11 +204,11 @@ function end(term: Term, reason: CloseReason, detail?: string, tellHost = true) 
     term.browser.close(code, Buffer.from(words).subarray(0, 120).toString().replace(/�+$/, ""));
   }
   const text = term.open ? `Terminal closed: ${words}` : reason === "refused" ? `Terminal ${words}` : `Terminal not opened: ${words}`;
-  activity(term.owner.id, term.owner.name, "Terminal", text, term.device, term.deviceId, term.ip);
+  activity(term.journal, term.person.name, "Terminal", text, term.device, term.deviceId, term.ip);
 }
 
 /**
- * Ends every terminal whose owner session, device, host connection, computer opt-in or time limits no longer hold.
+ * Ends every terminal whose session, permission, device, host connection, computer opt-in or time limits no longer hold.
  * devices.ts runs it four times a second and after every request that may change access.
  */
 export function revalidateTerminals() {
@@ -222,9 +225,9 @@ export function revalidateTerminals() {
 }
 
 function check(d: AuthData, term: Term, now: number) {
-  if (!ownerSession(d, term.token)) return end(term, "signed-out");
   const device = d.devices.find(x => x.id === term.deviceId);
   if (!device?.credentialHash || device.credentialHash !== term.link.credentialHash || d.server.native_host_enabled === false) return end(term, "removed");
+  if (!terminalPerson(d, term.token, term.deviceId)) return end(term, "signed-out");
   live(term, now);
 }
 
@@ -236,7 +239,7 @@ function live(term: Term, now: number) {
   if (term.open && now - term.started >= LIFETIME_MS) return end(term, "lifetime");
 }
 
-/** The browser's terminal socket. Same origin and the owner's session, like the viewer endpoint, then a ticket. */
+/** The browser's terminal socket. Same origin and the person's session, like the viewer endpoint, then a ticket. */
 export function terminalUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer, reject: (status?: string) => void): boolean {
   const deviceId = /^\/api\/terminal\/([a-f0-9]{32})$/.exec(req.url ?? "")?.[1];
   if (!(req.url ?? "").startsWith("/api/terminal/")) return false;
@@ -245,8 +248,8 @@ export function terminalUpgrade(req: IncomingMessage, socket: Duplex, head: Buff
   const d = load();
   const ip = clientAddress(req);
   const person = identity(token, d);
-  if (!deviceId || !ownerSession(d, token)) {
-    if (person) refused(d, person.name, "person " + person.id, "not the owner", d.devices.find(x => x.id === deviceId)?.name ?? "", deviceId ?? "", ip);
+  if (!deviceId || !terminalPerson(d, token, deviceId)) {
+    if (person) refused(d, person.name, "person " + person.id, "not allowed", d.devices.find(x => x.id === deviceId)?.name ?? "", deviceId ?? "", ip);
     reject();
     return true;
   }
@@ -264,8 +267,8 @@ function attach(browser: WebSocket, token: string, deviceId: string, ip: string,
     clearTimeout(timeout);
     let d: AuthData;
     try { d = load(); } catch { return browser.close(1011, "Authorization unavailable"); }
-    const owner = ownerSession(d, token);
-    if (!owner) return browser.close(DENIED, "Sign in again.");
+    const owner = terminalPerson(d, token, deviceId);
+    if (!owner || !d.owner) return browser.close(DENIED, "Sign in again.");
     const device = d.devices.find(x => x.id === deviceId);
     const first = binary ? undefined : parseClient(data.toString());
     if (first?.t !== "open") return browser.close(DENIED, "Invalid request.");
@@ -284,7 +287,7 @@ function attach(browser: WebSocket, token: string, deviceId: string, ip: string,
     if (link!.socket !== ticket.socket) return refuse("The computer reconnected. Try again.", OFFLINE);
     if (link!.terminal) return refuse("A terminal is already open on this computer. End it first.");
     const now = Date.now();
-    const term: Term = { id: randomBytes(16).toString("hex"), deviceId, device: device!.name, token, owner: { id: owner.id, name: owner.name }, browser,
+    const term: Term = { id: randomBytes(16).toString("hex"), deviceId, device: device!.name, token, person: { id: owner.id, name: owner.name }, journal: d.owner.id, browser,
       link: link!, ip, client, started: now, lastInput: now, open: false, input: new Bucket(INPUT_BYTES_PER_SECOND, INPUT_BURST_BYTES), ended: false,
       messages: new Bucket(MESSAGES_PER_SECOND, MESSAGE_BURST, now), checked: { stamp: "", until: 0 },
       size: { cols: first.cols, rows: first.rows }, wanted: { cols: first.cols, rows: first.rows }, resized: 0 };
@@ -328,27 +331,36 @@ function attach(browser: WebSocket, token: string, deviceId: string, ip: string,
   });
 }
 
-const notOwner = () => new HttpError(403, "Only the owner can use the terminal.");
+const notAllowed = () => new HttpError(403, "Your account doesn't include the terminal.");
 
-/** The owner's session for a route, or a recorded refusal. */
+/** The session of whoever may use a terminal on the device, for a route, or a recorded refusal. */
 function owner(req: IncomingMessage, deviceId?: string) {
   const d = load();
   const token = cookies(req)[config.sessionCookie];
   const person = identity(token, d);
-  const o = ownerSession(d, token);
+  const o = terminalPerson(d, token, deviceId);
   if (!o) {
-    if (person && deviceId) refused(d, person.name, "person " + person.id, "not the owner", d.devices.find(x => x.id === deviceId)?.name ?? "", deviceId, clientAddress(req));
-    throw notOwner();
+    if (person && deviceId) refused(d, person.name, "person " + person.id, "not allowed", d.devices.find(x => x.id === deviceId)?.name ?? "", deviceId, clientAddress(req));
+    throw notAllowed();
   }
   return { d, token: token!, owner: o };
 }
 
-const row = (t: Term) => ({ id: t.id, deviceId: t.deviceId, device: t.device, user: t.owner.name, client: t.client, ip: t.ip,
+/** The session of anyone who may use a terminal somewhere, for the routes that aren't about one device. */
+function anyone(req: IncomingMessage) {
+  const d = load();
+  const token = cookies(req)[config.sessionCookie];
+  const person = identity(token, d);
+  if (!person || pendingApproval(d, token) || !d.devices.some(x => mayTerminal(d, token, x.id))) throw notAllowed();
+  return { d, token: token!, person };
+}
+
+const row = (t: Term) => ({ id: t.id, deviceId: t.deviceId, device: t.device, user: t.person.name, userId: t.person.id, client: t.client, ip: t.ip,
   since: new Date(t.started).toISOString(), state: t.open ? "open" : "opening",
   idleEndsAt: new Date(t.lastInput + IDLE_MS).toISOString(), endsAt: new Date(t.started + LIFETIME_MS).toISOString() });
 
-/** Asking for a ticket. Members may call it, so their attempt is refused and recorded here. */
-export const memberTerminalRoutes: Routes = {
+/** Asking for a ticket. Users may call it, so an attempt without the terminal is refused and recorded here. */
+const memberTerminalRoutes: Routes = {
   "POST /api/devices/:id/terminal": async (req, res, params) => {
     const { d, token, owner: o } = owner(req, params.id);
     const ip = clientAddress(req);
@@ -380,27 +392,41 @@ export const memberTerminalRoutes: Routes = {
 
 export const terminalRoutes: Routes = {
   ...memberTerminalRoutes,
-  // Whether the owner can open a terminal on the device now, and the one open there.
+  // Whether this person can open a terminal on the device now, and the one open there.
   "GET /api/devices/:id/terminal": async (req, res, params) => {
-    const { d } = owner(req);
+    const { d } = owner(req, params.id);
     if (!d.devices.some(x => x.id === params.id)) throw new HttpError(404, "Device not found.");
     const why = unavailable(d, params.id!);
     const active = links.get(params.id!)?.terminal;
     send(res, 200, { available: !why, reason: why?.reason, limits: { idleMinutes: IDLE_MS / 60_000, hours: LIFETIME_MS / 3_600_000 },
       active: active && !active.ended ? row(active) : undefined });
   },
+  // Open terminals: everyone who may use one sees them, with who has each. Ending someone else's follows the same rule as
+  // ending their session: the Owner anyone's, an Admin a User's, anyone their own.
+  // A User sees terminals only on devices they can reach, and another person's address and client are for Admins and the
+  // Owner, as in the sessions list (devices.ts).
   "GET /api/terminals": async (req, res) => {
-    owner(req);
-    send(res, 200, [...terms.values()].filter(t => !t.ended).map(row));
+    const { d, token, person } = anyone(req);
+    const admin = !!administrator(d, token);
+    send(res, 200, [...terms.values()].filter(t => !t.ended && (admin || maxAccess(d, token, t.deviceId))).map(t => {
+      const mine = t.person.id === person.id;
+      return { ...row(t), ...(admin || mine ? {} : { client: "", ip: "" }), canEnd: mayEnd(d, person, t) };
+    }));
   },
   "DELETE /api/terminals/:id": async (req, res, params) => {
-    owner(req);
+    const { d, person } = anyone(req);
     const term = terms.get(params.id!);
     if (!term) throw new HttpError(404, "That terminal already ended.");
+    if (!mayEnd(d, person, term)) throw new HttpError(403, "You can't end this person's terminal.");
     end(term, "owner");
     send(res, 204);
   },
 };
+
+function mayEnd(d: AuthData, person: { id: string }, term: Term) {
+  const theirs = sessionRole(d, term.token);
+  return mayDisconnect(roleOf(d, person.id), theirs ?? "User", term.person.id === person.id);
+}
 
 /** For tests: ids of terminals that are open or opening. */
 export const openTerminals = () => [...terms.keys()];

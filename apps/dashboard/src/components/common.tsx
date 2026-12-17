@@ -3,12 +3,15 @@ import { Badge } from "@cloudflare/kumo/components/badge";
 import { Button, RefreshButton } from "@cloudflare/kumo/components/button";
 import { Dialog } from "@cloudflare/kumo/components/dialog";
 import { InputGroup } from "@cloudflare/kumo/components/input-group";
+import { Label } from "@cloudflare/kumo/components/label";
 import { LayerCard } from "@cloudflare/kumo/components/layer-card";
 import { Text } from "@cloudflare/kumo/components/text";
 import { Tooltip } from "@cloudflare/kumo/components/tooltip";
-import { CheckIcon, CopyIcon, MagnifyingGlassIcon, StarIcon } from "@phosphor-icons/react";
+import { Collapsible } from "@cloudflare/kumo/components/collapsible";
+import { CaretRightIcon, CheckIcon, CopyIcon, MagnifyingGlassIcon, StarIcon } from "@phosphor-icons/react";
 import type { DeviceStatus } from "../lib/types";
 import { actions, failed } from "../lib/store";
+import { useClock } from "../lib/clock";
 
 export function cx(...c: (string | false | null | undefined)[]) {
   return c.filter(Boolean).join(" ");
@@ -38,10 +41,9 @@ export function StatusBadge({ status }: { status: DeviceStatus }) {
   );
 }
 
-const timestampFormat = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
-
 export function LocalTimestamp({ timestamp }: { timestamp: string }) {
-  return <time dateTime={timestamp}>{timestampFormat.format(new Date(timestamp))}</time>;
+  const { dateTime } = useClock();
+  return <time dateTime={timestamp}>{dateTime(timestamp)}</time>;
 }
 
 export function DashboardRefreshButton() {
@@ -252,25 +254,37 @@ export function useSettingsMatch(...labels: (string | undefined)[]) {
   return !q || labels.some((l) => l?.toLowerCase().includes(q));
 }
 
-export function SettingsSection({ title, labels, children, action }: { title: string; labels: string[]; children: ReactNode; action?: ReactNode }) {
+/** A titled block of settings sections, such as "Your preferences" or "Server". */
+export function SettingsGroup({ title, description, id, children }: { title: string; description?: ReactNode; id?: string; children: ReactNode }) {
+  return (
+    <section className="grid grid-cols-[minmax(0,1fr)] gap-5" aria-labelledby={id}>
+      <div className="grid gap-1">
+        <Text as="h2" variant="heading" size="lg" id={id}>
+          {title}
+        </Text>
+        {description && <Text variant="secondary">{description}</Text>}
+      </div>
+      {children}
+    </section>
+  );
+}
+
+export function SettingsSection({ title, description, labels, children, action }: { title: string; description?: string; labels: string[]; children: ReactNode; action?: ReactNode }) {
   const q = useContext(SearchContext);
   const sectionMatch = !q || title.toLowerCase().includes(q);
   const anyRow = labels.some((l) => l.toLowerCase().includes(q));
   if (!sectionMatch && !anyRow) return null;
   return (
-    <section className="grid grid-cols-[minmax(0,1fr)] gap-2.5">
-      {action ? (
-        <div className="flex items-center justify-between gap-2">
-          <Text as="h2" variant="heading">
+    <section className="grid grid-cols-[minmax(0,1fr)] gap-2">
+      <div className="flex min-h-7 items-end justify-between gap-2">
+        <div className="grid gap-0.5">
+          <Text as="h3" variant="heading">
             {title}
           </Text>
-          {action}
+          {description && <Text variant="secondary">{description}</Text>}
         </div>
-      ) : (
-        <Text as="h2" variant="heading">
-          {title}
-        </Text>
-      )}
+        {action}
+      </div>
       <SearchContext.Provider value={sectionMatch ? "" : q}>
         <Card>{children}</Card>
       </SearchContext.Provider>
@@ -278,16 +292,52 @@ export function SettingsSection({ title, labels, children, action }: { title: st
   );
 }
 
-export function SettingRow({ label, help, children }: { label: string; help?: string; children: ReactNode }) {
-  if (!useSettingsMatch(label, help)) return null;
+export function SettingRow({ label, help, tip, children }: { label: string; help?: string; tip?: string; children: ReactNode }) {
+  if (!useSettingsMatch(label, help, tip)) return null;
   return (
-    <Row className="min-h-12 flex-wrap justify-between">
-      <div className="grid min-w-0 flex-1 basis-32 gap-0.5">
-        <span className="text-base text-kumo-default">{label}</span>
+    <Row className="min-h-12 flex-wrap justify-between gap-x-4 gap-y-2">
+      <div className="grid min-w-0 flex-1 basis-48 gap-0.5">
+        {tip ? (
+          <Label tooltip={tip} tooltipAriaLabel={`About ${label}`} className="font-normal text-kumo-default">{label}</Label>
+        ) : (
+          <span className="text-base text-kumo-default">{label}</span>
+        )}
         {help && <span className="text-sm text-kumo-subtle">{help}</span>}
       </div>
-      <div className="flex shrink-0 items-center gap-2">{children}</div>
+      <div className="ml-auto flex max-w-full shrink-0 flex-wrap items-center justify-end gap-2">{children}</div>
     </Row>
+  );
+}
+
+/**
+ * The one Save for a settings page. It stays at the bottom of the window and saves every part of the page that
+ * changed. `problem` explains why saving is blocked.
+ */
+export function SaveBar({ dirty, saving, problem, onSave, onDiscard }: { dirty: boolean; saving?: boolean; problem?: string; onSave: () => void; onDiscard: () => void }) {
+  return (
+    <div className="sticky bottom-0 z-10 -mb-10 flex flex-wrap items-center gap-x-4 gap-y-2 border-t border-kumo-line bg-kumo-base py-3">
+      <span role="status" className={cx("min-w-0 flex-1 text-base", problem ? "text-kumo-danger" : "text-kumo-subtle")}>
+        {problem ?? (dirty ? "You have unsaved changes." : "All changes saved.")}
+      </span>
+      <div className="flex gap-2">
+        <Button disabled={!dirty || saving} onClick={onDiscard}>Discard</Button>
+        <Button variant="primary" loading={saving} disabled={!dirty || saving || !!problem} onClick={onSave}>Save changes</Button>
+      </div>
+    </div>
+  );
+}
+
+/** Rarely needed options. Closed until opened, or while a search is looking through them. */
+export function AdvancedSection({ children, forceOpen = false }: { children: ReactNode; forceOpen?: boolean }) {
+  const [open, setOpen] = useState(false);
+  const shown = open || forceOpen;
+  return (
+    <Collapsible.Root open={shown} onOpenChange={setOpen} className="grid gap-4">
+      <Collapsible.Trigger render={<Button variant="ghost" className="justify-self-start" icon={<CaretRightIcon className={shown ? "rotate-90" : undefined} />} />}>
+        Advanced
+      </Collapsible.Trigger>
+      <Collapsible.Panel className="grid gap-6">{children}</Collapsible.Panel>
+    </Collapsible.Root>
   );
 }
 

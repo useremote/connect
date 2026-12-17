@@ -1,5 +1,6 @@
 {
   "bundle": {
+    "windows": { "nsis": { "template": "installer.nsi" } },
     "resources": {
       "target/engine/headless/Release/remote-engine.exe": "remote-engine.exe",
       "target/installer/ENGINE_COMMIT.txt": "ENGINE_COMMIT.txt",

@@ -1,6 +1,7 @@
 // App state. One external store keeps the bundle free of a state library.
 // It starts empty. Real data comes in through `hydrate()`, and every change goes through `backend`.
 import { changeSetting } from "./settings";
+import { isAdmin } from "./access";
 import { useSyncExternalStore } from "react";
 import { createKumoToastManager } from "@cloudflare/kumo/components/toast";
 import { backend, NotConnectedError, type InviteRequest } from "./backend";
@@ -12,12 +13,11 @@ import {
   type AuditEvent,
   type AuthSettings,
   type SignInMethods,
-  type SsoConfig,
   type Device,
   type DevicePolicy,
   type DeviceSettings,
   type DeviceType,
-  type GrantPermissions,
+  type PersonalSettings,
   type HistoryEntry,
   type Me,
   type Passkey,
@@ -28,7 +28,7 @@ import {
   type SessionSettings,
   type StreamStats,
   type TemporaryPermission,
-  type TemporaryPermissionRequest,
+  type UserPermissionEdit,
   type User,
 } from "./types";
 
@@ -62,6 +62,7 @@ export interface State {
   /** Detected streaming setup on the host, as label and value pairs. */
   hostInfo: [label: string, value: string][];
   server: ServerSettings;
+  personal: PersonalSettings;
   sessionDefaults: SessionSettings;
   sessionSettings: Record<string, SessionSettings>;
   streamStats: Record<string, StreamStats>;
@@ -86,8 +87,10 @@ const readPreference = <T,>(key: string, legacyKey: string, fallback: T): T => {
   }
 };
 /** Stored per-device choices, kept only where they still name a known setting of the right type. */
-function readStreamPreferences(): Record<string, SessionSettings> {
-  const stored = readPreference<Record<string, unknown>>(STREAM_PREFS, STREAM_PREFS, {});
+function readStreamPreferences(user: Me | null): Record<string, SessionSettings> {
+  if (!user || user.pendingApproval) return {};
+  const key = STREAM_PREFS + "." + user.id;
+  const stored = readPreference<Record<string, unknown>>(key, user.primaryOwner ? STREAM_PREFS : key, {});
   return Object.fromEntries(Object.entries(stored).map(([id, raw]) => [id, normalizeSettings(defaultSessionSettings, raw)]));
 }
 const pins = new Set<string>(readPreference<string[]>(PINS, "relay.pins", []));
@@ -96,7 +99,7 @@ let state: State = {
   authReady: false,
   me: null,
   setupNeeded: false,
-  signInMethods: { passkey: false, password: false, sso: false },
+  signInMethods: { passkey: false, key: false, password: false },
   authSettings: null,
   devices: [],
   sessions: [],
@@ -110,7 +113,8 @@ let state: State = {
   hostInfo: [],
   server: defaultServerSettings,
   sessionDefaults: defaultSessionSettings,
-  sessionSettings: readStreamPreferences(),
+  personal: { ...defaultSessionSettings, theme: "dark", clock: "12h", check_updates: false, fullscreen_on_start: false, connect_access: "view" },
+  sessionSettings: {},
   streamStats: {},
   dialog: { kind: null, payload: {} },
   paletteOpen: false,
@@ -125,8 +129,12 @@ export function getState() {
 
 export function setState(patch: Partial<State> | ((s: State) => Partial<State>)) {
   const next = typeof patch === "function" ? patch(state) : patch;
+  const previousUser = state.me;
   state = { ...state, ...next };
-  if ("sessionSettings" in next) localStorage.setItem(STREAM_PREFS, JSON.stringify(state.sessionSettings));
+  if (previousUser?.id !== state.me?.id || previousUser?.pendingApproval !== state.me?.pendingApproval)
+    state.sessionSettings = readStreamPreferences(state.me);
+  if ("sessionSettings" in next && state.me)
+    localStorage.setItem(STREAM_PREFS + "." + state.me.id, JSON.stringify(state.sessionSettings));
   listeners.forEach((l) => l());
 }
 
@@ -173,8 +181,9 @@ export function hydrate(data: Partial<ServerData>) {
     data = {
       ...data,
       server: same(state.server, normalizeSettings(defaultServerSettings, data.server)),
-      sessionDefaults: same(state.sessionDefaults, normalizeSettings(defaultSessionSettings, data.server)),
+      sessionDefaults: same(state.sessionDefaults, normalizeSettings(defaultSessionSettings, data.personal ?? data.server)),
     };
+  if (data.personal) data.personal = same(state.personal, data.personal);
   setState(data);
 }
 
@@ -256,11 +265,10 @@ export const actions = {
   },
 
   /** Resolves to "ok", "code" when the authenticator code is needed next, or false. */
-  async signIn(method: "passkey" | "password" | "sso", email: string, password?: string): Promise<"ok" | "code" | false> {
+  async signIn(method: "passkey" | "key" | "password", username: string, password?: string): Promise<"ok" | "code" | false> {
     try {
-      const result = await backend.signIn(method, email, password);
+      const result = await backend.signIn(method, username, password);
       if (result === "needs-code") return "code";
-      if (result === "redirecting") return "ok";
       setState({ me: result });
       return "ok";
     } catch (e) {
@@ -279,9 +287,9 @@ export const actions = {
     }
   },
 
-  async createAccount(name: string, email: string, password?: string) {
+  async createAccount(name: string, username: string, password?: string) {
     try {
-      const me = await backend.createAccount(name, email, password);
+      const me = await backend.createAccount(name, username, password);
       setState({ me, setupNeeded: false });
       return true;
     } catch (e) {
@@ -290,9 +298,9 @@ export const actions = {
     }
   },
 
-  async updateProfile(name: string, email: string) {
+  async updateProfile(name: string) {
     try {
-      const me = await backend.updateProfile(name, email);
+      const me = await backend.updateProfile(name);
       setState({ me });
       toasts.add({ title: "Profile saved", timeout: 5000 });
       return true;
@@ -321,8 +329,6 @@ export const actions = {
 
   confirmAuthenticator: (code: string) => run(() => backend.confirmAuthenticator(code), "Couldn't turn on the authenticator app", "Authenticator app is on"),
   disableAuthenticator: () => run(() => backend.disableAuthenticator(), "Couldn't turn off the authenticator app", "Authenticator app is off"),
-  saveSso: (config: SsoConfig) => run(() => backend.saveSso(config), "Couldn't save single sign-on", "Single sign-on saved"),
-  disableSso: () => run(() => backend.disableSso(), "Couldn't turn off single sign-on", "Single sign-on is off"),
 
   async signOut() {
     if (await run(() => backend.signOut(), "Couldn't sign out")) {
@@ -344,37 +350,50 @@ export const actions = {
 
   async editDevice(id: string, name: string, type: DeviceType, organization: Device["organization"]) {
     const d = deviceById(id);
-    if (!d || state.me?.role !== "Admin") return false;
+    if (!d || !isAdmin(state.me)) return false;
     const ok = await run(() => backend.editDevice(id, name.trim() || d.name, type, organization), "Couldn't update the device", "Device updated");
     if (ok) updateDevice(id, { name: name.trim() || d.name, type, organization });
     return ok;
   },
 
-  async saveDeviceSettings(id: string, settings: DeviceSettings, name: string) {
+  async saveDeviceSettings(id: string, settings: DeviceSettings, name: string, quiet = false) {
     const d = deviceById(id);
-    if (!d || state.me?.role !== "Admin") return false;
-    const ok = await run(() => backend.saveDeviceSettings(id, settings, name.trim() || d.name), "Couldn't save the settings", "Settings saved");
+    if (!d || !isAdmin(state.me)) return false;
+    const ok = await run(() => backend.saveDeviceSettings(id, settings, name.trim() || d.name), "Couldn't save the settings", quiet ? undefined : "Settings saved");
     if (ok) updateDevice(id, { settings, name: name.trim() || d.name });
     return ok;
   },
 
-  removeDevice: (id: string) => run(() => backend.removeDevice(id), "Couldn't remove the device", "Device removed"),
-  saveDevicePolicy: (id: string, policy: DevicePolicy) => run(() => backend.saveDevicePolicy(id, policy), "Couldn't save the device policy", "Device policy saved"),
+  removeDevice: (id: string) => run(() => backend.removeDevice(id), "Couldn't delete the device", "Device deleted"),
+  saveDevicePolicy: (id: string, policy: DevicePolicy, quiet = false) => run(() => backend.saveDevicePolicy(id, policy), "Couldn't save the device policy", quiet ? undefined : "Device policy saved"),
 
   async refreshDashboard() {
     await run(() => backend.refreshDashboard(), "Couldn't refresh devices");
   },
-  approveInvite: (id: string, email: string) => run(() => backend.approveInvite(id, email), "Couldn't approve access", "Access approved"),
-  saveGrantPermissions: (id: string, permissions: GrantPermissions) => run(() => backend.saveGrantPermissions(id, permissions), "Couldn't save permissions", "Permissions saved"),
-  grantTemporaryPermission: (request: TemporaryPermissionRequest) =>
-    run(() => backend.grantTemporaryPermission(request), "Couldn't grant temporary access", "Temporary access granted"),
-  revokeTemporaryPermission: (id: string) =>
-    run(() => backend.revokeTemporaryPermission(id), "Couldn't revoke the temporary permission", "Temporary permission revoked"),
+  approveInvite: (id: string, userId: string) => run(() => backend.approveInvite(id, userId), "Couldn't approve access", "Access approved"),
+  transferOwnership: (userId: string, confirm: string) => run(() => backend.transferOwnership(userId, confirm), "Couldn't hand over ownership", "Ownership handed over"),
+  changeUsername: (username: string) => run(() => backend.changeUsername(username), "Couldn't change the username", "Username changed"),
+  renameUser: (accountId: string, username: string) => run(() => backend.renameUser(accountId, username), "Couldn't change the username", "Username changed"),
+  deleteOwnAccount: (confirm: string) => run(() => backend.deleteOwnAccount(confirm), "Couldn't delete your account", "Your account was deleted"),
+  deleteUser: (accountId: string, confirm: string) => run(() => backend.deleteUser(accountId, confirm), "Couldn't delete the account", "Account deleted"),
+  /** Asks the server first: false means do nothing, and the page says why. The server checks again on the action itself. */
+  async allowed(deviceId: string, action: "terminal" | "files" | "clipboard" | "elevated" | "input", what = "do that") {
+    try {
+      if (await backend.checkAllowed(deviceId, action)) return true;
+    } catch { /* The server can't be reached: the action itself will fail clearly. */ return true; }
+    toasts.add({ title: "Your account can't " + what + " on this computer any more", timeout: 6000 });
+    return false;
+  },
+  saveUserPermissions: (id: string, edits: UserPermissionEdit) =>
+    run(() => backend.saveUserPermissions(id, edits), "Couldn't save permissions", "Permissions saved"),
+  savePreferences: (settings: Partial<PersonalSettings>, quiet = false) =>
+    run(() => backend.savePreferences(settings), "Couldn't save preferences", quiet ? undefined : "Preferences saved"),
 
   async disconnect(sessionId: string) {
     const ses = state.sessions.find((s) => s.id === sessionId);
     const me = state.me;
-    if (!ses || !me || (me.role !== "Admin" && (ses.userId !== me.id || ses.pending))) return;
+    // The server decides who may end whose session; this only keeps buttons from asking for what can't work.
+    if (!ses || !me || (ses.canDisconnect === false) || (!isAdmin(me) && (ses.userId !== me.id || ses.pending))) return;
     const d = deviceById(ses.deviceId);
     const onError = ses.pending ? "Couldn't deny the request" : "Couldn't disconnect the session";
     if (await run(() => backend.disconnect(sessionId), onError)) {
@@ -385,16 +404,21 @@ export const actions = {
   },
 
   approveSession(sessionId: string) {
-    if (state.me?.role !== "Admin" || !state.sessions.some(s => s.id === sessionId && s.pending)) return;
+    if (!isAdmin(state.me) || !state.sessions.some(s => s.id === sessionId && s.pending)) return;
     return run(() => backend.approveSession(sessionId), "Couldn't approve the session", "Session approved");
   },
 
   endOwnSession: (deviceId: string) => run(() => backend.endOwnSession(deviceId), "Couldn't end the session"),
   deleteHistorySession: (id: string) => run(() => backend.deleteHistorySession(id), "Couldn't delete the session", "Session deleted from history"),
   clearHistory: () => run(() => backend.clearHistory(), "Couldn't clear the session history", "Session history cleared"),
-  sendKeys: (deviceId: string, combo: string) => run(() => backend.sendKeys(deviceId, combo), `Couldn't send ${combo}`),
+  clearActivity: () => run(() => backend.clearActivity(), "Couldn't clear the activity", "Activity cleared"),
+  async sendKeys(deviceId: string, combo: string) {
+    // Elevated keys: asked first, and checked again by the server on the message itself.
+    if (!(await actions.allowed(deviceId, "elevated", "send elevated keys"))) return false;
+    return run(() => backend.sendKeys(deviceId, combo), `Couldn't send ${combo}`);
+  },
 
-  /** Resolves to the invitation result, or null when it failed. Email shows a toast; a copied link is for the dialog to show. */
+  /** Resolves to the invitation result, or null when it failed. The link is for the dialog to show. */
   async inviteUser(req: InviteRequest): Promise<{ url: string } | null> {
     try {
       const result = await backend.inviteUser(req);
@@ -405,7 +429,7 @@ export const actions = {
     }
   },
 
-  removeUser: (id: string) => run(() => backend.removeUser(id), "Couldn't revoke access", "Access revoked"),
+  removeUser: (id: string) => run(() => backend.removeUser(id), "Couldn't delete access", "Access deleted"),
 
   async renamePasskey(id: string, name: string) {
     if (!name.trim()) return;
@@ -417,19 +441,16 @@ export const actions = {
     if (await run(() => backend.deletePasskey(id), "Couldn't delete the passkey", "Passkey deleted")) setState((s) => ({ passkeys: s.passkeys.filter((p) => p.id !== id) }));
   },
 
-  async saveServer(next: ServerSettings) {
-    if (!(await run(() => backend.saveServer(next), "Couldn't save the settings", "Settings saved"))) return false;
-    // Keys that exist in both scopes are the defaults a session starts from, and what Reset restores.
-    setState((s) => ({
-      server: next,
-      sessionDefaults: { ...s.sessionDefaults, ...Object.fromEntries(Object.keys(s.sessionDefaults).filter((k) => k in next).map((k) => [k, next[k as keyof ServerSettings]])) },
-    }));
+  /** `quiet` leaves the "saved" toast to a page that saves several things at once. */
+  async saveServer(next: ServerSettings, quiet = false) {
+    if (!(await run(() => backend.saveServer(next), "Couldn't save the settings", quiet ? undefined : "Settings saved"))) return false;
+    setState({ server: next });
     return true;
   },
 
   /** A failed check still shows the update button, which then says what went wrong. */
   async checkForUpdates() {
-    if (state.me?.role !== "Admin" || !state.server.check_updates) return;
+    if (!state.me || state.me.pendingApproval || !state.personal.check_updates) return;
     try {
       setState({ releases: await backend.checkForUpdates() });
     } catch (e) {
@@ -443,6 +464,12 @@ export const actions = {
 
   restoreSessionSettings(deviceId: string, settings: SessionSettings) {
     setState(s => ({ sessionSettings: { ...s.sessionSettings, [deviceId]: settings } }));
+  },
+
+  clearSessionSettings(deviceId: string) {
+    const sessionSettings = { ...state.sessionSettings };
+    delete sessionSettings[deviceId];
+    setState({ sessionSettings });
   },
 
   resetSessionSettings(deviceId: string) {

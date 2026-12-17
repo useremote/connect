@@ -1,8 +1,9 @@
 import { render } from "preact";
-import { Suspense, lazy, type ReactNode } from "react";
+import { Suspense, lazy, useEffect, type ReactNode } from "react";
 import { CSPProvider } from "@cloudflare/kumo/primitives/csp-provider";
 import { Toasty } from "@cloudflare/kumo/components/toast";
 import { TooltipProvider } from "@cloudflare/kumo/components/tooltip";
+import { LayerCard } from "@cloudflare/kumo/components/layer-card";
 import { Empty } from "@cloudflare/kumo/components/empty";
 import { Button } from "@cloudflare/kumo/components/button";
 import { LinkProvider } from "@cloudflare/kumo/utils";
@@ -14,7 +15,7 @@ import { GlobalDialogs } from "./components/dialogs";
 import { AppShell } from "./components/shell";
 import { DevicesPage } from "./pages/devices";
 import { PairRequestPage } from "./pages/pair";
-import { DeviceOverviewPage, DeviceSettingsPage } from "./pages/device";
+import { DeviceFilesPage, DeviceOverviewPage, DeviceSettingsPage } from "./pages/device";
 import { ConnectPage } from "./pages/connect";
 import { InvitationPage } from "./pages/invitation";
 import { SignInPage } from "./pages/sign-in";
@@ -58,6 +59,20 @@ function nextPath(query: URLSearchParams) {
   return next && next.startsWith("/") && !next.startsWith("//") && !next.startsWith("/sign-in") ? next : "/devices";
 }
 
+function WaitingForApproval() {
+  return (
+    <main className="grid min-h-svh place-items-center bg-kumo-canvas p-4">
+      <LayerCard className="grid w-full max-w-sm gap-4 px-6 py-5">
+        <div className="grid gap-1.5">
+          <h1 className="text-lg font-semibold">Waiting for approval</h1>
+          <p className="text-base text-kumo-subtle">An administrator needs to approve your account before you can open Remote.</p>
+        </div>
+        <Button onClick={() => void actions.signOut()}>Sign out</Button>
+      </LayerCard>
+    </main>
+  );
+}
+
 function Routes() {
   const { path, query } = useLocation();
   const authReady = useStore((s) => s.authReady);
@@ -65,7 +80,10 @@ function Routes() {
   let m: Record<string, string> | null;
   // Nobody signed in: the sign-in page is the only page.
   if (!authReady) return null;
-  if (path === "/invitation" || path === "/member") return <InvitationPage />;
+  if (me?.pendingApproval) return <WaitingForApproval />;
+  // Everyone signs in at the same page now; the old page for invited users leads there.
+  if (path === "/member") return <Redirect to={me ? "/devices" : "/sign-in"} />;
+  if (path === "/invitation") return <InvitationPage />;
   if (!me) {
     if (path === "/sign-in") return <SignInPage />;
     const here = window.location.pathname + window.location.search;
@@ -77,6 +95,7 @@ function Routes() {
   if (path === "/devices/pair") return <PairRequestPage key={query.get("request") ?? ""} request={query.get("request") ?? ""} />;
   if ((m = match("/devices/:id", path))) return <DeviceOverviewPage key={m.id} id={m.id} />;
   if ((m = match("/devices/:id/settings", path))) return <DeviceSettingsPage key={m.id} id={m.id} />;
+  if ((m = match("/devices/:id/files", path))) return <DeviceFilesPage key={m.id} id={m.id} />;
   if ((m = match("/devices/:id/terminal", path))) return <TerminalPage key={m.id} id={m.id} />;
   if (path === "/sessions") return <SessionsPage />;
   if (path === "/users") return <UsersPage />;
@@ -93,10 +112,15 @@ function Routes() {
 }
 
 function SignedInOnly({ children }: { children: ReactNode }) {
-  return useStore((s) => s.me) ? <>{children}</> : null;
+  return useStore((s) => !!s.me && !s.me.pendingApproval) ? <>{children}</> : null;
 }
 
 function App() {
+  const theme = useStore(s => s.me && !s.me.pendingApproval ? s.personal.theme : "dark");
+  useEffect(() => {
+    document.documentElement.dataset.mode = theme;
+    document.querySelector<HTMLMetaElement>('meta[name="color-scheme"]')?.setAttribute("content", theme);
+  }, [theme]);
   return (
     <CSPProvider disableStyleElements>
       <LinkProvider component={AppLink}>

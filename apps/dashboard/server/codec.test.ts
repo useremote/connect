@@ -79,7 +79,7 @@ test("the dashboard negotiates the codec between a host's probe and a viewer's d
   const addr = server.address();
   assert.ok(addr && typeof addr === "object");
   const base = "http://127.0.0.1:" + addr.port, ws = base.replace("http:", "ws:");
-  update(d => { d.owner = { id: "owner", name: "Owner", email: "owner@example.test" }; });
+  update(d => { d.owner = { id: "owner", name: "Owner", username: "owner" }; });
   const cookie = "__Host-remote_session=" + createSession(load().revision);
   const receive = async (socket: WebSocket) => JSON.parse((await once(socket, "message", { signal: AbortSignal.timeout(3000) }))[0].toString());
 

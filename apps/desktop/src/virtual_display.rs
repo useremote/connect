@@ -1,28 +1,10 @@
-//! A virtual display: an extra screen on this computer that is not a physical monitor, to stream as a new
-//! display or as the only display while the monitors are off.
-//!
-//! It comes from the open-source Virtual Display Driver (github.com/VirtualDrivers/Virtual-Display-Driver, MIT),
-//! installed with Remote by its installer (installer-hooks.nsh, installer-vdd.ps1) unless declined. The app never
-//! installs, elevates or writes driver settings, and the virtual monitor stays detached until someone turns it on.
-//! - **On, off and the mode.** The driver keeps one virtual monitor. Turning it on attaches that monitor to
-//!   the desktop at a mode from a fixed list, to the right of the others. Turning it off detaches it, as
-//!   Windows' own "Disconnect this display" does. Both are ordinary display settings for the signed-in
-//!   person: no administrator rights, no driver restart. Windows remembers the arrangement.
-//! - **The dashboard.** During a session the dashboard's owner may switch an installed virtual display on or
-//!   off, or change its mode, when the stream may switch displays (the `displays` permission on both sides)
-//!   and this computer allows it in `virtual-display.json` (on unless turned off here). Never under the
-//!   emergency lock, and one request at a time.
-//!
-//! The engine lists the virtual display like any other once it is attached: the host's display list is read
-//! again at every health report, and the engine looks the display up again at each switch.
-//!
-//! Tests use a mock [`System`]. The Windows implementation is never compiled into the test binary, so no test
-//! can change this computer's displays or install anything.
-// Kept for a future trusted installer. The per-user app has no provisioning entry point.
+//! The host owns display enumeration, permissions and Windows changes.
+//! Driver setup uses the same pinned script as the installer. Tests never call Windows display APIs.
 #[cfg(windows)]
 #[allow(dead_code)]
 mod driver_settings;
-
+mod layout;
+use layout::{Change, Screen};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -87,6 +69,8 @@ pub struct Output {
 pub trait System: Sync {
     /// A present display adapter has the driver bound, even if it has not started.
     fn installed(&self) -> bool;
+    fn screens(&self) -> Vec<Screen> { Vec::new() }
+    fn change(&self, _: Change, _: Mode) -> Result<(), String> { Err("Display controls require Windows.".into()) }
     /// The virtual monitor, once Windows has started the driver.
     fn output(&self) -> Option<Output>;
     /// Attaches the monitor at `mode`, or detaches it for None.
@@ -129,7 +113,7 @@ pub fn state(system: &dyn System) -> State {
 /// Turns the virtual display on at `mode` (or its current or saved mode), or off. Never installs anything.
 pub fn switch(system: &dyn System, on: bool, mode: Option<Mode>, saved: Mode) -> Result<State, String> {
     if !system.installed() {
-        return Err("The virtual display driver isn't installed. Run the Remote installer again to add it.".into());
+        return Err("The virtual display driver isn't installed. Install it in Remote settings.".into());
     }
     let output = system.output().ok_or("Windows hasn't started the virtual display. Restart this computer, then try again.")?;
     if on {
@@ -239,6 +223,7 @@ pub struct Status {
     pub modes: Vec<String>,
     pub dashboard: bool,
     pub supported: bool,
+    pub screens: Vec<Screen>,
 }
 
 pub fn status_with(system: &dyn System, choices: Choices) -> Status {
@@ -253,11 +238,30 @@ pub fn status_with(system: &dyn System, choices: Choices) -> Status {
         modes: Mode::all().into_iter().map(Mode::name).collect(),
         dashboard: choices.dashboard,
         supported: cfg!(windows),
+        screens: system.screens(),
     }
 }
 
 pub fn status() -> Status {
     status_with(system(), choices(DIR.get().map(PathBuf::as_path)))
+}
+
+pub fn edit_local(raw: &str) -> Result<(), String> {
+    let change = Change::parse(raw).ok_or("Invalid display change.")?;
+    let c = choices(DIR.get().map(PathBuf::as_path));
+    if crate::settings::locked() || (!c.dashboard && !change.real_only(&system().screens())) {
+        return Err("Display controls are off.".into());
+    }
+    if !change.real_only(&system().screens()) && !system().installed() {
+        return Err("Virtual display driver missing.".into());
+    }
+    let mut slot = remote_state();
+    if slot.busy { return Err("Displays are still changing.".into()); }
+    slot.busy = true;
+    drop(slot);
+    let result = system().change(change, c.mode);
+    remote_state().busy = false;
+    result
 }
 
 /// From the window: on or off, at a mode, saved as the mode to turn on at.
@@ -268,6 +272,9 @@ pub fn set_local(on: bool, mode: Option<&str>) -> Result<State, String> {
         None => None,
     };
     let mut c = choices(dir);
+    if !c.dashboard || crate::settings::locked() {
+        return Err("Virtual displays are off.".into());
+    }
     if let Some(mode) = mode {
         c.mode = mode;
         save(dir, c)?;
@@ -276,8 +283,9 @@ pub fn set_local(on: bool, mode: Option<&str>) -> Result<State, String> {
 }
 
 /// A dashboard request, as the viewer's line `virtual on WIDTHxHEIGHT@HZ` or `virtual off`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Request {
+    Change(Change),
     On(Mode),
     Off,
 }
@@ -286,12 +294,14 @@ impl Request {
     pub fn parse(line: &str) -> Option<Request> {
         match line.strip_prefix("virtual ")? {
             "off" => Some(Request::Off),
+            command if command.starts_with("edit ") => Change::parse(&command[5..]).map(Request::Change),
             rest => Mode::parse(rest.strip_prefix("on ")?).map(Request::On),
         }
     }
 
-    pub fn event(self) -> &'static str {
+    pub fn event(&self) -> &'static str {
         match self {
+            Request::Change(_) => "display change requested by the dashboard",
             Request::On(_) => "virtual display turned on by the dashboard",
             Request::Off => "virtual display turned off by the dashboard",
         }
@@ -331,12 +341,17 @@ fn remote_state() -> std::sync::MutexGuard<'static, Remote> {
     REMOTE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+pub fn changing() -> bool {
+    remote_state().busy
+}
+
 /// Admits a dashboard request and claims the one slot. Run [`Admitted::run`] off the async thread.
 pub fn admit_remote(request: Request, displays: bool, held: bool) -> Result<Admitted, &'static str> {
     let dashboard = choices(DIR.get().map(PathBuf::as_path)).dashboard;
+    let real_only = matches!(&request, Request::Change(change) if change.real_only(&system().screens()));
     let mut r = remote_state();
     let since = r.last.map(|t| t.elapsed());
-    admit(displays, held, crate::settings::locked(), dashboard, system().installed(), r.busy, since)?;
+    admit(displays, held, crate::settings::locked(), dashboard || real_only, real_only || system().installed(), r.busy, since)?;
     r.busy = true;
     r.last = Some(Instant::now());
     Ok(Admitted(request))
@@ -348,26 +363,51 @@ impl Admitted {
     /// Checks the lock and the opt-in again just before acting.
     pub fn run(self) -> Result<State, String> {
         let result = (|| {
-            if crate::settings::locked() || !choices(DIR.get().map(PathBuf::as_path)).dashboard {
+            let real_only = matches!(&self.0, Request::Change(change) if change.real_only(&system().screens()));
+            if crate::settings::locked() || (!real_only && !choices(DIR.get().map(PathBuf::as_path)).dashboard) {
                 return Err("Canceled: the lock or this computer's setting changed.".to_owned());
             }
             let saved = choices(DIR.get().map(PathBuf::as_path)).mode;
             match self.0 {
+                Request::Change(change) => {
+                    system().change(change, saved)?;
+                    Ok(state(system()))
+                }
                 Request::On(mode) => switch(system(), true, Some(mode), saved),
                 Request::Off => switch(system(), false, None, saved),
             }
         })();
         let mut r = remote_state();
+        record_error(result.as_ref().err().cloned());
         r.busy = false;
         r.last = Some(Instant::now());
         result
     }
 }
 
-/// For the health report: present only when the dashboard may switch it now and the driver is installed.
-pub fn advertised() -> Option<Value> {
+static LAST_ERROR: Mutex<Option<String>> = Mutex::new(None);
+pub fn record_error(error: Option<String>) {
+    *LAST_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = error;
+}
+
+pub fn report(monitors: &[crate::platform::Monitor]) -> Value {
     let c = choices(DIR.get().map(PathBuf::as_path));
-    advertised_with(system(), c, crate::settings::locked())
+    let locked = crate::settings::locked();
+    let mut offer = advertised_with(system(), c, locked)
+        .unwrap_or_else(|| json!({"state":"unavailable","modes":[]}));
+    let reason = if locked { "Emergency lock is on." }
+        else if !c.dashboard { "Virtual displays are off in host settings." }
+        else if !system().installed() { "Virtual display driver is missing." }
+        else if offer["state"] == "unavailable" { "Restart the host to start the driver." }
+        else { "" };
+    offer["reason"] = json!(reason);
+    offer["error"] = json!(*LAST_ERROR.lock().unwrap_or_else(|e| e.into_inner()));
+    offer["screens"] = json!(system().screens().iter().map(|screen| {
+        let mut row = json!(screen);
+        row["stream"] = json!(monitors.iter().position(|m| m.device == screen.device()));
+        row
+    }).collect::<Vec<_>>());
+    offer
 }
 
 fn advertised_with(system: &dyn System, choices: Choices, locked: bool) -> Option<Value> {
@@ -433,6 +473,8 @@ mod win {
         UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_XVIRTUALSCREEN},
     };
 
+    use super::{Change, Screen};
+    include!("virtual_display/windows_layout.rs");
     pub struct Windows;
 
     fn wide(s: &str) -> Vec<u16> {
@@ -487,33 +529,24 @@ mod win {
             return None;
         }
         let mode = Mode { width: dm.dmPelsWidth, height: dm.dmPelsHeight, hz: dm.dmDisplayFrequency };
-        Mode::all().contains(&mode).then_some(mode)
+        Some(mode)
     }
 
     impl System for Windows {
+        fn screens(&self) -> Vec<Screen> { active() }
+        fn change(&self, change: Change, saved: Mode) -> Result<(), String> { change_layout(change, saved) }
         fn installed(&self) -> bool {
             has_device()
         }
 
         fn output(&self) -> Option<Output> {
-            let mut found = None;
-            let mut others = 0;
-            for i in 0..64 {
-                let mut d = DISPLAY_DEVICEW { cb: size_of::<DISPLAY_DEVICEW>() as u32, ..Default::default() };
-                // SAFETY: a sized DISPLAY_DEVICEW.
-                if unsafe { EnumDisplayDevicesW(null(), i, &mut d, 0) } == 0 {
-                    break;
-                }
-                let attached = d.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP != 0;
-                if found.is_none() && is_virtual(&d) {
-                    let device = text(&d.DeviceName);
-                    let mode = if attached { current_mode(&wide(&device)) } else { None };
-                    found = Some(Output { device, attached, mode, others_attached: 0 });
-                } else if attached {
-                    others += 1;
-                }
-            }
-            found.map(|o| Output { others_attached: others, ..o })
+            let all = devices();
+            let &(id, _, attached) = all.iter().filter(|(_, v, _)| *v)
+                .max_by_key(|(_, _, on)| *on)?;
+            let device = format!(r"\\.\DISPLAY{id}");
+            let mode = if attached { current_mode(&wide(&device)) } else { None };
+            let others_attached = all.iter().filter(|(other, _, on)| *on && *other != id).count();
+            Some(Output { device, attached, mode, others_attached })
         }
 
         fn apply(&self, device: &str, mode: Option<Mode>) -> Result<(), String> {
@@ -521,11 +554,13 @@ mod win {
             let mut dm = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
             dm.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT;
             if let Some(mode) = mode {
+                // A spare output may already exist before the first custom mode or reload.
+                let _ = super::driver_settings::repair_missing();
                 dm.dmFields |= DM_DISPLAYFREQUENCY;
                 dm.dmPelsWidth = mode.width;
                 dm.dmPelsHeight = mode.height;
                 dm.dmDisplayFrequency = mode.hz;
-                let attached = self.output().is_some_and(|o| o.attached);
+                let attached = current_mode(&name).is_some();
                 // SAFETY: plain metrics; the union's position member is the display one.
                 unsafe {
                     if attached {
@@ -668,7 +703,10 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn reads_only_the_two_request_lines() {
+    fn reads_only_supported_display_requests() {
+        assert_eq!(Request::parse(r#"virtual edit "add""#), Some(Request::Change(Change::Add)));
+        assert_eq!(Request::parse(r#"virtual edit {"remove":42}"#), Some(Request::Change(Change::Remove(42))));
+        assert_eq!(Request::parse(r#"virtual edit {"remove":-1}"#), None);
         assert_eq!(Request::parse("virtual off"), Some(Request::Off));
         assert_eq!(Request::parse("virtual on 3840x2160@144"), Some(Request::On(Mode { width: 3840, height: 2160, hz: 144 })));
         for bad in ["virtual on", "virtual on 1920x1080@75", "virtual install", "virtual  off", "virtual off ", "virtualoff", "display 0"] {
@@ -780,3 +818,5 @@ pub(crate) mod tests {
         }
     }
 }
+
+pub fn driver_installed() -> bool { system().installed() }

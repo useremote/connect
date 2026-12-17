@@ -26,14 +26,15 @@ const id = "c".repeat(32);
 const name = "Lab desktop";
 const credential = randomBytes(32).toString("base64url");
 update(d => {
-  d.owner = { id: "owner", name: "Owner", email: "owner@example.test" };
+  d.owner = { id: "owner", name: "Owner", username: "owner" };
   d.password = { hash, changedAt: new Date().toISOString() };
   d.totp = { secret, enabledAt: new Date().toISOString(), lastStep: -1 };
   d.devices.push({ id, name, type: "desktop", credentialHash: hashToken(credential), settings: {} });
-  d.grants.push({ id: "member", deviceId: id, email: "member@example.test", access: "full", accepted: true, expiresAt: null, inviteUntil: 0 });
+  d.members = [{ id: "member", username: "member", name: "Member", createdAt: new Date().toISOString() }];
+  d.grants.push({ id: "member", deviceId: id, userId: "member", access: "full", accepted: true, expiresAt: null, inviteUntil: 0 });
 });
 const ownerToken = createSession(load().revision);
-const memberToken = memberSession("member@example.test");
+const memberToken = memberSession("member");
 const server = createApp().listen(port, "127.0.0.1");
 /** What the mock host received, in order. */
 const received = [];
@@ -118,18 +119,28 @@ async function dashboard() {
   await page.keyboard.press("Tab");
   await expectInputs("dir\r\u001b[A\u0003\t");
   assert.equal(await terminalFocused(), true, "Tab stays in the terminal");
-  await page.getByText("Ctrl+Shift+F6 moves focus out of the terminal").waitFor();
+  // Each shortcut is on its own line, one non-interactive chip per key.
+  const help = page.locator("#terminal-help li");
+  assert.equal(await help.count(), 3);
+  assert.deepEqual(await help.first().locator("kbd").allTextContents(), ["Ctrl", "C"]);
+  assert.deepEqual(await help.nth(2).locator("kbd").allTextContents(), ["Ctrl", "Shift", "F6"]);
+  assert.equal(await help.first().locator("button, a, [tabindex]").count(), 0, "chips are not interactive");
+  await help.nth(2).getByText("Moves focus out of the terminal").waitFor();
   await page.keyboard.press("Control+Shift+F6");
   assert.equal(await terminalFocused(), false, "Ctrl+Shift+F6 leaves the terminal");
   await log.click();
   assert.equal(await terminalFocused(), true, "clicking the terminal goes back to it");
   await expectInputs("dir\r\u001b[A\u0003\t");
   await log.getByText("green").waitFor();
-  await log.getByText("green").evaluate(el => new Promise((resolve, reject) => {
-    const until = Date.now() + 3000;
-    const check = () => getComputedStyle(el).color === "rgb(87, 171, 90)" ? resolve() : Date.now() > until ? reject(Error(getComputedStyle(el).color)) : requestAnimationFrame(check);
-    check();
-  }));
+  // ANSI colours follow Kumo's theme: the dark green, then the darker light-mode green.
+  const colour = () => log.getByText("green").evaluate(el => getComputedStyle(el).color);
+  assert.equal(await colour(), "rgb(74, 222, 128)");
+  assert.equal(await page.evaluate(() => getComputedStyle(document.querySelector("[role=log]").parentElement).backgroundColor !== "rgb(13, 17, 23)"), true, "the panel uses Kumo's surface, not a fixed colour");
+  assert.match(await page.evaluate(() => getComputedStyle(document.querySelector("[role=log]")).fontFamily), /ui-monospace/);
+  await page.evaluate(() => { document.documentElement.dataset.mode = "light"; });
+  assert.equal(await colour(), "rgb(21, 128, 61)");
+  await capture(page, "dashboard-terminal-light");
+  await page.evaluate(() => { document.documentElement.dataset.mode = "dark"; });
   await page.getByRole("button", { name: "End terminal" }).waitFor();
   await capture(page, "dashboard-terminal-open");
 
@@ -220,12 +231,11 @@ async function dashboard() {
     delete d.sessions[hashToken(ownerToken)].verifiedAt;
     d.totp = null;
     d.password = null;
-    d.sso = { issuer: "https://id.example.test", clientId: "remote", clientSecret: "fixture", subject: "owner" };
   });
   await mobile.getByRole("button", { name: "Open terminal" }).tap();
   const confirm = mobile.getByRole("dialog", { name: "Confirm it's you" });
   await confirm.getByRole("button", { name: "Continue with passkey" }).waitFor();
-  await confirm.getByRole("button", { name: "Single sign-on" }).waitFor();
+  assert.equal(await confirm.getByRole("button", { name: "Single sign-on" }).count(), 0);
   assert.equal(await confirm.getByLabel("Password").count(), 0);
   await capture(mobile, "dashboard-terminal-confirm-mobile");
   await confirm.getByRole("button", { name: "Cancel" }).tap();
@@ -236,43 +246,13 @@ async function dashboard() {
   assert.ok(load().passkeys[0].lastUsedAt);
   await mobile.getByRole("button", { name: "End terminal" }).tap();
   await mobile.getByText("Ended by the owner.").waitFor();
-  update(d => { delete d.sessions[hashToken(ownerToken)].verifiedAt; });
-  // Exercise the cross-site return. The server gets only the Lax cookie until the page resumes.
-  const issuer = "https://id.example.test";
-  const originalFetch = globalThis.fetch;
-  let nonce;
-  globalThis.fetch = async url => {
-    if (url === issuer + "/.well-known/openid-configuration")
-      return Response.json({ issuer, authorization_endpoint: issuer + "/authorize", token_endpoint: issuer + "/token" });
-    assert.equal(url, issuer + "/token");
-    const now = Math.floor(Date.now() / 1000);
-    const claims = { iss: issuer, aud: "remote", exp: now + 60, nonce, sub: "owner", auth_time: now };
-    return Response.json({ id_token: "test." + Buffer.from(JSON.stringify(claims)).toString("base64url") + ".test" });
-  };
-  await mobile.route(issuer + "/authorize**", route => {
-    const params = new URL(route.request().url()).searchParams;
-    nonce = params.get("nonce");
-    return route.fulfill({ contentType: "text/html", body: `<a href="${origin}/auth/oidc/callback?code=test&state=${params.get("state")}">Return</a>` });
-  });
-  try {
-    await mobile.getByRole("button", { name: "Open terminal" }).tap();
-    await confirm.getByRole("button", { name: "Single sign-on" }).tap();
-    await mobile.getByRole("link", { name: "Return" }).tap();
-    await mobile.getByRole("log", { name: `Terminal on ${name}` }).getByText("PS C:\\Users\\owner>").waitFor();
-    assert.equal(mobile.url(), `${origin}/devices/${id}/terminal`);
-    assert.ok(load().sessions[hashToken(ownerToken)].verifiedAt);
-    await mobile.getByRole("button", { name: "End terminal" }).tap();
-    await mobile.getByText("Ended by the owner.").waitFor();
-  } finally {
-    globalThis.fetch = originalFetch;
-  }
   assert.deepEqual(mobile.violations, []);
   await mobile.close();
 
-  // Members never see it: the page says so and the menu isn't offered.
+  // A User without the terminal permission never sees it: the page says so and the menu isn't offered.
   const member = await pageFor(1280, memberToken);
   await member.goto(`${origin}/devices/${id}/terminal`);
-  await member.getByText("Only the owner can use the terminal").waitFor();
+  await member.getByText("Your account doesn't include the terminal").waitFor();
   assert.equal(await member.getByRole("button", { name: "Open terminal" }).count(), 0);
   await member.close();
 }
@@ -291,7 +271,7 @@ async function desktop(connected, width) {
   await page.addInitScript(({ connected, name }) => {
     const status = {
       device: { name, type: "desktop", synced: true }, systemName: name,
-      running: false, connected, paired: true, streaming: false, uptime: 0, appUptime: 0, startup: false,
+      running: connected, connected, paired: true, streaming: false, uptime: 0, appUptime: 0, startup: false,
       startupMinimized: false, locked: false, held: false, dashboard: location.origin, dashboardFixed: false,
       settings: { autoEngine: false, keepInTray: true, notifyViewers: true, shareHealth: false, allow: {} },
       settingsProblem: null, powerSettings: { editable: true, allowed: [], supported: [] },
@@ -324,17 +304,17 @@ async function desktop(connected, width) {
     };
   }, { connected, name });
   await page.goto(origin + "/mock-desktop-terminal");
-  const allow = page.getByRole("switch", { name: "Allow the dashboard owner to open a terminal" });
+  const allow = page.getByRole("switch", { name: "Allow remote terminal" });
   await page.getByText("Remote terminal", { exact: true }).waitFor();
   await allow.scrollIntoViewIfNeeded();
   assert.equal(await allow.isChecked(), false, "saved opt-out");
   if (connected) {
-    assert.equal(await allow.isDisabled(), true, "can't be turned on while a dashboard link is up");
-    await page.getByText(/Disconnect from the dashboard to change settings/).waitFor();
+    assert.equal(await allow.isDisabled(), true, "can't be turned on while Remote is running");
+    await page.getByText(/Click Stop/).first().waitFor();
     await capture(page, "desktop-terminal-connected");
   } else {
     await allow.click();
-    await page.getByRole("switch", { name: "Allow the dashboard owner to open a terminal", checked: true }).waitFor();
+    await page.getByRole("switch", { name: "Allow remote terminal", checked: true }).waitFor();
     await page.evaluate(() => window.openTerminal());
     const banner = page.getByText("Owner has a terminal open on this computer");
     await banner.waitFor();

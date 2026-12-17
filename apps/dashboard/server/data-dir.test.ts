@@ -38,7 +38,7 @@ test("an older file is backed up before it is migrated, and a current one is lef
   try {
     const file = join(dir, "auth.json");
     assert.equal(prepareAuthFile(file), "", "no file: nothing to do");
-    const old = JSON.stringify({ owner: { id: "o", name: "Owner", email: "" }, devices: [] });
+    const old = JSON.stringify({ owner: { id: "o", name: "Owner", username: "" }, devices: [] });
     writeFileSync(file, old);
     const backup = prepareAuthFile(file, new Date("2026-12-15T10:00:00Z"));
     assert.match(backup, /auth\.json\.backup-0-2026-12-15T10-00-00-000Z$/);
@@ -237,7 +237,7 @@ test("the reset command refuses newer data, with or without a running dashboard,
   const run = () => spawnSync(process.execPath, [reset, "--yes"], { env: { ...process.env, REMOTE_AUTH_FILE: file }, encoding: "utf8" });
   const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" });
   try {
-    const newer = JSON.stringify({ schema: AUTH_SCHEMA + 1, owner: { id: "o", name: "Owner", email: "" } });
+    const newer = JSON.stringify({ schema: AUTH_SCHEMA + 1, owner: { id: "o", name: "Owner", username: "" } });
     writeFileSync(file, newer);
     let result = run();
     assert.equal(result.status, 1, result.stderr);
@@ -252,7 +252,7 @@ test("the reset command refuses newer data, with or without a running dashboard,
     assert.equal(readFileSync(file, "utf8"), newer);
 
     // A current file beside a running dashboard: the reset goes ahead, as documented.
-    writeFileSync(file, JSON.stringify({ schema: AUTH_SCHEMA, owner: { id: "o", name: "Owner", email: "" }, revision: "r" }));
+    writeFileSync(file, JSON.stringify({ schema: AUTH_SCHEMA, owner: { id: "o", name: "Owner", username: "" }, revision: "r" }));
     result = run();
     assert.equal(result.status, 0, result.stderr);
     assert.equal(JSON.parse(readFileSync(file, "utf8")).owner, null);
@@ -263,7 +263,7 @@ test("the reset command refuses newer data, with or without a running dashboard,
   }
 });
 
-test("schema 1 is backed up before enabling schema 2 invitations", () => {
+test("schema 1 is backed up before the migration to the current schema", () => {
   const dir = folder();
   try {
     const file = join(dir, "auth.json");
@@ -271,7 +271,9 @@ test("schema 1 is backed up before enabling schema 2 invitations", () => {
     writeFileSync(file, before);
     const backup = prepareAuthFile(file);
     assert.equal(readFileSync(backup, "utf8"), before);
-    assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), { schema: 2, grants: [{ id: "existing" }] });
+    const after = JSON.parse(readFileSync(file, "utf8"));
+    assert.equal(after.schema, AUTH_SCHEMA);
+    assert.deepEqual(after.grants.map((g: { id: string }) => g.id), ["existing"]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

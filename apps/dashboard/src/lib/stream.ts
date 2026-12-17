@@ -2,14 +2,19 @@ import { deviceById, getState, sessionSettingsFor, setState } from "./store";
 import type { Access, SessionSettings, StreamPermissions, StreamStats } from "./types";
 import { accessAtMost, isAccess } from "./access";
 import { bindingFor, bindingsOf, comboLines, type Binding } from "./shortcuts";
-import { transferFrame, transferMessage } from "./transfer";
+import { transferMessage } from "./transfer";
 import { StreamMeter, type TelemetrySample } from "./stream-telemetry";
 import { Adapter, autoBitrateKbps, type AdaptOverrides, type Pressure } from "./stream-adapt";
-import { readEngineStats, streamBitratePreset, STREAM_RESTART_CLOSE, type EngineStats } from "@remote/engine-client";
+import { HELD_REASON, tuneLine } from "./stream-focus";
+import { isOwnerAccount } from "./owner";
+import { COLOR_PROFILES, readEngineStats, streamBitratePreset, STREAM_RESTART_CLOSE, type ColorProfile, type DecoderReport, type EngineStats } from "@remote/engine-client";
 import { RelativeMotion } from "./relative-motion";
 import { nativeTouchOn, NativeTouches, onPicture } from "./native-touch";
 
-export type ViewerPhase = "Connecting" | "Approval" | "Connected" | "Adapting" | "Reconnecting" | "Disconnected";
+export type ViewerPhase = "Connecting" | "Approval" | "Connected" | "Adapting" | "Reconnecting" | "Paused" | "Disconnected";
+
+/** Whether this tab is in front: visible, and the window has focus. A tab that isn't is throttled by the server. */
+export const tabInFront = () => document.visibilityState === "visible" && document.hasFocus();
 
 /** What the browser can say about its network, when it can. Chromium only. */
 export interface NetworkHint {
@@ -20,6 +25,8 @@ export interface NetworkHint {
 
 export interface ViewerStats extends StreamStats {
   phase: ViewerPhase;
+  colorFormat?: "hdr" | "444" | "sdr";
+  sessionId?: string;
   displayId?: number;
   /** This session's mode, as the server granted it. */
   access?: Access;
@@ -39,6 +46,10 @@ export interface ViewerStats extends StreamStats {
   network?: NetworkHint;
   /** `videoKey` of the settings this stream started with. */
   applied?: string;
+  /** The host changes bitrate, frame rate and size on this running stream, so adapting does not reconnect. */
+  liveTune?: boolean;
+  /** The server lowered this stream because the tab has been in the background. */
+  throttled?: boolean;
   adapt?: {
     enabled: boolean;
     /** The ceiling adaptation works under, in kbps. */
@@ -81,8 +92,12 @@ interface Player {
   permissions: StreamPermissions;
   /** Whether the computer takes native touch (the server's intro). Until it says so, fingers use mouse emulation. */
   nativeTouch: boolean;
+  /** The host takes `tune` lines (the intro says so): quality changes need no reconnect. */
+  liveTune: boolean;
   /** Set by mountStream: called when a running stream drops for a reason worth reconnecting after. */
   onDrop?: () => void;
+  /** Set by mountStream: called when the server ended the stream because this tab stayed in the background. */
+  onAway?: () => void;
   /** Set by mountStream: called when the stream should restart with new settings. */
   onRestart?: (reason: "adapt" | "settings") => void;
 }
@@ -90,19 +105,20 @@ interface Player {
 // Server close codes (apps/dashboard/server/devices.ts). Host offline, network drops and a lowered
 // maximum (4005, after which the server picks the mode again) are retried.
 const retryable = (code: number) => code === 4012 || code === 1006 || code === 1001 || code === 4005;
-function closeReason(code: number, pending = false) {
+function closeReason(code: number, pending = false, reason = "") {
   switch (code) {
     case 4001: return pending ? "The owner did not answer in time." : "The session ended or access is no longer available.";
     case 4003: return pending ? "The owner declined this session." : "You don't have access to this device.";
     case 4005: return "Your access changed. Reconnecting with what you may use now.";
-    case 4009: return "Someone else is streaming this device.";
+    case 4009: return reason === HELD_REASON ? "This device is held for someone who stepped away from it." : "Someone else is streaming this device.";
+    case 4013: return "Paused while this tab was in the background.";
     case 4012: return "The device is offline.";
     case 1006: case 1001: return "The connection to the dashboard was lost.";
     default: return "The session ended or access is no longer available.";
   }
 }
 const codecNames: Record<string, string> = { h264: "H.264", hevc: "HEVC", av1: "AV1" };
-const codecStrings: Record<string, string> = { h264: "avc1.640033", hevc: "hev1.1.6.L153.B0", av1: "av01.0.12M.08" };
+const codecStrings: Record<string, string> = { h264: "avc1.640033", hevc: "hev1.1.6.L153.B0", av1: "av01.0.12M.08", ...COLOR_PROFILES };
 /**
  * Codecs whose decoder failed in this browser: reported as not decodable for 30 days, so an automatic codec moves on
  * instead of failing first at every connection, as upstream does (util/CodecAuto.js). Kept per browser version.
@@ -122,7 +138,7 @@ function noteFailedCodec(codec: string) {
     localStorage.setItem(FAILED_KEY, JSON.stringify({ [navigator.userAgent]: { ...failedCodecs(), [codec]: Date.now() } }));
   } catch { /* Not kept: the next connection finds out again. */ }
 }
-const decoderReports = new Map<string, Promise<Record<string, "hardware" | "software">>>();
+const decoderReports = new Map<string, Promise<DecoderReport>>();
 
 /**
  * What this browser decodes, for the server's automatic codec (packages/engine-client chooseCodec). "hardware" when
@@ -131,6 +147,7 @@ const decoderReports = new Map<string, Promise<Record<string, "hardware" | "soft
  * Codecs it cannot decode, or that failed here, are left out. Asked once per size, and never for longer than a second.
  */
 export function decoderReport(width: number, height: number, fps: number, kbps: number) {
+  if (!globalThis.VideoDecoder) return Promise.resolve<DecoderReport>({});
   const key = [width, height, fps, kbps].join(" ");
   let report = decoderReports.get(key);
   if (!report) {
@@ -140,17 +157,18 @@ export function decoderReport(width: number, height: number, fps: number, kbps: 
         !!(await VideoDecoder.isConfigSupported({ ...config, hardwareAcceleration }).catch(() => undefined))?.supported;
       if (!(await supported("no-preference"))) return;
       if (!(await supported("prefer-hardware"))) return "software" as const;
+      if (Object.hasOwn(COLOR_PROFILES, name)) return "hardware" as const;
       const info = await navigator.mediaCapabilities?.decodingInfo({ type: "file", video: {
         contentType: `video/mp4; codecs="${codecStrings[name]}"`, width, height, framerate: fps, bitrate: kbps * 1000,
       } }).catch(() => undefined);
       return !info || (info.smooth && info.powerEfficient) ? "hardware" as const : "software" as const;
     };
     report = Promise.all(Object.keys(codecStrings).map(async name => [name, await probe(name)] as const))
-      .then(entries => Object.fromEntries(entries.filter(([, v]) => v)) as Record<string, "hardware" | "software">, () => ({}));
+      .then(entries => Object.fromEntries(entries.filter(([, v]) => v)) as DecoderReport, () => ({}));
     decoderReports.set(key, report);
   }
   // A browser that takes longer reports nothing this time, and the server streams H.264.
-  return Promise.race([report, new Promise<Record<string, "hardware" | "software">>(r => setTimeout(() => r({}), 1000))])
+  return Promise.race([report, new Promise<DecoderReport>(r => setTimeout(() => r({}), 1000))])
     .then(r => { const failed = failedCodecs(); return Object.fromEntries(Object.entries(r).filter(([name]) => !(name in failed))); });
 }
 
@@ -193,6 +211,11 @@ export function selectDisplay(id: string, display: string) {
   p.send("display " + display);
 }
 
+export function editDisplays(id: string, change: unknown) {
+  const p = players.get(id);
+  if (p?.permissions.displays) p.send("virtual edit " + JSON.stringify(change));
+}
+
 /** Turns the host's virtual display on at a mode it offers, or off. The dashboard and the host check it again. */
 export function setVirtualDisplay(id: string, mode: string | null) {
   const p = players.get(id);
@@ -213,7 +236,7 @@ export function restartStream(id: string) {
 
 export function sendKeys(id: string, combo: string) {
   const p = players.get(id);
-  if (!p || p.access !== "full" || !p.permissions.input || !p.permissions.elevated) throw new Error("Full Access is required.");
+  if (!p || p.access === "view" || !p.permissions.input || !p.permissions.elevated) throw new Error("Control with elevated keys is required.");
   if (combo === "Ctrl+Alt+Del") return p.send("attention");
   const lines = comboLines(combo);
   if (!lines) throw new Error("Unknown shortcut.");
@@ -250,7 +273,7 @@ function input(id: string, player: Player) {
     if (!allowed() || e.keyCode < 8 || e.keyCode > 254 || e.repeat || e.isComposing) return;
     e.preventDefault();
     let hit: Binding | undefined;
-    if (e.type === "keydown" && player.access === "full" && player.permissions.elevated &&
+    if (e.type === "keydown" && player.access !== "view" && player.permissions.elevated &&
         (hit = bindingFor(bindingsOf(prefs()), e, held.size))) {
       shortcuts.add(e.code);
       sendKeys(id, hit.action);
@@ -369,7 +392,19 @@ function handshakePrefs(prefs: SessionSettings, overrides: AdaptOverrides) {
  * `onPhase` hears "approval" while the owner has to approve and "connecting" otherwise.
  */
 export async function connectStream(id: string, requestedAccess: Access = "view", signal?: AbortSignal,
-  onPhase?: (phase: "approval" | "connecting") => void, onGranted?: (access: Access) => void): Promise<void> {
+  onPhase?: (phase: "approval" | "connecting") => void, onGranted?: (access: Access) => void, replaceSession?: string): Promise<void> {
+  let granted = requestedAccess;
+  const onAccess = (access: Access) => { granted = access; onGranted?.(access); };
+  try {
+    await openStream(id, requestedAccess, signal, onPhase, onAccess, replaceSession);
+  } catch (error) {
+    if (!(error instanceof Error && "colorFallback" in error && error.colorFallback) || signal?.aborted) throw error;
+    await openStream(id, granted, signal, onPhase, onAccess, replaceSession);
+  }
+}
+
+async function openStream(id: string, requestedAccess: Access, signal?: AbortSignal,
+  onPhase?: (phase: "approval" | "connecting") => void, onGranted?: (access: Access) => void, replaceSession?: string): Promise<void> {
   const connectionStartedAt = performance.now();
   closeStream(id);
   if (!window.VideoDecoder) return Promise.reject(new Error("This browser needs WebCodecs to display the remote screen."));
@@ -379,9 +414,10 @@ export async function connectStream(id: string, requestedAccess: Access = "view"
   const savedAdapter = adapters.get(id);
   const adaptation = savedAdapter?.settingsKey === settingsKey ? savedAdapter : undefined;
   const device = deviceById(id);
-  // Asked while the renderer loads.
+  // A host that changes a running stream is adapted without reconnecting; any other is asked at the handshake.
+  const liveHost = device?.health?.liveTune === true;
   const screenWidth = Math.round(innerWidth * devicePixelRatio), screenHeight = Math.round(innerHeight * devicePixelRatio);
-  const decoding = decoderReport(screenWidth, screenHeight, prefs.stream_fps || 60,
+  const decoders = await decoderReport(screenWidth, screenHeight, prefs.stream_fps || 60,
     prefs.stream_bitrate_auto ? autoBitrateKbps(screenWidth, screenHeight, prefs.stream_bitrate_preset) : prefs.stream_bitrate);
   const algorithm = () => {
     const settings = sessionSettingsFor(id);
@@ -395,7 +431,7 @@ export async function connectStream(id: string, requestedAccess: Access = "view"
       const { WebGlRenderer } = await import("../../../../engine/backend/headless/stream/renderers/WebGlRenderer.js");
       renderer = await WebGlRenderer.create(canvas, {
         algo: algorithm(), desynchronized: prefs.tearing_enabled,
-        videoCodec: device?.settings.video_codec ?? "h264", yuv444: !!device?.settings.chroma_444_enabled,
+        videoCodec: device?.settings.video_codec ?? "h264", yuv444: false,
       });
     } catch {
       // The browser can reject GPU contexts, including on battery-saving devices.
@@ -403,8 +439,6 @@ export async function connectStream(id: string, requestedAccess: Access = "view"
     }
   }
   const gpu = renderer;
-  if (signal?.aborted) { gpu?.dispose(); throw new Error("Connection cancelled."); }
-  const decoders = await decoding;
   if (signal?.aborted) { gpu?.dispose(); throw new Error("Connection cancelled."); }
   const openedAt = performance.now();
   return new Promise((resolve, reject) => {
@@ -417,6 +451,9 @@ export async function connectStream(id: string, requestedAccess: Access = "view"
     let interval: ReturnType<typeof setInterval> | undefined;
     let displayId = device?.settings.displayId;
     let codec = "";
+    let profile: ColorProfile | undefined;
+    let colorFormat: ViewerStats["colorFormat"] = "sdr";
+    let awaitingKeyframe = true, decoderConfigured = false;
     let decodedWidth = 0, decodedHeight = 0, startupMs: number | undefined, hardwareDecode: boolean | undefined;
     let telemetry: TelemetrySample | undefined;
     let meter = new StreamMeter(openedAt);
@@ -431,17 +468,29 @@ export async function connectStream(id: string, requestedAccess: Access = "view"
     let audio: AudioDecoder | undefined, output: AudioContext | undefined, gain: GainNode | undefined, nextAudio = 0;
     let timeout = setTimeout(() => finish("No video received from the host.", true), 20000);
     let engineStats: { stats: EngineStats; at: number } | undefined;
+    // The server lowers and then pauses a tab that stays away, by the time it was last in front, so it is told when
+    // the tab goes and comes back. Only changes are sent: a new stream starts as in front.
+    let throttled = false, reportedFront = true;
+    function syncFocus() {
+      const front = tabInFront();
+      if (front === reportedFront || !codec || closed) return;
+      reportedFront = front;
+      player.send(front ? "focus 1" : "focus 0");
+    }
+    document.addEventListener("visibilitychange", syncFocus);
+    window.addEventListener("focus", syncFocus);
+    window.addEventListener("blur", syncFocus);
 
     function stats(): ViewerStats {
       const s = sessionSettingsFor(id);
       const t = telemetry;
       return {
-        phase: "Connected", connection: "WebSocket", codec: codecNames[codec] ?? codec, decoder: "WebCodecs",
+        phase: "Connected", connection: "WebSocket", codec: codecNames[codec] ?? codec, decoder: "WebCodecs", colorFormat,
         resolution: decodedWidth ? `${decodedWidth} x ${decodedHeight}` : undefined,
         fps: t?.shownFps, bitrate: t ? (t.receivedKbps / 1000).toFixed(2) + " Mbps" : undefined,
         droppedFrames: t ? String(t.droppedTotal) : undefined, latencyMs: t?.rttMs,
-        displayId, access: player.access, permissions: player.permissions, audioAvailable: !!audio && player.permissions.audio,
-        telemetry: t, startupMs, hardwareDecode, network: networkHint(), applied: settingsKey,
+        displayId, sessionId, access: player.access, permissions: player.permissions, audioAvailable: !!audio && player.permissions.audio,
+        telemetry: t, startupMs, hardwareDecode, network: networkHint(), applied: settingsKey, liveTune: player.liveTune, throttled,
         // A report older than a few polls is stale: the overlay closed, the host stopped answering or the display changed.
         engine: engineStats && performance.now() - engineStats.at < 5000 ? engineStats.stats : undefined,
         adapt: adapter && {
@@ -457,7 +506,7 @@ export async function connectStream(id: string, requestedAccess: Access = "view"
       const now = performance.now();
       if (meter.ping(now)) player.send("ping");
       // Host engine statistics while the overlay is open, for the owner: the server answers no one else.
-      if (sessionSettingsFor(id).show_performance_stats && getState().me?.role === "Admin") player.send("stats");
+      if (sessionSettingsFor(id).show_performance_stats && isOwnerAccount(getState().me)) player.send("stats");
       telemetry = meter.sample(now);
       if (gpu && algorithm() !== algo) gpu.setAlgo(algo = algorithm());
       const entry = adapters.get(id);
@@ -477,18 +526,27 @@ export async function connectStream(id: string, requestedAccess: Access = "view"
       report();
       if (!adapter || !player.onRestart) return;
       const saved = sessionSettingsFor(id);
-      if (document.hidden || !saved.stream_adaptive || videoKey(saved) !== settingsKey) {
+      if (document.hidden || throttled || !saved.stream_adaptive || videoKey(saved) !== settingsKey) {
         adapter.connected(now);
+        // Adaptation switched off while the stream is lowered: a host that can, goes back to full quality at once.
+        if (player.liveTune && !saved.stream_adaptive && adapter.adapted && videoKey(saved) === settingsKey) {
+          adapter.reset();
+          player.send(tuneLine(adapter.tune()));
+        }
       } else if (adapter.next(telemetry, now)) {
-        player.onRestart("adapt");
+        if (player.liveTune) player.send(tuneLine(adapter.tune()));
+        else player.onRestart("adapt");
       }
     }
-    function finish(reason?: string, retry = false, code?: number) {
+    function finish(reason?: string, retry = false, code?: number, colorFallback = false) {
       if (closed) return;
       closed = true;
       clearInterval(interval);
       releaseInput?.();
       resize.disconnect();
+      document.removeEventListener("visibilitychange", syncFocus);
+      window.removeEventListener("focus", syncFocus);
+      window.removeEventListener("blur", syncFocus);
       if (started && !keep) publish(id, { phase: "Disconnected", endedReason: retry ? undefined : reason, message: retry ? undefined : reason });
       clearTimeout(timeout);
       signal?.removeEventListener("abort", cancel);
@@ -502,11 +560,11 @@ export async function connectStream(id: string, requestedAccess: Access = "view"
       if (!keep) gpu?.dispose();
       if (players.get(id) === player) players.delete(id);
       if (!keep) canvas.remove();
-      if (!started) reject(Object.assign(new Error(reason ?? "Connection cancelled."), { retry, code }));
+      if (!started) reject(Object.assign(new Error(reason ?? "Connection cancelled."), { retry, code, colorFallback }));
     }
     const cancel = () => finish();
     const player: Player = {
-      canvas, settingsKey, access: requestedAccess, permissions: impliedPermissions("view"), nativeTouch: false,
+      canvas, settingsKey, access: requestedAccess, permissions: impliedPermissions("view"), nativeTouch: false, liveTune: false,
       close(keepPicture) {
         keep = !!keepPicture;
         finish();
@@ -595,22 +653,24 @@ export async function connectStream(id: string, requestedAccess: Access = "view"
       });
     }
 
-    const decoder = new VideoDecoder({
-      error: () => {
-        // With an automatic codec, the server picks again without this one: H.264 at the latest. A codec that fails
-        // twice was chosen for this device, so the owner has to change it.
-        const again = codec in failedCodecs();
-        noteFailedCodec(codec);
-        if (codec !== "h264" && !again) {
-          if (started && player.onDrop) {
-            const drop = player.onDrop;
-            finish();
-            return drop();
-          }
-          return finish(`This browser could not decode the ${codecNames[codec] ?? "video"} stream.`, true);
+    function decoderError() {
+      const failed = profile ?? codec;
+      const again = failed in failedCodecs();
+      noteFailedCodec(failed);
+      const reason = "This browser could not decode the " + (codecNames[codec] ?? "video") + " stream.";
+      if (failed !== "h264" && !again) {
+        if (started && player.onDrop) {
+          const drop = player.onDrop;
+          finish();
+          return drop();
         }
-        finish(`This browser could not decode the ${codecNames[codec] ?? "video"} stream.${codec !== "h264" ? " Ask the owner to choose H.264 for this device." : ""}`);
-      },
+        return finish(reason, true, undefined, !!profile);
+      }
+      finish(reason);
+    }
+
+    const decoder = new VideoDecoder({
+      error: decoderError,
       output(frame) {
         if (closed) { frame.close(); return; }
         const now = performance.now();
@@ -625,6 +685,28 @@ export async function connectStream(id: string, requestedAccess: Access = "view"
         present(frame);
       },
     });
+
+    function configureDecoder(next: "sdr" | "hdr" | "444") {
+      const requested = next === "444" && codec === "hevc" ? "hevc444"
+        : next === "hdr" && codec === "hevc" ? "hevcHdr"
+        : next === "hdr" && codec === "av1" ? "av1Hdr" : undefined;
+      if (next !== "sdr" && !requested) return finish("The host sent an invalid color format.");
+      profile = requested;
+      if ((colorFormat === "444") !== (next === "444"))
+        gpu?.setMwsrOverrides?.(next === "444" ? { CHROMA444: 1 } : null);
+      colorFormat = next;
+      awaitingKeyframe = true;
+      waiting?.close();
+      waiting = undefined;
+      const config: VideoDecoderConfig = { codec: codecStrings[profile ?? codec], optimizeForLatency: !prefs.power_save };
+      try {
+        if (decoderConfigured) decoder.reset();
+        decoder.configure(config);
+        decoderConfigured = true;
+      } catch { decoderError(); return; }
+      void VideoDecoder.isConfigSupported({ ...config, hardwareAcceleration: "prefer-hardware" })
+        .then(r => { if (profile === requested) { hardwareDecode = !!r.supported; report(); } }, () => {});
+    }
 
     function startAudio() {
       if (audio || !window.AudioDecoder || !player.permissions.audio) return;
@@ -653,6 +735,7 @@ export async function connectStream(id: string, requestedAccess: Access = "view"
       player.apply();
     }
 
+    let sessionId: string | undefined;
     function setPermissions(next: StreamPermissions) {
       const had = player.permissions;
       player.permissions = next;
@@ -665,20 +748,28 @@ export async function connectStream(id: string, requestedAccess: Access = "view"
     players.set(id, player);
     signal?.addEventListener("abort", cancel, { once: true });
     // The mode asked for travels with the settings; the server lowers it to what this person may use.
-    const held = prefs.stream_adaptive ? adaptation?.controller.overrides() : undefined;
+    const held = prefs.stream_adaptive && !liveHost ? adaptation?.controller.overrides() : undefined;
     socket.onopen = () => socket.send(JSON.stringify({
       ...handshakePrefs(prefs, held ?? {}),
-      screenWidth, screenHeight, touch: navigator.maxTouchPoints > 0, access: requestedAccess, decoders,
+      screenWidth, screenHeight, touch: navigator.maxTouchPoints > 0, access: requestedAccess, decoders, replaceSession,
     }));
     socket.onclose = event => {
-      const retry = retryable(event.code);
+      // The tab stayed away: the stream ends and the server holds the session for this person.
+      if (event.code === 4013 && started && player.onAway && !closed) {
+        const away = player.onAway;
+        finish();
+        away();
+        return;
+      }
+      const retry = retryable(event.code) || event.code === 4013;
       if (retry && started && player.onDrop && !closed) {
         const drop = player.onDrop;
         finish();
         drop();
         return;
       }
-      finish(event.reason === "Settings are open on this computer" ? event.reason : closeReason(event.code, pending), retry, event.code);
+      finish(event.reason === "Settings are open on this computer" ? event.reason
+        : replaceSession && event.code === 4009 && event.reason !== HELD_REASON ? "Someone else is connected now. Connect again to confirm replacing them." : closeReason(event.code, pending, event.reason), retry, event.code);
     };
     // An error is always followed by close, which carries the reason.
     socket.onerror = () => {};
@@ -708,7 +799,14 @@ export async function connectStream(id: string, requestedAccess: Access = "view"
         }
         if (Number.isInteger(intro.displayId)) displayId = intro.displayId;
         if (codec) {
+          if ((intro.colorFormat === "sdr" || intro.colorFormat === "hdr" || intro.colorFormat === "444")
+              && intro.colorFormat !== colorFormat) configureDecoder(intro.colorFormat);
+          if (typeof intro.throttled === "boolean") throttled = intro.throttled;
           if ("permissions" in intro) {
+            if (isAccess(intro.access)) {
+              player.access = intro.access;
+              onGranted?.(intro.access);
+            }
             const next = readPermissions(intro.permissions, player.access);
             if (!next) return finish("Invalid stream response.");
             setPermissions(next);
@@ -726,31 +824,46 @@ export async function connectStream(id: string, requestedAccess: Access = "view"
           timeout = setTimeout(() => finish("No video received from the host.", true), 20000);
         }
         player.access = intro.access;
+        if (typeof intro.sessionId === "string") sessionId = intro.sessionId;
         player.nativeTouch = intro.nativeTouch === true;
+        player.liveTune = intro.liveTune === true;
         onGranted?.(intro.access);
         codec = intro.codec;
-        const config: VideoDecoderConfig = { codec: codecStrings[codec], optimizeForLatency: !prefs.power_save };
-        decoder.configure(config);
-        void VideoDecoder.isConfigSupported({ ...config, hardwareAcceleration: "prefer-hardware" })
-          .then(r => { hardwareDecode = !!r.supported; report(); }, () => {});
         setPermissions(permissions);
+        // A stream that reconnects in the middle of an adapted one starts at full quality: ask for the lowered one again.
+        const kept = adapters.get(id);
+        if (player.liveTune && prefs.stream_adaptive && kept?.settingsKey === settingsKey && kept.controller.adapted) player.send(tuneLine(kept.controller.tune()));
+        syncFocus();
         return;
       }
       const bytes = new Uint8Array(event.data);
-      if (bytes[0] === 0x11) return transferFrame(id, socket, bytes); // FRAME_DOWN, a file from the computer
+      // File bytes (FRAME_DOWN) don't belong in a stream: files go through the Files tab. Offers are declined.
+      if (bytes[0] === 0x11) return;
       const timestamp = Math.round(performance.now() * 1000);
       const data = bytes.subarray(1);
       if (bytes[0] === 3) {
         if (audio && player.permissions.audio) audio.decode(new EncodedAudioChunk({ type: "key", timestamp, data }));
-      } else if (codec) {
-        decoder.decode(new EncodedVideoChunk({ type: bytes[0] === 1 ? "key" : "delta", timestamp, data }));
-        meter.arrived(data.byteLength, timestamp / 1000, decoder.decodeQueueSize);
+      } else if (codec && (bytes[0] === 1 || bytes[0] === 2) && (!awaitingKeyframe || bytes[0] === 1)) {
+        if (!decoderConfigured) configureDecoder("sdr");
+        if (closed) return;
+        awaitingKeyframe = false;
+        try {
+          decoder.decode(new EncodedVideoChunk({ type: bytes[0] === 1 ? "key" : "delta", timestamp, data }));
+          meter.arrived(data.byteLength, timestamp / 1000, decoder.decodeQueueSize);
+        } catch { decoderError(); }
       }
     };
   });
 }
 
-const MAX_RETRIES = 8; // about a minute with backoff
+const MAX_RETRIES = 8; // 1, 2, 4, 8 then 15 seconds apart: about a minute and a quarter, before the Reconnect button
+/** The pause button for a stream whose tab stayed away: set while mounted, called by the status overlay. */
+const resumers = new Map<string, () => void>();
+
+/** Resume a stream the server paused because its tab was in the background. */
+export function resumeStream(id: string) {
+  resumers.get(id)?.();
+}
 
 /**
  * Show the stream of `id` in `el`, reconnecting after drops and when adaptation or the person changes
@@ -762,6 +875,10 @@ export function mountStream(id: string, el: HTMLElement, requestedAccess: Access
   let alive = true, timer: ReturnType<typeof setTimeout> | undefined;
   let requested = requestedAccess;
   let restarting: "adapt" | "settings" | undefined;
+  // The server ended the stream because this tab stayed away. Nothing reconnects until the person is back.
+  let paused = false;
+  // The retry waiting for its turn, so coming back online starts it at once instead of at the end of the backoff.
+  let retryNow: (() => void) | undefined;
   let previousDisplay: number | undefined;
   // The previous stream's picture, kept on screen while a restart connects.
   let leftover: (() => void) | void;
@@ -781,11 +898,20 @@ export function mountStream(id: string, el: HTMLElement, requestedAccess: Access
     // Never ask for more than the server granted last time.
     if (accessAtMost(player.access, requested)) requested = player.access;
     player.onDrop = () => {
+      requested = player.access;
       const adapter = adapters.get(id);
       if (adapter) adapter.rttBase = undefined;
       schedule(1);
     };
+    player.onAway = () => {
+      requested = player.access;
+      paused = true;
+      clear();
+      publish(id, { phase: "Paused", message: "Paused while this tab was in the background. It resumes when you come back." });
+      if (tabInFront()) resume();
+    };
     player.onRestart = reason => {
+      requested = player.access;
       if (!alive || restarting) return;
       restarting = reason;
       const current = getState().streamStats[id] as ViewerStats | undefined;
@@ -810,11 +936,27 @@ export function mountStream(id: string, el: HTMLElement, requestedAccess: Access
   const schedule = (attempt: number) => {
     if (!alive) return;
     clear();
-    publish(id, { phase: "Reconnecting", message: "Connection lost. Reconnecting (" + attempt + " of " + MAX_RETRIES + ")" });
+    publish(id, { phase: "Reconnecting", message: `Connection lost. Reconnecting… (attempt ${attempt} of ${MAX_RETRIES})` });
+    retryNow = () => run(attempt);
     timer = setTimeout(() => run(attempt), Math.min(1000 * 2 ** (attempt - 1), 15000));
   };
+  // Back in front after the server paused the stream: a new stream for the same person, device and access level.
+  const resume = () => {
+    if (!alive || !paused) return;
+    paused = false;
+    publish(id, { phase: "Reconnecting", message: "Resuming…" });
+    run(0);
+  };
+  const inFront = () => { if (paused && tabInFront()) resume(); };
+  const online = () => retryNow?.();
+  document.addEventListener("visibilitychange", inFront);
+  window.addEventListener("focus", inFront);
+  window.addEventListener("online", online);
+  resumers.set(id, resume);
   const run = (attempt: number) => {
     if (!alive) return;
+    clearTimeout(timer);
+    retryNow = undefined;
     const settingsKey = videoKey(sessionSettingsFor(id));
     if (adapters.get(id)?.settingsKey !== settingsKey) fresh(settingsKey);
     connectStream(id, requested, controller.signal, phase => {
@@ -841,7 +983,9 @@ export function mountStream(id: string, el: HTMLElement, requestedAccess: Access
       if (e.retry && attempt < MAX_RETRIES) schedule(attempt + 1);
       else {
         clear();
-        publish(id, { phase: "Disconnected", endedReason: e.message, message: e.message });
+        // Out of retries: the stream ended for good and the page offers a Reconnect button.
+        const message = e.retry ? `Couldn't reconnect after ${MAX_RETRIES} tries. ${e.message}` : e.message;
+        publish(id, { phase: "Disconnected", endedReason: message, message });
       }
     });
   };
@@ -856,6 +1000,10 @@ export function mountStream(id: string, el: HTMLElement, requestedAccess: Access
   return () => {
     alive = false;
     clearTimeout(timer);
+    document.removeEventListener("visibilitychange", inFront);
+    window.removeEventListener("focus", inFront);
+    window.removeEventListener("online", online);
+    if (resumers.get(id) === resume) resumers.delete(id);
     controller.abort();
     adapters.delete(id);
     leftover?.();

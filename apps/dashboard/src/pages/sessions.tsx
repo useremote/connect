@@ -6,25 +6,24 @@ import { Banner } from "@cloudflare/kumo/components/banner";
 import { Button } from "@cloudflare/kumo/components/button";
 import { Empty } from "@cloudflare/kumo/components/empty";
 import { Table } from "@cloudflare/kumo/components/table";
-import { CellSignalHighIcon, PowerIcon, XIcon } from "@phosphor-icons/react";
-import { accessLabel } from "../lib/access";
-import type { Role } from "../lib/types";
+import { MonitorPlayIcon, PowerIcon, XIcon } from "@phosphor-icons/react";
+import { accessLabel, isAdmin } from "../lib/access";
 import { navigate, useLocation } from "../lib/router";
 import { actions, openDialog, setState, useStore } from "../lib/store";
+import { useClock } from "../lib/clock";
 import { deviceIcon } from "../lib/icons";
 import { Avatar, Card, PageHeader, SearchInput, cx } from "../components/common";
 import { AppShell } from "../components/shell";
-
-export function RoleBadge({ role }: { role: Role }) {
-  const variant = role === "Admin" ? "info" : role === "Temporary User" ? "warning" : "secondary";
-  return <Badge variant={variant}>{role}</Badge>;
-}
+import { RoleBadge } from "../components/role-badge";
 
 export function SessionsPage() {
+  const { dateTime } = useClock();
   const sessions = useStore((s) => s.sessions);
   const devices = useStore((s) => s.devices);
   const me = useStore((s) => s.me);
-  const owner = me?.role === "Admin";
+  /** The Owner and Admins approve and deny requests; whether a session can be ended is the server's answer for each row. */
+  const admin = isAdmin(me);
+  const terminals = useStore((s) => s.devices.some((d) => d.terminal));
   const banner = useStore((s) => s.endedBanner);
   const { query } = useLocation();
   const [search, setSearch] = useState("");
@@ -51,7 +50,7 @@ export function SessionsPage() {
 
   const rows = sessions
     .map((s) => ({ s, d: devices.find((d) => d.id === s.deviceId) }))
-    .filter(({ s, d }) => !search || [s.user, s.email ?? "", s.client, s.ip, d?.name ?? ""].some((v) => v.toLowerCase().includes(search.toLowerCase())));
+    .filter(({ s, d }) => !search || [s.user, s.username ?? "", s.client, s.ip, d?.name ?? ""].some((v) => v.toLowerCase().includes(search.toLowerCase())));
   const pending = sessions.filter(s => s.pending).length;
   const active = sessions.length - pending;
 
@@ -85,7 +84,7 @@ export function SessionsPage() {
         {rows.length === 0 ? (
           <Empty
             size="sm"
-            icon={<CellSignalHighIcon size={32} className="text-kumo-inactive" />}
+            icon={<MonitorPlayIcon size={32} className="text-kumo-inactive" />}
             title={sessions.length ? "No sessions match" : "Nobody is connected"}
             className="py-12"
           />
@@ -117,8 +116,7 @@ export function SessionsPage() {
                             <span className="text-base text-kumo-default">{d?.name}</span>
                             {d?.os && <span className="hidden text-base text-kumo-subtle sm:inline">{d.os}</span>}
                             <span className="text-base text-kumo-subtle sm:hidden">{s.user}</span>
-                            {s.email && s.email !== s.user && <span className="wrap-anywhere text-sm text-kumo-subtle sm:hidden">{s.email}</span>}
-                            {s.emailVerified === false && <span className="text-sm sm:hidden">Email not verified</span>}
+                            {s.username && s.username !== s.user && <span className="wrap-anywhere text-sm text-kumo-subtle sm:hidden">{s.username}</span>}
                             <span className="text-base text-kumo-subtle xl:hidden">{accessLabel[s.access]}</span>
                             {s.pending && <div><Badge variant="warning">Awaiting approval</Badge></div>}
                           </div>
@@ -129,8 +127,7 @@ export function SessionsPage() {
                           <Avatar initials={s.initials} />
                           <div className="grid justify-items-start gap-0.5">
                             <span className="text-base text-kumo-default">{s.user}</span>
-                            {s.email && s.email !== s.user && <span className="wrap-anywhere text-sm text-kumo-subtle">{s.email}</span>}
-                            {s.emailVerified === false && <Badge variant="warning">Email not verified</Badge>}
+                            {s.username && s.username !== s.user && <span className="wrap-anywhere text-sm text-kumo-subtle">{s.username}</span>}
                             <RoleBadge role={s.role} />
                           </div>
                         </div>
@@ -144,7 +141,7 @@ export function SessionsPage() {
                       <Table.Cell className="hidden lg:table-cell">
                         <div className="grid">
                           <span className="text-base text-kumo-default">{s.minutes} min</span>
-                          <span className="text-base text-kumo-subtle">Since {new Date(s.since).toLocaleString()}</span>
+                          <span className="text-base text-kumo-subtle">Since {dateTime(s.since)}</span>
                         </div>
                       </Table.Cell>
                       <Table.Cell className="hidden xl:table-cell">
@@ -152,12 +149,12 @@ export function SessionsPage() {
                       </Table.Cell>
                       <Table.Cell>
                         <div className="flex flex-col items-end justify-end gap-2 2xl:flex-row">
-                          {s.pending ? owner && (
+                          {s.pending ? admin && s.canDisconnect !== false && (
                             <>
                               <Button variant="primary" disabled={approving !== null} loading={approving === s.id} onClick={() => void approve(s.id)}>Approve</Button>
                               <Button variant="secondary-destructive" disabled={approving === s.id} onClick={() => openDialog("disconnect", { sessionId: s.id })}>Deny</Button>
                             </>
-                          ) : (owner || (me && s.userId === me.id)) && (
+                          ) : (s.canDisconnect ?? (admin || (me && s.userId === me.id))) && (
                             <Button variant="destructive" icon={<PowerIcon />} onClick={() => openDialog("disconnect", { sessionId: s.id })}>
                               Disconnect
                             </Button>
@@ -172,7 +169,7 @@ export function SessionsPage() {
           </div>
         )}
       </Card>
-      {owner && <OpenTerminals />}
+      {(admin || terminals) && <OpenTerminals />}
       <BrowserSessions />
     </AppShell>
   );

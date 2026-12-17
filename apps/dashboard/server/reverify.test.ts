@@ -19,7 +19,7 @@ const address = server.address();
 assert.ok(address && typeof address === "object");
 const base = "http://127.0.0.1:" + address.port;
 const localFetch = globalThis.fetch;
-const email = "owner@example.test";
+const username = "owner";
 const password = "temporary test password";
 
 after(() => {
@@ -33,7 +33,7 @@ function request(path: string, cookie: string, body?: object, method = body ? "P
 function cookie(res: Response, index = 0) {
   return res.headers.getSetCookie()[index]!.split(";")[0]!;
 }
-const session = cookie(await request("/api/auth/setup/password", "", { name: "Owner", email, password }));
+const session = cookie(await request("/api/auth/setup/password", "", { name: "Owner", username, password }));
 const other = "__Host-remote_session=" + createSession(load().revision);
 const key = hashToken(session.split("=")[1]!);
 const stale = () => update(d => { for (const s of Object.values(d.sessions)) delete s.verifiedAt; });
@@ -96,68 +96,12 @@ test("a valid passkey assertion is single use and bound to its session and purpo
   assert.ok(load().sessions[key]!.verifiedAt);
 });
 
-test("SSO requires a fresh provider sign-in and a single-use return to the original Strict session", async t => {
-  stale();
-  const issuer = "https://id.example.test";
-  const next = "/devices/test/terminal";
-  update(d => { d.sso = { issuer, clientId: "remote", clientSecret: "fixture", subject: "owner" }; });
-  let claims: object;
-  t.mock.method(globalThis, "fetch", async (url: string) => url.endsWith("/token")
-    ? Response.json({ id_token: "test." + Buffer.from(JSON.stringify(claims)).toString("base64url") + ".test" })
-    : Response.json({ issuer, authorization_endpoint: issuer + "/authorize", token_endpoint: issuer + "/token" }));
-  async function callback(age: number | undefined, sub = "owner") {
-    const start = await post("sso", { next });
-    const params = new URL((await start.json() as { url: string }).url).searchParams;
-    assert.equal(params.get("prompt"), "login");
-    assert.equal(params.get("max_age"), "0");
-    const now = Math.floor(Date.now() / 1000);
-    claims = { iss: issuer, aud: "remote", exp: now + 60, nonce: params.get("nonce"), sub, auth_time: age === undefined ? undefined : now - age };
-    return request("/auth/oidc/callback?code=test&state=" + params.get("state"), cookie(start));
-  }
-  for (const age of [undefined, 60, -60])
-    assert.equal((await callback(age)).headers.get("location"), next + "?reverify=failed");
-  assert.equal((await callback(0, "other")).headers.get("location"), next + "?reverify=failed");
-  const foreign = cookie(await callback(0), 1);
-  assert.equal((await post("sso/finish", { next }, other + "; " + foreign)).status, 403);
-  const res = await callback(0);
-  assert.equal(res.headers.get("location"), next + "?reverify=sso");
-  assert.ok(Object.values(load().sessions).every(s => !s.verifiedAt));
-  const proof = session + "; " + cookie(res, 1);
-  assert.equal((await post("sso/finish", { next }, proof)).status, 204);
-  assert.equal((await post("sso/finish", { next }, proof)).status, 400);
-  assert.ok(load().sessions[key]!.verifiedAt);
-  assert.equal(Object.keys(load().sessions).length, 2);
-});
-
-test("an SSO sign-in counts as a fresh verification only when the provider authenticated during the flow", async t => {
-  const issuer = "https://id.example.test";
-  update(d => { d.sso = { issuer, clientId: "remote", clientSecret: "fixture", subject: "owner" }; });
-  let claims: object;
-  t.mock.method(globalThis, "fetch", async (url: string) => url.endsWith("/token")
-    ? Response.json({ id_token: "test." + Buffer.from(JSON.stringify(claims)).toString("base64url") + ".test" })
-    : Response.json({ issuer, authorization_endpoint: issuer + "/authorize", token_endpoint: issuer + "/token" }));
-  async function signIn(age: number | undefined) {
-    const start = await request("/api/auth/sso/start", "");
-    const params = new URL(start.headers.get("location")!).searchParams;
-    const now = Math.floor(Date.now() / 1000);
-    claims = { iss: issuer, aud: "remote", exp: now + 60, nonce: params.get("nonce"), sub: "owner", auth_time: age === undefined ? undefined : now - age };
-    const res = await request("/auth/oidc/callback?code=test&state=" + params.get("state"), cookie(start));
-    const signedIn = res.headers.getSetCookie().map(c => c.split(";")[0]!).find(c => c.startsWith("__Host-remote_session=") && c.length > 25);
-    assert.ok(signedIn, "the sign-in itself succeeds either way");
-    return load().sessions[hashToken(signedIn.split("=")[1]!)]!;
-  }
-  // No auth_time, an earlier provider session (before this flow started), or one too old: signed in, but not verified.
-  for (const age of [undefined, 60, 10 * 60]) assert.equal((await signIn(age)).verifiedAt, undefined, `auth_time ${age} isn't fresh`);
-  const fresh = await signIn(0);
-  assert.ok(fresh.verifiedAt && Date.now() - fresh.verifiedAt < 5000, "a sign-in the provider just checked is fresh");
-});
-
 test("wrong passwords share the sign-in rate limit", async t => {
   stale();
   const later = Date.now() + 16 * 60_000;
   t.mock.method(Date, "now", () => later);
   for (let i = 0; i < 10; i++) assert.equal((await post("password", { password: "wrong" })).status, 401);
   assert.equal((await post("password", { password })).status, 429);
-  assert.equal((await request("/api/auth/login/password", "", { email, password })).status, 429);
+  assert.equal((await request("/api/auth/login/password", "", { username, password })).status, 429);
   assert.equal(load().sessions[key]!.verifiedAt, undefined);
 });

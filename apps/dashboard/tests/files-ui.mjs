@@ -1,0 +1,266 @@
+// Build the dashboard first. The file manager on the device's Files tab against the real server and a loopback mock
+// host that keeps a folder in memory; no real folders are read or written. Headless Chromium (REMOTE_CHROMIUM).
+// REMOTE_EVIDENCE=<dir> saves screenshots.
+import assert from "node:assert/strict";
+import { createHash, randomBytes } from "node:crypto";
+import { once } from "node:events";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { chromium } from "playwright-core";
+import { WebSocket } from "ws";
+
+const temp = mkdtempSync(join(tmpdir(), "remote-files-ui-"));
+const port = Number(process.env.REMOTE_TEST_FILES_UI_PORT ?? 52824);
+const origin = `http://localhost:${port}`;
+process.env.REMOTE_ORIGIN = origin;
+process.env.REMOTE_AUTH_FILE = join(temp, "auth.json");
+process.env.REMOTE_DATA_DIR = temp;
+const { createApp } = await import("../server/app.ts");
+const { createSession, hashToken, load, memberSession, update } = await import("../server/store.ts");
+const id = "d".repeat(32);
+const name = "Studio PC";
+const credential = randomBytes(32).toString("base64url");
+update(d => {
+  d.owner = { id: "owner", name: "Owner", username: "owner" };
+  d.devices.push({ id, name, type: "desktop", credentialHash: hashToken(credential), settings: {} });
+  d.members = [{ id: "member", username: "member", name: "Member", createdAt: new Date().toISOString() }];
+  d.grants.push({ id: "member", deviceId: id, userId: "member", access: "full", accepted: true, expiresAt: null, inviteUntil: 0 });
+});
+const ownerToken = createSession(load().revision);
+const memberToken = memberSession("member");
+const server = createApp().listen(port, "127.0.0.1");
+const sha = data => createHash("sha256").update(data).digest("hex");
+
+/** The mock computer's Documents folder: name to contents, with one subfolder. */
+const documents = new Map([["notes.txt", Buffer.from("notes from the computer\n".repeat(4000))]]);
+const reports = new Map();
+/** Every file manager message the mock host received, in order. */
+const received = [];
+let browser, host;
+/** The upload or download in progress on the host side. */
+let job;
+
+function answer(sid, msg) {
+  host.send(JSON.stringify({ op: "files", id: sid, msg }));
+}
+
+function folderOf(path) {
+  if (path.length === 0) return documents;
+  if (path.length === 1 && path[0] === "Reports") return reports;
+}
+
+function onHost(raw, binary) {
+  if (binary) {
+    // [session 16][0x12][xid 8][data]
+    const data = raw.subarray(25);
+    if (!job?.up) return;
+    job.parts.push(data);
+    job.got += data.length;
+    answer(job.sid, { t: "ack", xid: job.xid, bytes: job.got });
+    return;
+  }
+  let m;
+  try { m = JSON.parse(raw); } catch { return; }
+  if (!m.op?.startsWith("files")) return;
+  received.push(m);
+  if (m.op === "files-open") return host.send(JSON.stringify({ op: "files-opened", id: m.id, roots: [{ id: "documents", name: "Documents" }] }));
+  if (m.op !== "files") return;
+  const sid = m.id;
+  const msg = m.msg;
+  const folder = folderOf(msg.path ?? []);
+  switch (msg.t) {
+    case "list": {
+      const entries = [...(msg.path.length === 0 ? [{ name: "Reports", dir: true, size: 0, modified: Date.UTC(2026, 0, 2) }] : []),
+        ...[...folder.entries()].map(([n, data]) => ({ name: n, dir: false, size: data.length, modified: Date.UTC(2026, 11, 1) }))];
+      return answer(sid, { t: "listing", rid: msg.rid, root: msg.root, path: msg.path, entries, truncated: false });
+    }
+    case "put":
+      if (folder.has(msg.name) && msg.conflict === "fail") return answer(sid, { t: "error", xid: msg.xid, reason: "exists" });
+      job = { sid, up: true, xid: msg.xid, name: msg.name, folder, conflict: msg.conflict, size: msg.size, got: 0, parts: [] };
+      return answer(sid, { t: "accept", xid: msg.xid });
+    case "done": {
+      const data = Buffer.concat(job.parts);
+      if (msg.sha256 && msg.sha256 !== sha(data)) return answer(sid, { t: "cancel", xid: msg.xid, reason: "checksum" });
+      let saved = job.name;
+      if (job.conflict === "rename") for (let n = 1; job.folder.has(saved); n++) saved = job.name.replace(/(\.[^.]*)?$/, ` (${n})$1`);
+      job.folder.set(saved, data);
+      job = undefined;
+      return answer(sid, { t: "complete", xid: msg.xid, name: saved });
+    }
+    case "get": {
+      const data = folder.get(msg.name);
+      job = { sid, up: false, xid: msg.xid, data };
+      return answer(sid, { t: "offer", xid: msg.xid, name: msg.name, size: data.length });
+    }
+    case "accept": {
+      // The whole file fits the window here: send every chunk, then the hash.
+      const prefix = Buffer.concat([Buffer.from(sid, "hex"), Buffer.from([0x13]), Buffer.from(msg.xid, "hex")]);
+      for (let at = 0; at < job.data.length; at += 32 * 1024) host.send(Buffer.concat([prefix, job.data.subarray(at, at + 32 * 1024)]));
+      return answer(sid, { t: "done", xid: msg.xid, sha256: sha(job.data) });
+    }
+    case "mkdir":
+      return answer(sid, { t: "ok", rid: msg.rid });
+    case "rename":
+      if (folder.has(msg.to)) return answer(sid, { t: "error", rid: msg.rid, reason: "exists" });
+      folder.set(msg.to, folder.get(msg.name));
+      folder.delete(msg.name);
+      return answer(sid, { t: "ok", rid: msg.rid });
+  }
+}
+
+async function pageFor(width, token) {
+  const context = await browser.newContext({ viewport: { width, height: 900 }, reducedMotion: "reduce", acceptDownloads: true });
+  const page = await context.newPage();
+  page.setDefaultTimeout(6500);
+  page.errors = [];
+  page.on("pageerror", e => page.errors.push(e.message));
+  await page.route(`${origin}/test-cookie`, route => route.fulfill({ body: "", headers: {
+    "Set-Cookie": `__Host-remote_session=${token}; Path=/; Secure; HttpOnly; SameSite=Strict`,
+  } }));
+  await page.goto(`${origin}/test-cookie`);
+  await page.route("**/api/update**", route => route.fulfill({ json: { current: "0.1.0", releases: [] } }));
+  return page;
+}
+
+async function capture(page, label) {
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, "no sideways scrolling");
+  if (process.env.REMOTE_EVIDENCE) await page.screenshot({ path: join(process.env.REMOTE_EVIDENCE, label + ".png"), animations: "disabled" });
+}
+
+async function owner() {
+  const page = await pageFor(1280, ownerToken);
+  await page.goto(`${origin}/devices/${id}`);
+  await page.getByRole("tab", { name: "Files" }).click();
+  await page.waitForURL(`${origin}/devices/${id}/files`);
+  const list = page.getByLabel(`Contents of ${name}`);
+  await list.getByRole("button", { name: "Documents", exact: true }).click();
+  const documentsList = page.getByLabel("Contents of Documents");
+  await documentsList.getByText("notes.txt").waitFor();
+  await documentsList.getByRole("button", { name: "Reports", exact: true }).waitFor();
+  await capture(page, "files-documents");
+
+  // Upload with the button and the file picker.
+  const first = Buffer.from("first upload\n".repeat(10000));
+  const chooser = page.waitForEvent("filechooser");
+  await page.getByRole("button", { name: "Upload" }).click();
+  await (await chooser).setFiles({ name: "plan.txt", mimeType: "text/plain", buffer: first });
+  await documentsList.getByText("plan.txt").waitFor();
+  assert.deepEqual(documents.get("plan.txt"), first, "the computer has every byte");
+  const put = received.find(m => m.msg?.t === "put");
+  assert.equal(put.msg.conflict, "fail", "never overwrites unless asked");
+  const done = received.find(m => m.msg?.t === "done");
+  assert.equal(done.msg.sha256, sha(first), "the page sends the file's hash");
+
+  // Drop the same name again: the page asks, and keeping both is an explicit choice.
+  await documentsList.evaluate(el => {
+    const data = new DataTransfer();
+    data.items.add(new File(["second version"], "plan.txt", { type: "text/plain" }));
+    for (const type of ["dragover", "drop"]) el.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: data }));
+  });
+  const conflict = page.getByRole("dialog", { name: "plan.txt is already in Documents" });
+  await conflict.waitFor();
+  await capture(page, "files-conflict");
+  await conflict.getByRole("button", { name: "Keep both" }).click();
+  await documentsList.getByText("plan (1).txt").waitFor();
+  assert.equal(documents.get("plan (1).txt").toString(), "second version");
+  assert.deepEqual(documents.get("plan.txt"), first, "the original is untouched");
+  assert.equal(received.filter(m => m.msg?.t === "put").at(-1).msg.conflict, "rename");
+
+  // Right-click a file to download it to this device.
+  await documentsList.getByRole("row", { name: /notes\.txt/ }).click({ button: "right" });
+  const download = page.waitForEvent("download");
+  await page.getByRole("menuitem", { name: "Download to this device" }).click();
+  const file = await download;
+  assert.equal(file.suggestedFilename(), "notes.txt");
+  assert.deepEqual(readFileSync(await file.path()), documents.get("notes.txt"));
+  assert.equal(received.filter(m => m.msg?.t === "complete").length, 1, "the page confirmed the download");
+
+  // The row's menu button opens the same menu from the keyboard.
+  await documentsList.getByRole("button", { name: "Actions for plan.txt" }).focus();
+  await page.keyboard.press("Enter");
+  await page.getByRole("menuitem", { name: "Rename" }).click();
+  const rename = page.getByRole("dialog", { name: "Rename plan.txt" });
+  await rename.getByLabel("Name").fill("bad:name.txt");
+  await rename.getByRole("button", { name: "Rename" }).click();
+  await rename.getByText("Use a name Windows allows").waitFor();
+  assert.equal(received.filter(m => m.msg?.t === "rename").length, 0, "an invalid name never leaves the page");
+  await rename.getByLabel("Name").fill("plan-final.txt");
+  await rename.getByRole("button", { name: "Rename" }).click();
+  await documentsList.getByText("plan-final.txt").waitFor();
+  await capture(page, "files-renamed");
+
+  // Into a folder, and back with the folder path.
+  await documentsList.getByRole("button", { name: "Reports", exact: true }).click();
+  await page.getByLabel("Contents of Documents\\Reports").getByText("This folder is empty").waitFor();
+  await page.getByRole("navigation", { name: "Folder" }).getByRole("button", { name: "Documents", exact: true }).click();
+  await documentsList.getByText("plan-final.txt").waitFor();
+
+  const history = await (await fetch(`${origin}/api/dashboard`, { headers: { cookie: `__Host-remote_session=${ownerToken}` } })).json();
+  const recorded = history.events.filter(e => e.tag === "Files").map(e => e.text);
+  for (const text of ["File manager opened", "Downloaded Documents\\notes.txt, 94 KB", "Renamed Documents\\plan.txt to plan-final.txt"])
+    assert.ok(recorded.includes(text), `recorded: ${text}`);
+  assert.deepEqual(page.errors, []);
+  await page.close();
+}
+
+async function narrow() {
+  const page = await pageFor(390, ownerToken);
+  await page.goto(`${origin}/devices/${id}/files`);
+  await page.getByLabel(`Contents of ${name}`).getByRole("button", { name: "Documents", exact: true }).click();
+  await page.getByLabel("Contents of Documents").getByText("notes.txt").waitFor();
+  await capture(page, "files-narrow");
+  await page.close();
+}
+
+async function member() {
+  // A User without the file-transfer permission has no Files tab: the page falls back to the overview, the server
+  // refuses the ticket, and nothing reaches the computer. File transfer needs Control: a View Only account has no Files tab
+  // even when the permission is stored, and with Control and the permission the tab is there.
+  const before = received.length;
+  const page = await pageFor(1280, memberToken);
+  await page.goto(`${origin}/devices/${id}/files`);
+  await page.getByRole("heading", { name: name }).waitFor();
+  assert.deepEqual(await page.getByRole("tab").allTextContents(), ["Overview", "Settings"]);
+  assert.equal(await page.getByRole("tab", { name: "Files" }).count(), 0);
+  await capture(page, "files-member-refused");
+  assert.equal(received.length, before);
+  update(d => { d.grants.find(g => g.id === "member").permissions = { files: true }; d.grants.find(g => g.id === "member").access = "view"; });
+  await page.goto(`${origin}/devices/${id}/files`);
+  await page.getByRole("heading", { name: name }).waitFor();
+  assert.equal(await page.getByRole("tab", { name: "Files" }).count(), 0, "View Only never has file transfer");
+  assert.equal(received.length, before);
+  update(d => { d.grants.find(g => g.id === "member").access = "user"; });
+  await page.goto(`${origin}/devices/${id}/files`);
+  await page.getByRole("tab", { name: "Files" }).waitFor();
+  assert.deepEqual(await page.getByRole("tab").allTextContents(), ["Overview", "Files", "Settings"]);
+  await page.close();
+}
+
+async function switchedOff() {
+  host.send(JSON.stringify({ op: "health", enabled: false, uptime: 1, monitors: [], files: { read: false, write: false } }));
+  const page = await pageFor(1280, ownerToken);
+  await page.goto(`${origin}/devices/${id}/files`);
+  await page.getByText("File access is turned off on the computer").waitFor();
+  await capture(page, "files-switched-off");
+  await page.close();
+}
+
+try {
+  await once(server, "listening");
+  host = new WebSocket(origin.replace("http:", "ws:") + "/api/host", { headers: { authorization: `Bearer ${credential}`, "x-remote-device": id } });
+  host.on("message", onHost);
+  await once(host, "message", { signal: AbortSignal.timeout(5000) });
+  host.send(JSON.stringify({ op: "health", enabled: false, uptime: 1, monitors: [], files: { read: true, write: true } }));
+  browser = await chromium.launch({ executablePath: process.env.REMOTE_CHROMIUM });
+  await owner();
+  await narrow();
+  await member();
+  await switchedOff();
+  console.log("File manager UI verified with a mock host.");
+} finally {
+  await browser?.close();
+  host?.terminate();
+  await new Promise(resolve => server.close(resolve));
+  rmSync(temp, { recursive: true, force: true });
+}

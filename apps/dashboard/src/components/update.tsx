@@ -7,21 +7,20 @@ import { Select } from "@cloudflare/kumo/components/select";
 import { Tooltip } from "@cloudflare/kumo/components/tooltip";
 import { ArrowCircleUpIcon, ArrowClockwiseIcon, WarningCircleIcon } from "@phosphor-icons/react";
 import { CHANNELS, CHANNEL_INFO, buildLabel, isChannel, parseNotes, type Channel, type Inline } from "@remote/shared/releases";
-import { Card, Row, SectionHeading } from "./common";
+import { SettingRow, SettingsSection } from "./common";
 import { call, withStepUp } from "../lib/remote-backend";
 import { actions, setState, useStore } from "../lib/store";
+import { formatDate, formatDateTime, formatTime } from "../lib/clock";
 import type { Release, ReleaseCheck } from "../lib/types";
 
 const DEPLOY_STEPS = "Deploy the new release tag, then restart the dashboard server.";
 const CHECK_EVERY_MS = 30 * 60 * 1000;
-const dateFormat = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", year: "numeric" });
-const timeFormat = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
 
 /** "Today, 2:05 PM" or "Dec 12, 2026, 2:05 PM". */
 function checkedWhen(ms: number | undefined) {
   if (!ms) return "Not yet";
   const d = new Date(ms);
-  return d.toDateString() === new Date().toDateString() ? `Today, ${timeFormat.format(d)}` : `${dateFormat.format(d)}, ${timeFormat.format(d)}`;
+  return d.toDateString() === new Date().toDateString() ? `Today, ${formatTime(d)}` : formatDateTime(d);
 }
 
 /** Asks GitHub again now, whether or not automatic checks are on. The server limits how often. */
@@ -35,7 +34,7 @@ async function refreshUpdates() {
 
 /** Asks the server for new releases while the owner is signed in (actions.checkForUpdates skips members). Renders nothing. */
 export function UpdateWatcher() {
-  const checkUpdates = useStore((s) => s.server.check_updates);
+  const checkUpdates = useStore((s) => s.personal.check_updates);
   useEffect(() => {
     void actions.checkForUpdates();
     const timer = setInterval(() => void actions.checkForUpdates(), CHECK_EVERY_MS);
@@ -98,7 +97,7 @@ export function ReleaseLog({ releases }: { releases: Release[] }) {
             <h3 className="m-0 text-base font-semibold text-kumo-default">{r.name}</h3>
             {i === 0 && <Badge variant="info">Latest</Badge>}
             <span className="flex-1" />
-            {r.publishedAt && <span className="text-sm text-kumo-subtle">{dateFormat.format(new Date(r.publishedAt))}</span>}
+            {r.publishedAt && <span className="text-sm text-kumo-subtle">{formatDate(r.publishedAt)}</span>}
           </div>
           <Notes markdown={r.notes} />
         </section>
@@ -112,7 +111,7 @@ export function ReleaseLog({ releases }: { releases: Release[] }) {
  * The dashboard runs from the owner's deployment and cannot replace itself, so a newer release is shown as
  * information with the steps to update the deployment, never as an install action.
  */
-export function UpdateButton() {
+export function UpdateButton({ tooltipSide }: { tooltipSide?: "top" | "right" } = {}) {
   const check = useStore((s) => s.releases);
   const [open, setOpen] = useState(false);
   const [checking, setChecking] = useState(false);
@@ -145,7 +144,7 @@ export function UpdateButton() {
 
   return (
     <>
-      <Tooltip content={label} render={<Button variant="ghost" shape="square" aria-label={label} icon={icon} onClick={openDialog} />} />
+      <Tooltip content={label} side={tooltipSide} render={<Button variant="ghost" shape="square" aria-label={label} icon={icon} onClick={openDialog} />} />
       <Dialog.Root open={open} onOpenChange={setOpen}>
         <Dialog size="lg" className="grid gap-6 p-8">
           <div className="flex items-start gap-3">
@@ -199,18 +198,18 @@ export function UpdateButton() {
  * follow. Switching to a more stable channel offers nothing older: the dashboard keeps its version until that channel
  * has a newer one.
  */
-export function UpdateChannelSection() {
+export function UpdateChannelSection({ locked = false }: { locked?: boolean }) {
   const check = useStore((s) => s.releases);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   useEffect(() => {
-    if (!check?.channel) void call<ReleaseCheck>("GET", "/api/update").then((releases) => setState({ releases }), () => {});
+    if (!locked && !check?.channel) void call<ReleaseCheck>("GET", "/api/update").then((releases) => setState({ releases }), () => {});
   }, []);
   const channel: Channel = check?.channel ?? "stable";
   const build = check?.buildChannel;
 
   const choose = async (value: unknown) => {
-    if (!isChannel(value) || value === channel) return;
+    if (locked || !isChannel(value) || value === channel) return;
     setSaving(true);
     setError("");
     try {
@@ -225,36 +224,30 @@ export function UpdateChannelSection() {
   };
 
   return (
-    <section className="grid gap-3">
-      <SectionHeading title="Updates" description="Which releases this dashboard tells you about. It never installs itself." />
-      <Card>
-        <Row className="justify-between">
-          <span className="text-kumo-subtle">Installed</span>
-          <span>{check?.current && build ? buildLabel(check.current, build) : "Unknown"}</span>
-        </Row>
-        <Row className="flex-wrap py-3">
-          <Select<Channel>
-            label="Update channel"
-            className="w-full max-w-80"
-            value={channel}
-            disabled={saving || !check?.channel}
-            loading={saving}
-            renderValue={(value) => CHANNEL_INFO[value].label}
-            description={build === "development" ? CHANNEL_INFO.development.description : CHANNEL_INFO[channel].description}
-            error={error || undefined}
-            onValueChange={(value) => void choose(value)}
-          >
-            {CHANNELS.map((c) => (
-              <Select.Option key={c} value={c}>
-                <span className="grid gap-0.5 py-0.5">
-                  <span>{CHANNEL_INFO[c].label}</span>
-                  <span className="text-sm text-kumo-subtle">{CHANNEL_INFO[c].description}</span>
-                </span>
-              </Select.Option>
-            ))}
-          </Select>
-        </Row>
-      </Card>
-    </section>
+    <SettingsSection title="Updates" labels={["Installed version", "Update channel", ...CHANNELS.map(c => CHANNEL_INFO[c].label)]}>
+      <SettingRow label="Installed version">
+        <span className="text-base text-kumo-default">{check?.current && build ? buildLabel(check.current, build) : "Unknown"}</span>
+      </SettingRow>
+      <SettingRow label="Update channel" help={error || (build === "development" ? CHANNEL_INFO.development.description : CHANNEL_INFO[channel].description)}>
+        <Select<Channel>
+          aria-label="Update channel"
+          className="w-56"
+          value={channel}
+          disabled={locked || saving || !check?.channel}
+          loading={saving}
+          renderValue={(value) => CHANNEL_INFO[value].label}
+          onValueChange={(value) => void choose(value)}
+        >
+          {CHANNELS.map((c) => (
+            <Select.Option key={c} value={c}>
+              <span className="grid gap-0.5 py-0.5">
+                <span>{CHANNEL_INFO[c].label}</span>
+                <span className="text-sm text-kumo-subtle">{CHANNEL_INFO[c].description}</span>
+              </span>
+            </Select.Option>
+          ))}
+        </Select>
+      </SettingRow>
+    </SettingsSection>
   );
 }

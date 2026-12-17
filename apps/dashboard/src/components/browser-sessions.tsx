@@ -3,10 +3,12 @@ import { Button } from "@cloudflare/kumo/components/button";
 import { Text } from "@cloudflare/kumo/components/text";
 import { call, withStepUp } from "../lib/remote-backend";
 import { Card, LocalTimestamp, Row } from "./common";
+import { useClock } from "../lib/clock";
 
 type Browser = { id: string; current: boolean; client: string; created: string; expires: string };
 
 export function BrowserSessions() {
+  const { dateTime } = useClock();
   const [rows, setRows] = useState<Browser[]>([]);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
@@ -42,7 +44,7 @@ export function BrowserSessions() {
             <span className="text-kumo-subtle">Expires <LocalTimestamp timestamp={row.expires} /></span>
           </div>
           {!row.current && <Button variant="destructive" disabled={busy}
-            aria-label={"Sign out " + row.client + " signed in " + new Date(row.created).toLocaleString()}
+            aria-label={"Sign out " + row.client + " signed in " + dateTime(row.created)}
             onClick={() => void refresh(row.id)}>Sign out</Button>}
         </Row>)}
       </Card>}

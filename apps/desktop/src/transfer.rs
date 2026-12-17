@@ -43,9 +43,9 @@ pub struct Policy {
     pub clipboard_in: bool,
     /// The viewer may ask for this computer's clipboard text.
     pub clipboard_out: bool,
-    /// The viewer may send files to Downloads\Remote.
+    /// The dashboard's file manager may add and rename items in the user's folders (files.rs).
     pub files_in: bool,
-    /// The person here may send files they pick to the viewer.
+    /// The dashboard's file manager may browse the user's folders and download from them (files.rs).
     pub files_out: bool,
 }
 
@@ -151,7 +151,7 @@ pub fn status() -> Status {
     }
 }
 
-fn record(text: String) {
+pub(crate) fn record(text: String) {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or_default();
     let mut s = shared();
     if s.recent.len() >= RECENT {
@@ -647,26 +647,26 @@ fn refusal(permitted: bool) -> &'static str {
     if permitted { "disabled" } else { "denied" }
 }
 
-fn session_prefix(id: &str) -> Option<Vec<u8>> {
+pub(crate) fn session_prefix(id: &str) -> Option<Vec<u8>> {
     if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     (0..32).step_by(2).map(|i| u8::from_str_radix(&id[i..i + 2], 16).ok()).collect()
 }
 
-fn valid_xid(xid: &str) -> bool {
+pub(crate) fn valid_xid(xid: &str) -> bool {
     xid.len() == 16 && xid.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn xid_bytes(xid: &str) -> Option<Vec<u8>> {
+pub(crate) fn xid_bytes(xid: &str) -> Option<Vec<u8>> {
     (0..16).step_by(2).map(|i| u8::from_str_radix(&xid[i..i + 2], 16).ok()).collect()
 }
 
-fn xid_hex(bytes: &[u8]) -> String {
+pub(crate) fn xid_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn new_xid() -> String {
+pub(crate) fn new_xid() -> String {
     // Unique per transfer, not secret: the dashboard checks it belongs to this stream. RandomState is seeded randomly.
     use std::hash::{BuildHasher, Hasher};
     let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
@@ -730,7 +730,7 @@ fn tidy(name: &str) -> String {
 
 /// Kinds Explorer acts on just by showing them (icons fetched from other computers, folder settings) get a
 /// harmless extension added, so browsing Downloads\Remote does nothing.
-fn neutralize(name: &str) -> String {
+pub(crate) fn neutralize(name: &str) -> String {
     const SHELL: [&str; 12] = ["lnk", "url", "scf", "library-ms", "searchconnector-ms", "website", "appref-ms", "settingcontent-ms", "theme", "themepack", "desktopthemepack", "pif"];
     let lower = name.to_ascii_lowercase();
     let ext = lower.rsplit_once('.').map(|(_, e)| e).unwrap_or_default();
@@ -738,7 +738,7 @@ fn neutralize(name: &str) -> String {
 }
 
 /// Windows' mark of the web: SmartScreen and Office treat the file as downloaded from the internet.
-fn mark_downloaded(path: &Path) {
+pub(crate) fn mark_downloaded(path: &Path) {
     #[cfg(windows)]
     {
         let mut stream = path.as_os_str().to_owned();

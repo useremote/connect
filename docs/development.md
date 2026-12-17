@@ -75,7 +75,7 @@ There is one app and one dashboard. Both are always "Remote": the app keeps the 
 | Stable | `main` | `vX.Y.Z` | stable |
 | Dev | `dev` | `vX.Y.Z-dev.N`, a GitHub pre-release | dev and stable |
 
-The newest version among the channels a person follows wins. The channel is a setting: in the app's Updates section (saved in `settings.json`, defaulting to the build's own channel, or stable), and for the dashboard in Settings, General, Updates (owner only, saved in `auth.json`, preset by `REMOTE_UPDATE_CHANNEL`). Both show the installed version and build channel. The dashboard header and desktop title also show the build channel. Existing saved Beta and Experimental preferences are read as Dev. The app installs verified updates; the dashboard only tells the owner about them. In the app, choosing a less stable channel is a widening change, so it waits until no dashboard link is up, like other permissions.
+The newest version among the channels a person follows wins. The channel is a setting: in the app's Updates section (saved in `settings.json`, defaulting to the build's own channel, or stable), and for the dashboard in Settings > Server > Updates (Owner or Admin, saved in `auth.json`, preset by `REMOTE_UPDATE_CHANNEL`). Both show the installed version and build channel. The dashboard header and desktop title also show the build channel. Existing saved Beta and Experimental preferences are read as Dev. The app installs verified updates; the dashboard only tells the owner about them. In the app, choosing a less stable channel is a widening change, so it waits until no dashboard link is up, like other permissions.
 
 Each build is stamped with what it was made as. `release.yml` derives it from the branch: `main` for Stable, `dev` for Dev (`X.Y.Z-dev.<run number>`), and other branches for Development, which is never offered updates. Local builds are development unless stamped: `npm run host -- --installer --channel-stamp dev --prerelease 3`, or for the dashboard `npm run build -w apps/dashboard -- --channel-stamp stable`. A dashboard built from a checkout of a release tag is stamped as that release by itself. The signed release manifest records the channel, and both verifiers refuse a manifest whose channel disagrees with its version's suffix or with GitHub's pre-release flag, so a signed dev can't be passed off as stable.
 
@@ -103,7 +103,7 @@ Rust unit tests in `apps/desktop/src` cover version parsing, release filtering, 
 
 ## Continuous integration
 
-The project uses two long-lived branches, `dev` for Dev pre-releases and `main` for Stable releases. `remote` and `remote-engine` use the same names. Both repositories run CI on pushes to those branches and on every pull request. Dependabot opens its weekly pull requests against `dev`.
+The project uses two long-lived branches, `dev` for Dev pre-releases and `main` for Stable releases. `remote` and `remote-engine` use the same names. Both repositories run CI on pushes to those branches and on every pull request. Dependabot opens its weekly pull requests against `dev`. The active [Remote branch ruleset](https://github.com/useremote/remote/rules/29840106) blocks deletion and force pushes on `main` and `dev`.
 
 `.github/workflows/ci.yml`:
 
@@ -121,7 +121,7 @@ The two engine update workflows are described in [engine.md](engine.md#update-pi
 
 ### Security scans
 
-All scans use free tools. `remote` is private without GitHub Advanced Security, so CodeQL and GitHub secret scanning are not available there.
+The repository workflow records GitHub settings for CodeQL default setup, secret scanning with push protection and Dependabot alerts and security updates. [Repository workflow](../.github/workflows/security.yml)
 
 | Where | Scan | Notes |
 | --- | --- | --- |

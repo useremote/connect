@@ -2,7 +2,7 @@ import type { IncomingMessage } from "node:http";
 import { activity, clientAddress, failedSignIn, failureClient } from "./activity.ts";
 import { config } from "./config.ts";
 import { cookies, HttpError } from "./http.ts";
-import { hashToken, load, requireRevision, sessionIsValid, update, type AuthData } from "./store.ts";
+import { hashToken, load, requireRevision, identity, ownerUserId, pendingApproval, update, type AuthData, type Verified } from "./store.ts";
 
 type Method = "Password" | "Passkey" | "Single sign-on" | "Authenticator";
 
@@ -108,7 +108,7 @@ export async function attempt<T>(method: Method, req: IncomingMessage, verify: (
     return await verify();
   } catch (e) {
     if (owner && e instanceof HttpError && e.status < 500) {
-      recordFailure(method, req, owner.id, owner.email || owner.name, `${method} re-verification failed`);
+      recordFailure(method, req, owner.id, owner.username, `${method} re-verification failed`);
     }
     throw e;
   } finally {
@@ -123,14 +123,16 @@ export function sessionHash(req: IncomingMessage) {
 }
 
 /** Commit the proof and any credential counter together, without issuing or extending a session. */
-export function reverified(req: IncomingMessage, revision: string, method: Method, finish?: (data: AuthData) => void, at = Date.now()) {
+export function reverified(req: IncomingMessage, revision: string, method: Method, finish?: (data: AuthData) => void, at = Date.now(), how?: Verified) {
   const token = cookies(req)[config.sessionCookie];
   const owner = update(d => {
     requireRevision(d, revision);
-    if (!token || !d.owner || !sessionIsValid(token, d)) throw new HttpError(401, "Sign in again.");
+    const who = identity(token, d);
+    if (!token || !d.owner || !who || pendingApproval(d, token)) throw new HttpError(401, "Sign in again.");
     finish?.(d);
     d.sessions[hashToken(token)]!.verifiedAt = at;
-    return d.owner;
+    if (how) d.sessions[hashToken(token)]!.verifiedWith = how;
+    return { id: d.owner.id, name: who.name, person: who.id, primary: who.id === ownerUserId(d) };
   });
-  activity(owner.id, owner.name, "Sign-in", "Owner re-verified", method, "", clientAddress(req));
+  activity(owner.id, owner.name, "Sign-in", owner.primary ? "Owner re-verified" : "Account re-verified", method, "", clientAddress(req), owner.person);
 }

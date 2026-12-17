@@ -41,7 +41,7 @@ export const combos: readonly Combo[] = [
   { id: "PrtSc", label: "Screenshot", codes: [44] },
   { id: "Ctrl+Esc", label: "Start menu (Ctrl+Esc)", codes: [17, 27] },
   { id: "Ctrl+Shift+Esc", label: "Task manager", codes: [17, 16, 27] },
-  { id: "Ctrl+Alt+Del", label: "Security screen", warning: "Needs Full Access with elevated keys." },
+  { id: "Ctrl+Alt+Del", label: "Security screen", warning: "Needs Control with elevated keys." },
   { id: "Win+L", label: "Lock screen", codes: [91, 76], warning: "Locks the computer. Sign in on it again to continue." },
 ];
 
@@ -137,7 +137,6 @@ export const builtInShortcuts: readonly BuiltIn[] = [
   { keys: "?", does: "Open this reference", where: "Outside the picture" },
   { keys: "Ctrl+K", does: "Open the command palette", where: "Anywhere" },
   { keys: "Ctrl+Shift+Alt+X", does: "Exit full screen. The computer does not receive the X", where: "Full screen" },
-  { keys: "Hold Esc for 1 second", does: "Show the toolbar and free the mouse", where: "Full screen" },
-  { keys: "Esc", does: "Goes to the computer. A single press does not leave full screen when the browser allows holding the key", where: "Full screen" },
-  { keys: "Click the picture", does: "Hide the toolbar and, with Gaming mode, capture the mouse", where: "Full screen" },
+  { keys: "Esc", does: "Hold for 1 second to show the toolbar and free the mouse. A single press goes to the computer and does not leave full screen when the browser allows holding the key", where: "Full screen" },
+  { keys: "Click the picture", does: "Hide the toolbar", where: "Full screen" },
 ];

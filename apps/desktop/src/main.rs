@@ -7,16 +7,20 @@ mod channel;
 mod credstore;
 mod dashboard;
 mod datadir;
+mod lock_events;
 mod platform;
 mod policy;
 mod power;
+mod revocations;
 mod settings;
 mod terminal;
+mod files;
 mod tls;
 mod tray;
 mod transfer;
 mod updates;
 mod virtual_display;
+mod vdd;
 mod wake;
 use bridge::{Bridge, Policy};
 use settings::Settings;
@@ -55,15 +59,23 @@ async fn open_settings(app: AppHandle) -> Result<(), String> {
         return window.set_focus().map_err(|e| e.to_string());
     }
     if SETTINGS_OPEN.swap(true, Ordering::SeqCst) { return Ok(()); }
-    let result = tauri::WebviewWindowBuilder::new(&app, "settings", tauri::WebviewUrl::App("index.html".into()))
-        .title("Remote settings").inner_size(720., 720.).min_inner_size(520., 400.)
-        .center().decorations(false).visible(false).zoom_hotkeys_enabled(false)
-        .devtools(cfg!(debug_assertions)).build()
-        .and_then(|window| {
-            let result = configure_webview(&window).and_then(|_| window.show());
+    let result = tauri::WebviewWindowBuilder::from_config(&app, app.config().app.windows.iter()
+        .find(|config| config.label == "settings").expect("settings window config"))
+        .and_then(|builder| builder.devtools(cfg!(debug_assertions)).build());
+    let result = match result {
+        Ok(window) => {
+            let result = match configure_webview(&window) {
+                Ok(()) => match window.set_title(&format!("{} settings", channel::display_name())) {
+                    Ok(()) => tray::show_settings(&window).await,
+                    Err(error) => Err(error),
+                },
+                Err(error) => Err(error),
+            };
             if result.is_err() { let _ = window.destroy(); }
             result
-        });
+        }
+        Err(error) => Err(error),
+    };
     if result.is_err() { SETTINGS_OPEN.store(false, Ordering::SeqCst); }
     result.map_err(|e| e.to_string())
 }
@@ -116,6 +128,9 @@ struct Connection {
 
 struct Host {
     bridge: Mutex<Option<Arc<Bridge>>>,
+    revocations: Arc<revocations::Queue>,
+    lock_events: Arc<lock_events::Queue>,
+    lock_transition: Mutex<()>,
     connection: Mutex<Option<Connection>>,
     device: Mutex<Device>,
     file: Option<PathBuf>,
@@ -152,6 +167,7 @@ struct Status {
     held: bool,
     /// Starts with Windows in the notification area, without the window.
     startup_minimized: bool,
+    setup_complete: bool,
     settings: Settings,
     settings_problem: Option<String>,
     power_settings: power::LocalSettings,
@@ -177,10 +193,10 @@ pub(crate) fn engine_version() -> Option<String> {
     (commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit())).then(|| commit.to_owned())
 }
 
-/// A linked dashboard or a running engine can put the window under a viewer's control.
+/// Remote input can reach the window while the host is running.
 fn check_local_edit(state: Option<bridge::LinkState>) -> Result<(), String> {
-    if state.is_some_and(|s| s.running || s.connected) {
-        return Err("Disconnect from the dashboard to change settings.".into());
+    if state.is_some_and(|s| s.running || s.streaming) {
+        return Err("Click Stop to change settings.".into());
     }
     Ok(())
 }
@@ -213,7 +229,7 @@ impl Host {
             }
             Some(saved)
         });
-        // The lock is read before any bridge exists, so a locked computer never connects, even briefly.
+        // Read the lock before any streaming bridge exists, even on a fresh start.
         let dir = file.as_ref().and_then(|f| f.parent()).map(Path::to_path_buf);
         let locked = settings::load_lock(settings::lock_path(dir.as_deref()).as_deref());
         power::set_dir(dir.as_deref());
@@ -224,6 +240,9 @@ impl Host {
         wake::set_opt_in(saved.wake_others);
         let host = Host {
             bridge: Mutex::new(None),
+            revocations: revocations::Queue::load(dir.as_deref()),
+            lock_events: lock_events::Queue::load(dir.as_deref()),
+            lock_transition: Mutex::new(()),
             connection: Mutex::new(connection),
             device: Mutex::new(device),
             file,
@@ -244,7 +263,7 @@ impl Host {
         self.file.as_ref().and_then(|f| f.parent())
     }
 
-    fn require_disconnected(&self) -> Result<(), String> {
+    fn require_stopped(&self) -> Result<(), String> {
         check_local_edit(self.current().map(|bridge| bridge.state()))
     }
 
@@ -256,7 +275,7 @@ impl Host {
     /// A bridge that keeps this computer's lock, disconnect and settings. Start automatically applies to it.
     fn new_bridge(&self, origin: &str) -> Result<Bridge, String> {
         let held = settings::locked() || self.paused.load(Ordering::SeqCst);
-        Bridge::start(origin, self.policy(), held, self.settings.lock().unwrap().auto_engine)
+        Bridge::start(origin, self.policy(), held, self.settings.lock().unwrap().auto_engine, self.revocations.clone())
     }
 
     fn link(&self) -> bridge::LinkState {
@@ -289,23 +308,37 @@ impl Host {
 
     /// Stops everything at once, then records the lock. It stays on even if recording fails.
     fn lock(&self) -> Result<(), String> {
+        let _transition = self.lock_transition.lock().unwrap();
+        let changed = !settings::locked();
         let saved = settings::engage(settings::lock_path(self.dir()).as_deref());
         if let Some(b) = self.current() {
             let _ = b.enable(false);
             b.hold(true);
         }
-        saved
+        let reported = if changed { self.report_lock(true) } else { Ok(()) };
+        saved.and(reported)
     }
 
     /// Removes the record first; only then does the link come back, unless Disconnect still holds it.
     fn unlock(&self) -> Result<(), String> {
+        let _transition = self.lock_transition.lock().unwrap();
+        let changed = settings::locked();
         settings::release(settings::lock_path(self.dir()).as_deref())?;
+        let reported = if changed { self.report_lock(false) } else { Ok(()) };
+        self.revocations.resume();
         if !self.paused.load(Ordering::SeqCst) {
             if let Some(b) = self.current() {
                 b.hold(false);
             }
         }
-        Ok(())
+        reported
+    }
+
+    fn report_lock(&self, locked: bool) -> Result<(), String> {
+        let Some(bridge) = self.current() else { return Ok(()) };
+        let origin = bridge.origin();
+        let Some(credential) = self.revocations.active(origin) else { return Ok(()) };
+        self.lock_events.enqueue(origin, credential.device_id, locked)
     }
 
     fn status(&self) -> Status {
@@ -328,6 +361,7 @@ impl Host {
             locked: settings::locked(),
             held,
             startup_minimized: startup == Some(true),
+            setup_complete: settings::setup_complete(self.dir()),
             settings: self.settings.lock().unwrap().clone(),
             settings_problem: self.settings_problem.lock().unwrap().clone(),
             power_settings: power::local_settings(self.dir()),
@@ -396,6 +430,12 @@ fn status(host: State<Host>) -> Status {
 }
 
 #[tauri::command]
+fn finish_setup(host: State<Host>) -> Result<Status, String> {
+    settings::finish_setup(host.dir())?;
+    Ok(host.status())
+}
+
+#[tauri::command]
 async fn start(host: State<'_, Host>) -> Result<Status, String> {
     if settings::locked() {
         return Err("The emergency lock is on. Unlock it first.".into());
@@ -416,33 +456,13 @@ fn stop(host: State<Host>) -> Result<Status, String> {
 }
 
 #[tauri::command]
-async fn unpair(host: State<'_, Host>) -> Result<Status, String> {
-    let bridge = host.bridge.lock().unwrap().clone().ok_or("This computer isn't paired.")?;
-    bridge.unpair().await?;
-    Ok(host.status())
-}
-
-/// Unpairs while the dashboard can't be reached: this computer forgets its credential and starts over with
-/// the same dashboard address. The dashboard lists the device until it is removed there.
-#[tauri::command]
-fn forget_pairing(host: State<Host>) -> Result<Status, String> {
-    let result = {
+fn unpair(host: State<Host>) -> Result<Status, String> {
+    {
         let mut slot = host.bridge.lock().unwrap();
-        let bridge = slot.clone().ok_or("This computer isn't paired.")?;
-        let state = bridge.state();
-        if !state.paired {
-            return Err("This computer isn't paired.".into());
-        }
-        if state.connected {
-            return Err("The dashboard is connected. Use Unpair so it removes this computer too.".into());
-        }
-        let result = bridge.forget();
-        // Start a fresh bridge for the same dashboard: it finds no credential and waits to be paired.
-        let origin = host.connection.lock().unwrap().as_ref().map(|c| c.origin.clone());
-        *slot = origin.and_then(|o| host.new_bridge(&o).ok()).map(Arc::new);
-        result
-    };
-    result?;
+        let bridge = slot.as_ref().ok_or("This computer isn't paired.")?;
+        bridge.unpair()?;
+        *slot = Some(Arc::new(host.new_bridge(bridge.origin())?));
+    }
     Ok(host.status())
 }
 
@@ -451,7 +471,7 @@ fn forget_pairing(host: State<Host>) -> Result<Status, String> {
 fn set_startup(host: State<Host>, enabled: bool, minimized: Option<bool>) -> Result<Status, String> {
     let now = platform::startup_mode();
     let minimized = minimized.unwrap_or(now == Some(true));
-    host.require_disconnected()?;
+    host.require_stopped()?;
     platform::set_startup(enabled, minimized)?;
     Ok(host.status())
 }
@@ -485,7 +505,7 @@ fn unlock(host: State<Host>) -> Result<Status, String> {
 /// Saves all of this computer's choices at once. New limits apply to the next stream and health report.
 #[tauri::command]
 fn save_settings(app: AppHandle, host: State<Host>, settings: Settings) -> Result<Status, String> {
-    host.require_disconnected()?;
+    host.require_stopped()?;
     let old = shortcut(host.settings.lock().unwrap().lock_shortcut.as_deref()).unwrap_or(None);
     let next = shortcut(settings.lock_shortcut.as_deref())?;
     let keys = app.global_shortcut();
@@ -509,11 +529,11 @@ fn save_settings(app: AppHandle, host: State<Host>, settings: Settings) -> Resul
     Ok(host.status())
 }
 
-/// Grants one action from the local window after the dashboard session has closed.
+/// Grants one action from the local window while the host is stopped.
 #[tauri::command]
 fn set_power_permission(host: State<Host>, action: String, enabled: bool) -> Result<Status, String> {
     let action = power::Action::parse(&action).ok_or("Unknown power action.")?;
-    host.require_disconnected()?;
+    host.require_stopped()?;
     power::save_permission(host.dir(), action, enabled)?;
     Ok(host.status())
 }
@@ -524,32 +544,38 @@ fn virtual_display_status() -> virtual_display::Status {
     virtual_display::status()
 }
 
+#[tauri::command]
+async fn edit_displays(host: State<'_, Host>, change: String) -> Result<virtual_display::Status, String> {
+    host.require_stopped()?;
+    tauri::async_runtime::spawn_blocking(move || virtual_display::edit_local(&change))
+        .await.map_err(|e| e.to_string())??;
+    Ok(virtual_display::status())
+}
+
 /// Turns the virtual display on at a mode from the list, or off. Never installs.
 #[tauri::command]
 async fn set_virtual_display(host: State<'_, Host>, on: bool, mode: Option<String>) -> Result<virtual_display::Status, String> {
-    host.require_disconnected()?;
+    host.require_stopped()?;
     tauri::async_runtime::spawn_blocking(move || virtual_display::set_local(on, mode.as_deref()))
         .await
         .map_err(|e| e.to_string())??;
     Ok(virtual_display::status())
 }
 
-/// Lets the dashboard's owner switch the virtual display during a session, or stops that. Allowing it waits
-/// until no dashboard link is up.
+/// Sets whether the dashboard owner can manage virtual displays during a session.
 #[tauri::command]
 fn set_virtual_display_dashboard(host: State<Host>, enabled: bool) -> Result<virtual_display::Status, String> {
-    host.require_disconnected()?;
+    host.require_stopped()?;
     let mut choices = virtual_display::choices(host.dir());
     choices.dashboard = enabled;
     virtual_display::save(host.dir(), choices)?;
     Ok(virtual_display::status())
 }
 
-/// Lets the dashboard's owner open a terminal here, or stops that. Allowing it waits until no dashboard link is
-/// up; turning it off ends any open terminal at once.
+/// Sets whether the dashboard owner can open a terminal on this computer.
 #[tauri::command]
 fn set_terminal_permission(host: State<Host>, enabled: bool) -> Result<Status, String> {
-    host.require_disconnected()?;
+    host.require_stopped()?;
     if !enabled {
         terminal::end_local(terminal::Reason::Disabled);
     }
@@ -577,7 +603,7 @@ fn transfer_status() -> transfer::Status {
 /// The person at this computer turns clipboard and file transfer on or off. The dashboard cannot reach this.
 #[tauri::command]
 fn set_transfer_policy(host: State<Host>, policy: transfer::Policy) -> Result<transfer::Status, String> {
-    host.require_disconnected()?;
+    host.require_stopped()?;
     transfer::set_policy(policy)
 }
 
@@ -664,7 +690,7 @@ async fn pair(host: State<'_, Host>) -> Result<Status, String> {
 
 #[tauri::command]
 fn edit_device(host: State<Host>, name: String, kind: String) -> Result<Status, String> {
-    host.require_disconnected()?;
+    host.require_stopped()?;
     let name = name.trim().to_string();
     if !valid_name(&name) {
         return Err(format!("Enter a name of 1 to {NAME_LIMIT} characters."));
@@ -714,11 +740,15 @@ fn sync_identity(data: &serde_json::Value) {
 
 /// Dashboards on the local network that answer discovery (dashboard.rs). The window lists them to pick from.
 #[tauri::command]
-async fn discover_dashboards() -> Result<Vec<String>, String> {
+async fn discover_dashboards(host: State<'_, Host>) -> Result<Vec<String>, String> {
     if fixed_origin().is_some() {
         return Ok(vec![]);
     }
-    tauri::async_runtime::spawn_blocking(dashboard::discover).await.map_err(|e| e.to_string())
+    let dashboards = tauri::async_runtime::spawn_blocking(dashboard::discover).await.map_err(|e| e.to_string())?;
+    for origin in &dashboards {
+        host.revocations.dashboard_contact(origin);
+    }
+    Ok(dashboards)
 }
 
 /// Checks a pairing code from Add device and holds it for confirmation. Returns the dashboard it points at (None for a
@@ -791,10 +821,25 @@ async fn pair_with_code(host: State<'_, Host>, confirmation: String) -> Result<S
 #[tauri::command]
 fn open_pair_page(host: State<Host>) -> Result<(), String> {
     let url = host.current().ok_or("Choose a dashboard first.")?.pair_page()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err("Use an HTTP or HTTPS dashboard address.".into());
+    }
     #[cfg(windows)]
-    std::process::Command::new("explorer").arg(url.as_str()).spawn().map_err(|e| format!("Couldn't open the browser: {e}"))?;
+    {
+        use std::ptr::null;
+        use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+        let wide: Vec<u16> = url.as_str().encode_utf16().chain(std::iter::once(0)).collect();
+        // The shell's open verb uses the registered HTTP(S) handler. The UTF-16 URL lives through the call.
+        let result = unsafe {
+            ShellExecuteW(std::ptr::null_mut(), windows_sys::w!("open"), wide.as_ptr(), null(), null(), SW_SHOWNORMAL)
+        };
+        if result as isize <= 32 {
+            return Err(format!("Couldn't open the browser (Windows error {}).", result as isize));
+        }
+    }
     #[cfg(not(windows))]
-    let _ = url;
+    std::process::Command::new(if cfg!(target_os = "macos") { "open" } else { "xdg-open" })
+        .arg(url.as_str()).spawn().map_err(|e| format!("Couldn't open the browser: {e}"))?;
     Ok(())
 }
 
@@ -1257,7 +1302,7 @@ fn launch_notice(terminal: bool, power: &[power::Action]) -> Option<(String, Str
 /// What a viewer may do, said plainly for the notification.
 fn access_words(access: Option<&str>) -> &'static str {
     match access {
-        Some("full") => "They can use the keyboard and mouse, including in administrator windows.",
+        Some("full" | "elevated") => "They can use the keyboard and mouse, including in administrator windows.",
         Some("user") => "They can use the keyboard and mouse.",
         _ => "They can only watch.",
     }
@@ -1327,7 +1372,18 @@ fn main() {
         return;
     }
     platform::mark_started();
-    std::thread::spawn(updates::clean_stale);
+    let test_run = cfg!(debug_assertions) && std::env::var_os("REMOTE_TEST_DIR").is_some();
+    if !test_run {
+        std::thread::spawn(updates::clean_stale);
+    }
+    let context = tauri::generate_context!();
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
+        let id: Vec<u16> = context.config().identifier.encode_utf16().chain([0]).collect();
+        // SAFETY: the buffer is a null-terminated UTF-16 id and lives through the call.
+        unsafe { SetCurrentProcessExplicitAppUserModelID(id.as_ptr()); }
+    }
     tauri::Builder::default()
         .plugin(tauri::plugin::Builder::<tauri::Wry>::new("local-navigation")
             .on_navigation(|_, url| {
@@ -1363,16 +1419,15 @@ fn main() {
                 *host.settings_problem.lock().unwrap() = Some(format!("Lock shortcut unavailable: {error}"));
             }
             // Without a tray icon there is nowhere to come back from, so the window always shows then.
-            let tray = tray::build(app.handle()).ok();
+            let tray = if test_run { None } else { tray::build(app.handle()).ok() };
             let has_tray = tray.is_some();
             if let Some(tray) = tray {
                 app.manage(tray);
             }
             if let Some(window) = app.get_webview_window("main") {
                 configure_webview(&window)?;
-                let build = channel::build().map_or("Development", channel::Channel::label);
-                window.set_title(&format!("Remote ({build})"))?;
-                if !(minimized && has_tray) {
+                window.set_title(channel::display_name())?;
+                if !test_run && !(minimized && has_tray) {
                     let _ = window.show();
                 }
             }
@@ -1385,6 +1440,10 @@ fn main() {
                 return;
             }
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if !QUITTING.load(Ordering::SeqCst) && virtual_display::changing() {
+                    api.prevent_close();
+                    return;
+                }
                 let app = window.app_handle();
                 let keep = app.try_state::<Host>().is_some_and(|h| h.settings.lock().unwrap().keep_in_tray);
                 if keep && !QUITTING.load(Ordering::SeqCst) && app.try_state::<tray::Tray>().is_some() {
@@ -1398,11 +1457,11 @@ fn main() {
             }
         })
         .invoke_handler(tauri::generate_handler![status, start, stop, pair, edit_device, set_dashboard, check_pairing_code, pair_with_code, discover_dashboards, open_pair_page,
-            unpair, forget_pairing, set_startup, export_diagnostics, check_update, install_update, open_release,
+            unpair, set_startup, export_diagnostics, check_update, install_update, open_release, finish_setup,
             disconnect, reconnect, lock, unlock, save_settings, set_power_permission, set_terminal_permission, end_terminal, open_settings,
-            virtual_display_status, set_virtual_display, set_virtual_display_dashboard,
+            vdd::vdd_status, vdd::vdd_install, vdd::vdd_uninstall, virtual_display_status, edit_displays, set_virtual_display, set_virtual_display_dashboard,
             transfer_status, set_transfer_policy, cancel_transfer, send_file])
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("Remote could not start");
 }
 
@@ -1410,6 +1469,16 @@ fn main() {
 mod tests {
     use super::*;
     use channel::Channel;
+
+    #[test]
+    fn desktop_windows_have_minimum_dimensions() {
+        let config: tauri::Config = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        for (label, create) in [("main", true), ("settings", false)] {
+            let window = config.app.windows.iter().find(|window| window.label == label).unwrap();
+            assert_eq!((window.min_width, window.min_height), (Some(560.), Some(420.)));
+            assert_eq!(window.create, create);
+        }
+    }
 
     #[test]
     fn launch_says_when_the_terminal_or_power_is_on() {
@@ -1441,7 +1510,7 @@ mod tests {
             system_name: "private-name".into(), stats: platform::Stats::default(), app_uptime: 0,
             startup: false, engine_version: None, link,
             dashboard: Some("https://private-host".into()), dashboard_fixed: false,
-            locked: true, held: true, startup_minimized: true, settings: Settings::default(),
+            locked: true, held: true, startup_minimized: true, setup_complete: false, settings: Settings::default(),
             settings_problem: Some("private-settings-problem".into()),
             power_settings: power::local_settings(None),
             terminal: terminal::local_settings(None),
@@ -1615,12 +1684,11 @@ mod tests {
     }
 
     #[test]
-    fn local_identity_edits_require_a_disconnected_host() {
+    fn local_edits_require_a_stopped_host() {
         let mut link = bridge::LinkState::default();
         assert!(check_local_edit(Some(link.clone())).is_ok());
         link.connected = true;
-        assert!(check_local_edit(Some(link.clone())).is_err());
-        link.connected = false;
+        assert!(check_local_edit(Some(link.clone())).is_ok());
         link.running = true;
         assert!(check_local_edit(Some(link)).is_err());
     }

@@ -7,10 +7,20 @@ import { HttpError, cookie, cookies } from "./http.ts";
 import { load, requireRevision, type Owner } from "./store.ts";
 
 export interface Pending {
-  kind: "login" | "reverify" | "reverify-sso" | "first" | "add" | "code" | "totp-setup";
+  kind: "login" | "reverify" | "first" | "add" | "code" | "totp-setup" | "register";
   /** Re-verification belongs to one existing owner session. */
   session?: string;
-  sso?: { subject: string; authTime: number; next: string };
+  /** The id of the member account signing in; none for the Owner's own sign-in. */
+  member?: string;
+  passwordHash?: string;
+  /** For the code step after a passkey or security key: the credential that was just used, so removing it ends the step. */
+  credentialId?: string;
+  /** How the first step went: the code step is asked for after every method. */
+  method?: "password" | "passkey" | "key";
+  /** For registering through an invitation: the invitation's digest, the username and name chosen, and the new account's id. */
+  digest?: string;
+  username?: string;
+  userId?: string;
   revision: string;
   expiresAt: number;
   /** WebAuthn challenge. */
@@ -44,7 +54,7 @@ function find(req: IncomingMessage, kind: Pending["kind"]): [string, Pending] {
   const p = id ? pending.get(id) : undefined;
   if (!id || !p || p.kind !== kind || p.expiresAt <= Date.now()) {
     if (id) pending.delete(id);
-    throw new HttpError(400, kind === "code" || kind === "totp-setup" || kind === "reverify-sso" ? "That step expired. Start again." : "The passkey prompt expired. Try again.");
+    throw new HttpError(400, kind === "code" || kind === "totp-setup" ? "That step expired. Start again." : "The passkey prompt expired. Try again.");
   }
   requireRevision(load(), p.revision);
   return [id, p];

@@ -18,7 +18,7 @@
 </p>
 
 <p align="center">
-  <b>Self-hosted remote desktop: your own dashboard, your own computers, your own rules.</b>
+  <b>Self-hosted remote desktop</b>
 </p>
 
 <p align="center">
@@ -45,35 +45,20 @@ The host app connects **out** to the dashboard over an authenticated WebSocket, 
 
 ## Features
 
-**Sign-in and accounts**
+- Set up the Owner on first run. Sign in with a username and a password, passkey or security key. Enter an authenticator code when configured.
+- Invite people from **Users** and approve them after they claim the link. Choose their devices, permissions and access end time. See [accounts and invitations](docs/settings.md#accounts-roles-and-invitations).
+- Choose **Admin Control**, **Control** or **View Only** when connecting. Switch displays and adjust stream quality from the toolbar. See [streaming settings](docs/settings.md#streaming).
+- Open a device's **Files** tab to browse, upload or download files. Open **Terminal** to start a PowerShell session when permitted. Both use the host link and work without a stream. See [host controls](docs/security.md#host-controls).
+- The Owner can restart, sleep, shut down or wake a device when its settings allow it.
+- Use **Sessions** to see active sessions and end your own. Use **History** to review past connections and audit events.
+- Use the host app's notification area menu to lock or disconnect the computer. Both apps check for signed releases.
 
-- **Owner account** created on first run, signed in with a **passkey**, a **password**, an **authenticator app** or **OpenID Connect** single sign-on. Locked out? A one-command [account recovery](docs/security.md#account-recovery) exists.
-- **Invitations bound to an email address.** The invited person signs in with an emailed one-time code for that verified address, the owner approves the claimed account, and access can expire after a set number of hours. **There are no guest links** and no access without an account.
-- **Browser sessions** list every browser a person is signed in on, and each can be signed out.
+## Changes
 
-**Connecting**
-
-- **Connect access modes.** Choose **Full Access**, **User Access** or **View Only** for each connection, up to your own maximum. The dashboard lowers a mode to what the host computer allows, and checks every input line again on the host.
-- **Permissions per person and per device.** Input, administrator windows, displays, sound, clipboard and files, with device privacy switches, per-person grants, **temporary overrides** and optional **owner approval of each stream** from someone else.
-- **Streaming controls.** Resolution, frame rate, bitrate, codec (AV1, HEVC, H.264, chosen from what the host's encoder and your browser decode), HDR and 4:4:4 where supported, and a live **monitor switch** without reconnecting. **Adapt to the connection** steps quality down and up and reconnects briefly.
-- **Engine statistics.** An overlay shows capture and encode rates, drop counters, encode time and host-side input-to-encode time. The owner sees them, and the host shares them only with Share system details on.
-- **Custom shortcuts.** Bind a local key (F2, F4, F7 to F9, Scroll Lock, Pause) to a combination such as Alt+Tab, Win+D or Ctrl+Alt+Del. The shortcut reference lists them.
-- **Native touch (opt-in).** Send each finger, up to 10, to the computer as its own touch screen instead of mouse emulation. A host that does not report support keeps emulation.
-- **Audio, clipboard and file transfer.** Stream sound with a per-browser volume and mute, choose all audio, the focused app or one app, share clipboard text (up to 64 KB), and send files (up to 256 MB) with the person at the computer in control of what leaves.
-- **Viewer settings backup.** Export and import your portable viewer preferences as a small JSON file.
-
-**Operating computers**
-
-- **Remote terminal.** The **owner only** can open one PowerShell terminal on a computer that allows it, behind a **step-up re-verification** (a fresh sign-in within five minutes), a single-use ticket and strict input and output limits. Nothing typed or shown is kept.
-- **Power controls.** Restart, Sleep and Shut down, each allowed separately on the computer, with a confirmation and an audit record.
-- **Wake-on-LAN through a peer relay.** Another Remote computer on the same network sends the magic packet, or the dashboard itself when it shares the network (`REMOTE_WAKE_DIRECT=1`).
-- **Health.** Each host reports capture state, uptime, load, displays, encoders, network adapters and versions, and the dashboard shows only what a host shares.
-
-**Records and safety**
-
-- **Activity and security history.** Session history, activity events and a separate **security audit** that is never pruned, including refused sign-ins, pairing, invitations, history deletions, power requests and terminal use.
-- **Host controls.** **Emergency lock**, **Disconnect now**, a viewer allow list, notifications and a notification area icon. Widening any limit is refused while a dashboard link is up.
-- **Updates.** Both apps check GitHub releases and offer only releases whose manifest is signed with your **Ed25519** key. The host app downloads, verifies and runs the installer. The dashboard shows the update to the owner, who updates the deployment.
+- Added permanent account IDs, username changes, account deletion and ownership transfer. Existing account data upgrades to schema 4.
+- Updated dashboard settings, per-person permissions and the Windows setup walkthrough. Added a Files tab and extended Terminal access to accounts with permission.
+- Added automatic reconnection, live quality tuning, hidden-tab handling, color reporting and virtual display controls.
+- Archived OIDC/SSO, gaming mode, guest links, Moonlight Web settings, privacy mode, monitor arrangement and the multiple-monitors view on [the scrapped branch](https://github.com/useremote/remote/tree/scrapped). The branch also holds ideas for organizations with multiple owners and multi-use View Only invites.
 
 ## Architecture
 
@@ -115,7 +100,7 @@ npm run host               # builds the engine, the window UI and the host app
 npm run host -- --installer   # per-user NSIS installer
 ```
 
-In the host app choose **Pair**. Enter the code it shows in **Add device** in the dashboard, or choose **Pair on this device** to confirm in the browser, then choose **Start**. If the app hasn't found the dashboard, choose **Enter a code from the dashboard** in the pair dialog and enter the code **Add device** shows, such as `remote.example.com/K7QM2-XPA4R`. Full commands, tests and CI are in [docs/development.md](docs/development.md).
+In the host app choose **Pair**. Enter the code it shows in **Add device** in the dashboard, or choose **Pair on this device** to confirm in the browser, then choose **Start** if hosting is stopped. If the app hasn't found the dashboard, choose **Enter a code from the dashboard** in the pair dialog and enter the code **Add device** shows, such as `remote.example.com/K7QM2-XPA4R`. Full commands, tests and CI are in [docs/development.md](docs/development.md).
 
 | Command | Purpose |
 | --- | --- |
@@ -127,7 +112,7 @@ In the host app choose **Pair**. Enter the code it shows in **Add device** in th
 
 ## Configuration
 
-The dashboard reads environment variables such as `REMOTE_ORIGIN`, `REMOTE_SMTP_URL` and `REMOTE_RELEASE_PUBLIC_KEY`. Put it behind a TLS-terminating proxy for real use. Every variable, the host app's settings files and the deployment examples are in [docs/configuration.md](docs/configuration.md). The engine's stream settings and the invitation contract are in [docs/settings.md](docs/settings.md).
+The dashboard reads environment variables such as `REMOTE_ORIGIN`, `REMOTE_TRUST_PROXY` and `REMOTE_RELEASE_PUBLIC_KEY`. Put it behind a TLS-terminating proxy for real use. Every variable, the host app's settings files and the deployment examples are in [docs/configuration.md](docs/configuration.md). The engine's stream settings and the invitation contract are in [docs/settings.md](docs/settings.md).
 
 ## Security
 

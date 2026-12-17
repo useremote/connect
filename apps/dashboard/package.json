@@ -20,7 +20,6 @@
     "@remote/ui": "*",
     "@simplewebauthn/browser": "14.2.0",
     "@simplewebauthn/server": "14.2.0",
-    "nodemailer": "10.6.6",
     "preact": "11.3.0",
     "qrcode": "1.5.4",
     "react": "19.3.1",
@@ -30,7 +29,6 @@
   "devDependencies": {
     "@tailwindcss/cli": "4.3.5",
     "@types/node": "26.6.12",
-    "@types/nodemailer": "8.0.2",
     "@types/qrcode": "1.5.6",
     "@types/react": "19.3.3",
     "@types/react-dom": "19.3.0",

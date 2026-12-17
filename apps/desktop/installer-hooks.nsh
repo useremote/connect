@@ -11,8 +11,8 @@
 ; the bundled files into an admin-only folder, checks their SHA-256 there against hashes fixed at build time and
 ; installs them with pnputil, or stops at the first mismatch. Declining the prompt still installs Remote; Settings
 ; then shows the driver missing, and running the installer again offers it again. Silent installs (/S) prompt
-; too. Uninstalling removes the driver the same way, once Remote put it there. The app itself never installs or
-; elevates anything.
+; too. Uninstalling removes the driver the same way, once Remote put it there. Remote settings uses the same
+; embedded script and prompts separately when the user chooses Install or Remove.
 
 !include "${TAURIDIR}\installer-vdd.nsh"
 !define REMOTE_VDD_DIR "Remote Virtual Display Driver"
@@ -115,7 +115,7 @@
   ${GetOptions} $InstallerArgs "/NOVDD" $R0
   ${If} ${Errors}
   ${AndIf} ${IsNativeAMD64}
-    ; Already there (from an earlier install, or the driver's own installer): no prompt, so updates stay quiet.
+    ; An existing driver can still be missing its configuration.
     StrCpy $R1 0
     StrCpy $R2 ""
     ${Do}
@@ -131,6 +131,12 @@
     ${Loop}
     ${If} $R2 != ""
       DetailPrint "Virtual Display Driver is already installed."
+      ${IfNot} ${FileExists} "C:\VirtualDisplayDriver\vdd_settings.xml"
+        !insertmacro RemoteVddRun settings ""
+        ${If} $R0 != 0
+          DetailPrint "Could not create virtual display settings ($R0)."
+        ${EndIf}
+      ${EndIf}
     ${Else}
       DetailPrint "Installing Virtual Display Driver (Windows asks for permission)..."
       !insertmacro RemoteVddRun install "$INSTDIR\vdd"

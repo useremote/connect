@@ -71,7 +71,7 @@ await writeFile(
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="color-scheme" content="dark">
-    <title>Remote</title>
+    <title>${process.env.REMOTE_BUILD_CHANNEL === "dev" ? "Remote (Dev)" : "Remote"}</title>
     <link rel="preload" href="/assets/inter.woff2" as="font" type="font/woff2" crossorigin>
     <link rel="stylesheet" href="/assets/app.css">
     <script type="module" src="/assets/app.js"></script>

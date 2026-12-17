@@ -77,4 +77,4 @@ export async function qrDataUrl(secret: string, account: string) {
   return `data:image/svg+xml;base64,${Buffer.from(svg).toString("base64")}`;
 }
 
-export const accountLabel = (email: string, name: string) => email || name || config.rpID;
+export const accountLabel = (username: string, name: string) => username || name || config.rpID;

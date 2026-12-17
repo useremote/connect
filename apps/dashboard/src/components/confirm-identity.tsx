@@ -4,21 +4,18 @@
 import { useEffect, useState } from "react";
 import { Button } from "@cloudflare/kumo/components/button";
 import { Dialog } from "@cloudflare/kumo/components/dialog";
-import { FingerprintIcon, IdentificationCardIcon } from "@phosphor-icons/react";
+import { FingerprintIcon } from "@phosphor-icons/react";
 import { authenticatePasskey, call, setStepUpHandler } from "../lib/remote-backend";
 import type { AuthSettings } from "../lib/types";
 import { AuthenticatorCode, CurrentPassword } from "../pages/sign-in";
 
 export type Methods = AuthSettings & { passkeys: unknown[] };
 
-/**
- * The dialog itself. `methods` opens it. Single sign-on leaves the page, so it is offered only where the page can finish
- * the proof when it comes back (`ssoNext`, the terminal).
- */
-export function ConfirmIdentity({ methods, description, cancel, retry, ssoNext }: {
-  methods?: Methods; description: string; cancel: () => void; retry: () => void; ssoNext?: string;
+/** The dialog itself. `methods` opens it. */
+export function ConfirmIdentity({ methods, description, cancel, retry }: {
+  methods?: Methods; description: string; cancel: () => void; retry: () => void;
 }) {
-  const [busy, setBusy] = useState<"passkey" | "password" | "sso" | null>(null);
+  const [busy, setBusy] = useState<"passkey" | "password" | null>(null);
   const [password, setPassword] = useState("");
   const [code, setCode] = useState("");
   const [error, setError] = useState("");
@@ -36,11 +33,6 @@ export function ConfirmIdentity({ methods, description, cancel, retry, ssoNext }
     setBusy(method);
     setError("");
     try {
-      if (method === "sso") {
-        const { url } = await call<{ url: string }>("POST", "/api/auth/reverify/sso", { next: ssoNext });
-        location.assign(url);
-        return;
-      }
       if (method === "passkey") await authenticatePasskey("reverify");
       else await call("POST", "/api/auth/reverify/password", { password, code });
       reset();
@@ -72,9 +64,6 @@ export function ConfirmIdentity({ methods, description, cancel, retry, ssoNext }
             <Button className="w-full justify-center" variant={methods.password ? "secondary" : "primary"} icon={<FingerprintIcon />} disabled={!!busy} loading={busy === "passkey"} onClick={() => void confirm("passkey")}>
               Continue with passkey
             </Button>
-          )}
-          {ssoNext && methods?.sso?.linked && (
-            <Button className="w-full justify-center" icon={<IdentificationCardIcon />} disabled={!!busy} loading={busy === "sso"} onClick={() => void confirm("sso")}>Single sign-on</Button>
           )}
           <Button className="w-full justify-center" variant="ghost" disabled={!!busy} onClick={close}>Cancel</Button>
         </div>

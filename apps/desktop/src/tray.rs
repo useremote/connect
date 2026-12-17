@@ -1,19 +1,15 @@
 //! The notification area icon and its menu, Windows notifications, and the one running copy of Remote.
 //!
-//! The icon's tooltip and first menu line always say what Remote is doing, so a stream is visible even with the
+//! The icon's tooltip says what Remote is doing, so a stream is visible even with the
 //! window closed. Locking works from the menu; unlocking only in the window, where it asks first.
 use tauri::{
     AppHandle, Manager, Wry,
-    menu::{Menu, MenuItem, PredefinedMenuItem},
+    menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent},
 };
 
 pub struct Tray {
     icon: TrayIcon<Wry>,
-    status: MenuItem<Wry>,
-    disconnect: MenuItem<Wry>,
-    lock: MenuItem<Wry>,
-    end_terminal: MenuItem<Wry>,
 }
 
 /// The facts the icon shows. Compared each second; the icon changes only when they do.
@@ -31,7 +27,7 @@ pub struct Shown {
 }
 
 impl Shown {
-    /// One line for the menu and the tooltip.
+    /// One line for the tooltip.
     pub fn line(&self) -> String {
         if self.locked {
             return "Emergency lock is on".into();
@@ -59,35 +55,25 @@ impl Shown {
 
     /// Windows cuts tooltips at 127 characters.
     pub fn tooltip(&self) -> String {
-        let text = format!("Remote: {}", self.line());
+        let text = format!("{}: {}", crate::channel::display_name(), self.line());
         if text.chars().count() <= 127 { text } else { text.chars().take(126).chain(['…']).collect() }
     }
 }
 
 pub fn build(app: &AppHandle) -> tauri::Result<Tray> {
-    let status = MenuItem::with_id(app, "status", "Starting", false, None::<&str>)?;
-    let open = MenuItem::with_id(app, "open", "Open Remote", true, None::<&str>)?;
-    let disconnect = MenuItem::with_id(app, "disconnect", "Disconnect now", true, None::<&str>)?;
     let lock = MenuItem::with_id(app, "lock", "Emergency lock", true, None::<&str>)?;
-    let end_terminal = MenuItem::with_id(app, "end-terminal", "End terminal", false, None::<&str>)?;
-    let menu = Menu::with_items(app, &[
-        &status,
-        &PredefinedMenuItem::separator(app)?,
-        &open,
-        &disconnect,
-        &end_terminal,
-        &lock,
-        &PredefinedMenuItem::separator(app)?,
-    ])?;
+    let force_quit = MenuItem::with_id(app, "force-quit", "Force quit", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&lock, &force_quit])?;
     let mut builder = TrayIconBuilder::with_id("main")
-        .tooltip("Remote")
+        .tooltip(crate::channel::display_name())
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {
-            "open" => show_main(app),
-            "disconnect" => crate::tray_disconnect(app),
+            // Force quit is never gated: a stream with limited access hides and protects the window, and that is
+            // exactly when the person at this computer most needs a way out.
+            "force-quit" => force_quit_now(),
+            _ if restricted() => {}
             "lock" => crate::tray_lock(app),
-            "end-terminal" => crate::tray_end_terminal(),
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {
@@ -99,18 +85,180 @@ pub fn build(app: &AppHandle) -> tauri::Result<Tray> {
         builder = builder.icon(icon.clone());
     }
     let icon = builder.build(app)?;
-    Ok(Tray { icon, status, disconnect, lock, end_terminal })
+    Ok(Tray { icon })
 }
 
 impl Tray {
     pub fn show(&self, shown: &Shown) {
         let _ = self.icon.set_tooltip(Some(shown.tooltip()));
-        let _ = self.status.set_text(shown.line());
-        let _ = self.disconnect.set_text(if shown.held { "Reconnect" } else { "Disconnect now" });
-        let _ = self.disconnect.set_enabled(!shown.locked);
-        let _ = self.lock.set_text(if shown.locked { "Open Remote to unlock" } else { "Emergency lock" });
-        let _ = self.end_terminal.set_enabled(shown.terminal.is_some());
     }
+}
+
+#[cfg(windows)]
+static ENGINE_JOB: std::sync::Mutex<Option<std::os::windows::io::OwnedHandle>> =
+    std::sync::Mutex::new(None);
+
+/// Keep engine processes reachable for Force quit, including while a stream is winding down.
+pub(crate) fn spawn_engine(
+    command: &mut tokio::process::Command,
+) -> std::io::Result<tokio::process::Child> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
+
+        let mut job = ENGINE_JOB.lock().unwrap_or_else(|e| e.into_inner());
+        if job.is_none() {
+            // SAFETY: null arguments request default security and an unnamed job.
+            let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+            if handle.is_null() {
+                return Err(std::io::Error::last_os_error());
+            }
+            // The engines also end if this process dies any other way, such as Task Manager.
+            // SAFETY: a zeroed limits block with only the kill flag set, for the job just created.
+            unsafe {
+                let mut limits: windows_sys::Win32::System::JobObjects::JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+                limits.BasicLimitInformation.LimitFlags = windows_sys::Win32::System::JobObjects::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                windows_sys::Win32::System::JobObjects::SetInformationJobObject(
+                    handle,
+                    windows_sys::Win32::System::JobObjects::JobObjectExtendedLimitInformation,
+                    (&raw const limits).cast(),
+                    size_of::<windows_sys::Win32::System::JobObjects::JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                );
+            }
+            // SAFETY: CreateJobObjectW returned a new owned handle.
+            *job = Some(unsafe { OwnedHandle::from_raw_handle(handle) });
+        }
+        let mut child = command.spawn()?;
+        let job_handle = job.as_ref().unwrap().as_raw_handle();
+        // SAFETY: the job and the newly spawned child own both handles during the call.
+        if let Some(process) = child.raw_handle() {
+            if unsafe { AssignProcessToJobObject(job_handle, process) } == 0 {
+                let error = std::io::Error::last_os_error();
+                let _ = child.start_kill();
+                return Err(error);
+            }
+        }
+        Ok(child)
+    }
+    #[cfg(not(windows))]
+    command.spawn()
+}
+
+/// Ends the whole app now, like ending the task in Task Manager: the engines and capture processes first
+/// (best effort), then the process itself with no cleanup that could keep it alive.
+fn force_quit_now() -> ! {
+    // If anything below blocks, this still ends the process.
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        hard_exit();
+    });
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+
+        // Held through exit so an engine cannot start after termination.
+        let job = ENGINE_JOB.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(job) = job.as_ref() {
+            // SAFETY: the handle remains valid while the guard is held.
+            unsafe { TerminateJobObject(job.as_raw_handle(), 1) };
+        }
+        hard_exit()
+    }
+    #[cfg(not(windows))]
+    hard_exit()
+}
+
+fn hard_exit() -> ! {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+        // SAFETY: the pseudo handle for this process; the call does not return.
+        unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+    }
+    std::process::exit(0)
+}
+
+static RESTRICTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn restricted() -> bool {
+    RESTRICTED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(windows)]
+fn protect(window: &tauri::WebviewWindow, protected: bool) -> tauri::Result<()> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+    };
+    let hwnd = window.hwnd()?.0;
+    let affinity = if protected { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE };
+    // The HWND belongs to this process and the call runs on the window thread.
+    if unsafe { SetWindowDisplayAffinity(hwnd, affinity) } == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn protect(window: &tauri::WebviewWindow, protected: bool) -> tauri::Result<()> {
+    window.set_content_protected(protected)
+}
+
+pub(crate) async fn on_window_thread(
+    app: &AppHandle,
+    apply: impl FnOnce() -> tauri::Result<()> + Send + 'static,
+) -> tauri::Result<()> {
+    let (send, recv) = tokio::sync::oneshot::channel();
+    app.run_on_main_thread(move || { let _ = send.send(apply()); })?;
+    recv.await.map_err(std::io::Error::other)?
+}
+
+pub async fn show_settings(window: &tauri::WebviewWindow) -> tauri::Result<()> {
+    let app = window.app_handle().clone();
+    let window = window.clone();
+    on_window_thread(&app, move || {
+        if restricted() { protect(&window, true)?; }
+        window.show()
+    }).await
+}
+
+fn set_window_privacy(app: &AppHandle, active: bool) -> tauri::Result<()> {
+    for window in app.webview_windows().into_values() {
+        protect(&window, active)?;
+    }
+    RESTRICTED.store(active, std::sync::atomic::Ordering::SeqCst);
+    Ok(())
+}
+
+/// Owned by the bridge until capture ends, including early returns on disconnect.
+#[derive(Default)]
+pub struct Privacy {
+    active: bool,
+}
+
+impl Privacy {
+    pub async fn apply(&mut self, access: &str) -> tauri::Result<()> {
+        let active = access != "full";
+        if !active && !self.active { return Ok(()); }
+        let Some(app) = crate::APP.get() else { return Ok(()); };
+        // Keep cleanup armed if a transition fails or the bridge is cancelled during it.
+        self.active = true;
+        on_window_thread(app, move || set_window_privacy(app, active)).await?;
+        self.active = active;
+        Ok(())
+    }
+
+    fn restore(&mut self) {
+        if !std::mem::take(&mut self.active) { return; }
+        if let Some(app) = crate::APP.get() {
+            let _ = app.run_on_main_thread(move || { let _ = set_window_privacy(app, false); });
+        }
+    }
+}
+
+impl Drop for Privacy {
+    fn drop(&mut self) { self.restore(); }
 }
 
 pub fn show_main(app: &AppHandle) {

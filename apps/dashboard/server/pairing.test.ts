@@ -1,5 +1,6 @@
 // Pair on device: the computer opens /devices/pair?request=<id> and the owner confirms in the browser.
 import assert from "node:assert/strict";
+import { createHash, createHmac, randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -20,12 +21,13 @@ assert.ok(addr && typeof addr === "object");
 const base = "http://127.0.0.1:" + addr.port;
 const ws = base.replace("http:", "ws:");
 update(d => {
-  d.owner = { id: "owner", name: "Owner", email: "owner@example.test" };
+  d.owner = { id: "owner", name: "Owner", username: "owner" };
   d.devices.push({ id: "b".repeat(32), name: "Shared", type: "desktop", settings: {} } as never);
-  d.grants.push({ id: "member", email: "member@example.test", deviceId: "b".repeat(32), access: "full", expiresAt: null, inviteUntil: Date.now() + 60_000, accepted: true });
+  (d.members ??= []).push({ id: "member", username: "member", name: "member", createdAt: new Date().toISOString() });
+  d.grants.push({ id: "member", userId: "member", deviceId: "b".repeat(32), access: "full", expiresAt: null, inviteUntil: Date.now() + 60_000, accepted: true });
 });
 const owner = "__Host-remote_session=" + createSession(load().revision);
-const member = "__Host-remote_session=" + memberSession("member@example.test");
+const member = "__Host-remote_session=" + memberSession("member");
 const realNow = Date.now;
 let offset = 0;
 Date.now = () => realNow() + offset;
@@ -95,6 +97,63 @@ test("pairing by code uses the request up too", async () => {
   assert.equal((await enrolled).op, "enrolled");
   assert.equal((await api("/api/devices/requests/preview", { request })).status, 400);
   assert.equal((await api("/api/devices/requests/confirm", { request })).status, 400);
+});
+
+test("a queued unpair requires the old pairing and confirms retries after revocation", async () => {
+  verify(Date.now());
+  const { socket, code } = await waiting("Offline computer");
+  const enrolled = receive(socket);
+  assert.equal((await api("/api/devices", { pairingCode: code })).status, 201);
+  const { deviceId, credential } = await enrolled;
+  const hash = createHash("sha256").update(credential).digest("base64url");
+  const key = createHash("sha256").update("remote host revocation v1\0" + hash).digest();
+  const headers = { "x-remote-device": deviceId, authorization: `Bearer ${credential}` };
+  const connected = new WebSocket(ws + "/api/host", { headers });
+  try {
+    assert.equal((await receive(connected)).op, "paired");
+    const attempt = async (valid: boolean) => {
+      const client = randomBytes(32).toString("base64url");
+      const notice = new WebSocket(ws + "/api/host/revoke", { headers: {
+        "x-remote-device": deviceId, "x-remote-challenge": client,
+      } });
+      try {
+        const { challenge, proof } = await receive(notice);
+        const tag = (label: string) => createHmac("sha256", key)
+          .update(`${label}:${deviceId}:${client}:${challenge}`).digest("base64url");
+        assert.equal(proof, tag("dashboard"));
+        const confirmation = valid ? receive(notice) : once(notice, "close");
+        notice.send(JSON.stringify({ proof: valid ? tag("unpair") : proof }));
+        if (valid) assert.deepEqual(await confirmation, { confirmation: tag("confirmed") });
+        else assert.equal((await confirmation)[0], 1008);
+      } finally {
+        notice.terminate();
+      }
+    };
+
+    await attempt(false);
+    assert.ok(load().devices.some(device => device.id === deviceId));
+    const closed = once(connected, "close", { signal: AbortSignal.timeout(3000) });
+    await attempt(true);
+    assert.equal((await closed)[0], 4401);
+    assert.ok(!load().devices.some(device => device.id === deviceId));
+    await attempt(true); // Handles a lost acknowledgement without recreating the device.
+
+    const reconnect = new WebSocket(ws + "/api/host", { headers });
+    await new Promise<void>((resolve, reject) => {
+      reconnect.once("error", reject);
+      reconnect.once("open", () => { reconnect.terminate(); reject(Error("Revoked host was accepted")); });
+      reconnect.once("unexpected-response", (_request, response) => {
+        response.resume();
+        try {
+          assert.equal(response.statusCode, 401);
+          assert.equal(response.headers["x-remote-credential"], "revoked");
+          resolve();
+        } catch (error) { reject(error); }
+      });
+    });
+  } finally {
+    connected.terminate();
+  }
 });
 
 test("only the owner may preview, confirm or deny, and confirming needs a recent sign-in", async () => {
@@ -286,4 +345,18 @@ test("discovery drops port zero and contains both kinds of send failure", async 
   } finally {
     socket.close();
   }
+});
+
+test("changes are accepted only from the dashboard's own origin, never from another spelling of this computer", async () => {
+  // The Remote app reaches a local dashboard at 127.0.0.1, so the page it opens for Pair on device must be on the
+  // dashboard's own origin (localhost), or signing in there is refused. The check itself stays strict.
+  const send = (from: string) => fetch(base + "/api/devices/requests/preview", {
+    method: "POST", headers: { origin: from, cookie: owner, "content-type": "application/json" }, body: JSON.stringify({ request: "x".repeat(43) }),
+  });
+  const refused = await send(base);
+  assert.equal(refused.status, 403);
+  assert.equal(((await refused.json()) as { error: string }).error, "This request didn't come from Remote.");
+  assert.equal((await send("http://127.0.0.1:5173")).status, 403);
+  assert.equal((await send("http://evil.example")).status, 403);
+  assert.notEqual((await send(origin)).status, 403, "the configured origin is accepted");
 });

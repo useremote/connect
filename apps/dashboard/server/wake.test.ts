@@ -25,7 +25,7 @@ const addr = server.address();
 assert.ok(addr && typeof addr === "object");
 const base = "http://127.0.0.1:" + addr.port;
 const ws = base.replace("http:", "ws:");
-update(d => { d.owner = { id: "owner", name: "Owner", email: "owner@example.test" }; });
+update(d => { d.owner = { id: "owner", name: "Owner", username: "owner" }; });
 const owner = "__Host-remote_session=" + createSession(load().revision);
 
 after(() => {
@@ -166,8 +166,8 @@ test("network details and Wake are the owner's alone", async () => {
   assert.equal(load().devices.find(d => d.id === id)?.wake?.adapters[0]?.mac, "02:aa:00:00:00:01", "kept with the device");
   await closed(host);
 
-  const member = memberSession("m@example.test", d => {
-    d.grants.push({ id: "g-wake", email: "m@example.test", deviceId: id, access: "full", accepted: true, inviteUntil: 0, expiresAt: null });
+  const member = memberSession("m-u", d => {
+    (d.members ??= []).push({ id: "m-u", username: "m-u", name: "m-u", createdAt: new Date().toISOString() }); d.grants.push({ id: "g-wake", userId: "m-u", deviceId: id, access: "full", accepted: true, inviteUntil: 0, expiresAt: null });
   });
   const cookie = "__Host-remote_session=" + member;
   const dashboard = await (await api("/api/dashboard", "GET", undefined, cookie)).text();

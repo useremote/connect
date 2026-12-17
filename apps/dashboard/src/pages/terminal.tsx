@@ -4,24 +4,28 @@ import { memo, useCallback, useEffect, useRef, useState, type ClipboardEvent, ty
 import { Banner } from "@cloudflare/kumo/components/banner";
 import { Button } from "@cloudflare/kumo/components/button";
 import { Empty } from "@cloudflare/kumo/components/empty";
-import { StopIcon, TerminalWindowIcon } from "@phosphor-icons/react";
+import { TerminalWindowIcon, XCircleIcon } from "@phosphor-icons/react";
+import { Keys } from "@remote/ui/keys";
 import {
   Bucket, INPUT_BURST_BYTES, INPUT_BYTES_PER_SECOND, INPUT_MAX_BYTES, MAX_COLS, MAX_ROWS, MIN_COLS, MIN_ROWS, PASTE_MAX_BYTES, utf8Bytes,
 } from "@remote/shared/terminal";
-import { call, ReverificationRequired } from "../lib/remote-backend";
+import { call, checkAllowed, ReverificationRequired } from "../lib/remote-backend";
 import { ConfirmIdentity, type Methods } from "../components/confirm-identity";
 import { navigate } from "../lib/router";
 import { toasts, useStore } from "../lib/store";
-import { chunks, keyInput, LEAVE_KEY, leavesTerminal, PALETTE, Screen, type Cell, type Style } from "../lib/vt";
-import { LocalTimestamp, PageHeader } from "../components/common";
+import { isAdmin } from "../lib/access";
+import { chunks, keyInput, LEAVE_KEY, leavesTerminal, Screen, type Cell, type Style } from "../lib/vt";
+import { LocalTimestamp, SectionHeading } from "../components/common";
+import { DeviceHeader } from "./device";
 import { AppShell } from "../components/shell";
 
 type Active = { id: string; device: string; user: string; client: string; since: string; state: "open" | "opening"; idleEndsAt: string; endsAt: string };
 type Availability = { available: boolean; reason?: string; limits: { idleMinutes: number; hours: number }; active?: Active };
 type Phase = "checking" | "idle" | "opening" | "open" | "ended";
 
-const FG = PALETTE[7];
-const BG = "#0d1117";
+// Colours are CSS variables (--term-* in app.css), so the screen follows Kumo's light and dark themes.
+const FG = "var(--term-fg)";
+const BG = "var(--term-bg)";
 
 function css(style: Style): Record<string, string> | undefined {
   if (style.fg === undefined && style.bg === undefined && !style.inverse) return;
@@ -53,7 +57,9 @@ function leave(from: HTMLElement) {
 
 export function TerminalPage({ id }: { id: string }) {
   const device = useStore(s => s.devices.find(d => d.id === id));
-  const owner = useStore(s => s.me?.role === "Admin");
+  const admin = useStore(s => isAdmin(s.me));
+  // Admins always have it; a User only if their account includes it (the server says so on the device).
+  const owner = admin || device?.terminal === true;
   const crumbs = [{ label: "Devices", href: "/devices" }, { label: device?.name ?? "Device", href: `/devices/${id}` }, { label: "Terminal" }];
   if (!device)
     return (
@@ -64,11 +70,12 @@ export function TerminalPage({ id }: { id: string }) {
   if (!owner)
     return (
       <AppShell crumbs={crumbs}>
-        <Empty title="Only the owner can use the terminal" contents={<Button onClick={() => navigate(`/devices/${id}`)}>Back to device</Button>} />
+        <Empty title="Your account doesn't include the terminal" contents={<Button onClick={() => navigate(`/devices/${id}`)}>Back to device</Button>} />
       </AppShell>
     );
   return (
     <AppShell crumbs={crumbs}>
+      <DeviceHeader device={device} tab="terminal" />
       <TerminalView id={id} name={device.name} />
     </AppShell>
   );
@@ -203,6 +210,14 @@ function TerminalView({ id, name }: { id: string; name: string }) {
     // The last terminal's screen goes, so nothing from it is mistaken for the new one.
     screen.current = null;
     let ticket: string;
+    // Ask first: a terminal that is no longer allowed says so at once. The server checks again on the ticket, the socket and every message.
+    if (!(await checkAllowed(id, "terminal"))) {
+      if (!current()) return;
+      setEnded("Your account can't open a terminal on this computer any more.");
+      setPhase("ended");
+      void refresh();
+      return;
+    }
     try {
       ({ ticket } = await call<{ ticket: string }>("POST", `/api/devices/${id}/terminal`));
     } catch (e) {
@@ -262,24 +277,6 @@ function TerminalView({ id, name }: { id: string; name: string }) {
       void refresh();
     };
   };
-
-  // A return URL alone is never enough to start a terminal. Consume the provider proof first.
-  useEffect(() => {
-    const result = new URLSearchParams(location.search).get("reverify");
-    if (!result) return;
-    history.replaceState(history.state, "", location.pathname);
-    const failed = () => toasts.add({ title: "Couldn't confirm your identity with single sign-on. Try again.", variant: "error", timeout: 6000 });
-    if (result !== "sso") { failed(); return; }
-    setPhase("opening");
-    const mine = attempt.current;
-    void call("POST", "/api/auth/reverify/sso/finish", { next: location.pathname }).then(() => {
-      if (attempt.current === mine) void open();
-    }, () => {
-      if (attempt.current !== mine) return;
-      setPhase("idle");
-      failed();
-    });
-  }, []);
 
   /** Ends the terminal, or stops it opening: a ticket request still on its way is dropped and a socket still connecting closed. */
   const end = () => {
@@ -367,12 +364,12 @@ function TerminalView({ id, name }: { id: string; name: string }) {
 
   return (
     <>
-      <PageHeader
+      <SectionHeading
         title="Terminal"
         description={`PowerShell on ${name}, as the Windows account Remote runs as there, started without administrator rights. It ends after ${limits.idleMinutes} minutes without input, after ${limits.hours} hours, and when you leave this page.`}
         actions={
           phase === "open" || phase === "opening" ? (
-            <Button variant="destructive" icon={<StopIcon />} onClick={end}>End terminal</Button>
+            <Button variant="destructive" icon={<XCircleIcon />} onClick={end}>End terminal</Button>
           ) : (
             <Button variant="primary" icon={<TerminalWindowIcon />} disabled={!canOpen || !info?.available || !!other} onClick={() => void open()}>
               Open terminal
@@ -380,7 +377,7 @@ function TerminalView({ id, name }: { id: string; name: string }) {
           )
         }
       />
-      <ConfirmIdentity methods={methods} description={`Verify your identity to open a terminal on ${name}.`} ssoNext={location.pathname}
+      <ConfirmIdentity methods={methods} description={`Verify your identity to open a terminal on ${name}.`}
         cancel={() => setMethods(undefined)} retry={() => { setMethods(undefined); void open(); }} />
       {problem && <Banner variant="error" title="Couldn't check this computer" description={problem} />}
       {other && (
@@ -388,14 +385,14 @@ function TerminalView({ id, name }: { id: string; name: string }) {
           variant="alert"
           title="A terminal is already open on this computer"
           description={`${other.user}, ${other.client || "another browser"}${other.state === "opening" ? ", opening" : ""}. End it to open a new one.`}
-          action={<Banner.Action variant="secondary" icon={<StopIcon />} onClick={() => void endOther(other)}>End terminal</Banner.Action>}
+          action={<Banner.Action variant="secondary" icon={<XCircleIcon />} onClick={() => void endOther(other)}>End terminal</Banner.Action>}
         />
       )}
       {!other && info && !info.available && canOpen && <Banner variant="alert" title="The terminal is unavailable" description={info.reason} />}
       {phase === "ended" && ended && <Banner variant="secondary" title="Terminal ended" description={ended} />}
       <div
         ref={area}
-        className="relative h-[max(20rem,calc(100svh-22rem))] overflow-hidden rounded-lg border border-kumo-line bg-[#0d1117] terminal-screen text-sm leading-[1.25] text-[#d0d7de]"
+        className="relative h-[max(18rem,calc(100svh-30rem))] overflow-hidden rounded-lg bg-kumo-recessed ring ring-kumo-line terminal-screen"
         onMouseUp={() => { if (!document.getSelection()?.toString()) input.current?.focus(); }}
       >
         <span ref={probe} aria-hidden className="invisible absolute top-0 left-0 whitespace-pre">WWWWWWWWWW</span>
@@ -418,7 +415,7 @@ function TerminalView({ id, name }: { id: string; name: string }) {
               {live && s.cursorVisible && (
                 <span
                   aria-hidden
-                  className={focused ? "absolute bg-[#d0d7de]/70" : "absolute outline outline-1 outline-[#d0d7de]/70"}
+                  className={focused ? "terminal-cursor absolute" : "terminal-cursor terminal-cursor-idle absolute"}
                   style={{ left: `${s.x * cell.current.width}px`, top: `${s.y * cell.current.height}px`, width: `${cell.current.width}px`, height: `${cell.current.height}px` }}
                 />
               )}
@@ -430,11 +427,17 @@ function TerminalView({ id, name }: { id: string; name: string }) {
           </div>
         )}
       </div>
-      <p id="terminal-help" className="text-sm text-kumo-subtle">
-        Ctrl+C interrupts, or copies when text is selected. Ctrl+V pastes from this browser. Tab completes in the shell; {LEAVE_KEY} moves
-        focus out of the terminal. What you type and see is never recorded; opening and closing are in the security history.
-        {info?.active && phase === "open" && <> Ends at the latest <LocalTimestamp timestamp={info.active.endsAt} />.</>}
-      </p>
+      <div id="terminal-help" className="grid gap-2 text-base text-kumo-subtle">
+        <ul className="grid gap-1.5">
+          <li className="flex flex-wrap items-center gap-x-2"><Keys keys="Ctrl+C" /> <span>Interrupts, or copies when text is selected.</span></li>
+          <li className="flex flex-wrap items-center gap-x-2"><Keys keys="Ctrl+V" /> <span>Pastes from this browser.</span></li>
+          <li className="flex flex-wrap items-center gap-x-2"><Keys keys={LEAVE_KEY} /> <span>Moves focus out of the terminal. Tab completes in the shell.</span></li>
+        </ul>
+        <p>
+          What you type and see is never recorded; opening and closing are in the security history.
+          {info?.active && phase === "open" && <> Ends at the latest <LocalTimestamp timestamp={info.active.endsAt} />.</>}
+        </p>
+      </div>
     </>
   );
 }

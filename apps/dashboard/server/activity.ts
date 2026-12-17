@@ -29,24 +29,24 @@ export function clientName(userAgent: unknown) {
   return browser && system ? `${browser} on ${system}` : browser ?? system ?? "";
 }
 
-type Category = "Session" | "Device" | "Pairing" | "Sign-in" | "Settings" | "Invite" | "User" | "History" | "Power" | "Terminal";
+type Category = "Session" | "Device" | "Pairing" | "Sign-in" | "Settings" | "Invite" | "User" | "History" | "Power" | "Terminal" | "Files";
 /** The access a stream ran with. Journals from before it was recorded list it as unknown. */
 type Mode = "full" | "user" | "view";
 const MODES: readonly string[] = ["full", "user", "view"];
 /** Events about who may sign in, reach a device or change the record. The rest is ordinary activity. */
-const SECURITY: readonly string[] = ["Sign-in", "Pairing", "Invite", "User", "History", "Power", "Settings", "Terminal"];
+const SECURITY: readonly string[] = ["Sign-in", "Pairing", "Invite", "User", "History", "Power", "Settings", "Terminal", "Files"];
 const SECURITY_SQL = SECURITY.map(t => `'${t}'`).join(",");
 /** Ordinary activity rows kept. Security rows are never pruned, so a flood of sessions cannot erase them. */
 const ORDINARY_KEEP = Number(process.env.REMOTE_TEST_ORDINARY_KEEP) || 50_000;
 /**
- * Routine events kept per person, for sign-ins and for the terminal: successful member sign-ins, sign-outs, and members' refused attempts to
- * reach the owner-only terminal. A member signing in and out or retrying the terminal in a loop could otherwise grow
+ * Routine events kept per person, for sign-ins and for the terminal: successful member sign-ins, sign-outs, and refused attempts to
+ * reach a terminal the account doesn't have. A member signing in and out or retrying the terminal in a loop could otherwise grow
  * the journal without limit and bury the owner's other security events. The cap is applied as each one is recorded,
  * and they are listed apart from other security events. Every other security event is still never pruned.
  */
 const ROUTINE_KEEP = Number(process.env.REMOTE_TEST_ROUTINE_KEEP) || 500;
 const ROUTINE: readonly (readonly [Category, string])[] = [["Sign-in", "Member signed in"], ["Sign-in", "Signed out"],
-  ["Terminal", "Terminal refused: not the owner"]];
+  ["Terminal", "Terminal refused: not allowed"], ["Terminal", "Terminal refused: not the owner"]];
 const ROUTINE_SQL = "(" + ROUTINE.map(([tag, text]) => `(tag='${tag}' AND text='${text}')`).join(" OR ") + ")";
 const routine = (tag: string, text: string) => ROUTINE.some(([t, x]) => t === tag && x === text);
 /** Routine events in the owner's list, apart from the 1000 other security events so they can't push those out. */
@@ -86,6 +86,8 @@ function setup(db: DatabaseSync) {
   if (!has("streams", "client")) db.exec("ALTER TABLE streams ADD COLUMN client TEXT");
   // Journals from before the access a stream ran with was recorded.
   migrate("streams", "access", () => db.exec("ALTER TABLE streams ADD COLUMN access TEXT"));
+  // Journals from before events named the account they were about: add its permanent id (filled in by the account migration).
+  migrate("activity", "userId", () => db.exec("ALTER TABLE activity ADD COLUMN userId TEXT NOT NULL DEFAULT ''"));
   // Journals from before refused sign-ins were kept apart: add the mark and set it on the ones already recorded.
   migrate("activity", "failure", () => {
     db.exec("ALTER TABLE activity ADD COLUMN failure INTEGER NOT NULL DEFAULT 0");
@@ -171,11 +173,11 @@ function prune(db: DatabaseSync, now: number) {
 }
 
 /** Inserts an event. A refused sign-in is given with the network it is kept and listed by. */
-function record(owner: string, user: string, tag: Category, text: string, target: string, deviceId: string, ip: string, network?: string) {
+function record(owner: string, user: string, tag: Category, text: string, target: string, deviceId: string, ip: string, network?: string, userId = "") {
   journal(db => {
     const now = Date.now();
-    db.prepare("INSERT INTO activity (id,owner,time,user,tag,text,target,ip,deviceId,failure,network) VALUES (?,?,?,?,?,?,?,?,?,?,?)")
-      .run(randomUUID(), owner, new Date(now).toISOString(), user, tag, text, target, ip, deviceId, network === undefined ? 0 : 1, network ?? null);
+    db.prepare("INSERT INTO activity (id,owner,time,user,tag,text,target,ip,deviceId,failure,network,userId) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)")
+      .run(randomUUID(), owner, new Date(now).toISOString(), user, tag, text, target, ip, deviceId, network === undefined ? 0 : 1, network ?? null, userId);
     if (network !== undefined || now - pruned >= PRUNE_EVERY_MS) prune(db, now);
     else if (routine(tag, text)) db.prepare(`DELETE FROM activity WHERE rowid IN (SELECT rowid FROM activity
         WHERE owner=? AND user=? AND tag=? AND failure=0 AND ${ROUTINE_SQL} ORDER BY time DESC, rowid DESC LIMIT -1 OFFSET ?)`)
@@ -183,10 +185,20 @@ function record(owner: string, user: string, tag: Category, text: string, target
   });
 }
 
+/** Writes an acknowledged host event once, even if the host retries after losing the reply. */
+export function recordEmergencyLock(owner: string, deviceId: string, name: string, id: string, locked: boolean, at: number, ip: string) {
+  journal(db => db.prepare(`INSERT INTO activity (id,owner,time,user,tag,text,target,ip,deviceId)
+    VALUES (?,?,?,'Host app','Power',?,?,?,?) ON CONFLICT(id) DO NOTHING`)
+    .run(`emergency-lock:${deviceId}:${id}`, owner, new Date(at).toISOString(),
+      locked ? "Emergency lock turned on" : "Emergency lock turned off", name, ip, deviceId));
+}
+
 // A logging failure must never prevent revocation or disconnect. Call it after the change it records is saved.
-export function activity(owner: string, user: string, tag: Category, text: string, target = "", deviceId = "", ip = "") {
+// `user` is the name shown with the event, as it was then. `userId` is the permanent id of the account it was about,
+// where there is one, so a later rename or removal doesn't break the link.
+export function activity(owner: string, user: string, tag: Category, text: string, target = "", deviceId = "", ip = "", userId = "") {
   try {
-    record(owner, user, tag, text, target, deviceId, ip);
+    record(owner, user, tag, text, target, deviceId, ip, undefined, userId);
   } catch { console.error("Unable to record Remote activity."); }
 }
 
@@ -198,6 +210,11 @@ export function powerRequested(owner: string, user: string, label: string, targe
 /** Records that a terminal opened, throwing if it can't, so a terminal that can't be recorded is closed. Never its contents. */
 export function terminalAudit(owner: string, user: string, text: string, target: string, deviceId: string, ip: string) {
   record(owner, user, "Terminal", text, target, deviceId, ip);
+}
+
+/** Records that a file manager opened, throwing if it can't, so one that can't be recorded is closed. */
+export function filesAudit(owner: string, user: string, text: string, target: string, deviceId: string, ip: string) {
+  record(owner, user, "Files", text, target, deviceId, ip);
 }
 
 /** An IPv4 address, also one mapped into IPv6, or the network of the first `groups` groups of an IPv6 address. */
@@ -341,6 +358,17 @@ export function clearStreams(owner: string, actor: Actor) {
   });
 }
 
+/**
+ * Deletes ordinary activity (anything outside SECURITY, never a refused sign-in) and records who did it. Security
+ * events are never deleted: the category is decided here, from SECURITY, and never by the caller.
+ */
+export function clearActivity(owner: string, actor: Actor) {
+  return audited(owner, actor, "Activity cleared", db => {
+    const count = Number(db.prepare(`DELETE FROM activity WHERE owner=? AND failure=0 AND tag NOT IN (${SECURITY_SQL})`).run(owner).changes);
+    return { count, target: `${count} event${count === 1 ? "" : "s"}` };
+  });
+}
+
 export function finishStream(id: string, reason: string) {
   try {
     journal(db => db.prepare("UPDATE streams SET ended=?, result=? WHERE id=? AND ended IS NULL").run(Date.now(), reason, id));
@@ -381,9 +409,9 @@ export function records(owner: string, member?: string) {
         ORDER BY turn, time DESC, row DESC LIMIT ?`).all(owner, failureLimits.shown) as EventRow[],
     ].sort((a, b) => b.time.localeCompare(a.time)).map(e => ({ ...e, kind: SECURITY.includes(e.tag) ? "security" : "activity" }));
     const seen = db.prepare("SELECT deviceId, MAX(time) AS time FROM activity WHERE owner=? AND tag='Device' AND text IN ('Connected','Disconnected') GROUP BY deviceId").all(owner);
-    // The most recent sign-in of each person: the owner by event, members by email.
-    const signIns = db.prepare(`SELECT CASE WHEN text='Owner signed in' THEN '' ELSE user END AS who, MAX(time) AS time FROM activity
-      WHERE owner=? AND tag='Sign-in' AND text IN ('Owner signed in','Member signed in') GROUP BY who`).all(owner);
+    // The most recent sign-in of each person, by the permanent id of their account.
+    const signIns = db.prepare(`SELECT userId AS who, MAX(time) AS time FROM activity
+      WHERE owner=? AND tag='Sign-in' AND text IN ('Owner signed in','Member signed in') AND userId<>'' GROUP BY who`).all(owner);
     return { history, events, lastSeen: new Map(seen.map(row => [row.deviceId, row.time])),
       lastSignIn: new Map(signIns.map(row => [String(row.who), String(row.time)])) };
   });

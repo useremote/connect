@@ -14,7 +14,7 @@ Assessment dated 15 December 2026. Source baseline: Remote `797041c` and Remote 
 
 ## Network boundaries
 
-### Browser to dashboard or edge — enable now
+### Browser to dashboard or edge
 
 The browser negotiates HTTPS and WSS. The TLS terminator determines the available groups and certificate chain. No repository setting establishes which group a deployment uses. In `apps/dashboard/server/devices.ts` and `terminal.ts`, the browser upgrades connections at `/api/stream/:id` and `/api/terminal/:id`. The dashboard relays data over a separate host socket. Each TLS connection protects only its own hop. The edge, any terminating proxy and the dashboard can read traffic.
 
@@ -22,7 +22,7 @@ Enable TLS 1.3 with hybrid preference on the public listener. Retain classical f
 
 For a single hybrid share the client sends 1,216 bytes and the server 1,120, compared with 32 each for X25519. The difference is 2,272 bytes before framing and additional shares. Expect extra handshake CPU and possible packet fragmentation or an extra round trip for a retry. There is no ML-KEM cost per video frame or terminal message. Measure connection failures and reconnect latency as well as throughput.
 
-### Cloudflare to origin — configure and verify separately now
+### Cloudflare to origin
 
 [Cloudflare's edge](https://developers.cloudflare.com/ssl/post-quantum-cryptography/) supports hybrid key agreement for capable clients. A browser test of the edge says nothing about the origin. Choose the relevant deployment path.
 
@@ -30,55 +30,49 @@ For a single hybrid share the client sends 1,216 bytes and the server 1,120, com
 - **Cloudflare Tunnel.** [cloudflared 2026.5.0+](https://developers.cloudflare.com/tunnel/reference/run-parameters/#post-quantum) supports hybrid exchange over QUIC and HTTP/2 with classical fallback by default. Test `--post-quantum` to fail closed. Place the connector beside the dashboard or protect the connector-to-service hop independently.
 - **Origin authentication, later pilot.** Cloudflare supports ML-DSA client certificates for custom Authenticated Origin Pulls and ML-DSA trust anchors in a Custom Origin Trust Store. These require compatible plan features, private PKI, TLS software and certificate rotation. Larger certificates and signatures add kilobytes. Replacing zone trust roots can break other origins. Test in isolation and restrict accepted credentials on the verifying side before claiming protection against forgery. This does not upgrade visitor authentication. [Origin requirements](https://developers.cloudflare.com/ssl/post-quantum-cryptography/pqc-to-origin/)
 
-### Dashboard server and outbound HTTPS — keep proxy termination
+### Dashboard server and outbound HTTPS
 
 `apps/dashboard/server/app.ts` uses `node:http.createServer`. The default listener is `127.0.0.1`. `REMOTE_ORIGIN` controls the public origin, not encryption. Keep plaintext on trusted loopback. A remote proxy forwarding HTTP across a network exposes the entire stream today. Put a TLS proxy beside Node or use a protected tunnel for that leg.
 
-The local Node 26.14.0 build reported OpenSSL 3.5.9 and `tls.DEFAULT_ECDH_CURVE === "auto"`. [OpenSSL 3.5](https://docs.openssl.org/3.5/man3/SSL_CONF_cmd/) puts the hybrid group first by default. Node's outbound `fetch` calls in `oidc.ts` and `update.ts` can benefit when the peer and runtime policy permit. Check actual negotiation on each endpoint. If direct HTTPS becomes necessary later, use `node:https.createServer` with managed keys, certificates and [Node TLS options](https://nodejs.org/api/tls.html), retaining the upgrade handlers. Prefer the default group list. The local runtime accepted `ecdhCurve: "X25519MLKEM768:X25519:P-256"` in `tls.createSecureContext`. This only checks configuration parsing. Explicit lists can change the initial shares and fallback behavior.
+The local Node 26.14.0 build reported OpenSSL 3.5.9 and `tls.DEFAULT_ECDH_CURVE === "auto"`. [OpenSSL 3.5](https://docs.openssl.org/3.5/man3/SSL_CONF_cmd/) puts the hybrid group first by default. Node's outbound `fetch` calls in `update.ts` can benefit when the peer and runtime policy permit. Check actual negotiation on each endpoint. If direct HTTPS becomes necessary later, use `node:https.createServer` with managed keys, certificates and [Node TLS options](https://nodejs.org/api/tls.html), retaining the upgrade handlers. Prefer the default group list. The local runtime accepted `ecdhCurve: "X25519MLKEM768:X25519:P-256"` in `tls.createSecureContext`. This only checks configuration parsing. Explicit lists can change the initial shares and fallback behavior.
 
-### Windows host to dashboard and GitHub — migrate the Rust clients now
+### Windows host to dashboard and GitHub
 
 `apps/desktop/Cargo.toml` and `Cargo.lock` select `tokio-tungstenite 0.28.0` and `reqwest 0.13.5` with `native-tls 0.2.18` (Schannel on Windows). In `src/bridge.rs`, both enrollment and authenticated reconnect use `connect_async` over WSS. Only loopback allows WS. The host uses reqwest for GitHub metadata and assets in `src/main.rs` and `src/updates.rs`. Changing reqwest alone leaves all interactive traffic unchanged.
 
 [Microsoft's Schannel group table](https://learn.microsoft.com/en-us/windows/win32/secauthn/tls-supported-groups-in-windows-11-24h2-and-later) documents build-dependent preview support for `x25519_mlkem768`, disabled by default. The current clients inherit OS policy. Avoid machine-wide policy changes. Use rustls with AWS-LC for predictable group preference and Windows platform verification for enterprise trust. Keep the existing fallback initially. Test certificate errors, proxy behavior, enterprise roots and revocation on Windows. Measure the added native build time, installer size and handshake costs. [AWS-LC build requirements](https://aws.github.io/aws-lc-rs/requirements/)
 
-### Local engine and Wake-on-LAN — retain existing boundaries
+### Local engine and Wake-on-LAN
 
 Remote Engine's `README.md` and `SECURITY.md` describe a pipe-only child. No network handshake exists to migrate. Restrict inherited handles, preserve process isolation and cover the bundled engine through installer integrity checks. In `server/wake.ts` and `apps/desktop/src/wake.rs`, the final Wake-on-LAN UDP magic packet is unauthenticated by design. Keep it LAN-scoped. ML-KEM would require compatible NIC firmware and cannot retrofit this packet. Neither path warrants additional cryptographic processing.
 
 ## Credentials and identity
 
-### Pairing and device access — keep the formats now
+### Pairing and device access
 
-In `apps/dashboard/server/devices.ts`, ten uniformly sampled Crockford base32 symbols give a 50-bit, single-use code valid for ten minutes. The server indexes pending codes by SHA-256 in memory, limits attempts and issues a 32-byte random base64url credential over `/api/enroll` after approval. The 16-byte device ID is public. The server retains a SHA-256 digest and compares it in constant time. `bridge.rs` sends the secret as a bearer header on `/api/host`. `credstore.rs` uses a per-origin Windows generic credential with local-machine persistence for the signed-in user. [Windows credential semantics](https://learn.microsoft.com/en-us/windows/win32/api/wincred/ns-wincred-credentialw)
+In `apps/dashboard/server/devices.ts`, ten uniformly sampled Crockford base32 symbols give a 50-bit, single-use code valid for five minutes. The server indexes pending codes by SHA-256 in memory, limits attempts and issues a 32-byte random base64url credential over `/api/enroll` after approval. The 16-byte device ID is public. The server retains a SHA-256 digest and compares it in constant time. `bridge.rs` sends the secret as a bearer header on `/api/host`. `credstore.rs` uses a per-origin Windows generic credential with local-machine persistence for the signed-in user. [Windows credential semantics](https://learn.microsoft.com/en-us/windows/win32/api/wincred/ns-wincred-credentialw)
 
 The short code relies on expiration and online controls. A leaked code digest is a much smaller offline search space than a device digest. Recorded classical TLS could eventually expose a still-valid device secret. Protect both sockets, redact headers, revoke lost devices and consider re-pairing long-lived hosts after migration. Windows user-context compromise still exposes usable credentials. Keep OS protection and avoid another key store. There is no need for a larger token or a public-key operation on every reconnect.
 
-### Browser sessions and terminal grants — keep the formats now
+### Browser sessions and terminal grants
 
-`store.ts` creates 32-byte random session tokens and stores SHA-256 digests. `config.ts` and `http.ts` set `__Host-remote_session` with Secure, HttpOnly, Path=/, SameSite=Strict and a default 24-hour lifetime. The OIDC round trip uses Lax. `pending.ts` uses 24 random bytes for the ceremony handle. Terminal opening uses a 16-byte single-use ticket bound to session, device and host socket for ten seconds (`packages/shared/terminal.ts`).
+`store.ts` creates 32-byte random session tokens and stores SHA-256 digests. `config.ts` and `http.ts` set `__Host-remote_session` with Secure, HttpOnly, Path=/, SameSite=Strict and a default 24-hour lifetime. `pending.ts` uses 24 random bytes for the ceremony handle. Terminal opening uses a 16-byte single-use ticket bound to session, device and host socket for ten seconds (`packages/shared/terminal.ts`).
 
 These are opaque capabilities. No JWT signing algorithm needs replacing. Expiry limits future replay but cannot erase recorded session contents. Preserve re-verification, revocation, origin checks and limits. Hybrid transport adds no cookie or ticket bytes.
 
-### Passwords and TOTP — protect storage now, tune later
+### Passwords and TOTP
 
 - `password.ts` uses NFKC, a random 16-byte salt and [scrypt](https://www.rfc-editor.org/rfc/rfc7914) with N=32768, r=8, p=1 and a 32-byte result. Memory is approximately 32 MiB per derivation. Offline guessing of weak passwords and disclosure in captured login traffic dominate. Retain scrypt and throttling. Benchmark higher work factors against memory and concurrent login limits before rehashing at login. Doubling N roughly doubles memory and work. ML-KEM and ML-DSA do not harden passwords.
 - `totp.ts` uses a random 160-bit seed, HMAC-SHA-1, six digits and 30-second steps with adjacent-step tolerance and replay tracking. SHA-1 collision attacks do not directly recover an HMAC key. Short codes require online limits. Exposure of a provisioning QR code or stored seed permits future code generation. [RFC 6238](https://www.rfc-editor.org/rfc/rfc6238) allows SHA-256 and SHA-512. A new SHA-256 profile with a 32-byte seed is optional later, subject to authenticator testing and re-enrollment. It adds little CPU but cannot increase six-digit online guessing resistance.
-- `store.ts` keeps the TOTP seed and OIDC client secret readable in the account JSON. Restrict file and backup access now. Plan secret-manager or OS-backed encryption with separate key custody and tested recovery. A captured backup is an immediate risk independent of quantum computing.
+- `store.ts` keeps the TOTP seed readable in the account JSON. Restrict file and backup access now. Plan secret-manager or OS-backed encryption with separate key custody and tested recovery. A captured backup is an immediate risk independent of quantum computing.
 
-### Passkeys and security keys — test now, defer enforcement
+### Passkeys and security keys
 
 `auth.ts` delegates registration and assertion verification to SimpleWebAuthn 14.2.0, requires user verification and stores the COSE public key. A local call to `generateRegistrationOptions()` with the installed server library on Node 26 returned **ML-DSA-44 (-48), ES384 (-35), EdDSA (-8), ES256 (-7), RS256 (-257)** in that order. Remote leaves the default list intact. [SimpleWebAuthn runtime behavior](https://simplewebauthn.dev/docs/14.1.x/advanced/server/pqc-ml-dsa-support) and the [IANA COSE registry](https://www.iana.org/assignments/cose) explain this result.
 
 An offer is insufficient evidence of a registered ML-DSA credential. [Chrome's WebAuthn guidance](https://developer.chrome.com/docs/modern-web-guidance/guides/security/passkey-registration) covers ML-DSA negotiation and missing browser SPKI conversions. Actual creation and use depend on browser, OS, authenticator or sync provider, and server verification. There is no basis for assuming either universal support or universal absence. A WebAuthn “hybrid” transport means cross-device authentication and says nothing about the signature.
 
 Classical credentials face future assertion forgery given their public keys. ML-DSA-44 adds a 1,312-byte public key and 2,420-byte signature before wrapping, versus roughly 64 bytes each for P-256 coordinates and a raw signature. Test registration, login, re-verification, recovery and the 64 KiB body cap. Record only aggregate selected algorithm IDs from verified COSE keys. Keep classical compatibility until devices can enroll replacements. Existing credentials cannot be upgraded in place.
-
-### OIDC and SSO — verify transport now, provider migration later
-
-`oidc.ts` uses issuer discovery, authorization code flow, S256 PKCE with a 32-byte verifier, 24-byte state and nonce, and HTTPS except local development. The browser-to-provider connection and Node's discovery and token connections are independent. Remote validates claims including issuer, audience, expiry and nonce. It relies on authenticated direct token-endpoint TLS in place of local JWS signature verification, as permitted by [OIDC Core §3.1.3.7](https://openid.net/specs/openid-connect-core-1_0.html#IDTokenValidation). No particular provider signing algorithm is pinned here.
-
-Recorded traffic can expose credentials and provider secrets. Future certificate forgery threatens the back channel. Provider RSA or EC signature forgery matters where those signatures are trusted. Check actual provider endpoints, TLS groups, discovery metadata and rotation support. Keep PKCE. Consider independent JWS validation with a maintained OIDC library, issuer-bound JWKS and an explicit allowlist as defense in depth. ML-DSA enforcement depends on provider and library interoperability. Expect kilobytes more per signed token, key retrieval and caching. Do not accept a new algorithm solely because a token requests it.
 
 ## Release integrity
 
@@ -94,7 +88,7 @@ Older or Ed25519-only clients lack post-quantum protection. Distribute the first
 - **Rust.** [aws-lc-rs 1.20.0](https://crates.io/crates/aws-lc-rs/1.20.0) with default features exposes [stable ML_DSA_65](https://docs.rs/aws-lc-rs/1.20.0/src/aws_lc_rs/signature.rs.html) via `signature`. No `unstable` or `fips` flag is needed. Use raw key bytes with [UnparsedPublicKey](https://docs.rs/aws-lc-rs/1.20.0/aws_lc_rs/signature/index.html). Reusing the TLS library avoids a second native cryptographic dependency.
 - **Assurance.** AWS maintains [releases](https://github.com/aws/aws-lc-rs/releases) and a [security reporting process](https://aws.github.io/aws-lc-rs/). I found no independent audit covering this exact wrapper version, ML-DSA verification path and Windows build. Treat that scope as unverified. Review the resolved [aws-lc-sys advisories](https://rustsec.org/packages/aws-lc-sys.html), pin the lockfile, run cross-language and negative tests, and review key custody before enforcement. The local interoperability harness uses disposable keys. Production signing remains unverified.
 
-### GitHub and Windows — retain provenance, separate platform trust
+### GitHub and Windows
 
 The public-repository build uses GitHub's [Sigstore-based attestations](https://docs.github.com/en/actions/concepts/security/artifact-attestations) for the installer and manifest. The workflow does not select the service signing algorithm. Inspect published bundles before attributing a specific algorithm. GitHub identity, runner integrity, HTTPS, tag controls and classical provenance signatures remain separate dependencies. Preserve pinned actions, environment review and provenance checks. Provider-wide post-quantum signing is externally controlled. Two keys accessible to the same compromised job can both be misused. Separate signing authority where practical.
 

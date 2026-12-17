@@ -21,7 +21,7 @@ const addr = server.address();
 assert.ok(addr && typeof addr === "object");
 const base = "http://127.0.0.1:" + addr.port;
 const ws = base.replace("http:", "ws:");
-update(d => { d.owner = { id: "owner", name: "Owner", email: "owner@example.test" }; });
+update(d => { d.owner = { id: "owner", name: "Owner", username: "owner" }; });
 const owner = "__Host-remote_session=" + createSession(load().revision);
 const realNow = Date.now;
 let offset = 0;
@@ -126,8 +126,8 @@ test("only the owner's same-origin session can ask", async () => {
   assert.equal((await intent(id, "restart", "")).status, 401);
   assert.equal((await api(`/api/devices/${id}/power/intents`, "POST", { action: "restart" }, owner, "https://evil.example")).status, 403);
   // An invited member, even with full access to this device, cannot reach the power routes.
-  const member = memberSession("m@example.test", d => {
-    d.grants.push({ id: "g1", email: "m@example.test", deviceId: id, access: "full", accepted: true, inviteUntil: 0, expiresAt: null });
+  const member = memberSession("m-u", d => {
+    (d.members ??= []).push({ id: "m-u", username: "m-u", name: "m-u", createdAt: new Date().toISOString() }); d.grants.push({ id: "g1", userId: "m-u", deviceId: id, access: "full", accepted: true, inviteUntil: 0, expiresAt: null });
   });
   const cookie = "__Host-remote_session=" + member;
   assert.equal((await api("/api/dashboard", "GET", undefined, cookie)).status, 200, "signed-in member");

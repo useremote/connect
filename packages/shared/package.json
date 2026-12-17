@@ -3,6 +3,8 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./displays": "./displays.ts",
+    "./files": "./files.ts",
     "./releases": "./releases.ts",
     "./transfer": "./transfer.ts",
     "./terminal": "./terminal.ts",

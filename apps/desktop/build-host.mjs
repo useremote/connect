@@ -3,13 +3,13 @@
 // Needs Visual Studio Build Tools with C++ and CMake, and rustup. Run `npm run host` from the repo root.
 // `npm run host -- --installer` builds a per-user NSIS installer instead, with the engine and
 // ENGINE_COMMIT.txt bundled: apps/desktop/target/release/bundle/nsis/Remote_<version>_x64-setup.exe.
-// There is one app, "Remote", whichever release channel it follows (src/channel.rs). `--channel-stamp <channel>` stamps
+// Each release uses the same installation identity (src/channel.rs). `--channel-stamp <channel>` stamps
 // what the build is made as: stable, dev or development (the default, which takes no published
 // updates). Dev builds also need `--prerelease <N>` and carry the version 1.2.3-dev.N. The release
 // workflow derives both from the branch (.github/workflows/release.yml). REMOTE_CHANNEL_STAMP and REMOTE_PRERELEASE
 // work too.
 import { execFileSync, spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { delimiter, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -40,9 +40,10 @@ try {
 // Read by cargo at build time (src/channel.rs). Anything but stable or dev is a development build.
 process.env.REMOTE_BUILD_CHANNEL = channel === "development" ? "" : channel;
 // The version the app reports and the installer is named by. Tauri merges this over tauri.conf.json.
-const stamp = { version };
-if (version !== baseVersion) process.env.TAURI_CONFIG = JSON.stringify(stamp);
-console.log(`Building Remote ${version} (${channel}).`);
+const productName = channel === "dev" ? "Remote (Dev)" : "Remote";
+const stamp = { version, productName };
+process.env.TAURI_CONFIG = JSON.stringify(stamp);
+console.log(`Building ${productName} ${version} (${channel}).`);
 
 // Cargo and Tauri inherit both release key sets' public pins for option_env! (src/main.rs release_trust):
 // REMOTE_RELEASE_PUBLIC_KEY and REMOTE_RELEASE_MLDSA65_PUBLIC_KEY verify stable releases only, and
@@ -107,20 +108,20 @@ if (installer) {
     process.exit(1);
   }
   const configs = ["--config", "tauri.installer.conf.json"];
-  if (version !== baseVersion) {
-    const file = join(desktop, "target", "installer", "version.conf.json");
-    writeFileSync(file, JSON.stringify(stamp, null, 2));
-    configs.push("--config", file);
-  }
+  const file = join(desktop, "target", "installer", "version.conf.json");
+  writeFileSync(file, JSON.stringify(stamp, null, 2));
+  configs.push("--config", file);
   run(process.execPath, [tauri, "build", "--bundles", "nsis", ...configs, "--ci", "--", "--locked"], desktop);
   const dir = join(desktop, "target", "release", "bundle", "nsis");
-  const setups = readdirSync(dir).filter((f) => f === `Remote_${version}_x64-setup.exe`).map((f) => join(dir, f));
-  setups.sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs);
-  if (setups.length === 0) {
+  const bundled = join(dir, `${productName}_${version}_x64-setup.exe`);
+  if (!existsSync(bundled)) {
     console.error("The bundler finished without an installer in " + dir + ".");
     process.exit(1);
   }
-  console.log("\nBuilt installer " + setups[0] + " (Remote " + version + ", " + channel + ", engine " + commit + ").");
+  // The release manifest and updater use the same artifact name on both channels.
+  const setup = join(dir, `Remote_${version}_x64-setup.exe`);
+  if (bundled !== setup) renameSync(bundled, setup);
+  console.log(`\nBuilt installer ${setup} (${productName} ${version}, ${channel}, engine ${commit}).`);
 } else {
   run("cargo", ["build", "--release", "--locked"], desktop);
   for (const profile of ["release", "debug"]) {

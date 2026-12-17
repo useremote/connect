@@ -1,14 +1,12 @@
-// Local Windows integration test against the real desktop. Build first (`npm run host`, then `npm run build`),
-// or point REMOTE_HOST_EXE at an installed Remote.exe with remote-engine.exe beside it.
-// The host gets no address or credential from the environment. Nothing answers discovery, so its owner enters the code
-// from Add device, which carries the dashboard's address, confirms it, and later pairs with the app's own code.
+// Local Windows integration test against a real desktop. Use a dedicated test session because it moves the cursor.
+// Build both UIs, then build the debug host with remote-engine.exe beside it.
+// The host starts without a dashboard or credential. Add device supplies the address and code for the first pairing.
 // The browser decodes the real desktop. Input moves the real cursor. No video is recorded.
-import nodemailer from "nodemailer";
 import { chromium } from "playwright-core";
 import WebSocket from "ws";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
-import { copyFileSync, existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import assert from "node:assert/strict";
@@ -16,15 +14,13 @@ import { setTimeout as delay } from "node:timers/promises";
 import { createServer } from "node:net";
 import { fileURLToPath } from "node:url";
 
+assert.ok(!process.env.REMOTE_HOST_EXE, "Use the repository's debug host for test data isolation.");
+const binary = fileURLToPath(new URL("../../desktop/target/debug/remote-host.exe", import.meta.url));
+assert.ok(existsSync(binary), "Build the debug host first: " + binary);
+assert.ok(existsSync(join(binary, "..", "remote-engine.exe")), "remote-engine.exe must sit beside " + binary);
 const temp = mkdtempSync(join(tmpdir(), "remote-loopback-"));
-const binary = process.env.REMOTE_HOST_EXE || fileURLToPath(new URL("../../desktop/target/debug/remote-host.exe", import.meta.url));
+const hostDir = join(temp, "host");
 const ROUNDS = Number(process.env.REMOTE_ROUNDS) || 3;
-// A release build (an installed app) ignores REMOTE_TEST_DIR: it uses the real config folder and Credential
-// Manager entry. The saved dashboard address is moved aside for the run and put back afterwards.
-const release = !!process.env.REMOTE_HOST_EXE;
-const realConnection = join(process.env.APPDATA ?? "", "dev.remote.host", "connection.json");
-const savedConnection = release && existsSync(realConnection) ? join(temp, "connection.json.saved") : null;
-if (savedConnection) { copyFileSync(realConnection, savedConnection); rmSync(realConnection); }
 async function freePort(port = 0) {
   const listener = createServer();
   try {
@@ -42,15 +38,14 @@ const debug = await freePort();
 // The host pins localhost to 127.0.0.1, where the dashboard listens.
 const hostOrigin = origin.replace("localhost", "127.0.0.1");
 Object.assign(process.env, {
-  REMOTE_ORIGIN: origin, REMOTE_TEST_DIR: temp, REMOTE_AUTH_FILE: join(temp, "auth.json"),
+  REMOTE_ORIGIN: origin, REMOTE_TEST_DIR: hostDir, REMOTE_AUTH_FILE: join(temp, "auth.json"),
   REMOTE_HOST: "127.0.0.1", REMOTE_PORT: new URL(origin).port,
 });
 delete process.env.REMOTE_ENGINE;
-assert.ok(existsSync(join(binary, "..", "remote-engine.exe")), "remote-engine.exe must sit beside " + binary);
-process.env.REMOTE_SMTP_URL = "smtp://localhost";
-process.env.REMOTE_MAIL_FROM = "remote@example.test";
-let mail = "";
-nodemailer.createTransport = () => ({ async sendMail(message) { mail = message.text; } });
+// This scenario exercises pairing from the home screen, after the first-run walkthrough.
+mkdirSync(hostDir);
+writeFileSync(join(hostDir, "setup.json"), JSON.stringify({ setupComplete: true }));
+writeFileSync(join(hostDir, "settings.json"), JSON.stringify({ autoEngine: false, notifyViewers: false }));
 const { startServer } = await import("../server/app.ts");
 const { update } = await import("../server/store.ts");
 let server = await startServer();
@@ -66,7 +61,7 @@ async function restartServer() {
 
 function powershell(script, env = {}) {
   return execFileSync("powershell", ["-NoProfile", "-NonInteractive", "-Command", script],
-    { env: { ...process.env, ...env }, encoding: "utf8" }).trim();
+    { env: { ...process.env, ...env }, encoding: "utf8", windowsHide: true }).trim();
 }
 /** The host's Credential Manager entry for this dashboard, or "" when there is none. */
 function storedCredential() {
@@ -84,7 +79,7 @@ public static class Cred {
     return System.Text.Encoding.UTF8.GetString(b);
   }
 }
-'@; [Cred]::Read($env:CRED_TARGET)`, { CRED_TARGET: (release ? "Remote host/" : "Remote host test/") + hostOrigin });
+'@; [Cred]::Read($env:CRED_TARGET)`, { CRED_TARGET: "Remote host test/" + hostOrigin });
 }
 /** Sample during input. Checking once after launching PowerShell misses motion when a local user moves too. */
 async function observePointer(move, target) {
@@ -135,7 +130,7 @@ function hostAttempt({ deviceId, credential }) {
   });
 }
 
-const launchHost = () => spawn(binary, [], {
+const launchHost = () => spawn(binary, ["--minimized"], {
   windowsHide: true, stdio: ["ignore", "ignore", "inherit"],
   env: { ...process.env, REMOTE_ORIGIN: "", WEBVIEW2_USER_DATA_FOLDER: join(temp, "wv"),
     WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: "--remote-debugging-port=" + debug + " --remote-debugging-address=127.0.0.1" },
@@ -143,6 +138,7 @@ const launchHost = () => spawn(binary, [], {
 let host = launchHost(), browser, webview, app, page, member;
 const button = (p, name) => p.getByRole("button", { name, exact: true }).first();
 const CODE = /^[0-9A-Z]{5}-[0-9A-Z]{5}$/;
+const openPairing = () => app.getByRole("main").getByRole("button", { name: /^(Pair|Show code)$/ }).click();
 const showCode = async () => (await app.getByRole("dialog").getByText(CODE).innerText()).trim();
 async function attachHost() {
   app = undefined;
@@ -173,7 +169,7 @@ try {
   await page.goto(origin);
   const status = await page.evaluate(async () => (await fetch("/api/auth/setup/password", {
     method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ email: "owner@example.test", name: "Owner", password: crypto.randomUUID() })
+    body: JSON.stringify({ username: "owner", name: "Owner", password: crypto.randomUUID() })
   })).status);
   assert.equal(status, 200);
   await page.goto(origin + "/devices");
@@ -182,8 +178,7 @@ try {
   await button(page, "Add device").click();
   const setup = await page.getByTestId("setup-code").filter({ hasText: "/" }).textContent();
   assert.equal(setup.split("/")[0], new URL(origin).host);
-  await button(app, "Pair").click();
-  await app.getByText("No dashboard answered on this network.").waitFor();
+  await openPairing();
   await button(app, "Enter a code from the dashboard").click();
   await app.getByLabel("Pairing code", { exact: false }).fill("remote.example.com/path/" + setup.split("/")[1]);
   await button(app, "Continue").click();
@@ -198,7 +193,7 @@ try {
   assert.equal((await page.evaluate(async id => (await fetch("/api/devices/" + id, { method: "DELETE" })).status, paired.id)), 204);
   console.log("Paired with the code from Add device");
   await app.getByRole("main").getByText("Not paired", { exact: false }).first().waitFor();
-  await button(app, "Pair").click();
+  await openPairing();
   const first = await showCode();
   assert.ok(await button(app, "Pair on this device").isEnabled(), "the dashboard offers Pair on device");
   await button(app, "New code").click();
@@ -209,7 +204,7 @@ try {
   console.log("Replaced pairing code refused");
 
   for (let i = 1; i <= ROUNDS; i++) {
-    if (i > 1) await button(app, "Pair").click();
+    if (i > 1) await openPairing();
     const code = await showCode();
     await app.keyboard.press("Escape");
     await button(page, "Add device").click();
@@ -230,7 +225,7 @@ try {
 
     const connectWith = async (viewer, mode) => {
       await button(viewer, "Choose access for " + name).click();
-      await viewer.getByRole("menuitem", { name: { full: "Full Access", user: "User Access", view: "View Only" }[mode], exact: true }).click();
+      await viewer.getByRole("menuitem", { name: { full: "Admin Control", user: "Control", view: "View Only" }[mode], exact: true }).click();
     };
     await connectWith(page, "full");
     const canvas = page.locator("canvas");
@@ -267,7 +262,7 @@ try {
       }
       await page.keyboard.press("Escape");
     }
-    if (i === 1 && !release) {
+    if (i === 1) {
       const offline = () => page.waitForFunction(async () => {
         const d = await (await fetch("/api/dashboard")).json();
         return !d.sessions.length && d.devices[0]?.status === "offline";
@@ -275,7 +270,7 @@ try {
       const connected = () => app.getByRole("main").getByText("Connected", { exact: true }).waitFor({ timeout: 16000 });
       await button(app, "Lock").click();
       await offline();
-      assert.ok(existsSync(join(temp, "emergency-lock")));
+      assert.ok(existsSync(join(hostDir, "emergency-lock")));
       await page.goto(origin + "/devices/" + device.id);
       await webview.close();
       const exited = once(host, "exit");
@@ -290,7 +285,7 @@ try {
       await button(app, "Unlock").click();
       await button(app.getByRole("dialog"), "Unlock").click();
       await connected();
-      assert.ok(!existsSync(join(temp, "emergency-lock")));
+      assert.ok(!existsSync(join(hostDir, "emergency-lock")));
       await button(app, "Disconnect").click();
       await offline();
       await button(app, "Reconnect").click();
@@ -299,17 +294,20 @@ try {
       await button(app, "Stop").waitFor();
       console.log("Live lock ended the stream, survived restart, and required local unlock. Disconnect and reconnect passed.");
     } else {
-      await button(page, "Stop").click();
+      await page.getByRole("button", { name: "Disconnect", exact: true }).click();
+      await page.getByRole("dialog").getByRole("button", { name: "Disconnect", exact: true }).click();
       await page.waitForURL("**/devices/" + device.id);
     }
 
     const access = process.env.REMOTE_TEST_ACCESS || ["view", "user", "full"][(i - 1) % 3];
-    const email = access + "@example.test";
-    const invite = await page.evaluate(async ({ email, access, deviceId }) => {
+    const username = access;
+    // Users are Control or View only; Full Access is Control with the elevated keys permission.
+    const invite = await page.evaluate(async ({ access, deviceId }) => {
       const res = await fetch("/api/invitations", { method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email, access, deviceId, delivery: "copy", hours: 1 }) });
+        body: JSON.stringify({ role: "User", access: access === "view" ? "view" : "user", permissions: { elevated: access === "full" },
+          deviceIds: [deviceId], allDevices: false, delivery: "copy", hours: 1 }) });
       return (await res.json()).url;
-    }, { email, access, deviceId: device.id });
+    }, { access, deviceId: device.id });
     member = await browser.newPage({ viewport: { width: 1280, height: 800 } });
     member.setDefaultTimeout(8000);
     // Keep the stream socket so the test can send what a modified page would.
@@ -319,18 +317,20 @@ try {
     });
     await member.goto(invite);
     assert.equal(new URL(member.url()).hash, "");
-    await member.getByLabel("Invited email address").fill(email);
-    await button(member, "Send sign-in code").click();
-    await member.getByLabel("Email code").fill(mail.match(/\d{8}/)[0]);
-    await button(member, "Sign in").click();
-    await member.getByText("The owner must approve", { exact: false }).waitFor();
-    await page.evaluate(async email => {
+    await member.getByLabel(/^Name\*?$/).fill("Test " + access);
+    await member.getByLabel(/^Username\*?$/).fill(username);
+    await button(member, "Use a password").click();
+    await member.getByLabel(/^Password\*?$/).fill("a long enough password");
+    await member.getByLabel(/^Confirm password\*?$/).fill("a long enough password");
+    await button(member, "Create account").click();
+    await member.getByRole("heading", { name: "Waiting for approval" }).waitFor();
+    await page.evaluate(async username => {
       const { users } = await (await fetch("/api/dashboard")).json();
-      const grant = users.find(u => u.email === email).grants.find(g => g.pendingApproval);
-      const response = await fetch("/api/invitations/" + grant.id + "/approve", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ email }) });
+      const grant = users.find(u => u.username === username).grants.find(g => g.pendingApproval);
+      const response = await fetch("/api/invitations/" + grant.id + "/approve", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ username }) });
       if (!response.ok) throw new Error("Approval failed");
-    }, email);
-    await button(member, "Open devices").click();
+    }, username);
+    await member.goto(origin + "/devices");
     await connectWith(member, access);
     const view = member.locator("canvas");
     await view.waitFor({ timeout: 24000 });
@@ -374,15 +374,15 @@ try {
     }
     if (access === "user") {
       // Expiry: the grant runs out while the stream is open.
-      update(d => { for (const g of d.grants) if (g.email === email) g.expiresAt = Date.now(); });
+      update(d => { for (const g of d.grants) if (g.username === username) g.expiresAt = Date.now(); });
       await view.waitFor({ state: "detached" });
       // Their only grant is over, so their sign-in ends too.
       assert.equal(await member.evaluate(async () => (await fetch("/api/dashboard")).status), 401);
       console.log(i, access, "grant expired: stream ended live and the member was signed out");
     }
     await page.goto(origin + "/users");
-    await button(page, "Revoke").click();
-    await page.getByRole("dialog").getByRole("button", { name: /Revoke/ }).click();
+    await button(page, "Delete access").click();
+    await page.getByRole("dialog").getByRole("button", { name: /Delete access/ }).click();
     await view.waitFor({ state: "detached" });
     await page.getByRole("dialog").waitFor({ state: "detached" });
     assert.equal(await member.evaluate(async () => (await fetch("/api/dashboard")).status), 401);
@@ -397,8 +397,8 @@ try {
       await app.getByRole("dialog").getByRole("button", { name: "Unpair", exact: true }).click();
     } else {
       await button(page, "More actions for " + name).click();
-    await page.getByRole("menuitem", { name: "Remove device" }).click();
-      await button(page, "Remove device").click();
+    await page.getByRole("menuitem", { name: "Delete device" }).click();
+      await button(page, "Delete device").click();
     }
     await button(page, "Choose access for " + name).waitFor({ state: "detached" });
     await app.getByRole("main").getByText("Not paired", { exact: true }).waitFor();
@@ -431,10 +431,6 @@ try {
   for (let i = 0; i < 50 && host.exitCode == null; i++) await delay(100);
   server.close();
   // Never leave the host's test credential behind, even when a round failed. Only this run's own entry is deleted.
-  try { execFileSync("cmdkey", [`/delete:"${release ? "Remote host/" : "Remote host test/"}${hostOrigin}"`], { stdio: "ignore", windowsVerbatimArguments: true }); } catch { /* not found */ }
-  if (release) {
-    rmSync(realConnection, { force: true });
-    if (savedConnection) copyFileSync(savedConnection, realConnection);
-  }
+  try { execFileSync("cmdkey", [`/delete:"Remote host test/${hostOrigin}"`], { stdio: "ignore", windowsHide: true, windowsVerbatimArguments: true }); } catch { /* not found */ }
   rmSync(temp, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
 }

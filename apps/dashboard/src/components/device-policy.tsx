@@ -1,62 +1,42 @@
-import { useState } from "react";
-import { Button } from "@cloudflare/kumo/components/button";
 import { Switch } from "@cloudflare/kumo/components/switch";
-import { actions } from "../lib/store";
 import type { Device, DevicePolicy } from "../lib/types";
-import { Row, SettingRow, SettingsSection } from "./common";
+import { SettingRow, SettingsSection } from "./common";
 
 const defaults: DevicePolicy = {
   requireApproval: false,
   privacy: { clipboard: true, files: true, audio: true, elevated: true },
 };
 
-type Field = keyof DevicePolicy["privacy"] | "requireApproval";
-const fields: ReadonlyArray<{ key: Field; label: string; help?: string }> = [
-  { key: "requireApproval", label: "Require session approval", help: "Ask the owner to approve a member’s connection before the session starts." },
+export type PolicyKey = keyof DevicePolicy["privacy"] | "requireApproval";
+export type PolicyValues = Record<PolicyKey, boolean>;
+
+const fields: ReadonlyArray<{ key: PolicyKey; label: string; help?: string; tip?: string }> = [
+  { key: "requireApproval", label: "Require session approval", help: "Users wait for an Owner or Admin to approve each session." },
   { key: "clipboard", label: "Allow clipboard sync" },
-  { key: "files", label: "Allow file transfers", help: "Allow people with file transfer permission to exchange files with this device." },
+  { key: "files", label: "Allow file transfers" },
   { key: "audio", label: "Share device audio" },
-  { key: "elevated", label: "Allow elevated keys", help: "Allow Ctrl+Alt+Del and other elevated keys in Full Access sessions." },
+  { key: "elevated", label: "Allow elevated keys", tip: "Ctrl+Alt+Del and other keys Windows keeps for itself." },
 ];
 
-const searchLabels = fields.flatMap(({ label, help }) => help ? [label, help] : [label]);
+export const policyLabels = ["Access", ...fields.flatMap(({ label, help, tip }) => [label, help ?? "", tip ?? ""])];
 
-export function DevicePolicySettings({ device }: { device: Device }) {
-  const [edits, setEdits] = useState<Partial<Record<Field, boolean>>>({});
-  const [saving, setSaving] = useState(false);
+/** The device's saved policy as flat switches. */
+export function policyValues(device: Device): PolicyValues {
   const policy = device.policy ?? defaults;
-  const saved = { requireApproval: policy.requireApproval, ...policy.privacy };
-  const next = { ...saved, ...edits };
-  const dirty = fields.some(({ key }) => saved[key] !== next[key]);
+  return { requireApproval: policy.requireApproval, ...policy.privacy };
+}
 
-  function edit(key: Field, checked: boolean) {
-    setEdits(previous => {
-      const changes = { ...previous };
-      if (checked === saved[key]) delete changes[key];
-      else changes[key] = checked;
-      return changes;
-    });
-  }
+export const policyFrom = ({ requireApproval, ...privacy }: PolicyValues): DevicePolicy => ({ requireApproval, privacy });
 
-  async function save() {
-    if (!dirty || saving) return;
-    setSaving(true);
-    const { requireApproval, ...privacy } = next;
-    if (await actions.saveDevicePolicy(device.id, { requireApproval, privacy })) setEdits({});
-    setSaving(false);
-  }
-
+/** Who may connect and what a session may share. The device page saves it with its other settings. */
+export function DevicePolicySettings({ values, onChange, locked = false }: { values: PolicyValues; onChange: (key: PolicyKey, on: boolean) => void; locked?: boolean }) {
   return (
-    <SettingsSection title="Privacy and approval" labels={searchLabels}>
-      {fields.map(({ key, label, help }) => (
-        <SettingRow key={key} label={label} help={help}>
-          <Switch aria-label={label} checked={next[key]} disabled={saving} onCheckedChange={checked => edit(key, checked)} />
+    <SettingsSection title="Access" labels={policyLabels}>
+      {fields.map(({ key, label, help, tip }) => (
+        <SettingRow key={key} label={label} help={help} tip={tip}>
+          <Switch aria-label={label} checked={values[key]} disabled={locked} onCheckedChange={checked => onChange(key, checked)} />
         </SettingRow>
       ))}
-      <Row className="flex-wrap justify-end gap-2">
-        <Button disabled={!dirty || saving} onClick={() => setEdits({})}>Discard changes</Button>
-        <Button variant="primary" disabled={!dirty || saving} loading={saving} onClick={save}>Save policy</Button>
-      </Row>
     </SettingsSection>
   );
 }

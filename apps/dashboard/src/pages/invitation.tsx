@@ -3,85 +3,106 @@ import { useEffect, useState } from "react";
 import { Button } from "@cloudflare/kumo/components/button";
 import { Input } from "@cloudflare/kumo/components/input";
 import { LayerCard } from "@cloudflare/kumo/components/layer-card";
+import { Text } from "@cloudflare/kumo/components/text";
+import { FingerprintIcon, KeyIcon, PasswordIcon } from "@phosphor-icons/react";
 import { actions, useStore } from "../lib/store";
-import { call } from "../lib/remote-backend";
+import { call, register } from "../lib/remote-backend";
+import { req } from "../components/common";
 
 // Fragments stay out of HTTP logs. Keep the token only for this page's lifetime.
 const token = location.pathname === "/invitation" ? location.hash.slice(1) : "";
 if (token) history.replaceState(null, "", "/invitation");
 
-type Mode = "create" | "password" | "code";
-type Preview = { email: string | null; pin: boolean };
+/** create: a new account from this link. password and authenticator: someone who already has an account and signs in to accept it. */
+type Mode = "create" | "create-password" | "password" | "authenticator";
+type Preview = { pin: boolean };
 
 export function InvitationPage() {
   const me = useStore(s => s.me);
   const [preview, setPreview] = useState<Preview | null>(null);
-  const [mode, setMode] = useState<Mode>(token ? "create" : "password");
+  const [mode, setMode] = useState<Mode>("create");
   const [name, setName] = useState("");
-  const [email, setEmail] = useState("");
+  const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [again, setAgain] = useState("");
   const [pin, setPin] = useState("");
-  const [challenge, setChallenge] = useState("");
   const [code, setCode] = useState("");
-  const [pending, setPending] = useState(false);
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusy] = useState<"passkey" | "key" | "password" | null>(null);
   const [error, setError] = useState("");
 
   useEffect(() => {
     if (!token) return;
-    call<Preview>("POST", "/api/invitations/preview", { token }).then(p => {
-      setPreview(p);
-      if (p.email) setEmail(p.email);
-    }, e => setError(e instanceof Error ? e.message : "This invitation is invalid or expired."));
+    call<Preview>("POST", "/api/invitations/preview", { token }).then(setPreview,
+      e => setError(e instanceof Error ? e.message : "This invitation is invalid or expired."));
   }, []);
 
   const accept = async () => {
-    const result = await call<{ pendingApproval?: boolean } | undefined>("POST", "/api/invitations/accept", { token, pin });
-    if (result?.pendingApproval) setPending(true);
-    else location.replace("/devices");
+    await call("POST", "/api/invitations/accept", { token, pin });
+    location.replace("/devices");
   };
 
-  const submit = async () => {
-    setBusy(true);
+  const run = async (kind: "passkey" | "key" | "password", task: () => Promise<void>) => {
+    setBusy(kind);
     setError("");
     try {
-      if (me) {
-        if (token) await accept();
-        else location.replace("/devices");
-      } else if (mode === "create") {
-        if (password !== again) throw new Error("The passwords don't match.");
-        await call("POST", "/api/member/register", { token, pin, name, email, password });
-        setPending(true);
-      } else if (mode === "password") {
-        await call("POST", "/api/auth/login/password", { email, password });
-        if (token) await accept();
-        else location.replace("/devices");
-      } else if (!challenge) {
-        // The code is mailed only to an address with access or an invitation without a PIN.
-        const { id } = await call<{ id: string }>("POST", "/api/member/code", { email, token: preview?.pin ? "" : token });
-        setChallenge(id);
-      } else {
-        const result = await call<{ pendingApproval?: boolean } | undefined>("POST", "/api/member/sign-in", { id: challenge, code });
-        if (result?.pendingApproval) setPending(true);
-        else if (token) await accept();
-        else location.replace("/devices");
-      }
+      await task();
     } catch (e) {
       setError(e instanceof Error ? e.message : "Please try again.");
     } finally {
-      setBusy(false);
+      setBusy(null);
     }
   };
 
-  const switchMode = (next: Mode) => { setMode(next); setChallenge(""); setCode(""); setError(""); };
-  const fixedEmail = !!preview?.email;
+  const details = { token, pin, name: name.trim(), username: username.trim().toLowerCase() };
+  // A passkey or a security key: the browser asks, the account is made, and the person waits for approval.
+  const withAuthenticator = (kind: "passkey" | "key") =>
+    run(kind, async () => {
+      const body = await register("/api/member/register", { ...details, kind }, kind);
+      await call("POST", "/api/member/register/verify", body);
+      location.replace("/devices");
+    });
+  const withPassword = () =>
+    run("password", async () => {
+      if (password !== again) throw new Error("The passwords don't match.");
+      await call("POST", "/api/member/register", { ...details, password });
+      location.replace("/devices");
+    });
+  // Someone who already has an account signs in and takes this invitation too. An authenticator app asks for its code.
+  const signInAndAccept = () =>
+    run("password", async () => {
+      const result = mode === "password"
+        ? await call<{ me?: { pendingApproval?: boolean }; needsCode?: boolean }>("POST", "/api/auth/login/password", { username: username.trim().toLowerCase(), password })
+        : await call<{ me?: { pendingApproval?: boolean }; needsCode?: boolean }>("POST", "/api/auth/login/code", { code });
+      if (result.needsCode) { setMode("authenticator"); setCode(""); return; }
+      if (token && !result.me?.pendingApproval) await accept();
+      else location.replace("/devices");
+    });
+
+  const submit = () => {
+    if (busy) return;
+    if (me) return void run("password", async () => { if (token) await accept(); else location.replace("/devices"); });
+    if (mode === "create") return void withAuthenticator("passkey");
+    if (mode === "create-password") return void withPassword();
+    return void signInAndAccept();
+  };
+
   const pinField = token && preview?.pin && (
-    <Input label="PIN" autoComplete="off" spellCheck={false} maxLength={6} pattern="[A-Za-z0-9]{6}" value={pin}
+    <Input label={req("PIN")} autoComplete="off" spellCheck={false} maxLength={6} pattern="[A-Za-z0-9]{6}" value={pin}
       onChange={e => setPin(e.currentTarget.value.replace(/[^A-Za-z0-9]/g, "").toUpperCase())} required />
   );
-  const submitLabel = me ? token ? "Accept invitation" : "Open devices"
-    : mode === "create" ? "Create account" : mode === "code" && !challenge ? "Send code" : "Sign in";
+  const switchMode = (next: Mode) => { setMode(next); setPassword(""); setAgain(""); setCode(""); setError(""); };
+
+  if (!token && !me) {
+    return (
+      <main className="grid min-h-svh place-items-center bg-kumo-canvas p-4">
+        <LayerCard className="grid w-full max-w-sm gap-5 px-6 py-5">
+          <Text as="h1" variant="heading" size="lg">This invitation link is incomplete</Text>
+          <Text variant="secondary">Ask the person who invited you for a new link. Invitations work once and last ten minutes.</Text>
+          <Button variant="primary" onClick={() => location.assign("/sign-in")}>Go to sign in</Button>
+        </LayerCard>
+      </main>
+    );
+  }
 
   return (
     <main className="grid min-h-svh place-items-center bg-kumo-canvas p-4">
@@ -90,33 +111,52 @@ export function InvitationPage() {
           Remote
           <BuildChannelBadge />
         </header>
-        <h1 className="text-lg font-semibold">{token ? "Device invitation" : "Sign in to Remote"}</h1>
-        {pending ? <>
-          <p role="status">Waiting for the owner to approve.</p>
-          <Button onClick={() => location.replace("/devices")}>Open devices</Button>
-        </> : <form className="grid gap-4 text-base" onSubmit={e => { e.preventDefault(); void submit(); }}>
-          {me ? <p>Signed in as {me.email || me.name}</p> : mode === "create" ? <>
-            <Input label="Name" autoComplete="name" maxLength={80} value={name} onChange={e => setName(e.currentTarget.value)} required />
-            <Input label="Email" type="email" autoComplete="email" maxLength={254} value={email} readOnly={fixedEmail} onChange={e => setEmail(e.currentTarget.value)} required />
-            <Input label="Password" type="password" autoComplete="new-password" minLength={12} value={password} onChange={e => setPassword(e.currentTarget.value)} required />
-            <Input label="Confirm password" type="password" autoComplete="new-password" minLength={12} value={again} onChange={e => setAgain(e.currentTarget.value)} required />
+        <div className="grid gap-1">
+          <Text as="h1" variant="heading" size="lg">{token ? "You're invited to Remote" : "Sign in to Remote"}</Text>
+          {token && !me && (mode === "create" || mode === "create-password") && (
+            <Text variant="secondary">Choose a username and a way to sign in. The owner then approves your access.</Text>
+          )}
+        </div>
+        <form className="grid gap-4 text-base" onSubmit={e => { e.preventDefault(); submit(); }}>
+          {me ? <Text>Signed in as {me.name} ({me.username})</Text> : mode === "create" || mode === "create-password" ? <>
+            <Input label={req("Name")} autoComplete="name" maxLength={80} value={name} onChange={e => setName(e.currentTarget.value)} required />
+            <Input label={req("Username")} autoComplete="username" autoCapitalize="none" spellCheck={false} maxLength={32} value={username}
+              description="3 to 32 letters, digits, dots, hyphens or underscores."
+              onChange={e => setUsername(e.currentTarget.value.toLowerCase())} required />
+            {mode === "create-password" && <>
+              <Input label={req("Password")} type="password" autoComplete="new-password" placeholder="At least 12 characters" minLength={12} value={password} onChange={e => setPassword(e.currentTarget.value)} required />
+              <Input label={req("Confirm password")} type="password" autoComplete="new-password" placeholder="Repeat the password" minLength={12} value={again} onChange={e => setAgain(e.currentTarget.value)} required />
+            </>}
           </> : mode === "password" ? <>
-            <Input label="Email" type="email" autoComplete="username" value={email} onChange={e => setEmail(e.currentTarget.value)} required />
-            <Input label="Password" type="password" autoComplete="current-password" value={password} onChange={e => setPassword(e.currentTarget.value)} required />
-          </> : challenge ? (
-            <Input label="Email code" autoComplete="one-time-code" inputMode="numeric" pattern="[0-9]{8}" value={code} onChange={e => setCode(e.currentTarget.value)} required />
-          ) : (
-            <Input label="Email" type="email" autoComplete="email" value={email} onChange={e => setEmail(e.currentTarget.value)} required />
+            <Input label={req("Username")} autoComplete="username" autoCapitalize="none" spellCheck={false} value={username} onChange={e => setUsername(e.currentTarget.value)} required />
+            <Input label={req("Password")} type="password" autoComplete="current-password" value={password} onChange={e => setPassword(e.currentTarget.value)} required />
+          </> : (
+            <Input label={req("Six-digit code")} autoComplete="one-time-code" inputMode="numeric" pattern="[0-9 ]{6,7}" maxLength={7} value={code} onChange={e => setCode(e.currentTarget.value)} required autoFocus />
           )}
           {pinField}
           {error && <p role="alert" className="text-kumo-danger">{error}</p>}
-          <Button type="submit" variant="primary" loading={busy} disabled={!!token && !preview}>{submitLabel}</Button>
-          {me && <Button type="button" onClick={() => { switchMode(token ? "create" : "password"); void actions.signOut(); }}>Switch account</Button>}
-          {!me && token && mode === "create" && <Button type="button" variant="ghost" onClick={() => switchMode("password")}>I have an account</Button>}
-          {!me && mode === "password" && <Button type="button" variant="ghost" onClick={() => switchMode("code")}>Email me a code</Button>}
-          {!me && mode === "code" && <Button type="button" variant="ghost" onClick={() => switchMode("password")}>Use a password</Button>}
-          {!me && token && mode !== "create" && <Button type="button" variant="ghost" onClick={() => switchMode("create")}>Create an account</Button>}
-        </form>}
+          <div className="grid gap-2">
+            {me && <>
+              <Button type="submit" variant="primary" loading={busy !== null} disabled={!!token && !preview}>{token ? "Accept invitation" : "Open devices"}</Button>
+              <Button type="button" onClick={() => { switchMode("create"); void actions.signOut(); }}>Switch account</Button>
+            </>}
+            {!me && mode === "create" && <>
+              <Button type="submit" variant="primary" icon={<FingerprintIcon />} loading={busy === "passkey"} disabled={!preview} className="w-full justify-center">Continue with passkey</Button>
+              <Button type="button" icon={<KeyIcon />} loading={busy === "key"} disabled={!preview} className="w-full justify-center"
+                onClick={() => { if (!busy && name.trim() && username.trim()) void withAuthenticator("key"); }}>Use a security key</Button>
+              <Button type="button" icon={<PasswordIcon />} disabled={!preview} className="w-full justify-center" onClick={() => switchMode("create-password")}>Use a password</Button>
+              <Button type="button" variant="ghost" className="w-full justify-center" onClick={() => switchMode("password")}>I already have an account</Button>
+            </>}
+            {!me && mode === "create-password" && <>
+              <Button type="submit" variant="primary" loading={busy === "password"} disabled={!preview} className="w-full justify-center">Create account</Button>
+              <Button type="button" className="w-full justify-center" onClick={() => switchMode("create")}>Other ways to sign in</Button>
+            </>}
+            {!me && (mode === "password" || mode === "authenticator") && <>
+              <Button type="submit" variant="primary" loading={busy === "password"} className="w-full justify-center">{mode === "password" ? "Sign in" : "Verify"}</Button>
+              <Button type="button" variant="ghost" className="w-full justify-center" onClick={() => switchMode("create")}>Create a new account instead</Button>
+            </>}
+          </div>
+        </form>
       </LayerCard>
     </main>
   );

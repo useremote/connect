@@ -29,7 +29,7 @@ const BACKLOG = 4 * 1024 * 1024;
  * operating system, so transfer bytes never pile up in the socket's own buffer ahead of input and video.
  * The queue is bounded by the transfer window.
  */
-class Pipe {
+export class Pipe {
   private socket: WebSocket;
   private queue: { data: string | Buffer; allowed?: () => boolean }[] = [];
   private busy = false;

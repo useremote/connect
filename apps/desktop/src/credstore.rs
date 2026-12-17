@@ -43,6 +43,22 @@ pub fn delete(origin: &str) -> bool {
     imp::delete(&target(origin))
 }
 
+fn revocation_target(id: &str) -> String {
+    format!("{}/revocation/{id}", target(""))
+}
+
+pub fn save_revocation(id: &str, key: &[u8]) -> Result<(), String> {
+    imp::write(&revocation_target(id), key)
+}
+
+pub fn load_revocation(id: &str) -> Option<[u8; 32]> {
+    imp::read(&revocation_target(id))?.try_into().ok()
+}
+
+pub fn delete_revocation(id: &str) -> bool {
+    imp::delete(&revocation_target(id))
+}
+
 #[cfg(windows)]
 mod imp {
     use windows_sys::Win32::Security::Credentials::{

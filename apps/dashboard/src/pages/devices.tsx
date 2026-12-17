@@ -6,6 +6,7 @@ import { ArrowUpRightIcon, DesktopIcon, PlusIcon } from "@phosphor-icons/react";
 import type { Device } from "../lib/types";
 import { AppLink, navigate, useLocation } from "../lib/router";
 import { actions, openDialog, useStore } from "../lib/store";
+import { isAdmin } from "../lib/access";
 import { deviceIcon } from "../lib/icons";
 import { Card, CopyButton, DashboardRefreshButton, LocalTimestamp, PageHeader, PinToggle, SearchInput, StatusBadge, statusLabel } from "../components/common";
 import { DeviceMenu } from "../components/dialogs";
@@ -22,7 +23,7 @@ function setQuery(key: string, value: string) {
 }
 
 export function DevicesPage() {
-  const owner = useStore(s => s.me?.role === "Admin");
+  const owner = useStore(s => isAdmin(s.me));
   const devices = useStore((s) => s.devices);
   const { query } = useLocation();
   const status = query.get("status") ?? "all";
@@ -169,7 +170,7 @@ function DeviceRow({ device: d, showAddress, showActivity }: { device: Device; s
       )}
       <Table.Cell>
         <div className="flex items-center justify-end gap-2">
-          <ConnectButton device={d} />
+          <ConnectButton device={d} allowTakeover />
           <DeviceMenu device={d} />
         </div>
       </Table.Cell>

@@ -1,5 +1,5 @@
-# Installs or removes Virtual Display Driver. Runs only from Remote's installer and uninstaller, elevated, as an
-# inline -EncodedCommand of Windows PowerShell from System32. Never saved to disk and never run by the app.
+# Installs or removes Virtual Display Driver. Runs from Remote or its installer, elevated, as an
+# inline -EncodedCommand of Windows PowerShell from System32. Never saved to disk.
 # The installer puts a line in front setting $verb ('install' or 'uninstall') and $src (the bundled copy in the
 # per-user install folder, which the signed-in user can write, so nothing is trusted until it is hashed in $dst).
 # $src arrives as base64 of UTF-16 and is decoded here, so no path text is ever parsed as PowerShell.
@@ -151,25 +151,51 @@ public static class RemoteVdd {
 }
 
 if ($verb -eq 'uninstall') {
-  if (-not (Test-Exists $dst)) { exit 0 }
+  if (-not (Test-Exists $dst)) { exit 5 }
   if (Test-Link $dst) { [IO.Directory]::Delete($dst); exit 3 }
   Import-Native
-  foreach ($id in $vdd::Find()) { $null = & $pnputil /remove-device $id }
+  foreach ($id in $vdd::Find()) { $null = & $pnputil /remove-device $id; if ($LASTEXITCODE -notin 0,3010) { exit 5 } }
   # The package this installer published, as recorded at install; without a record, every copy of the pinned INF.
   $names = @()
   if ([IO.File]::Exists($record) -and -not (Test-Link $record)) {
     $names = @([IO.File]::ReadAllLines($record) | Where-Object { $_ -match '^oem[0-9]{1,5}\.inf$' })
   } else { $names = @(Find-Published) }
-  foreach ($n in $names) { $null = & $pnputil /delete-driver $n /uninstall /force }
+  foreach ($n in $names) { $null = & $pnputil /delete-driver $n /uninstall /force; if ($LASTEXITCODE -notin 0,3010) { exit 5 } }
   Remove-Tree $dst
   exit 0
 }
-if ($verb -ne 'install') { exit 1 }
+if ($verb -notin 'install','settings') { exit 1 }
 
 # A fresh folder that only SYSTEM and Administrators can change.
-Remove-Tree $dst
 $acl = [System.Security.AccessControl.DirectorySecurity]::new()
 $acl.SetSecurityDescriptorSddlForm('O:BAG:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)')
+function Initialize-Settings {
+# Give interactive users write access only to a newly provisioned XML file.
+# Existing installations and custom driver settings retain their permissions.
+$configDir = 'C:\VirtualDisplayDriver'
+if (-not (Test-Exists $configDir)) {
+  $null = [IO.Directory]::CreateDirectory($configDir, $acl)
+}
+$config = [IO.Path]::Combine($configDir, 'vdd_settings.xml')
+if (-not (Test-Exists $config)) {
+  if ((Test-Link $configDir) -or [IO.Directory]::GetAccessControl($configDir).GetOwner([Security.Principal.SecurityIdentifier]).Value -notin 'S-1-5-32-544','S-1-5-18') { exit 3 }
+  $permissions = [Security.AccessControl.FileSecurity]::new()
+  $permissions.SetSecurityDescriptorSddlForm('O:BAG:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;BU)(A;;FRFW;;;IU)')
+  $stream = [IO.FileStream]::new($config,[IO.FileMode]::CreateNew,[Security.AccessControl.FileSystemRights]::Write,[IO.FileShare]::None,4096,[IO.FileOptions]::None,$permissions)
+  try {
+    $xml = '<vdd_settings><monitors><count>1</count></monitors><gpu><friendlyname>default</friendlyname></gpu><global><g_refresh_rate>60</g_refresh_rate><g_refresh_rate>120</g_refresh_rate><g_refresh_rate>144</g_refresh_rate></global><resolutions>'
+    foreach ($size in @('1920,1080','2560,1440','3840,2160')) {
+      $w,$h = $size.Split(',')
+      $xml += "<resolution><width>$w</width><height>$h</height><refresh_rate>60</refresh_rate></resolution>"
+    }
+    $bytes = [Text.Encoding]::UTF8.GetBytes($xml + '</resolutions></vdd_settings>')
+    $stream.Write($bytes,0,$bytes.Length)
+  } finally { $stream.Dispose() }
+}
+
+}
+if ($verb -eq 'settings') { Initialize-Settings; exit 0 }
+Remove-Tree $dst
 $null = [IO.Directory]::CreateDirectory($dst, $acl)
 $owner = [IO.Directory]::GetAccessControl($dst).GetOwner([Security.Principal.SecurityIdentifier]).Value
 if ((Test-Link $dst) -or ($owner -ne 'S-1-5-32-544' -and $owner -ne 'S-1-5-18')) { exit 3 }
@@ -183,6 +209,8 @@ foreach ($n in $files.Keys) {
   $p = [IO.Path]::Combine($dst, $n)
   if ((Test-Link $p) -or (Get-Sha $p) -ne $files[$n]) { Remove-Tree $dst; exit 2 }
 }
+
+Initialize-Settings
 
 Import-Native
 $created = $false

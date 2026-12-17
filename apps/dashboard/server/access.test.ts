@@ -3,32 +3,32 @@ import { once } from "node:events";
 import { mkdtempSync, rmSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { after, test, mock } from "node:test";
+import { after, test } from "node:test";
 import { WebSocket } from "ws";
 import { connect } from "node:net";
-import nodemailer from "nodemailer";
 import { allowedInput, encoderTuning, readEngineStats, resolutionLimit, streamConfig } from "@remote/engine-client";
 
 const dir = mkdtempSync(join(tmpdir(), "remote-access-"));
 const file = join(dir, "auth.json");
 const origin = "http://localhost:5173";
-Object.assign(process.env, { REMOTE_ORIGIN: origin, REMOTE_AUTH_FILE: file, REMOTE_TEST_HEARTBEAT_MS: "100",
-  REMOTE_SMTP_URL: "smtp://localhost", REMOTE_MAIL_FROM: "remote@example.test" });
+Object.assign(process.env, { REMOTE_ORIGIN: origin, REMOTE_AUTH_FILE: file, REMOTE_TEST_HEARTBEAT_MS: "100" });
 const { createApp } = await import("./app.ts");
-const { load, update, createSession } = await import("./store.ts");
+const { load, update, createSession, memberSession } = await import("./store.ts");
 const server = createApp().listen(0, "127.0.0.1");
 await once(server, "listening");
 const addr = server.address();
 assert.ok(addr && typeof addr === "object");
 const base = "http://127.0.0.1:" + addr.port;
 const ws = base.replace("http:", "ws:");
-update(d => { d.owner = { id: "owner", name: "Owner", email: "owner@example.test" }; });
+update(d => { d.owner = { id: "owner", name: "Owner", username: "owner" }; });
+/** The permanent id of the account that has this username now. */
+const idOf = (username: string) => load().members!.find(m => m.username === username)!.id;
+/** Seeds an account with grants, as if it had been invited and approved. The id is the username, which is fine for a fixture. */
+const seedAccount = (username: string, grants: { id: string; deviceId: string; access: "full" | "user" | "view" }[]) => update(d => {
+  (d.members ??= []).push({ id: username, username, name: username, createdAt: new Date().toISOString() });
+  for (const g of grants) d.grants.push({ ...g, userId: username, expiresAt: null, inviteUntil: Date.now() + 60_000, accepted: true });
+});
 const owner = "__Host-remote_session=" + createSession(load().revision);
-const inbox = new Map<string, string>();
-type Mail = { to: { address: string }; text: string };
-const deliverToInbox = async (mail: Mail) => { inbox.set(mail.to.address, mail.text); };
-let mailer = deliverToInbox;
-mock.method(nodemailer, "createTransport", () => ({ sendMail: (mail: Mail) => mailer(mail) }));
 const realNow = Date.now;
 let offset = 0;
 Date.now = () => realNow() + offset;
@@ -47,26 +47,21 @@ function api(path: string, method = "GET", body?: object, cookie = owner) {
   return fetch(base + path, { method, headers: { origin, cookie, "content-type": "application/json" }, body: JSON.stringify(body) });
 }
 
-async function waitFor(check: () => boolean) {
-  for (let i = 0; i < 200 && !check(); i++) await new Promise(resolve => setTimeout(resolve, 10));
-  assert.ok(check());
+const PASSWORD = "correct horse battery staple";
+
+/** A signed-in session for an account that already has a grant. */
+function member(username: string) {
+  return "__Host-remote_session=" + memberSession(username);
 }
 
-/** Asks for a sign-in code. The code is mailed after the reply, so wait for it to arrive. */
-async function requestCode(email: string, token?: string) {
-  inbox.delete(email);
-  const response = await api("/api/member/code", "POST", { email, token }, "");
-  assert.equal(response.status, 200);
-  await waitFor(() => inbox.has(email));
-  return { id: (await response.json() as { id: string }).id, code: inbox.get(email)!.match(/\d{8}/)![0] };
-}
-
-async function member(email: string) {
-  const { id, code } = await requestCode(email);
-  const response = await api("/api/member/sign-in", "POST", { id, code }, "");
-  assert.equal(response.status, 204);
-  assert.equal((await api("/api/member/sign-in", "POST", { id, code }, "")).status, 403);
-  return response.headers.get("set-cookie")!.split(";")[0]!;
+/** Makes an invitation, opens it as a new person who chooses a username and a password, and returns their waiting session. */
+async function invited(body: object, username: string) {
+  const made = await api("/api/invitations", "POST", { delivery: "copy", hours: 1, ...body });
+  assert.equal(made.status, 201);
+  const token = new URL((await made.json() as { url: string }).url).hash.slice(1);
+  const registered = await api("/api/member/register", "POST", { token, name: username, username, password: PASSWORD }, "");
+  assert.equal(registered.status, 200);
+  return { token, cookie: registered.headers.get("set-cookie")!.split(";")[0]! };
 }
 
 async function receive(socket: WebSocket) {
@@ -95,7 +90,7 @@ async function connectHost(deviceId: string, credential: string) {
   assert.equal(hello.op, "paired");
   assert.equal(hello.protocol, 1, "the dashboard tells hosts its bridge protocol");
   // Hosts report health as soon as they are accepted; viewers are refused until then. Current hosts take native touch.
-  host.send(JSON.stringify({ op: "health", enabled: true, uptime: 1, monitors: [], nativeTouch: true }));
+  host.send(JSON.stringify({ op: "health", enabled: true, uptime: 1, monitors: [], liveAccess: true, nativeTouch: true }));
   await new Promise(r => setTimeout(r, 25));
   return host;
 }
@@ -130,8 +125,10 @@ async function open(host: WebSocket, id: string, cookie: string, access: string)
   const start = await message;
   assert.equal(start.op, "start");
   assert.equal(start.access, access);
-  assert.equal((await hello).access, access);
-  return socket;
+  const intro = await hello;
+  assert.equal(intro.access, access);
+  assert.equal(intro.sessionId, start.id);
+  return Object.assign(socket, { sessionId: start.id });
 }
 
 test("pairing codes are single use, expire, bind one credential and are limited per session", { timeout: 15000 }, async () => {
@@ -200,7 +197,7 @@ test("browser sessions have opaque identifiers and can only revoke another brows
   assert.equal((await api("/api/browsers/" + target.id, "DELETE")).status, 404);
 });
 
-test("mail-bound invitations, member isolation, live expiry and revocation", { timeout: 18000 }, async () => {
+test("invitations make accounts, members stay isolated, and access expires and is revoked live", { timeout: 18000 }, async () => {
   const { host, id } = await pair("Lab");
   const { host: other, id: different } = await pair("Other");
   const organization = { group: "Lab devices", notes: "Private inventory", notify: true };
@@ -208,53 +205,36 @@ test("mail-bound invitations, member isolation, live expiry and revocation", { t
   assert.equal((await patch({ ...organization, notes: "x".repeat(501) })).status, 400);
   assert.equal((await patch(organization)).status, 204);
   assert.deepEqual(load().devices.find(device => device.id === id)?.organization, organization);
-  const invite = (email: string, access: string, delivery = "copy", hours = 1) =>
-    api("/api/invitations", "POST", { deviceId: id, email, access, delivery, hours });
-  assert.equal((await invite("nobody@example.test", "")).status, 400);
-  assert.equal((await invite("nobody@example.test", "admin")).status, 400);
-  assert.equal((await invite("nobody@example.test", "full", "copy", -1)).status, 400);
-  const wrong = "wrong@example.test";
-  await invite(wrong, "view", "copy", 12);
-  const otherUser = await member(wrong);
+  const invite = (access: string, delivery = "copy", hours = 1) =>
+    api("/api/invitations", "POST", { deviceId: id, access, delivery, hours });
+  assert.equal((await invite("")).status, 400);
+  assert.equal((await invite("admin")).status, 400);
+  assert.equal((await invite("full", "copy", -1)).status, 400);
+  assert.equal((await api("/api/invitations", "POST", { deviceId: id, access: "view", delivery: "copy", email: "someone@example.test" })).status, 201, "an address is ignored: nothing is mailed");
+  update(d => { d.grants = d.grants.filter(g => g.userId !== ""); });
+  const { cookie: otherUser } = await invited({ deviceId: id, access: "view", hours: 12 }, "wrong");
+  const approveFor = async (username: string) => assert.equal((await api("/api/invitations/" + load().grants.find(g => g.userId === idOf(username))!.id + "/approve", "POST", { userId: idOf(username) })).status, 204);
+  await approveFor("wrong");
   const memberBrowsers = await (await api("/api/browsers", "GET", undefined, otherUser)).json() as { id: string }[];
   assert.equal(memberBrowsers.length, 1);
   assert.equal((await api("/api/browsers/" + memberBrowsers[0]!.id, "DELETE")).status, 404);
   for (const access of ["view", "user", "full"]) {
-    const email = access + "@example.test";
-    assert.equal((await invite(email, access, "email")).status, 400);
-    const result = await invite(email, access);
-    assert.equal(result.status, 201);
-    const link = (await result.json() as { url: string }).url;
-    assert.ok(link);
-    const token = new URL(link).hash.slice(1);
+    const username = access + "-person";
+    assert.equal((await invite(access, "email")).status, 400);
+    const { token, cookie: signed } = await invited({ deviceId: id, access }, username);
     assert.ok(token.length > 32 && !readFileSync(file, "utf8").includes(token));
-    const grant = load().grants.find(g => g.email === email)!;
+    const grant = load().grants.find(g => g.userId === idOf(username))!;
     const accept = (cookie: string) => api("/api/invitations/accept", "POST", { token }, cookie);
     assert.equal((await accept("")).status, 401);
-    assert.equal((await accept(otherUser)).status, 403);
-    const signed = await member(email);
+    assert.equal((await accept(otherUser)).status, 403, "the link was spent when the account was made");
     await refused(id, signed);
-    assert.equal((await accept(signed)).status, 200);
-    await refused(id, signed);
-    assert.equal((await api("/api/invitations/" + grant.id + "/approve", "POST", { email })).status, 204);
-    // Elevated keys are opt-in: a Full Access invitation alone streams without them, and its engine runs below full.
-    if (access === "full") {
-      const plain = new WebSocket(ws + "/api/stream/" + id, { headers: { origin, cookie: signed } });
-      const message = receive(host);
-      await once(plain, "open");
-      const hello = receive(plain);
-      plain.send(JSON.stringify({ access: "full", allowElevatedInput: true }));
-      assert.equal((await message).access, "user");
-      const first = await hello;
-      assert.deepEqual([first.access, first.permissions?.elevated], ["full", false]);
-      const stopped = receive(host);
-      plain.close();
-      assert.equal((await stopped).op, "stop");
-      assert.equal((await api("/api/grants/" + grant.id + "/permissions", "PUT", { elevated: true })).status, 204);
-    }
     assert.equal((await accept(signed)).status, 403);
+    await refused(id, signed);
+    assert.equal((await api("/api/invitations/" + grant.id + "/approve", "POST", { userId: idOf(username) })).status, 204);
+    // A Control invitation with elevated keys is a Full Access one; without them the engine runs below full.
+    assert.equal(load().grants.find(g => g.id === grant.id)!.permissions?.elevated, access === "full");
     assert.equal((await api("/api/invitations", "POST", {}, signed)).status, 404);
-    assert.equal((await api("/api/auth/settings", "GET", undefined, signed)).status, 404);
+    assert.equal((await api("/api/auth/settings", "GET", undefined, signed)).status, 200);
     assert.equal((await api("/api/settings", "PUT", {}, signed)).status, 404);
     assert.equal((await api("/api/devices/" + different, "DELETE", undefined, signed)).status, 404);
     assert.equal((await api("/api/devices/" + id, "DELETE", undefined, signed)).status, 404);
@@ -264,6 +244,20 @@ test("mail-bound invitations, member isolation, live expiry and revocation", { t
     assert.ok(!(await (await api("/api/dashboard", "GET", undefined, signed)).text()).includes("Private inventory"));
     await refused(different, signed);
     const viewer = await open(host, id, signed, access);
+    const path = "/api/sessions/" + viewer.sessionId + "/access";
+    assert.equal((await api(path, "POST", { level: "view" }, owner)).status, 403);
+    if (access !== "full") assert.equal((await api(path, "POST", { level: "full" }, signed)).status, 403);
+    if (access === "user") {
+      for (const level of ["view", "user"]) {
+        const hostChange = receive(host), viewerChange = receive(viewer);
+        assert.equal((await api(path, "POST", { level }, signed)).status, 204);
+        const change = await hostChange;
+        assert.equal(change.op, "access");
+        assert.equal(change.access, level);
+        assert.equal(change.permissions.input, level === "user");
+        assert.equal((await viewerChange).access, level);
+      }
+    }
     if (access !== "view") {
       for (const line of ["down 65", "move 100 200", "touch down 0 5000 5000 512", "touch up 0 5000 5000", ...(access === "full" ? ["attention"] : [])]) {
         viewer.send(line);
@@ -289,21 +283,43 @@ test("mail-bound invitations, member isolation, live expiry and revocation", { t
     }
     await refused(id, signed);
   }
-  const email = "late@example.test";
-  const token = new URL((await (await invite(email, "user")).json() as { url: string }).url).hash.slice(1);
-  const signed = await member(email);
+  const username = "late";
+  const { cookie: signed } = await invited({ deviceId: id, access: "user" }, username);
   offset += 3600001;
-  assert.equal((await api("/api/invitations/accept", "POST", { token }, signed)).status, 200);
-  assert.equal((await api("/api/invitations/" + load().grants.find(g => g.email === email)!.id + "/approve", "POST", { email })).status, 204);
-  const expires = load().grants.find(g => g.email === email)!.expiresAt!;
+  assert.equal((await api("/api/invitations/" + load().grants.find(g => g.userId === idOf(username))!.id + "/approve", "POST", { userId: idOf(username) })).status, 204);
+  const expires = load().grants.find(g => g.userId === idOf(username))!.expiresAt!;
   assert.ok(expires > Date.now() + 3599000);
-  update(d => { d.grants.find(g => g.email === email)!.expiresAt = Date.now() - 1; });
+  update(d => { d.grants.find(g => g.userId === idOf(username))!.expiresAt = Date.now() - 1; });
   await refused(id, signed);
   for (const path of ["/guest/token", "/join/token", "/share/old", "/api/guest/token", "/api/share/old"]) {
     assert.equal((await api(path)).status, 410);
   }
   host.terminate();
   other.terminate();
+});
+
+test("only an owner with recent verification can raise their live session", async () => {
+  const { host, id } = await pair("Step up");
+  const viewer = await open(host, id, owner, "full");
+  const path = "/api/sessions/" + viewer.sessionId + "/access";
+  const change = (level: string) => fetch(base + path, { method: "POST", headers: { origin, cookie: owner,
+    "content-type": "application/json" }, body: JSON.stringify({ level }) });
+  update(d => { for (const s of Object.values(d.sessions)) delete s.verifiedAt; });
+  const lower = receive(host), lowered = receive(viewer);
+  assert.equal((await change("view")).status, 204);
+  assert.equal((await lower).permissions.input, false);
+  assert.equal((await lowered).access, "view");
+  const denied = await change("full");
+  assert.equal(denied.status, 403);
+  assert.equal((await denied.json() as { reverify?: boolean }).reverify, true);
+  fresh();
+  const raise = receive(host), raised = receive(viewer);
+  assert.equal((await change("full")).status, 204);
+  assert.equal((await raise).permissions.elevated, true);
+  assert.equal((await raised).access, "full");
+  viewer.terminate();
+  host.terminate();
+  await api("/api/devices/" + id, "DELETE");
 });
 
 test("several devices stream at once and input reaches only its own device", { timeout: 10000 }, async () => {
@@ -510,6 +526,13 @@ test("engine boundary rejects injected, binary-equivalent and elevated commands"
   }, "user");
   assert.match(result.config, /^1280 720 30 5000 1 1 -1 h264 0 0 0 all /);
   assert.equal(result.config.split(" ").length, 25);
+  // Both sides of a custom size reach the stream request, whatever the shape, and a common size is the same thing.
+  const size = (viewer: Record<string, unknown>) => streamConfig({}, {}, { screenWidth: 1920, screenHeight: 1080, ...viewer }, "full").config.split(" ").slice(0, 2).join("x");
+  for (const [w, h] of [[1000, 900], [800, 1200], [2560, 1080], [3840, 2160], [360, 4096]])
+    assert.equal(size({ stream_resolution: "custom", stream_custom_width: w, stream_custom_height: h }), `${w}x${h}`);
+  assert.equal(size({ stream_resolution: "2560x1440" }), "2560x1440");
+  assert.equal(size({ stream_resolution: "custom", stream_custom_width: 1280, stream_custom_height: 100 }), "1280x360", "an out of range height is pinned, never dropped");
+  assert.equal(size({ stream_resolution: "device", screenWidth: 1728, screenHeight: 1117 }), "1728x1116");
   const tuned = streamConfig({}, { audio_source: "app:a b.exe", native_tuning: "preset=3,vbv=2" }, {}, "full").config.split(" ");
   assert.equal(tuned[11], "all");
   assert.equal(tuned[10], "0", "Full Access leaves the computer's sound on by default");
@@ -521,35 +544,24 @@ test("engine boundary rejects injected, binary-equivalent and elevated commands"
   assert.deepEqual(resolutionLimit("1921x0"), [1920, 0]);
 });
 
-test("email-bound links bind once after email verification and need explicit owner approval", async () => {
+test("an invitation link makes one account and the person waits for explicit approval", async () => {
   const { host, id, credential } = await pair("Studio");
-  const email = "recipient@example.test";
-  // Email is optional: without one, the first account to accept claims the link.
+  const username = "recipient";
+  // A link is made for no one in particular: the first account made from it claims it, and the link is spent.
   assert.equal((await api("/api/invitations", "POST", { deviceId: id, access: "view", delivery: "copy" })).status, 201);
-  assert.equal(load().grants.at(-1)!.email, "");
+  assert.equal(load().grants.at(-1)!.userId, "");
   assert.equal((await api("/api/invitations/" + load().grants.at(-1)!.id, "DELETE")).status, 204);
-  const create = async (recipient = email) => {
-    const response = await api("/api/invitations", "POST", { deviceId: id, email: recipient.toUpperCase(), access: "view", delivery: "copy", hours: 2 });
-    assert.equal(response.status, 201);
-    return new URL((await response.json() as {url: string}).url).hash.slice(1);
-  };
-  const token = await create();
-  const challenge = await requestCode(email, token);
-  const code = challenge.code;
-  assert.equal(load().grants.at(-1)!.email, email);
-  const signIn = await api("/api/member/sign-in", "POST", { id: challenge.id, code }, "");
-  assert.equal(signIn.status, 200);
-  const signed = signIn.headers.get("set-cookie")!.split(";")[0]!;
+  const { token, cookie: signed } = await invited({ deviceId: id, access: "view", hours: 2 }, username);
   const grant = load().grants.at(-1)!;
-  assert.equal(grant.email, email);
+  assert.equal(grant.userId, idOf(username));
   assert.ok(!grant.digest && grant.pendingApproval && !grant.accepted);
   await refused(id, signed);
   assert.equal((await api("/api/invitations/accept", "POST", { token }, signed)).status, 403);
   const approve = "/api/invitations/" + grant.id + "/approve";
-  assert.equal((await api(approve, "POST", { email }, signed)).status, 404);
-  assert.equal((await api(approve, "POST", { email: "other@example.test" })).status, 403);
-  assert.equal((await api(approve, "POST", { email })).status, 204);
-  assert.equal((await api(approve, "POST", { email })).status, 403);
+  assert.equal((await api(approve, "POST", { userId: idOf(username) }, signed)).status, 403, "a person waiting for approval cannot approve themselves");
+  assert.equal((await api(approve, "POST", { userId: "other" })).status, 403);
+  assert.equal((await api(approve, "POST", { userId: idOf(username) })).status, 204);
+  assert.equal((await api(approve, "POST", { userId: idOf(username) })).status, 403);
   host.send(JSON.stringify({ op: "health", enabled: true, cpu: 24, memory: 55, uptime: 100,
     monitors: [{ id: 0, name: "First" }, { id: 1, name: "Second" }] }));
   const viewer = await open(host, id, signed, "view");
@@ -585,16 +597,46 @@ test("email-bound links bind once after email verification and need explicit own
   assert.ok(ended.ended && ended.result === "Ended by administrator");
   for (const tag of ["Sign-in", "Invite", "Pairing", "User", "Session", "Device"]) assert.ok(after.events.some(e => e.tag === tag));
   assert.equal((await snapshot(signed)).events.length, 0);
-  for (const secret of [token, credential, code, signed]) assert.ok(!JSON.stringify(after.events).includes(secret));
-  const expired = await create("expired@example.test");
+  for (const secret of [token, credential, signed]) assert.ok(!JSON.stringify(after.events).includes(secret));
+  const late = await api("/api/invitations", "POST", { deviceId: id, access: "view", delivery: "copy" });
+  const expired = new URL((await late.json() as { url: string }).url).hash.slice(1);
   update(d => { d.grants.at(-1)!.inviteUntil = Date.now() - 1; });
-  assert.equal((await api("/api/invitations/accept", "POST", { token: expired }, signed)).status, 403);
+  assert.equal((await api("/api/member/register", "POST", { token: expired, name: "Late", username: "too-late", password: PASSWORD }, "")).status, 403);
   const gone = once(host, "close");
   host.send("unpair");
   assert.equal((await gone)[0], 4401);
   await refused(id, signed);
   await rejected(hostSocket(id, credential), /401/);
   assert.ok((await snapshot()).history.some(h => h.id === session.id));
+});
+
+test("display edits require known targets, valid modes and a virtual display for removal", async () => {
+  const { host, id } = await pair("Layout");
+  const screen = { id: 7, virtualized: false, x: 0, y: 0, width: 1920, height: 1080, hz: 60, rotation: 0 };
+  const virtual = { ...screen, id: 8, virtualized: true, x: 1920 };
+  host.send(JSON.stringify({ op: "health", enabled: true, uptime: 1, monitors: [{ id: 0, name: "A" }],
+    virtualDisplay: { state: "off", modes: [], screens: [screen, virtual] } }));
+  await new Promise(r => setTimeout(r, 25));
+  const viewer = await open(host, id, owner, "full");
+  let next = receive(host);
+  const arrange = (changes: object) => "virtual edit " + JSON.stringify({ arrange: [{ ...screen, ...changes }] });
+  const resize = (changes: object) => "virtual edit " + JSON.stringify({ arrange: [{ ...virtual, ...changes }] });
+  viewer.send('virtual edit {"remove":7}');
+  viewer.send(arrange({ virtualized: true }));
+  viewer.send(arrange({ rotation: 1 }));
+  viewer.send(arrange({ hz: 1001 }));
+  // A virtual display is remade only inside the driver's bounds, 480 to 4096 pixels on a side.
+  viewer.send(resize({ width: 16384, height: 16384 }));
+  viewer.send(resize({ width: 400, height: 300 }));
+  viewer.send(resize({ width: 4097, height: 2160 }));
+  viewer.send(arrange({ width: 1713, hz: 89 }));
+  assert.equal((await next).line, arrange({ width: 1713, hz: 89 }));
+  await new Promise(r => setTimeout(r, 2100));
+  next = receive(host);
+  viewer.send(resize({ width: 4096, height: 480 }));
+  assert.equal((await next).line, resize({ width: 4096, height: 480 }));
+  viewer.close();
+  host.close();
 });
 
 test("the owner may switch a host's virtual display, only to a mode it offers and not too often", async () => {
@@ -625,28 +667,25 @@ test("the owner may switch a host's virtual display, only to a mode it offers an
 
 test("users list one row per person, the owner for everyone, and real host and viewer details", async () => {
   const first = await pair("Desk"), second = await pair("Den");
-  const email = "grouped@example.test";
-  update(d => {
-    for (const [i, deviceId] of [first.id, second.id].entries())
-      d.grants.push({ id: "grouped" + i, email, deviceId, access: i ? "view" : "user", expiresAt: null, inviteUntil: Date.now() + 60_000, accepted: true });
-  });
-  const signed = await member(email);
-  type Row = { id: string; name: string; email?: string; methods?: string; you?: boolean; role: string; lastActive?: string;
+  const username = "grouped";
+  seedAccount(username, [{ id: "grouped0", deviceId: first.id, access: "user" }, { id: "grouped1", deviceId: second.id, access: "view" }]);
+  const signed = await member(username);
+  type Row = { id: string; name: string; username?: string; methods?: string; you?: boolean; role: string; lastActive?: string;
     status?: string; grants?: { id: string; device?: string; access: string; status: string }[] };
   type Snapshot = { users: Row[]; devices: { id: string; os: string; host: string; health?: { uptime: number; engineUptime?: number; appUptime?: number } }[];
     sessions: { client: string; ip: string }[]; history: { id: string; client: string }[] };
   const snapshot = async (cookie = owner) => (await api("/api/dashboard", "GET", undefined, cookie)).json() as Promise<Snapshot>;
 
   const all = await snapshot();
-  assert.ok(all.users[0]!.you && all.users[0]!.email && all.users[0]!.methods !== undefined);
-  const rows = all.users.filter(u => u.email === email);
+  assert.ok(all.users[0]!.you && all.users[0]!.username && all.users[0]!.methods !== undefined);
+  const rows = all.users.filter(u => u.username === username);
   assert.equal(rows.length, 1, "one row however many devices");
   assert.deepEqual(rows[0]!.grants!.map(g => [g.device, g.access, g.status]), [["Desk", "user", "Active"], ["Den", "view", "Active"]]);
   assert.ok(Number.isFinite(Date.parse(rows[0]!.lastActive!)), "last sign-in time, not a fixed label");
 
   const mine = await snapshot(signed);
-  assert.deepEqual(mine.users[0], { id: "owner", name: "Owner", initials: "O", role: "Admin", you: false }, "the owner without private fields");
-  assert.deepEqual(mine.users.slice(1).map(u => [u.email, u.you, u.grants?.length]), [[email, true, 2]]);
+  assert.deepEqual(mine.users[0], { id: "owner", accountId: "owner", primaryOwner: true, name: "Owner", initials: "O", username: "owner", role: "Owner", you: false }, "the owner without private fields");
+  assert.deepEqual(mine.users.slice(1).map(u => [u.username, u.you, u.grants?.length]), [[username, true, 2]]);
 
   // Nothing is invented before the host reports it.
   assert.deepEqual([all.devices.find(x => x.id === first.id)!.os, all.devices.find(x => x.id === first.id)!.host], ["", ""]);
@@ -674,77 +713,37 @@ test("users list one row per person, the owner for everyone, and real host and v
   for (const { host } of [first, second]) host.close();
 });
 
-test("sign-in code requests answer alike for invited and unknown addresses, and mail failures stay on the server", async (t) => {
+test("sign-in answers alike for known and unknown usernames", async () => {
   const { host, id } = await pair("Uniform");
-  const invited = "uniform@example.test", unknown = "unknown@example.test";
-  update(d => { d.grants.push({ id: "uniform", email: invited, deviceId: id, access: "view", expiresAt: null, inviteUntil: Date.now() + 60_000, accepted: true }); });
-  const ask = (email: string) => api("/api/member/code", "POST", { email }, "");
-  const shape = async (response: Response) => {
-    const body = await response.json() as Record<string, string>;
-    return [response.status, response.headers.get("content-type"), Object.keys(body), body.id?.length];
-  };
+  const { cookie } = await invited({ deviceId: id, access: "view" }, "uniform");
+  void cookie;
   try {
-    // The reply never waits for mail: a delivery that hangs holds nothing up.
-    let finish = () => {};
-    mailer = mail => new Promise<void>(resolve => { finish = () => { inbox.set(mail.to.address, mail.text); resolve(); }; });
-    inbox.delete(invited);
-    const [a, b] = await Promise.all([ask(invited), ask(unknown)]);
-    assert.deepEqual(await shape(a), await shape(b));
-    assert.equal(inbox.has(invited), false, "answered before the mail went out");
-    finish();
-    assert.match(inbox.get(invited)!, /\d{8}/);
-    assert.equal(inbox.has(unknown), false);
-
-    // A failed delivery gets the same answer and is logged by its error code only.
-    const errors = t.mock.method(console, "error", () => {});
-    mailer = async () => { throw Object.assign(new Error(`Invalid login for ${invited} at smtp://user:hunter2@mail.example.test`), { code: "EAUTH" }); };
-    offset += 60_001;
-    const failed = await ask(invited);
-    const [failedShape, unknownShape] = [await shape(failed.clone()), await shape(await ask(unknown))];
-    assert.deepEqual(failedShape, unknownShape);
-    await waitFor(() => errors.mock.callCount() > 0);
-    const logged = JSON.stringify(errors.mock.calls.map(call => call.arguments));
-    assert.match(logged, /EAUTH/);
-    for (const secret of [invited, "hunter2", "smtp://"]) assert.ok(!logged.includes(secret), "no address or server URL in the log");
-    // The unsent code is gone, and the person can ask again at once.
-    const { id: challenge } = await failed.json() as { id: string };
-    assert.equal((await api("/api/member/sign-in", "POST", { id: challenge, code: "00000000" }, "")).status, 403);
-    mailer = deliverToInbox;
-    assert.ok((await requestCode(invited)).code);
-
-    // Without mail, every address gets the same 503.
-    const smtp = process.env.REMOTE_SMTP_URL;
-    delete process.env.REMOTE_SMTP_URL;
-    try {
-      const [x, y] = await Promise.all([ask(invited), ask(unknown)]);
-      assert.equal(x.status, 503);
-      assert.deepEqual([x.status, await x.json()], [y.status, await y.json()]);
-    } finally {
-      process.env.REMOTE_SMTP_URL = smtp;
-    }
+    const ask = (username: string, password: string) => api("/api/auth/login/password", "POST", { username, password }, "");
+    const [known, unknown] = [await ask("uniform", "wrong password here"), await ask("nobody-here", "wrong password here")];
+    assert.deepEqual([known.status, await known.json()], [unknown.status, await unknown.json()]);
+    assert.equal(known.status, 401);
+    assert.equal((await ask("uniform", PASSWORD)).status, 200);
   } finally {
-    mailer = deliverToInbox;
-    update(d => { d.grants = d.grants.filter(g => g.id !== "uniform"); });
+    update(d => { const gone = d.members?.find(m => m.username === "uniform")?.id; d.grants = d.grants.filter(g => g.userId !== gone); d.members = d.members?.filter(m => m.id !== gone); });
     host.terminate();
     await api("/api/devices/" + id, "DELETE");
   }
 });
 
-test("only the owner can read or start the update check", async (t) => {
+test("signed-in users can check for updates, but only admins set the channel", async (t) => {
   const realFetch = globalThis.fetch;
   const github = t.mock.method(globalThis, "fetch", (input: string | URL | Request, init?: RequestInit) =>
     String(input).startsWith("https://api.github.com/") ? Promise.resolve(Response.json([])) : realFetch(input, init));
   const toGitHub = () => github.mock.calls.filter(call => String(call.arguments[0]).startsWith("https://api.github.com/")).length;
   const { host, id } = await pair("Updates");
-  const email = "updates@example.test";
-  update(d => { d.grants.push({ id: "updates", email, deviceId: id, access: "full", expiresAt: null, inviteUntil: Date.now() + 60_000, accepted: true }); });
+  const username = "updates";
+  seedAccount(username, [{ id: "updates", deviceId: id, access: "full" }]);
   try {
-    const signed = await member(email);
-    assert.equal((await api("/api/update", "GET", undefined, signed)).status, 404);
-    assert.equal((await api("/api/update/check", "POST", {}, signed)).status, 404);
+    const signed = await member(username);
+    assert.equal((await api("/api/update", "GET", undefined, signed)).status, 200);
+    assert.equal((await api("/api/update/check", "POST", {}, signed)).status, 200);
     assert.equal((await api("/api/update/channel", "PUT", { channel: "dev" }, signed)).status, 404);
     assert.equal(load().updateChannel, undefined, "a member can't choose the channel");
-    assert.equal(toGitHub(), 0, "a member never makes the dashboard ask GitHub");
     const owned = await api("/api/update");
     assert.equal(owned.status, 200);
     const check = await owned.json() as { releases: unknown[]; buildChannel: string; channel: string };

@@ -1,7 +1,7 @@
 import { activity } from "./activity.ts";
-// The owner, their sign-in methods and active sessions, in one JSON file (mode 600).
+// The owner, the other accounts, their sign-in methods and active sessions, in one JSON file (mode 600).
 // Passwords are stored as scrypt hashes and session tokens as SHA-256 hashes. The authenticator
-// secret and the single sign-on client secret are stored as they are, so keep the file private.
+// secret is stored as it is, so keep the file private.
 // The file is read on every call so `npm run reset-passkeys` can change it while the server runs.
 import { createHash, randomBytes } from "node:crypto";
 import { closeSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
@@ -13,11 +13,29 @@ import type { Channel } from "@remote/shared/releases";
 import { AUTH_SCHEMA } from "./data-dir.ts";
 
 export interface Owner {
-  /** WebAuthn user handle, base64url. */
+  /**
+   * The server's own id, base64url. It keys the activity journal and stays with the server when ownership moves to
+   * another account (ownership.ts). It is not an account id: see `userId`.
+   */
   id: string;
+  /**
+   * The Owner account's permanent id (schema 4), a random string made once. Everything that belongs to a person, such as
+   * sessions, history and ownership, is keyed by it, never by the username. Ownership transfer swaps it with the new
+   * Owner's. Absent only in files from before schema 4 (and tests), where `id` stands for it: use ownerUserId.
+   */
+  userId?: string;
   name: string;
-  email: string;
+  /** Lowercase. Unique across the owner and every member, and across the usernames still reserved (see usernames.ts). */
+  username: string;
+  /** Usernames this account had before, newest last. Each is reserved for RESERVED_DAYS after it was given up. */
+  oldUsernames?: OldUsername[];
 }
+
+/** A username an account gave up, and when. Kept so nobody else can take it right away and pass as that person. */
+export interface OldUsername { username: string; changedAt: number }
+
+/** Who a session belongs to. `id` is the account's permanent id, never derived from the username. */
+export type Person = { id: string; username: string; name: string };
 
 export interface StoredPasskey {
   /** Credential ID, base64url. */
@@ -34,13 +52,9 @@ export interface StoredPasskey {
   lastUsedAt?: string;
 }
 
-export interface SsoSettings {
-  issuer: string;
-  clientId: string;
-  clientSecret: string;
-  /** The identity provider's id for the owner, saved on the first single sign-on. */
-  subject?: string;
-}
+/** There is exactly one Owner (AuthData.owner). Everyone else is an Admin or a User. */
+export type MemberRole = "Admin" | "User";
+export type Role = "Owner" | MemberRole;
 
 export type Access = "full" | "user" | "view";
 export interface PairedDevice {
@@ -60,14 +74,18 @@ export interface PairedDevice {
 export interface Grant {
   allDevices?: boolean;
   id: string;
-  email: string;
+  /** The id of the account this access belongs to (schema 4). Empty on an invitation nobody has claimed yet. */
+  userId: string;
   deviceId: string;
   access: Access;
+  /** When access to the device ends, or null. The same on every grant of an account (setAccessEnd). */
   expiresAt: number | null;
+  /** How long an unclaimed invitation link works, then how long the Owner has to approve a claimed one. */
   inviteUntil: number;
   digest?: string;
   accepted?: boolean;
   pendingApproval?: boolean;
+  /** Hours of access that start when the invitation is approved. */
   hours?: number;
   /** Grants made by one invitation share it: one link for several devices, claimed and spent together (invites.ts). */
   invite?: string;
@@ -75,26 +93,37 @@ export interface Grant {
   pin?: string;
   /** Confirmed wrong PINs. The invitation is revoked at the limit. */
   pinTries?: number;
-  /** Member switches (permissions.ts). New grants are saved with `elevated: false`; see normalizeElevated. */
-  permissions?: { clipboard?: boolean; files?: boolean; elevated?: boolean };
+  /** The role the invitation gives the account that claims it. */
+  role?: MemberRole;
+  /** The User's extra permissions (permissions.ts). New grants are saved with every switch set; see normalizeElevated. */
+  permissions?: { clipboard?: boolean; files?: boolean; elevated?: boolean; terminal?: boolean };
 }
 
-/** An invited person's own sign-in, created when they accept an invitation. Their grants are found by email. */
+/** An invited person's own sign-in, created when they accept an invitation. Their grants are found by `id`. */
 export interface MemberAccount {
-  /** Only a successful mailbox challenge proves a self-registered address. */
-  emailVerified?: boolean;
-  /** Lowercase. Unique among members and never the owner's. */
-  email: string;
+  /** Permanent and unique: a random string made once, when the account is created. Never changes, and is never reused. */
+  id: string;
+  /** Lowercase. Unique among members and never the owner's. Can be changed (accounts.ts); `id` can't. */
+  username: string;
+  /** Usernames this account had before, newest last. Each is reserved for RESERVED_DAYS after it was given up. */
+  oldUsernames?: OldUsername[];
   name: string;
-  /** scrypt hash (password.ts). Members without one sign in with an emailed code. */
+  /** scrypt hash (password.ts). */
   password?: { hash: string; changedAt: string };
   createdAt: string;
+  /** Admin, or User when missing. */
+  role?: MemberRole;
+  passkeys?: StoredPasskey[];
+  totp?: NonNullable<AuthData["totp"]>;
+  preferences?: Record<string, unknown>;
 }
 
 export interface AuthData {
   devices: PairedDevice[];
+  /** Revocation-only keys, indexed by hashed device ID, let an unpaired host retry a lost confirmation. */
+  deviceRevocations?: Record<string, string>;
   grants: Grant[];
-  /** Invited people's accounts. Missing in files written before member passwords. */
+  /** Invited people's accounts. */
   members?: MemberAccount[];
   server: Record<string, unknown>;
   /** Changes on credential edits and recovery, including resets by the CLI. */
@@ -103,10 +132,14 @@ export interface AuthData {
   /** Passkeys and security keys. */
   passkeys: StoredPasskey[];
   password: { hash: string; changedAt: string } | null;
-  /** Authenticator app, asked for after the password. lastStep stops a code being used twice. */
+  /** Authenticator app, asked for after the first sign-in method. lastStep stops a code being used twice. */
   totp: { secret: string; enabledAt: string; lastStep: number } | null;
-  sso: SsoSettings | null;
-  sessions: Record<string, { createdAt: number; verifiedAt?: number; expiresAt: number; client?: string; member?: string }>;
+  /**
+   * By token hash. `member` is a member's account id; an Owner's session has none. `verifiedWith` is how the person last
+   * proved who they are at `verifiedAt`: a passkey or security key, a password with an authenticator code ("2fa"), or a
+   * password alone. Deleting an account needs one of the first two (requireStrongStepUp).
+   */
+  sessions: Record<string, { createdAt: number; verifiedAt?: number; verifiedWith?: Verified; expiresAt: number; client?: string; member?: string }>;
   /**
    * Elevated keys are opt-in for members, like file transfers. Files written before that have no marker: their
    * grants are given `elevated: true` once, when loaded, so existing members keep what they had. Grants without a
@@ -117,9 +150,13 @@ export interface AuthData {
   schema?: number;
   /** The release channel the owner follows (update.ts). Unset: REMOTE_UPDATE_CHANNEL, then the build's own. */
   updateChannel?: Channel;
+  ownerPreferences?: Record<string, unknown>;
 }
 
-const empty = (): AuthData => ({ devices: [], grants: [], server: {}, revision: "", owner: null, passkeys: [], password: null, totp: null, sso: null, sessions: {}, elevatedOptIn: true, schema: AUTH_SCHEMA });
+/** How someone proved who they are: a passkey or security key, a password with an authenticator code, or a password alone. */
+export type Verified = "passkey" | "2fa" | "password";
+
+const empty = (): AuthData => ({ devices: [], grants: [], server: {}, revision: "", owner: null, passkeys: [], password: null, totp: null, sessions: {}, elevatedOptIn: true, schema: AUTH_SCHEMA });
 
 /**
  * Every grant gets an explicit `elevated` value, so builds that read a missing value differently agree (A-1: dashboards
@@ -137,6 +174,12 @@ export function normalizeElevated(data: Partial<AuthData>) {
 }
 
 const newToken = () => randomBytes(32).toString("base64url");
+
+/** A new permanent account id: random, made once. 128 bits, so two never match. */
+export const newAccountId = () => randomBytes(16).toString("base64url");
+
+/** The Owner account's permanent id. */
+export const ownerUserId = (d: Pick<AuthData, "owner">) => d.owner ? d.owner.userId ?? d.owner.id : "";
 export const hashToken = (token: string) => createHash("sha256").update(token).digest("base64url");
 
 // Streams revalidate several times a second. Parse the file again only when it changes,
@@ -163,6 +206,8 @@ export function load(): AuthData {
       const storedChannel: unknown = data.updateChannel;
       if (storedChannel === "beta" || storedChannel === "experimental") data.updateChannel = "dev";
       normalizeElevated(data);
+      // Single sign-on was removed. Drop its saved client secret.
+      delete (data as { sso?: unknown }).sso;
       // Existing files predate revisions. Keep their sessions valid until an edit.
       cached = { key, data: { ...empty(), ...data, revision: data.revision ?? data.owner?.id ?? "" } };
     }
@@ -221,61 +266,172 @@ export function changeCredentials<T>(revision: string, change: (data: AuthData) 
 
 /**
  * Validate the sign-in and record its session in the same write. The sign-in is logged once saved. `verifiedAt` is
- * when the owner last proved who they are: now for a password or passkey, the provider's auth_time for single sign-on
- * (null when the provider didn't confirm a fresh sign-in, so the session must re-verify before sensitive changes).
+ * when the owner last proved who they are: now for a password or passkey, or null so the session must re-verify
+ * before sensitive changes.
  */
-export function createSession(revision: string, finish?: (data: AuthData) => void, ip = "", client = "", verifiedAt: number | null = Date.now()): string {
+export function createSession(revision: string, finish?: (data: AuthData) => void, ip = "", client = "", verifiedAt?: number | null, how?: Verified): string {
   const token = newToken();
   const now = Date.now();
   const owner = update((d) => {
     requireRevision(d, revision);
     finish?.(d);
     if (!d.owner) throw new HttpError(401, "Sign in again.");
-    d.sessions[hashToken(token)] = { client, createdAt: now, ...(verifiedAt === null ? {} : { verifiedAt }), expiresAt: now + config.sessionMs };
+    d.sessions[hashToken(token)] = { client, createdAt: now, ...(verifiedAt === null ? {} : { verifiedAt: verifiedAt ?? now, ...(how ? { verifiedWith: how } : {}) }), expiresAt: now + config.sessionMs };
     return d.owner;
   });
-  activity(owner.id, owner.name, "Sign-in", "Owner signed in", "", "", ip);
+  activity(owner.id, owner.name, "Sign-in", "Owner signed in", "", "", ip, ownerUserId({ owner }));
   return token;
 }
 
-export function identity(token: string | undefined, data = load()): Owner | null {
+export function identity(token: string | undefined, data = load()): Person | null {
   if (!token || !data.owner) return null;
   const session = data.sessions[hashToken(token)];
   if (!session || session.expiresAt <= Date.now()) return null;
-  if (session.member === undefined) return data.owner;
-  const email = session.member;
-  if (!email || !data.grants.some(g => g.email === email && active(g))) return null;
-  return { id: hashToken(email), email, name: memberAccount(data, email)?.name || email };
+  if (session.member === undefined) return { id: ownerUserId(data), username: data.owner.username, name: data.owner.name };
+  const id = session.member;
+  const account = memberAccount(data, id);
+  if (!id || id === ownerUserId(data) || !account || !data.grants.some(g => g.userId === id && active(g))) return null;
+  return { id, username: account.username, name: account.name || account.username };
 }
 
-export function memberAccount(data: AuthData, email: string): MemberAccount | undefined {
-  return email ? data.members?.find(m => m.email === email) : undefined;
+/** An Admin or a User. Anyone not recorded as an Admin is a User, so a missing or unreadable role never raises access. */
+export function memberRole(data: AuthData, id: string): MemberRole {
+  return memberAccount(data, id)?.role === "Admin" ? "Admin" : "User";
 }
 
-/** Use the current name and stable address together in approval events. */
-export function memberLabel(data: AuthData, email: string) {
-  const member = memberAccount(data, email);
-  if (!member) return email;
-  const label = member.name === email ? email : member.name + " <" + email + ">";
-  return member.emailVerified ? label : label + " (Email not verified)";
+/** The role of the account with this id: the one Owner, an Admin or a User. */
+export function roleOf(data: AuthData, id: string): Role {
+  return data.owner && ownerUserId(data) === id ? "Owner" : memberRole(data, id);
+}
+
+/** The role of whoever holds this session, or undefined when it is no one's. */
+export function sessionRole(data: AuthData, token: string | undefined): Role | undefined {
+  const who = identity(token, data);
+  return who ? roleOf(data, who.id) : undefined;
+}
+
+export function pendingApproval(data: AuthData, token: string | undefined) {
+  const id = token ? data.sessions[hashToken(token)]?.member : undefined;
+  if (!id || !identity(token, data)) return false;
+  const grants = data.grants.filter(g => g.userId === id && active(g));
+  return grants.some(g => g.pendingApproval) && !grants.some(g => g.accepted);
+}
+
+/** The Owner, or an Admin whose access was approved and hasn't ended. Admins have full control of every device. */
+export function administrator(data: AuthData, token: string | undefined) {
+  const who = identity(token, data);
+  if (!who) return undefined;
+  if (who.id === ownerUserId(data)) return who;
+  if (memberRole(data, who.id) === "Admin" && data.grants.some(g => g.userId === who.id && g.accepted && active(g))) return who;
+}
+
+/** Only the Owner's own session. */
+export function ownerIdentity(data: AuthData, token: string | undefined) {
+  const who = identity(token, data);
+  return who && who.id === ownerUserId(data) ? who : undefined;
+}
+
+/**
+ * Who may end whose session: the Owner anyone's, an Admin a User's, and anyone their own. A User can end no one
+ * else's. `same` is true when both sessions belong to one account.
+ */
+export function mayDisconnect(actor: Role, target: Role, same: boolean) {
+  return same || actor === "Owner" || (actor === "Admin" && target === "User");
+}
+
+/** The member account with this id. Never looks anyone up by username: see accountByUsername for sign-in. */
+export function memberAccount(data: AuthData, id: string): MemberAccount | undefined {
+  return id ? data.members?.find(m => m.id === id) : undefined;
+}
+
+/** The username of the account with this id, the Owner's included. Empty when there is none. */
+export function usernameOf(data: AuthData, id: string): string {
+  return data.owner && ownerUserId(data) === id ? data.owner.username : memberAccount(data, id)?.username ?? "";
+}
+
+/**
+ * The account that has this username now, for sign-in and for typed names: its id and whether it is the Owner. The only
+ * place a username is turned into an id. Old usernames never match.
+ */
+export function accountByUsername(data: AuthData, username: string): { id: string; owner: boolean } | undefined {
+  const name = username.toLowerCase();
+  if (!name) return undefined;
+  if (data.owner && data.owner.username.toLowerCase() === name) return { id: ownerUserId(data), owner: true };
+  const member = data.members?.find(m => m.username.toLowerCase() === name);
+  return member ? { id: member.id, owner: false } : undefined;
+}
+
+/** The current name with the username, for approval events. */
+export function memberLabel(data: AuthData, id: string) {
+  const username = usernameOf(data, id);
+  const name = data.owner && ownerUserId(data) === id ? data.owner.name : memberAccount(data, id)?.name;
+  return !name || name === username ? username || "an account that was removed" : name + " (" + username + ")";
 }
 
 export function active(g: Grant) {
   return (g.expiresAt === null || g.expiresAt > Date.now()) && (g.accepted || g.inviteUntil > Date.now());
 }
 
-export function memberSession(email: string, claim?: (d: AuthData) => void, ip = "", client = "", expectHash?: string) {
+/**
+ * When this person's access ends, or null for no end. Every device grant of an account carries the same end (see
+ * setAccessEnd), so the latest stands for the account. An account with any grant that doesn't end doesn't end.
+ */
+export function accessEnd(data: AuthData, id: string): number | null {
+  const grants = data.grants.filter(g => g.userId === id && g.accepted);
+  if (!grants.length || grants.some(g => g.expiresAt === null)) return null;
+  return Math.max(...grants.map(g => g.expiresAt!));
+}
+
+/** The hours of access an account still waiting for approval will get once approved. */
+export function accessHours(data: AuthData, id: string): number | undefined {
+  return data.grants.find(g => g.userId === id && !g.accepted && g.hours)?.hours;
+}
+
+/** Sets the same end on every grant of the account, or none. The Owner has no grants and is never given one. */
+export function setAccessEnd(data: AuthData, id: string, until: number | null) {
+  for (const g of data.grants) if (g.userId === id) {
+    g.expiresAt = until;
+    delete g.hours;
+  }
+}
+
+/**
+ * Revokes what has expired, inside an update: an account's ended grants go, and an account left with none is
+ * removed with its sessions. Returns who lost access so the caller records it once the update is saved.
+ */
+export function expireAccess(data: AuthData, now = Date.now()): { id: string; username: string; name: string; devices: string[]; removed: boolean }[] {
+  const ended = data.grants.filter(g => g.accepted && g.userId && g.expiresAt !== null && g.expiresAt <= now);
+  if (!ended.length) return [];
+  data.grants = data.grants.filter(g => !ended.includes(g));
+  return [...new Set(ended.map(g => g.userId))].map(id => {
+    const removed = !data.grants.some(g => g.userId === id);
+    const username = usernameOf(data, id);
+    const name = memberAccount(data, id)?.name || username;
+    if (removed) {
+      data.members = data.members?.filter(m => m.id !== id);
+      for (const [key, s] of Object.entries(data.sessions)) if (s.member === id) delete data.sessions[key];
+    }
+    return { id, username, name, removed, devices: ended.filter(g => g.userId === id).map(g => g.deviceId) };
+  });
+}
+
+/**
+ * Signs a member in, by the id of their account. `claim` runs first inside the write (a new account is made there).
+ * Sign-in routes find the id from the typed username with accountByUsername; tests pass the id they seeded.
+ */
+export function memberSession(id: string, claim?: (d: AuthData) => void, ip = "", client = "", expectHash?: string, how?: Verified) {
   const token = newToken();
-  const owner = update(d => {
-    if (expectHash !== undefined && memberAccount(d, email)?.password?.hash !== expectHash)
+  const done = update(d => {
+    if (expectHash !== undefined && memberAccount(d, id)?.password?.hash !== expectHash)
       throw new HttpError(401, "Sign in again with your current password.");
     claim?.(d);
-    if (!d.owner || !d.grants.some(g => g.email === email && active(g))) throw new HttpError(403, "No current invitation.");
+    if (!d.owner || !memberAccount(d, id) || !d.grants.some(g => g.userId === id && active(g))) throw new HttpError(403, "No current invitation.");
     const now = Date.now();
-    d.sessions[hashToken(token)] = { client, member: email, createdAt: now, verifiedAt: now, expiresAt: now + config.sessionMs };
-    return d.owner;
+    d.sessions[hashToken(token)] = { client, member: id, createdAt: now, verifiedAt: now, ...(how ? { verifiedWith: how } : {}), expiresAt: now + config.sessionMs };
+    const account = memberAccount(d, id)!;
+    return { owner: d.owner, name: account.name || account.username };
   });
-  activity(owner.id, email, "Sign-in", "Member signed in", "", "", ip);
+  activity(done.owner.id, done.name, "Sign-in", "Member signed in", "", "", ip, id);
   return token;
 }
 
@@ -285,21 +441,44 @@ export function sessionIsValid(token: string | undefined, data = load()): boolea
   return !!s && s.member === undefined && s.expiresAt > Date.now();
 }
 
-export function freshVerification(at: number | undefined) {
+/** How long a passkey (or other) confirmation keeps working, in minutes. "Every time" still lets the retry of the action through. */
+export const REVERIFY_OPTIONS = [0, 1, 5, 15] as const;
+export const REVERIFY_DEFAULT = 5;
+const RETRY_MS = 20_000;
+
+/** The server-wide "Ask for passkey again after" setting, from global settings. */
+export function reverifyMinutes(data: Pick<AuthData, "server">): number {
+  const v = data.server?.reverify_minutes;
+  return typeof v === "number" && (REVERIFY_OPTIONS as readonly number[]).includes(v) ? v : REVERIFY_DEFAULT;
+}
+
+export function freshVerification(at: number | undefined, minutes = REVERIFY_DEFAULT) {
   const now = Date.now();
-  return typeof at === "number" && at <= now && now - at < 5 * 60_000;
+  return typeof at === "number" && at <= now && now - at < (minutes > 0 ? minutes * 60_000 : RETRY_MS);
 }
 
 export function recentlyVerified(data: AuthData, token: string) {
-  return freshVerification(data.sessions[hashToken(token)]?.verifiedAt);
+  return freshVerification(data.sessions[hashToken(token)]?.verifiedAt, reverifyMinutes(data));
 }
 
 /**
- * Actions that create lasting access (invitations, approvals, wider permissions, pairing) need the owner to have
+ * Actions that create lasting access (invitations, approvals, wider permissions, pairing) need the person to have
  * proved who they are in the last few minutes, as the terminal does. The dashboard asks and retries on `reverify`.
  */
 export function requireStepUp(data: AuthData, token: string | undefined) {
   if (!token || !recentlyVerified(data, token)) throw new HttpError(403, "Confirm it's you to continue.", { reverify: true });
+}
+
+/**
+ * A stronger step-up, for what can't be undone (deleting an account): the confirmation must be recent and made with a
+ * passkey or security key, or a password and authenticator code. A password alone is not enough, so an account with
+ * neither a passkey nor an authenticator app has to add one first.
+ */
+export function requireStrongStepUp(data: AuthData, token: string | undefined) {
+  requireStepUp(data, token);
+  const how = data.sessions[hashToken(token!)]?.verifiedWith;
+  if (how !== "passkey" && how !== "2fa")
+    throw new HttpError(403, "Confirm with a passkey or your authenticator app to continue. Add one in Account settings if you have none.", { reverify: true, strong: true });
 }
 
 export function endSession(token: string | undefined, ip = "") {
@@ -307,9 +486,9 @@ export function endSession(token: string | undefined, ip = "") {
   const ended = update((d) => {
     const person = identity(token, d);
     delete d.sessions[hashToken(token)];
-    return person && d.owner ? { owner: d.owner.id, name: person.name } : null;
+    return person && d.owner ? { owner: d.owner.id, name: person.name, id: person.id } : null;
   });
-  if (ended) activity(ended.owner, ended.name, "Sign-in", "Signed out", "", "", ip);
+  if (ended) activity(ended.owner, ended.name, "Sign-in", "Signed out", "", "", ip, ended.id);
 }
 
 /** Sign out every other browser, keeping this one. */

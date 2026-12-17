@@ -1,39 +1,28 @@
+// Invitations. The Owner or an Admin copies a link and sends it privately; nothing is ever mailed. The link works for
+// ten minutes and once. Whoever opens it chooses a username and sets up a way to sign in (a password, a passkey or a
+// security key), then waits for approval in Users. There are no guest links and no access without an account.
 import { prunePermissions } from "./permissions.ts";
 import { activity, clientName, clientAddress, failedSignIn } from "./activity.ts";
-import { randomBytes, randomInt, timingSafeEqual } from "node:crypto";
-import nodemailer from "nodemailer";
+import { randomBytes } from "node:crypto";
+import {
+  generateRegistrationOptions, verifyRegistrationResponse, type RegistrationResponseJSON,
+} from "@simplewebauthn/server";
 import { config } from "./config.ts";
 import type { IncomingMessage } from "node:http";
 import { HttpError, cookie, cookies, jsonBody, send, text, type Routes } from "./http.ts";
 import { checkNewPassword, hashPassword, verifyPassword } from "./password.ts";
-import { active, hashToken, identity, load, memberAccount, memberLabel, memberSession, requireStepUp, update, type Access, type AuthData, type Grant } from "./store.ts";
+import { clearPending, startPending, takePending } from "./pending.ts";
+import { isUsername, normalizeUsername, USERNAME_HELP } from "./usernames.ts";
+import { usernameProblem } from "./accounts.ts";
+import {
+  active, administrator, hashToken, identity, load, memberAccount, memberLabel, memberSession, newAccountId, ownerIdentity, ownerUserId, requireStepUp, update, usernameOf,
+  type Access, type AuthData, type Grant, type MemberRole, type StoredPasskey,
+} from "./store.ts";
 
-function address(value: unknown) {
-  const email = text(value).toLowerCase();
-  if (email.length > 254 || !/^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/i.test(email)) throw new HttpError(400, "Enter one email address.");
-  return email;
-}
+const invalid = () => new HttpError(403, "That invitation is invalid or expired.");
 
-const mailConfigured = () => !!(process.env.REMOTE_SMTP_URL && process.env.REMOTE_MAIL_FROM);
-
-async function deliver(to: string, subject: string, body: string) {
-  if (!mailConfigured()) throw new HttpError(503, "Configure Remote email delivery first.");
-  try {
-    await nodemailer.createTransport(process.env.REMOTE_SMTP_URL!).sendMail({ to: { address: to, name: "" }, from: process.env.REMOTE_MAIL_FROM!, subject, text: body });
-  } catch (e) {
-    // Only the error code, such as EAUTH or ETIMEDOUT: messages can quote the mail server URL or the recipient.
-    const code = (e as { code?: unknown } | null)?.code;
-    console.error("Remote could not send an email:", typeof code === "string" && /^[A-Z_]{2,32}$/.test(code) ? code : "unknown error");
-    throw new HttpError(503, "Remote could not send the email.");
-  }
-}
-
-const challenges = new Map<string, { email: string; digest: string; until: number; attempts: number; invite?: string }>();
-// What a code is compared with when the id has no live challenge, so that path does the same work. Never accepted.
-const NO_CHALLENGE = hashToken(randomBytes(32).toString("base64url"));
-const sent = new Map<string, number>();
-const invalid = () => new HttpError(403, "That code or invitation is invalid or expired.");
-
+/** How long an invitation link works. The Owner then has a week to approve the person who used it. */
+export const INVITE_MS = 10 * 60_000;
 /** Wrong PINs an invitation takes before it is revoked. */
 export const PIN_TRIES = 5;
 const PIN = /^[A-Z0-9]{6}$/;
@@ -75,7 +64,7 @@ async function checkPin(req: IncomingMessage, digest: string, given: unknown) {
       return true;
     });
     if (right) return;
-    if (data.owner) failedSignIn(data.owner.id, "Invitation", revoked ? "Invitation revoked after wrong PINs" : "Invitation PIN refused", clientAddress(req));
+    if (data.owner) failedSignIn(data.owner.id, "Invitation", revoked ? "Invitation deleted after wrong PINs" : "Invitation PIN refused", clientAddress(req));
     throw new HttpError(403, revoked ? "Too many wrong PINs. Ask for a new invitation." : "That PIN isn't right.");
   } finally {
     const left = checking.get(digest)! - 1;
@@ -84,126 +73,142 @@ async function checkPin(req: IncomingMessage, digest: string, given: unknown) {
   }
 }
 
-/** An email that already belongs to the owner, a member account or someone else's access can't open a new account. */
-function freeEmail(d: AuthData, email: string, digest: string) {
-  if (d.owner?.email.toLowerCase() === email || memberAccount(d, email) || d.grants.some(g => g.email === email && g.digest !== digest)) {
-    throw new HttpError(409, "That email already has an account. Sign in instead.");
-  }
+/** A username that is in use, or reserved by an account that just gave it up (accounts.ts), can't open a new account. */
+function freeUsername(d: AuthData, username: string) {
+  const problem = usernameProblem(d, username);
+  if (problem) throw new HttpError(409, problem);
 }
 
-// Email ownership is proved independently of possession of the invitation URL.
+function cleanName(value: unknown) {
+  const name = text(value);
+  if (!name || name.length > 80) throw new HttpError(400, "Enter a name of up to 80 characters.");
+  return name;
+}
+
+function cleanUsername(value: unknown) {
+  const username = normalizeUsername(value);
+  if (!isUsername(username)) throw new HttpError(400, USERNAME_HELP);
+  return username;
+}
+
+type Claimed = { owner: string; deviceIds: string[] };
+
+/** Makes the account, with its permanent id, and claims the invitation in one write. Log the result with logClaim once saved. */
+function createAccount(d: AuthData, digest: string, id: string, username: string, name: string, credentials: Pick<NonNullable<AuthData["members"]>[number], "password" | "passkeys">): Claimed {
+  freeUsername(d, username);
+  const role = linked(d, digest)[0]?.role;
+  const claimed = claim(d, digest, id);
+  (d.members ??= []).push({ id, username, name, ...credentials, createdAt: new Date().toISOString(), ...(role === "Admin" ? { role } : {}) });
+  return claimed;
+}
+
+// Registration. The same three ways to sign in as everywhere else; all of them end in a session that waits for approval.
 export const loginRoutes: Routes = {
-  // The answer is the same, and as quick, for every address: the code is mailed after the response is sent,
-  // and a failed delivery is only logged on the server. Otherwise the status or timing would tell anyone which
-  // addresses are invited. Without mail configured, every address gets the same 503.
-  "POST /api/member/code": async (req, res) => {
-    const body = await jsonBody<{ email: string; token: string }>(req);
-    const email = address(body.email);
-    if (!mailConfigured()) throw new HttpError(503, "Email sign-in isn't set up on this Remote server. Ask the person who runs it.");
-    const digest = hashToken(text(body.token));
-    const d = load();
-    // An invitation with a PIN is claimed after sign-in, with the PIN (POST /api/invitations/accept).
-    const invite = d.grants.find(g => g.email === email && g.digest === digest && active(g) && !g.pin);
-    const id = randomBytes(32).toString("base64url");
-    const code = String(randomInt(100_000_000)).padStart(8, "0");
-    const codeDigest = hashToken(code);
-    const now = Date.now();
-    for (const [key, item] of challenges) if (item.until <= now) challenges.delete(key);
-    for (const [key, until] of sent) if (until <= now) sent.delete(key);
-    const inviteKey = invite && "invite/" + invite.id;
-    let mail: (() => Promise<void>) | undefined;
-    if (!sent.has(email) && sent.size < 500 && challenges.size < 1000 && !(inviteKey && sent.has(inviteKey)) &&
-        (invite || d.grants.some(g => g.email === email && active(g)))) {
-      if (inviteKey) sent.set(inviteKey, now + 60_000);
-      for (const [key, previous] of challenges) if (previous.email === email) challenges.delete(key);
-      sent.set(email, now + 60_000);
-      challenges.set(id, { email, digest: codeDigest, until: now + 300_000, attempts: 5, invite: invite?.digest });
-      mail = () => deliver(email, "Sign in to Remote", "Your Remote sign-in code is " + code + ". It expires in five minutes.").catch(() => {
-        // deliver logged why. Let the person ask again at once.
-        challenges.delete(id);
-        if (sent.get(email) === now + 60_000) sent.delete(email);
-      });
-    }
-    send(res, 200, { id });
-    if (mail) setImmediate(mail);
-  },
-  // A wrong code is refused after the same work whether or not the id is a live challenge, so the timing
-  // doesn't tell anyone which addresses are invited either: both load the account file, hash the code and
-  // compare it in constant time, and the refusal is recorded only after the reply is sent.
-  "POST /api/member/sign-in": async (req, res) => {
-    const body = await jsonBody<{ id: string; code: string }>(req);
-    const id = text(body.id);
-    const found = challenges.get(id);
-    const item = found && found.until > Date.now() ? found : undefined;
-    if (item && --item.attempts <= 0) challenges.delete(id);
-    const owner = load().owner;
-    const ip = clientAddress(req);
-    const given = Buffer.from(hashToken(text(body.code)));
-    const expected = Buffer.from(item?.digest ?? NO_CHALLENGE);
-    const right = given.length === expected.length && timingSafeEqual(given, expected);
-    if (!item || !right) {
-      // setImmediate runs after the 403 is sent: the error below reaches the reply through promise callbacks only.
-      if (item && owner) setImmediate(failedSignIn, owner.id, item.email, "Member sign-in code refused", ip);
-      throw invalid();
-    }
-    challenges.delete(id);
-    let claimed: Claimed | undefined;
-    const token = memberSession(item.email, d => {
-      const account = memberAccount(d, item.email);
-      if (account && !account.emailVerified) {
-        delete account.password;
-        account.emailVerified = true;
-        for (const [key, session] of Object.entries(d.sessions))
-          if (session.member === item.email) delete d.sessions[key];
-      }
-      if (item.invite) claimed = claim(d, item.invite, item.email);
-    }, ip, clientName(req.headers["user-agent"]));
-    if (claimed) logClaim(claimed, item.email, ip);
-    send(res, item.invite ? 200 : 204, item.invite ? { pendingApproval: true } : undefined,
-      [cookie(config.sessionCookie, token, config.sessionMs / 1000)]);
-  },
   // What the invitation page asks for. Only the link's holder can ask, and nothing is spent.
   "POST /api/invitations/preview": async (req, res) => {
     const digest = hashToken(text((await jsonBody<{ token: string }>(req)).token));
     const first = openInvite(load(), digest)[0]!;
-    send(res, 200, { email: first.email || null, pin: !!first.pin });
+    send(res, 200, { pin: !!first.pin });
   },
-  // Accepting without an account creates one, with a password, and claims the invitation in the same write. The
-  // account's email is the invitation's when it has one; otherwise the first account to accept it claims it.
+  // A new account with a password. The person chooses their username; the invitation is spent as the account is made.
   "POST /api/member/register": async (req, res) => {
-    const body = await jsonBody<{ token: string; pin: string; name: string; email: string; password: string }>(req);
+    const body = await jsonBody<{ token: string; pin: string; name: string; username: string; password: string }>(req);
     const digest = hashToken(text(body.token));
-    const name = text(body.name);
-    if (!name || name.length > 80) throw new HttpError(400, "Enter a name of up to 80 characters.");
-    const email = address(body.email);
+    const name = cleanName(body.name);
+    const username = cleanUsername(body.username);
     const password = checkNewPassword(body.password);
-    const d0 = load();
-    const first = openInvite(d0, digest)[0]!;
-    if (first.email && first.email !== email) throw new HttpError(400, "Use the email this invitation is for.");
-    freeEmail(d0, email, digest);
+    freeUsername(load(), username);
+    openInvite(load(), digest);
     await checkPin(req, digest, body.pin);
     const hash = await hashPassword(password);
     const ip = clientAddress(req);
     let claimed: Claimed | undefined;
-    const token = memberSession(email, d => {
-      freeEmail(d, email, digest);
-      claimed = claim(d, digest, email);
-      const now = new Date().toISOString();
-      (d.members ??= []).push({ email, name, emailVerified: false, password: { hash, changedAt: now }, createdAt: now });
-    }, ip, clientName(req.headers["user-agent"]));
-    logClaim(claimed!, email, ip);
+    const id = newAccountId();
+    const token = memberSession(id, d => {
+      claimed = createAccount(d, digest, id, username, name, { password: { hash, changedAt: new Date().toISOString() } });
+    }, ip, clientName(req.headers["user-agent"]), undefined, "password");
+    logClaim(claimed!, username, ip, id);
     send(res, 200, { pendingApproval: true }, [cookie(config.sessionCookie, token, config.sessionMs / 1000)]);
+  },
+  // A new account with a passkey or a security key: step 1, the browser's prompt. The PIN is checked here, so a wrong
+  // one is refused before anything is asked of the authenticator.
+  "POST /api/member/register/options": async (req, res) => {
+    const body = await jsonBody<{ token: string; pin: string; name: string; username: string; kind: string }>(req);
+    const digest = hashToken(text(body.token));
+    const name = cleanName(body.name);
+    const username = cleanUsername(body.username);
+    const kind = body.kind === "key" ? "key" : "passkey";
+    const d = load();
+    freeUsername(d, username);
+    openInvite(d, digest);
+    await checkPin(req, digest, body.pin);
+    // The account's permanent id is made now, so the passkey's user handle is the id it will keep.
+    const id = newAccountId();
+    const options = await generateRegistrationOptions({
+      rpName: config.rpName,
+      rpID: config.rpID,
+      userID: Buffer.from(id, "base64url"),
+      userName: username,
+      userDisplayName: name,
+      attestationType: "none",
+      // Passkeys are discoverable and usually built in or synced. Security keys are separate hardware.
+      authenticatorSelection: kind === "key"
+        ? { authenticatorAttachment: "cross-platform", residentKey: "discouraged", userVerification: "required" }
+        : { residentKey: "required", userVerification: "required" },
+      preferredAuthenticatorType: kind === "key" ? "securityKey" : undefined,
+      timeout: config.ceremonyMs,
+    });
+    send(res, 200, options, [startPending({ kind: "register", revision: d.revision, challenge: options.challenge, credentialKind: kind, name,
+      username, digest, userId: id })]);
+  },
+  // Step 2: the authenticator's answer makes the account, spends the invitation and signs the person in to wait.
+  "POST /api/member/register/verify": async (req, res) => {
+    const { response, passkeyName } = await jsonBody<{ response: RegistrationResponseJSON; passkeyName: string }>(req);
+    const p = takePending(req, "register");
+    const kind = p.credentialKind ?? "passkey";
+    let result;
+    try {
+      result = await verifyRegistrationResponse({ response: response!, expectedChallenge: p.challenge!, expectedOrigin: config.origin, expectedRPID: config.rpID, requireUserVerification: true });
+    } catch {
+      throw new HttpError(400, "Remote couldn't save that passkey.");
+    }
+    if (!result.verified) throw new HttpError(400, "Remote couldn't save that passkey.");
+    const { credential, credentialBackedUp } = result.registrationInfo;
+    const given = text(passkeyName);
+    const passkey: StoredPasskey = {
+      id: credential.id,
+      name: given && given.length <= 64 ? given : kind === "key" ? "Security key" : "Passkey",
+      kind: kind === "key" ? "key" : credentialBackedUp ? "manager" : credential.transports?.includes("hybrid") ? "phone" : "pc",
+      publicKey: Buffer.from(credential.publicKey).toString("base64url"),
+      counter: credential.counter,
+      transports: credential.transports,
+      createdAt: new Date().toISOString(),
+    };
+    const username = p.username!;
+    const id = p.userId!;
+    const ip = clientAddress(req);
+    let claimed: Claimed | undefined;
+    const token = memberSession(id, d => {
+      if (d.passkeys.some(x => x.id === passkey.id) || d.members?.some(m => m.passkeys?.some(x => x.id === passkey.id)))
+        throw new HttpError(409, "That passkey is already added.");
+      claimed = createAccount(d, p.digest!, id, username, p.name!, { passkeys: [{ ...passkey, lastUsedAt: passkey.createdAt }] });
+    }, ip, clientName(req.headers["user-agent"]), undefined, "passkey");
+    logClaim(claimed!, username, ip, id);
+    send(res, 200, { pendingApproval: true }, [cookie(config.sessionCookie, token, config.sessionMs / 1000), clearPending]);
   },
 };
 
+/**
+ * Drops sessions of people with no access left, and accounts with no grant at all: someone whose last grant was
+ * revoked, or whose access ended, is removed rather than left behind with a name nobody can use.
+ */
 export function pruneSessions(d: AuthData) {
-  // Removing the last grant, including by deleting a device, frees a self-asserted address.
   if (d.members) {
-    const remaining = new Set(d.grants.map(g => g.email));
-    d.members = d.members.filter(m => m.emailVerified || remaining.has(m.email));
+    const remaining = new Set(d.grants.map(g => g.userId));
+    d.members = d.members.filter(m => remaining.has(m.id));
   }
   for (const [id, s] of Object.entries(d.sessions)) {
-    if (s.member && !d.grants.some(g => g.email === s.member && active(g))) delete d.sessions[id];
+    if (s.member && !d.grants.some(g => g.userId === s.member && active(g))) delete d.sessions[id];
   }
 }
 
@@ -212,77 +217,83 @@ function activate(grant: Grant) {
   delete grant.digest;
   delete grant.pendingApproval;
   if (grant.hours) grant.expiresAt = Date.now() + grant.hours * 3600_000;
+  delete grant.hours;
 }
-
-type Claimed = { owner: string; deviceIds: string[] };
 
 /**
  * Claims an invitation, every device it names, inside an update. Log the result with logClaim once the update is
- * saved. An invitation with an email binds to that account only; one without binds to the first account that claims
- * it. Either way the link is spent.
+ * saved. The link is spent either way: the account that claims it gets the access.
  */
-function claim(d: AuthData, digest: string, email: string): Claimed {
+function claim(d: AuthData, digest: string, userId: string): Claimed {
   const list = linked(d, digest);
   const first = list[0];
-  if (!d.owner || !email || d.owner.email.toLowerCase() === email || !first || list.some(g => g.accepted || !active(g)) ||
-      (first.email && first.email !== email)) throw invalid();
+  if (!d.owner || !userId || ownerUserId(d) === userId || !first || list.some(g => g.accepted || !active(g))) throw invalid();
   // Devices removed since, and devices the account already has access to, drop out.
   const usable = list.filter(g => d.devices.some(device => device.id === g.deviceId) &&
-    !d.grants.some(other => other !== g && other.email === email && other.deviceId === g.deviceId && active(other)));
+    !d.grants.some(other => other !== g && other.userId === userId && other.deviceId === g.deviceId && active(other)));
   if (!usable.length) throw invalid();
   d.grants = d.grants.filter(g => g.digest !== digest || usable.includes(g));
   for (const g of usable) {
-    g.email = email;
-    // Consume the link now. Granted hours start only after owner approval.
+    g.userId = userId;
+    // Consume the link now. Granted hours start only after approval.
     g.pendingApproval = true;
     delete g.digest;
     delete g.pin;
     delete g.pinTries;
-    // A link claimed just before it expired still leaves the owner a full week to approve. The link itself is spent.
+    // A link claimed just before it expired still leaves the Owner a full week to approve. The link itself is spent.
     g.inviteUntil = Math.max(g.inviteUntil, Date.now() + 7 * 86400_000);
   }
   return { owner: d.owner.id, deviceIds: usable.map(g => g.deviceId) };
 }
 
-function logClaim(c: Claimed, email: string, ip: string) {
-  for (const deviceId of c.deviceIds) activity(c.owner, email, "Invite", "Requested approval", email, deviceId, ip);
+function logClaim(c: Claimed, username: string, ip: string, id: string) {
+  for (const deviceId of c.deviceIds) activity(c.owner, username, "Invite", "Requested approval", username, deviceId, ip, id);
 }
 
 export const acceptRoutes: Routes = {
+  // A signed-in User who is given another invitation claims it here. Admin invitations make new accounts instead.
   "POST /api/invitations/accept": async (req, res) => {
     const body = await jsonBody<{ token: string; pin: string }>(req);
     const digest = hashToken(text(body.token));
     const d0 = load();
     const person = identity(cookies(req)[config.sessionCookie], d0);
-    if (!person || person.id === d0.owner?.id) throw invalid();
+    if (!person || person.id === ownerUserId(d0)) throw invalid();
+    if (linked(d0, digest)[0]?.role === "Admin") throw invalid();
     await checkPin(req, digest, body.pin);
-    let email = "";
+    let username = "", id = "";
     const claimed = update(d => {
       const account = identity(cookies(req)[config.sessionCookie], d);
-      if (!account || account.id === d.owner?.id) throw invalid();
-      email = account.email;
-      return claim(d, digest, account.email);
+      if (!account || account.id === ownerUserId(d)) throw invalid();
+      username = account.username;
+      id = account.id;
+      return claim(d, digest, account.id);
     });
-    logClaim(claimed, email, clientAddress(req));
+    logClaim(claimed, username, clientAddress(req), id);
     send(res, 200, { pendingApproval: true });
   },
 };
 
+const PERMISSION_NAMES = ["clipboard", "files", "elevated", "terminal"] as const;
+
 export const inviteRoutes: Routes = {
   "POST /api/invitations": async (req, res) => {
-    const body = await jsonBody<{ email: string; deviceId: string; deviceIds: string[]; allDevices?: boolean; access: Access; hours: number; delivery: string; role: string; pin: string }>(req);
-    // Optional: without one, the first account to accept the link claims it.
-    const email = text(body.email) ? address(body.email) : "";
+    const body = await jsonBody<{ deviceId: string; deviceIds: string[]; allDevices?: boolean; access: Access; permissions?: Record<string, unknown>; hours: number; delivery: string; role?: string; pin: string }>(req);
     const { access, hours, delivery } = body;
-    if (!access || !["full", "user", "view"].includes(access) || (body.role !== undefined && body.role !== "User") ||
-        delivery !== "copy" ||
+    const role: MemberRole = body.role === "Admin" ? "Admin" : "User";
+    if (body.role !== undefined && body.role !== "Admin" && body.role !== "User") throw new HttpError(400, "Choose Admin or User.");
+    if (!access || !["full", "user", "view"].includes(access) || delivery !== "copy" ||
         (hours !== undefined && (!Number.isInteger(hours) || hours < 1 || hours > 8760))) throw new HttpError(400, "Choose access and enter valid hours.");
+    const given = body.permissions;
+    if (given !== undefined && (!given || typeof given !== "object" || Array.isArray(given) ||
+        Object.entries(given).some(([k, v]) => !(PERMISSION_NAMES as readonly string[]).includes(k) || typeof v !== "boolean")))
+      throw new HttpError(400, "Invalid permissions.");
     if ((body.deviceIds !== undefined && !Array.isArray(body.deviceIds)) ||
         (body.deviceId !== undefined && body.deviceIds !== undefined) ||
         (body.allDevices !== undefined && typeof body.allDevices !== "boolean"))
       throw new HttpError(400, "Choose devices.");
     const named = body.deviceIds?.map(text) ?? (body.deviceId !== undefined ? [text(body.deviceId)] : []);
-    const allDevices = body.allDevices === true;
+    // Admins reach every device, now and later.
+    const allDevices = body.allDevices === true || role === "Admin";
     if (allDevices === (named.length > 0) || named.length > 500 || named.some(id => !id))
       throw new HttpError(400, "Choose devices or select all devices.");
     const pin = pinOf(body.pin);
@@ -292,59 +303,71 @@ export const inviteRoutes: Routes = {
     const invite = randomBytes(16).toString("hex");
     const now = Date.now();
     const digest = hashToken(token);
-    const { owner, grants } = update(d => {
+    // Control or View only. Elevated keys are an extra that makes Control Full; an Admin has all of it.
+    const view = role === "User" && access === "view";
+    // File transfers, elevated keys and the terminal need Control: View only never carries them.
+    const switches = role === "Admin"
+      ? { clipboard: true, files: true, elevated: true, terminal: true }
+      : { clipboard: given?.clipboard === true, files: !view && given?.files === true, elevated: !view && (given?.elevated === true || access === "full"), terminal: !view && given?.terminal === true };
+    const { owner, actor, grants } = update(d => {
       const session = cookies(req)[config.sessionCookie];
-      if (!d.owner || identity(session, d)?.id !== d.owner.id) throw invalid();
+      const who = administrator(d, session);
+      if (!d.owner || !who) throw invalid();
+      // Only the Owner invites an Admin.
+      if (role === "Admin" && !ownerIdentity(d, session)) throw new HttpError(403, "Only the Owner can invite an Admin.");
       requireStepUp(d, session);
       const ids = named.length ? [...new Set(named)] : d.devices.map(device => device.id);
       if (!ids.length) throw new HttpError(400, "Add a device first.");
       if (ids.some(id => !d.devices.some(device => device.id === id))) throw new HttpError(404, "Device not found.");
-      if (email && email === d.owner.email.toLowerCase()) throw new HttpError(409, "This person already has access or a pending invitation.");
-      const account = memberAccount(d, email);
-      if (account && !account.emailVerified)
-        throw new HttpError(409, "An unverified account already uses this email. Remove it in Users first.");
-      const wanted = ids.filter(id => !email || !d.grants.some(g => g.email === email && g.deviceId === id && active(g)));
-      if (!wanted.length) throw new HttpError(409, "This person already has access or a pending invitation.");
-      const grants: Grant[] = wanted.map(deviceId => ({
-        id: randomBytes(16).toString("hex"), deviceId, email, access, invite, allDevices,
-        digest, inviteUntil: now + 7 * 86400_000,
+      const grants: Grant[] = ids.map(deviceId => ({
+        id: randomBytes(16).toString("hex"), deviceId, userId: "", access: role === "Admin" ? "full" : view ? "view" : switches.elevated ? "full" : "user", invite, allDevices,
+        digest, inviteUntil: now + INVITE_MS, role,
         expiresAt: null, hours, ...(pinHash ? { pin: pinHash, pinTries: 0 } : {}),
         // Explicit, so a dashboard that reads a missing value as on (before elevated keys were opt-in) agrees (A-1).
-        permissions: { elevated: false },
+        permissions: { ...switches },
       }));
       pruneSessions(d);
       d.grants.push(...grants);
-      return { owner: d.owner, grants };
+      return { owner: d.owner, actor: who, grants };
     });
-    for (const grant of grants) activity(owner.id, owner.name, "Invite", "Invitation created", email || "Unaddressed link", grant.deviceId, clientAddress(req));
+    for (const grant of grants) activity(owner.id, actor.name, "Invite", `${role} invitation created`, "Link", grant.deviceId, clientAddress(req));
     const url = config.origin + "/invitation#" + token;
-    send(res, 201, { url, emailAvailable: false });
+    send(res, 201, { url, expiresAt: new Date(now + INVITE_MS).toISOString() });
   },
   "POST /api/invitations/:id/approve": async (req, res, params) => {
-    const email = address((await jsonBody<{ email: string }>(req)).email);
+    const userId = text((await jsonBody<{ userId: string }>(req)).userId);
     const approved = update(d => {
       const token = cookies(req)[config.sessionCookie];
-      if (!d.owner || identity(token, d)?.id !== d.owner.id) throw invalid();
+      const who = administrator(d, token);
+      if (!d.owner || !who) throw invalid();
       const g = d.grants.find(g => g.id === params.id);
-      if (!g?.pendingApproval || g.email !== email || !active(g) || !d.devices.some(x => x.id === g.deviceId)) throw invalid();
+      if (!g?.pendingApproval || !userId || g.userId !== userId || !active(g) || !d.devices.some(x => x.id === g.deviceId)) throw invalid();
+      // Only the Owner lets in a person who asked to be an Admin.
+      if (memberAccount(d, g.userId)?.role === "Admin" && !ownerIdentity(d, token)) throw new HttpError(403, "Only the Owner can approve an Admin.");
       requireStepUp(d, token);
       activate(g);
-      return { owner: d.owner, deviceId: g.deviceId, label: memberLabel(d, email) };
+      return { owner: d.owner, who, deviceId: g.deviceId, label: memberLabel(d, userId) };
     });
-    activity(approved.owner.id, approved.owner.name, "User", "Access approved", approved.label, approved.deviceId, clientAddress(req));
+    activity(approved.owner.id, approved.who.name, "User", "Access approved", approved.label, approved.deviceId, clientAddress(req), userId);
     send(res, 204);
   },
   "DELETE /api/invitations/:id": async (req, res, params) => {
     const revoked = update(d => {
-      if (!d.owner || identity(cookies(req)[config.sessionCookie], d)?.id !== d.owner.id) throw invalid();
+      const token = cookies(req)[config.sessionCookie];
+      const who = administrator(d, token);
+      if (!d.owner || !who) throw invalid();
       const grant = d.grants.find(g => g.id === params.id);
       if (!grant) throw new HttpError(404, "Invitation not found.");
+      // An Admin revokes a User's access or an unclaimed link; only the Owner revokes an Admin's.
+      if (grant.userId && memberAccount(d, grant.userId)?.role === "Admin" && !ownerIdentity(d, token))
+        throw new HttpError(403, "Only the Owner can revoke an Admin.");
+      if (grant.userId && grant.userId === who.id) throw new HttpError(403, "You can't revoke your own access.");
       d.grants = d.grants.filter(g => g.id !== params.id);
       pruneSessions(d);
       prunePermissions(d);
-      return { owner: d.owner, grant };
+      return { owner: d.owner, who, grant, username: usernameOf(d, grant.userId) };
     });
-    activity(revoked.owner.id, revoked.owner.name, "User", "Access revoked", revoked.grant.email || "Unaddressed link", revoked.grant.deviceId, clientAddress(req));
+    activity(revoked.owner.id, revoked.who.name, "User", "Access deleted", revoked.username || "Unclaimed link", revoked.grant.deviceId, clientAddress(req), revoked.grant.userId);
     send(res, 204);
   },
 };

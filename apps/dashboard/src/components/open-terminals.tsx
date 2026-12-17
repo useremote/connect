@@ -3,7 +3,7 @@ import { useEffect, useState } from "react";
 import { Badge } from "@cloudflare/kumo/components/badge";
 import { Button } from "@cloudflare/kumo/components/button";
 import { Text } from "@cloudflare/kumo/components/text";
-import { StopIcon, TerminalWindowIcon } from "@phosphor-icons/react";
+import { TerminalWindowIcon, XCircleIcon } from "@phosphor-icons/react";
 import { call } from "../lib/remote-backend";
 import { AppLink } from "../lib/router";
 import { toasts } from "../lib/store";
@@ -57,7 +57,7 @@ export function OpenTerminals() {
                 <span className="text-kumo-subtle">Since <LocalTimestamp timestamp={t.since} />, ends by <LocalTimestamp timestamp={t.endsAt} /></span>
               </div>
             </div>
-            <Button variant="destructive" icon={<StopIcon />} loading={ending === t.id} aria-label={`End the terminal on ${t.device}`} onClick={() => void end(t)}>
+            <Button variant="destructive" icon={<XCircleIcon />} loading={ending === t.id} aria-label={`End the terminal on ${t.device}`} onClick={() => void end(t)}>
               End
             </Button>
           </Row>

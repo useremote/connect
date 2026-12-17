@@ -1,6 +1,6 @@
 // Dashboard boundary for the same-origin server and stream client.
-import type { Access, ConnectPhase, Device, DeviceSettings, DeviceType, Me, ReleaseCheck, ServerSettings, SignInMethods, SsoConfig } from "./types";
-import type { DevicePolicy, GrantPermissions, TemporaryPermissionRequest } from "./types";
+import type { Access, ConnectPhase, Device, DeviceSettings, DeviceType, Me, PersonalSettings, ReleaseCheck, ServerSettings, SignInMethods } from "./types";
+import type { DevicePolicy, UserPermissionEdit } from "./types";
 
 /** A computer waiting to be paired, as the dashboard server saw it connect. Only the owner sees this. */
 export interface PairingPreview {
@@ -21,21 +21,27 @@ export interface PairingRequestPreview extends PairingPreview {
 }
 
 /** A password sign-in may need the authenticator code next; single sign-on leaves the page. */
-export type SignInResult = Me | "needs-code" | "redirecting";
+export type SignInResult = Me | "needs-code";
 
-/** An invitation. Only the owner may send one. The invited account is always a User. */
+/**
+ * An invitation. The Owner or an Admin copies the link and sends it; it works once, for ten minutes. Whoever opens it
+ * chooses a username and a way to sign in, then waits for approval. Only the Owner invites an Admin, who has every
+ * permission on every device, so those fields are left out then.
+ */
 export interface InviteRequest {
-  /** Optional. Empty, the first account to accept the link claims it. */
-  email: string;
-  /** Include all currently paired devices only when explicitly requested. */
+  /** Include all currently paired devices (now and later) only when explicitly requested. */
   allDevices: boolean;
   /** Explicit selections. */
   deviceIds: string[];
   /** Optional: six letters or digits the recipient enters to accept. */
   pin?: string;
-  access: Access;
-  /** A whole number from 1 to 8760. Set, the person is a Temporary User and loses access after that many hours. */
+  /** Control ("user") or View only ("view"). */
+  access: "user" | "view";
+  /** What the person is given beyond viewing or controlling. Off unless set. */
+  permissions?: { clipboard?: boolean; files?: boolean; elevated?: boolean; terminal?: boolean };
+  /** A whole number from 1 to 8760. Set, the person loses access after that many hours from approval. */
   hours?: number;
+  role?: "Admin" | "User";
   delivery: "copy";
 }
 
@@ -63,9 +69,10 @@ export interface Backend {
 
   // sessions
   /** Resolves when the stream is ready. Call `onPhase` as it moves through approval and connecting. */
-  connect(deviceId: string, access: Access, onPhase: (phase: ConnectPhase) => void, signal: AbortSignal): Promise<void>;
+  connect(deviceId: string, access: Access, onPhase: (phase: ConnectPhase) => void, signal: AbortSignal, replaceSession?: string): Promise<void>;
   endOwnSession(deviceId: string): Promise<void>;
   disconnect(sessionId: string): Promise<void>;
+  setSessionAccess(sessionId: string, level: Access): Promise<void>;
   approveSession(sessionId: string): Promise<void>;
   /** Mounts the remote stream into `el` and returns a cleanup function. */
   mountStream(deviceId: string, el: HTMLElement, access: Access): (() => void) | void;
@@ -74,14 +81,27 @@ export interface Backend {
   deleteHistorySession(id: string): Promise<void>;
   /** Owner only. Deletes every ended session from history. Events are kept, and the clearing is recorded. */
   clearHistory(): Promise<void>;
+  /** Owner only. Deletes ordinary activity events. Security events are never deleted, and the clearing is recorded as one. */
+  clearActivity(): Promise<void>;
 
   // access
   /** Resolves with `url` when `delivery` is "copy". */
   inviteUser(req: InviteRequest): Promise<{ url: string }>;
-  approveInvite(id: string, email: string): Promise<void>;
-  saveGrantPermissions(id: string, permissions: GrantPermissions): Promise<void>;
-  grantTemporaryPermission(request: TemporaryPermissionRequest): Promise<void>;
-  revokeTemporaryPermission(id: string): Promise<void>;
+  approveInvite(id: string, userId: string): Promise<void>;
+  /** Owner only: makes this approved account the Owner, and the old Owner an Admin. Asks the Owner to confirm it's them. `confirm` is the new Owner's username, typed. */
+  transferOwnership(userId: string, confirm: string): Promise<void>;
+  /** Your own username. The old one is kept on the account and reserved for 30 days. Asks you to confirm it's you. */
+  changeUsername(username: string): Promise<string>;
+  /** Another account's username: the Owner for anyone, an Admin for a User. */
+  renameUser(accountId: string, username: string): Promise<string>;
+  /** Deletes your own account after typing its username and confirming with a passkey or authenticator code. The Owner can't until ownership moves. */
+  deleteOwnAccount(confirm: string): Promise<void>;
+  /** Deletes another account: the Owner any, an Admin a User. Needs the typed username and a passkey or authenticator code. */
+  deleteUser(accountId: string, confirm: string): Promise<void>;
+  /** Asks the server whether this session may still do something on the device. The server checks again on every request and message. */
+  checkAllowed(deviceId: string, action: "terminal" | "files" | "clipboard" | "elevated" | "input"): Promise<boolean>;
+  saveUserPermissions(id: string, edits: UserPermissionEdit): Promise<void>;
+  savePreferences(settings: Partial<PersonalSettings>): Promise<void>;
   /** Revokes the person's access. */
   removeUser(id: string): Promise<void>;
   renamePasskey(id: string, name: string): Promise<void>;
@@ -89,15 +109,15 @@ export interface Backend {
   /** Called once at startup. Resolve with the signed-in user if a session already exists, or null. */
   restoreSession(): Promise<Me | null>;
   /** Resolve with the signed-in user, "needs-code" for the authenticator step, or reject with a message to show. */
-  signIn(method: "passkey" | "password" | "sso", email: string, password?: string): Promise<SignInResult>;
+  signIn(method: "passkey" | "key" | "password", username: string, password?: string): Promise<SignInResult>;
   /** The six-digit authenticator code after a password. */
   verifyCode(code: string): Promise<Me>;
   signOut(): Promise<void>;
   /** For the signed-out page: whether an account exists yet, and which sign-in methods are set up. Ask after restoreSession(). */
   authStatus(): Promise<{ setupNeeded: boolean; methods: SignInMethods }>;
-  /** Create the account with a passkey, or with a password when one is given, then sign in. */
-  createAccount(name: string, email: string, password?: string): Promise<Me>;
-  updateProfile(name: string, email: string): Promise<Me>;
+  /** The first account, the Owner: with a passkey, or with a password when one is given, then sign in. */
+  createAccount(name: string, username: string, password?: string): Promise<Me>;
+  updateProfile(name: string): Promise<Me>;
   // The methods below update `passkeys` and `authSettings` through hydrate().
   /** Create another passkey, or a security key, for the signed-in owner. An empty name gets a dated one. */
   addPasskey(name: string, kind: "passkey" | "key"): Promise<void>;
@@ -107,8 +127,6 @@ export interface Backend {
   startAuthenticator(): Promise<{ qr: string; secret: string }>;
   confirmAuthenticator(code: string): Promise<void>;
   disableAuthenticator(): Promise<void>;
-  saveSso(config: SsoConfig): Promise<void>;
-  disableSso(): Promise<void>;
 
   // server
   /** Releases on GitHub newer than this dashboard, newest first. The dashboard cannot install them; its owner updates the deployment. */

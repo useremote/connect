@@ -25,8 +25,12 @@ pub struct Stats {
 
 #[derive(Serialize)]
 pub struct Monitor {
+    #[serde(skip)]
+    pub device: String,
     id: usize,
     name: String,
+    hdr: bool,
+    primary: bool,
 }
 
 #[cfg(windows)]
@@ -138,7 +142,16 @@ mod win {
                         r.right - r.left,
                         r.bottom - r.top
                     );
-                    result.push(Monitor { id, name });
+                    let device = String::from_utf16_lossy(display.DeviceName.split(|c| *c == 0).next().unwrap_or_default());
+                    use windows::core::Interface;
+                    use windows::Win32::Graphics::{Dxgi::Common::DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
+                        Gdi::{GetMonitorInfoW, MONITORINFO}};
+                    use windows_sys::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
+                    let hdr = output.cast::<IDXGIOutput6>().ok().and_then(|o| o.GetDesc1().ok())
+                        .is_some_and(|color| color.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
+                    let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+                    let primary = GetMonitorInfoW(display.Monitor, &mut info).as_bool() && info.dwFlags & MONITORINFOF_PRIMARY != 0;
+                    result.push(Monitor { id, name, device, hdr, primary });
                 }
             }
         }
@@ -184,13 +197,18 @@ mod win {
         })
     }
 
+    pub fn windows_build() -> u32 {
+        const KEY: *const u16 = w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion");
+        registry_text(KEY, w!("CurrentBuildNumber")).and_then(|b| b.parse().ok()).unwrap_or(0)
+    }
+
     /// The Windows edition and release, such as "Windows 11 Pro 24H2". None when Windows doesn't say.
     pub fn os_name() -> Option<String> {
         static NAME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
         NAME.get_or_init(|| {
             const KEY: *const u16 = w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion");
             let product = registry_text(KEY, w!("ProductName"))?;
-            let build: u32 = registry_text(KEY, w!("CurrentBuildNumber")).and_then(|b| b.parse().ok()).unwrap_or(0);
+            let build = windows_build();
             // Windows 11 still names itself Windows 10 here. Build 22000 was its first release.
             let product = if build >= 22000 { product.replacen("Windows 10", "Windows 11", 1) } else { product };
             Some(match registry_text(KEY, w!("DisplayVersion")) {

@@ -13,9 +13,10 @@ import { chmodSync, closeSync, existsSync, linkSync, mkdirSync, openSync, readdi
 import { hostname } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { migrateAccountIds, migrateAccounts } from "./usernames.ts";
 
 /** The auth.json schema this build reads and writes. Raise it, and add a step to MIGRATIONS, when the file changes shape. */
-export const AUTH_SCHEMA = 2;
+export const AUTH_SCHEMA = 4;
 /** How many auth.json backups are kept. */
 export const BACKUPS = 5;
 /** Backups older than this many days are deleted: they hold secrets and revocations that have since changed. */
@@ -29,11 +30,90 @@ export const ACTIVITY_SCHEMA = 1;
 /** The activity journal beside an account file. */
 export const activityFile = (authFile: string) => authFile + ".activity.sqlite";
 
+/** What the last migration changed, for the start-up log (printed by prepareDataDir). */
+export const migrationNotes: string[] = [];
+
 /** Each step takes the data from schema `i` to `i + 1`. Schema 0 is a file from before the field existed. */
-const MIGRATIONS: ((data: Record<string, unknown>) => void)[] = [
+const MIGRATIONS: ((data: Record<string, unknown>, file: string) => void)[] = [
   () => {}, // 0 → 1: only the schema field is new.
   () => {}, // 1 → 2: older dashboards must refuse PIN-protected and multi-device invites.
+  (data, file) => {
+    // 2 → 3: accounts are told apart by username, not email; roles are Owner, Admin and User.
+    const { usernames, invitations } = migrateAccounts(data);
+    migrationNotes.push(`Accounts now sign in with usernames, made from their email addresses and names: ${Object.values(usernames).join(", ") || "none to name"}.`);
+    if (invitations) migrationNotes.push(`${invitations} unclaimed invitation(s) were removed. Create new ones in Users.`);
+    if (rewriteJournal(activityFile(file), usernames)) migrationNotes.push("The activity journal now names people by username.");
+  },
+  (data, file) => {
+    // 3 → 4: every account has a permanent id, and grants, sessions, temporary permissions and history use it, not the username.
+    const done = migrateAccountIds(data);
+    migrationNotes.push(`${done.accounts} account(s) now have a permanent id. Grants, sessions and history follow the id, so usernames can change.`);
+    if (rekeyJournal(activityFile(file), done)) migrationNotes.push("The activity journal now follows accounts by id.");
+  },
 ];
+
+/**
+ * Follows the move to permanent ids in the activity journal, in one transaction and best effort (a journal that can't be
+ * rewritten is left as it was): stream records are keyed by the new id, and sign-ins name the account they were about.
+ * Other events keep the name they were recorded with: that is what they say.
+ */
+function rekeyJournal(journal: string, done: ReturnType<typeof migrateAccountIds>): boolean {
+  if (!existsSync(journal) || statSync(journal).size === 0) return false;
+  try {
+    const db = new DatabaseSync(journal);
+    try {
+      const has = (table: string) => !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table);
+      db.exec("BEGIN IMMEDIATE");
+      if (has("streams")) for (const [old, id] of Object.entries(done.streamKeys)) db.prepare("UPDATE streams SET userId = ? WHERE userId = ?").run(id, old);
+      if (has("activity")) {
+        const column = db.prepare("SELECT 1 FROM pragma_table_info('activity') WHERE name='userId'").get();
+        if (!column) db.exec("ALTER TABLE activity ADD COLUMN userId TEXT NOT NULL DEFAULT ''");
+        if (done.owner) db.prepare("UPDATE activity SET userId = ? WHERE tag='Sign-in' AND text IN ('Owner signed in','Owner re-verified')").run(done.owner);
+        for (const [username, id] of Object.entries(done.members))
+          db.prepare("UPDATE activity SET userId = ? WHERE tag='Sign-in' AND text = 'Member signed in' AND user = ?").run(id, username);
+      }
+      db.exec("COMMIT");
+      return true;
+    } catch {
+      try { db.exec("ROLLBACK"); } catch { /* nothing was started */ }
+      return false;
+    } finally {
+      db.close();
+    }
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Names people by username in the activity journal, where it recorded their email address. In one transaction, and
+ * best effort: a journal that can't be rewritten is left as it was.
+ */
+function rewriteJournal(journal: string, usernames: Record<string, string>): boolean {
+  const pairs = Object.entries(usernames);
+  if (!pairs.length || !existsSync(journal) || statSync(journal).size === 0) return false;
+  try {
+    const db = new DatabaseSync(journal);
+    try {
+      db.exec("BEGIN");
+      for (const [email, username] of pairs) {
+        db.prepare("UPDATE activity SET user = ? WHERE lower(user) = ?").run(username, email);
+        db.prepare("UPDATE activity SET target = ? WHERE lower(target) = ?").run(username, email);
+        db.prepare("UPDATE activity SET text = replace(text, ?, ?) WHERE instr(text, ?) > 0").run(email, username, email);
+        db.prepare("UPDATE streams SET user = ? WHERE lower(user) = ?").run(username, email);
+      }
+      db.exec("COMMIT");
+      return true;
+    } catch {
+      try { db.exec("ROLLBACK"); } catch { /* nothing was started */ }
+      return false;
+    } finally {
+      db.close();
+    }
+  } catch {
+    return false;
+  }
+}
 
 export class DataError extends Error {}
 /** The data folder is held by another dashboard. */
@@ -101,7 +181,8 @@ export function prepareAuthFile(file: string, now = new Date()): string {
   // Owner-only from the start where the platform has modes. On Windows the folder's ACL applies (see docs/security.md).
   writeFileSync(backup, readFileSync(file), { mode: 0o600, flag: "wx" });
   if (process.platform !== "win32") chmodSync(backup, 0o600);
-  for (let s = schema; s < AUTH_SCHEMA; s++) MIGRATIONS[s]!(data);
+  migrationNotes.length = 0;
+  for (let s = schema; s < AUTH_SCHEMA; s++) MIGRATIONS[s]!(data, file);
   data.schema = AUTH_SCHEMA;
   const tmp = `${file}.${process.pid}.migrate.tmp`;
   writeFileSync(tmp, JSON.stringify(data, null, 2), { mode: 0o600 });
@@ -349,7 +430,10 @@ export function prepareDataDir(authFile: string) {
   const release = lockDataDir(dirname(authFile));
   try {
     const backup = prepareAuthFile(authFile);
-    if (backup) console.log(`Backed up ${basename(authFile)} to ${backup} and updated it to data schema ${AUTH_SCHEMA}.`);
+    if (backup) {
+      console.log(`Backed up ${basename(authFile)} to ${backup} and updated it to data schema ${AUTH_SCHEMA}.`);
+      for (const note of migrationNotes) console.log(note);
+    }
     else if (existsSync(dirname(authFile))) pruneBackups(authFile);
     checkActivitySchema(activityFile(authFile));
   } catch (e) {

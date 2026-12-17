@@ -15,9 +15,11 @@ export interface Health {
   cpu?: number;
   memory?: number;
   /** What the engine encodes (owner only). `gpus` lists the GPUs that encode, from engines that report them. */
-  codecs?: { gpus?: EncoderGpu[] };
+  codecs?: import("@remote/engine-client").EncoderReport;
+  /** The host changes a running stream's bitrate, frame rate and picture size, so the viewer adapts without reconnecting. */
+  liveTune?: boolean;
   /** The host's virtual display, when the owner may switch it (owner only). Modes are `WIDTHxHEIGHT@HZ`. */
-  virtualDisplay?: { state: "on" | "off" | "unavailable"; mode?: string; savedMode?: string; modes: string[] };
+  virtualDisplay?: { state: "on" | "off" | "unavailable"; mode?: string; savedMode?: string; modes: string[]; screens?: import("@remote/shared/displays").Screen[]; reason?: string; error?: string };
 }
 
 export interface EncoderGpu {
@@ -31,11 +33,26 @@ export interface Display {
   id: string;
   label: string;
   resolution?: string;
+  /** A virtual display, as opposed to a physical monitor. */
+  virtual?: boolean;
+  primary?: boolean;
+  /** Its place and size on the computer, as every viewer may see them. */
+  x?: number;
+  y?: number;
+  width?: number;
+  height?: number;
+  rotation?: number;
 }
 
 export interface Device {
   organization?: { group: string; notes: string; notify: boolean };
   access: Access;
+  /** What this person may do on the device: Admins everything, Users what they were given. Absent from older servers. */
+  permissions?: StreamPermissions;
+  /** Whether this person may open a terminal on it. */
+  terminal?: boolean;
+  /** Whether this person's account includes file transfer on it. Admins and the Owner always have it. */
+  fileTransfer?: boolean;
   id: string;
   name: string;
   os: string;
@@ -57,21 +74,36 @@ export interface Device {
   settings: DeviceSettings;
 }
 
-export type Role = "Admin" | "User" | "Temporary User";
+/** What the permissions panel saves in one call. Left out, a field stays as it is. */
+export interface UserPermissionEdit {
+  /** Only the Owner changes a role. */
+  role?: "Admin" | "User";
+  /** Control is "user", View only is "view". Admins have every permission on every device. */
+  access?: "user" | "view";
+  permissions?: GrantPermissions;
+  /** All devices, now and later, or a list. */
+  devices?: "all" | string[];
+  /** Minutes from now until the account loses access, or null for no end. Never for the Owner. */
+  expiresInMinutes?: number | null;
+}
+
+/** Exactly one account is the Owner. Admins have full control and every device; Users have what they were given. */
+export type Role = "Owner" | "Admin" | "User";
 
 /** Remote desktop access, independent of dashboard ownership. */
 export type Access = "full" | "user" | "view";
 
-export type GrantPermissions = Partial<Pick<StreamPermissions, "clipboard" | "files" | "elevated">>;
+export type GrantPermissions = Partial<Pick<StreamPermissions, "clipboard" | "files" | "elevated">> & { terminal?: boolean };
 
 export interface DevicePolicy {
   requireApproval: boolean;
-  privacy: Required<GrantPermissions> & Pick<StreamPermissions, "audio">;
+  privacy: Required<Pick<StreamPermissions, "clipboard" | "files" | "elevated">> & Pick<StreamPermissions, "audio">;
 }
 
 export interface TemporaryPermissionRequest {
   deviceId: string;
-  email: string;
+  /** The account's permanent id. */
+  userId: string;
   access?: Access;
   permissions?: GrantPermissions;
   minutes: number;
@@ -79,6 +111,7 @@ export interface TemporaryPermissionRequest {
 
 export interface TemporaryPermission extends Omit<TemporaryPermissionRequest, "minutes"> {
   id: string;
+  username?: string;
   device?: string;
   expires: string;
   active: boolean;
@@ -94,8 +127,9 @@ export interface StreamPermissions {
 }
 
 export interface Session {
-  email?: string;
-  emailVerified?: boolean;
+  username?: string;
+  /** Whether the signed-in person may end this session. The server decides again when they try. */
+  canDisconnect?: boolean;
   id: string;
   deviceId: string;
   userId?: string;
@@ -108,6 +142,8 @@ export interface Session {
   since: string;
   access: Access;
   pending?: boolean;
+  /** The stream ended because the tab stayed away. The device is held for this person until it is released. */
+  held?: boolean;
 }
 
 export interface Grant {
@@ -124,17 +160,24 @@ export interface Grant {
 }
 
 export interface User {
-  emailVerified?: boolean;
+  accountId?: string;
+  primaryOwner?: boolean;
+  canChangeRole?: boolean;
   id: string;
   name: string;
   initials: string;
-  /** Hidden from members when the row is the owner. */
-  email?: string;
+  username?: string;
   role: Role;
   /** Absent for the owner and for accounts made before invitations carried access. */
   access?: Access;
-  /** Human-readable end of a Temporary User's access, for example "In 3 days". */
+  /** Human-readable end of this grant's access, for example "In 3 days". */
   expires?: string;
+  /** When this account loses access, as an ISO time. Null or absent: it doesn't. The Owner never has one. */
+  expiresAt?: string | null;
+  /** Hours the access will last from approval, for a person who hasn't been approved yet. */
+  pendingHours?: number;
+  /** Access to every device, now and later. Admins always have it. */
+  allDevices?: boolean;
   methods?: string;
   /** ISO time of the last sign-in, when known. */
   lastActive?: string;
@@ -149,11 +192,15 @@ export interface User {
 
 /** The signed-in user. */
 export interface Me {
+  primaryOwner?: boolean;
+  pendingApproval?: boolean;
   id: string;
   name: string;
   initials: string;
-  email: string;
+  username: string;
   role: Role;
+  /** When this account loses access, as an ISO time. Null: it doesn't. */
+  expiresAt?: string | null;
   /** For example "Last changed Sep 14". */
   passwordDetail?: string;
 }
@@ -162,7 +209,7 @@ export interface AuditEvent {
   id: string;
   time: string;
   user: string;
-  tag: "Invite" | "Session" | "Device" | "Pairing" | "Sign-in" | "Settings" | "User" | "History" | "Power";
+  tag: "Invite" | "Session" | "Device" | "Pairing" | "Sign-in" | "Settings" | "User" | "History" | "Power" | "Files";
   text: string;
   target: string;
   ip: string;
@@ -233,6 +280,16 @@ export type ConnectPhase = "approval" | "connecting";
 // supported. The labels, options and limits that draw the controls live in settings.ts.
 
 export type SettingValue = string | number | boolean;
+export type PersonalSettings = SessionSettings & {
+  check_updates: boolean;
+  fullscreen_on_start: boolean;
+  /** What a plain Connect asks for: Admin Control (full), Control (user) or View Only (view). Lowered to what the device allows. */
+  connect_access: "full" | "user" | "view";
+  theme: "dark" | "light";
+  /** How every time in the dashboard is shown: 12 hour (2:05 PM) or 24 hour (14:05). */
+  clock: "12h" | "24h";
+};
+
 export type SettingScope = "global" | "device" | "session";
 
 /**
@@ -244,13 +301,17 @@ export const defaultGlobalSettings = {
   // Server
   instance_name: "",
   session_idle_timeout_minutes: 30,
+  // A tab that stays in the background gets a lighter stream, then a paused one, then lets the device go (stream-focus.ts).
+  focus_throttle_after_seconds: 15,
+  focus_pause_after_seconds: 60,
+  focus_release_after_minutes: 5,
   max_allowed_frame_rate: 0,
   max_allowed_bitrate: 0,
   max_allowed_stream_resolution: "0x0",
   native_host_enabled: true,
   // Defaults for new browsers and devices
   stream_preset: "balanced",
-  stream_resolution: "auto-balanced",
+  stream_resolution: "device",
   stream_aspect: "auto",
   stream_height: 1080,
   stream_custom_width: 1920,
@@ -261,13 +322,15 @@ export const defaultGlobalSettings = {
   stream_adaptive: true,
   video_enhancement: "on",
   video_codec: "auto",
-  hdr_enabled: false,
-  chroma_444_enabled: false,
+  hdr_enabled: true,
+  chroma_444_enabled: true,
   mute_host_audio: false,
-  gaming_mode: false,
   show_performance_stats: false,
   // Remote's own key: not part of the engine.
   check_updates: true,
+  fullscreen_on_start: false,
+  /** Minutes a confirmation stays valid for sensitive actions. 0 asks every time. */
+  reverify_minutes: 5,
 };
 
 export type GlobalSettings = typeof defaultGlobalSettings;
@@ -286,9 +349,11 @@ export const defaultDeviceSettings = {
   displayId: -1,
   intra_refresh: false,
   governor_floor_percent: 20,
+  /** Lower the stream while the viewer's tab is in the background, pause it, then release the device. */
+  focus_throttle: true,
   video_codec: "auto",
-  hdr_enabled: false,
-  chroma_444_enabled: false,
+  hdr_enabled: true,
+  chroma_444_enabled: true,
   mute_host_audio: false,
   audio_source: "all",
 };
@@ -302,7 +367,7 @@ export const defaultSessionSettings = {
   shortcut_key: "off",
   shortcut_action: "Alt+Tab",
   stream_preset: "balanced",
-  stream_resolution: "auto-balanced",
+  stream_resolution: "device",
   video_enhancement_algo: "auto",
   stream_bitrate_preset: "balanced",
   stream_aspect: "auto",
@@ -320,9 +385,7 @@ export const defaultSessionSettings = {
   video_enhancement: "on",
   tearing_enabled: true,
   show_performance_stats: false,
-  fullscreen_on_start: false,
   hide_fs_handle: false,
-  gaming_mode: false,
   mouse_sensitivity: 1,
   invert_wheel: false,
   cmd_ctrl_swap: false,
@@ -340,29 +403,20 @@ export type SessionSettings = typeof defaultSessionSettings;
 export function normalizeSettings<T extends Record<string, SettingValue>>(defaults: T, raw: unknown): T {
   const out: Record<string, SettingValue> = { ...defaults };
   if (raw && typeof raw === "object")
-    for (const [k, v] of Object.entries(raw as Record<string, unknown>)) if (Object.hasOwn(defaults, k) && typeof v === typeof defaults[k]) out[k] = v as SettingValue;
+    for (const [k, v] of Object.entries(raw as Record<string, unknown>)) if (Object.hasOwn(defaults, k) && typeof v === typeof defaults[k]) out[k] = (k === "stream_resolution" && typeof v === "string" && v.startsWith("auto") ? "device" : v) as SettingValue;
   return out as T;
 }
 
 /** Which ways of signing in exist, as the signed-out sign-in page needs to know. */
 export interface SignInMethods {
   passkey: boolean;
+  /** Security keys, signed in with separately from passkeys. */
+  key: boolean;
   password: boolean;
-  sso: boolean;
 }
 
 /** What Account > Authentication shows besides the passkey list. Dates are ISO strings. */
 export interface AuthSettings {
   password: { changedAt: string } | null;
   totp: { enabledAt: string } | null;
-  sso: { issuer: string; clientId: string; linked: boolean } | null;
-  /** The redirect URI to give the identity provider. */
-  redirectUri: string;
-}
-
-export interface SsoConfig {
-  issuer: string;
-  clientId: string;
-  /** Empty keeps the saved secret. */
-  clientSecret: string;
 }

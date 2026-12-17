@@ -2,8 +2,14 @@
 @import "@cloudflare/kumo/styles/tailwind";
 @import "@remote/ui/theme.css";
 
+:root[data-mode="light"] {
+  color-scheme: light;
+  --color-kumo-muted: #555;
+}
+
 /* Kumo sources are added by build.mjs from the files esbuild bundled. */
 @source "./";
+@source "../../../packages/ui/select-with-custom.tsx";
 
 body {
   overflow: hidden;
@@ -24,10 +30,6 @@ body {
 [data-base-ui-portal]:has(> .session-settings) > [role="presentation"][class*="bg-kumo-recessed"] {
   backdrop-filter: blur(8px);
   opacity: 0.5;
-}
-
-.kbd {
-  @apply inline-flex h-5 items-center justify-center rounded border border-kumo-line bg-kumo-control px-1.5 text-xs font-medium text-kumo-subtle;
 }
 
 /*
@@ -67,8 +69,37 @@ nav[data-sidebar="sidebar"],
   to { stroke-dashoffset: 0; }
 }
 
-/* The owner's terminal (pages/terminal.tsx) needs a fixed-width face: the theme maps font-mono to Inter. */
+/*
+ * The owner's terminal (pages/terminal.tsx). The theme maps font-mono to Inter, so the terminal names Kumo's own
+ * monospace stack. Colours come from Kumo tokens; the 16 ANSI colours are tuned per theme so each one reads on the
+ * panel (light: darker, dark: lighter). 256-colour and true-colour output keeps the exact colour a program asks for.
+ */
 .terminal-screen {
-  font-family: "Cascadia Mono", Consolas, "Courier New", monospace;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+  font-size: 13px;
+  line-height: 1.5;
   font-variant-ligatures: none;
+  color: var(--term-fg);
+  --term-fg: var(--text-color-kumo-default);
+  --term-bg: var(--color-kumo-recessed);
+  --term-0: #3f3f46;  --term-1: #dc2626;  --term-2: #15803d;  --term-3: #a16207;
+  --term-4: #1d4ed8;  --term-5: #7e22ce;  --term-6: #0e7490;  --term-7: #52525b;
+  --term-8: #71717a;  --term-9: #b91c1c;  --term-10: #166534; --term-11: #854d0e;
+  --term-12: #1e40af; --term-13: #6b21a8; --term-14: #155e75; --term-15: #09090b;
+}
+:root[data-mode="dark"] .terminal-screen {
+  --term-0: #52525b;  --term-1: #f87171;  --term-2: #4ade80;  --term-3: #facc15;
+  --term-4: #60a5fa;  --term-5: #c084fc;  --term-6: #22d3ee;  --term-7: #d4d4d8;
+  --term-8: #71717a;  --term-9: #fca5a5;  --term-10: #86efac; --term-11: #fde047;
+  --term-12: #93c5fd; --term-13: #d8b4fe; --term-14: #67e8f9; --term-15: #fafafa;
+}
+.terminal-screen ::selection {
+  background: color-mix(in srgb, var(--color-kumo-brand) 35%, transparent);
+}
+.terminal-cursor {
+  background: color-mix(in srgb, var(--term-fg) 70%, transparent);
+}
+.terminal-cursor-idle {
+  background: transparent;
+  outline: 1px solid color-mix(in srgb, var(--term-fg) 70%, transparent);
 }

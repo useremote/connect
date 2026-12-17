@@ -16,7 +16,7 @@ import type { IncomingMessage } from "node:http";
 import { WebSocket } from "ws";
 import { config } from "./config.ts";
 import { cookies, HttpError, jsonBody, send, text, type Routes } from "./http.ts";
-import { hashToken, identity, load, sessionIsValid, type AuthData } from "./store.ts";
+import { hashToken, identity, load, ownerUserId, sessionIsValid, type AuthData } from "./store.ts";
 import { activity, clientAddress, powerRequested } from "./activity.ts";
 
 export const POWER_ACTIONS = ["restart", "sleep", "shutdown"] as const;
@@ -86,7 +86,7 @@ function owner(req: IncomingMessage) {
   const d = load();
   const token = cookies(req)[config.sessionCookie];
   const person = identity(token, d);
-  if (!token || !d.owner || !sessionIsValid(token, d) || person?.id !== d.owner.id) throw denied();
+  if (!token || !d.owner || !sessionIsValid(token, d) || person?.id !== ownerUserId(d)) throw denied();
   return { d, token, owner: d.owner };
 }
 

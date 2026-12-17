@@ -4,7 +4,7 @@
 
 The engine is built from [Moonlight Web](https://github.com/linckosz/moonlight-web) by Bruno Martin (linckosz), a GPL-3.0 streaming server written in Qt and C++.
 
-[useremote/remote-engine](https://github.com/useremote/remote-engine) is a public fork of it, with Remote's changes on its `main` branch. The Remote target is a **headless** executable, `remote-engine.exe`, that uses the native capture backend directly, without the Qt application or a Sunshine server. It has no listener, web assets, account database, guest links or tray. Remote owns sign-in, pairing and authorization. The upstream protocol libraries and configuration sources stay in the tree so upstream changes can be merged.
+[useremote/remote-engine](https://github.com/useremote/remote-engine) is a public fork of it, with Remote's changes on its `main` branch. The Remote target is a **headless** executable, `remote-engine.exe`, that uses the native capture backend directly, without the Qt application or a Sunshine server. It has no listener, web assets, account database or tray. Remote owns sign-in, pairing and authorization. The upstream protocol libraries and configuration sources stay in the tree so upstream changes can be merged.
 
 ## Submodule
 
@@ -15,12 +15,14 @@ git clone --recurse-submodules https://github.com/useremote/remote.git
 git submodule update --init --recursive   # for an existing clone
 ```
 
-Do not edit files inside `engine/` from this repository. Engine changes go to `remote-engine` first and arrive here as a new pin. ## How Remote uses it
+Do not edit files inside `engine/` from this repository. Engine changes go to `remote-engine` first and arrive here as a new pin.
+
+## How Remote uses it
 
 - **Build.** `npm run host` builds the engine with CMake into `apps/desktop/target/engine` and copies `remote-engine.exe` beside the host app. The installer bundles it with `ENGINE_COMMIT.txt`. See [development.md](development.md#windows-installer). `REMOTE_ENGINE` points a development build at another binary.
-- **Process contract.** The host app starts one child per stream. The only argument is `full`, `user`, `view` or `probe`. The host writes one settings line, then display switches and input lines, and reads length-prefixed video, audio, display and statistics records from stdout. The engine's own [README](https://github.com/useremote/remote-engine#process-contract) has the exact fields.
+- **Process contract.** The host app starts one child per stream. The only argument is `full`, `user`, `view` or `probe`. The host writes one settings line, then display switches, live tuning, statistics requests and input lines, and reads length-prefixed video, audio, display and statistics records from stdout. The engine's own [README](https://github.com/useremote/remote-engine#process-contract) has the exact fields.
 - **Probe.** `remote-engine probe` captures nothing and reports the codecs, hardware encoding, 4:4:4 and HDR support the machine's encoders offer. The host includes it in its health report so the dashboard offers only codecs that can work.
-- **Input.** The dashboard server and the host each check every input line against the viewer's access level (`packages/engine-client`), including native touch lines. View rejects all input and only Full allows elevated input.
+- **Input.** The dashboard and host check access and permissions before forwarding input. The engine uses `view`, `user` or `full` for the resulting input scope. See [session access modes](security.md#session-access-modes).
 - **Statistics.** The engine answers a statistics request with capture and encode rates, drop counters, encode time and host-side input-to-encode time, which the host forwards only with Share system details on. See [security.md](security.md#host-controls).
 - **Dashboard seam.** See [architecture.md](architecture.md#where-the-engine-attaches).
 

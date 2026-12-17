@@ -31,9 +31,9 @@ try {
   await page.goto(origin);
   assert.equal(await page.evaluate(async () => fetch("/api/auth/setup/password", {
     method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ email: "owner@example.test", name: "Owner", password: crypto.randomUUID() })
+    body: JSON.stringify({ username: "owner", name: "Owner", password: crypto.randomUUID() })
   }).then(r => r.status)), 200);
-  const seed = [["full", "Owner", "Desk"], ["view", "ana@example.test", "Desk"], ["user", "ana@example.test", "Laptop"], [undefined, "Owner", "Laptop"]];
+  const seed = [["full", "Owner", "Desk"], ["view", "ana", "Desk"], ["user", "ana", "Laptop"], [undefined, "Owner", "Laptop"]];
   seed.forEach(([mode, user, device], i) => {
     const id = String(i + 1).padStart(32, "0");
     beginStream(JSON.parse(readFileSync(process.env.REMOTE_AUTH_FILE, "utf8")).owner.id, id, user, user, device, Date.now() - (i + 1) * 3600_000, "=HYPERLINK(\"x\")", mode);
@@ -44,7 +44,7 @@ try {
   await page.goto(origin + "/history");
   await page.getByRole("tab", { name: "Security" }).waitFor();
   assert.equal(await rowsShown(), 4);
-  for (const label of ["Full Access", "View Only", "User Access", "Not recorded"]) await page.getByRole("cell", { name: label }).first().waitFor();
+  for (const label of ["Admin Control", "View Only", "Control", "Not recorded"]) await page.getByRole("cell", { name: label }).first().waitFor();
 
   await page.getByRole("combobox", { name: "Device", exact: true }).click();
   await page.getByRole("option", { name: "Desk", exact: true }).click();
@@ -63,7 +63,7 @@ try {
   await page.getByRole("combobox", { name: "Mode" }).click();
   await page.getByRole("option", { name: "All modes" }).click();
   await page.getByRole("combobox", { name: "Person" }).click();
-  await page.getByRole("option", { name: "ana@example.test" }).click();
+  await page.getByRole("option", { name: "ana", exact: true }).click();
   assert.equal(await rowsShown(), 2);
   await page.getByRole("combobox", { name: "Person" }).click();
   await page.getByRole("option", { name: "Everyone" }).click();
@@ -96,7 +96,7 @@ try {
 
   // Clear with confirmation.
   await page.getByRole("button", { name: "Clear history" }).click();
-  await page.getByRole("dialog").getByText("All 3 ended sessions are removed for good", { exact: false }).waitFor();
+  await page.getByRole("dialog").getByText("All 3 ended sessions are deleted for good", { exact: false }).waitFor();
   await shot("history-clear-dialog");
   await page.getByRole("dialog").getByRole("button", { name: "Clear history" }).click();
   await page.getByText("Nothing here yet").waitFor();
@@ -119,6 +119,15 @@ try {
   assert.equal(await page.locator("tbody").getByText("Session history cleared").count(), 0);
   await page.emulateMedia({ colorScheme: "dark" });
   await shot("history-activity-dark");
+  // Clear activity: confirmed in a dialog, removes only activity, and the clearing shows up under Security.
+  await page.getByRole("button", { name: "Clear activity" }).click();
+  await page.getByRole("dialog").getByText("Security events and session history are kept", { exact: false }).waitFor();
+  await page.getByRole("dialog").getByRole("button", { name: "Clear activity" }).click();
+  await page.getByText("Nothing here yet").waitFor();
+  await page.getByRole("tab", { name: "Security" }).click();
+  await page.waitForURL("**/history/security");
+  await page.locator("tbody").getByText("Activity cleared").waitFor();
+  await page.locator("tbody").getByText("Session history cleared").waitFor();
   assert.deepEqual(errors, []);
   console.log("history UI checks passed");
 } finally {

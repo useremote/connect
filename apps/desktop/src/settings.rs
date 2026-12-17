@@ -1,7 +1,8 @@
 //! This computer's own choices, kept beside device.json, and the emergency lock.
 //!
 //! The lock fails closed. It is on from launch until its file has been read and found absent. While it is on,
-//! the app does not connect to the dashboard, run the engine or pair. Any file at its path, readable or not,
+//! the app keeps the streaming link down and cannot run the engine or pair. Only lock audit events can be sent.
+//! Any file at its path, readable or not,
 //! keeps it on, and only Unlock in the window removes it. An unreadable settings file reads as the most
 //! restrictive choices, not the defaults.
 use crate::{channel::Channel, policy::Permissions};
@@ -60,6 +61,29 @@ pub fn release(path: Option<&Path>) -> Result<(), String> {
 #[cfg(test)]
 pub fn set_locked_for_test(on: bool) {
     LOCKED.store(on, Ordering::SeqCst);
+}
+
+const SETUP_FILE: &str = "setup.json";
+
+pub fn setup_complete(dir: Option<&Path>) -> bool {
+    dir.and_then(|dir| fs::read(dir.join(SETUP_FILE)).ok())
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|value| value["setupComplete"].as_bool())
+        .unwrap_or(false)
+}
+
+pub fn finish_setup(dir: Option<&Path>) -> Result<(), String> {
+    use std::io::Write;
+
+    let dir = dir.ok_or("Remote cannot locate its settings.")?;
+    let save = || -> io::Result<()> {
+        fs::create_dir_all(dir)?;
+        let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+        temp.write_all(b"{\"setupComplete\":true}\n")?;
+        temp.persist(dir.join(SETUP_FILE))?;
+        Ok(())
+    };
+    save().map_err(|e| format!("Couldn't save setup: {e}"))
 }
 
 /// Saved as settings.json. Each field has a default, so settings from older versions still read.
@@ -155,6 +179,17 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn setup_completion_persists_and_defaults_to_incomplete() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!setup_complete(Some(dir.path())));
+        fs::write(dir.path().join(SETUP_FILE), "{}").unwrap();
+        assert!(!setup_complete(Some(dir.path())));
+        finish_setup(Some(dir.path())).unwrap();
+        finish_setup(Some(dir.path())).unwrap();
+        assert!(setup_complete(Some(dir.path())));
+    }
 
     /// One test owns the process-wide lock flag, so parallel tests never see each other's state.
     #[test]

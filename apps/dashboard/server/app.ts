@@ -1,6 +1,6 @@
 import { browserRoutes } from "./browsers.ts";
 import { activity, clientAddress } from "./activity.ts";
-// Remote's HTTP server: the sign-in API (auth.ts, oidc.ts) and the built dashboard, on one origin.
+// Remote's HTTP server: the sign-in API (auth.ts) and the built dashboard, on one origin.
 // Every /api request outside auth.ts's public routes needs a valid Remote session, so passing
 // Cloudflare Access alone unlocks nothing.
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
@@ -10,16 +10,19 @@ import { config } from "./config.ts";
 import { HttpError, checkSameOrigin, cookies, send, type Routes } from "./http.ts";
 import { protectedRoutes as authRoutes, publicRoutes } from "./auth.ts";
 import { updateRoutes } from "./update.ts";
-import { callback as ssoCallback } from "./oidc.ts";
 import { mountEngine, deviceRoutes, memberDevices, revalidate } from "./devices.ts";
 import { inviteRoutes, acceptRoutes, loginRoutes } from "./invites.ts";
 import { memberRoutes } from "./members.ts";
 import { historyRoutes } from "./history.ts";
 import { permissionRoutes } from "./permissions.ts";
+import { ownershipRoutes } from "./ownership.ts";
+import { accountRoutes, manageAccountRoutes } from "./accounts.ts";
 import { powerRoutes } from "./power.ts";
 import { wakeRoutes } from "./wake.ts";
-import { memberTerminalRoutes, terminalRoutes } from "./terminal.ts";
-import { load, identity, sessionIsValid } from "./store.ts";
+import { terminalRoutes } from "./terminal.ts";
+import { preferenceRoutes } from "./settings.ts";
+import { filesRoutes } from "./files.ts";
+import { load, identity, administrator, pendingApproval, sessionIsValid } from "./store.ts";
 
 function findRoute(routes: Routes, method: string, path: string) {
   for (const [key, handler] of Object.entries(routes)) {
@@ -34,32 +37,52 @@ function findRoute(routes: Routes, method: string, path: string) {
   return null;
 }
 
-// What invited members may call. The update check is the owner's: members would only learn the server's version
+// What members may call. Admins have the full set (protectedRoutes below). The update check is theirs: Users would only learn the server's version
 // and errors from it, and could force checks against GitHub's rate limit. Asking for a terminal is listed so a
 // member's attempt is refused and recorded in terminal.ts, never granted.
-const common: Routes = { ...browserRoutes, ...acceptRoutes, ...memberRoutes, ...memberTerminalRoutes, ...Object.fromEntries(Object.entries(deviceRoutes).filter(([key]) => memberDevices.has(key))) };
-const protectedRoutes: Routes = { ...browserRoutes, ...authRoutes, ...updateRoutes, ...deviceRoutes, ...inviteRoutes, ...acceptRoutes, ...historyRoutes, ...permissionRoutes, ...powerRoutes, ...wakeRoutes, ...terminalRoutes };
+const selfService = Object.fromEntries(Object.entries(authRoutes).filter(([key]) => !["PATCH /api/profile", "PUT /api/password"].includes(key)));
+const common: Routes = { ...browserRoutes, ...acceptRoutes, ...memberRoutes, ...accountRoutes, ...preferenceRoutes, ...selfService, ...terminalRoutes, ...filesRoutes,
+  "GET /api/update": updateRoutes["GET /api/update"]!, "POST /api/update/check": updateRoutes["POST /api/update/check"]!, ...Object.fromEntries(Object.entries(deviceRoutes).filter(([key]) => memberDevices.has(key))) };
+const protectedRoutes: Routes = { ...browserRoutes, ...memberRoutes, ...accountRoutes, ...manageAccountRoutes, ...preferenceRoutes, ...authRoutes, ...updateRoutes, ...deviceRoutes, ...inviteRoutes, ...acceptRoutes, ...historyRoutes, ...permissionRoutes, ...ownershipRoutes, ...powerRoutes, ...wakeRoutes, ...terminalRoutes, ...filesRoutes };
 
 async function api(req: IncomingMessage, res: ServerResponse, path: string, url: URL) {
   const method = req.method ?? "GET";
   if (method !== "GET" && method !== "HEAD") checkSameOrigin(req);
-  const open = findRoute({ ...publicRoutes, ...loginRoutes }, method, path);
-  if (open) return open.handler(req, res, open.params, url);
   const token = cookies(req)[config.sessionCookie];
   const data = load();
-  if (!identity(token, data)) throw new HttpError(401, "Sign in to Remote first.");
-  const route = findRoute(sessionIsValid(token, data) ? protectedRoutes : common, method, path);
+  if (pendingApproval(data, token) && !(method === "GET" && path === "/api/auth/session") &&
+      !(method === "POST" && path === "/api/auth/logout")) {
+    throw new HttpError(403, "Waiting for approval.", { pendingApproval: true });
+  }
+  const open = findRoute({ ...publicRoutes, ...loginRoutes }, method, path);
+  if (open) return open.handler(req, res, open.params, url);
+  const actor = identity(token, data);
+  if (!actor) throw new HttpError(401, "Sign in to Remote first.");
+  const route = findRoute(administrator(data, token) ? protectedRoutes : common, method, path);
   if (!route) throw new HttpError(404, "Not found.");
   await route.handler(req, res, route.params, url);
   // The handler has saved its change by now: record it with the address it came from.
   if (method !== "GET" && res.statusCode < 300 && data.owner && sessionIsValid(token, data)) {
     const ip = clientAddress(req);
-    if (path === "/api/profile") activity(data.owner.id, data.owner.name, "User", "Profile updated", "", "", ip);
+    if (path === "/api/profile") activity(data.owner.id, actor.name, "User", "Profile updated", "", "", ip, actor.id);
     if (path === "/api/settings") activity(data.owner.id, data.owner.name, "Settings", "Global settings updated", "", "", ip);
     if (path === "/api/update/channel") activity(data.owner.id, data.owner.name, "Settings", `Update channel set to ${load().updateChannel ?? "stable"}`, "", "", ip);
-    if (/^\/api\/(passkeys|password|totp|sso)(\/|$)/.test(path) && !path.endsWith("/options") && !path.endsWith("/setup"))
-      activity(data.owner.id, data.owner.name, "Sign-in", "Sign-in settings changed", "", "", ip);
+    const factor = factorChange(method, path);
+    if (factor) activity(data.owner.id, actor.name, "Sign-in", factor, "", "", ip);
   }
+}
+
+/** The History text for a change to someone's own ways to sign in, or null when the request changed none. */
+export function factorChange(method: string, path: string): string | null {
+  if (method === "POST" && path === "/api/passkeys/verify") return "Passkey or security key added";
+  if (method === "PATCH" && path.startsWith("/api/passkeys/")) return "Passkey renamed";
+  if (method === "DELETE" && path.startsWith("/api/passkeys/")) return "Passkey or security key removed";
+  if (method === "PUT" && path === "/api/password") return "Password changed";
+  if (method === "POST" && path === "/api/totp/verify") return "Authenticator app turned on";
+  if (method === "DELETE" && path === "/api/totp") return "Authenticator app turned off";
+  if (/^\/api\/(passkeys|password|totp)(\/|$)/.test(path) && !path.endsWith("/options") && !path.endsWith("/setup"))
+    return "Sign-in settings changed";
+  return null;
 }
 
 // ---------- static files ----------
@@ -115,7 +138,6 @@ export function createApp({ dev = false } = {}): Server {
     try {
       if (/^\/(?:api\/)?(?:guest|join|share|player)(?:\/|$)/i.test(path)) throw new HttpError(410, "This link is no longer supported.");
       if (path === "/api" || path.startsWith("/api/")) await api(req, res, path, url);
-      else if (path === "/auth/oidc/callback" && req.method === "GET") await ssoCallback(req, res, url);
       else await staticFile(req, res, path, dev);
     } catch (e) {
       if (res.headersSent) return res.destroy();

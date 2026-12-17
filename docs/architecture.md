@@ -50,19 +50,21 @@ The host app connects out to the dashboard over WebSocket: `/api/enroll` while p
 
 Dashboard server (`apps/dashboard/server`), beyond sign-in and the device relay in `devices.ts`:
 
-- `permissions.ts`: access modes, per-device privacy policy, per-person permissions and temporary overrides.
+- `permissions.ts`: access modes, per-device privacy policy, per-person permissions, roles and temporary overrides.
 - `power.ts`: owner-only restart, sleep and shut down requests relayed to a host.
 - `transfer.ts`: clipboard and file transfer relayed between viewer and host.
-- `terminal.ts`: the owner's remote terminal: single-use tickets, per-message session checks and limits, relayed bytes never stored. `reverify.ts` holds the step-up re-verification and sign-in failure limits that guard it.
+- `files.ts`: file browsing and transfers over the authenticated host link without a stream.
+- `terminal.ts`: remote PowerShell terminal: single-use tickets, per-message session checks and limits, relayed bytes never stored. `reverify.ts` holds the step-up re-verification and sign-in failure limits that guard it.
 - `wake.ts`: Wake-on-LAN requests, relay choice by network and the optional direct send.
-- `invites.ts`, `pending.ts`: invitations bound to an email address and owner approval of claimed accounts.
+- `invites.ts`, `pending.ts`: 10-minute invitations, registration with a passkey, security key or password, and approval of claimed accounts.
+- `usernames.ts`, `accounts.ts`, `ownership.ts`: username rules and the one-time migrations (email to username, username to permanent account id), username changes with the 30 day reserve, account deletion, and the transfer of ownership. `scripts/rename-account.ts` renames an account from the command line.
 - `update.ts`, `update-trust.ts`: the signed release check.
-- `history.ts`: the owner's deletion of ended session history. `activity.ts` holds the journal and its retention.
+- `history.ts`: the Owner's removal of ended sessions and ordinary activity. `activity.ts` holds the journal and its retention.
 - `browsers.ts`: a signed-in person's own browser sessions, which they can sign out.
 
-Host app (`apps/desktop/src`): `policy.rs` (viewer permissions), `power.rs` (power actions), `wake.rs` (adapter reports and magic packets), `terminal.rs` (the owner's terminal in a pseudoconsole), `settings.rs` (`settings.json` and the emergency lock), `transfer.rs` (clipboard and files), `virtual_display.rs` (the virtual display, see [below](#virtual-display)) and `tray.rs` (notification area icon, notifications, single instance), beside `bridge.rs`, `credstore.rs`, `platform.rs` and `updates.rs`.
+Host app (`apps/desktop/src`): `policy.rs` (viewer permissions), `power.rs` (power actions), `wake.rs` (adapter reports and magic packets), `terminal.rs` (PowerShell terminal in a pseudoconsole), `settings.rs` (`settings.json` and the emergency lock), `transfer.rs` (clipboard and files), `virtual_display.rs` (the virtual display, see [below](#virtual-display)) and `tray.rs` (notification area icon, notifications, single instance), beside `bridge.rs`, `credstore.rs`, `platform.rs` and `updates.rs`.
 
-Dashboard page (`apps/dashboard/src`): `pages/` for devices, sessions, the connect and session pages, history, users, settings and account; `lib/stream.ts` and `lib/stream-adapt.ts` for the viewer and its adaptation; `lib/shortcuts.ts` (custom shortcuts), `lib/native-touch.ts`, `lib/preferences.ts` (viewer settings backup) and `lib/vt.ts` (the terminal's small VT emulator).
+Dashboard page (`apps/dashboard/src`): `pages/` for devices, sessions, the connect and session pages, history, files, terminal, users, settings and account; `lib/stream.ts` and `lib/stream-adapt.ts` for the viewer and its adaptation; `lib/shortcuts.ts` (custom shortcuts), `lib/native-touch.ts`, `lib/preferences.ts` (viewer settings backup) and `lib/vt.ts` (the terminal's small VT emulator).
 
 ## Virtual display
 
@@ -71,6 +73,9 @@ The host app can add a screen that isn't a physical monitor. Viewers stream it a
 - **Driver installation.** Remote's installer installs [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver) (MIT, catalog signed by SignPath Foundation), bundled from the pinned engine's `backend/installer/drivers/vdd`. The rest of Remote installs per user; only the driver step asks for administrator rights, with one UAC prompt for Windows PowerShell from System32. See [security](security.md#virtual-display-driver) for the steps. Declining it still installs Remote, Settings then says the driver is missing, and running the installer again offers it again. `/NOVDD` skips the step; silent installs (`/S`) still prompt for it. The step is skipped when the driver is already installed, so updates don't prompt. The app itself never installs the driver or elevates. The new virtual monitor is detached right after installation, so installing adds no screen. Remote writes no driver settings file; the driver uses its defaults.
 - **On, off and modes.** Turning it on attaches the virtual monitor to the desktop, to the right of the others, at 1920 × 1080, 2560 × 1440 or 3840 × 2160 and 60, 120 or 144 Hz. Turning it off detaches it, like Windows' "Disconnect this display". Both are ordinary display settings for the signed-in user, with no administrator rights and no driver restart. The app won't turn it off while it is the only display on.
 - **From the dashboard.** During a session the dashboard's owner can turn it on at a mode or off from the session's monitor menu. The request is the viewer line `virtual on WIDTHxHEIGHT@HZ` or `virtual off`. The dashboard passes it only from the owner, only when the stream may switch displays, only for a mode the host offers, and at most every two seconds. The host checks again: the stream's `displays` permission after this computer's own limit, the host opt-in `virtual-display.json` beside `settings.json` (on unless turned off in the window; launch pins it, like `power.json`, so edits behind the window's back can't widen it), the emergency lock, an installed driver, and one change at a time. These lines never reach the engine. The health report has `virtualDisplay` only when the driver is installed and the opt-in is on, outside the lock.
+- **The monitor menu.** The viewer's monitor button lists physical monitors and virtual displays as two groups. The owner can add or delete a virtual display while the stream allows display changes. Click the trash icon on the display row twice to delete it.
+- **Size and orientation.** A size the viewer names is the size of the stream. The engine only streams a frame larger than its display when asked to, and the dashboard asks for every named size (an older build clamped a 1080p monitor asked for 2560 x 1440 to 1080p). On a virtual display the owner's choice also remakes the display at that size, with any width and height from 480 to 4096 pixels, and can turn it (landscape or portrait). A physical monitor is never remade: its orientation is shown and the other choices say why they are off. A portrait display takes the sizes turned.
+- **The host's pointer.** A viewer's relative pointer motion stops at the edge of the streamed display, and switching displays leaves the host's pointer where it is.
 - **Uninstall.** Uninstalling Remote removes the driver it installed (another UAC prompt) and its folder under Program Files. Updates leave it alone. A driver installed some other way is left installed; to remove it by hand: in Device Manager, open **Display adapters**, right-click **Virtual Display Driver**, choose **Uninstall device**, and select the option to remove the driver. Or, in an administrator terminal, run `pnputil /enum-devices /class Display` and `pnputil /remove-device <instance id>` for the Virtual Display Driver, then `pnputil /enum-drivers`, find the `oemNN.inf` whose original name is `mttvdd.inf`, and run `pnputil /delete-driver oemNN.inf /uninstall /force`. Then delete `C:\VirtualDisplayDriver` if it exists.
 
 ## Trust boundaries
@@ -80,7 +85,7 @@ The host app can add a screen that isn't a physical monitor. Viewers stream it a
 3. Window to Rust in the host app. The window can call only the registered commands, and its CSP allows connections to Tauri IPC alone.
 4. Host to GitHub. Both apps read public release metadata and may send a token from the environment, see [configuration.md](configuration.md).
 5. Engine to the network. The shipped engine has no listener: it is a child process of the host app that talks over stdin and stdout, and the host app relays its records over the authenticated dashboard connection. [deploy/Caddyfile](../deploy/Caddyfile) is for a stock Moonlight Web server and is not part of this path.
-6. Owner terminal. A terminal needs the owner's fresh session (re-verified within five minutes), a single-use ticket, the computer's own opt-in and no other open terminal. See [security.md](security.md#host-controls).
+6. Terminal. Opening a terminal requires a recently verified session, a single-use ticket and host permission. Each host allows one terminal at a time. See [host controls](security.md#host-controls).
 
 ## Where the engine attaches
 

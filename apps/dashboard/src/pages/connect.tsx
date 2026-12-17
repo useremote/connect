@@ -7,27 +7,30 @@ import { backend, NotConnectedError } from "../lib/backend";
 import { accessAtMost, accessLabel } from "../lib/access";
 import type { Access, ConnectPhase, Device } from "../lib/types";
 import { navigate } from "../lib/router";
-import { deviceById, sessionSettingsFor, useStore } from "../lib/store";
+import { deviceById, getState, useStore } from "../lib/store";
 import { deviceIcon } from "../lib/icons";
 import { BRAND } from "../lib/brand";
 
-export function connectUnavailable(device: Device) {
+export function connectUnavailable(device: Device, replacing = false) {
   if (device.status === "offline") return "This device is offline.";
   if (device.health?.enabled === false) return "Start the engine on this computer first.";
-  if (device.status === "connected") return "This device already has an active session.";
+  if (device.status === "connected" && !replacing) return "This device already has an active session.";
   return undefined;
 }
 
-export function connectModeUnavailable(device: Device, access: Access) {
+export function connectModeUnavailable(device: Device, access: Access, replacing = false) {
   if (!accessAtMost(access, device.access)) return `Your access to this device is ${accessLabel[device.access]}.`;
-  return connectUnavailable(device);
+  return connectUnavailable(device, replacing);
 }
 
+let confirmedTakeover: { deviceId: string; access: Access; sessionId: string } | undefined;
+
 /** Entry point for every Connect button and palette item. */
-export function startConnect(id: string, access: Access) {
+export function startConnect(id: string, access: Access, replaceSession?: string) {
   const device = deviceById(id);
-  if (!device || connectModeUnavailable(device, access)) return;
-  if (sessionSettingsFor(id).fullscreen_on_start && document.fullscreenEnabled) {
+  if (!device || connectModeUnavailable(device, access, !!replaceSession)) return;
+  confirmedTakeover = replaceSession ? { deviceId: id, access, sessionId: replaceSession } : undefined;
+  if (getState().personal.fullscreen_on_start && document.fullscreenEnabled) {
     void document.documentElement.requestFullscreen().catch(() => {});
   }
   navigate(`/connect/${id}?access=${access}`);
@@ -50,7 +53,10 @@ export function ConnectPage({ id, requestedAccess }: { id: string; requestedAcce
   useEffect(() => {
     const current = deviceById(id);
     if (!current) return;
-    const unavailable = connectModeUnavailable(current, requestedAccess);
+    const confirmed = confirmedTakeover;
+    confirmedTakeover = undefined;
+    const replaceSession = confirmed?.deviceId === id && confirmed.access === requestedAccess ? confirmed.sessionId : undefined;
+    const unavailable = connectModeUnavailable(current, requestedAccess, !!replaceSession);
     if (unavailable) {
       setError(unavailable);
       return;
@@ -59,7 +65,7 @@ export function ConnectPage({ id, requestedAccess }: { id: string; requestedAcce
     setPhase("connecting");
     setError(null);
     backend
-      .connect(id, requestedAccess, setPhase, ctrl.signal)
+      .connect(id, requestedAccess, setPhase, ctrl.signal, replaceSession)
       .then(() => !ctrl.signal.aborted && navigate(`/session/${id}?access=${requestedAccess}`, { replace: true }))
       .catch((e: unknown) => {
         if (ctrl.signal.aborted) return;

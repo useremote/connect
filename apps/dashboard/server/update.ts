@@ -17,7 +17,7 @@
 // release. Without pre-release keys, Dev releases are never listed.
 import { config, releasePins } from "./config.ts";
 import { HttpError, cookies, jsonBody, send, type Routes } from "./http.ts";
-import { load, requireStepUp, update } from "./store.ts";
+import { administrator, load, requireStepUp, update } from "./store.ts";
 import {
   CHANNELS,
   CHANNEL_INFO,
@@ -191,6 +191,7 @@ export const updateRoutes: Routes = {
     const { channel } = await jsonBody<{ channel: Channel }>(req);
     if (!isChannel(channel)) throw new HttpError(400, "Choose Stable or Dev.");
     update((data) => {
+      if (!administrator(data, cookies(req)[config.sessionCookie])) throw new HttpError(403, "Only admins can change the update channel.");
       // Following a less stable channel widens what this dashboard offers, so it needs a recent sign-in, like the
       // other widening actions. Moving to a more stable channel is always free (review I-1).
       if (CHANNELS.indexOf(channel) > CHANNELS.indexOf(channelFrom(data.updateChannel))) requireStepUp(data, cookies(req)[config.sessionCookie]);

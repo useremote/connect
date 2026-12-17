@@ -32,7 +32,7 @@ impl Permissions {
     /// field send only `access`, which then decides input and elevation as it always has.
     pub fn granted(access: &str, permissions: &Value) -> Self {
         let level = match access {
-            "full" => 2,
+            "full" | "elevated" => 2,
             "user" => 1,
             _ => 0,
         };
@@ -76,12 +76,20 @@ impl Permissions {
         }
     }
 
-    /// The engine's access argument.
+    /// The engine's access argument. Elevated keys alone are "elevated": Control with the cover and input filter.
     pub fn engine_access(self) -> &'static str {
         match (self.input, self.elevated) {
             (false, _) => "view",
             (true, false) => "user",
-            (true, true) => "full",
+            (true, true) => "elevated",
+        }
+    }
+
+    /// The same, but "full" (no cover, no input filter) only when the dashboard granted Admin Control.
+    pub fn engine_access_for(self, granted: &str) -> &'static str {
+        match self.engine_access() {
+            "elevated" if granted == "full" => "full",
+            other => other,
         }
     }
 

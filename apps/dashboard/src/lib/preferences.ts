@@ -1,4 +1,4 @@
-﻿import { sessionFields } from "./settings.ts";
+﻿import { allows, sessionFields } from "./settings.ts";
 import type { SessionSettings } from "./types.ts";
 
 // Only portable presentation and input preferences. Never serialize an account, device, or server object.
@@ -13,8 +13,9 @@ function valid(key: string, value: unknown) {
   const field = sessionFields.find(f => f.key === key);
   if (!field) return false;
   if (field.control === "switch") return typeof value === "boolean";
-  if (field.control === "select") return field.options?.some(([id]) => id === value) ?? false;
+  if (field.control === "select") return allows(field, value);
   if (field.control !== "number" || typeof value !== "number" || !Number.isFinite(value)) return false;
+  if (field.off && value === field.off.value) return true;
   const n = value / (field.scale ?? 1);
   const steps = (n - (field.min ?? 0)) / (field.step ?? 1);
   return n >= (field.min ?? 0) && n <= (field.max ?? 16384) && Math.abs(steps - Math.round(steps)) < 1e-7;

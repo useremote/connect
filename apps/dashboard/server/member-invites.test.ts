@@ -1,32 +1,31 @@
-// Invitations without email: an optional PIN (hashed, five wrong guesses revoke the link), optional email binding,
-// device restriction, and member accounts with a password made while accepting. No invitation sends email.
+// Invitations: an optional PIN (hashed, five wrong guesses revoke the link), device restriction, a ten minute life,
+// and accounts whose username and password the invited person chooses while accepting. Nothing is ever mailed.
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { after, mock, test } from "node:test";
-import nodemailer from "nodemailer";
+import { after, test } from "node:test";
 
 const dir = mkdtempSync(join(tmpdir(), "remote-member-invites-"));
 const file = join(dir, "auth.json");
 const origin = "http://localhost:5173";
-Object.assign(process.env, { REMOTE_ORIGIN: origin, REMOTE_AUTH_FILE: file, REMOTE_SMTP_URL: "smtp://localhost", REMOTE_MAIL_FROM: "remote@example.test" });
-let mailed = "";
-const transports = mock.method(nodemailer, "createTransport", () => ({ sendMail: async ({ text }: { text: string }) => { mailed = text; } }));
+Object.assign(process.env, { REMOTE_ORIGIN: origin, REMOTE_AUTH_FILE: file });
 const { createApp } = await import("./app.ts");
 const { load, update, createSession, memberSession } = await import("./store.ts");
-const { PIN_TRIES } = await import("./invites.ts");
+const { codeAt } = await import("./totp.ts");
+const { PIN_TRIES, INVITE_MS } = await import("./invites.ts");
 const server = createApp().listen(0, "127.0.0.1");
 await once(server, "listening");
 const addr = server.address();
 assert.ok(addr && typeof addr === "object");
 const base = "http://127.0.0.1:" + addr.port;
 update(d => {
-  d.owner = { id: "owner", name: "Owner", email: "owner@example.test" };
+  d.owner = { id: "owner", name: "Owner", username: "owner" };
   for (const id of ["desk", "den", "lab"]) d.devices.push({ id, name: id, type: "laptop", settings: {} });
 });
 const owner = "__Host-remote_session=" + createSession(load().revision);
+const idOf = (username: string) => load().members!.find(m => m.username === username)?.id ?? "";
 
 after(() => {
   server.close();
@@ -50,10 +49,25 @@ async function invite(body: object) {
 const register = (token: string, fields: Record<string, string>) =>
   api("/api/member/register", "POST", { token, name: "New Person", password: "correct horse battery", ...fields }, "");
 
-test("invitations never send email", async () => {
-  await invite({ email: "mailless@example.test", deviceIds: ["desk"] });
-  await invite({ allDevices: true });
-  assert.equal(transports.mock.callCount(), 0);
+test("an invitation is a link to copy, valid for ten minutes, and an address is never taken or mailed", async () => {
+  assert.equal(INVITE_MS, 10 * 60_000);
+  const before = Date.now();
+  const response = await api("/api/invitations", "POST", { access: "user", delivery: "copy", deviceIds: ["desk"] });
+  assert.equal(response.status, 201);
+  const made = await response.json() as { url: string; expiresAt: string };
+  assert.ok(Math.abs(Date.parse(made.expiresAt) - (before + INVITE_MS)) < 5000, "ten minutes from now");
+  assert.ok(load().grants.filter(g => g.digest).every(g => g.inviteUntil - before <= INVITE_MS + 5000));
+  // The address field of the old flow, and any way of sending one, are refused or ignored.
+  assert.equal((await api("/api/invitations", "POST", { access: "user", delivery: "email", deviceIds: ["desk"] })).status, 400);
+  assert.equal((await api("/api/invitations", "POST", { access: "user", delivery: "copy", deviceIds: ["desk"], email: "a@example.test" })).status, 201);
+  assert.ok(!readFileSync(file, "utf8").includes("a@example.test"));
+  // After ten minutes the link no longer opens.
+  const token = new URL(made.url).hash.slice(1);
+  assert.deepEqual(await (await api("/api/invitations/preview", "POST", { token }, "")).json(), { pin: false });
+  update(d => { for (const g of d.grants) if (g.digest) g.inviteUntil = Date.now() - 1; });
+  assert.equal((await api("/api/invitations/preview", "POST", { token }, "")).status, 403);
+  assert.equal((await register(token, { username: "toolate" })).status, 403);
+  update(d => { d.grants = d.grants.filter(g => !g.digest); });
 });
 
 test("a PIN is stored only as a hash and five wrong guesses revoke the invitation", async () => {
@@ -63,59 +77,76 @@ test("a PIN is stored only as a hash and five wrong guesses revoke the invitatio
   assert.match(grants[0]!.pin!, /^scrypt\$/);
   const saved = readFileSync(file, "utf8");
   assert.ok(!saved.includes("AB12CD") && !saved.includes("ab12cd"));
-  assert.deepEqual(await (await api("/api/invitations/preview", "POST", { token }, "")).json(), { email: null, pin: true });
+  assert.deepEqual(await (await api("/api/invitations/preview", "POST", { token }, "")).json(), { pin: true });
 
   for (let i = 1; i < PIN_TRIES; i++) {
-    const wrong = await register(token, { email: "guess@example.test", pin: "ZZZZZ" + i });
+    const wrong = await register(token, { username: "guess", pin: "ZZZZZ" + i });
     assert.equal(wrong.status, 403);
     assert.match((await wrong.json() as { error: string }).error, /PIN/);
     assert.equal(load().grants.find(g => g.id === grants[0]!.id)?.pinTries, i);
   }
-  const last = await register(token, { email: "guess@example.test", pin: "ZZZZZZ" });
+  const last = await register(token, { username: "guess", pin: "ZZZZZZ" });
   assert.equal(last.status, 403);
   assert.match((await last.json() as { error: string }).error, /Too many/);
   assert.ok(!load().grants.some(g => g.id === grants[0]!.id), "revoked");
   // Even the right PIN can't use it now.
-  assert.equal((await register(token, { email: "guess@example.test", pin: "AB12CD" })).status, 403);
-  assert.ok(!load().members?.some(m => m.email === "guess@example.test"));
+  assert.equal((await register(token, { username: "guess", pin: "AB12CD" })).status, 403);
+  assert.ok(!load().members?.some(m => m.username === "guess"));
 });
 
-test("a right PIN, in any case, resets the count and lets the first account claim an unaddressed link", async () => {
+test("a right PIN, in any case, resets the count and lets the first account claim the link", async () => {
   const { token, grants } = await invite({ deviceIds: ["den"], pin: "QW12ER" });
-  assert.equal((await register(token, { email: "pinned@example.test", pin: "000000" })).status, 403);
-  const response = await register(token, { email: "pinned@example.test", pin: "qw12er" });
+  assert.equal((await register(token, { username: "pinned", pin: "000000" })).status, 403);
+  const response = await register(token, { username: "pinned", pin: "qw12er" });
   assert.equal(response.status, 200);
   const grant = load().grants.find(g => g.id === grants[0]!.id)!;
-  assert.equal(grant.email, "pinned@example.test");
+  assert.equal(grant.userId, idOf("pinned"));
   assert.ok(grant.pendingApproval && !grant.digest && !grant.pin && grant.pinTries === undefined);
   // Single use: nobody else can claim it, PIN or not.
-  assert.equal((await register(token, { email: "second@example.test", pin: "QW12ER" })).status, 403);
+  assert.equal((await register(token, { username: "second", pin: "QW12ER" })).status, 403);
 });
 
-test("without email or devices, a link covers every device and binds to the first account; it signs in by password", async () => {
+test("a link for all devices binds to the first account made from it; that account signs in by password", async () => {
   const { token, grants } = await invite({ allDevices: true });
   assert.deepEqual(grants.map(g => g.deviceId).sort(), ["den", "desk", "lab"]);
-  assert.ok(grants.every(g => g.email === "" && g.invite === grants[0]!.invite));
-  assert.deepEqual(await (await api("/api/invitations/preview", "POST", { token }, "")).json(), { email: null, pin: false });
-  // Weak passwords and taken emails are refused before anything is spent.
-  assert.equal((await register(token, { email: "fresh@example.test", password: "short" })).status, 400);
-  assert.equal((await register(token, { email: "owner@example.test" })).status, 409);
-  assert.equal((await register(token, { email: "pinned@example.test" })).status, 409);
-  const response = await register(token, { email: "Fresh@Example.test", name: "Fresh Person" });
+  assert.ok(grants.every(g => g.userId === "" && g.invite === grants[0]!.invite));
+  assert.deepEqual(await (await api("/api/invitations/preview", "POST", { token }, "")).json(), { pin: false });
+  // Weak passwords, invalid usernames and taken usernames are refused before anything is spent.
+  for (const bad of ["ab", "has space", "x".repeat(40), "-leading", "UPPER CASE", "a@b.test"])
+    assert.equal((await register(token, { username: bad })).status, 400, bad);
+  assert.equal((await register(token, { username: "fresh", password: "short" })).status, 400);
+  assert.equal((await register(token, { username: "owner" })).status, 409);
+  assert.equal((await register(token, { username: "pinned" })).status, 409);
+  const response = await register(token, { username: "Fresh", name: "Fresh Person" });
   assert.equal(response.status, 200);
   assert.deepEqual(await response.json(), { pendingApproval: true });
   const member = cookieOf(response);
-  const account = load().members!.find(m => m.email === "fresh@example.test")!;
+  const account = load().members!.find(m => m.username === "fresh")!;
   assert.equal(account.name, "Fresh Person");
   assert.match(account.password!.hash, /^scrypt\$/);
   assert.ok(!readFileSync(file, "utf8").includes("correct horse battery"));
-  assert.ok(load().grants.filter(g => g.email === "fresh@example.test").every(g => g.pendingApproval && !g.accepted));
+  assert.ok(load().grants.filter(g => g.userId === idOf("fresh")).every(g => g.pendingApproval && !g.accepted));
   // An account, but no device until the owner approves.
-  const session = await (await api("/api/auth/session", "GET", undefined, member)).json() as { me: { name: string; role: string } };
+  const session = await (await api("/api/auth/session", "GET", undefined, member)).json() as { me: { name: string; role: string; pendingApproval: boolean } };
   assert.deepEqual([session.me.name, session.me.role], ["Fresh Person", "User"]);
-  for (const g of grants) assert.equal((await api("/api/invitations/" + g.id + "/approve", "POST", { email: "fresh@example.test" })).status, 204);
+  assert.equal(session.me.pendingApproval, true);
+  for (const [path, method, body] of [
+    ["/api/dashboard", "GET", undefined], ["/api/member/account", "GET", undefined],
+    ["/api/auth/settings", "GET", undefined], ["/api/unknown", "GET", undefined],
+    ["/api/passkeys/options", "POST", {}], ["/api/auth/login/options", "POST", {}],
+    ["/api/invitations/preview", "POST", { token }], ["/api/preferences", "PUT", { theme: "light" }],
+  ] as const) {
+    const denied = await api(path, method, body, member);
+    assert.equal(denied.status, 403, path);
+    assert.equal((await denied.json() as { pendingApproval: boolean }).pendingApproval, true);
+  }
+  assert.equal((await api("/api/auth/logout", "POST", {}, member)).status, 204);
+  assert.equal((await api("/api/dashboard", "GET", undefined, member)).status, 401);
+  const waiting = cookieOf(await api("/api/auth/login/password", "POST", { username: "fresh", password: "correct horse battery" }, ""));
+  for (const g of grants) assert.equal((await api("/api/invitations/" + g.id + "/approve", "POST", { userId: idOf("fresh") })).status, 204);
+  assert.equal((await api("/api/dashboard", "GET", undefined, waiting)).status, 200);
 
-  const login = (password: string) => api("/api/auth/login/password", "POST", { email: "fresh@example.test", password }, "");
+  const login = (password: string) => api("/api/auth/login/password", "POST", { username: "fresh", password }, "");
   assert.equal((await login("wrong password here")).status, 401);
   const signedIn = await login("correct horse battery");
   assert.equal(signedIn.status, 200);
@@ -124,39 +155,39 @@ test("without email or devices, a link covers every device and binds to the firs
   assert.deepEqual(dashboard.devices.map(d => d.id).sort(), ["den", "desk", "lab"]);
 });
 
-test("device restriction and email binding", async () => {
+test("device restriction, and a signed-in User claiming another invitation", async () => {
   assert.equal((await api("/api/invitations", "POST", { access: "user", delivery: "copy", deviceIds: ["nowhere"] })).status, 404);
-  const { token, grants } = await invite({ email: "bound@example.test", deviceIds: ["lab", "desk", "lab"] });
+  const { token, grants } = await invite({ deviceIds: ["lab", "desk", "lab"] });
   assert.deepEqual(grants.map(g => g.deviceId).sort(), ["desk", "lab"]);
-  assert.deepEqual(await (await api("/api/invitations/preview", "POST", { token }, "")).json(), { email: "bound@example.test", pin: false });
-  assert.equal((await register(token, { email: "someone@example.test" })).status, 400);
-  assert.equal((await register(token, { email: "bound@example.test" })).status, 200);
-  assert.ok(load().grants.filter(g => g.email === "bound@example.test").every(g => ["desk", "lab"].includes(g.deviceId)));
+  assert.equal((await register(token, { username: "bound" })).status, 200);
+  assert.ok(load().grants.filter(g => g.userId === idOf("bound")).every(g => ["desk", "lab"].includes(g.deviceId)));
   // An existing member accepts a link while signed in, with its PIN.
-  const signedIn = await api("/api/auth/login/password", "POST", { email: "bound@example.test", password: "correct horse battery" }, "");
+  const signedIn = await api("/api/auth/login/password", "POST", { username: "bound", password: "correct horse battery" }, "");
   const member = cookieOf(signedIn);
   const second = await invite({ deviceIds: ["den"], pin: "777777" });
+  assert.equal((await api("/api/invitations/accept", "POST", { token: second.token, pin: "777777" }, member)).status, 403, "a pending account cannot claim another invitation");
+  assert.equal((await api("/api/invitations/" + grants[0]!.id + "/approve", "POST", { userId: idOf("bound") })).status, 204);
   assert.equal((await api("/api/invitations/accept", "POST", { token: second.token, pin: "777778" }, member)).status, 403);
   assert.equal((await api("/api/invitations/accept", "POST", { token: second.token, pin: "777777" }, member)).status, 200);
-  assert.equal(load().grants.find(g => g.id === second.grants[0]!.id)!.email, "bound@example.test");
+  assert.equal(load().grants.find(g => g.id === second.grants[0]!.id)!.userId, idOf("bound"));
 });
 
 test("members change their own name and password; the owner has no member account", async () => {
-  const login = (password: string) => api("/api/auth/login/password", "POST", { email: "bound@example.test", password }, "");
-  const previous = load().members!.find(m => m.email === "bound@example.test")!.password!.hash;
+  const login = (password: string) => api("/api/auth/login/password", "POST", { username: "bound", password }, "");
+  const previous = load().members!.find(m => m.username === "bound")!.password!.hash;
   const member = cookieOf(await login("correct horse battery"));
   const other = cookieOf(await login("correct horse battery"));
   assert.equal((await api("/api/member/account", "GET", undefined, owner)).status, 404);
   assert.equal((await api("/api/member/account", "GET", undefined, "")).status, 401);
-  const account = await (await api("/api/member/account", "GET", undefined, member)).json() as { email: string; password: object | null };
-  assert.equal(account.email, "bound@example.test");
+  const account = await (await api("/api/member/account", "GET", undefined, member)).json() as { username: string; password: object | null };
+  assert.equal(account.username, "bound");
   assert.ok(account.password);
   assert.equal((await api("/api/member/profile", "PATCH", { name: "Bound Person" }, member)).status, 200);
-  assert.equal(load().members!.find(m => m.email === "bound@example.test")!.name, "Bound Person");
+  assert.equal(load().members!.find(m => m.username === "bound")!.name, "Bound Person");
   assert.equal((await api("/api/member/password", "PUT", { current: "not my password", next: "another long password" }, member)).status, 401);
   assert.equal((await api("/api/member/password", "PUT", { current: "correct horse battery", next: "another long password" }, member)).status, 200);
   // Finish a password login whose verification started before rotation.
-  assert.throws(() => memberSession("bound@example.test", undefined, "", "", previous), { status: 401 });
+  assert.throws(() => memberSession("bound", undefined, "", "", previous), { status: 401 });
   // Other browsers of that account sign out; this one stays.
   assert.equal((await api("/api/member/account", "GET", undefined, other)).status, 401);
   assert.equal((await api("/api/member/account", "GET", undefined, member)).status, 200);
@@ -164,39 +195,32 @@ test("members change their own name and password; the owner has no member accoun
   assert.equal((await login("another long password")).status, 200);
 });
 
-test("mailbox proof replaces an invite password and every earlier session", async () => {
-  const email = "proof@example.test";
-  const { token } = await invite({ email, deviceIds: ["desk"] });
-  const old = cookieOf(await register(token, { email }));
-  const login = () => api("/api/auth/login/password", "POST", { email, password: "correct horse battery" }, "");
-  const other = cookieOf(await login());
-  assert.equal(load().members!.find(m => m.email === email)!.emailVerified, false);
-  const addressed = { email, deviceIds: ["lab"], delivery: "copy", access: "user" };
-  assert.equal((await api("/api/invitations", "POST", addressed)).status, 409);
-  const { id } = await (await api("/api/member/code", "POST", { email }, "")).json() as { id: string };
-  await new Promise(resolve => setImmediate(resolve));
-  const code = mailed.match(/[0-9]{8}/)![0];
-  const proof = await api("/api/member/sign-in", "POST", { id, code }, "");
-  assert.equal(proof.status, 204);
-  const account = load().members!.find(m => m.email === email)!;
-  assert.equal(account.emailVerified, true);
-  assert.equal(account.password, undefined);
-  for (const cookie of [old, other]) assert.equal((await api("/api/member/account", "GET", undefined, cookie)).status, 401);
-  assert.equal((await api("/api/member/account", "GET", undefined, cookieOf(proof))).status, 200);
-  assert.equal((await login()).status, 401);
-  assert.equal((await api("/api/invitations", "POST", addressed)).status, 201);
+test("a username is claimed by the first account and can't be taken while its account or pending access exists", async () => {
+  const { token } = await invite({ deviceIds: ["desk"] });
+  const first = await register(token, { username: "claimed" });
+  assert.equal(first.status, 200);
+  const next = await invite({ deviceIds: ["lab"] });
+  assert.equal((await register(next.token, { username: "Claimed" })).status, 409, "case doesn't make a different username");
+  assert.equal((await register(next.token, { username: "claimed2" })).status, 200);
+  // An account has a name and a username; people can change the name, never the username.
+  const mine = cookieOf(first);
+  const profile = await api("/api/member/profile", "PATCH", { name: "Someone Else", username: "other" }, mine);
+  assert.equal(profile.status, 403, "still waiting for approval");
+  const record = load().members!.find(m => m.username === "claimed")!;
+  assert.equal(record.username, "claimed");
 });
 
-test("denying the last grant frees the unverified address and signs it out", async () => {
-  const email = "denied@example.test";
+test("denying the last grant frees the username and signs the person out", async () => {
+  const username = "denied";
   const { token, grants } = await invite({ deviceIds: ["lab", "desk"] });
-  const cookie = cookieOf(await register(token, { email }));
+  const cookie = cookieOf(await register(token, { username }));
   for (const [i, grant] of grants.entries()) {
     assert.equal((await api("/api/invitations/" + grant.id, "DELETE")).status, 204);
-    assert.equal(load().members!.some(m => m.email === email), i === 0);
+    assert.equal(load().members!.some(m => m.username === username), i === 0);
   }
   assert.equal((await api("/api/member/account", "GET", undefined, cookie)).status, 401);
-  await invite({ email, deviceIds: ["lab"] });
+  const again = await invite({ deviceIds: ["lab"] });
+  assert.equal((await register(again.token, { username })).status, 200, "the username is free again");
 });
 
 test("only explicit all-devices invites can omit the device list", async () => {
@@ -207,16 +231,55 @@ test("only explicit all-devices invites can omit the device list", async () => {
   assert.equal((await invite({ deviceIds: ["desk"] })).grants[0]!.allDevices, false);
 });
 
-test("an owner cannot shadow members or legacy grants, and an empty owner email permits open links", async () => {
-  for (const email of ["BOUND@example.test", "MAILLESS@example.test"])
-    assert.equal((await api("/api/profile", "PATCH", { name: "Owner", email })).status, 409);
-  update(d => { d.owner!.email = ""; });
-  await invite({ deviceIds: ["desk"] });
+test("the owner's username can't be changed or shadowed by an invitation", async () => {
+  assert.equal((await api("/api/profile", "PATCH", { name: "Owner", username: "bound" })).status, 200);
+  assert.equal(load().owner!.username, "owner");
+  const { token } = await invite({ deviceIds: ["desk"] });
+  assert.equal((await register(token, { username: "owner" })).status, 409);
+  assert.equal((await register(token, { username: "bound" })).status, 409);
 });
 
 test("four concurrent failures cannot revoke the fifth, correct PIN", async () => {
   const { token } = await invite({ deviceIds: ["desk"], pin: "ABC123" });
   const results = await Promise.all(["WRONG1", "WRONG2", "WRONG3", "WRONG4", "ABC123"]
-    .map((pin, i) => register(token, { email: "parallel" + i + "@example.test", pin })));
+    .map((pin, i) => register(token, { username: "parallel" + i, pin })));
   assert.deepEqual(results.map(r => r.status), [403, 403, 403, 403, 200]);
+});
+
+test("an invited user enrolls their own authenticator and needs its code at sign-in", async () => {
+  const username = "temporary-factor";
+  const { token, grants } = await invite({ deviceIds: ["lab"], hours: 2 });
+  const first = cookieOf(await register(token, { username }));
+  assert.equal((await api("/api/invitations/" + grants[0]!.id + "/approve", "POST", { userId: idOf(username) })).status, 204);
+  const settings = async (as: string) => (await api("/api/auth/settings", "GET", undefined, as)).json() as Promise<{ totp: unknown; passkeys: unknown[] }>;
+  const other = "__Host-remote_session=" + memberSession(idOf(username));
+  const start = async () => {
+    const response = await api("/api/totp/setup", "POST", {}, first);
+    assert.equal(response.status, 200);
+    return { setupCookie: cookieOf(response), secret: (await response.json() as { secret: string }).secret };
+  };
+  const session = await (await api("/api/auth/session", "GET", undefined, first)).json() as { me: { role: string } };
+  assert.equal(session.me.role, "User");
+  for (const kind of ["passkey", "key"]) {
+    const options = await api("/api/passkeys/options", "POST", { kind }, first);
+    assert.equal(options.status, 200);
+    const body = await options.json() as { user: { name: string }; authenticatorSelection: { authenticatorAttachment?: string } };
+    assert.equal(body.user.name, username);
+    assert.equal(body.authenticatorSelection.authenticatorAttachment, kind === "key" ? "cross-platform" : undefined);
+  }
+  const step = Math.floor(Date.now() / 30000);
+  let { setupCookie, secret } = await start();
+  assert.equal((await api("/api/totp/verify", "POST", { code: codeAt(secret, step - 1) }, other + "; " + setupCookie)).status, 403);
+  ({ setupCookie, secret } = await start());
+  assert.equal((await api("/api/totp/verify", "POST", { code: codeAt(secret, step - 1) }, first + "; " + setupCookie)).status, 200);
+  assert.ok((await settings(first)).totp);
+  assert.equal((await settings(owner)).totp, null);
+  const login = await api("/api/auth/login/password", "POST", { username, password: "correct horse battery" }, "");
+  assert.deepEqual(await login.json(), { needsCode: true });
+  const codeCookie = cookieOf(login);
+  assert.equal((await api("/api/auth/login/code", "POST", { code: codeAt(secret, step - 1) }, codeCookie)).status, 401, "enrollment code cannot be replayed");
+  const verified = await api("/api/auth/login/code", "POST", { code: codeAt(secret, step) }, codeCookie);
+  assert.equal(verified.status, 200);
+  assert.equal((await api("/api/totp", "DELETE", undefined, cookieOf(verified))).status, 200);
+  assert.equal((await settings(first)).totp, null);
 });

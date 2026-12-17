@@ -1,13 +1,13 @@
-// Adds or refreshes one demo member: demo@example.com, "Demo User", User Access to every paired device, and a new
+// Adds or refreshes one demo member: the username "demo", "Demo User", Control on every paired device, and a new
 // random password, printed at the end. Run it with no dashboard using the data folder:
 //   REMOTE_AUTH_FILE=/path/to/auth.json npm run demo-user -w apps/dashboard
 import { randomBytes } from "node:crypto";
 import { config } from "./config.ts";
 import { DataError, LockHeld, prepareDataDir } from "./data-dir.ts";
 import { hashPassword } from "./password.ts";
-import { update, type Grant } from "./store.ts";
+import { newAccountId, update, type Grant } from "./store.ts";
 
-const EMAIL = "demo@example.com";
+const USERNAME = "demo";
 const NAME = "Demo User";
 
 // Take the data folder as a server would (lock, schema checks), so no dashboard starts while this runs. Refuse while
@@ -32,24 +32,26 @@ try {
   const hash = await hashPassword(password);
   const devices = update(d => {
     if (!d.owner) throw new Error("This file has no owner yet. Create the owner's account first.");
-    if (d.owner.email.toLowerCase() === EMAIL) throw new Error(`The owner already uses ${EMAIL}.`);
+    if (d.owner.username === USERNAME) throw new Error(`The owner already uses the username ${USERNAME}.`);
     const now = new Date().toISOString();
-    d.members = (d.members ?? []).filter(m => m.email !== EMAIL);
-    d.members.push({ email: EMAIL, name: NAME, password: { hash, changedAt: now }, createdAt: now });
-    d.grants = d.grants.filter(g => g.email !== EMAIL);
+    // Refreshing keeps the account's permanent id, so its history stays with it.
+    const id = d.members?.find(m => m.username === USERNAME)?.id ?? newAccountId();
+    d.members = (d.members ?? []).filter(m => m.id !== id);
+    d.members.push({ id, username: USERNAME, name: NAME, password: { hash, changedAt: now }, createdAt: now });
+    d.grants = d.grants.filter(g => g.userId !== id);
     const grants: Grant[] = d.devices.map(device => ({
-      id: randomBytes(16).toString("hex"), email: EMAIL, deviceId: device.id, access: "user",
-      expiresAt: null, inviteUntil: Date.now(), accepted: true, permissions: { elevated: false },
+      id: randomBytes(16).toString("hex"), userId: id, deviceId: device.id, access: "user", allDevices: true,
+      expiresAt: null, inviteUntil: Date.now(), accepted: true, permissions: { clipboard: false, files: false, elevated: false, terminal: false },
     }));
     d.grants.push(...grants);
     // Old sessions of the demo account end with the old password.
-    for (const [key, s] of Object.entries(d.sessions)) if (s.member === EMAIL) delete d.sessions[key];
+    for (const [key, s] of Object.entries(d.sessions)) if (s.member === id) delete d.sessions[key];
     return d.devices.length;
   });
   console.log(`Demo member ready in ${config.authFile}`);
-  console.log(`  Email:    ${EMAIL}`);
+  console.log(`  Username: ${USERNAME}`);
   console.log(`  Password: ${password}`);
-  console.log(`  Access:   User Access to ${devices} device(s)`);
+  console.log(`  Access:   Control on ${devices} device(s)`);
   if (!devices) console.log("  No devices are paired yet: run this again after pairing to grant them.");
 } catch (e) {
   console.error(e instanceof Error ? e.message : String(e));

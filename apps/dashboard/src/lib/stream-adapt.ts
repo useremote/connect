@@ -6,6 +6,7 @@
 
 import type { TelemetrySample } from "./stream-telemetry.js";
 import { streamBitrateKbps } from "@remote/engine-client";
+import type { Tune } from "./stream-focus.js";
 
 export type Pressure = "network" | "decoder";
 export type Knob = "bitrate" | "resolution" | "fps";
@@ -191,6 +192,31 @@ export class Adapter {
     if (resolution) Object.assign(out, { stream_resolution: "fixed", stream_aspect: "auto", stream_height: heightRungs(this.limits.baseHeight)[resolution - 1] });
     if (fps) out.stream_fps = this.frameRateRungs()[fps - 1];
     return out;
+  }
+
+  /**
+   * What adaptation holds as a live quality line, for hosts that change a running stream: the bitrate ceiling, a
+   * frame-rate cap (0 for none) and the picture's size as a percent of where the stream started.
+   */
+  tune(): Tune {
+    const { ceilingKbps, baseHeight } = this.limits;
+    const { bitrate, resolution, fps } = this.level;
+    const height = resolution ? heightRungs(baseHeight)[resolution - 1] : undefined;
+    return {
+      kbps: bitrate ? bitrateAt(ceilingKbps, bitrate) : Math.max(500, Math.round(ceilingKbps)),
+      fps: fps ? this.frameRateRungs()[fps - 1] : 0,
+      scale: height && baseHeight ? Math.max(25, Math.round((100 * height) / baseHeight)) : 100,
+    };
+  }
+
+  /** Back to full quality, as when the person turns adaptation off while the stream is lowered. */
+  reset() {
+    this.level = { bitrate: 0, resolution: 0, fps: 0 };
+    this.undo = [];
+    this.pressure = undefined;
+    this.history = [];
+    this.goodSince = undefined;
+    this.upAt = undefined;
   }
 
   /** What adaptation holds now, for people: "6 Mbps, 720p, 30 fps", or undefined at full quality. */

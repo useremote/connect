@@ -26,7 +26,7 @@ const address = server.address();
 assert.ok(address && typeof address === "object");
 const base = "http://127.0.0.1:" + address.port;
 const ws = base.replace("http:", "ws:");
-const email = "owner@example.test";
+const username = "owner";
 const password = "temporary test password";
 const realNow = Date.now;
 let offset = 0;
@@ -46,7 +46,7 @@ function api(path: string, method = "GET", body?: object, cookie: string = owner
 }
 const firstCookie = (res: Response) => res.headers.getSetCookie()[0]!.split(";")[0]!;
 
-const setup = await api("/api/auth/setup/password", "POST", { name: "Owner", email, password }, "");
+const setup = await api("/api/auth/setup/password", "POST", { name: "Owner", username, password }, "");
 assert.equal(setup.status, 200);
 const owner = firstCookie(setup);
 const stale = () => update(d => { for (const s of Object.values(d.sessions)) delete s.verifiedAt; });
@@ -88,14 +88,14 @@ async function expectReverify(res: Response) {
 
 test("simultaneous wrong passwords count against the limit before any of them is checked (M1)", async () => {
   later();
-  const tries = await Promise.all(Array.from({ length: 30 }, () => api("/api/auth/login/password", "POST", { email, password: "wrong guess" }, "")));
+  const tries = await Promise.all(Array.from({ length: 30 }, () => api("/api/auth/login/password", "POST", { username, password: "wrong guess" }, "")));
   const statuses = tries.map(r => r.status);
   const checked = statuses.filter(s => s === 401).length;
   assert.ok(checked <= 10, `at most the limit are checked, got ${checked}`);
   assert.equal(statuses.filter(s => s === 429).length, 30 - checked, "the rest are refused");
-  assert.equal((await api("/api/auth/login/password", "POST", { email, password }, "")).status, 429, "the limit now holds for the right password too");
+  assert.equal((await api("/api/auth/login/password", "POST", { username, password }, "")).status, 429, "the limit now holds for the right password too");
   later();
-  assert.equal((await api("/api/auth/login/password", "POST", { email, password }, "")).status, 200);
+  assert.equal((await api("/api/auth/login/password", "POST", { username, password }, "")).status, 200);
 });
 
 test("wrong authenticator codes share one budget across sign-ins, and new code steps stop while it is spent (M2)", async () => {
@@ -103,7 +103,7 @@ test("wrong authenticator codes share one budget across sign-ins, and new code s
   const secret = newSecret();
   update(d => { d.totp = { secret, enabledAt: new Date().toISOString(), lastStep: -1 }; });
   const start = async () => {
-    const res = await api("/api/auth/login/password", "POST", { email, password }, "");
+    const res = await api("/api/auth/login/password", "POST", { username, password }, "");
     assert.equal(res.status, 200);
     assert.deepEqual(await res.json(), { needsCode: true });
     return firstCookie(res);
@@ -124,7 +124,7 @@ test("wrong authenticator codes share one budget across sign-ins, and new code s
   assert.equal((await guess(other, wrong)).status, 401);
   const right = codeAt(secret, Math.floor(Date.now() / 30_000));
   assert.equal((await guess(waiting, right)).status, 429, "even the right code waits while the budget is spent");
-  const refused = await api("/api/auth/login/password", "POST", { email, password }, "");
+  const refused = await api("/api/auth/login/password", "POST", { username, password }, "");
   assert.equal(refused.status, 429, "no new code step starts");
   assert.match((await refused.json() as { error: string }).error, /authenticator/i);
   later();
@@ -139,7 +139,7 @@ test("wrong authenticator codes are limited per network, so one network can't lo
   const secret = newSecret();
   update(d => { d.totp = { secret, enabledAt: new Date().toISOString(), lastStep: -1 }; });
   const from = (ip: string) => ({ "x-forwarded-for": ip });
-  const start = (ip: string) => api("/api/auth/login/password", "POST", { email, password }, "", from(ip));
+  const start = (ip: string) => api("/api/auth/login/password", "POST", { username, password }, "", from(ip));
   const guess = (ceremony: string, ip: string, code: string) => api("/api/auth/login/code", "POST", { code }, ceremony, from(ip));
   const step = Math.floor(Date.now() / 30_000);
   const valid = new Set([-1, 0, 1].map(d => codeAt(secret, step + d)));
@@ -179,24 +179,28 @@ test("wrong authenticator codes are limited per network, so one network can't lo
 test("actions that create lasting access need a fresh verification; narrowing ones don't (M3)", { timeout: 15000 }, async () => {
   later();
   const deviceId = await pair("Desk");
-  const memberEmail = "member@example.test";
+  const memberEmail = "member";
+  const idOf = (username: string) => load().members!.find(m => m.username === username)!.id;
 
   // Invitations.
   stale();
-  const invite = { email: memberEmail, deviceId, access: "full", delivery: "copy" };
+  const invite = { deviceId, access: "full", delivery: "copy" };
+  const before = load().grants.length;
   await expectReverify(await api("/api/invitations", "POST", invite));
-  assert.ok(!load().grants.some(g => g.email === memberEmail), "nothing was created");
+  assert.equal(load().grants.length, before, "nothing was created");
   fresh();
-  assert.equal((await api("/api/invitations", "POST", invite)).status, 201);
+  const made = await api("/api/invitations", "POST", invite);
+  assert.equal(made.status, 201);
+  const token = new URL((await made.json() as { url: string }).url).hash.slice(1);
+  assert.equal((await api("/api/member/register", "POST", { token, name: "Member", username: memberEmail, password: "correct horse battery" }, "")).status, 200);
 
   // Approval of a claimed invitation.
-  const grantId = load().grants.find(g => g.email === memberEmail)!.id;
-  update(d => { const g = d.grants.find(x => x.id === grantId)!; g.pendingApproval = true; delete g.digest; });
+  const grantId = load().grants.find(g => g.userId === idOf(memberEmail))!.id;
   stale();
-  await expectReverify(await api(`/api/invitations/${grantId}/approve`, "POST", { email: memberEmail }));
+  await expectReverify(await api(`/api/invitations/${grantId}/approve`, "POST", { userId: idOf(memberEmail) }));
   assert.equal(load().grants.find(g => g.id === grantId)!.accepted, undefined);
   fresh();
-  assert.equal((await api(`/api/invitations/${grantId}/approve`, "POST", { email: memberEmail })).status, 204);
+  assert.equal((await api(`/api/invitations/${grantId}/approve`, "POST", { userId: idOf(memberEmail) })).status, 204);
 
   // Grant permissions: turning one on needs it, turning one off doesn't.
   stale();
@@ -209,7 +213,7 @@ test("actions that create lasting access need a fresh verification; narrowing on
 
   // Temporary overrides only ever add access.
   stale();
-  const override = { deviceId, email: memberEmail, permissions: { elevated: true }, minutes: 5 };
+  const override = { deviceId, userId: idOf(memberEmail), permissions: { elevated: true }, minutes: 5 };
   await expectReverify(await api("/api/overrides", "POST", override));
   fresh();
   const created = await api("/api/overrides", "POST", override);
@@ -250,13 +254,13 @@ test("signing out the owner's other browsers needs a fresh verification, a membe
   assert.equal((await api("/api/browsers/" + target.id, "DELETE")).status, 204);
 
   const deviceId = await pair("Shared");
-  const memberEmail = "browsers@example.test";
-  update(d => { d.grants.push({ id: "m1", email: memberEmail, deviceId, access: "view", expiresAt: null, inviteUntil: Date.now() + 60_000, accepted: true }); });
+  const memberEmail = "browsers";
+  update(d => { (d.members ??= []).push({ id: memberEmail, username: memberEmail, name: memberEmail, createdAt: new Date().toISOString() }); d.grants.push({ id: "m1", userId: memberEmail, deviceId, access: "view", expiresAt: null, inviteUntil: Date.now() + 60_000, accepted: true }); });
   const member = "__Host-remote_session=" + memberSession(memberEmail);
   memberSession(memberEmail);
   stale();
   const theirs = (await list(member)).find(b => !b.current)!;
-  assert.equal((await api("/api/browsers/" + theirs.id, "DELETE", undefined, member)).status, 204, "members sign in by email and can't re-verify");
+  assert.equal((await api("/api/browsers/" + theirs.id, "DELETE", undefined, member)).status, 204, "members sign in by username and can't re-verify");
 });
 
 test("following a less stable update channel needs a fresh verification; a more stable one doesn't (I-1)", async () => {
@@ -293,21 +297,22 @@ test("elevated keys are opt-in for new grants, and grants from before keep them 
   const raw = JSON.parse(readFileSync(file, "utf8"));
   delete raw.elevatedOptIn;
   raw.grants = [
-    { id: "old-default", email: "old@example.test", deviceId, access: "full", expiresAt: null, inviteUntil: Date.now() + 60_000, accepted: true },
-    { id: "old-off", email: "off@example.test", deviceId, access: "full", expiresAt: null, inviteUntil: Date.now() + 60_000, accepted: true, permissions: { elevated: false, files: true } },
+    { id: "old-default", userId: "old", deviceId, access: "full", expiresAt: null, inviteUntil: Date.now() + 60_000, accepted: true },
+    { id: "old-off", userId: "off", deviceId, access: "full", expiresAt: null, inviteUntil: Date.now() + 60_000, accepted: true, permissions: { elevated: false, files: true } },
   ];
+  raw.members = [...(raw.members ?? []), ...["old", "off"].map(u => ({ id: u, username: u, name: u, createdAt: "2026-01-01T00:00:00Z" }))];
   writeFileSync(file, JSON.stringify(raw));
   const migrated = load();
   assert.equal(grantPermissions(migrated.grants.find(g => g.id === "old-default")!).elevated, true, "nothing changes for an existing member");
   assert.deepEqual((migrated.grants.find(g => g.id === "old-off") as { permissions?: object }).permissions, { elevated: false, files: true });
   // The first write keeps the migration and the marker, so it runs once.
-  update(d => { d.grants.push({ id: "new", email: "new@example.test", deviceId, access: "full", expiresAt: null, inviteUntil: Date.now() + 60_000, accepted: true }); });
+  update(d => { (d.members ??= []).push({ id: "new", username: "new", name: "new", createdAt: new Date().toISOString() }); d.grants.push({ id: "new", userId: "new", deviceId, access: "full", expiresAt: null, inviteUntil: Date.now() + 60_000, accepted: true }); });
   const saved = JSON.parse(readFileSync(file, "utf8"));
   assert.equal(saved.elevatedOptIn, true);
   assert.deepEqual(saved.grants.find((g: { id: string }) => g.id === "old-default").permissions, { elevated: true });
   assert.equal(grantPermissions(load().grants.find(g => g.id === "new")!).elevated, false, "new grants start without elevated keys");
-  const newcomer = memberSession("new@example.test");
-  const existing = memberSession("old@example.test");
+  const newcomer = memberSession("new");
+  const existing = memberSession("old");
   assert.equal(capabilities(load(), newcomer, deviceId, "full").elevated, false);
   assert.equal(capabilities(load(), existing, deviceId, "full").elevated, true);
 });
@@ -319,10 +324,10 @@ const newReader = (g: { permissions?: { elevated?: unknown } }) => g.permissions
 test("new grants save elevated: false, so an older dashboard on the same file agrees (A-1)", async () => {
   const deviceId = load().devices[0]!.id;
   fresh();
-  const res = await api("/api/invitations", "POST", { email: "compat@example.test", deviceId, access: "full", delivery: "copy" });
+  const res = await api("/api/invitations", "POST", { deviceId, access: "user", delivery: "copy" });
   assert.equal(res.status, 201);
-  const saved = JSON.parse(readFileSync(file, "utf8")).grants.find((g: { email: string }) => g.email === "compat@example.test");
-  assert.deepEqual(saved.permissions, { elevated: false }, "explicit, not missing");
+  const saved = JSON.parse(readFileSync(file, "utf8")).grants.at(-1);
+  assert.deepEqual(saved.permissions, { clipboard: false, files: false, elevated: false, terminal: false }, "explicit, not missing");
   assert.equal(oldReader(saved), false, "the previous reading");
   assert.equal(newReader(saved), false, "this reading");
   assert.equal(grantPermissions(saved).elevated, false);
@@ -332,7 +337,7 @@ test("a marked file's grants without a value are written as elevated: false; exp
   const deviceId = load().devices[0]!.id;
   const raw = JSON.parse(readFileSync(file, "utf8"));
   assert.equal(raw.elevatedOptIn, true);
-  const grant = (id: string, permissions?: object) => ({ id, email: id + "@example.test", deviceId, access: "full", expiresAt: null, inviteUntil: Date.now() + 60_000, accepted: true, ...(permissions ? { permissions } : {}) });
+  const grant = (id: string, permissions?: object) => ({ id, username: id + "@example.test", deviceId, access: "full", expiresAt: null, inviteUntil: Date.now() + 60_000, accepted: true, ...(permissions ? { permissions } : {}) });
   raw.grants = [grant("missing"), grant("files", { files: true }), grant("on", { elevated: true }), grant("off", { elevated: false })];
   writeFileSync(file, JSON.stringify(raw));
   assert.equal(oldReader(raw.grants[0]), true, "the gap A-1 closes: the previous dashboard would read this as on");
@@ -410,8 +415,8 @@ test("before pairing, the owner sees where the waiting computer connected from, 
   assert.equal((await api("/api/devices/preview", "POST", { pairingCode: "0000000000" })).status, 400);
   // Members never see it.
   const deviceId = load().devices[0]!.id;
-  update(d => { d.grants.push({ id: "m2", email: "preview@example.test", deviceId, access: "full", expiresAt: null, inviteUntil: Date.now() + 60_000, accepted: true }); });
-  const member = "__Host-remote_session=" + memberSession("preview@example.test");
+  update(d => { (d.members ??= []).push({ id: "preview", username: "preview", name: "preview", createdAt: new Date().toISOString() }); d.grants.push({ id: "m2", userId: "preview", deviceId, access: "full", expiresAt: null, inviteUntil: Date.now() + 60_000, accepted: true }); });
+  const member = "__Host-remote_session=" + memberSession("preview");
   assert.equal((await api("/api/devices/preview", "POST", { pairingCode: waiting.code }, member)).status, 404);
   const enrolled = receive(waiting.socket);
   assert.equal((await api("/api/devices", "POST", { pairingCode: waiting.code })).status, 201, "the code still pairs");
