@@ -43,15 +43,16 @@ export function useNow(every = 15_000) {
  */
 export function AccessPill({ expiresAt }: { expiresAt?: string | null }) {
   const now = useNow(1000);
-  const { dateTime } = useClock();
+  const { expiry } = useClock();
   if (!expiresAt) return null;
   const left = clockLeft(expiresAt, now);
   const hour = Date.parse(expiresAt) - now < 3_600_000;
+  const exact = expiry(expiresAt, now);
   return (
     <Tooltip
-      content={`Access ends ${dateTime(expiresAt)}`}
+      content={`Expires ${exact}`}
       render={
-        <span data-testid="access-pill" role="timer" tabIndex={0} aria-label={`Access ends in ${left || "a moment"}, at ${dateTime(expiresAt)}`} className="inline-flex">
+        <span data-testid="access-pill" role="timer" tabIndex={0} aria-label={left ? `Access ends in ${left}. Expires ${exact}` : "Access has ended"} className="inline-flex shrink-0">
           <Badge variant={hour ? "warning" : "secondary"}>
             <ClockCountdownIcon size={14} className="mr-1 inline" />
             <span className="tabular-nums">{left || "Ended"}</span>
@@ -65,15 +66,21 @@ export function AccessPill({ expiresAt }: { expiresAt?: string | null }) {
 /** When an account's access ends, as a badge that counts down. Nothing is drawn for an account with no end. */
 export function AccessCountdown({ expiresAt, who = "Access" }: { expiresAt?: string | null; who?: string }) {
   const now = useNow();
+  const { expiry } = useClock();
   if (!expiresAt) return null;
   const left = timeLeft(expiresAt, now);
   const hour = Date.parse(expiresAt) - now < 3_600_000;
   return (
-    <span data-testid="access-countdown" className="inline-flex">
-      <Badge variant={hour ? "warning" : "secondary"}>
-        <ClockCountdownIcon size={14} className="mr-1 inline" />
-        {left ? `${who} ends in ${left}` : `${who} has ended`}
-      </Badge>
-    </span>
+    <Tooltip
+      content={`Expires ${expiry(expiresAt, now)}`}
+      render={
+        <span data-testid="access-countdown" className="inline-flex" tabIndex={0}>
+          <Badge variant={hour ? "warning" : "secondary"}>
+            <ClockCountdownIcon size={14} className="mr-1 inline" />
+            {left ? `${who} ends in ${left}` : `${who} has ended`}
+          </Badge>
+        </span>
+      }
+    />
   );
 }

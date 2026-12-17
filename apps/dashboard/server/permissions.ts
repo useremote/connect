@@ -282,6 +282,8 @@ export const permissionRoutes: Routes = {
       const first = d.grants.find(belongs);
       if (!first) throw new HttpError(404, "User not found.");
       const userId = first.userId;
+      // An unused invitation belongs to its maker: another Admin can't see it, so they can't edit it either.
+      if (!userId && actorRole !== "Owner" && first.createdBy !== actor.id) throw new HttpError(404, "User not found.");
       mayChange(d, actorRole, userId);
       if (userId && actor.id === userId) throw new HttpError(403, "You can't change your own access.");
       const current = userId ? roleOf(d, userId) as MemberRole : "User";
@@ -367,6 +369,7 @@ export const permissionRoutes: Routes = {
       const { actor, role } = actorOf(d, session(req));
       const grant = d.grants.find(g => g.id === params.id) as StoredGrant | undefined;
       if (!grant) throw new HttpError(404, "Not found.");
+      if (!grant.userId && role !== "Owner" && grant.createdBy !== actor.id) throw new HttpError(404, "Not found.");
       mayChange(d, role, grant.userId);
       if (grant.userId && roleOf(d, grant.userId) === "Admin") throw new HttpError(400, "Admins have every permission on every device.");
       editGrant(d, session(req), grant, access, perms);

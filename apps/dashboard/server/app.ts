@@ -37,12 +37,13 @@ function findRoute(routes: Routes, method: string, path: string) {
   return null;
 }
 
-// What members may call. Admins have the full set (protectedRoutes below). The update check is theirs: Users would only learn the server's version
-// and errors from it, and could force checks against GitHub's rate limit. Asking for a terminal is listed so a
-// member's attempt is refused and recorded in terminal.ts, never granted.
+// What members may call. Admins have the full set (protectedRoutes below). The update check is theirs alone: Users
+// would only learn the server's version and errors from it, and could force checks against GitHub's rate limit
+// (update.ts checks the role again). Asking for a terminal is listed so a member's attempt is refused and recorded in
+// terminal.ts, never granted.
 const selfService = Object.fromEntries(Object.entries(authRoutes).filter(([key]) => !["PATCH /api/profile", "PUT /api/password"].includes(key)));
 const common: Routes = { ...browserRoutes, ...acceptRoutes, ...memberRoutes, ...accountRoutes, ...preferenceRoutes, ...selfService, ...terminalRoutes, ...filesRoutes,
-  "GET /api/update": updateRoutes["GET /api/update"]!, "POST /api/update/check": updateRoutes["POST /api/update/check"]!, ...Object.fromEntries(Object.entries(deviceRoutes).filter(([key]) => memberDevices.has(key))) };
+  ...Object.fromEntries(Object.entries(deviceRoutes).filter(([key]) => memberDevices.has(key))) };
 const protectedRoutes: Routes = { ...browserRoutes, ...memberRoutes, ...accountRoutes, ...manageAccountRoutes, ...preferenceRoutes, ...authRoutes, ...updateRoutes, ...deviceRoutes, ...inviteRoutes, ...acceptRoutes, ...historyRoutes, ...permissionRoutes, ...ownershipRoutes, ...powerRoutes, ...wakeRoutes, ...terminalRoutes, ...filesRoutes };
 
 async function api(req: IncomingMessage, res: ServerResponse, path: string, url: URL) {

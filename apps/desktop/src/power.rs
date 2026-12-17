@@ -96,7 +96,7 @@ struct OptIn {
 pub fn save_permission(dir: Option<&Path>, action: Action, enabled: bool) -> Result<(), String> {
     static SAVE: Mutex<()> = Mutex::new(());
     let _save = SAVE.lock().unwrap();
-    let dir = dir.ok_or("Remote cannot locate the power settings.")?;
+    let dir = dir.ok_or("Remote Host cannot locate the power settings.")?;
     if enabled && !executor().supports(action) {
         return Err("This computer doesn't support that power action.".into());
     }

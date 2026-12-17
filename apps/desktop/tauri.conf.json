@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Remote",
+  "productName": "Remote Host",
   "version": "0.1.0",
   "identifier": "dev.remote.host",
   "mainBinaryName": "Remote",
@@ -11,7 +11,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "Remote",
+        "title": "Remote Host",
         "width": 960,
         "height": 680,
         "minWidth": 560,
@@ -26,7 +26,7 @@
       {
         "label": "settings",
         "create": false,
-        "title": "Remote settings",
+        "title": "Remote Host settings",
         "width": 720,
         "height": 720,
         "minWidth": 560,
@@ -47,7 +47,7 @@
     "targets": ["nsis"],
     "icon": ["icons/icon.ico"],
     "publisher": "Remote",
-    "shortDescription": "Remote host app",
+    "shortDescription": "Remote Host",
     "windows": {
       "nsis": {
         "installMode": "currentUser",

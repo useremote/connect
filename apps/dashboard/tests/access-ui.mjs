@@ -47,7 +47,7 @@ try {
     await page.setViewportSize({ width, height: 800 });
     await button("Add device").click();
     const add = page.getByRole("dialog");
-    // One code for the Remote app, carrying this dashboard's address.
+    // One code for Remote Host, carrying this dashboard's address.
     await add.getByTestId("setup-code").getByText(/^localhost:4711\/[0-9A-HJKMNP-TV-Z]{5}-[0-9A-HJKMNP-TV-Z]{5}$/).waitFor();
     assert.equal(await add.locator("input:not([readonly])").count(), 1, "the pairing code is the only field");
     await add.getByLabel("Pairing code", { exact: false }).fill("abcde fghjk");
@@ -362,7 +362,7 @@ try {
   assert.equal(await page.getByRole("columnheader", { name: "Sign-in methods" }).count(), 0, "no sign-in methods column");
   assert.equal(await page.getByText("Full control", { exact: true }).count() + await page.getByText("Control with elevated keys", { exact: true }).count(), 0);
   await page.locator("[data-testid=access-pill]:visible").first().hover();
-  await page.locator("[data-side=top]").getByText(/^Access ends .*\d{4}/).first().waitFor();
+  await page.locator("[data-side=top]").getByText(/^(Access ends .*\d{4}|Expires (today|tomorrow|on) .*\d:\d\d)/).first().waitFor();
   // Reopening shows the end as it is now, with no Keep option: Custom and the time that is left.
   await openPermissions("Invited Friend");
   assert.equal(await permissionDialog.getByRole("combobox", { name: "Access ends" }).innerText(), "Custom");
@@ -505,14 +505,18 @@ try {
   const theme = member.getByRole("combobox", { name: "Theme" });
   await theme.tap();
   await member.getByRole("option", { name: "Light", exact: true }).tap();
-  await member.getByRole("switch", { name: "Show available updates", exact: true }).tap();
+  assert.equal(await member.getByRole("switch", { name: "Show available updates", exact: true }).count(), 0, "a User has no update setting");
   await member.getByRole("switch", { name: "Start sessions in full screen", exact: true }).tap();
   await member.getByRole("button", { name: "Save changes" }).tap();
   await member.waitForFunction(() => document.documentElement.dataset.mode === "light");
-  await member.waitForResponse(r => r.url().endsWith("/api/update")).catch(() => {});
-  assert.ok(memberUpdateCalls > 0);
+  // Update checks are for the Owner and Admins: a User's page never asks, and shows no update button.
+  await member.waitForTimeout(500);
+  assert.equal(memberUpdateCalls, 0);
+  assert.equal(await member.getByRole("button", { name: /^(Check for updates|Update available|Couldn't check for updates)/ }).count(), 0);
+  await member.unroute("**/api/update");
+  assert.equal(await member.evaluate(() => fetch("/api/update").then(r => r.status)), 404, "the server refuses a User");
   assert.deepEqual(load().members.find(m => m.username === "friend").preferences, {
-    theme: "light", check_updates: true, fullscreen_on_start: true,
+    theme: "light", fullscreen_on_start: true,
   });
   assert.equal(load().ownerPreferences, undefined);
   await member.goto(origin + "/users");

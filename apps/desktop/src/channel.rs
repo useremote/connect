@@ -1,4 +1,4 @@
-//! Release channels. There is one app, "Remote" (dev.remote.host): one settings folder, one credential, one startup
+//! Release channels. There is one app, "Remote Host" (dev.remote.host): one settings folder, one credential, one startup
 //! entry and one running copy, whichever channel it follows. The owner picks the channel in the window
 //! (settings.json `updateChannel`); the build only stamps what it was made as.
 //!
@@ -50,7 +50,7 @@ pub fn build() -> Option<Channel> {
 
 /// The display name for this build. Installation and data use the same identity on both channels.
 pub fn display_name() -> &'static str {
-    if build() == Some(Channel::Dev) { "Remote (Dev)" } else { "Remote" }
+    if build() == Some(Channel::Dev) { "Remote Host (Dev)" } else { "Remote Host" }
 }
 
 /// The build's id for the window: stable, dev or development.

@@ -1,20 +1,21 @@
-import { useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { Badge } from "@cloudflare/kumo/components/badge";
 import { Button } from "@cloudflare/kumo/components/button";
 import { Empty } from "@cloudflare/kumo/components/empty";
 import { Table } from "@cloudflare/kumo/components/table";
 import { DropdownMenu } from "@cloudflare/kumo/components/dropdown";
 import { Tooltip } from "@cloudflare/kumo/components/tooltip";
-import { DotsThreeIcon, PencilSimpleIcon, SlidersHorizontalIcon, TrashIcon, UserMinusIcon, UserPlusIcon, UsersIcon } from "@phosphor-icons/react";
-import type { Access, Grant, User } from "../lib/types";
+import { ClockCountdownIcon, DotsThreeIcon, EnvelopeSimpleIcon, KeyIcon, LinkIcon, PencilSimpleIcon, SlidersHorizontalIcon, TrashIcon, UserMinusIcon, UserPlusIcon, UsersIcon } from "@phosphor-icons/react";
+import { Text } from "@cloudflare/kumo/components/text";
+import type { Access, Grant, OutgoingInvitation, User } from "../lib/types";
 import { accessLabel, isAdmin, isOwner } from "../lib/access";
 import { backend } from "../lib/backend";
 import { useClock } from "../lib/clock";
-import { actions, openDialog, run, useStore } from "../lib/store";
+import { actions, openDialog, run, toasts, useStore } from "../lib/store";
 import { Avatar, Card, ConfirmDialog, PageHeader, SearchInput } from "../components/common";
 import { AppShell } from "../components/shell";
 import { UserPermissions } from "../components/access-permissions";
-import { AccessPill } from "../components/access-countdown";
+import { AccessPill, useNow } from "../components/access-countdown";
 import { DeleteAccountDialog, UsernameDialog } from "../components/account-dialogs";
 
 /** What a person has: Owner, Admin, or for a User Control or View Only. Elevated keys and the other extras are on the permissions, not here. */
@@ -68,8 +69,159 @@ function StatusBadge({ person }: { person: User }) {
   return <Tooltip content={`Link expires ${dateTime(grant.inviteUntil)}`} render={<span tabIndex={0} className="inline-flex rounded-full focus-visible:ring-2 focus-visible:ring-kumo-brand focus-visible:outline-none">{badge}</span>} />;
 }
 
-export function UsersPage() {
+
+/** "9:41": minutes and seconds left on a ten-minute link. Empty once it has passed. */
+function linkLeft(iso: string, now: number) {
+  const total = Math.floor((Date.parse(iso) - now) / 1000);
+  if (!Number.isFinite(total) || total <= 0) return "";
+  return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, "0")}`;
+}
+
+/** The live countdown on an invitation. The exact time is on hover and focus. */
+function LinkCountdown({ expiresAt, now }: { expiresAt: string; now: number }) {
+  const { expiry } = useClock();
+  const left = linkLeft(expiresAt, now);
+  const exact = expiry(expiresAt, now);
+  return (
+    <Tooltip
+      content={`Expires ${exact}`}
+      render={
+        <span role="timer" tabIndex={0} aria-label={left ? `Expires in ${left}, ${exact}` : "Expired"}
+          className="inline-flex shrink-0 rounded-full focus-visible:ring-2 focus-visible:ring-kumo-brand focus-visible:outline-none">
+          <Badge variant={Date.parse(expiresAt) - now < 120_000 ? "warning" : "secondary"}>
+            <ClockCountdownIcon size={14} className="mr-1 inline" aria-hidden />
+            <span className="tabular-nums">{left || "Expired"}</span>
+          </Badge>
+        </span>
+      }
+    />
+  );
+}
+
+const invitationName = (i: OutgoingInvitation) => i.label || (i.role === "Admin" ? "Admin invitation" : "User invitation");
+
+/**
+ * Invitations nobody has used yet, below the people. The Owner sees every one, an Admin only their own; the server
+ * decides. The link and PIN are never shown: Copy asks the server for one, after a recent confirmation.
+ */
+function OutgoingInvitations() {
   const users = useStore((s) => s.users);
+  const [rows, setRows] = useState<OutgoingInvitation[] | null>(null);
+  const [copying, setCopying] = useState("");
+  const [deleting, setDeleting] = useState<OutgoingInvitation | null>(null);
+  const [deleteOpen, setDeleteOpen] = useState(false);
+  const now = useNow(1000);
+  const refresh = useCallback(() => backend.listInvitations().then(setRows, () => setRows((old) => old ?? [])), []);
+  // Again whenever the people change (a new invitation, or one claimed), and every half minute.
+  useEffect(() => {
+    void refresh();
+    const timer = setInterval(() => void refresh(), 30_000);
+    return () => clearInterval(timer);
+  }, [refresh, users]);
+  const live = (rows ?? []).filter((i) => Date.parse(i.expiresAt) > now);
+
+  const copy = async (i: OutgoingInvitation, what: "link" | "pin") => {
+    setCopying(i.id + what);
+    try {
+      const value = await backend.copyInvitation(i.id, what);
+      await navigator.clipboard.writeText(value).catch(() => { throw new Error("The browser didn't allow copying. Try again."); });
+      toasts.add({ title: what === "link" ? "Link copied" : "PIN copied", timeout: 3000 });
+    } catch (e) {
+      toasts.add({ title: what === "link" ? "Couldn't copy the link" : "Couldn't copy the PIN", description: e instanceof Error ? e.message : undefined, variant: "error", timeout: 6000 });
+      void refresh();
+    } finally {
+      setCopying("");
+    }
+  };
+
+  return (
+    <section aria-labelledby="invitations-heading" className="grid gap-3">
+      <div className="grid gap-1">
+        <Text as="h2" variant="heading" id="invitations-heading">Invitations</Text>
+        <span className="text-base text-kumo-subtle">Links nobody has used yet. Each one works once, for 10 minutes.</span>
+      </div>
+      <Card className="@container">
+        {rows === null ? (
+          <div className="px-4 py-6 text-base text-kumo-subtle">Loading invitations</div>
+        ) : live.length === 0 ? (
+          <Empty size="sm" icon={<EnvelopeSimpleIcon size={32} className="text-kumo-inactive" />} title="No pending invitations"
+            description="Invitations you create appear here until they're used or expire." className="py-10" />
+        ) : (
+          <div className="overflow-x-auto rounded-[inherit]">
+            <Table>
+              <Table.Header className="@max-2xl:hidden">
+                <Table.Row>
+                  <Table.Head>Invitation</Table.Head>
+                  <Table.Head className="whitespace-nowrap">Created by</Table.Head>
+                  <Table.Head className="whitespace-nowrap">Expires in</Table.Head>
+                  <Table.Head className="w-px"><span className="sr-only">Actions</span></Table.Head>
+                </Table.Row>
+              </Table.Header>
+              <Table.Body data-motion-list="">
+                {live.map((i) => {
+                  const name = invitationName(i);
+                  const devices = i.allDevices ? "All devices" : i.devices.join(", ") || "No devices";
+                  return (
+                    <Table.Row key={i.id} data-testid="invitation-row" className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-2 @max-2xl:px-3 @max-2xl:py-3 @2xl:table-row">
+                      <Table.Cell className="col-start-1 row-start-1 min-w-0 @max-2xl:p-0! @2xl:w-full @2xl:max-w-0 @2xl:align-middle">
+                        <div className="grid min-w-0">
+                          <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                            <span className="wrap-anywhere text-base text-kumo-default">{name}</span>
+                            {i.role === "Admin" && <Badge variant="info">Admin</Badge>}
+                          </span>
+                          <span className="truncate text-base text-kumo-subtle">
+                            {devices}{i.pinTries > 0 && `, ${i.pinTries} wrong ${i.pinTries === 1 ? "PIN" : "PINs"}`}
+                          </span>
+                        </div>
+                      </Table.Cell>
+                      <Table.Cell className="col-start-1 row-start-2 text-base @max-2xl:p-0! @max-2xl:text-kumo-subtle @2xl:align-middle @2xl:whitespace-nowrap">
+                        <span className="@2xl:hidden">By </span>{i.createdBy.name || "Unknown"}{i.createdBy.you && <span className="text-kumo-subtle"> (you)</span>}
+                      </Table.Cell>
+                      <Table.Cell className="col-start-2 row-start-1 justify-self-end @max-2xl:p-0! @2xl:align-middle">
+                        <LinkCountdown expiresAt={i.expiresAt} now={now} />
+                      </Table.Cell>
+                      <Table.Cell className="col-span-2 col-start-1 row-start-3 @max-2xl:p-0! @2xl:w-px @2xl:align-middle">
+                        <div className="flex flex-wrap items-center gap-2 @2xl:flex-nowrap @2xl:justify-end">
+                          {i.copyable ? (
+                            <>
+                              <Button size="sm" icon={<LinkIcon />} loading={copying === i.id + "link"} aria-label={`Copy link for ${name}`} onClick={() => void copy(i, "link")}>Copy link</Button>
+                              <Button size="sm" icon={<KeyIcon />} loading={copying === i.id + "pin"} aria-label={`Copy PIN for ${name}`} onClick={() => void copy(i, "pin")}>Copy PIN</Button>
+                            </>
+                          ) : (
+                            <Tooltip content="Made before invitations could be copied again. Delete it and create a new one if you need the link."
+                              render={<span tabIndex={0} className="text-base whitespace-nowrap text-kumo-subtle">Can't copy</span>} />
+                          )}
+                          <Button size="sm" variant="secondary-destructive" icon={<TrashIcon />} aria-label={`Delete ${name}`}
+                            onClick={() => { setDeleting(i); setDeleteOpen(true); }}>Delete</Button>
+                        </div>
+                      </Table.Cell>
+                    </Table.Row>
+                  );
+                })}
+              </Table.Body>
+            </Table>
+          </div>
+        )}
+      </Card>
+      <ConfirmDialog
+        open={deleteOpen}
+        onOpenChange={setDeleteOpen}
+        title="Delete invitation?"
+        description={deleting ? `The link and PIN for ${invitationName(deleting)} stop working now.` : ""}
+        confirm="Delete invitation"
+        onConfirm={async () => {
+          if (deleting) await run(() => backend.deleteInvitation(deleting.id), "Couldn't delete the invitation", "Invitation deleted");
+          void refresh();
+        }}
+      />
+    </section>
+  );
+}
+
+export function UsersPage() {
+  const everyone = useStore((s) => s.users);
+  // Unclaimed links are listed under Invitations, not as people.
+  const users = everyone.filter((u) => !u.accountId?.startsWith("link "));
   const admin = useStore((s) => isAdmin(s.me));
   const owner = useStore((s) => isOwner(s.me));
   /** The Owner manages everyone else; an Admin manages Users, never the Owner or another Admin. The server checks again. */
@@ -213,6 +365,7 @@ export function UsersPage() {
           </div>
         )}
       </Card>
+      {admin && <OutgoingInvitations />}
 
       <ConfirmDialog
         open={!!approving}

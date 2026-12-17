@@ -12,6 +12,7 @@ import { call, withStepUp } from "../lib/remote-backend";
 import { actions, setState, useStore } from "../lib/store";
 import { formatDate, formatDateTime, formatTime } from "../lib/clock";
 import type { Release, ReleaseCheck } from "../lib/types";
+import { isAdmin } from "../lib/access";
 
 const DEPLOY_STEPS = "Deploy the new release tag, then restart the dashboard server.";
 const CHECK_EVERY_MS = 30 * 60 * 1000;
@@ -32,7 +33,7 @@ async function refreshUpdates() {
   }
 }
 
-/** Asks the server for new releases while the owner is signed in (actions.checkForUpdates skips members). Renders nothing. */
+/** Asks the server for new releases while the Owner or an Admin is signed in (remote-backend skips Users). Renders nothing. */
 export function UpdateWatcher() {
   const checkUpdates = useStore((s) => s.personal.check_updates);
   useEffect(() => {
@@ -112,6 +113,12 @@ export function ReleaseLog({ releases }: { releases: Release[] }) {
  * information with the steps to update the deployment, never as an install action.
  */
 export function UpdateButton({ tooltipSide }: { tooltipSide?: "top" | "right" } = {}) {
+  // Update checks are for the Owner and Admins: the server refuses anyone else.
+  const admin = useStore((s) => isAdmin(s.me));
+  return admin ? <ReleaseButton tooltipSide={tooltipSide} /> : null;
+}
+
+function ReleaseButton({ tooltipSide }: { tooltipSide?: "top" | "right" }) {
   const check = useStore((s) => s.releases);
   const [open, setOpen] = useState(false);
   const [checking, setChecking] = useState(false);
@@ -199,6 +206,11 @@ export function UpdateButton({ tooltipSide }: { tooltipSide?: "top" | "right" } 
  * has a newer one.
  */
 export function UpdateChannelSection({ locked = false }: { locked?: boolean }) {
+  const admin = useStore((s) => isAdmin(s.me));
+  return admin ? <ChannelSection locked={locked} /> : null;
+}
+
+function ChannelSection({ locked }: { locked: boolean }) {
   const check = useStore((s) => s.releases);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");

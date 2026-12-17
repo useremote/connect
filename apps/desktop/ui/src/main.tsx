@@ -74,7 +74,7 @@ type Status = {
   streaming: boolean;
   /** Who is streaming, and what they may do. */
   viewer?: string;
-  /** Whether Remote starts with Windows, and whether it then starts in the notification area. */
+  /** Whether Remote Host starts with Windows, and whether it then starts in the notification area. */
   startup: boolean;
   startupMinimized: boolean;
   /** The emergency lock, kept after a restart until unlocked here. */
@@ -218,7 +218,7 @@ function TitleBar({ paired, keepInTray, buildChannel }: { paired: boolean; keepI
     <header data-tauri-drag-region className="flex h-[58px] shrink-0 items-center gap-2.5 border-b border-kumo-line pr-3 pl-6">
       <BrandMark />
       <span data-tauri-drag-region className="text-base font-semibold text-kumo-default">
-        {buildChannel === "dev" ? "Remote (Dev)" : "Remote"}{isSettings && " settings"}
+        {buildChannel === "dev" ? "Remote Host (Dev)" : "Remote Host"}{isSettings && " settings"}
       </span>
       <div data-tauri-drag-region className="flex-1 self-stretch" />
       <Badge appearance="dot" variant="neutral">
@@ -412,7 +412,7 @@ function PairDialog({ open, status, onOpenChange, onStatus }: { open: boolean; s
         <div className="grid gap-1.5">
           <Dialog.Title className="text-lg font-semibold">Pair with {hostOf(origin)}?</Dialog.Title>
           <Dialog.Description className="text-sm text-kumo-subtle">
-            Pair only with a dashboard you trust. It can control this computer when Remote starts.
+            Pair only with a dashboard you trust. It can control this computer when Remote Host starts.
           </Dialog.Description>
         </div>
         <div className="selectable rounded-lg bg-kumo-recessed px-4 py-3 ring ring-kumo-line">
@@ -895,7 +895,7 @@ function useUpdates(running: boolean, engineVersion: string | undefined, onStatu
     try {
       onStatus(await atLeast(invoke<Status>("install_update", { version: target.version, downgrade: older, check: check?.check })));
     } catch (e) {
-      report("Couldn't update Remote", e);
+      report("Couldn't update Remote Host", e);
     } finally {
       setInstalling(false);
       setLogOpen(false);
@@ -914,7 +914,7 @@ function useUpdates(running: boolean, engineVersion: string | undefined, onStatu
   ) : releases.length ? (
     <span role="status" className="flex items-center gap-2 text-sm font-medium text-kumo-default">
       <ArrowCircleUpIcon aria-hidden className="text-kumo-brand" />
-      {`Remote ${releases[0]!.version} is available`}
+      {`Remote Host ${releases[0]!.version} is available`}
     </span>
   ) : check ? (
     <span role="status" className="flex items-center gap-2 text-sm font-medium text-kumo-default">
@@ -931,7 +931,7 @@ function useUpdates(running: boolean, engineVersion: string | undefined, onStatu
   const version = installed || check?.current;
   const section = (
     <Section title="Updates">
-      <Fact label="Remote">
+      <Fact label="Remote Host">
         <span className="inline-flex flex-wrap items-center gap-2">
           {version ?? <span className="text-kumo-subtle">Unknown</span>}
           <Badge variant={build === "dev" ? "info" : "secondary"}>{CHANNEL_INFO[build].label}</Badge>
@@ -961,7 +961,7 @@ function useUpdates(running: boolean, engineVersion: string | undefined, onStatu
         <Dialog size="lg" className="grid gap-6 p-8">
           <div className="grid gap-1.5">
             <Dialog.Title className="text-lg font-semibold">Update available</Dialog.Title>
-          {latest && <Dialog.Description className="text-sm text-kumo-subtle">Remote {latest.version} is available.</Dialog.Description>}
+          {latest && <Dialog.Description className="text-sm text-kumo-subtle">Remote Host {latest.version} is available.</Dialog.Description>}
           </div>
           <ReleaseLog releases={shown} />
           <div className="flex flex-wrap items-center gap-2">
@@ -992,7 +992,7 @@ function useUpdates(running: boolean, engineVersion: string | undefined, onStatu
           <div className="grid gap-1.5">
             <Dialog.Title className="text-lg font-semibold">{`Install ${downgrade?.version ?? "the older version"}?`}</Dialog.Title>
             <Dialog.Description className="text-sm text-kumo-subtle">
-              Remote will install an older version and keep your settings. {running && "The host will restart."}
+              Remote Host will install an older version and keep your settings. {running && "The host will restart."}
             </Dialog.Description>
           </div>
           <div className="flex justify-end gap-2">
@@ -1039,7 +1039,7 @@ const terminalHint = "The dashboard owner can run commands as your Windows accou
 
 function TerminalSection({ status, allowed, busy, onAllow }: { status: Status | null; allowed: boolean; busy: boolean; onAllow: (on: boolean) => void }) {
   const config = status?.terminal;
-  const hint = config && (config.elevated ? "Run Remote without administrator rights to use the terminal."
+  const hint = config && (config.elevated ? "Run Remote Host without administrator rights to use the terminal."
     : !config.supported ? "Unavailable on this computer." : terminalHint);
   return (
     <Section title="Remote terminal">
@@ -1128,7 +1128,7 @@ function UnlockDialog({ open, onOpenChange, busy, onConfirm }: { open: boolean; 
         <div className="grid gap-1.5">
           <Dialog.Title className="text-lg font-semibold">Unlock remote access?</Dialog.Title>
           <Dialog.Description className="text-sm text-kumo-subtle">
-            Remote reconnects to the dashboard. Viewers can connect again once you select Start.
+            Remote Host reconnects to the dashboard. Viewers can connect again once you select Start.
           </Dialog.Description>
         </div>
         <div className="flex justify-end gap-2">
@@ -1233,7 +1233,7 @@ function VirtualDisplayPermission({ disabled }: { disabled: boolean }) {
   );
 }
 
-const setupSteps = ["Set up Remote", "Choose permissions", "Virtual display driver", "Pair with a dashboard", "Setup complete"];
+const setupSteps = ["Set up Remote Host", "Choose permissions", "Virtual display driver", "Pair with a dashboard", "Setup complete"];
 const setupPermissions = [
   ["terminal", "Remote terminal"],
   ["clipboard", "Clipboard sharing"],
@@ -1506,7 +1506,7 @@ function App() {
     setBusy("lock");
     try {
       setStatus(await invoke<Status>("lock"));
-      tell("Emergency lock is on", "Remote disconnected and won't connect again until you unlock it here.");
+      tell("Emergency lock is on", "Remote Host disconnected and won't connect again until you unlock it here.");
     } catch (e) {
       // The lock is on for this run even when it couldn't be saved. The status says so.
       fail("The lock is on, but wasn't saved", e);
@@ -1740,7 +1740,7 @@ function App() {
           )}
           <SettingRow
             id="auto-engine"
-            label="Start hosting when Remote opens"
+            label="Start hosting when Remote Host opens"
             checked={settings?.autoEngine ?? false}
             disabled={settingsBusy}
             onChange={autoEngine => editLocal({ autoEngine })}
@@ -1824,7 +1824,7 @@ function App() {
         <TerminalSection status={status} allowed={terminal} busy={settingsBusy}
           onAllow={terminal => setDraft(d => ({ ...d, terminal }))} />
         <Section title="Remote power">
-          {status?.powerSettings?.editable === false && <Row><span className="text-sm">Remote couldn't locate its settings.</span></Row>}
+          {status?.powerSettings?.editable === false && <Row><span className="text-sm">Remote Host couldn't locate its settings.</span></Row>}
           {powerActions.map(([action, label]) => {
             const config = status?.powerSettings;
             const allowed = config?.allowed.includes(action) ?? false;

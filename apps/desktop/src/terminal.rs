@@ -147,7 +147,7 @@ fn ceiling() -> MutexGuard<'static, std::collections::HashMap<PathBuf, bool>> {
 pub fn save_permission(dir: Option<&Path>, enabled: bool) -> Result<(), String> {
     static SAVE: Mutex<()> = Mutex::new(());
     let _save = SAVE.lock().unwrap_or_else(|e| e.into_inner());
-    let dir = dir.ok_or("Remote cannot locate the terminal setting.")?;
+    let dir = dir.ok_or("Remote Host cannot locate the terminal setting.")?;
     if enabled && !spawner().supported() {
         return Err("This computer can't run the terminal.".into());
     }
@@ -343,7 +343,7 @@ fn here_allows(here: &Here) -> Result<(), &'static str> {
         return Err("This computer can't run the terminal.");
     }
     if here.elevated {
-        return Err("Remote is running as administrator. Restart it without administrator rights to use the terminal.");
+        return Err("Remote Host is running as administrator. Restart it without administrator rights to use the terminal.");
     }
     if here.busy {
         return Err("A terminal is already open on this computer.");

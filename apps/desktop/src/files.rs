@@ -64,7 +64,9 @@ pub(crate) fn as_account<T>(admin: bool, work: impl FnOnce() -> Result<T, Reason
     let _identity = if admin { None } else { Some(restricted::enter()?) };
     #[cfg(not(windows))]
     let _ = admin;
-    work().map_err(|e| if !admin && matches!(e, "failed" | "denied") { "admin-required" } else { e })
+    // Windows refusing the filtered token may yield to an Admin. "denied" is this host's own rule (a link, a path
+    // outside the root) and refuses an Admin too.
+    work().map_err(|e| if !admin && e == "failed" { "admin-required" } else { e })
 }
 
 #[cfg(windows)]
@@ -1087,6 +1089,122 @@ mod tests {
             .args(["/deny", "*S-1-1-0:(RD)"]).creation_flags(0x0800_0000)
             .output().unwrap().status.success());
         assert_eq!(as_account(false, || read_regular(&protected).map(drop)), Err("admin-required"));
+    }
+
+    /// The User identity against folders Windows itself protects, read-only, and against disposable fixtures whose
+    /// ACLs deny this account or admit only Administrators. Run with --nocapture for the table.
+    #[cfg(windows)]
+    #[test]
+    fn the_user_identity_meets_real_windows_folder_acls() {
+        use std::os::windows::process::CommandExt;
+        let icacls = |path: &Path, args: &[&str]| std::process::Command::new("icacls.exe").arg(path).args(args)
+            .creation_flags(0x0800_0000).output().is_ok_and(|o| o.status.success());
+        let me = std::process::Command::new("whoami.exe").args(["/user", "/fo", "csv", "/nh"]).creation_flags(0x0800_0000)
+            .output().ok().and_then(|o| String::from_utf8(o.stdout).ok())
+            .and_then(|t| t.trim().rsplit(',').next().map(|s| s.trim_matches('"').to_owned())).unwrap();
+        assert!(me.starts_with("S-1-5-"), "{me}");
+        let temp = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(temp.path()).unwrap();
+        // Gives this account its access back, even when an assertion fails, so the fixtures can be removed.
+        struct Restore(PathBuf, String);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                for dir in ["denied", "admins"].map(|d| self.0.join(d)) {
+                    for args in [vec!["/remove:d".to_owned(), format!("*{}", self.1)], vec!["/grant".to_owned(), format!("*{}:(OI)(CI)F", self.1), "/T".to_owned()]] {
+                        let _ = std::process::Command::new("icacls.exe").arg(&dir).args(&args).creation_flags(0x0800_0000).output();
+                    }
+                }
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let restore = Restore(base.clone(), me.clone());
+        // Denies this account's own SID: the filtered and the elevated token alike.
+        let denied = base.join("denied");
+        fs::create_dir(&denied).unwrap();
+        fs::write(denied.join("inside.txt"), "x").unwrap();
+        assert!(icacls(&denied, &["/deny", &format!("*{me}:(OI)(CI)(RD,REA,RA,X)")]));
+        // Only SYSTEM and Administrators: the filtered token holds Administrators for deny only.
+        let admins = base.join("admins");
+        fs::create_dir(&admins).unwrap();
+        fs::write(admins.join("inside.txt"), "x").unwrap();
+        assert!(icacls(&admins, &["/inheritance:r", "/grant:r", "*S-1-5-32-544:(OI)(CI)F", "*S-1-5-18:(OI)(CI)F"]));
+        let windows = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or("C:\\Windows".into()));
+        let drive = windows.ancestors().last().unwrap().to_path_buf();
+        let config = windows.join("System32").join("config");
+        let others: Vec<PathBuf> = fs::read_dir(drive.join("Users")).map(|d| d.flatten().map(|e| e.path())
+            .filter(|p| p.join("NTUSER.DAT").exists() && !std::env::var_os("USERPROFILE").is_some_and(|me| Path::new(&me) == p)
+                && !p.file_name().is_some_and(|n| ["Default", "Default User", "Public", "All Users"].iter().any(|d| n.eq_ignore_ascii_case(d))))
+            .collect()).unwrap_or_default();
+        // (path, the User identity must be refused)
+        let mut probes: Vec<(PathBuf, bool)> = vec![
+            (config.clone(), true),
+            (config.join("SAM"), true),
+            (drive.join("Program Files").join("WindowsApps"), true),
+            (drive.join("System Volume Information"), true),
+            (drive.join("ProgramData").join("Microsoft").join("Crypto").join("RSA").join("MachineKeys"), false),
+            (drive.join("Users").join("Default").join("NTUSER.DAT"), false),
+            (denied.clone(), true),
+            (denied.join("inside.txt"), true),
+            (admins.clone(), true),
+            (admins.join("inside.txt"), true),
+        ];
+        probes.extend(others.iter().map(|p| (p.join("NTUSER.DAT"), true)));
+        let probe = |path: &Path, admin: bool| -> String {
+            let result = as_account(admin, || {
+                let meta = fs::symlink_metadata(path).map_err(|_| "failed")?;
+                if meta.is_dir() {
+                    let _held = pin_dirs(path, false)?;
+                    list(path).map(|(entries, _)| format!("listed {}", entries.len()))
+                } else {
+                    let _held = pin_dirs(path.parent().ok_or("invalid")?, false)?;
+                    read_regular(path).and_then(|mut f| f.read(&mut [0u8; 1]).map_err(|_| "failed")).map(|_| "read".to_owned())
+                }
+            });
+            result.unwrap_or_else(|reason| reason.to_owned())
+        };
+        let mut wrong = Vec::new();
+        println!("| path | User identity | Admin identity (this process) |\n|---|---|---|");
+        for (path, refused) in &probes {
+            if !path.parent().is_some_and(Path::exists) {
+                println!("| {} | absent | absent |", path.display());
+                continue;
+            }
+            let (user, admin) = (probe(path, false), probe(path, true));
+            println!("| {} | {user} | {admin} |", path.display());
+            if *refused && user != "admin-required" { wrong.push(format!("{}: {user}", path.display())); }
+        }
+        // Junctions inside a root to each protected folder are refused before Windows is asked.
+        let root = base.join("root");
+        fs::create_dir(&root).unwrap();
+        for (name, target) in [("config", &config), ("denied", &denied), ("admins", &admins)] {
+            let link = root.join(name);
+            assert!(std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(target)
+                .creation_flags(0x0800_0000).output().is_ok_and(|o| o.status.success()));
+            let segments = [name.to_owned()];
+            for admin in [false, true] {
+                assert_eq!(as_account(admin, || folder(&root, &segments)), Err("not-found"), "{name}");
+                assert_eq!(as_account(admin, || pin_folder(&root, &segments).map(drop)), Err("denied"), "{name}");
+                assert_eq!(as_account(admin, || entry(&root, &[], name).map(drop)), Err("not-found"), "{name}");
+                assert_eq!(as_account(admin, || entry(&root, &segments, "SAM").map(drop)), Err("not-found"), "{name}");
+            }
+            println!("| junction {} -> {} | refused | refused |", link.display(), target.display());
+        }
+        assert_eq!(list(&root).unwrap().0.len(), 0, "junctions are not listed");
+        // The host's own refusal is the same for both identities: an Admin would not get further.
+        assert_eq!(as_account(false, || Err::<(), _>("denied")), Err("denied"));
+        assert_eq!(as_account(false, || Err::<(), _>("failed")), Err("admin-required"));
+        assert_eq!(as_account(true, || Err::<(), _>("failed")), Err("failed"));
+        // The account's own folders still open for both identities.
+        for admin in [false, true] {
+            let roots = as_account(admin, || Ok(user_roots())).unwrap();
+            assert!(!roots.is_empty(), "the user's own folders are offered");
+            for r in &roots {
+                assert!(as_account(admin, || pin_dirs(&r.path, false).and_then(|_| list(&r.path)).map(drop)).is_ok(), "{}", r.path.display());
+            }
+        }
+        drop(restore);
+        assert!(!base.exists(), "the fixtures are removed");
+        assert!(wrong.is_empty(), "the User identity reached protected paths: {wrong:?}");
     }
 
     #[test]

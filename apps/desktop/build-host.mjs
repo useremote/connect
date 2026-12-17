@@ -40,7 +40,7 @@ try {
 // Read by cargo at build time (src/channel.rs). Anything but stable or dev is a development build.
 process.env.REMOTE_BUILD_CHANNEL = channel === "development" ? "" : channel;
 // The version the app reports and the installer is named by. Tauri merges this over tauri.conf.json.
-const productName = channel === "dev" ? "Remote (Dev)" : "Remote";
+const productName = channel === "dev" ? "Remote Host (Dev)" : "Remote Host";
 const stamp = { version, productName };
 process.env.TAURI_CONFIG = JSON.stringify(stamp);
 console.log(`Building ${productName} ${version} (${channel}).`);

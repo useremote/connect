@@ -48,6 +48,9 @@ body {
 aside[data-state="collapsed"] [data-sidebar="footer"] {
   padding: 8px 10px !important;
 }
+aside[data-state="collapsed"] [data-sidebar="menu-button"] {
+  aspect-ratio: 1;
+}
 /* Kumo nudges the icons 3px left while collapsed. They sit centred in the 40px button instead. */
 [data-sidebar="menu-button"] > div {
   translate: none !important;

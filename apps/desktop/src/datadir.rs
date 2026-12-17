@@ -40,18 +40,18 @@ impl DataError {
     pub fn message(&self, dir: &Path) -> String {
         match self {
             Self::Newer { stored } => format!(
-                "Remote's settings were saved by a newer version of Remote (data version {stored}; this version reads up to \
+                "Remote Host's settings were saved by a newer version of Remote Host (data version {stored}; this version reads up to \
                  {DATA_SCHEMA}). To keep them safe, this version won't start.\n\nInstall the newer version again, or restore \
                  the backup in {} that was made before the upgrade.",
                 dir.join("backups").display()
             ),
             Self::Unreadable(why) => format!(
-                "Remote can't read {} ({why}), so it won't start, to keep your settings safe.\n\nRestore the settings folder \
-                 from a backup in {}, or install the newest version of Remote.",
+                "Remote Host can't read {} ({why}), so it won't start, to keep your settings safe.\n\nRestore the settings folder \
+                 from a backup in {}, or install the newest version of Remote Host.",
                 dir.join(MARKER).display(),
                 dir.join("backups").display()
             ),
-            Self::Io(why) => format!("Remote couldn't back up its settings before updating them ({why}), so it won't start. Check that {} is writable.", dir.display()),
+            Self::Io(why) => format!("Remote Host couldn't back up its settings before updating them ({why}), so it won't start. Check that {} is writable.", dir.display()),
         }
     }
 }
@@ -206,7 +206,7 @@ pub fn refuse(dir: &Path, error: &DataError) -> ! {
     {
         use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
         let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
-        let (text, title) = (wide(&text), wide("Remote can't start"));
+        let (text, title) = (wide(&text), wide(&format!("{} can't start", crate::channel::display_name())));
         // SAFETY: NUL-terminated strings that outlive the call, and no owner window.
         unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR) };
     }

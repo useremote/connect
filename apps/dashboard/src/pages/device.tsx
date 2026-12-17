@@ -335,12 +335,13 @@ export function DeviceSettingsPage({ id }: { id: string }) {
   );
 
   return (
-    <AppShell crumbs={[{ label: "Devices", href: "/devices" }, { label: device.name }]}>
+    <AppShell crumbs={[{ label: "Devices", href: "/devices" }, { label: device.name, href: `/devices/${device.id}` }, { label: "Settings" }]}>
       <DeviceHeader device={device} tab="settings" />
       <div className="grid w-full max-w-[800px] grid-cols-[minmax(0,1fr)] gap-10">
         <SearchInput label="Search device settings" value={query} onChange={setQuery} className="w-full max-w-80" />
         {!deviceGroup && !viewerGroup && <NoMatches query={query} />}
-        {owner ? [deviceGroup, viewerGroup] : [viewerGroup, deviceGroup]}
+        {viewerGroup}
+        {deviceGroup}
         <SaveBar dirty={viewerChanged || deviceChanged || policyChanged} saving={saving}
           problem={deviceChanged && !trimmedName ? "Enter a device name." : undefined} onSave={() => void save()}
           onDiscard={() => { setViewer(savedViewer); setDraft(saved); setName(device.name); setPolicy(savedPolicy); }} />

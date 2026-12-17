@@ -58,17 +58,17 @@ The version comes from `apps/desktop/tauri.conf.json`. The settings are in `bund
 | Installed program | `Remote.exe` (`mainBinaryName`), with `remote-engine.exe`, `ENGINE_COMMIT.txt` and `uninstall.exe` beside it |
 | Install scope | Current user, no administrator prompt |
 | Default folder | `%LOCALAPPDATA%\Remote`, or the folder of a previous installer-made install, which the installer remembers in `HKCU\Software\Remote\Remote` |
-| Shortcuts | Start Menu `Remote.lnk` always. A Desktop `Remote.lnk` for silent and passive installs, and on the finish page of an interactive one. `/NS` creates none |
+| Shortcuts | Start menu shortcut named Remote Host (Stable) or Remote Host (Dev). Silent and passive installs also create a desktop shortcut. Interactive installs offer one on the finish page. Upgrades rename existing shortcuts that target this installation. `/NS` skips shortcut creation |
 | Silent install | `Remote_<version>_x64-setup.exe /S`. Add `/D=<folder>` last on the command line, with no quotes, to choose the folder |
 | Uninstall | Add or remove programs, or `<folder>\uninstall.exe /S` |
 | Uninstall registry entry | `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Remote` |
 | User settings | `%APPDATA%\dev.remote.host` and the pairing credential in Credential Manager. Uninstalling keeps them unless "Delete the application data" is ticked (or `/DELETEAPPDATA` is passed), which removes both. Updates never remove them |
 
-Installing a newer version over an existing one replaces the program files, the engine and `ENGINE_COMMIT.txt`, and keeps the folder, the settings and the shortcut. A copy made by hand, for example `%LOCALAPPDATA%\Programs\Remote\Remote.exe`, is not tracked by the installer. To replace it, install with `/D=%LOCALAPPDATA%\Programs\Remote`. The installer is unsigned, so Windows SmartScreen may warn on first run.
+Installing a newer version over an existing one replaces the program files, the engine and `ENGINE_COMMIT.txt`, and keeps the install folder, settings and pairing. An existing install at `%LOCALAPPDATA%\Programs\Remote\Remote.exe` upgrades at that path. Add or Remove Programs shows the new name under the same registry key. A copy made by hand, for example `%LOCALAPPDATA%\Programs\Remote\Remote.exe`, is not tracked by the installer. To replace it, install with `/D=%LOCALAPPDATA%\Programs\Remote`. The installer is unsigned, so Windows SmartScreen may warn on first run.
 
 ### Release channels
 
-There is one app and one dashboard. Both are always "Remote": the app keeps the identifier `dev.remote.host`, one settings folder in `%APPDATA%`, one Credential Manager entry, one startup entry and one running copy (a second launch shows and focuses the first). Switching channels keeps accounts, pairing, the device credential, settings, permissions and history. Nothing is paired again.
+Stable builds display **Remote Host** and Dev builds display **Remote Host (Dev)**. Both channels share the identifier `dev.remote.host`, one settings folder in `%APPDATA%`, one Credential Manager entry, one startup entry and one running copy (a second launch shows and focuses the first). Switching channels keeps accounts, pairing, the device credential, settings, permissions and history. Nothing is paired again.
 
 | Channel | Branch | Releases | Takes |
 | --- | --- | --- | --- |
@@ -91,7 +91,7 @@ The app writes `data-version.json` (data schema N, `apps/desktop/src/datadir.rs`
 
 The dashboard also takes `dashboard.lock` in its data folder, so two dashboard servers never use the same `auth.json`. The lock is created atomically and records the process id, the computer and a random value; the running server touches it every 10 seconds. A lock whose process has ended, or that hasn't been touched for 60 seconds (so a process id reused after a crash doesn't keep it), is taken over, by one starting server at a time (`dashboard.lock.takeover` serializes it), so two servers starting together can't both run. A lock written on another computer (a shared folder) is never taken over: the error names that computer, and once no dashboard runs there, delete `dashboard.lock` by hand. A `dashboard.lock.takeover` older than a minute was left by a server that stopped while taking over; delete it when no dashboard is starting. The reset command takes the same lock when no dashboard runs, and otherwise writes beside the running one through the per-write lock.
 
-To roll back, install the previous version. If it refuses to start because the data is newer, either install the newer version again, or stop Remote and restore the backup made before the upgrade (copy the files from the backup folder over the settings folder, or the backup over `auth.json`), then start the older version. Changes made since that backup are lost.
+To roll back, install the previous version. If it refuses to start because the data is newer, either install the newer version again, or stop Remote Host and restore the backup made before the upgrade (copy the files from the backup folder over the settings folder, or the backup over `auth.json`), then start the older version. Changes made since that backup are lost.
 
 ## Tests
 

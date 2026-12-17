@@ -8,7 +8,7 @@ import { SelectWithCustom } from "@remote/ui/select-with-custom";
 import type { Screen, ViewDisplay } from "@remote/shared/displays";
 import { selectDisplay, editDisplays } from "../lib/stream";
 import { groupDisplays, toViewDisplays } from "../lib/monitor-displays";
-import { orientationOf, orientations, sizeFor, sizeReason, sizedScreen, turnedScreen, type Orientation } from "../lib/display-modes";
+import { HZ_MAX, HZ_MIN, orientationOf, orientations, refreshReason, sizeFor, sizeReason, sizedScreen, turnedScreen, type Orientation } from "../lib/display-modes";
 import { isOwnerAccount } from "../lib/owner";
 import { commonSizes } from "../lib/settings";
 import { toasts, useStore } from "../lib/store";
@@ -33,7 +33,8 @@ function EditDisplayForm({ screen, label, onCancel, onAdvanced, onApply }: {
   const nowOrientation = orientationOf(screen);
   const [size, setSize] = useState(nowName);
   const [draft, setDraft] = useState(`${now.width} x ${now.height}`);
-  const [hz, setHz] = useState(String(screen.hz));
+  const [rate, setRate] = useState(String(screen.hz));
+  const [hzDraft, setHzDraft] = useState(String(screen.hz));
   const [orientation, setOrientation] = useState<Orientation>(nowOrientation);
   const custom = size === CUSTOM;
   const picked = custom ? parseCustom(draft) : (() => {
@@ -41,13 +42,17 @@ function EditDisplayForm({ screen, label, onCancel, onAdvanced, onApply }: {
     return { width: w, height: h };
   })();
   const problem = custom ? (picked ? sizeReason(picked.width, picked.height, true) || undefined : "Enter a size such as 2560 x 1440.") : undefined;
+  // A rate typed in is a whole number of hertz in the host's bounds. The display's own rate stays on offer as it is.
+  const customHz = rate === CUSTOM;
+  const hz = customHz ? hzDraft.trim() : rate;
+  const hzProblem = customHz ? (/^\d{1,4}$/.test(hz) ? refreshReason(Number(hz)) || undefined : `Enter a whole number from ${HZ_MIN} to ${HZ_MAX}.`) : undefined;
   const sizes = Object.fromEntries(commonSizes.map(([v, text]) => [String(v), text]));
   if (!sizes[nowName]) sizes[nowName] = `${now.width} × ${now.height}`;
   const rates = Object.fromEntries([...new Set([...REFRESH_RATES, screen.hz])].sort((a, b) => a - b).map(n => [String(n), `${n} Hz`]));
-  const changed = hz !== String(screen.hz) || orientation !== nowOrientation ||
+  const changed = (Number(hz) !== screen.hz && !hzProblem) || orientation !== nowOrientation ||
     (picked && (picked.width !== now.width || picked.height !== now.height) && !problem);
   const apply = () => {
-    if (!picked || problem) return;
+    if (!picked || problem || hzProblem) return;
     let next = sizedScreen(screen, picked.width, picked.height);
     if (orientation !== nowOrientation) next = turnedScreen(next, orientation);
     onApply({ ...next, hz: Number(hz) });
@@ -71,8 +76,10 @@ function EditDisplayForm({ screen, label, onCancel, onAdvanced, onApply }: {
         </div>
         <div role="group" aria-label="Refresh rate" className="grid gap-1.5">
           <span aria-hidden className="text-sm text-kumo-default">Refresh rate</span>
-          <Select aria-label="Refresh rate" className="w-full" container={portal} items={rates} value={hz}
-            onValueChange={v => { if (typeof v === "string") setHz(v); }} />
+          <SelectWithCustom label="Refresh rate" className="w-full" container={portal} value={rate} items={rates}
+            onValueChange={setRate}
+            custom={{ type: "number", label: "Refresh rate, custom", value: hzDraft, min: HZ_MIN, max: HZ_MAX, unit: "Hz",
+              placeholder: "100", onChange: setHzDraft }} />
         </div>
         <div role="group" aria-label="Orientation" className="grid gap-1.5">
           <span aria-hidden className="text-sm text-kumo-default">Orientation</span>
@@ -85,7 +92,7 @@ function EditDisplayForm({ screen, label, onCancel, onAdvanced, onApply }: {
         <Button onClick={onAdvanced}>Advanced</Button>
         <span className="flex-1" />
         <Button onClick={onCancel}>Cancel</Button>
-        <Button variant="primary" disabled={!changed || !!problem} onClick={apply}>Apply</Button>
+        <Button variant="primary" disabled={!changed || !!problem || !!hzProblem} onClick={apply}>Apply</Button>
       </div>
     </div>
   );

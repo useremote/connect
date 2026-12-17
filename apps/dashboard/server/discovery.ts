@@ -1,4 +1,4 @@
-// LAN discovery, off unless REMOTE_DISCOVERY=1. The Remote app on a computer without a dashboard address broadcasts a
+// LAN discovery, off unless REMOTE_DISCOVERY=1. Remote Host on a computer without a dashboard address broadcasts a
 // probe on UDP DISCOVERY_PORT, and this answers with the dashboard's origin, so the owner can pick it instead of typing
 // it. It advertises the dashboard to everyone on the local network, which is why it is opt-in.
 //
@@ -48,6 +48,6 @@ export function startDiscovery(origin: string, port = DISCOVERY_PORT): Socket {
     }
   });
   socket.on("error", error => console.error("LAN discovery stopped: " + error.message));
-  socket.bind(port, () => console.log(`LAN discovery is on: answering Remote apps on UDP port ${port} with ${origin}.`));
+  socket.bind(port, () => console.log(`LAN discovery is on: answering Remote Host on UDP port ${port} with ${origin}.`));
   return socket;
 }

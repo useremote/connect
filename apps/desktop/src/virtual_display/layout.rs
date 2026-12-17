@@ -5,11 +5,15 @@ pub const MAX: usize = 64;
 /// The driver's bounds for a new virtual display mode, the dashboard's too (display-modes.ts MODE_MIN, MODE_MAX).
 pub const MODE_MIN: u32 = 480;
 pub const MODE_MAX: u32 = 4096;
+/// A new refresh rate for a virtual display, up to the stream's own top frame rate (display-modes.ts HZ_MIN, HZ_MAX).
+pub const HZ_MIN: u32 = 24;
+pub const HZ_MAX: u32 = 240;
 
-/// A virtual display keeps its size (or the same size turned), or takes a new one inside the driver's bounds.
+/// A virtual display keeps its size (or the same size turned), or takes a new one inside the driver's bounds. A new
+/// size is even on both sides: the encoder's 4:2:0 frames have no odd edge.
 fn virtual_size(row: &Screen, old: &Screen) -> bool {
     let kept = (row.width, row.height) == (old.width, old.height) || (row.width, row.height) == (old.height, old.width);
-    kept || [row.width, row.height].iter().all(|n| (MODE_MIN..=MODE_MAX).contains(n))
+    kept || [row.width, row.height].iter().all(|n| (MODE_MIN..=MODE_MAX).contains(n) && n % 2 == 0)
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -74,7 +78,10 @@ impl Change {
                         .ok_or("The display list changed. Open Advanced again.")?;
                     if !row.virtualized && old.rotation != row.rotation { return Err("Only virtual displays can rotate.".into()); }
                     if row.virtualized && !virtual_size(row, old) {
-                        return Err(format!("A virtual display is {MODE_MIN} to {MODE_MAX} pixels on a side."));
+                        return Err(format!("A virtual display is {MODE_MIN} to {MODE_MAX} pixels on a side, in even numbers."));
+                    }
+                    if row.virtualized && row.hz != old.hz && !(HZ_MIN..=HZ_MAX).contains(&row.hz) {
+                        return Err(format!("A virtual display refreshes {HZ_MIN} to {HZ_MAX} times a second."));
                     }
                 }
                 Ok(())
@@ -115,5 +122,17 @@ mod tests {
         assert!(sized(4097, 2160).is_err());
         assert!(sized(4096, 480).is_ok());
         assert!(sized(1080, 1920).is_ok());
+        assert!(sized(1601, 900).is_err(), "a new size is even");
+        assert!(sized(1600, 901).is_err());
+        assert!(sized(1366, 768).is_ok());
+        let odd = Screen { width: 1601, ..virt.clone() };
+        assert!(Change::Arrange(vec![odd.clone()]).validate(&[odd.clone()]).is_ok(), "an odd size set elsewhere stays");
+        let rate = |hz| Change::Arrange(vec![Screen { hz, ..virt.clone() }]).validate(&active);
+        assert!(rate(24).is_ok() && rate(240).is_ok() && rate(165).is_ok() && rate(60).is_ok());
+        assert!(rate(23).is_err() && rate(241).is_err() && rate(1000).is_err());
+        let slow = Screen { hz: 10, ..virt.clone() };
+        assert!(Change::Arrange(vec![Screen { width: 2560, height: 1440, ..slow.clone() }]).validate(&[slow]).is_ok(),
+            "a rate set elsewhere stays while the size changes");
     }
+
 }

@@ -1,6 +1,6 @@
 // The device's Files tab: a file manager for the computer's own folders, without a stream (lib/files.ts,
 // server/files.ts, apps/desktop/src/files.rs). Leaving the page closes it.
-import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type FormEvent, type KeyboardEvent, type MouseEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type FormEvent, type KeyboardEvent, type MouseEvent, type RefObject } from "react";
 import { Banner } from "@cloudflare/kumo/components/banner";
 import { Button } from "@cloudflare/kumo/components/button";
 import { Dialog } from "@cloudflare/kumo/components/dialog";
@@ -13,7 +13,7 @@ import { Text } from "@cloudflare/kumo/components/text";
 import { Tooltip } from "@cloudflare/kumo/components/tooltip";
 import {
   ArrowClockwiseIcon, ArrowDownIcon, ArrowLeftIcon, ArrowRightIcon, ArrowUpIcon, CaretDownIcon, CaretRightIcon, CaretUpIcon, CheckCircleIcon,
-  CopyIcon, DesktopIcon, DotsThreeIcon, DownloadSimpleIcon, FolderIcon, FolderPlusIcon, MagnifyingGlassIcon, PencilSimpleIcon, UploadSimpleIcon,
+  DesktopIcon, DotsThreeIcon, DownloadSimpleIcon, FolderIcon, FolderPlusIcon, MagnifyingGlassIcon, PencilSimpleIcon, UploadSimpleIcon,
   WarningCircleIcon, XIcon,
 } from "@phosphor-icons/react";
 import { reasonText } from "@remote/shared/files";
@@ -75,6 +75,9 @@ export function FileManager({ id, name }: { id: string; name: string }) {
   const [sort, setSort] = useState<Sort>({ key: "name", desc: false });
   const [filter, setFilter] = useState("");
   const [selected, setSelected] = useState("");
+  const [reveal, setReveal] = useState<{ name: string; n: number }>();
+  const filterBox = useRef<HTMLInputElement>(null);
+  const listBox = useRef<HTMLDivElement>(null);
   const connection = useRef<FileConnection | null>(null);
   const attempt = useRef(0);
   const queue = useRef<{ id: number; at: Where; file: File }[]>([]);
@@ -238,7 +241,10 @@ export function FileManager({ id, name }: { id: string; name: string }) {
           outcome = await (connection.current?.upload(item.at, item.file, choice) ?? Promise.resolve<Outcome>({ ok: false, reason: "unavailable" }));
         }
         settle(item.id, outcome);
-        if (same(where.current, item.at)) void load(item.at);
+        if (same(where.current, item.at)) {
+          await load(item.at);
+          if (outcome.ok && same(where.current, item.at)) shownAs(outcome.name);
+        }
       }
     } finally {
       uploading.current = false;
@@ -279,6 +285,11 @@ export function FileManager({ id, name }: { id: string; name: string }) {
     dropJob(job.id);
   };
 
+  /** Selects a new or changed item and scrolls it into view once the folder lists it. */
+  const shownAs = (itemName: string) => {
+    setSelected(itemName);
+    setReveal(r => ({ name: itemName, n: (r?.n ?? 0) + 1 }));
+  };
   const openMenu = (entry: Entry, anchor: Menu["anchor"], from?: HTMLElement) => {
     setSelected(entry.name);
     setMenu({ entry, anchor, from });
@@ -288,15 +299,13 @@ export function FileManager({ id, name }: { id: string; name: string }) {
     const { clientX: x, clientY: y } = e;
     openMenu(entry, { getBoundingClientRect: () => new DOMRect(x, y, 0, 0) }, e.currentTarget.querySelector<HTMLElement>("button[aria-haspopup]") ?? undefined);
   };
-  const copyPath = async (entry: Entry) => {
-    try {
-      await navigator.clipboard.writeText([placeName, entry.name].join("\\"));
-      toasts.add({ title: "Path copied", timeout: 4000 });
-    } catch {
-      toasts.add({ title: "This browser didn't allow copying", timeout: 6000 });
-    }
-  };
 
+  const focusFirst = () => {
+    const row = listBox.current?.querySelector<HTMLElement>("tr[data-name]");
+    if (!row) return;
+    row.focus();
+    setSelected(row.dataset.name ?? "");
+  };
   const onDrop = (e: DragEvent) => {
     e.preventDefault();
     setDragging(false);
@@ -331,6 +340,7 @@ export function FileManager({ id, name }: { id: string; name: string }) {
   const active = jobs.filter(j => !finished(j));
   const folders = (entries ?? []).filter(e => e.dir).length;
   const fileCount = (entries ?? []).length - folders;
+  const picked = shown.find(e => e.name === selected);
   const maxMb = Math.round((info?.maxBytes || 256 * 1024 * 1024) / 1024 / 1024);
 
   return (
@@ -363,13 +373,15 @@ export function FileManager({ id, name }: { id: string; name: string }) {
         </div>
         <Path name={name} at={at} rootName={rootName} go={go} />
         {ready && at && (
-          <div className="flex flex-1 items-center gap-2 sm:flex-none">
-            {entries && entries.length > 0 && !problem && (
-              <div className="flex-1 sm:w-44 sm:flex-none">
-                <Input size="sm" aria-label="Filter this folder" placeholder="Filter" value={filter} onChange={e => setFilter(e.currentTarget.value)}
-                  onKeyDown={e => { if (e.key === "Escape") setFilter(""); }} />
-              </div>
-            )}
+          <div className="flex w-full items-center gap-2 sm:w-72 lg:w-80">
+            <div className="min-w-0 flex-1">
+              <Input ref={filterBox} className="w-full" aria-label="Filter this folder" placeholder="Filter this folder" value={filter} disabled={!entries?.length || !!problem}
+                onChange={e => setFilter(e.currentTarget.value)}
+                onKeyDown={e => {
+                  if (e.key === "Escape" && filter) { e.preventDefault(); setFilter(""); }
+                  else if (e.key === "ArrowDown") { e.preventDefault(); focusFirst(); }
+                }} />
+            </div>
             <Nav label="Refresh folder" icon={<ArrowClockwiseIcon />} onClick={() => void load(at)} />
           </div>
         )}
@@ -381,13 +393,13 @@ export function FileManager({ id, name }: { id: string; name: string }) {
           onClear={() => setJobs(list => list.filter(j => !finished(j)))} />
       )}
 
-      <div {...dragProps} aria-label={`Contents of ${placeName}`} className="relative">
+      <div {...dragProps} ref={listBox} aria-label={`Contents of ${placeName}`} className="relative">
         {phase !== "ready" ? (
           <Card><div className="grid place-items-center px-5 py-12"><Loader /></div></Card>
         ) : !at ? (
           <Places roots={roots} onOpen={root => go({ root: root.id, path: [] })} />
         ) : entries === null ? (
-          <Card><div className="grid place-items-center px-5 py-12"><Loader /></div></Card>
+          <ListSkeleton />
         ) : problem ? (
           <Card>
             <Empty size="sm" icon={<WarningCircleIcon size={32} className="text-kumo-danger" />} title="Can't open this folder" description={problem} className="py-12"
@@ -401,7 +413,8 @@ export function FileManager({ id, name }: { id: string; name: string }) {
         ) : entries.length === 0 ? (
           <Card>
             <Empty size="sm" icon={<FolderIcon size={32} className="text-kumo-inactive" />} title="This folder is empty"
-              description={can.write ? "Drop files here or use Upload." : undefined} className="py-12" />
+              description={can.write ? "Drop files anywhere in this list, or choose them from this device." : undefined} className="py-12"
+              contents={can.write ? <Button variant="primary" icon={<UploadSimpleIcon />} onClick={() => picker.current?.click()}>Upload files</Button> : undefined} />
           </Card>
         ) : shown.length === 0 ? (
           <Card>
@@ -412,7 +425,8 @@ export function FileManager({ id, name }: { id: string; name: string }) {
           <Card>
             <FolderTable entries={shown} sort={sort} onSort={sortBy} selected={selected} onSelect={setSelected} canRead={can.read} canWrite={can.write}
               busy={!!transfer} onOpen={openEntry} onMenu={openMenu} onContext={onContext} onDownload={entry => void download(entry)}
-              onRename={entry => setAsk({ kind: "rename", entry })} onUp={goUp} />
+              onRename={entry => setAsk({ kind: "rename", entry })} onUp={goUp} onBack={() => step(-1)} onForward={() => step(1)}
+              filterBox={filterBox} reveal={reveal} />
           </Card>
         )}
         {dragging && (
@@ -425,8 +439,11 @@ export function FileManager({ id, name }: { id: string; name: string }) {
       </div>
       {ready && at && entries && !problem && entries.length > 0 && (
         <div className="flex flex-wrap items-center justify-between gap-x-4 text-sm text-kumo-subtle">
-          <span>
-            {filter.trim() ? `${shown.length} of ${entries.length} items` : [folders && `${folders} ${folders === 1 ? "folder" : "folders"}`, fileCount && `${fileCount} ${fileCount === 1 ? "file" : "files"}`].filter(Boolean).join(", ")}
+          <span aria-live="polite">
+            {[
+              filter.trim() ? `${shown.length} of ${entries.length} items` : [folders && `${folders} ${folders === 1 ? "folder" : "folders"}`, fileCount && `${fileCount} ${fileCount === 1 ? "file" : "files"}`].filter(Boolean).join(", "),
+              picked && `${picked.name} selected${picked.dir ? "" : `, ${formatBytes(picked.size)}`}`,
+            ].filter(Boolean).join(", ")}
             {truncated && ` (first ${entries.length} shown)`}
           </span>
           {can.write && <span>Up to {maxMb} MB per file</span>}
@@ -440,10 +457,6 @@ export function FileManager({ id, name }: { id: string; name: string }) {
             <DropdownMenu.Item icon={<DownloadSimpleIcon />} disabled={!can.read || !!transfer} onClick={() => void download(menu.entry)}>Download</DropdownMenu.Item>
           )}
           {can.write && menu && <DropdownMenu.Item icon={<PencilSimpleIcon />} onClick={() => setAsk({ kind: "rename", entry: menu.entry })}>Rename</DropdownMenu.Item>}
-          {menu && <>
-            <DropdownMenu.Separator />
-            <DropdownMenu.Item icon={<CopyIcon />} onClick={() => void copyPath(menu.entry)}>Copy path</DropdownMenu.Item>
-          </>}
         </DropdownMenu.Content>
       </DropdownMenu>
 
@@ -452,7 +465,7 @@ export function FileManager({ id, name }: { id: string; name: string }) {
         if (!c || !at) return reasonText("unavailable");
         const failed = kind === "mkdir" ? await c.mkdir(at, value) : await c.rename(at, entry!.name, value);
         if (failed) return reasonText(failed);
-        setSelected(value);
+        shownAs(value);
         toasts.add({ title: kind === "mkdir" ? `Made ${value}` : `Renamed to ${value}`, timeout: 5000 });
         void load(at);
       }} />
@@ -548,7 +561,26 @@ function SortHead({ label, k, sort, onSort, className, end }: { label: string; k
   );
 }
 
-function FolderTable({ entries, sort, onSort, selected, onSelect, canRead, canWrite, busy, onOpen, onMenu, onContext, onDownload, onRename, onUp }: {
+/** What a list looks like while a folder is being read: rows in the shape of the real ones. */
+function ListSkeleton() {
+  const widths = ["w-48", "w-32", "w-56", "w-40", "w-44", "w-36"];
+  return (
+    <Card>
+      <div role="status" aria-label="Loading this folder" className="divide-y divide-kumo-line">
+        {widths.map((w, i) => (
+          <div key={i} className="flex items-center gap-2.5 px-4 py-3" aria-hidden>
+            <span className="size-5 shrink-0 rounded bg-kumo-tint motion-safe:animate-pulse" />
+            <span className={cx("h-3.5 rounded bg-kumo-tint motion-safe:animate-pulse", w)} />
+          </div>
+        ))}
+      </div>
+    </Card>
+  );
+}
+
+const coarse = () => typeof matchMedia === "function" && matchMedia("(pointer: coarse)").matches;
+
+function FolderTable({ entries, sort, onSort, selected, onSelect, canRead, canWrite, busy, onOpen, onMenu, onContext, onDownload, onRename, onUp, onBack, onForward, filterBox, reveal }: {
   entries: Entry[];
   sort: Sort;
   onSort: (key: SortKey) => void;
@@ -563,8 +595,24 @@ function FolderTable({ entries, sort, onSort, selected, onSelect, canRead, canWr
   onDownload: (entry: Entry) => void;
   onRename: (entry: Entry) => void;
   onUp: () => void;
+  onBack: () => void;
+  onForward: () => void;
+  filterBox: RefObject<HTMLInputElement | null>;
+  reveal?: { name: string; n: number };
 }) {
   const stop = selected && entries.some(e => e.name === selected) ? selected : entries[0]?.name;
+  const body = useRef<HTMLTableSectionElement>(null);
+  const typed = useRef({ text: "", at: 0 });
+  const revealed = useRef(0);
+  // A new, renamed or uploaded item scrolls into view once the folder lists it.
+  useEffect(() => {
+    if (!reveal || revealed.current === reveal.n) return;
+    const row = Array.from(body.current?.children ?? []).find(r => (r as HTMLElement).dataset.name === reveal.name);
+    if (!row) return;
+    revealed.current = reveal.n;
+    row.scrollIntoView({ block: "nearest" });
+  }, [reveal, entries]);
+  const open = (entry: Entry) => (entry.dir ? onOpen(entry) : canRead && !busy ? onDownload(entry) : undefined);
   const keys = (entry: Entry) => (e: KeyboardEvent<HTMLTableRowElement>) => {
     if (e.target !== e.currentTarget) return;
     const row = e.currentTarget;
@@ -574,16 +622,33 @@ function FolderTable({ entries, sort, onSort, selected, onSelect, canRead, canWr
       to.focus();
       onSelect(to.dataset.name ?? "");
     };
+    if (e.altKey) {
+      if (e.key === "ArrowLeft") { e.preventDefault(); return onBack(); }
+      if (e.key === "ArrowRight") { e.preventDefault(); return onForward(); }
+      if (e.key === "ArrowUp") { e.preventDefault(); return onUp(); }
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f" && filterBox.current) { e.preventDefault(); return filterBox.current.focus(); }
     switch (e.key) {
       case "ArrowDown": return move(row.nextElementSibling);
       case "ArrowUp": return move(row.previousElementSibling);
       case "Home": return move(row.parentElement?.firstElementChild ?? null);
       case "End": return move(row.parentElement?.lastElementChild ?? null);
-      case "Enter": e.preventDefault(); return entry.dir ? onOpen(entry) : canRead && !busy ? onDownload(entry) : undefined;
+      case "Enter": e.preventDefault(); return open(entry);
       case "F2": if (canWrite) { e.preventDefault(); onRename(entry); } return;
       case "Backspace": e.preventDefault(); return onUp();
       case "ContextMenu": e.preventDefault(); return onMenu(entry, row, row);
       case "F10": if (e.shiftKey) { e.preventDefault(); onMenu(entry, row, row); } return;
+    }
+    // Typing a few letters jumps to the item that starts with them, as in Explorer and Finder.
+    if (e.key.length === 1 && e.key !== " " && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      const now = Date.now();
+      const t = typed.current;
+      t.text = (now - t.at < 900 ? t.text : "") + e.key.toLowerCase();
+      t.at = now;
+      const rows = Array.from(row.parentElement?.children ?? []) as HTMLElement[];
+      const from = t.text.length === 1 ? rows.indexOf(row) + 1 : 0;
+      const hit = [...rows.slice(from), ...rows.slice(0, from)].find(r => r.dataset.name?.toLowerCase().startsWith(t.text));
+      if (hit) move(hit);
     }
   };
   return (
@@ -597,34 +662,29 @@ function FolderTable({ entries, sort, onSort, selected, onSelect, canRead, canWr
             <Table.Head className="w-24"><span className="sr-only">Actions</span></Table.Head>
           </Table.Row>
         </Table.Header>
-        <Table.Body>
+        <Table.Body ref={body}>
           {entries.map(entry => {
             const Icon = entry.dir ? FolderIcon : fileTypeIcon(entry.name);
+            const picked = entry.name === selected;
             return (
-              <Table.Row key={entry.name} data-name={entry.name} variant={entry.name === selected ? "selected" : "default"}
-                tabIndex={entry.name === stop ? 0 : -1} className="outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-kumo-brand"
-                aria-selected={entry.name === selected}
-                onClick={() => onSelect(entry.name)} onKeyDown={keys(entry)} onContextMenu={onContext(entry)}
-                onDoubleClick={() => (entry.dir ? onOpen(entry) : canRead && !busy && onDownload(entry))}>
-                <Table.Cell>
+              <Table.Row key={entry.name} data-name={entry.name} variant={picked ? "selected" : "default"}
+                tabIndex={entry.name === stop ? 0 : -1} className="group/row cursor-default select-none outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-kumo-brand"
+                aria-selected={picked}
+                onClick={() => { onSelect(entry.name); if (entry.dir && coarse()) onOpen(entry); }} onKeyDown={keys(entry)} onContextMenu={onContext(entry)}
+                onDoubleClick={() => open(entry)}>
+                <Table.Cell className="py-2!">
                   <div className="flex min-w-0 items-center gap-2.5">
                     <Icon size={20} weight={entry.dir ? "fill" : "regular"} className={cx("shrink-0", entry.dir ? "text-kumo-brand" : "text-kumo-subtle")} aria-hidden />
                     <div className="grid min-w-0">
-                      {entry.dir ? (
-                        <button type="button" className="min-w-0 truncate text-left text-base text-kumo-default hover:underline focus-visible:underline" onClick={() => onOpen(entry)}>
-                          {entry.name}
-                        </button>
-                      ) : (
-                        <span className="min-w-0 truncate text-base">{entry.name}</span>
-                      )}
+                      <span className="min-w-0 truncate text-base">{entry.name}</span>
                       {!entry.dir && <span className="text-sm text-kumo-subtle tabular-nums sm:hidden">{formatBytes(entry.size)}</span>}
                     </div>
                   </div>
                 </Table.Cell>
-                <Table.Cell className="hidden text-right text-base text-kumo-subtle tabular-nums sm:table-cell">{entry.dir ? "—" : formatBytes(entry.size)}</Table.Cell>
-                <Table.Cell className="hidden text-base text-kumo-subtle md:table-cell">{entry.modified ? <LocalTimestamp timestamp={new Date(entry.modified).toISOString()} /> : "—"}</Table.Cell>
-                <Table.Cell>
-                  <div className="flex justify-end gap-0.5">
+                <Table.Cell className="hidden py-2! text-right text-base text-kumo-subtle tabular-nums sm:table-cell">{entry.dir ? "—" : formatBytes(entry.size)}</Table.Cell>
+                <Table.Cell className="hidden py-2! text-base text-kumo-subtle md:table-cell">{entry.modified ? <LocalTimestamp timestamp={new Date(entry.modified).toISOString()} /> : "—"}</Table.Cell>
+                <Table.Cell className="py-1!">
+                  <div className={cx("flex justify-end gap-0.5", !picked && "pointer-fine:opacity-0 pointer-fine:group-hover/row:opacity-100 pointer-fine:group-focus-within/row:opacity-100")}>
                     {!entry.dir && canRead && (
                       <Tooltip content="Download" side="top" render={
                         <Button variant="ghost" size="sm" shape="square" aria-label={`Download ${entry.name}`} disabled={busy} icon={<DownloadSimpleIcon />} onClick={() => onDownload(entry)} />
@@ -669,8 +729,8 @@ function Transfers({ jobs, transfer, rate, left, activeCount, onCancel, onRemove
               !live ? (job.note ?? "Starting")
                 : live.phase === "waiting" ? (live.up ? "Waiting for the computer" : "Asking the computer")
                 : live.phase === "finishing" ? (live.up ? "Saving on the computer" : "Checking and saving")
-                : [`${formatBytes(live.bytes)} of ${formatBytes(total)}`, rate ? `${formatBytes(rate)}/s` : "", left ? timeLeft(left) : ""].filter(Boolean).join(" · "))
-            : job.state === "done" ? [job.up ? "Uploaded" : "Downloaded", job.note && job.note !== job.name ? `as ${job.note}` : "", total ? formatBytes(total) : ""].filter(Boolean).join(" · ")
+                : [`${formatBytes(live.bytes)} of ${formatBytes(total)}`, rate ? `${formatBytes(rate)}/s` : "", left ? timeLeft(left) : ""].filter(Boolean).join(", "))
+            : job.state === "done" ? [job.up ? "Uploaded" : "Downloaded", job.note && job.note !== job.name ? `as ${job.note}` : "", total ? formatBytes(total) : ""].filter(Boolean).join(", ")
             : job.note ?? "Stopped";
           return (
             <li key={job.id} className="grid gap-1.5 px-4 py-2.5">

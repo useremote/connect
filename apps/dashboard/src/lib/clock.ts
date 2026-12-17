@@ -49,5 +49,15 @@ export function useClock() {
     clock,
     dateTime: (value: string | number | Date | null | undefined) => formatDateTime(value, clock),
     time: (value: string | number | Date | null | undefined, seconds = false) => formatTime(value, clock, seconds),
+    expiry: (value: string, now: number) => {
+      const end = toDate(value);
+      if (!valid(end)) return "";
+      const today = toDate(now);
+      const tomorrow = new Date(today.getFullYear(), today.getMonth(), today.getDate() + 1);
+      const day = end.toDateString();
+      if (day === today.toDateString()) return `today at ${formatTime(end, clock)}`;
+      if (day === tomorrow.toDateString()) return `tomorrow at ${formatTime(end, clock)}`;
+      return `on ${formatDate(end)} at ${formatTime(end, clock)}`;
+    },
   };
 }

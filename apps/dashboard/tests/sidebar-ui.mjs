@@ -30,6 +30,19 @@ async function open(width, signUp = false) {
   return { context, page };
 }
 const sidebarWidth = page => page.locator("aside[data-sidebar=sidebar]").evaluate(el => Math.round(el.getBoundingClientRect().width));
+const screenshot = async (page, name) => {
+  if (process.env.REMOTE_EVIDENCE) await page.screenshot({ path: join(process.env.REMOTE_EVIDENCE, name + ".png"), animations: "disabled" });
+};
+async function assertSquare(controls) {
+  for (const control of await controls.all()) {
+    const { width, height, label } = await control.evaluate(el => {
+      const { width, height } = el.getBoundingClientRect();
+      return { width, height, label: el.getAttribute("aria-label") || el.textContent };
+    });
+    assert.ok(width > 0, `${label} is visible`);
+    assert.equal(width, height, `${label} is square (${width} × ${height})`);
+  }
+}
 
 try {
   const { context, page } = await open(1280, true);
@@ -39,6 +52,11 @@ try {
   assert.equal(await toggle.getAttribute("aria-label"), "Collapse sidebar");
   assert.ok(await sidebarWidth(page) > 200, "open by default");
   await page.getByRole("link", { name: "Sessions", exact: true }).waitFor();
+  const sidebar = page.locator("aside[data-sidebar=sidebar]");
+  const iconActions = sidebar.locator('[data-sidebar="footer"] button[aria-label]:not([aria-label="Account menu"])');
+  assert.equal(await iconActions.count(), 2);
+  await assertSquare(iconActions);
+  await screenshot(page, "sidebar-expanded");
 
   // Collapse: icons only, the choice is kept, the footer stacks.
   await toggle.click();
@@ -47,6 +65,10 @@ try {
   assert.equal(await toggle.getAttribute("aria-label"), "Expand sidebar");
   assert.equal(await page.evaluate(() => localStorage.getItem("remote.sidebar")), "collapsed");
   assert.equal(await page.getByText("Pinned", { exact: true }).count(), 0);
+  const collapsedControls = sidebar.locator('a, button');
+  assert.ok(await collapsedControls.count() >= 9);
+  await assertSquare(collapsedControls);
+  await screenshot(page, "sidebar-collapsed");
   const spot = async name => { const box = await page.getByRole("button", { name, exact: true }).boundingBox(); return { x: Math.round(box.x), y: box.y }; };
   const [account, settings, updates] = [await spot("Account menu"), await spot("Settings"), await spot("Check for updates")];
   assert.ok(account.y < settings.y && settings.y < updates.y, "account, settings and updates are stacked");

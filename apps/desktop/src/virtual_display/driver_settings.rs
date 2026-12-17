@@ -162,16 +162,17 @@ fn updated(xml: &str, count: usize, modes: &[super::Mode]) -> Result<String, Str
 
 pub(super) fn repair_missing() -> Result<File, String> {
     let dir = Path::new(r"C:\VirtualDisplayDriver");
-    let guard = trusted_folder(dir).map_err(|_| "Reinstall the virtual display driver in Remote settings.")?;
+    let guard = trusted_folder(dir).map_err(|_| "Reinstall the virtual display driver in Remote Host settings.")?;
     // Older installs left an empty, administrator-owned folder writable by interactive users.
-    ensure_settings(dir).map_err(|_| "Reinstall the virtual display driver in Remote settings.")?;
+    ensure_settings(dir).map_err(|_| "Reinstall the virtual display driver in Remote Host settings.")?;
     Ok(guard)
 }
 
+/// Saves the display count and modes for the driver's next start. The driver's RELOAD_DRIVER pipe command crashes
+/// its host process (MttVDD 24.12.24), so nothing here asks it to reload.
 #[cfg(not(test))]
-pub(super) fn configure(count: usize, modes: &[super::Mode]) -> Result<(), String> {
+pub(super) fn save(count: usize, modes: &[super::Mode]) -> Result<(), String> {
     use std::io::{Read, Seek};
-    use std::os::windows::fs::OpenOptionsExt;
     let dir = Path::new(r"C:\VirtualDisplayDriver");
     let _guard = repair_missing()?;
     let mut file = OpenOptions::new().read(true).write(true).share_mode(FILE_SHARE_READ)
@@ -184,23 +185,16 @@ pub(super) fn configure(count: usize, modes: &[super::Mode]) -> Result<(), Strin
     let mut xml = String::new();
     file.read_to_string(&mut xml).map_err(|e| e.to_string())?;
     let next = updated(&xml, count, modes)?;
-    let mut pipe = OpenOptions::new().write(true).open(r"\\.\pipe\MTTVirtualDisplayPipe")
-        .map_err(|_| "The virtual display driver cannot reload. Restart the host.")?;
+    if next == xml { return Ok(()); }
     let write = |file: &mut File, text: &str| -> io::Result<()> {
         file.rewind()?;
         file.write_all(text.as_bytes())?;
         file.set_len(text.len() as u64)?;
         file.sync_all()
     };
-    let command: Vec<u8> = "RELOAD_DRIVER\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
     if let Err(e) = write(&mut file, &next) {
         let _ = write(&mut file, &xml);
         return Err(format!("Cannot save virtual displays: {e}"));
-    }
-    // The driver opens the file immediately, possibly without write sharing.
-    drop(file);
-    if let Err(e) = pipe.write_all(&command) {
-        return Err(format!("Cannot reload virtual displays: {e}"));
     }
     Ok(())
 }

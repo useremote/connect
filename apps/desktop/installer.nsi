@@ -136,28 +136,32 @@ Var VersionCompareResult
 ; Functions built on top of the macros above
 !include "shortcuts.nsh"
 
-!if "${PRODUCTNAME}" == "Remote (Dev)"
-  !define REMOTE_PREVIOUS_SHORTCUT "Remote"
-!else
-  !define REMOTE_PREVIOUS_SHORTCUT "Remote (Dev)"
-!endif
-
 ; The old uninstaller preserves shortcuts during an update. Rename shortcuts for this
 ; installation before Tauri decides whether it needs to create any new ones.
-!macro MigrateRemoteShortcut folder
-  !insertmacro IsShortcutTarget "${folder}\${REMOTE_PREVIOUS_SHORTCUT}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
+!macro MigrateRemoteShortcutName folder oldName
+  !insertmacro IsShortcutTarget "${folder}\${oldName}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
   Pop $ShortcutTargetMatches
   ${If} $ShortcutTargetMatches = 1
     ${If} ${FileExists} "${folder}\${PRODUCTNAME}.lnk"
       !insertmacro IsShortcutTarget "${folder}\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
       Pop $ShortcutTargetMatches
       ${If} $ShortcutTargetMatches = 1
-        Delete "${folder}\${REMOTE_PREVIOUS_SHORTCUT}.lnk"
+        Delete "${folder}\${oldName}.lnk"
       ${EndIf}
     ${Else}
-      Rename "${folder}\${REMOTE_PREVIOUS_SHORTCUT}.lnk" "${folder}\${PRODUCTNAME}.lnk"
+      Rename "${folder}\${oldName}.lnk" "${folder}\${PRODUCTNAME}.lnk"
     ${EndIf}
   ${EndIf}
+!macroend
+
+!macro MigrateRemoteShortcut folder
+  !if "${PRODUCTNAME}" == "Remote Host (Dev)"
+    !insertmacro MigrateRemoteShortcutName "${folder}" "Remote Host"
+  !else
+    !insertmacro MigrateRemoteShortcutName "${folder}" "Remote Host (Dev)"
+  !endif
+  !insertmacro MigrateRemoteShortcutName "${folder}" "Remote (Dev)"
+  !insertmacro MigrateRemoteShortcutName "${folder}" "Remote"
 !macroend
 
 Name "${PRODUCTNAME}"
@@ -269,7 +273,25 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
 ; 4. Custom page to ask user if he wants to reinstall/uninstall
 ;    only if a previous installation was detected
 !include "pages\reinstall.nsh"
-Page custom PageReinstall PageLeaveReinstall
+Page custom PageRemoteReinstall PageLeaveReinstall
+
+Function PageRemoteReinstall
+  ; Tauri's interactive upgrade defaults to uninstalling first. A branding upgrade
+  ; of the registered NSIS install must keep its startup entry and shortcuts.
+  ReadRegStr $0 SHCTX "${UNINSTKEY}" "DisplayName"
+  ${If} $0 == "Remote"
+  ${OrIf} $0 == "Remote (Dev)"
+    Call GetPreviousInstallLocation
+    ${If} $PreviousInstallDir == $INSTDIR
+    ${AndIf} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
+      ReadRegStr $0 SHCTX "${UNINSTKEY}" "DisplayVersion"
+      nsis_tauri_utils::SemverCompare "${VERSION}" $0
+      Pop $0
+      ${IfThen} $0 = 1 ${|} Abort ${|}
+    ${EndIf}
+  ${EndIf}
+  Call PageReinstall
+FunctionEnd
 
 ; 5. Choose install directory page
 !define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive

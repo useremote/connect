@@ -45,7 +45,7 @@ function General() {
   const [saving, setSaving] = useState(false);
   // Users never see Admin Control as a default.
   const levels = connectAccessOptions(admin);
-  const personalForRole = personal.map(f => f.key === "connect_access" ? { ...f, options: f.options?.filter(([value]) => levels.includes(String(value))) } : f);
+  const personalForRole = personal.filter(f => admin || f.key !== "check_updates").map(f => f.key === "connect_access" ? { ...f, options: f.options?.filter(([value]) => levels.includes(String(value))) } : f);
   useEffect(() => setPreferences(savedPreferences), [savedPreferences]);
   useEffect(() => setDraft(saved), [saved]);
   const edits = Object.fromEntries(Object.entries(preferences).filter(([key, value]) => value !== savedPreferences[key as keyof PersonalSettings]));

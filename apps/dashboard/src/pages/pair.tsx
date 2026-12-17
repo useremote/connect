@@ -1,4 +1,4 @@
-// Pair on device: the Remote app opens /devices/pair?request=<id> here. The owner, signed in, sees which computer is
+// Pair on device: Remote Host opens /devices/pair?request=<id> here. The owner, signed in, sees which computer is
 // waiting, where it connected from and the code it shows, then confirms or denies. Confirming may ask "Confirm it's
 // you" first; the computer receives its credential over its own connection, never through this page.
 import { useEffect, useState } from "react";

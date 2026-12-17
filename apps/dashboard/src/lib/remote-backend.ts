@@ -3,7 +3,8 @@ import { notConnected, type Backend } from "./backend";
 import { failed, getState, hydrate, setState, type ServerData } from "./store";
 import { closeStream, connectStream, mountStream, sendKeys } from "./stream";
 import { formatDate, formatTime } from "./clock";
-import type { Access, AuthSettings, Me, Passkey, PersonalSettings, ReleaseCheck, SignInMethods } from "./types";
+import { isAdmin } from "./access";
+import type { Access, AuthSettings, Me, OutgoingInvitation, Passkey, PersonalSettings, ReleaseCheck, SignInMethods } from "./types";
 
 type RegistrationOptions = Parameters<typeof startRegistration>[0]["optionsJSON"];
 type AuthenticationOptions = Parameters<typeof startAuthentication>[0]["optionsJSON"];
@@ -221,7 +222,9 @@ const auth: AuthPart = {
     show(await call<ServerSettings>("DELETE", "/api/totp"));
   },
 
-  checkForUpdates() {
+  async checkForUpdates() {
+    // Update checks are for the Owner and Admins. The server refuses anyone else, so a User's page doesn't ask.
+    if (!isAdmin(getState().me)) return { current: "", releases: [] } as unknown as ReleaseCheck;
     return call<ReleaseCheck>("GET", "/api/update");
   },
 };
@@ -359,6 +362,13 @@ const devices = {
     return result;
   },
   removeUser: id => change("DELETE", "/api/invitations/" + id),
+  listInvitations: async () => (await call<{ invitations: OutgoingInvitation[] }>("GET", "/api/invitations")).invitations,
+  copyInvitation: async (id, what) => {
+    const result = await withStepUp(() => call<{ url?: string; pin?: string }>("POST", "/api/invitations/" + encodeURIComponent(id) + "/copy", { what }),
+      "Copying an invitation hands out access, so confirm your identity first.");
+    return (what === "link" ? result.url : result.pin) ?? "";
+  },
+  deleteInvitation: id => change("DELETE", "/api/invitations/" + encodeURIComponent(id)),
   connect: (id, access, phase, signal, replaceSession) => connectStream(id, access, signal, phase, undefined, replaceSession),
   mountStream,
   async endOwnSession(id) { closeStream(id); },

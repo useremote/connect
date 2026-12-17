@@ -5,7 +5,7 @@
 ; Ticking "Delete the application data" (or passing /DELETEAPPDATA) removes the folders, which Tauri does, and the
 ; credential, which POSTUNINSTALL does. An update never deletes anything.
 ;
-; Virtual Display Driver (MIT, signed) is installed with Remote, unless the installer gets /NOVDD. Only this step
+; Virtual Display Driver (MIT, signed) is installed with Remote Host, unless the installer gets /NOVDD. Only this step
 ; is elevated: one UAC prompt for Windows PowerShell from System32, which runs installer-vdd.ps1 inline as an
 ; -EncodedCommand built in memory, so no script file is read from a folder the user can write. The script copies
 ; the bundled files into an admin-only folder, checks their SHA-256 there against hashes fixed at build time and
@@ -142,7 +142,7 @@
       !insertmacro RemoteVddRun install "$INSTDIR\vdd"
       ${If} $R0 == 0
       ${OrIf} $R0 == 3010
-        DetailPrint "Installed Virtual Display Driver. It stays off until you turn it on in Remote."
+        DetailPrint "Installed Virtual Display Driver. It stays off until you turn it on in Remote Host."
       ${ElseIf} $R0 == "cancelled"
         DetailPrint "Skipped Virtual Display Driver. Run this installer again to add it."
       ${Else}

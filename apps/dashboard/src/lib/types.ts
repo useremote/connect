@@ -252,6 +252,26 @@ export interface Service {
 
 export type { Release, ReleaseCheck } from "@remote/shared/releases";
 
+/**
+ * An invitation link nobody has used yet, as Users lists it. The Owner sees every one, an Admin only their own. The link
+ * and PIN are never part of it: copying one asks the server, after a recent confirmation.
+ */
+export interface OutgoingInvitation {
+  id: string;
+  /** What the maker called it. Empty when they gave no label. */
+  label: string;
+  role: "Admin" | "User";
+  createdBy: { id: string; name: string; you: boolean };
+  createdAt?: string;
+  expiresAt: string;
+  allDevices: boolean;
+  devices: string[];
+  /** Wrong PINs so far. */
+  pinTries: number;
+  /** False for invitations made before links and PINs were kept: they can still be used, but not copied again. */
+  copyable: boolean;
+}
+
 export interface UpdateInfo {
   serviceId: string;
   name: string;

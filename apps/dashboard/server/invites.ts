@@ -4,6 +4,7 @@
 import { prunePermissions } from "./permissions.ts";
 import { activity, clientName, clientAddress, failedSignIn } from "./activity.ts";
 import { randomBytes } from "node:crypto";
+import { openInvite as openSealed, sealInvite } from "./invite-secrets.ts";
 import {
   generateRegistrationOptions, verifyRegistrationResponse, type RegistrationResponseJSON,
 } from "@simplewebauthn/server";
@@ -38,40 +39,82 @@ function openInvite(d: AuthData, digest: string) {
   return list;
 }
 
-// In-flight checks count against the limit, but only confirmed failures survive restart.
-// One dashboard owns the data directory, and no await separates checking from reserving.
-const checking = new Map<string, number>();
-async function checkPin(req: IncomingMessage, digest: string, given: unknown) {
-  const data = load();
-  const first = openInvite(data, digest)[0]!;
-  if (!first.pin) throw invalid();
-  const pending = checking.get(digest) ?? 0;
-  if ((first.pinTries ?? 0) + pending >= PIN_TRIES)
-    throw new HttpError(429, "Wait for the previous PIN checks to finish.");
-  checking.set(digest, pending + 1);
+/**
+ * PIN checks for one invitation run one at a time, in arrival order, so parallel guesses can't overtake the limit and a
+ * right PIN sent twice at once waits its turn instead of being refused. Each attempt is counted on disk before its PIN
+ * is checked and refunded once it proves right, so a restart in the middle of a check never hands out a free try.
+ */
+const queues = new Map<string, Promise<unknown>>();
+async function inTurn<T>(digest: string, task: () => Promise<T>): Promise<T> {
+  const run = (queues.get(digest) ?? Promise.resolve()).then(task);
+  const tail = run.catch(() => {});
+  queues.set(digest, tail);
   try {
-    const pin = pinOf(given);
-    const right = PIN.test(pin) && await verifyPassword(digest + pin, first.pin);
-    const failures = update(d => {
-      const list = openInvite(d, digest);
-      const failures = (list[0]!.pinTries ?? 0) + Number(!right);
-      if (failures < PIN_TRIES) {
-        for (const g of list) g.pinTries = failures;
-        return failures;
-      }
-      d.grants = d.grants.filter(g => g.digest !== digest);
-      prunePermissions(d);
-      return failures;
-    });
-    if (right) return;
-    const revoked = failures >= PIN_TRIES;
-    if (data.owner) failedSignIn(data.owner.id, "Invitation", revoked ? "Invitation deleted after wrong PINs" : "Invitation PIN refused", clientAddress(req));
-    throw new HttpError(403, revoked ? "Too many wrong PINs. Ask for a new invitation." : "That PIN isn't right.", { pinTries: failures });
+    return await run;
   } finally {
-    const left = checking.get(digest)! - 1;
-    if (left) checking.set(digest, left);
-    else checking.delete(digest);
+    if (queues.get(digest) === tail) queues.delete(digest);
   }
+}
+
+/** How long a second, identical submit of a redeemed invitation gets the same answer instead of an error. */
+const REPLAY_MS = 60_000;
+/**
+ * Invitations just redeemed, by digest, in memory only: the PIN's hash and who redeemed it. A double click on the last
+ * step then succeeds once and is answered the same way the second time, without spending anything again.
+ */
+const redeemed = new Map<string, { pin: string; who: string; until: number }>();
+/** The answer to a repeat of a submit that already redeemed the invitation. Nothing was done the second time. */
+export const REPEATED = Symbol("repeated");
+
+/**
+ * Checks the PIN, then runs `work` while no other check of this invitation can start. `who` names what the request
+ * makes or claims (the new username, or the account accepting), so only the same submit is answered as a repeat.
+ * `spends` is true when `work` redeems the invitation.
+ */
+async function withPin<T>(req: IncomingMessage, digest: string, given: unknown, who: string, spends: boolean, work: () => Promise<T>): Promise<T | typeof REPEATED> {
+  const pin = pinOf(given);
+  const recent = () => {
+    const r = redeemed.get(digest);
+    if (r && r.until > Date.now()) return r;
+    redeemed.delete(digest);
+  };
+  // A link that doesn't open is refused before it waits in line.
+  if (!recent()) openInvite(load(), digest);
+  return inTurn(digest, async () => {
+    const r = recent();
+    if (r) {
+      if (r.who === who && PIN.test(pin) && await verifyPassword(digest + pin, r.pin)) return REPEATED;
+      throw invalid();
+    }
+    const owner = load().owner?.id;
+    const counted = update(d => {
+      const list = openInvite(d, digest);
+      const before = list[0]!.pinTries ?? 0;
+      if (before >= PIN_TRIES) {
+        d.grants = d.grants.filter(g => g.digest !== digest);
+        prunePermissions(d);
+        return undefined;
+      }
+      for (const g of list) g.pinTries = before + 1;
+      return { hash: list[0]!.pin!, tries: before + 1 };
+    });
+    if (!counted) throw new HttpError(403, "Too many wrong PINs. Ask for a new invitation.", { pinTries: PIN_TRIES });
+    const right = PIN.test(pin) && await verifyPassword(digest + pin, counted.hash);
+    if (!right) {
+      const revoked = counted.tries >= PIN_TRIES;
+      if (revoked) update(d => {
+        d.grants = d.grants.filter(g => g.digest !== digest);
+        prunePermissions(d);
+      });
+      if (owner) failedSignIn(owner, "Invitation", revoked ? "Invitation deleted after wrong PINs" : "Invitation PIN refused", clientAddress(req));
+      throw new HttpError(403, revoked ? "Too many wrong PINs. Ask for a new invitation." : "That PIN isn't right.", { pinTries: counted.tries });
+    }
+    // A right PIN costs nothing.
+    update(d => { for (const g of openInvite(d, digest)) g.pinTries = counted.tries - 1; });
+    const result = await work();
+    if (spends) redeemed.set(digest, { pin: counted.hash, who, until: Date.now() + REPLAY_MS });
+    return result;
+  });
 }
 
 /** A username that is in use, or reserved by an account that just gave it up (accounts.ts), can't open a new account. */
@@ -118,18 +161,22 @@ export const loginRoutes: Routes = {
     const name = cleanName(body.name);
     const username = cleanUsername(body.username);
     const password = checkNewPassword(body.password);
-    freeUsername(load(), username);
-    openInvite(load(), digest);
-    await checkPin(req, digest, body.pin);
-    const hash = await hashPassword(password);
     const ip = clientAddress(req);
-    let claimed: Claimed | undefined;
     const id = newAccountId();
-    const token = memberSession(id, d => {
-      claimed = createAccount(d, digest, id, username, name, { password: { hash, changedAt: new Date().toISOString() } });
-    }, ip, clientName(req.headers["user-agent"]), undefined, "password");
-    logClaim(claimed!, username, ip, id);
-    send(res, 200, { pendingApproval: true }, [cookie(config.sessionCookie, token, config.sessionMs / 1000)]);
+    // The PIN comes first: without it, nobody learns whether a username is taken.
+    const done = await withPin(req, digest, body.pin, "new " + username, true, async () => {
+      freeUsername(load(), username);
+      const hash = await hashPassword(password);
+      let claimed: Claimed | undefined;
+      const token = memberSession(id, d => {
+        claimed = createAccount(d, digest, id, username, name, { password: { hash, changedAt: new Date().toISOString() } });
+      }, ip, clientName(req.headers["user-agent"]), undefined, "password");
+      logClaim(claimed!, username, ip, id);
+      return token;
+    });
+    // A repeat of the same submit: the first answer already signed this browser in.
+    if (done === REPEATED) return send(res, 200, { pendingApproval: true });
+    send(res, 200, { pendingApproval: true }, [cookie(config.sessionCookie, done, config.sessionMs / 1000)]);
   },
   // A new account with a passkey or a security key: step 1, the browser's prompt. The PIN is checked here, so a wrong
   // one is refused before anything is asked of the authenticator.
@@ -139,28 +186,30 @@ export const loginRoutes: Routes = {
     const name = cleanName(body.name);
     const username = cleanUsername(body.username);
     const kind = body.kind === "key" ? "key" : "passkey";
-    const d = load();
-    freeUsername(d, username);
-    openInvite(d, digest);
-    await checkPin(req, digest, body.pin);
-    // The account's permanent id is made now, so the passkey's user handle is the id it will keep.
-    const id = newAccountId();
-    const options = await generateRegistrationOptions({
-      rpName: config.rpName,
-      rpID: config.rpID,
-      userID: Buffer.from(id, "base64url"),
-      userName: username,
-      userDisplayName: name,
-      attestationType: "none",
-      // Passkeys are discoverable and usually built in or synced. Security keys are separate hardware.
-      authenticatorSelection: kind === "key"
-        ? { authenticatorAttachment: "cross-platform", residentKey: "discouraged", userVerification: "required" }
-        : { residentKey: "required", userVerification: "required" },
-      preferredAuthenticatorType: kind === "key" ? "securityKey" : undefined,
-      timeout: config.ceremonyMs,
+    const options = await withPin(req, digest, body.pin, "new " + username, false, async () => {
+      const d = load();
+      freeUsername(d, username);
+      // The account's permanent id is made now, so the passkey's user handle is the id it will keep.
+      const id = newAccountId();
+      const options = await generateRegistrationOptions({
+        rpName: config.rpName,
+        rpID: config.rpID,
+        userID: Buffer.from(id, "base64url"),
+        userName: username,
+        userDisplayName: name,
+        attestationType: "none",
+        // Passkeys are discoverable and usually built in or synced. Security keys are separate hardware.
+        authenticatorSelection: kind === "key"
+          ? { authenticatorAttachment: "cross-platform", residentKey: "discouraged", userVerification: "required" }
+          : { residentKey: "required", userVerification: "required" },
+        preferredAuthenticatorType: kind === "key" ? "securityKey" : undefined,
+        timeout: config.ceremonyMs,
+      });
+      return { options, revision: d.revision, id };
     });
-    send(res, 200, options, [startPending({ kind: "register", revision: d.revision, challenge: options.challenge, credentialKind: kind, name,
-      username, digest, userId: id })]);
+    if (options === REPEATED) throw invalid();
+    send(res, 200, options.options, [startPending({ kind: "register", revision: options.revision, challenge: options.options.challenge, credentialKind: kind, name,
+      username, digest, userId: options.id })]);
   },
   // Step 2: the authenticator's answer makes the account, spends the invitation and signs the person in to wait.
   "POST /api/member/register/verify": async (req, res) => {
@@ -242,6 +291,7 @@ function claim(d: AuthData, digest: string, userId: string): Claimed {
     delete g.pin;
     delete g.pinBound;
     delete g.pinTries;
+    delete g.sealed;
     // A link claimed just before it expired still leaves the Owner a full week to approve. The link itself is spent.
     g.inviteUntil = Math.max(g.inviteUntil, Date.now() + 7 * 86400_000);
   }
@@ -261,16 +311,18 @@ export const acceptRoutes: Routes = {
     const person = identity(cookies(req)[config.sessionCookie], d0);
     if (!person || person.id === ownerUserId(d0)) throw invalid();
     if (linked(d0, digest)[0]?.role === "Admin") throw invalid();
-    await checkPin(req, digest, body.pin);
-    let username = "", id = "";
-    const claimed = update(d => {
-      const account = identity(cookies(req)[config.sessionCookie], d);
-      if (!account || account.id === ownerUserId(d)) throw invalid();
-      username = account.username;
-      id = account.id;
-      return claim(d, digest, account.id);
+    // A repeat of the same accept is answered the same way: the first already claimed it.
+    await withPin(req, digest, body.pin, "account " + person.id, true, async () => {
+      let username = "", id = "";
+      const claimed = update(d => {
+        const account = identity(cookies(req)[config.sessionCookie], d);
+        if (!account || account.id === ownerUserId(d) || account.id !== person.id) throw invalid();
+        username = account.username;
+        id = account.id;
+        return claim(d, digest, account.id);
+      });
+      logClaim(claimed, username, clientAddress(req), id);
     });
-    logClaim(claimed, username, clientAddress(req), id);
     send(res, 200, { pendingApproval: true });
   },
 };
@@ -279,7 +331,7 @@ const PERMISSION_NAMES = ["clipboard", "files", "elevated", "terminal"] as const
 
 export const inviteRoutes: Routes = {
   "POST /api/invitations": async (req, res) => {
-    const body = await jsonBody<{ deviceId: string; deviceIds: string[]; allDevices?: boolean; access: Access; permissions?: Record<string, unknown>; hours: number; delivery: string; role?: string; pin: string }>(req);
+    const body = await jsonBody<{ deviceId: string; deviceIds: string[]; allDevices?: boolean; access: Access; permissions?: Record<string, unknown>; hours: number; delivery: string; role?: string; pin: string; label?: unknown }>(req);
     const { access, hours, delivery } = body;
     const role: MemberRole = body.role === "Admin" ? "Admin" : "User";
     if (body.role !== undefined && body.role !== "Admin" && body.role !== "User") throw new HttpError(400, "Choose Admin or User.");
@@ -299,6 +351,8 @@ export const inviteRoutes: Routes = {
     if (allDevices === (named.length > 0) || named.length > 500 || named.some(id => !id))
       throw new HttpError(400, "Choose devices or select all devices.");
     if (body.pin !== undefined) throw new HttpError(400, "Remote generates the PIN.");
+    if (body.label !== undefined && (typeof body.label !== "string" || text(body.label).length > 60)) throw new HttpError(400, "Enter a label of up to 60 characters.");
+    const label = text(body.label);
     if (!administrator(load(), cookies(req)[config.sessionCookie])) throw invalid();
     const pin = randomBytes(3).toString("hex").toUpperCase();
     const token = randomBytes(32).toString("base64url");
@@ -306,6 +360,8 @@ export const inviteRoutes: Routes = {
     const now = Date.now();
     const digest = hashToken(token);
     const pinHash = await hashPassword(digest + pin);
+    // Sealed so the maker can copy the link and PIN again from Users. Without a key, the invite still works, once copied here.
+    const sealed = sealInvite(digest, { token, pin });
     const view = role === "User" && access === "view";
     // File transfers, elevated keys and the terminal need Control: View only never carries them.
     const switches = role === "Admin"
@@ -324,7 +380,8 @@ export const inviteRoutes: Routes = {
       const grants: Grant[] = ids.map(deviceId => ({
         id: randomBytes(16).toString("hex"), deviceId, userId: "", access: role === "Admin" ? "full" : view ? "view" : "user", invite, allDevices,
         digest, inviteUntil: now + INVITE_MS, role,
-        expiresAt: null, hours, pin: pinHash, pinTries: 0, pinBound: true,
+        expiresAt: null, hours, pin: pinHash, pinTries: 0, pinBound: true, createdBy: who.id, createdAt: now,
+        ...(label ? { label } : {}), ...(sealed ? { sealed } : {}),
         // Explicit, so a dashboard that reads a missing value as on (before elevated keys were opt-in) agrees (A-1).
         permissions: { ...switches },
       }));
@@ -358,17 +415,80 @@ export const inviteRoutes: Routes = {
       const token = cookies(req)[config.sessionCookie];
       const who = administrator(d, token);
       if (!d.owner || !who) throw invalid();
-      const grant = d.grants.find(g => g.id === params.id);
+      // A grant's id (older pages) or the invitation's id (the Invitations list).
+      const grant = d.grants.find(g => g.id === params.id) ?? d.grants.find(g => g.invite === params.id && g.digest && !g.userId);
       if (!grant) throw new HttpError(404, "Invitation not found.");
       // Once claimed, deletion must go through the typed confirmation and strong step-up in accounts.ts.
       if (grant.userId || !grant.digest) throw new HttpError(409, "Use Delete account for a claimed invitation.");
       if (grant.role === "Admin" && !ownerIdentity(d, token)) throw new HttpError(403, "Only the Owner can cancel an Admin invitation.");
+      if (!mayHandle(d, who.id, grant)) throw new HttpError(404, "Invitation not found.");
       d.grants = d.grants.filter(g => g.digest !== grant.digest);
       pruneSessions(d);
       prunePermissions(d);
       return { owner: d.owner, who, grant, username: usernameOf(d, grant.userId) };
     });
-    activity(revoked.owner.id, revoked.who.name, "User", "Invitation cancelled", revoked.username || "Unclaimed link", revoked.grant.deviceId, clientAddress(req), revoked.grant.userId);
+    activity(revoked.owner.id, revoked.who.name, "User", "Invitation cancelled", revoked.grant.label || revoked.username || "Unclaimed link", revoked.grant.deviceId, clientAddress(req), revoked.grant.userId);
     send(res, 204);
   },
+  // Invitations still waiting to be used: the Owner sees every one, an Admin only their own. No token or PIN is listed.
+  "GET /api/invitations": async (req, res) => {
+    const d = load();
+    const who = administrator(d, cookies(req)[config.sessionCookie]);
+    if (!d.owner || !who) throw new HttpError(404, "Not found.");
+    res.setHeader("Cache-Control", "no-store");
+    send(res, 200, { invitations: outstanding(d, who.id) });
+  },
+  // The link or the PIN of one invitation, for its maker or the Owner, after a recent confirmation. Never logged.
+  "POST /api/invitations/:id/copy": async (req, res, params) => {
+    const what = (await jsonBody<{ what: string }>(req)).what;
+    if (what !== "link" && what !== "pin") throw new HttpError(400, "Choose the link or the PIN.");
+    const d = load();
+    const token = cookies(req)[config.sessionCookie];
+    const who = administrator(d, token);
+    if (!d.owner || !who) throw new HttpError(404, "Not found.");
+    const list = d.grants.filter(g => g.invite === params.id && g.digest && !g.userId && active(g));
+    if (!list[0] || !mayHandle(d, who.id, list[0])) throw new HttpError(404, "Invitation not found.");
+    requireStepUp(d, token);
+    const secret = openSealed(list[0].digest!, list[0].sealed);
+    if (!secret) throw new HttpError(409, "This invitation can't be copied again. Delete it and create a new one.");
+    res.setHeader("Cache-Control", "no-store");
+    send(res, 200, what === "link" ? { url: config.origin + "/invitation#" + secret.token } : { pin: secret.pin });
+    activity(d.owner.id, who.name, "Invite", what === "link" ? "Invitation link copied" : "Invitation PIN copied", list[0].label || "Link", list[0].deviceId, clientAddress(req));
+  },
 };
+
+/** The Owner handles every invitation, an Admin only the ones they made. */
+function mayHandle(d: AuthData, id: string, g: Grant) {
+  return id === ownerUserId(d) || (!!g.createdBy && g.createdBy === id);
+}
+
+/** A person's name for the Invitations list. */
+function nameOf(d: AuthData, id: string | undefined) {
+  if (!id) return "";
+  if (id === ownerUserId(d)) return d.owner?.name || d.owner?.username || "";
+  const account = memberAccount(d, id);
+  return account?.name || account?.username || "";
+}
+
+/** Unclaimed invitations this account may see, one row each, soonest to expire first. */
+function outstanding(d: AuthData, viewer: string) {
+  const groups = new Map<string, Grant[]>();
+  for (const g of d.grants) {
+    if (!g.digest || g.userId || !active(g) || !mayHandle(d, viewer, g)) continue;
+    const key = g.invite ?? g.id;
+    groups.set(key, [...groups.get(key) ?? [], g]);
+  }
+  return [...groups.entries()].map(([id, list]) => {
+    const first = list[0]!;
+    return {
+      id, label: first.label ?? "", role: first.role ?? "User",
+      createdBy: { id: first.createdBy ?? "", name: nameOf(d, first.createdBy), you: first.createdBy === viewer },
+      createdAt: first.createdAt ? new Date(first.createdAt).toISOString() : undefined,
+      expiresAt: new Date(first.inviteUntil).toISOString(),
+      allDevices: list.some(g => g.allDevices) || first.role === "Admin",
+      devices: list.map(g => d.devices.find(x => x.id === g.deviceId)?.name).filter((n): n is string => !!n),
+      pinTries: first.pinTries ?? 0,
+      copyable: !!first.sealed,
+    };
+  }).sort((a, b) => a.expiresAt.localeCompare(b.expiresAt));
+}

@@ -62,7 +62,7 @@ impl Shown {
 
 pub fn build(app: &AppHandle) -> tauri::Result<Tray> {
     let lock = MenuItem::with_id(app, "lock", "Emergency lock", true, None::<&str>)?;
-    let force_quit = MenuItem::with_id(app, "force-quit", "Force quit", true, None::<&str>)?;
+    let force_quit = MenuItem::with_id(app, "force-quit", format!("Force quit {}", crate::channel::display_name()), true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&lock, &force_quit])?;
     let mut builder = TrayIconBuilder::with_id("main")
         .tooltip(crate::channel::display_name())

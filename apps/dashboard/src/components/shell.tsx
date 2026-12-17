@@ -1,6 +1,6 @@
 import { Keys } from "@remote/ui/keys";
 import { BuildChannelBadge } from "./build-channel-badge";
-import { useEffect, useState, type ReactNode } from "react";
+import { forwardRef, useEffect, useState, type ComponentPropsWithoutRef, type ReactNode } from "react";
 import { Breadcrumbs } from "@cloudflare/kumo/components/breadcrumbs";
 import { Button } from "@cloudflare/kumo/components/button";
 import { DropdownMenu } from "@cloudflare/kumo/components/dropdown";
@@ -18,7 +18,8 @@ import {
   UserGearIcon,
   UsersIcon,
 } from "@phosphor-icons/react";
-import { navigate, useLocation } from "../lib/router";
+import { LinkProvider } from "@cloudflare/kumo/utils";
+import { AppLink, navigate, useLocation } from "../lib/router";
 import { actions, setState, useStore } from "../lib/store";
 import { deviceIcon } from "../lib/icons";
 import { Avatar, cx } from "./common";
@@ -28,6 +29,11 @@ import { UpdateButton } from "./update";
 import { BRAND } from "../lib/brand";
 
 export type Crumb = { label: string; href?: string };
+
+// Kumo Breadcrumbs.Link sends its destination as `to`.
+const BreadcrumbAnchor = forwardRef<HTMLAnchorElement, ComponentPropsWithoutRef<typeof AppLink>>(
+  ({ to, href, ...props }, ref) => <AppLink ref={ref} {...props} href={href ?? to} />,
+);
 
 const SIDEBAR_KEY = "remote.sidebar";
 /** This browser's choice for the sidebar: icons only, or open. Each browser keeps its own. */
@@ -79,7 +85,7 @@ function SearchTrigger({ collapsed }: { collapsed: boolean }) {
           aria-label="Search"
           aria-keyshortcuts="Control+K"
           onClick={open}
-          className="flex h-[34px] w-full items-center justify-center rounded-lg bg-kumo-control text-kumo-subtle ring ring-kumo-line hover:bg-kumo-tint focus-visible:ring-2 focus-visible:ring-kumo-brand focus-visible:outline-none"
+          className="flex aspect-square w-full items-center justify-center rounded-lg bg-kumo-control text-kumo-subtle ring ring-kumo-line hover:bg-kumo-tint focus-visible:ring-2 focus-visible:ring-kumo-brand focus-visible:outline-none"
         >
           <MagnifyingGlassIcon size={16} />
         </button>
@@ -266,21 +272,23 @@ export function AppShell({ crumbs, children }: { crumbs: Crumb[]; children: Reac
             <span className="truncate text-sm font-medium">{name || BRAND}</span>
             <BuildChannelBadge />
           </div>
-          <Breadcrumbs>
-            {crumbs.map((c, i) => {
-              const last = i === crumbs.length - 1;
-              // A crumb that names no page links to the matching part of the address, so every segment is a real link.
-              const href = c.href ?? (last ? path : "/" + path.split("/").filter(Boolean).slice(0, i + 1).join("/"));
-              return (
-                <span key={i} className="contents">
-                  {i > 0 && <Breadcrumbs.Separator />}
-                  <span aria-current={last ? "page" : undefined} className={cx("flex min-w-0 items-center", last && "font-medium [&_a]:text-kumo-default")}>
-                    <Breadcrumbs.Link href={href}>{c.label}</Breadcrumbs.Link>
+          <LinkProvider component={BreadcrumbAnchor}>
+            <Breadcrumbs className="[&_a]:rounded-sm [&_a:hover]:underline [&_a:focus-visible]:underline">
+              {crumbs.map((c, i) => {
+                const last = i === crumbs.length - 1;
+                // A crumb that names no page links to the matching part of the address, so every segment is a real link.
+                const href = c.href ?? (last ? path : "/" + path.split("/").filter(Boolean).slice(0, i + 1).join("/"));
+                return (
+                  <span key={i} className="contents">
+                    {i > 0 && <Breadcrumbs.Separator />}
+                    <span aria-current={last ? "page" : undefined} className={cx("flex min-w-0 items-center", last && "font-medium [&_a]:text-kumo-default")}>
+                      <Breadcrumbs.Link href={href}>{c.label}</Breadcrumbs.Link>
+                    </span>
                   </span>
-                </span>
-              );
-            })}
-          </Breadcrumbs>
+                );
+              })}
+            </Breadcrumbs>
+          </LinkProvider>
           {/* An account with an end date sees the countdown wherever it goes. The Owner never has one. */}
           {endsAt && <div className="ml-auto shrink-0"><AccessCountdown expiresAt={endsAt} /></div>}
         </header>

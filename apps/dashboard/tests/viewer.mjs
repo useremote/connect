@@ -170,7 +170,8 @@ viewerChecks: try {
     for (const gone of ["Relayed", "Dashboard", "RTT", "Remote", "Stable", "Beta", "Dev"]) assert.equal(text.includes(gone), false, `the bar no longer shows ${gone}`);
     // Every button on the right is one step from the next. Only the two dividers add room.
     const gaps = await bar.evaluate(h => {
-      const group = h.querySelector(":scope > div.flex.items-center.gap-1");
+      // The group sits inside the `contents` wrapper that keeps the access timer and the buttons together.
+      const group = h.querySelector('button[aria-label="Select monitor"]').closest("div.flex.items-center.gap-1");
       const boxes = [...group.querySelectorAll(":scope > button, :scope > div > button, :scope > span")].filter(el => el.offsetParent).map(el => el.getBoundingClientRect()).sort((a, b) => a.left - b.left);
       return boxes.slice(1).map((b, i) => Math.round(b.left - boxes[i].right));
     });
@@ -269,18 +270,39 @@ viewerChecks: try {
     await dialog.waitFor();
     await dialog.getByRole("combobox", { name: "Resolution" }).click();
     await page.getByRole("option", { name: "Custom" }).click();
-    await dialog.getByRole("textbox", { name: "Resolution, custom size" }).fill("100 x 100");
-    assert.equal(await dialog.getByRole("button", { name: "Apply" }).isDisabled(), true);
-    await dialog.getByRole("combobox", { name: "Resolution" }).click();
-    await page.getByRole("option", { name: "1920 × 1080" }).click();
-    // Refresh rate and orientation go out in one change.
+    const size = dialog.getByRole("textbox", { name: "Resolution, custom size" });
+    const apply = dialog.getByRole("button", { name: "Apply" });
+    await size.fill("100 x 100");
+    assert.equal(await apply.isDisabled(), true);
+    // A virtual display is remade only at an even size.
+    await size.fill("1601 x 900");
+    assert.equal(await apply.isDisabled(), true, "an odd width cannot be applied");
+    assert.match(await dialog.getByText(/even number of pixels/).textContent(), /even number of pixels on each side/);
+    await size.fill("2560 x 1440");
+    assert.equal(await apply.isDisabled(), false, "a custom size can be applied");
+    // A refresh rate from the list, or typed in inside the host's bounds.
     await dialog.getByRole("combobox", { name: "Refresh rate" }).click();
     await page.getByRole("option", { name: "144 Hz" }).click();
+    assert.equal(await dialog.getByRole("combobox", { name: "Refresh rate" }).textContent(), "144 Hz");
+    await dialog.getByRole("combobox", { name: "Refresh rate" }).click();
+    await page.getByRole("option", { name: "Custom" }).click();
+    const hz = dialog.getByRole("spinbutton", { name: "Refresh rate, custom" });
+    for (const bad of ["300", "12", "59.94", ""]) {
+      await hz.fill(bad);
+      assert.equal(await apply.isDisabled(), true, `${bad || "an empty rate"} cannot be applied`);
+    }
+    await hz.fill("300");
+    if (process.env.VIEWER_CAPTURE) await page.screenshot({path: resolve(process.env.VIEWER_CAPTURE, "monitor-edit-custom-invalid.png")});
+    assert.match(await dialog.getByText(/from 24 to 240/).textContent(), /Enter a whole number from 24 to 240/);
+    await hz.fill("100");
+    assert.equal(await apply.isDisabled(), false);
+    // Size, refresh rate and orientation go out in one change.
     await dialog.getByRole("combobox", { name: "Orientation" }).click();
     await page.getByRole("option", { name: "Portrait" }).click();
-    await dialog.getByRole("button", { name: "Apply" }).click();
+    if (process.env.VIEWER_CAPTURE) await page.screenshot({path: resolve(process.env.VIEWER_CAPTURE, "monitor-edit-custom.png")});
+    await apply.click();
     await dialog.waitFor({ state: "detached" });
-    assert.equal((await sent()).at(-1), "virtual edit " + JSON.stringify({ arrange: [{ id: 7, virtualized: true, x: 0, y: 0, width: 1080, height: 1920, hz: 144, rotation: 1 }] }));
+    assert.equal((await sent()).at(-1), "virtual edit " + JSON.stringify({ arrange: [{ id: 7, virtualized: true, x: 0, y: 0, width: 1440, height: 2560, hz: 100, rotation: 1 }] }));
     // The picker waits for the host before it takes another change.
     await page.waitForFunction(() => !document.querySelector('[aria-label="Select monitor"][aria-expanded="true"]'));
     await page.waitForTimeout(2400);

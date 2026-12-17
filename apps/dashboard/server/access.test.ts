@@ -713,7 +713,7 @@ test("sign-in answers alike for known and unknown usernames", async () => {
   }
 });
 
-test("signed-in users can check for updates, but only admins set the channel", async (t) => {
+test("only admins check for updates or set the channel", async (t) => {
   const realFetch = globalThis.fetch;
   const github = t.mock.method(globalThis, "fetch", (input: string | URL | Request, init?: RequestInit) =>
     String(input).startsWith("https://api.github.com/") ? Promise.resolve(Response.json([])) : realFetch(input, init));
@@ -723,8 +723,8 @@ test("signed-in users can check for updates, but only admins set the channel", a
   seedAccount(username, [{ id: "updates", deviceId: id, access: "full" }]);
   try {
     const signed = await member(username);
-    assert.equal((await api("/api/update", "GET", undefined, signed)).status, 200);
-    assert.equal((await api("/api/update/check", "POST", {}, signed)).status, 200);
+    assert.equal((await api("/api/update", "GET", undefined, signed)).status, 404);
+    assert.equal((await api("/api/update/check", "POST", {}, signed)).status, 404);
     assert.equal((await api("/api/update/channel", "PUT", { channel: "dev" }, signed)).status, 404);
     assert.equal(load().updateChannel, undefined, "a member can't choose the channel");
     const owned = await api("/api/update");

@@ -65,8 +65,8 @@ try {
 
   // The Clock: 12 hour shows AM or PM in the hover, 24 hour does not. It follows the setting everywhere times appear.
   await pill.hover();
-  const tip = page.locator("[data-side=top]").getByText(/^Access ends /).first();
-  assert.match(await tip.innerText(), /\d{4}, \d{1,2}:\d\d (AM|PM)$/i);
+  const tip = page.locator("[data-side=top]").getByText(/^(Access ends|Expires) /).first();
+  assert.match(await tip.innerText(), /\d{1,2}:\d\d (AM|PM)$/i);
   await page.mouse.move(0, 0);
   await page.goto(origin + "/settings");
   await page.getByRole("heading", { name: "Your preferences", exact: true }).waitFor();
@@ -85,10 +85,10 @@ try {
   await transfer.waitFor({ state: "hidden" });
   await page.goto(origin + "/users");
   await page.locator("[data-testid=access-pill]:visible").first().hover();
-  const tip24 = page.locator("[data-side=top]").getByText(/^Access ends /).first();
+  const tip24 = page.locator("[data-side=top]").getByText(/^(Access ends|Expires) /).first();
   await tip24.waitFor();
   assert.doesNotMatch(await tip24.innerText(), /AM|PM/i);
-  assert.match(await tip24.innerText(), /\d{4}, \d{2}:\d\d$/);
+  assert.match(await tip24.innerText(), /\d{2}:\d\d$/);
   await page.mouse.move(0, 0);
 
   // Another account's username: the old one is kept, and the row shows the new one.

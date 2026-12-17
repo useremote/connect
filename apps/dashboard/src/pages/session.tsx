@@ -31,6 +31,7 @@ import { actions, deviceById, differsFromDefaults, getState, setState, toasts, u
 import { deviceIcon } from "../lib/icons";
 import { AdvancedSection, ConfirmDialog, Meta, SearchInput, cx } from "../components/common";
 import { ScopeSettings } from "../components/scope-settings";
+import { AccessPill } from "../components/access-countdown";
 import { ShortcutReferenceDialog, ShortcutSettings } from "../components/shortcut-reference";
 import { TransferMenu, TransferOverlay } from "../components/transfer";
 import { StreamControls, StreamStatsPanel, StreamStatus } from "../components/stream-panels";
@@ -166,6 +167,7 @@ export function SessionPage({ id, requestedAccess = defaultConnectAccess }: { id
   }, []);
 
   const device = useStore((s) => s.devices.find((d) => d.id === id));
+  const expiresAt = useStore((s) => s.me?.expiresAt);
   const settings = useStore((s) => s.sessionSettings[id] ?? s.sessionDefaults);
   const stats = useStore((s) => s.streamStats[id]) as ViewerStats | undefined;
   const connected = stats?.phase === "Connected";
@@ -341,7 +343,8 @@ export function SessionPage({ id, requestedAccess = defaultConnectAccess }: { id
         </div>
       )}
       {!toolbarHidden && (
-        <header className="flex h-[52px] shrink-0 items-center gap-1.5 border-b border-kumo-line px-2 sm:gap-3 sm:px-4">
+        <header className={cx("flex h-[52px] shrink-0 items-center gap-1.5 border-b border-kumo-line px-2 sm:gap-3 sm:px-4",
+          expiresAt && "max-sm:h-auto max-sm:flex-wrap max-sm:py-2")}>
           <DevIcon size={16} className="shrink-0 text-kumo-subtle" aria-hidden />
           <Text as="h1" bold truncate DANGEROUS_className="min-w-0">
             {device.name}
@@ -355,6 +358,8 @@ export function SessionPage({ id, requestedAccess = defaultConnectAccess }: { id
             </Meta>
           )}
           <span className="flex-1" />
+          <AccessPill expiresAt={expiresAt} />
+          <div className={cx("contents", expiresAt && "max-sm:flex max-sm:w-full max-sm:items-center max-sm:justify-end max-sm:gap-1.5")}>
           {/* One group, so every button sits the same distance from the next and only the dividers add room. */}
           <div className="flex items-center gap-1">
           <MonitorPicker id={id} selected={selected} offer={virtualDisplay} onAdvanced={() => setSettingsOpen(true)} reason={!connected ? "Connect to change displays." :
@@ -421,6 +426,7 @@ export function SessionPage({ id, requestedAccess = defaultConnectAccess }: { id
             Disconnect
           </Button>
           <Button variant="destructive" shape="square" aria-label="Disconnect" icon={<PowerIcon />} onClick={() => setConfirmDisconnect(true)} className="lg:hidden" />
+          </div>
         </header>
       )}
 

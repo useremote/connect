@@ -196,7 +196,7 @@ pub fn choices(dir: Option<&Path>) -> Choices {
 pub fn save(dir: Option<&Path>, choices: Choices) -> Result<(), String> {
     static SAVE: Mutex<()> = Mutex::new(());
     let _save = SAVE.lock().unwrap_or_else(|e| e.into_inner());
-    let dir = dir.ok_or("Remote cannot locate its settings.")?;
+    let dir = dir.ok_or("Remote Host cannot locate its settings.")?;
     let file = File { dashboard: choices.dashboard, mode: choices.mode.name() };
     let write = || -> Result<(), Box<dyn std::error::Error>> {
         fs::create_dir_all(dir)?;

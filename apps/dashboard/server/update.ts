@@ -16,6 +16,7 @@
 // are listed. Untrusted releases are excluded. Stable releases verify only against the stable key set and Dev releases only against the pre-release set (config.ts releasePins), so a pre-release key can't make a stable
 // release. Without pre-release keys, Dev releases are never listed.
 import { config, releasePins } from "./config.ts";
+import type { IncomingMessage } from "node:http";
 import { HttpError, cookies, jsonBody, send, type Routes } from "./http.ts";
 import { administrator, load, requireStepUp, update } from "./store.ts";
 import {
@@ -182,13 +183,25 @@ export function resetUpdateChecks() {
   pending.clear();
 }
 
-export const updateRoutes: Routes = {
-  "GET /api/update": async (_req, res) => send(res, 200, await checkForUpdates()),
+/** Update checks are for the Owner and Admins. app.ts routes them only to administrators; each handler checks again. */
+function requireAdministrator(req: IncomingMessage) {
+  if (!administrator(load(), cookies(req)[config.sessionCookie])) throw new HttpError(404, "Not found.");
+}
 
-  "POST /api/update/check": async (_req, res) => send(res, 200, await checkForUpdates(true)),
+export const updateRoutes: Routes = {
+  "GET /api/update": async (req, res) => {
+    requireAdministrator(req);
+    send(res, 200, await checkForUpdates());
+  },
+
+  "POST /api/update/check": async (req, res) => {
+    requireAdministrator(req);
+    send(res, 200, await checkForUpdates(true));
+  },
 
   "PUT /api/update/channel": async (req, res) => {
     const { channel } = await jsonBody<{ channel: Channel }>(req);
+    requireAdministrator(req);
     if (!isChannel(channel)) throw new HttpError(400, "Choose Stable or Dev.");
     update((data) => {
       if (!administrator(data, cookies(req)[config.sessionCookie])) throw new HttpError(403, "Only admins can change the update channel.");

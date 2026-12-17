@@ -17,6 +17,9 @@ export const orientations: { value: Orientation; label: string }[] = [
 /** What a virtual display can be made at: the driver's own bounds, the same on the host (VirtualDisplay::kModeMin, kModeMax). */
 export const MODE_MIN = 480;
 export const MODE_MAX = 4096;
+/** A new refresh rate for a virtual display, up to the stream's top frame rate (layout.rs HZ_MIN, HZ_MAX on the host). */
+export const HZ_MIN = 24;
+export const HZ_MAX = 240;
 
 /**
  * The display's current orientation. A display reported upright by its mode (taller than wide) is portrait even when
@@ -70,5 +73,13 @@ export function sizeReason(width: number, height: number, remake: boolean, strea
   if (Math.max(width, height) > streamMax) return `The encoder and browsers stop at ${streamMax} pixels on a side.`;
   if (Math.min(width, height) < streamMin) return `Streams start at ${streamMin} pixels on a side.`;
   if (remake && Math.min(width, height) < MODE_MIN) return `A virtual display starts at ${MODE_MIN} pixels on a side.`;
+  if (remake && (width % 2 !== 0 || height % 2 !== 0)) return "A virtual display needs an even number of pixels on each side.";
+  return "";
+}
+
+/** Why a new refresh rate cannot be used for a virtual display, or "" when it can. */
+export function refreshReason(hz: number): string {
+  if (!Number.isInteger(hz)) return "Use a whole number of hertz.";
+  if (hz < HZ_MIN || hz > HZ_MAX) return `Choose ${HZ_MIN} to ${HZ_MAX} Hz.`;
   return "";
 }

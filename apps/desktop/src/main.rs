@@ -1088,10 +1088,10 @@ async fn fetch_releases(repo: &str, token: Option<&str>) -> Result<Vec<GitHubRel
         // Same wording as checkFailure in packages/shared/releases.ts.
         let setting = "REMOTE_UPDATE_TOKEN in this computer's environment";
         return Err(match (status.as_u16(), token.is_some()) {
-            (404, false) => format!("The GitHub repository {repo} is private, so Remote can't read its releases. Set {setting} to a token that can read it."),
+            (404, false) => format!("The GitHub repository {repo} is private, so Remote Host can't read its releases. Set {setting} to a token that can read it."),
             (404, true) => format!("GitHub couldn't find {repo}, or the token in {setting} can't read it."),
             (401, _) => format!("GitHub didn't accept the token in {setting}."),
-            (403 | 429, _) => "GitHub is limiting requests right now. Remote tries again in a few minutes.".into(),
+            (403 | 429, _) => "GitHub is limiting requests right now. Remote Host tries again in a few minutes.".into(),
             (code, _) => format!("GitHub answered {code} for {repo}."),
         });
     }
@@ -1160,7 +1160,7 @@ async fn check_update(app: AppHandle, host: State<'_, Host>) -> Result<ReleaseCh
         Offer::Update(newer) => check.releases = newer.iter().filter_map(|&i| take(i)).collect(),
         Offer::Downgrade(i) => check.downgrade = take(*i),
         Offer::DowngradeBlocked(i) => {
-            check.blocked = Some(format!("{} {} can't read the settings this version saved, so Remote stays on {current} until {} has a newer version.",
+            check.blocked = Some(format!("{} {} can't read the settings this version saved, so Remote Host stays on {current} until {} has a newer version.",
                 verified[*i].1.label(), format_version(&verified[*i].0), selected.label()));
         }
         Offer::Nothing => {}
@@ -1184,8 +1184,8 @@ async fn check_update(app: AppHandle, host: State<'_, Host>) -> Result<ReleaseCh
         check.blocked = if !trust.any() {
             Some("No release signing key is configured.".into())
         } else if offered.is_empty() && incompatible {
-            Some(if dashboard.is_some() { "A newer Remote needs a different dashboard version. Update the dashboard first." }
-                else { "A newer Remote needs a different dashboard version. Connect to the dashboard to check it." }.into())
+            Some(if dashboard.is_some() { "A newer Remote Host needs a different dashboard version. Update the dashboard first." }
+                else { "A newer Remote Host needs a different dashboard version. Connect to the dashboard to check it." }.into())
         } else if offered.is_empty() && rejected {
             Some("A newer release could not be verified. Check the release signature and installer files.".into())
         } else { None };
@@ -1208,9 +1208,9 @@ fn eligible(now: &Version, selected: channel::Channel, target: &Version, target_
         Equal => Err("That release isn't newer than this version.".into()),
         Less if !downgrade => Err("That release isn't newer than this version.".into()),
         Less if channel::of_version(&now.3).is_some_and(|c| selected.accepts(c)) =>
-            Err("Remote installs an older release only after you move to a more stable channel.".into()),
+            Err("Remote Host installs an older release only after you move to a more stable channel.".into()),
         Less if !offered_downgrade => Err("That older release wasn't offered by the last check. Check for updates again.".into()),
-        Less if data_schema < datadir::DATA_SCHEMA => Err(format!("Remote {} can't read the settings this version saved.", format_version(target))),
+        Less if data_schema < datadir::DATA_SCHEMA => Err(format!("Remote Host {} can't read the settings this version saved.", format_version(target))),
         Less => Ok(()),
     }
 }
@@ -1295,7 +1295,7 @@ fn launch_notice(terminal: bool, power: &[power::Action]) -> Option<(String, Str
     if !body.is_empty() {
         body.push(' ');
     }
-    body.push_str("To turn it off, disconnect in Remote and open Settings.");
+    body.push_str(&format!("To turn it off, disconnect in {} and open Settings.", channel::display_name()));
     Some((title.into(), body))
 }
 
@@ -1344,7 +1344,7 @@ fn watch(app: AppHandle) {
                     let had_terminal = last.as_ref().is_some_and(|l| l.terminal.is_some());
                     if let (Some(who), false) = (&shown.terminal, had_terminal) {
                         tray::notify(&app, "Terminal opened from the dashboard".into(),
-                            format!("{who} opened a terminal on this computer. It can do anything your Windows account can. End it in Remote."));
+                            format!("{who} opened a terminal on this computer. It can do anything your Windows account can. End it in {}.", channel::display_name()));
                         if let Some(w) = app.get_webview_window("main") {
                             let _ = w.request_user_attention(Some(tauri::UserAttentionType::Critical));
                         }
@@ -1399,7 +1399,7 @@ fn main() {
             let dir = app.path().app_config_dir().ok();
             #[cfg(debug_assertions)]
             let dir = std::env::var_os("REMOTE_TEST_DIR").map(PathBuf::from).or(dir);
-            // Data saved by a newer Remote is never touched: refuse to run before anything reads or writes it.
+            // Data saved by a newer Remote Host is never touched: refuse to run before anything reads or writes it.
             if let Some(dir) = dir.as_deref() {
                 if let Err(error) = datadir::prepare(dir) {
                     datadir::refuse(dir, &error);
@@ -1455,7 +1455,8 @@ fn main() {
                     }
                     static TOLD: AtomicBool = AtomicBool::new(false);
                     if !TOLD.swap(true, Ordering::SeqCst) {
-                        tray::notify(app, "Remote is still running".into(), "Open Remote from the notification area.".into());
+                        let name = channel::display_name();
+                        tray::notify(app, format!("{name} is still running"), format!("Open {name} from the notification area."));
                     }
                 }
             }
@@ -1466,7 +1467,7 @@ fn main() {
             vdd::vdd_status, vdd::vdd_install, vdd::vdd_uninstall, virtual_display_status, edit_displays, set_virtual_display, set_virtual_display_dashboard,
             transfer_status, set_transfer_policy, cancel_transfer, send_file])
         .run(context)
-        .expect("Remote could not start");
+        .expect("Remote Host could not start");
 }
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 // Dashboard boundary for the same-origin server and stream client.
 import type { Access, ConnectPhase, Device, DeviceSettings, DeviceType, Me, PersonalSettings, ReleaseCheck, ServerSettings, SignInMethods } from "./types";
-import type { DevicePolicy, UserPermissionEdit } from "./types";
+import type { DevicePolicy, OutgoingInvitation, UserPermissionEdit } from "./types";
 
 /** A computer waiting to be paired, as the dashboard server saw it connect. Only the owner sees this. */
 export interface PairingPreview {
@@ -41,15 +41,17 @@ export interface InviteRequest {
   hours?: number;
   role?: "Admin" | "User";
   delivery: "copy";
+  /** Who it is for, up to 60 characters, to tell it apart in Users. Optional. */
+  label?: string;
 }
 
 export interface Backend {
   // devices
   /** The computer waiting with this code and the address it connected from, without pairing it or using the code up. */
   previewDevice(pairingCode: string): Promise<PairingPreview>;
-  /** Pairs the computer showing this code. Its name and icon come from the Remote app. */
+  /** Pairs the computer showing this code. Its name and icon come from Remote Host. */
   addDevice(pairingCode: string): Promise<void>;
-  /** A code for the Remote app, with this dashboard's address in front (host[:port]/XXXXX-XXXXX). A new one replaces the last. May ask the owner to confirm it's them. */
+  /** A code for Remote Host, with this dashboard's address in front (host[:port]/XXXXX-XXXXX). A new one replaces the last. May ask the owner to confirm it's them. */
   createPairingCode(): Promise<{ code: string; expiresIn: number }>;
   /** Withdraws the code from createPairingCode, if it is still unused. */
   cancelPairingCode(): Promise<void>;
@@ -102,6 +104,12 @@ export interface Backend {
   savePreferences(settings: Partial<PersonalSettings>): Promise<void>;
   /** Cancels an unclaimed invitation. */
   removeUser(id: string): Promise<void>;
+  /** Invitations nobody has used yet: every one for the Owner, an Admin's own for an Admin. */
+  listInvitations(): Promise<OutgoingInvitation[]>;
+  /** The link or the PIN of one invitation, to copy. May ask the person to confirm it's them. */
+  copyInvitation(id: string, what: "link" | "pin"): Promise<string>;
+  /** Deletes an invitation nobody has used yet. Its link and PIN stop working. */
+  deleteInvitation(id: string): Promise<void>;
   renamePasskey(id: string, name: string): Promise<void>;
   deletePasskey(id: string): Promise<void>;
   /** Called once at startup. Resolve with the signed-in user if a session already exists, or null. */
@@ -127,7 +135,7 @@ export interface Backend {
   disableAuthenticator(): Promise<void>;
 
   // server
-  /** Releases on GitHub newer than this dashboard, newest first. The dashboard cannot install them; its owner updates the deployment. */
+  /** Releases on GitHub newer than this dashboard, newest first. The Owner and Admins only. The dashboard cannot install them; its owner updates the deployment. */
   checkForUpdates(): Promise<ReleaseCheck>;
   saveServer(settings: ServerSettings): Promise<void>;
 }

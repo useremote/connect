@@ -81,13 +81,13 @@ pub fn engine_path() -> Result<PathBuf, String> {
     let engine = match env::var_os("REMOTE_ENGINE") {
         Some(path) => PathBuf::from(path),
         None => env::current_exe()
-            .map_err(|_| "Cannot locate Remote.")?
+            .map_err(|_| "Cannot locate Remote Host.")?
             .with_file_name(if cfg!(windows) { "remote-engine.exe" } else { "remote-engine" }),
     };
     if engine.is_absolute() && engine.is_file() {
         Ok(engine)
     } else {
-        Err(format!("Remote Engine is missing. Reinstall Remote, or put remote-engine.exe in {}.", engine.parent().map_or("the app folder".into(), |p| p.display().to_string())))
+        Err(format!("Remote Engine is missing. Reinstall Remote Host, or put remote-engine.exe in {}.", engine.parent().map_or("the app folder".into(), |p| p.display().to_string())))
     }
 }
 
@@ -593,7 +593,7 @@ async fn supervise(origin: String, state: Shared, wake: Arc<Notify>, mut hold: w
                 set(&state, |s| s.problem = None);
             }
             Ended::Replaced => {
-                set(&state, |s| s.problem = Some("Another Remote app connected as this computer. Reopen Remote to take over.".into()));
+                set(&state, |s| s.problem = Some("Another copy of Remote Host connected as this computer. Reopen Remote Host to take over.".into()));
                 wake.notified().await;
             }
             Ended::Dropped(problem) => {
@@ -970,6 +970,7 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                     Message::Text(raw) => {
                         let Ok(data) = serde_json::from_str::<Value>(&raw) else { continue; };
                         let id = data["id"].as_str().unwrap_or_default();
+                        if !dashboard_may(data["op"].as_str()) { continue; }
                         match data["op"].as_str() {
                             Some("identity") if validated => {
                                 crate::sync_identity(&data);
@@ -1208,6 +1209,15 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
     }
 }
 
+/// What the dashboard may ask of this computer over the bridge, whoever is signed in there. Checking for and
+/// installing an update of this app is not on the list: only the person at this computer starts one, from the app's
+/// own window (main.rs check_update and install_update are window commands, and no remote page can reach them).
+const DASHBOARD_OPS: &[&str] = &["identity", "paired", "start", "stop", "input", "stats", "tune", "access", "permissions", "transfer", "wake", "power"];
+
+fn dashboard_may(op: Option<&str>) -> bool {
+    op.is_some_and(|op| DASHBOARD_OPS.contains(&op))
+}
+
 // Dropping the session kills capture, including on disconnect, Stop and app exit.
 struct Engine {
     id: String,
@@ -1397,6 +1407,24 @@ mod tests {
         handshake::server::{Request, Response},
         protocol::CloseFrame,
     };
+
+    #[test]
+    fn the_dashboard_can_never_start_an_update() {
+        for op in ["update", "check_update", "install_update", "update-check", "update-install", "updates", "open_release"] {
+            assert!(!dashboard_may(Some(op)), "{op}");
+        }
+        assert!(!dashboard_may(None));
+        // Every op the bridge answers is on the list, and nothing else is.
+        let source = include_str!("bridge.rs");
+        let start = source.find("match data[\"op\"].as_str() {").unwrap();
+        let end = start + source[start..].find("_ => continue,").unwrap();
+        let mut handled: Vec<&str> = source[start..end].split("Some(\"").skip(1).map(|rest| &rest[..rest.find('"').unwrap()]).collect();
+        handled.sort();
+        handled.dedup();
+        let mut listed = DASHBOARD_OPS.to_vec();
+        listed.sort();
+        assert_eq!(handled, listed);
+    }
 
     #[test]
     fn protocol_matches_the_dashboard_package() {

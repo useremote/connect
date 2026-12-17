@@ -38,7 +38,7 @@
 **Remote** is a self-hosted remote desktop product made of three parts:
 
 - **Dashboard.** A web app and Node server you run yourself. It lists your computers, decides who may connect and how, and relays the stream to a browser.
-- **Host app.** A Windows desktop app (Tauri 2 and Rust) that runs on each computer you want to reach. The person at that computer can always narrow what the dashboard allows.
+- **Remote Host.** A Windows desktop app (Tauri 2 and Rust) that runs on each computer you want to reach. The person at that computer can always narrow what the dashboard allows.
 - **Engine.** A headless C++ capture and encode process, a fork of [Moonlight Web](https://github.com/linckosz/moonlight-web), that the host app starts only while someone is streaming.
 
 The host app connects **out** to the dashboard over an authenticated WebSocket, so the computers need no inbound ports. The dashboard relays video, audio and checked input between the host and the viewer's browser.
@@ -127,7 +127,7 @@ The dashboard binds to loopback by default, requires a server-side session on ev
 - [Security](docs/security.md)
 - [Streaming engine](docs/engine.md)
 - [Dashboard app](apps/dashboard/README.md)
-- [Host app](apps/desktop/README.md)
+- [Remote Host](apps/desktop/README.md)
 
 ## Streaming engine and attribution
 

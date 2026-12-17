@@ -59,6 +59,9 @@ fn arrange(rows: &[Screen], before: &[Screen]) -> Result<(), String> {
     Ok(())
 }
 
+/// "1680 × 1050 at 100 Hz".
+fn label(m: Mode) -> String { format!("{} × {} at {} Hz", m.width, m.height, m.hz) }
+
 fn change_layout(change: Change, saved: Mode) -> Result<(), String> {
     let before = active();
     change.validate(&before)?;
@@ -71,40 +74,24 @@ fn change_layout(change: Change, saved: Mode) -> Result<(), String> {
         Change::Remove(id) => Windows.apply(&format!(r"\\.\DISPLAY{id}"), None),
         Change::Add => {
             if let Some(name) = spare() { return Windows.apply(&name, Some(saved)); }
-            super::driver_settings::configure(count + 1, &[saved])?;
-            for _ in 0..60 {
-                std::thread::sleep(std::time::Duration::from_millis(200));
-                if !allowed() { return Err("Display controls are off.".into()); }
-                let now = active();
-                if before.iter().any(|s| !now.iter().any(|r| r.id == s.id && r.virtualized == s.virtualized)) { continue; }
-                if let Some(new) = now.iter().find(|s| s.virtualized && !before.iter().any(|r| r.id == s.id)) {
-                    return Windows.apply(&new.device(), Some(saved));
-                }
-                if let Some(name) = spare() { return Windows.apply(&name, Some(saved)); }
-            }
-            Err("Windows did not start another virtual display.".into())
+            super::driver_settings::save(count + 1, &[saved])?;
+            Err(format!("Another virtual display at {} is saved. The driver adds it when it next starts, so restart this computer.", label(saved)))
         }
         Change::Arrange(rows) => {
-            let mut modes = Vec::new();
+            let mut modes: Vec<Mode> = Vec::new();
             for row in rows {
                 let rc = set_screen(row, CDS_TEST);
                 if rc == DISP_CHANGE_SUCCESSFUL { continue; }
                 if !row.virtualized { return Err(format!("Windows refused that resolution or refresh rate ({rc}).")); }
-                modes.push(row.mode());
+                if !modes.contains(&row.mode()) { modes.push(row.mode()); }
             }
-            if !modes.is_empty() {
-                super::driver_settings::configure(count, &modes)?;
-                for _ in 0..60 {
-                    std::thread::sleep(std::time::Duration::from_millis(200));
-                    if !allowed() { return Err("Display controls are off.".into()); }
-                    let now = active();
-                    if change.validate(&now).is_ok() && rows.iter().all(|s| set_screen(s, CDS_TEST) == DISP_CHANGE_SUCCESSFUL) {
-                        return arrange(rows, &now);
-                    }
-                }
-                return Err("Windows did not accept the custom virtual display mode.".into());
-            }
-            arrange(rows, &before)
+            if modes.is_empty() { return arrange(rows, &before); }
+            // The driver lists a new mode only when it starts. Its RELOAD_DRIVER command crashes its host process
+            // (an access violation in WUDFx02000.dll), and after a few crashes Windows stops restarting the device, so
+            // the mode is saved for the next start and nothing is reloaded.
+            super::driver_settings::save(count, &modes)?;
+            let names: Vec<String> = modes.iter().map(|&m| label(m)).collect();
+            Err(format!("The virtual display driver doesn't list {} yet. Remote Host saved it, and the driver lists it after this computer restarts. Apply it again then.", names.join(", ")))
         }
     }
 }

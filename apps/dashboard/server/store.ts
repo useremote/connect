@@ -97,6 +97,17 @@ export interface Grant {
   pinTries?: number;
   /** The role the invitation gives the account that claims it. */
   role?: MemberRole;
+  /**
+   * The account id of whoever made the invitation: the Owner or an Admin. An unclaimed invitation is revoked as soon as
+   * its maker can no longer invite (dropDeadInvites). Links from before this was recorded are dropped.
+   */
+  createdBy?: string;
+  /** When the invitation was made. */
+  createdAt?: number;
+  /** A name the maker gave the invitation, to tell it apart in Users. Not secret. */
+  label?: string;
+  /** The link token and PIN, sealed with AES-256-GCM (invite-secrets.ts), so the maker can copy them again. Unclaimed only. */
+  sealed?: string;
   /** The User's extra permissions (permissions.ts). New grants are saved with every switch set; see normalizeElevated. */
   permissions?: { clipboard?: boolean; files?: boolean; elevated?: boolean; terminal?: boolean };
 }
@@ -221,11 +232,34 @@ export function load(): AuthData {
       // Existing files predate revisions. Keep their sessions valid until an edit.
       cached = { key, data: { ...empty(), ...data, revision: data.revision ?? data.owner?.id ?? "" } };
     }
-    return structuredClone(cached.data);
+    return dropDeadInvites(structuredClone(cached.data));
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code === "ENOENT") return empty();
     throw e;
   }
+}
+
+/** Whether this account may hand out invitations now: the Owner, or an Admin whose access was approved and hasn't ended. */
+export function mayInvite(data: AuthData, id: string | undefined): boolean {
+  if (!id || !data.owner) return false;
+  if (id === ownerUserId(data)) return true;
+  return memberRole(data, id) === "Admin" && data.grants.some(g => g.userId === id && g.accepted && active(g));
+}
+
+/**
+ * Unclaimed invitations that can no longer be used are gone the moment they stop working, on every load, so no request
+ * sees them: links past their ten minutes, links whose maker was deleted, demoted or whose access ended, Admin links whose
+ * maker is no longer the Owner, and links from before the maker was recorded. The next save writes the result.
+ */
+export function dropDeadInvites(data: AuthData, now = Date.now()): AuthData {
+  const grants = data.grants;
+  if (!grants.some(g => g.digest && !g.userId)) return data;
+  data.grants = grants.filter(g => {
+    if (!g.digest || g.userId) return true;
+    if (g.inviteUntil <= now || !g.createdBy) return false;
+    return g.role === "Admin" ? g.createdBy === ownerUserId(data) : mayInvite(data, g.createdBy);
+  });
+  return data;
 }
 
 function save(data: AuthData) {

@@ -28,6 +28,7 @@ const credential = randomBytes(32).toString("base64url");
 const modes = { full: "Admin Control", user: "Control", view: "View Only" };
 const members = Object.keys(modes);
 const username = access => access;
+const expiry = Date.now() + 600_000;
 update(d => {
   d.owner = { id: "owner", name: "Owner", username: "owner" };
   d.devices.push({ id, name, type: "desktop", credentialHash: hashToken(credential), settings: {} });
@@ -36,7 +37,7 @@ update(d => {
     // A User's stored Admin Control grant with elevated keys is from before they needed an Admin account: it is held to Control.
     (d.members ??= []).push({ id: username(access), username: username(access), name: access === "full" ? "Test Member" : access + " member", createdAt: new Date().toISOString() });
     d.grants.push({ id: access, deviceId: id, userId: username(access), access, accepted: true,
-      expiresAt: access === "user" ? Date.now() + 600_000 : null, inviteUntil: 0, ...(access === "full" ? { permissions: { elevated: true } } : {}) });
+      expiresAt: access === "user" ? expiry : null, inviteUntil: 0, ...(access === "full" ? { permissions: { elevated: true } } : {}) });
   }
   // An Admin has Admin Control on every device without a grant.
   d.members.push({ id: "admin", username: "admin", name: "Admin member", role: "Admin", createdAt: new Date().toISOString() });
@@ -105,11 +106,52 @@ async function capture(page, file) {
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
   if (process.env.REMOTE_EVIDENCE) await page.screenshot({ path: join(process.env.REMOTE_EVIDENCE, file + ".png"), animations: "disabled" });
 }
+const savePreference = (page, body) => page.evaluate(body => fetch("/api/preferences", {
+  method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+}).then(res => res.status), body);
+
+async function checkExpiryTooltip(page, timer, hour12, keyboard = false) {
+  const expected = await page.evaluate(({ expiry, hour12 }) => {
+    const end = new Date(expiry);
+    const day = end.toDateString() === new Date().toDateString() ? "today" : "tomorrow";
+    const time = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit", hour12 }).format(end);
+    return `Expires ${day} at ${time}`;
+  }, { expiry, hour12 });
+  if (keyboard) await timer.focus();
+  else await timer.hover();
+  const tooltip = page.locator(".kumo-tooltip-popup").filter({ visible: true });
+  await tooltip.waitFor();
+  assert.equal(await tooltip.innerText(), expected);
+}
 
 try {
   await once(server, "listening");
   host = await connectHost();
   browser = await chromium.launch({ executablePath: process.env.REMOTE_CHROMIUM });
+  const breadcrumbs = page => page.getByRole("navigation", { name: /breadcrumb/i });
+  {
+    const page = await openPage(ownerToken, 1280);
+    const devicePath = "/devices/" + id;
+    await page.goto(origin + devicePath);
+    await breadcrumbs(page).getByRole("link", { name: "Devices", exact: true }).click();
+    await page.waitForURL(origin + "/devices");
+    await page.goto(origin + devicePath + "/settings");
+    const viewerSettings = page.locator("#viewer-settings");
+    await viewerSettings.waitFor();
+    assert.ok(await viewerSettings.evaluate(el => el.compareDocumentPosition(document.querySelector("#device-settings")) & Node.DOCUMENT_POSITION_FOLLOWING));
+    await capture(page, "device-settings-order");
+    await breadcrumbs(page).getByRole("link", { name, exact: true }).click();
+    await page.waitForURL(origin + devicePath);
+    await page.goto(origin + devicePath + "/settings");
+    const devicesCrumb = breadcrumbs(page).getByRole("link", { name: "Devices", exact: true });
+    await devicesCrumb.focus();
+    await devicesCrumb.press("Enter");
+    await page.waitForURL(origin + "/devices");
+    await page.goto(origin + "/settings?from=devices");
+    await breadcrumbs(page).getByRole("link", { name: "Settings", exact: true }).click();
+    await page.waitForURL(origin + "/settings");
+    await page.context().close();
+  }
   const cases = [
     { key: "owner", grant: "full", access: "view", width: 1280, token: ownerToken },
     { key: "admin-member", grant: "full", access: "full", width: 1280, token: memberSession("admin") },
@@ -124,6 +166,18 @@ try {
     const trigger = chooseAccess(page);
     for (const [surface, path] of [["list", "/devices"], ["overview", "/devices/" + id]]) {
       await page.goto(origin + path);
+      if (key === "user-member") {
+        const timer = page.locator("header").getByTestId("access-countdown");
+        if (surface === "list") {
+          await checkExpiryTooltip(page, timer, true);
+          await capture(page, "dashboard-expiry-12h");
+          assert.equal(await savePreference(page, { clock: "24h" }), 200);
+        } else {
+          await checkExpiryTooltip(page, timer, false, true);
+          await capture(page, "dashboard-expiry-24h");
+          await page.keyboard.press("Escape");
+        }
+      }
       const connectIcon = page.getByRole("button", { name: /^Connect to .* in .* mode$/ }).locator("svg path").first();
       assert.equal(await connectIcon.getAttribute("d"), powerPath, `${key} ${surface}: Connect shows the power icon`);
       await trigger.focus();
@@ -179,6 +233,21 @@ try {
       throw new Error(`${key} connection stalled at ${page.url()}. ${errors.join(" ")} ${await page.locator("body").innerText()}`, { cause });
     }
     await activeMode(page, access).waitFor();
+    const sessionTimer = page.locator("header").getByTestId("access-pill");
+    if (key === "user-member") {
+      await checkExpiryTooltip(page, sessionTimer, false);
+      await capture(page, "session-expiry-24h");
+      await page.mouse.move(640, 400);
+      await page.setViewportSize({ width: 390, height: 800 });
+      const disconnectButton = page.getByRole("button", { name: "Disconnect", exact: true });
+      const [timerBox, buttonBox] = await Promise.all([sessionTimer.boundingBox(), disconnectButton.boundingBox()]);
+      assert.ok(timerBox && buttonBox && timerBox.y + timerBox.height <= buttonBox.y && buttonBox.x + buttonBox.width <= 390);
+      assert.ok(await page.locator("header h1").evaluate(el => el.clientWidth > 0));
+      await capture(page, "session-expiry-mobile");
+      await page.setViewportSize({ width, height: 800 });
+    } else {
+      assert.equal(await sessionTimer.count(), 0);
+    }
     assert.equal(starts.at(-1).access, access);
     assert.equal(starts.at(-1).permissions.input, access !== "view");
     const canvas = viewer(page).locator("canvas");
@@ -215,9 +284,6 @@ try {
     await entry.first().waitFor({ state: "hidden" });
     return text;
   };
-  const savePreference = (page, body) => page.evaluate(body => fetch("/api/preferences", {
-    method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
-  }).then(res => res.status), body);
   {
     const page = await openPage(ownerToken, 1280);
     await page.goto(origin + "/settings");
@@ -300,7 +366,11 @@ try {
   // From Devices the admin can cancel or confirm replacing this exact session.
   await owner.goto(origin + "/devices");
   const connect = owner.getByRole("button", { name: `Connect to ${name} in View Only mode` });
-  await connect.focus();
+  try {
+    await connect.focus();
+  } catch (cause) {
+    throw new Error(`The takeover button did not appear at ${owner.url()}: ${await owner.locator("body").innerText()}`, { cause });
+  }
   await owner.keyboard.press("Enter");
   const takeover = owner.getByRole("dialog", { name: "Disconnect and connect?" });
   await takeover.waitFor();

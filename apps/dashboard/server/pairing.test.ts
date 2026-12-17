@@ -348,7 +348,7 @@ test("discovery drops port zero and contains both kinds of send failure", async 
 });
 
 test("changes are accepted only from the dashboard's own origin, never from another spelling of this computer", async () => {
-  // The Remote app reaches a local dashboard at 127.0.0.1, so the page it opens for Pair on device must be on the
+  // Remote Host reaches a local dashboard at 127.0.0.1, so the page it opens for Pair on device must be on the
   // dashboard's own origin (localhost), or signing in there is refused. The check itself stays strict.
   const send = (from: string) => fetch(base + "/api/devices/requests/preview", {
     method: "POST", headers: { origin: from, cookie: owner, "content-type": "application/json" }, body: JSON.stringify({ request: "x".repeat(43) }),

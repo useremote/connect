@@ -238,10 +238,10 @@ mod win {
     }
 
     fn command(minimized: bool) -> Result<Vec<u16>, String> {
-        let path = std::env::current_exe().map_err(|_| "Cannot locate Remote.")?;
+        let path = std::env::current_exe().map_err(|_| "Cannot locate Remote Host.")?;
         let command = run_value(path.as_os_str(), minimized);
         if command.len() > 260 {
-            return Err("The path to Remote is too long for Windows startup.".into());
+            return Err("The path to Remote Host is too long for Windows startup.".into());
         }
         Ok(command)
     }

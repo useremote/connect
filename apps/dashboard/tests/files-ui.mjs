@@ -112,8 +112,8 @@ function onHost(raw, binary) {
   }
 }
 
-async function pageFor(width, token) {
-  const context = await browser.newContext({ viewport: { width, height: 900 }, reducedMotion: "reduce", acceptDownloads: true });
+async function pageFor(width, token, extra = {}) {
+  const context = await browser.newContext({ viewport: { width, height: 900 }, reducedMotion: "reduce", acceptDownloads: true, ...extra });
   const page = await context.newPage();
   page.setDefaultTimeout(6500);
   page.errors = [];
@@ -141,8 +141,24 @@ async function owner() {
   await list.getByRole("button", { name: "Documents", exact: true }).click();
   const documentsList = page.getByLabel("Contents of Documents");
   await documentsList.getByText("notes.txt").waitFor();
-  await documentsList.getByRole("button", { name: "Reports", exact: true }).waitFor();
+  await documentsList.getByRole("row", { name: /Reports/ }).waitFor();
   await capture(page, "files-documents");
+
+  // The path bar and the filter sit on one row at the same height, and the filter is not the shorter of the two.
+  const bar = await page.getByRole("navigation", { name: "Folder path" }).boundingBox();
+  const box = await page.getByRole("textbox", { name: "Filter this folder" }).boundingBox();
+  assert.ok(Math.abs(bar.height - box.height) <= 1, `path bar and filter share a height (${bar.height} and ${box.height})`);
+  assert.ok(Math.abs(bar.y - box.y) <= 1, "path bar and filter share a row");
+  assert.ok(box.width >= 200, `the filter is wide enough to type in (${box.width})`);
+
+  // One click only selects. A folder opens on double click, a click on the name never opens it.
+  await documentsList.getByRole("row", { name: /Reports/ }).click();
+  assert.equal(await documentsList.getByRole("row", { name: /Reports/ }).getAttribute("aria-selected"), "true");
+  await page.getByText("Reports selected").waitFor();
+  assert.equal(await page.getByLabel("Contents of Documents\\Reports").count(), 0, "a single click does not open the folder");
+  await documentsList.getByRole("row", { name: /notes\.txt/ }).click();
+  await page.getByText("notes.txt selected, 94 KB").waitFor();
+  assert.equal(received.filter(m => m.msg?.t === "get").length, 0, "a single click on a file downloads nothing");
 
   // Upload with the button and the file picker.
   const first = Buffer.from("first upload\n".repeat(10000));
@@ -150,6 +166,7 @@ async function owner() {
   await page.getByRole("button", { name: "Upload" }).click();
   await (await chooser).setFiles({ name: "plan.txt", mimeType: "text/plain", buffer: first });
   await documentsList.getByText("plan.txt").waitFor();
+  assert.equal(await documentsList.getByRole("row", { name: /plan\.txt/ }).getAttribute("aria-selected"), "true", "the uploaded file is selected");
   assert.deepEqual(documents.get("plan.txt"), first, "the computer has every byte");
   const put = received.find(m => m.msg?.t === "put");
   assert.equal(put.msg.conflict, "fail", "never overwrites unless asked");
@@ -173,6 +190,8 @@ async function owner() {
 
   // Right-click a file to download it to this device.
   await documentsList.getByRole("row", { name: /notes\.txt/ }).click({ button: "right" });
+  assert.equal(await page.getByRole("menuitem", { name: "Copy path" }).count(), 0, "there is no Copy path action");
+  assert.deepEqual(await page.getByRole("menuitem").allTextContents(), ["Download", "Rename"]);
   const download = page.waitForEvent("download");
   await page.getByRole("menuitem", { name: "Download", exact: true }).click();
   const file = await download;
@@ -195,8 +214,11 @@ async function owner() {
   await capture(page, "files-renamed");
 
   // Into a folder, and back with the folder path.
-  await documentsList.getByRole("button", { name: "Reports", exact: true }).click();
-  await page.getByLabel("Contents of Documents\\Reports").getByText("This folder is empty").waitFor();
+  await documentsList.getByRole("row", { name: /Reports/ }).dblclick();
+  const reportsList = page.getByLabel("Contents of Documents\\Reports");
+  await reportsList.getByText("This folder is empty").waitFor();
+  await reportsList.getByRole("button", { name: "Upload files" }).waitFor();
+  assert.equal(await page.getByRole("textbox", { name: "Filter this folder" }).isDisabled(), true, "nothing to filter in an empty folder");
   await page.getByRole("navigation", { name: "Folder path" }).getByRole("button", { name: "Documents", exact: true }).click();
   await documentsList.getByText("plan-final.txt").waitFor();
 
@@ -248,11 +270,25 @@ async function owner() {
 
   // Keyboard: arrows move the selection and Enter opens a folder. Up, Back and Forward move through the history.
   await documentsList.getByRole("row", { name: /Locked/ }).focus();
+  // Typing letters jumps to the item that starts with them.
+  await page.keyboard.type("no");
+  assert.equal(await page.evaluate(() => document.activeElement?.dataset.name), "notes.txt");
+  await page.keyboard.press("Home");
   await page.keyboard.press("ArrowDown");
   assert.equal(await page.evaluate(() => document.activeElement?.dataset.name), "Reports");
   await page.keyboard.press("Enter");
   await page.getByLabel("Contents of Documents\\Reports").getByText("This folder is empty").waitFor();
   await page.getByRole("button", { name: "Up one level" }).click();
+  await documentsList.getByText("notes.txt").waitFor();
+  // The filter is one shortcut away from the list, and its first arrow press goes back to the rows.
+  await documentsList.getByRole("row", { name: /notes\.txt/ }).focus();
+  await page.keyboard.press("Control+f");
+  assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("aria-label")), "Filter this folder");
+  await page.keyboard.press("ArrowDown");
+  assert.equal(await page.evaluate(() => document.activeElement?.tagName), "TR");
+  await page.keyboard.press("Alt+ArrowUp");
+  await page.getByLabel(`Contents of ${name}`).waitFor();
+  await page.getByRole("button", { name: "Back" }).click();
   await documentsList.getByText("notes.txt").waitFor();
   await page.getByRole("button", { name: "Back" }).click();
   await page.getByLabel("Contents of Documents\\Reports").waitFor();
@@ -260,7 +296,7 @@ async function owner() {
   await documentsList.getByText("notes.txt").waitFor();
 
   // A folder the account can not open shows the reason in the list, with no toast.
-  await documentsList.getByRole("button", { name: "Locked", exact: true }).click();
+  await documentsList.getByRole("row", { name: /Locked/ }).dblclick();
   const locked = page.getByLabel("Contents of Documents\\Locked");
   await locked.getByText("Can't open this folder").waitFor();
   await locked.getByRole("button", { name: "Try again" }).waitFor();
@@ -277,11 +313,25 @@ async function owner() {
 }
 
 async function narrow() {
-  const page = await pageFor(390, ownerToken);
+  const page = await pageFor(390, ownerToken, { hasTouch: true, isMobile: true });
   await page.goto(`${origin}/devices/${id}/files`);
   await page.getByLabel(`Contents of ${name}`).getByRole("button", { name: "Documents", exact: true }).click();
   await page.getByLabel("Contents of Documents").getByText("notes.txt").waitFor();
   await capture(page, "files-narrow");
+  await page.getByLabel("Contents of Documents").getByRole("row", { name: /Reports/ }).click();
+  await page.getByLabel("Contents of Documents\\Reports").getByText("This folder is empty").waitFor();
+  await capture(page, "files-narrow-folder");
+  await page.close();
+}
+
+async function wide() {
+  const page = await pageFor(1920, ownerToken);
+  await page.goto(`${origin}/devices/${id}/files`);
+  await page.getByLabel(`Contents of ${name}`).getByRole("button", { name: "Documents", exact: true }).click();
+  const list = page.getByLabel("Contents of Documents");
+  await list.getByText("notes.txt").waitFor();
+  await list.getByRole("row", { name: /notes\.txt/ }).click();
+  await capture(page, "files-wide");
   await page.close();
 }
 
@@ -327,6 +377,7 @@ try {
   browser = await chromium.launch({ executablePath: process.env.REMOTE_CHROMIUM });
   await owner();
   await narrow();
+  await wide();
   await member();
   await switchedOff();
   console.log("File manager UI verified with a mock host.");

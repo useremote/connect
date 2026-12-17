@@ -237,7 +237,7 @@ function maskCode(code: Buffer, request: string) {
 export const formatCode = (code: string) => code.slice(0, 5) + "-" + code.slice(5);
 
 /**
- * Add device's code, the other way round: this dashboard issues it to the signed-in owner, and the Remote app enters it
+ * Add device's code, the other way round: this dashboard issues it to the signed-in owner, and Remote Host enters it
  * with the dashboard's address in front, as host[:port]/XXXXX-XXXXX (src/dashboard.rs). https is implied, or http for
  * localhost and 127.0.0.1; any other combination keeps its scheme. One is valid at a time, once, for CODE_MS, and only
  * its digest is kept. The app confirms the address before it connects, so a code alone can't point it elsewhere.
@@ -251,7 +251,7 @@ export function setupCode(origin: string, code: string) {
   return (implied ? url.host : url.origin) + "/" + formatCode(code);
 }
 
-/** A Remote app entering Add device's code: a right one pairs it at once, as the owner who issued the code. */
+/** Remote Host entering Add device's code: a right one pairs it at once, as the owner who issued the code. */
 function redeem(socket: WebSocket, ip: string, name: string, type: string, raw: unknown) {
   const client = failureClient(ip);
   if (failedRedeems.blocked(client)) return socket.close(1013, "Try again later");
@@ -1340,7 +1340,7 @@ export const deviceRoutes: Routes = {
     const name = body.name === undefined ? entry.name : label(body.name);
     send(res, 201, pairWaiting(req, token, entry, digest, name));
   },
-  // Add device's code for the Remote app to enter. A new one replaces the last; closing the dialog withdraws it.
+  // Add device's code for Remote Host to enter. A new one replaces the last; closing the dialog withdraws it.
   "POST /api/devices/codes": async (req, res) => {
     const token = session(req) ?? "";
     requireOwner(token);
