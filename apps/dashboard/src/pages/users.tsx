@@ -139,7 +139,7 @@ export function UsersPage() {
                   const lastSignIn = dateTime(u.lastActive);
                   const mine = admin && manages(u);
                   const canPermit = mine && (u.canChangeRole || grants.some((g) => g.status !== "Expired"));
-                  const canRevoke = mine && !u.you && grants.length > 0;
+                  const canRevoke = !u.username && mine && !u.you && grants.length > 0;
                   const canRename = mine && !!u.accountId && !u.accountId.startsWith("link ") && !!u.username;
                   const canApprove = mine && pending.length > 0;
                   const hasMenu = canPermit || canRevoke || canRename;
@@ -191,7 +191,7 @@ export function UsersPage() {
                                 {(canPermit || canRename) && (canRevoke || canRename) && <DropdownMenu.Separator />}
                                 {canRevoke && (
                                   <DropdownMenu.Item icon={<UserMinusIcon />} variant="danger" onClick={() => revoke(u.name, grants)}>
-                                    Delete access
+                                    Cancel invitation
                                   </DropdownMenu.Item>
                                 )}
                                 {canRename && (
@@ -230,11 +230,12 @@ export function UsersPage() {
       <ConfirmDialog
         open={removeOpen}
         onOpenChange={setRemoveOpen}
-        title={removing?.grants.length === 1 && removing.grants[0]!.device ? `Delete access to ${removing.grants[0]!.device} for ${removing.name}?` : `Delete access for ${removing?.name ?? "this user"}?`}
-        description={removing && removing.grants.length > 1 ? `They lose access to ${removing.grants.length} devices right away and any session they have ends.` : "They lose access right away and any session they have ends."}
-        confirm="Delete access"
+        title="Cancel invitation?"
+        description="The invite link will stop working."
+        confirm="Cancel invitation"
         onConfirm={async () => {
-          for (const g of removing?.grants ?? []) await actions.removeUser(g.id);
+          const grant = removing?.grants[0];
+          if (grant) await run(() => backend.removeUser(grant.id), "Couldn't cancel invitation", "Invitation cancelled");
         }}
       />
     </AppShell>

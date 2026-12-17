@@ -60,7 +60,7 @@ export function sizedScreen(screen: Screen, width: number, height: number): Scre
  */
 export function orientationReasons(display: Pick<ViewDisplay, "virtual" | "width" | "height" | "rotation"> | undefined, editReason: string): Record<Orientation, string> {
   const now = display ? orientationOf(display) : 0;
-  const why = !display ? "No display is streaming." : !display.virtual ? "This computer's own monitors keep the orientation Windows gives them. Only a virtual display can be turned." : editReason;
+  const why = !display ? "No display is streaming." : !display.virtual ? "Only virtual displays can be turned." : editReason;
   return Object.fromEntries(orientations.map(o => [o.value, o.value === now ? "" : why])) as Record<Orientation, string>;
 }
 

@@ -11,9 +11,6 @@ export type EngineMode = Access | "elevated";
 export function allowedInput(level: Access, line: string, elevated = false): boolean {
   if (level !== "full" && level !== "user") return false;
   if (line === "attention") return level === "full" || elevated;
-  // One finger per line: touch <down|move|up|cancel> <id 0..9> <x 0..10000> <y 0..10000> [pressure 0..1024].
-  const touch = /^touch (?:down|move|up|cancel) \d (\d{1,5}) (\d{1,5})(?: (\d{1,4}))?$/.exec(line);
-  if (touch) return Number(touch[1]) <= 10000 && Number(touch[2]) <= 10000 && Number(touch[3] ?? 0) <= 1024;
   if (!/^[a-z]+ -?\d{1,5}( -?\d{1,5})?$/.test(line)) return false;
   const [op, ...args] = line.split(" ");
   const [a, b] = args.map(Number);
@@ -167,7 +164,7 @@ export function streamConfig(server: Settings, device: Settings, viewer: Setting
   // The sizes on offer are landscape. A portrait display takes the same size turned, so 2560 x 1440 asks it for 1440 x 2560.
   const turned = codecs.portrait === true && picked.stream_resolution === "custom" ? orient(picked, true) : picked;
   const choice = { ...readResolutionChoice(turned), height: integer(viewer.stream_height, 360, 4096, 1080) };
-  const size = resolveStreamSize(choice, { nativeHost: true, device: screen, touch: viewer.touch === true, lan: false });
+  const size = resolveStreamSize(choice, { nativeHost: true, device: screen, lan: false });
   // A size the viewer names is the size of the stream. The engine only lets a frame exceed its display for the viewer's
   // own screen, so a 1080p monitor asked for 2560 x 1440 streamed 1080p: the viewer's choice was dropped without a word.
   const upscale = size.allowUpscale || choice.mode === "custom";

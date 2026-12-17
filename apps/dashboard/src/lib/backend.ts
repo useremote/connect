@@ -33,8 +33,6 @@ export interface InviteRequest {
   allDevices: boolean;
   /** Explicit selections. */
   deviceIds: string[];
-  /** Optional: six letters or digits the recipient enters to accept. */
-  pin?: string;
   /** Control ("user") or View only ("view"). */
   access: "user" | "view";
   /** What the person is given beyond viewing or controlling. Off unless set. */
@@ -86,7 +84,7 @@ export interface Backend {
 
   // access
   /** Resolves with `url` when `delivery` is "copy". */
-  inviteUser(req: InviteRequest): Promise<{ url: string }>;
+  inviteUser(req: InviteRequest): Promise<{ url: string; pin: string }>;
   approveInvite(id: string, userId: string): Promise<void>;
   /** Owner only: makes this approved account the Owner, and the old Owner an Admin. Asks the Owner to confirm it's them. `confirm` is the new Owner's username, typed. */
   transferOwnership(userId: string, confirm: string): Promise<void>;
@@ -102,7 +100,7 @@ export interface Backend {
   checkAllowed(deviceId: string, action: "terminal" | "files" | "clipboard" | "elevated" | "input"): Promise<boolean>;
   saveUserPermissions(id: string, edits: UserPermissionEdit): Promise<void>;
   savePreferences(settings: Partial<PersonalSettings>): Promise<void>;
-  /** Revokes the person's access. */
+  /** Cancels an unclaimed invitation. */
   removeUser(id: string): Promise<void>;
   renamePasskey(id: string, name: string): Promise<void>;
   deletePasskey(id: string): Promise<void>;

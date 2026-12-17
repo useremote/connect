@@ -58,6 +58,162 @@ pub struct Root {
 /// Why a request failed, as the dashboard reads it (packages/shared/files.ts).
 type Reason = &'static str;
 
+// Keep impersonation synchronous. No await or Tokio task switch may occur inside this closure.
+pub(crate) fn as_account<T>(admin: bool, work: impl FnOnce() -> Result<T, Reason>) -> Result<T, Reason> {
+    #[cfg(windows)]
+    let _identity = if admin { None } else { Some(restricted::enter()?) };
+    #[cfg(not(windows))]
+    let _ = admin;
+    work().map_err(|e| if !admin && matches!(e, "failed" | "denied") { "admin-required" } else { e })
+}
+
+#[cfg(windows)]
+mod restricted {
+    use super::Reason;
+    use std::{os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle}, ptr::{null, null_mut}};
+    use windows_sys::Win32::{Security::*, System::Threading::*};
+
+    pub(super) struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            // Never give a worker back to the runtime under a different identity.
+            if unsafe { RevertToSelf() } == 0 { std::process::abort(); }
+        }
+    }
+
+    pub(super) fn enter() -> Result<Guard, Reason> {
+        const DENY: Reason = "admin-required";
+        // A split-token administrator has a linked UAC-filtered token. An elevated
+        // service or unsplit administrator without one cannot serve User requests.
+        unsafe {
+            let mut raw = null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &mut raw) == 0 { return Err(DENY); }
+            let process = OwnedHandle::from_raw_handle(raw);
+            let elevated = |token: &OwnedHandle| {
+                let mut info = TOKEN_ELEVATION::default();
+                let mut len = 0;
+                if GetTokenInformation(token.as_raw_handle(), TokenElevation, (&raw mut info).cast(), size_of_val(&info) as u32, &mut len) == 0 { return Err(DENY); }
+                Ok(info.TokenIsElevated != 0)
+            };
+            let source = if elevated(&process)? {
+                let mut link = TOKEN_LINKED_TOKEN::default();
+                let mut len = 0;
+                if GetTokenInformation(process.as_raw_handle(), TokenLinkedToken, (&raw mut link).cast(), size_of_val(&link) as u32, &mut len) == 0 { return Err(DENY); }
+                OwnedHandle::from_raw_handle(link.LinkedToken)
+            } else { process };
+            if elevated(&source)? || DuplicateToken(source.as_raw_handle(), SecurityImpersonation, &mut raw) == 0 { return Err(DENY); }
+            let token = OwnedHandle::from_raw_handle(raw);
+            if SetThreadToken(null(), token.as_raw_handle()) == 0 { return Err(DENY); }
+            Ok(Guard)
+        }
+    }
+}
+
+// Pin each directory before opening the next component. No write/delete sharing:
+// another handle cannot rename the directory or turn it into a junction during use.
+pub(crate) fn pin_dirs(path: &Path, create: bool) -> Result<Vec<File>, Reason> {
+    let mut locks = Vec::new();
+    if !path.is_absolute() || path.components().any(|c| matches!(c, std::path::Component::ParentDir)) { return Err("invalid"); }
+    let mut dirs = path.ancestors().collect::<Vec<_>>();
+    dirs.reverse();
+    for dir in dirs {
+        if !dir.is_absolute() { continue; }
+        if create && dir.parent().is_some() {
+            match fs::create_dir(dir) {
+                Ok(()) => (),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
+                Err(_) if dir.exists() => (),
+                Err(_) => return Err("failed"),
+            }
+        }
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::*;
+            options.access_mode(FILE_TRAVERSE | FILE_READ_ATTRIBUTES).share_mode(FILE_SHARE_READ)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        let handle = options.open(dir).map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { "not-found" } else { "failed" })?;
+        let meta = handle.metadata().map_err(|_| "failed")?;
+        if is_link(&meta) || !meta.is_dir() { return Err("denied"); }
+        locks.push(handle);
+    }
+    Ok(locks)
+}
+
+fn pin_folder(root: &Path, segments: &[String]) -> Result<Vec<File>, Reason> {
+    if segments.len() > DEPTH_MAX || !segments.iter().all(|s| valid_segment(s)) { return Err("invalid"); }
+    pin_dirs(&segments.iter().fold(root.to_owned(), |p, s| p.join(s)), false)
+}
+
+pub(crate) fn read_regular(path: &Path) -> Result<File, Reason> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path).map_err(|_| "failed")?;
+    let meta = file.metadata().map_err(|_| "failed")?;
+    if !meta.is_file() || is_link(&meta) { return Err("denied"); }
+    Ok(file)
+}
+
+#[cfg(windows)]
+pub(crate) fn move_handle(locks: &mut [File], file: &File, target: &Path, replace: bool) -> Result<(), Reason> {
+    use std::os::windows::{ffi::OsStrExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::*;
+    // Windows needs write sharing on the destination directory to rename. The
+    // source is already open without delete sharing in that same directory, so
+    // it cannot be emptied for a junction. Overlap both locks to prevent swaps.
+    use std::os::windows::fs::OpenOptionsExt;
+    let parent = target.parent().ok_or("invalid")?;
+    let held = OpenOptions::new().access_mode(FILE_TRAVERSE | FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(parent).map_err(|_| "failed")?;
+    *locks.last_mut().ok_or("invalid")? = held;
+    let name: Vec<u16> = target.as_os_str().encode_wide().collect();
+    let bytes = size_of::<FILE_RENAME_INFO>() + name.len() * 2;
+    let mut storage = vec![0usize; bytes.div_ceil(size_of::<usize>())];
+    unsafe {
+        let info = storage.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+        (*info).Anonymous.ReplaceIfExists = replace;
+        (*info).FileNameLength = (name.len() * 2) as u32;
+        std::ptr::copy_nonoverlapping(name.as_ptr(), (&raw mut (*info).FileName).cast(), name.len());
+        if SetFileInformationByHandle(file.as_raw_handle(), FileRenameInfo, info.cast(), bytes as u32) != 0 { return Ok(()); }
+    }
+    Err(if matches!(std::io::Error::last_os_error().raw_os_error(), Some(80 | 183)) { "exists" } else { "failed" })
+}
+
+pub(crate) fn partial(path: &Path) -> Result<File, Reason> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::{Foundation::GENERIC_WRITE, Storage::FileSystem::*};
+        options.access_mode(GENERIC_WRITE | DELETE).share_mode(FILE_SHARE_READ).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    options.open(path).map_err(|_| "failed")
+}
+
+pub(crate) fn discard(file: &mut Option<File>, path: &Path) {
+    #[cfg(windows)]
+    if let Some(f) = file.as_ref() {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::*;
+        let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+        unsafe { SetFileInformationByHandle(f.as_raw_handle(), FileDispositionInfo, (&raw const info).cast(), size_of_val(&info) as u32); }
+    }
+    #[cfg(not(windows))]
+    { drop(file.take()); let _ = fs::remove_file(path); }
+    let _ = path;
+}
+
 /// Whether browsing (read) and changing (write) are allowed here now.
 pub fn local() -> (bool, bool) {
     if crate::settings::locked() {
@@ -70,7 +226,7 @@ pub fn local() -> (bool, bool) {
 /// For the health report: what the dashboard may offer now.
 pub fn advertised() -> Value {
     let (read, write) = local();
-    json!({ "read": read, "write": write })
+    json!({ "restricted": cfg!(windows), "read": read, "write": write })
 }
 
 // ---------- names and paths ----------
@@ -102,6 +258,12 @@ pub fn valid_segment(name: &str) -> bool {
 
 /// Links and junctions are never followed, whatever they point at.
 fn is_link(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
     meta.file_type().is_symlink()
 }
 
@@ -198,6 +360,7 @@ fn system_folder(path: &Path) -> bool {
 pub fn user_roots() -> Vec<Root> {
     let mut roots: Vec<Root> = Vec::new();
     for (id, name, path) in known_folders() {
+        let Ok(_locks) = pin_dirs(&path, false) else { continue };
         let Ok(path) = fs::canonicalize(&path) else { continue };
         if !path.is_dir() || system_folder(&path) || roots.iter().any(|r| r.path == path) {
             continue;
@@ -246,18 +409,16 @@ fn known_folders() -> Vec<(&'static str, &'static str, PathBuf)> {
 }
 
 /// Renames without ever replacing what is at `to`.
-fn rename_new(from: &Path, to: &Path) -> Result<(), Reason> {
+fn rename_new(_locks: &mut [File], from: &Path, to: &Path) -> Result<(), Reason> {
     #[cfg(windows)]
     {
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
-        let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<u16>>();
-        // No MOVEFILE_REPLACE_EXISTING: Windows refuses when the name is taken.
-        if unsafe { MoveFileExW(wide(from).as_ptr(), wide(to).as_ptr(), 0) } != 0 {
-            return Ok(());
-        }
-        let error = std::io::Error::last_os_error();
-        Err(if matches!(error.raw_os_error(), Some(80 | 183)) { "exists" } else { "failed" })
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::*;
+        let file = OpenOptions::new().access_mode(DELETE | FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .share_mode(FILE_SHARE_READ).open(from).map_err(|_| "failed")?;
+        if is_link(&file.metadata().map_err(|_| "failed")?) { return Err("denied"); }
+        move_handle(_locks, &file, to, false)
     }
     #[cfg(not(windows))]
     {
@@ -307,7 +468,7 @@ pub fn list(dir: &Path) -> Result<(Vec<Value>, bool), Reason> {
 // ---------- sessions ----------
 
 enum Job {
-    Receiving { xid: String, dir: PathBuf, root: PathBuf, name: String, conflict: String, size: u64, got: u64, acked: u64, part: PathBuf, file: Option<File>, hash: Sha256, label: String },
+    Receiving { _locks: Vec<File>, xid: String, dir: PathBuf, root: PathBuf, name: String, conflict: String, size: u64, got: u64, acked: u64, part: PathBuf, file: Option<File>, hash: Sha256, label: String },
     Sending { xid: String, size: u64, sent: u64, acked: u64, file: File, hash: Sha256, accepted: bool, done: bool, label: String },
 }
 
@@ -328,8 +489,7 @@ impl Drop for Job {
     fn drop(&mut self) {
         // An upload that never completed leaves nothing behind.
         if let Job::Receiving { part, file, .. } = self {
-            drop(file.take());
-            let _ = fs::remove_file(part);
+            discard(file, part);
         }
     }
 }
@@ -337,6 +497,7 @@ impl Drop for Job {
 struct Session {
     prefix: Vec<u8>,
     user: String,
+    admin: bool,
     roots: Vec<Root>,
     job: Option<Job>,
 }
@@ -426,10 +587,11 @@ impl Files {
         let user = data["user"].as_str().map(str::trim)
             .filter(|u| !u.is_empty() && u.chars().count() <= 254 && !u.chars().any(char::is_control))
             .unwrap_or("Someone on the dashboard").to_owned();
-        let roots = (self.roots)();
+        let admin = data["admin"] == true;
+        let Ok(roots) = as_account(admin, || Ok((self.roots)())) else { return self.closed(id, "admin-required") };
         let listed: Vec<Value> = roots.iter().map(|r| json!({ "id": r.id, "name": r.name })).collect();
         record(format!("{user} opened the file manager"));
-        self.sessions.insert(id.to_owned(), Session { prefix: session_prefix(id).unwrap_or_default(), user, roots, job: None });
+        self.sessions.insert(id.to_owned(), Session { prefix: session_prefix(id).unwrap_or_default(), user, admin, roots, job: None });
         self.send(json!({ "op": "files-opened", "id": id, "roots": listed }));
     }
 
@@ -444,6 +606,7 @@ impl Files {
         let place = |root: &Root, segments: &[String], name: &str| {
             std::iter::once(root.name.as_str()).chain(segments.iter().map(String::as_str)).chain((!name.is_empty()).then_some(name)).collect::<Vec<_>>().join("\\")
         };
+        let admin = session.admin;
         let user = session.user.clone();
         let t = msg["t"].as_str().unwrap_or_default().to_owned();
         match t.as_str() {
@@ -458,7 +621,9 @@ impl Files {
                 let (tx, id) = (self.out_tx.clone(), id.to_owned());
                 // Folder work runs off the connection's task, so a slow disk never holds up the link or Disconnect.
                 tokio::task::spawn_blocking(move || {
-                    let answer = match t.as_str() {
+                    let answer = as_account(admin, || {
+                        let mut locks = pin_folder(&root.path, &segments)?;
+                        match t.as_str() {
                         "list" => folder(&root.path, &segments).and_then(|dir| list(&dir)).map(|(entries, truncated)| {
                             json!({ "t": "listing", "rid": rid, "root": root.id, "path": segments, "entries": entries, "truncated": truncated })
                         }),
@@ -466,11 +631,12 @@ impl Files {
                             record(format!("{user} made the folder {}", place(&root, &segments, &name)));
                             json!({ "t": "ok", "rid": rid })
                         }),
-                        _ => rename(&root.path, &segments, &name, &to).map(|_| {
+                        _ => rename(&mut locks, &root.path, &segments, &name, &to).map(|_| {
                             record(format!("{user} renamed {} to {to}", place(&root, &segments, &name)));
                             json!({ "t": "ok", "rid": rid })
                         }),
-                    };
+                        }
+                    });
                     let msg = answer.unwrap_or_else(|reason| json!({ "t": "error", "rid": rid, "reason": reason }));
                     let _ = tx.try_send(Out::Text(json!({ "op": "files", "id": id, "msg": msg }).to_string()));
                 });
@@ -486,13 +652,13 @@ impl Files {
                 }
                 let (Some(root), Some(segments)) = (root, segments) else { return self.reply(id, fail("invalid")) };
                 let label = place(&root, &segments, &name);
-                let result = if t == "get" {
+                let result = as_account(admin, || if t == "get" {
                     start_download(&root, &segments, &name, &xid, label)
                 } else {
                     let size = msg["size"].as_u64().unwrap_or(u64::MAX);
                     let conflict = msg["conflict"].as_str().unwrap_or("fail");
                     start_upload(&root, &segments, &name, &xid, size, conflict, label)
-                };
+                });
                 match result {
                     Ok(job) => {
                         let first = match &job {
@@ -528,7 +694,7 @@ impl Files {
                 }
                 let job = session.job.take().unwrap();
                 let sha = msg["sha256"].as_str().map(str::to_owned);
-                match finish_upload(job, sha.as_deref()) {
+                match as_account(admin, || finish_upload(job, sha.as_deref())) {
                     Ok((saved, label, size)) => {
                         record(format!("{user} uploaded {label} ({})", size_text(size)));
                         self.reply(id, json!({ "t": "complete", "xid": xid, "name": saved }));
@@ -688,17 +854,18 @@ fn make_folder(root: &Path, segments: &[String], name: &str) -> Result<(), Reaso
 }
 
 /// Renames a file or folder within its folder. The new name must be free.
-fn rename(root: &Path, segments: &[String], name: &str, to: &str) -> Result<(), Reason> {
+fn rename(locks: &mut [File], root: &Path, segments: &[String], name: &str, to: &str) -> Result<(), Reason> {
     if !plain_name(to) || name == to {
         return Err("invalid");
     }
     let (from, _) = entry(root, segments, name)?;
     let dir = from.parent().ok_or("invalid")?;
-    rename_new(&from, &dir.join(to))
+    rename_new(locks, &from, &dir.join(to))
 }
 
 /// Opens a file to send, read-only, after checking where it really is.
 fn start_download(root: &Root, segments: &[String], name: &str, xid: &str, label: String) -> Result<Job, Reason> {
+    let _locks = pin_folder(&root.path, segments)?;
     let (path, meta) = entry(&root.path, segments, name)?;
     if !meta.is_file() {
         return Err("not-found");
@@ -706,7 +873,7 @@ fn start_download(root: &Root, segments: &[String], name: &str, xid: &str, label
     if meta.len() > FILE_MAX_BYTES {
         return Err("too-large");
     }
-    let file = File::open(&path).map_err(|_| "failed")?;
+    let file = read_regular(&path)?;
     if !opened_within(&file, &root.path) {
         return Err("denied");
     }
@@ -726,6 +893,7 @@ fn start_upload(root: &Root, segments: &[String], name: &str, xid: &str, size: u
         return Err("invalid");
     }
     let name = neutralize(name);
+    let locks = pin_folder(&root.path, segments)?;
     let dir = folder(&root.path, segments)?;
     // Say so now, before any bytes move, when the name is taken and the person didn't choose what to do.
     if conflict != "rename" {
@@ -736,20 +904,19 @@ fn start_upload(root: &Root, segments: &[String], name: &str, xid: &str, size: u
         }
     }
     let part = dir.join(part_name(xid));
-    let file = OpenOptions::new().write(true).create_new(true).open(&part).map_err(|_| "failed")?;
+    let file = partial(&part)?;
     if !opened_within(&file, &root.path) {
-        drop(file);
-        let _ = fs::remove_file(&part);
+        discard(&mut Some(file), &part);
         return Err("denied");
     }
-    Ok(Job::Receiving { xid: xid.to_owned(), dir, root: root.path.clone(), name, conflict: conflict.to_owned(), size, got: 0, acked: 0, part,
+    Ok(Job::Receiving { _locks: locks, xid: xid.to_owned(), dir, root: root.path.clone(), name, conflict: conflict.to_owned(), size, got: 0, acked: 0, part,
         file: Some(file), hash: Sha256::new(), label })
 }
 
 /// Checks a complete upload and saves it under its name, a free variant of it, or over the file it replaces, as
 /// the person chose. Returns the saved name, the label and the size.
 fn finish_upload(mut job: Job, sha256: Option<&str>) -> Result<(String, String, u64), Reason> {
-    let Job::Receiving { dir, root, name, conflict, size, got, part, file, hash, label, .. } = &mut job else { return Err("failed") };
+    let Job::Receiving { _locks, dir, root, name, conflict, size, got, part, file, hash, label, .. } = &mut job else { return Err("failed") };
     if got != size {
         return Err("failed");
     }
@@ -757,9 +924,11 @@ fn finish_upload(mut job: Job, sha256: Option<&str>) -> Result<(String, String, 
     if sha256.is_some_and(|expected| expected != digest) {
         return Err("checksum");
     }
-    if let Some(f) = file.take() {
+    if let Some(f) = file.as_ref() {
         f.sync_all().map_err(|_| "failed")?;
     }
+    #[cfg(not(windows))]
+    drop(file.take());
     // The folder must still be where it was, inside the root.
     if confined(root, dir).as_deref() != Ok(dir.as_path()) {
         return Err("denied");
@@ -772,6 +941,17 @@ fn finish_upload(mut job: Job, sha256: Option<&str>) -> Result<(String, String, 
     for n in 0..tries {
         let candidate = if n == 0 { name.clone() } else { format!("{stem} ({n}){ext}") };
         let target = dir.join(&candidate);
+        #[cfg(windows)]
+        {
+            mark_downloaded(part);
+            match move_handle(_locks, file.as_ref().ok_or("failed")?, &target, conflict == "replace") {
+                Ok(()) => { drop(file.take()); return Ok((candidate, label.clone(), *size)); }
+                Err("exists") => continue,
+                Err(reason) => return Err(reason),
+            }
+        }
+        #[cfg(not(windows))]
+        {
         if conflict == "replace" {
             match fs::symlink_metadata(&target) {
                 Ok(meta) if is_link(&meta) || !meta.is_file() => return Err("exists"),
@@ -804,6 +984,7 @@ fn finish_upload(mut job: Job, sha256: Option<&str>) -> Result<(String, String, 
         }
         mark_downloaded(&target);
         return Ok((candidate, label.clone(), *size));
+        }
     }
     Err("exists")
 }
@@ -885,6 +1066,27 @@ mod tests {
         assert_eq!(constant("SESSIONS_MAX"), SESSIONS_MAX as u64);
         assert_eq!(constant("FRAME_UP"), FRAME_UP as u64);
         assert_eq!(constant("FRAME_DOWN"), FRAME_DOWN as u64);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn restricted_operations_pin_the_directory_and_reject_protected_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir(&root).unwrap();
+        as_account(false, || {
+            let _held = pin_dirs(&root, false)?;
+            assert!(fs::rename(&root, temp.path().join("swapped")).is_err());
+            Ok(())
+        }).unwrap();
+        use std::os::windows::process::CommandExt;
+        let protected = root.join("private.txt");
+        fs::write(&protected, "test").unwrap();
+        // Deny Everyone read-data on a disposable fixture. Cleanup retains DELETE.
+        assert!(std::process::Command::new("icacls.exe").arg(&protected)
+            .args(["/deny", "*S-1-1-0:(RD)"]).creation_flags(0x0800_0000)
+            .output().unwrap().status.success());
+        assert_eq!(as_account(false, || read_regular(&protected).map(drop)), Err("admin-required"));
     }
 
     #[test]

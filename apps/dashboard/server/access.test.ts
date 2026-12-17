@@ -58,8 +58,9 @@ function member(username: string) {
 async function invited(body: object, username: string) {
   const made = await api("/api/invitations", "POST", { delivery: "copy", hours: 1, ...body });
   assert.equal(made.status, 201);
-  const token = new URL((await made.json() as { url: string }).url).hash.slice(1);
-  const registered = await api("/api/member/register", "POST", { token, name: username, username, password: PASSWORD }, "");
+  const { url, pin } = await made.json() as { url: string; pin: string };
+  const token = new URL(url).hash.slice(1);
+  const registered = await api("/api/member/register", "POST", { token, pin, name: username, username, password: PASSWORD }, "");
   assert.equal(registered.status, 200);
   return { token, cookie: registered.headers.get("set-cookie")!.split(";")[0]! };
 }
@@ -89,8 +90,8 @@ async function connectHost(deviceId: string, credential: string) {
   const hello = await receive(host);
   assert.equal(hello.op, "paired");
   assert.equal(hello.protocol, 1, "the dashboard tells hosts its bridge protocol");
-  // Hosts report health as soon as they are accepted; viewers are refused until then. Current hosts take native touch.
-  host.send(JSON.stringify({ op: "health", enabled: true, uptime: 1, monitors: [], liveAccess: true, nativeTouch: true }));
+  // Hosts report health as soon as they are accepted; viewers are refused until then.
+  host.send(JSON.stringify({ op: "health", enabled: true, uptime: 1, monitors: [], liveAccess: true }));
   await new Promise(r => setTimeout(r, 25));
   return host;
 }
@@ -231,8 +232,8 @@ test("invitations make accounts, members stay isolated, and access expires and i
     assert.equal((await accept(signed)).status, 403);
     await refused(id, signed);
     assert.equal((await api("/api/invitations/" + grant.id + "/approve", "POST", { userId: idOf(username) })).status, 204);
-    // A Control invitation with elevated keys is a Full Access one; without them the engine runs below full.
-    assert.equal(load().grants.find(g => g.id === grant.id)!.permissions?.elevated, access === "full");
+    // A crafted full invitation cannot grant Admin Control to a User.
+    assert.equal(load().grants.find(g => g.id === grant.id)!.permissions?.elevated, false);
     assert.equal((await api("/api/invitations", "POST", {}, signed)).status, 404);
     assert.equal((await api("/api/auth/settings", "GET", undefined, signed)).status, 200);
     assert.equal((await api("/api/settings", "PUT", {}, signed)).status, 404);
@@ -243,10 +244,10 @@ test("invitations make accounts, members stay isolated, and access expires and i
     assert.equal((await api("/api/devices/" + id, "PATCH", { name: "Lab" }, signed)).status, 404);
     assert.ok(!(await (await api("/api/dashboard", "GET", undefined, signed)).text()).includes("Private inventory"));
     await refused(different, signed);
-    const viewer = await open(host, id, signed, access);
+    const viewer = await open(host, id, signed, access === "full" ? "user" : access);
     const path = "/api/sessions/" + viewer.sessionId + "/access";
     assert.equal((await api(path, "POST", { level: "view" }, owner)).status, 403);
-    if (access !== "full") assert.equal((await api(path, "POST", { level: "full" }, signed)).status, 403);
+    assert.equal((await api(path, "POST", { level: "full" }, signed)).status, 403);
     if (access === "user") {
       for (const level of ["view", "user"]) {
         const hostChange = receive(host), viewerChange = receive(viewer);
@@ -259,25 +260,29 @@ test("invitations make accounts, members stay isolated, and access expires and i
       }
     }
     if (access !== "view") {
-      for (const line of ["down 65", "move 100 200", "touch down 0 5000 5000 512", "touch up 0 5000 5000", ...(access === "full" ? ["attention"] : [])]) {
+      for (const line of ["down 65", "move 100 200"]) {
         viewer.send(line);
         assert.equal((await receive(host)).line, line);
       }
     }
+    const remove = async () => {
+      update(d => { for (const s of Object.values(d.sessions)) if (!s.member) s.verifiedWith = "passkey"; });
+      assert.equal((await api("/api/users/" + grant.userId, "DELETE", { confirm: username })).status, 204);
+    };
     const closed = once(viewer, "close");
     const stopped = receive(host);
-    // View Only: a native touch line is input too, and ends the stream like a key.
-    if (access === "view") viewer.send("touch down 0 5000 5000");
+    // View Only: any input line ends the stream.
+    if (access === "view") viewer.send("move 1 2");
     if (access === "user") viewer.send("attention");
-    if (access === "full") assert.equal((await api("/api/invitations/" + grant.id, "DELETE")).status, 204);
+    if (access === "full") await remove();
     assert.equal((await stopped).op, "stop");
     await closed;
     if (access !== "full") {
-      const active = await open(host, id, signed, access);
+      const active = await open(host, id, signed, access === "full" ? "user" : access);
       const ended = once(active, "close");
       const stop = receive(host);
       if (access === "user") offset += 3600001;
-      else await api("/api/invitations/" + grant.id, "DELETE");
+      else await remove();
       assert.equal((await stop).op, "stop");
       await ended;
     }
@@ -345,39 +350,22 @@ test("several devices stream at once and input reaches only its own device", { t
   for (const id of [a.id, b.id]) await api("/api/devices/" + id, "DELETE");
 });
 
-test("native touch reaches only hosts that say they take it, and the viewer is told which", { timeout: 10000 }, async () => {
-  const touch = "touch down 0 5000 5000";
-  // A host from before native touch: the viewer keeps mouse emulation, and a touch line is dropped, not an error.
-  const old = await pair("Old touch");
-  old.host.send(JSON.stringify({ op: "health", enabled: true, uptime: 1, monitors: [] }));
+test("touch lines from a viewer end the stream like any other refused input", { timeout: 10000 }, async () => {
+  const device = await pair("Touch");
+  device.host.send(JSON.stringify({ op: "health", enabled: true, uptime: 1, monitors: [], nativeTouch: true }));
   await new Promise(r => setTimeout(r, 50));
-  let viewer = new WebSocket(ws + "/api/stream/" + old.id, { headers: { origin, cookie: owner } });
+  const viewer = new WebSocket(ws + "/api/stream/" + device.id, { headers: { origin, cookie: owner } });
   await once(viewer, "open");
-  let hello = receive(viewer);
-  const started = receive(old.host);
+  const hello = receive(viewer);
+  const started = receive(device.host);
   viewer.send(JSON.stringify({ access: "full", allowElevatedInput: true }));
   assert.equal((await started).op, "start");
-  assert.equal((await hello).nativeTouch, false);
-  let next = receive(old.host);
-  viewer.send(touch);
-  viewer.send("move 1 2");
-  assert.equal((await next).line, "move 1 2", "the touch line never reached the old host, and the stream goes on");
-  for (const s of [viewer, old.host]) s.terminate();
-  await api("/api/devices/" + old.id, "DELETE");
-  // A host that says so gets the lines, and its viewer may use native touch.
-  const current = await pair("Touch");
-  viewer = new WebSocket(ws + "/api/stream/" + current.id, { headers: { origin, cookie: owner } });
-  await once(viewer, "open");
-  hello = receive(viewer);
-  const start = receive(current.host);
-  viewer.send(JSON.stringify({ access: "full", allowElevatedInput: true }));
-  assert.equal((await start).op, "start");
-  assert.equal((await hello).nativeTouch, true);
-  next = receive(current.host);
-  viewer.send(touch);
-  assert.equal((await next).line, touch);
-  for (const s of [viewer, current.host]) s.terminate();
-  await api("/api/devices/" + current.id, "DELETE");
+  assert.equal("nativeTouch" in await hello, false);
+  const stopped = receive(device.host);
+  viewer.send("touch down 0 5000 5000");
+  assert.equal((await stopped).op, "stop");
+  for (const s of [viewer, device.host]) s.terminate();
+  await api("/api/devices/" + device.id, "DELETE");
 });
 
 const engineStats = { version: 1, displayId: 0, windowMs: 1000, captured: 60, encoded: 61, capturedFps: 60, encodedFps: 61,
@@ -510,13 +498,8 @@ test("engine boundary rejects injected, binary-equivalent and elevated commands"
   }
   assert.equal(allowedInput("view", "wheel 120"), false);
   assert.equal(allowedInput("full", "attention"), true);
-  // Native touch: one finger per line, input like a click, never for View Only.
-  for (const line of ["touch down 0 0 0", "touch move 9 10000 10000 1024", "touch up 3 5000 5000", "touch cancel 1 1 1 0"]) {
-    assert.equal(allowedInput("user", line), true, line);
-    assert.equal(allowedInput("full", line), true, line);
-    assert.equal(allowedInput("view", line), false, line);
-  }
-  for (const line of ["touch down 10 0 0", "touch down -1 0 0", "touch hover 0 0 0", "touch down 0 10001 0", "touch down 0 0 -1",
+  // Touchscreen input was removed: no touch line crosses the boundary.
+  for (const line of ["touch down 0 0 0", "touch move 9 10000 10000 1024", "touch up 3 5000 5000", "touch cancel 1 1 1 0", "touch down 10 0 0", "touch down -1 0 0", "touch hover 0 0 0", "touch down 0 10001 0", "touch down 0 0 -1",
     "touch down 0 0 0 1025", "touch down 0 0 0 1 2", "touch down 0 0.5 0", "touch down 0 0", "touch down 0 0 0 ", "touch down 0 0 0\nattention", "touch 5"]) {
     assert.equal(allowedInput("user", line), false, line);
   }

@@ -9,7 +9,6 @@ import { HELD_REASON, tuneLine } from "./stream-focus";
 import { isOwnerAccount } from "./owner";
 import { COLOR_PROFILES, readEngineStats, streamBitratePreset, STREAM_RESTART_CLOSE, type ColorProfile, type DecoderReport, type EngineStats } from "@remote/engine-client";
 import { RelativeMotion } from "./relative-motion";
-import { nativeTouchOn, NativeTouches, onPicture } from "./native-touch";
 
 export type ViewerPhase = "Connecting" | "Approval" | "Connected" | "Adapting" | "Reconnecting" | "Paused" | "Disconnected";
 
@@ -90,8 +89,6 @@ interface Player {
   apply(): void;
   access: Access;
   permissions: StreamPermissions;
-  /** Whether the computer takes native touch (the server's intro). Until it says so, fingers use mouse emulation. */
-  nativeTouch: boolean;
   /** The host takes `tune` lines (the intro says so): quality changes need no reconnect. */
   liveTune: boolean;
   /** Set by mountStream: called when a running stream drops for a reason worth reconnecting after. */
@@ -250,7 +247,7 @@ export function pointerTarget(clientX: number, clientY: number, rect: { left: nu
   return [coordinate(clientX - rect.left, rect.width, width), coordinate(clientY - rect.top, rect.height, height)] as const;
 }
 
-/** Keyboard, mouse and touch. Every event checks the live permissions; nothing is sent once input is revoked. */
+/** Keyboard and mouse. Every event checks the live permissions; nothing is sent once input is revoked. */
 function input(id: string, player: Player) {
   const { canvas, send } = player;
   const prefs = () => sessionSettingsFor(id);
@@ -285,16 +282,10 @@ function input(id: string, player: Player) {
     send((e.type === "keydown" ? "down " : "up ") + vk);
   };
   canvas.onkeydown = canvas.onkeyup = key;
-  // Touch input: Native touch. Each finger is a contact of the remote computer's touch screen, at the point the
-  // absolute mouse would go. A finger keeps the path it started on, whatever the setting says meanwhile.
-  const fingers = new NativeTouches(send);
-  const native = (e: PointerEvent) => e.pointerType === "touch" && (fingers.owns(e.pointerId) || nativeTouchOn(prefs().touch_input, player.nativeTouch));
-  const target = (e: PointerEvent) => pointerTarget(e.clientX, e.clientY, canvas.getBoundingClientRect(), canvas.width, canvas.height, prefs().stream_scale === "fill");
   const motion = new RelativeMotion();
   document.addEventListener("pointerlockchange", motion.reset);
   canvas.onblur = () => {
     motion.reset();
-    fingers.cancelAll(allowed());
     if (allowed()) {
       for (const vk of held) send("up " + vk);
       for (const b of buttons) send("release " + b);
@@ -304,41 +295,23 @@ function input(id: string, player: Player) {
     buttons.clear();
   };
   canvas.oncontextmenu = e => { if (allowed()) e.preventDefault(); };
-  let x = 0, y = 0;
   const move = (e: PointerEvent) => {
     if (!allowed()) return;
     const s = prefs();
-    const touch = e.pointerType === "touch";
-    if (document.pointerLockElement || (touch && !s.touch_screen)) {
-      const scale = touch ? s.touch_sensitivity : Math.min(3, Math.max(0.1, s.mouse_sensitivity));
-      const dx = touch ? e.clientX - x : e.movementX;
-      const dy = touch ? e.clientY - y : e.movementY;
-      const [mx, my] = motion.move(dx, dy, scale);
+    if (document.pointerLockElement) {
+      const [mx, my] = motion.move(e.movementX, e.movementY, Math.min(3, Math.max(0.1, s.mouse_sensitivity)));
       if (mx || my) send("relative " + mx + " " + my);
     } else {
       motion.reset();
       const [px, py] = pointerTarget(e.clientX, e.clientY, canvas.getBoundingClientRect(), canvas.width, canvas.height, s.stream_scale === "fill");
       send("move " + px + " " + py);
     }
-    x = e.clientX;
-    y = e.clientY;
   };
-  canvas.onpointermove = e => {
-    if (!native(e)) return move(e);
-    if (allowed()) fingers.move(e.pointerId, ...target(e), e.pressure);
-  };
+  canvas.onpointermove = move;
   canvas.onpointerdown = e => {
     canvas.focus();
     if (!allowed()) return;
     canvas.setPointerCapture(e.pointerId);
-    if (native(e)) {
-      const cover = prefs().stream_scale === "fill";
-      const inside = onPicture(e.clientX, e.clientY, canvas.getBoundingClientRect(), canvas.width, canvas.height, cover);
-      return fingers.down(e.pointerId, ...target(e), e.pressure, inside);
-    }
-    if (e.pointerType === "touch") motion.reset();
-    x = e.clientX;
-    y = e.clientY;
     move(e);
     if (e.button >= 0 && e.button <= 4) {
       buttons.add(e.button + 1);
@@ -346,16 +319,9 @@ function input(id: string, player: Player) {
     }
   };
   canvas.onpointerup = e => {
-    if (fingers.owns(e.pointerId)) {
-      if (allowed()) fingers.up(e.pointerId, ...target(e));
-      return;
-    }
     if (buttons.delete(e.button + 1) && allowed()) send("release " + (e.button + 1));
   };
-  canvas.onpointercancel = e => {
-    if (!fingers.owns(e.pointerId)) return canvas.blur();
-    if (allowed()) fingers.cancel(e.pointerId);
-  };
+  canvas.onpointercancel = () => canvas.blur();
   canvas.onwheel = e => {
     if (!allowed()) return;
     e.preventDefault();
@@ -367,7 +333,6 @@ function input(id: string, player: Player) {
     held.clear();
     buttons.clear();
     document.removeEventListener("pointerlockchange", motion.reset);
-    fingers.cancelAll(false);
     if (document.pointerLockElement === canvas) document.exitPointerLock?.();
   };
 }
@@ -564,7 +529,7 @@ async function openStream(id: string, requestedAccess: Access, signal?: AbortSig
     }
     const cancel = () => finish();
     const player: Player = {
-      canvas, settingsKey, access: requestedAccess, permissions: impliedPermissions("view"), nativeTouch: false, liveTune: false,
+      canvas, settingsKey, access: requestedAccess, permissions: impliedPermissions("view"), liveTune: false,
       close(keepPicture) {
         keep = !!keepPicture;
         finish();
@@ -751,7 +716,7 @@ async function openStream(id: string, requestedAccess: Access, signal?: AbortSig
     const held = prefs.stream_adaptive && !liveHost ? adaptation?.controller.overrides() : undefined;
     socket.onopen = () => socket.send(JSON.stringify({
       ...handshakePrefs(prefs, held ?? {}),
-      screenWidth, screenHeight, touch: navigator.maxTouchPoints > 0, access: requestedAccess, decoders, replaceSession,
+      screenWidth, screenHeight, access: requestedAccess, decoders, replaceSession,
     }));
     socket.onclose = event => {
       // The tab stayed away: the stream ends and the server holds the session for this person.
@@ -825,7 +790,6 @@ async function openStream(id: string, requestedAccess: Access, signal?: AbortSig
         }
         player.access = intro.access;
         if (typeof intro.sessionId === "string") sessionId = intro.sessionId;
-        player.nativeTouch = intro.nativeTouch === true;
         player.liveTune = intro.liveTune === true;
         onGranted?.(intro.access);
         codec = intro.codec;

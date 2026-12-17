@@ -168,6 +168,9 @@ async function desktop(running, width, label = "settings") {
   } else {
     await restart.focus();
     await page.keyboard.press("Space");
+    // Settings changes wait in a draft until Save changes.
+    assert.equal(await page.evaluate(() => window.powerChanges.length), 0);
+    await page.getByRole("button", { name: "Save changes", exact: true }).click();
     await page.waitForFunction(() => window.powerChanges.length === 1);
     assert.deepEqual(await page.evaluate(() => window.powerChanges), [{ action: "restart", enabled: true }]);
     await page.getByRole("switch", { name: "Allow restart", checked: true }).waitFor();

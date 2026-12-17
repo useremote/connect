@@ -390,10 +390,6 @@ export const defaultSessionSettings = {
   invert_wheel: false,
   cmd_ctrl_swap: false,
   fullscreen_all_keys: false,
-  /** "emulation": fingers drive the mouse (touch_screen picks absolute or trackpad). "native": each finger is a touch contact. */
-  touch_input: "emulation",
-  touch_screen: false,
-  touch_sensitivity: 2.2,
   power_save: false,
 };
 

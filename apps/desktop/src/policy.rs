@@ -25,6 +25,14 @@ pub struct Permissions {
 }
 
 impl Permissions {
+    /// Only the paired dashboard sets this bit, outside the viewer's permission payload.
+    /// Missing or malformed role information is always unprivileged.
+    pub fn for_account(access: &str, permissions: &Value, admin: bool) -> Self {
+        let mut result = Self::granted(access, permissions);
+        result.elevated &= admin;
+        result
+    }
+
     pub const ALL: Self = Self { input: true, elevated: true, displays: true, clipboard: true, files: true, audio: true };
     pub const NONE: Self = Self { input: false, elevated: false, displays: false, clipboard: false, files: false, audio: false };
 
@@ -121,7 +129,7 @@ impl Permissions {
             return self.elevated;
         }
         let op = line.split(' ').next().unwrap_or_default();
-        const INPUT: [&str; 8] = ["down", "up", "press", "release", "wheel", "move", "relative", "touch"];
+        const INPUT: [&str; 7] = ["down", "up", "press", "release", "wheel", "move", "relative"];
         self.input && line.len() <= 128 && INPUT.contains(&op)
     }
 }
@@ -144,6 +152,17 @@ mod tests {
     use serde_json::json;
 
     const OPTIONS: &str = "1920 1080 60 20000 1 1 0 h264 0 0 1 focused 1 0 0 0 50 0 -1 0 0 0 0 0 -1";
+
+    #[test]
+    fn user_input_never_runs_with_elevation() {
+        let caps = json!({ "input": true, "elevated": true, "admin": true });
+        for mode in ["full", "elevated"] {
+            let user = Permissions::for_account(mode, &caps, false);
+            assert_eq!(user.engine_access_for(mode), "user");
+            assert!(!user.allows_line("attention"));
+            assert_eq!(Permissions::for_account(mode, &caps, true).engine_access_for(mode), mode);
+        }
+    }
 
     #[test]
     fn old_dashboards_keep_their_access_level() {
@@ -216,9 +235,8 @@ mod tests {
         let user = Permissions { elevated: false, displays: false, ..Permissions::ALL };
         assert!(user.allows_line("move 1 2") && !user.allows_line("attention") && !user.allows_line("display 0"));
         assert!(Permissions::ALL.allows_line("attention"));
-        // Native touch is input: View Only drops it, input permission lets it through.
-        assert!(!view.allows_line("touch down 0 5000 5000") && !view.allows_line("touch up 9 0 0"));
-        assert!(user.allows_line("touch down 0 5000 5000 512") && user.allows_line("touch cancel 9 0 10000"));
+        // Touchscreen input was removed: touch lines never reach the engine.
+        assert!(!view.allows_line("touch down 0 5000 5000") && !user.allows_line("touch down 0 5000 5000 512"));
     }
 
     #[test]

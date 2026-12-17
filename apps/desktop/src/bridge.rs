@@ -644,10 +644,6 @@ fn health(enabled: bool, state: &Shared) -> Message {
     if let Some(codecs) = encoder_codecs() {
         report["codecs"] = codecs.clone();
     }
-    // This app's policy passes native touch lines and the engine it installs with (pinned at or after the engine's
-    // native touch) makes them a touch screen. Dashboards send fingers as native touch only to hosts that say so;
-    // older hosts, which drop the lines, keep their viewers on mouse emulation.
-    report["nativeTouch"] = json!(true);
     report["liveAccess"] = json!(true);
     // This app and its engine take `tune` (bridge.rs tune_line): bitrate, frame rate and picture size change on a
     // running stream. Dashboards use it, instead of reconnecting, to adapt to the connection and to a hidden tab.
@@ -844,6 +840,7 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
     let mut allowed = Permissions::NONE;
     // The access the dashboard sent with the start, to read a later permissions change the same way.
     let mut granted_access = String::new();
+    let mut admin = false;
     let (out, mut frames) = mpsc::channel::<(Arc<str>, Option<Vec<u8>>)>(4);
     // Clipboard and file transfer for the active stream (transfer.rs). It checks the dashboard's permissions, this
     // computer's own switches and the lock on every message, and ends with the stream.
@@ -1009,8 +1006,9 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                                     Message::text(format!("ended {id}"))
                                 } else {
                                     // The dashboard's grant, narrowed by this computer. Anything it can't read counts as refused.
+                                    admin = data["admin"] == true;
                                     granted_access = data["access"].as_str().unwrap_or_default().to_owned();
-                                    allowed = Permissions::granted(&granted_access, &data["permissions"]).and(local);
+                                    allowed = Permissions::for_account(&granted_access, &data["permissions"], admin).and(local);
                                     let access = allowed.engine_access_for(&granted_access);
                                     options = data["options"].as_str().unwrap_or_default().to_owned();
                                     if privacy.apply(access).await.is_ok() {
@@ -1027,7 +1025,7 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                                     });
                                     if process.is_some() {
                                         // What the stream may do after this computer's limits, not the dashboard's raw grant.
-                                        transfers.begin(id, &json!({ "clipboard": allowed.clipboard, "files": allowed.files }));
+                                        transfers.begin(id, &json!({ "admin": admin, "clipboard": allowed.clipboard, "files": allowed.files }));
                                         continue;
                                     }
                                     Message::text(format!("ended {id}"))
@@ -1127,10 +1125,11 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                                 if !validated || *hold.borrow() || crate::settings::locked()
                                     || !process.as_ref().is_some_and(|p| p.id == id) { continue; }
                                 let local = state.lock().unwrap().policy.allow;
+                                admin = data["admin"] == true;
                                 granted_access = data["access"].as_str().unwrap_or_default().to_owned();
-                                allowed = Permissions::granted(&granted_access, &data["permissions"]).and(local);
+                                allowed = Permissions::for_account(&granted_access, &data["permissions"], admin).and(local);
                                 let access = allowed.engine_access_for(&granted_access);
-                                transfers.permissions(id, &json!({ "clipboard": allowed.clipboard, "files": allowed.files }));
+                                transfers.permissions(id, &json!({ "admin": admin, "clipboard": allowed.clipboard, "files": allowed.files }));
                                 process = if privacy.apply(access).await.is_ok() {
                                     Engine::replace(process.take(), id, allowed, &granted_access, &options, out.clone()).await
                                 } else { None };
@@ -1150,9 +1149,9 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                                 // It can only narrow what the stream started with, and is read against this computer's limits now.
                                 if process.as_ref().is_some_and(|p| p.id == id) {
                                     let local = state.lock().unwrap().policy.allow;
-                                    allowed = allowed.intersect(Permissions::granted(&granted_access, &data["permissions"]).and(local));
+                                    allowed = allowed.intersect(Permissions::for_account(&granted_access, &data["permissions"], admin).and(local));
                                     set(state, |s| if s.streaming { s.permissions = Some(allowed); });
-                                    transfers.permissions(id, &json!({ "clipboard": allowed.clipboard, "files": allowed.files }));
+                                    transfers.permissions(id, &json!({ "admin": admin, "clipboard": allowed.clipboard, "files": allowed.files }));
                                 }
                                 continue;
                             }
@@ -1663,7 +1662,7 @@ mod tests {
                 assert!(json["uptime"].is_u64() && json["monitors"].is_array());
                 assert!(json["appUptime"].is_u64());
                 assert_eq!(json["version"], env!("CARGO_PKG_VERSION"));
-                assert_eq!(json["nativeTouch"], true, "dashboards send native touch only to hosts that say so");
+                assert!(json.get("nativeTouch").is_none(), "touchscreen input was removed");
                 // Started through the control channel only: the window never started the engine, so no engine uptime.
                 assert!(json.get("engineUptime").is_none());
             };

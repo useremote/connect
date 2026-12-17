@@ -54,6 +54,7 @@ export async function call<T>(method: string, path: string, body?: unknown): Pro
   if (res.status === 204) return undefined as T;
   const data = await res.json().catch(() => null);
   if (res.status === 403 && data?.reverify === true) throw new ReverificationRequired(typeof data.error === "string" ? data.error : "Confirm it's you.");
+  if (!res.ok && Number.isInteger(data?.pinTries)) throw Object.assign(new Error(data.error), { pinTries: data.pinTries });
   if (!res.ok) throw new Error(data?.error ?? `The server answered ${res.status}.`);
   return data as T;
 }
@@ -353,7 +354,7 @@ const devices = {
   },
   saveServer: settings => withStepUp(() => change("PUT", "/api/settings", settings), "Asking for your passkey less often needs a recent sign-in."),
   async inviteUser(req) {
-    const result = await withStepUp(() => call<{ url: string }>("POST", "/api/invitations", req));
+    const result = await withStepUp(() => call<{ url: string; pin: string }>("POST", "/api/invitations", req));
     await dashboard();
     return result;
   },

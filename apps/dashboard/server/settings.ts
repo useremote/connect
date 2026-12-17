@@ -37,7 +37,6 @@ export function viewerSettings(raw: Record<string, unknown>) {
     if (valid(field, v)) safe[field.key] = v;
   }
   safe.stream_bitrate_preset = prefs.stream_bitrate_preset;
-  safe.touch = raw.touch === true;
   for (const key of ["screenWidth", "screenHeight"]) {
     const value = raw[key];
     if (typeof value === "number" && Number.isInteger(value)) safe[key] = value;
@@ -76,11 +75,15 @@ export function preferences(d: AuthData, person: Person): PersonalSettings {
   return normalizeSettings(defaults, saved);
 }
 
+const removedPreferences = new Set(["touch_input", "touch_screen", "touch_sensitivity"]);
+
 export const preferenceRoutes: Routes = {
   "PUT /api/preferences": async (req, res) => {
     const raw = await jsonBody<Record<string, unknown>>(req);
     const next: Record<string, SettingValue> = {};
     for (const [key, value] of Object.entries(raw)) {
+      // Touchscreen input was removed. A page from before still sends its keys: ignored, like the saved ones.
+      if (removedPreferences.has(key)) continue;
       const field = [...personalFields, ...sessionFields, legacyStreamPreset].find(f => f.key === key);
       if (!field || !valid(field, value)) throw new HttpError(400, "Unknown or invalid personal preference.");
       next[key] = value as SettingValue;

@@ -47,7 +47,7 @@ export interface Field {
   /** The control is only shown while this other key of the same scope has this value. */
   when?: { key: string; is: SettingValue | SettingValue[] };
   /** The browser has to offer this, or the control stays off and says why. */
-  needs?: "touch" | "tearing" | "microphone";
+  needs?: "tearing" | "microphone";
   /** Never drawn on its own. The server still accepts it: adaptation, or another field's control, sets it. */
   hidden?: boolean;
   /** Values a select still accepts but does not list. */
@@ -102,7 +102,7 @@ export const globalFields: Field[] = [
   { section: "General", key: "instance_name", label: "Server name", control: "text", maxLength: 32, placeholder: "This computer's name" },
   { section: "General", key: "native_host_enabled", label: "Allow desktop streaming", help: "Turning this off ends active streams.", control: "switch" },
   { section: "General", key: "check_updates", label: "Check for updates", control: "switch" },
-  { section: "General", key: "reverify_minutes", label: "Ask for passkey again after", help: "Sensitive actions skip the passkey or authenticator prompt for this long after you confirm it's you.", control: "select",
+  { section: "General", key: "reverify_minutes", label: "Ask for passkey again after", help: "Sensitive actions skip the prompt for this long after you confirm.", control: "select",
     options: [[0, "Every time"], [1, "1 minute"], [5, "5 minutes"], [15, "15 minutes"]] },
   { section: "When a session starts", key: "fullscreen_on_start", label: "Start in full screen", control: "switch" },
 
@@ -141,7 +141,7 @@ export const deviceFields: Field[] = [
   { section: "Picture", key: "video_codec", label: "Codec", control: "select", options: codec },
   { section: "Picture", key: "hdr_enabled", label: "HDR", tip: "Uses 10-bit video when the host display is in HDR.", control: "select", options: autoOff },
   { section: "Picture", key: "chroma_444_enabled", label: "Full colour detail (4:4:4)", tip: "Keeps fine colour detail on SDR streams.", control: "select", options: autoOff },
-  { section: "Picture", key: "focus_throttle", label: "Lower quality in hidden tabs", tip: "Lowers the stream while a viewer's tab is in the background, pauses it, then frees the device. The timings are in server settings.", help: "Off keeps every stream at full quality.", control: "switch" },
+  { section: "Picture", key: "focus_throttle", label: "Lower quality in hidden tabs", tip: "Lowers the stream while a viewer's tab is in the background, pauses it, then frees the device. The timings are in server settings.", control: "switch" },
   {
     section: "Sound",
     key: "audio_source",
@@ -170,14 +170,11 @@ export const sessionFields: Field[] = [
   { section: "Sound", key: "playback_volume", label: "Volume", control: "number", min: 0, max: 100, step: 1, unit: "%" },
   { section: "Sound", key: "playback_muted", label: "Mute in this browser", control: "switch" },
 
-  { section: "Keyboard, mouse and touch", key: "mouse_sensitivity", label: "Mouse sensitivity", tip: "Applies while the mouse is locked.", control: "number", min: 0.1, max: 3, step: 0.1, unit: "×" },
-  { section: "Keyboard, mouse and touch", key: "invert_wheel", label: "Reverse scrolling", control: "switch" },
-  { section: "Keyboard, mouse and touch", key: "cmd_ctrl_swap", label: "Swap Cmd and Ctrl", control: "switch" },
-  { section: "Keyboard, mouse and touch", key: "fullscreen_all_keys", label: "Send every key in full screen", control: "switch" },
-  { section: "Keyboard, mouse and touch", key: "hide_fs_handle", label: "Hide the full screen handle", control: "switch" },
-  { section: "Keyboard, mouse and touch", key: "touch_input", label: "Touch input", tip: "Native touch needs Windows 10 or later.", control: "select", options: [["emulation", "Mouse emulation"], ["native", "Native touch"]], needs: "touch" },
-  { section: "Keyboard, mouse and touch", key: "touch_screen", label: "Direct touch", control: "switch", when: on("touch_input", "emulation"), needs: "touch" },
-  { section: "Keyboard, mouse and touch", key: "touch_sensitivity", label: "Pointer sensitivity", control: "number", min: 0.5, max: 5, step: 0.1, unit: "×", when: on("touch_input", "emulation"), needs: "touch" },
+  { section: "Keyboard and mouse", key: "mouse_sensitivity", label: "Mouse sensitivity", tip: "Applies while the mouse is locked.", control: "number", min: 0.1, max: 3, step: 0.1, unit: "×" },
+  { section: "Keyboard and mouse", key: "invert_wheel", label: "Reverse scrolling", control: "switch" },
+  { section: "Keyboard and mouse", key: "cmd_ctrl_swap", label: "Swap Cmd and Ctrl", control: "switch" },
+  { section: "Keyboard and mouse", key: "fullscreen_all_keys", label: "Send every key in full screen", control: "switch" },
+  { section: "Keyboard and mouse", key: "hide_fs_handle", label: "Hide the full screen handle", control: "switch" },
 ];
 
 /** What the stream settings popover in the viewer toolbar holds. The session settings popup leaves these out. */

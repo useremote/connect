@@ -7,7 +7,7 @@ import { checkSameOrigin, cookies, HttpError, jsonBody, send, text, type Routes 
 import { BRIDGE_PROTOCOL } from "@remote/shared/releases";
 import { administrator, active, authStamp, expireAccess, hashToken, identity, load, mayDisconnect, memberAccount, memberLabel, ownerUserId, pendingApproval, requireStepUp, reverifyMinutes, roleOf, accessEnd, accessHours, sessionRole, update, type Access, type AuthData, type Grant, type Role } from "./store.ts";
 import { selfView } from "./auth.ts";
-import { checkedSettings, deviceDefaults, publicDefaults, preferences, viewerSettings } from "./settings.ts";
+import { checkedSettings, deviceDefaults, preferences, viewerSettings } from "./settings.ts";
 import { activity, beginStream, clientAddress, clientName, exactAddress, failureClient, failureNetwork, finishStream, recoverStreams, records, recordEmergencyLock } from "./activity.ts";
 import { pruneSessions } from "./invites.ts";
 import { closeRelay, hostTransfer, hostTransferFrame, openRelay, transferBacklog, viewerTransfer, VIEWER_MAX_PAYLOAD } from "./transfer.ts";
@@ -35,7 +35,7 @@ export const Close = {
 } as const;
 
 /** `access` is this session's mode: the one the viewer chose, lowered to their maximum. `pending` holds a stream waiting for the owner. */
-type Viewer = { user: string; /** The viewer's permanent account id, fixed at connect so a later revocation can't change it. */ person: string; /** Whether they were the Owner when they connected: the Owner's stream has controls others' don't. */ primary: boolean; device: string; /** The server's journal key (Owner.id), not an account. */ owner: string; lastSwitch?: number; /** When this viewer last asked to switch the virtual display. */ lastVirtual?: number; /** When this viewer last asked for engine statistics. */ lastStats?: number; socket: WebSocket; token: string; deviceId: string; access: Access; id: string; prefix: Buffer; started: number; lastInput: number; until: number; client: string; ip: string;
+type Viewer = { admin: boolean; user: string; /** The viewer's permanent account id, fixed at connect so a later revocation can't change it. */ person: string; /** Whether they were the Owner when they connected: the Owner's stream has controls others' don't. */ primary: boolean; device: string; /** The server's journal key (Owner.id), not an account. */ owner: string; lastSwitch?: number; /** When this viewer last asked to switch the virtual display. */ lastVirtual?: number; /** When this viewer last asked for engine statistics. */ lastStats?: number; socket: WebSocket; token: string; deviceId: string; access: Access; id: string; prefix: Buffer; started: number; lastInput: number; until: number; client: string; ip: string;
   /** When the account file and permissions were last checked for this stream (permitted). */
   checked?: { stamp: string; at: number };
   inputGraceUntil?: number; grantId?: string; approved?: Access; caps: Capabilities; pending?: { codec: string; options: string; displayId: unknown; expires: number };
@@ -50,10 +50,9 @@ type Viewer = { user: string; /** The viewer's permanent account id, fixed at co
   /** When a stream ended for the tab being away is no longer held. */
   holdUntil?: number };
 /** `uptime` is the host computer's. Engine and app uptimes come from hosts that report them. */
-/** `codecs` is what the host's engine encodes, from hosts that report it. `nativeTouch` is true only from hosts whose
- * app and engine take native touch lines; an older host drops them, so its viewers keep mouse emulation. */
+/** `codecs` is what the host's engine encodes, from hosts that report it. */
 type LocalAllow = Pick<Capabilities, "input" | "elevated" | "displays" | "audio">;
-type Health = { liveAccess?: boolean; localAllow?: LocalAllow; enabled: boolean; uptime: number; engineUptime?: number; appUptime?: number; cpu?: number; memory?: number; monitors: { id: number; name: string; hdr?: boolean; primary?: boolean }[]; codecs?: EncoderReport; nativeTouch?: boolean; /** The host takes `tune` lines: bitrate, frame rate and picture size on a running stream. */ liveTune?: boolean;
+type Health = { restrictedFiles?: boolean; liveAccess?: boolean; localAllow?: LocalAllow; enabled: boolean; uptime: number; engineUptime?: number; appUptime?: number; cpu?: number; memory?: number; monitors: { id: number; name: string; hdr?: boolean; primary?: boolean }[]; codecs?: EncoderReport; /** The host takes `tune` lines: bitrate, frame rate and picture size on a running stream. */ liveTune?: boolean;
   /** The virtual display the owner may switch, from hosts that offer it (apps/desktop/src/virtual_display.rs). */
   virtualDisplay?: VirtualDisplay };
 import { viewDisplays, type Screen as DisplayRow } from "@remote/shared/displays";
@@ -120,7 +119,7 @@ function probeHost(socket: WebSocket) {
 type Host = { socket: WebSocket; identity?: DeviceIdentity; viewer?: Viewer; health?: Health; seen: number; credentialHash: string };
 
 function healthReport(raw: string): (Health & System) | undefined {
-  let h: Health & System & { op: string };
+  let h: Health & System & { op: string; files?: { restricted?: boolean } };
   try { h = JSON.parse(raw); } catch { return; }
   if (h?.op !== "health" || typeof h.enabled !== "boolean" || !Number.isSafeInteger(h.uptime) || h.uptime < 0 ||
       !Array.isArray(h.monitors) || h.monitors.length > 64 ||
@@ -137,8 +136,8 @@ function healthReport(raw: string): (Health & System) | undefined {
     hardware: { processor: label(h.hardware?.processor, 160), graphics: label(h.hardware?.graphics, 512),
       ramMiB: seconds(h.hardware?.ramMiB), engine: label(h.hardware?.engine, 40)?.match(/^[a-f0-9]{40}$/i)?.[0] },
     os: label(h.os, 100), version: label(h.version, 32), codecs: readEncoders((h as { codecs?: unknown }).codecs),
+    restrictedFiles: h.files?.restricted === true,
     liveAccess: h.liveAccess === true,
-    nativeTouch: (h as { nativeTouch?: unknown }).nativeTouch === true,
     liveTune: (h as { liveTune?: unknown }).liveTune === true,
     virtualDisplay: readVirtualDisplay((h as { virtualDisplay?: unknown }).virtualDisplay) };
 }
@@ -293,14 +292,15 @@ function engineMode(access: Access, caps: Capabilities): EngineMode {
 }
 
 function sessionCaps(d: AuthData, token: string, id: string, mode: Access) {
-  const local = hosts.get(id)?.health?.localAllow;
+  const health = hosts.get(id)?.health;
+  const local = health?.localAllow;
   const caps = capabilities(d, token, id, localMode(mode, local));
+  if (health && !health.restrictedFiles && !administrator(d, token)) caps.files = false;
   if (local) {
     caps.displays &&= local.displays;
     caps.audio &&= local.audio;
     // The computer's own input switch limits every session to viewing; that never includes files, whatever the grant.
     caps.files &&= local.input;
-    // The computer's own elevated switch limits Users on a Control stream the same way it lowers an Admin's mode.
     caps.elevated &&= local.elevated && local.input;
   }
   return caps;
@@ -398,6 +398,16 @@ function check(d: AuthData, host: Host, v: Viewer, idle: number) {
   if (!max) return stop(host, Close.ended, now >= v.until ? "Access expired" : "Access deleted or signed out");
   // Ownership moved (ownership.ts): the Owner's controls belong to the Owner's seat, so a stream that had them ends.
   if (v.primary !== (v.person === ownerUserId(d))) return stop(host, Close.accessChanged, "Role changed");
+  if (v.admin && !administrator(d, v.token)) {
+    if (v.pending || !host.health?.liveAccess || policy(d, v.deviceId).requireApproval)
+      return stop(host, Close.accessChanged, "Role changed");
+    const access = lower(v.access, localMode(max, host.health.localAllow));
+    const caps = sessionCaps(d, v.token, v.deviceId, access);
+    const engine = engineMode(access, caps);
+    Object.assign(v, { admin: false, access, caps, engine, inputGraceUntil: now + 1500 });
+    host.socket.send(JSON.stringify({ op: "access", id: v.id, admin: false, access: engine, permissions: caps }));
+    v.socket.send(JSON.stringify({ access, permissions: caps }));
+  }
   // Policy changes still revoke the old mode immediately.
   if (rank(v.access) > rank(localMode(max, host.health?.localAllow))) return stop(host, Close.accessChanged, "Access level lowered");
   if (v.pending) {
@@ -710,7 +720,7 @@ function attach(socket: WebSocket, token: string, deviceId: string, client: stri
     const prior = resumable.get(resumeKey(token, deviceId));
     const resumed = prior && prior.until > now && prior.grantId === grantId ? prior : undefined;
     const until = Math.min(d.sessions[hashToken(token)]!.expiresAt, accessUntil(d, token, deviceId, access));
-    const viewer: Viewer = { grantId, prefix, user: person.name, person: person.id, primary: person.id === ownerUserId(d), device: device.name, owner: d.owner!.id, id, socket, deviceId, token, access, started: now,
+    const viewer: Viewer = { admin: !!admin, grantId, prefix, user: person.name, person: person.id, primary: person.id === ownerUserId(d), device: device.name, owner: d.owner!.id, id, socket, deviceId, token, access, started: now,
       lastInput: now - (resumed?.idleFor ?? 0), until, client, ip, caps: sessionCaps(d, token, deviceId, access), engine: access, ceiling: { kbps: 0, fps: 0 } };
     viewer.engine = engineMode(viewer.access, viewer.caps);
     let codec: string, options: string;
@@ -811,8 +821,6 @@ function attach(socket: WebSocket, token: string, deviceId: string, client: stri
         if (now < (viewer.inputGraceUntil ?? 0)) return;
         return stop(host, Close.ended, "Input denied");
       }
-      // A host that didn't say it takes native touch would drop it: not sent, and not activity.
-      else if (line.startsWith("touch ") && !host.health?.nativeTouch) return;
       viewer.lastInput = now;
       host.socket.send(JSON.stringify({ op: "input", id, line }));
     });
@@ -843,9 +851,8 @@ function begin(host: Host, viewer: Viewer, codec: string, options: string, displ
     return viewer.socket.close(1011, "Cannot record session");
   }
   activity(viewer.owner, viewer.user, "Session", viewer.access === "full" ? "Session started" : `Session started with ${viewer.access} access`, viewer.device, viewer.deviceId, viewer.ip);
-  // `nativeTouch` tells the page whether fingers may go as native touch; otherwise they drive the mouse.
-  viewer.socket.send(JSON.stringify({ codec, sessionId: viewer.id, access: viewer.access, displayId, permissions: viewer.caps, nativeTouch: host.health?.nativeTouch === true, liveTune: host.health?.liveTune === true }));
-  host.socket.send(JSON.stringify({ op: "start", id: viewer.id, access: viewer.engine, options, viewer: viewer.user, permissions: viewer.caps }));
+  viewer.socket.send(JSON.stringify({ codec, sessionId: viewer.id, access: viewer.access, displayId, permissions: viewer.caps, liveTune: host.health?.liveTune === true }));
+  host.socket.send(JSON.stringify({ op: "start", id: viewer.id, admin: viewer.admin, access: viewer.engine, options, viewer: viewer.user, permissions: viewer.caps }));
   openRelay(viewer, { id: viewer.id, viewer: viewer.socket, host: host.socket,
     // Asked for every clipboard message and file chunk: a revocation applies to the very next one, not at the next timer pass.
     allowed: () => permitted(host, viewer),
@@ -1313,7 +1320,7 @@ export const deviceRoutes: Routes = {
       ["Active sessions", String(sessions.length)]];
     const temporary = overrideRows(d, owner ? undefined : account.id);
     send(res, 200, { devices, users, sessions, overrides: temporary, history, events, services, hostInfo, me: selfView(d, account, token),
-      personal: preferences(d, account), server: owner ? d.server : publicDefaults(d.server) });
+      personal: preferences(d, account), ...(owner ? { server: d.server } : {}) });
   },
   // Before pairing, the owner sees where the waiting computer connected from. The code is not used up.
   "POST /api/devices/preview": async (req, res) => {
@@ -1475,8 +1482,8 @@ export const deviceRoutes: Routes = {
       const until = Math.min(d.sessions[hashToken(token)]!.expiresAt, accessUntil(d, token, v.deviceId, level));
       if (until <= Date.now() || host.socket.readyState !== WebSocket.OPEN || v.socket.readyState !== WebSocket.OPEN) throw denied();
       v.inputGraceUntil = rank(level) < rank(v.access) ? Date.now() + 1500 : undefined;
-      Object.assign(v, { access: level, engine, caps, until, lastInput: Date.now() });
-      host.socket.send(JSON.stringify({ op: "access", id: v.id, access: engine, permissions: caps }));
+      Object.assign(v, { admin: !!administrator(d, token), access: level, engine, caps, until, lastInput: Date.now() });
+      host.socket.send(JSON.stringify({ op: "access", id: v.id, admin: v.admin, access: engine, permissions: caps }));
       v.socket.send(JSON.stringify({ access: level, permissions: caps }));
       activity(v.owner, v.user, "User", "Changed session access to " + level, v.device, v.deviceId, clientAddress(req));
     }

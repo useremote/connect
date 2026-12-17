@@ -256,12 +256,15 @@ test("deleting an account: who may, the typed confirmation, a passkey or authent
   // The Owner deletes another account: its sessions end at once, its grants go, History records it.
   assert.equal((await api("/api/dashboard", "GET", undefined, another.cookie)).status, 200);
   confirmAll();
+  assert.equal((await api("/api/overrides", "POST", { userId: another.id, deviceId: "desk", minutes: 10, permissions: { files: true } })).status, 201);
+  update(d => d.grants.push({ ...d.grants.find(g => g.userId === another.id)!, id: "also-pending", accepted: false, pendingApproval: true }));
   const removed = await del(another.id, "another-user", owner);
   assert.equal(removed.status, 204);
   assert.equal((await api("/api/dashboard", "GET", undefined, another.cookie)).status, 401, "the session is over");
   let d = load();
   assert.ok(!d.members!.some(m => m.id === another.id));
   assert.ok(!d.grants.some(g => g.userId === another.id));
+  assert.ok(!(d as { overrides?: { userId: string }[] }).overrides?.some(o => o.userId === another.id));
   assert.ok(!Object.values(d.sessions).some(s => s.member === another.id));
   assert.equal(accountByUsername(d, "another-user"), undefined);
   assert.ok((await events(/Account deleted/)).length >= 1);

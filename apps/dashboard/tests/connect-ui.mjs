@@ -7,6 +7,12 @@ import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { chromium } from "playwright-core";
 import { WebSocket } from "ws";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { PowerIcon } from "@phosphor-icons/react";
+
+// The Connect button uses the same power icon as Disconnect.
+const powerPath = /<path d="([^"]+)"/.exec(renderToStaticMarkup(createElement(PowerIcon)))[1];
 
 const temp = mkdtempSync(join(tmpdir(), "remote-connect-ui-"));
 const origin = "http://localhost:52817";
@@ -27,11 +33,14 @@ update(d => {
   d.devices.push({ id, name, type: "desktop", credentialHash: hashToken(credential), settings: {} });
   d.server.video_enhancement = "off";
   for (const access of members) {
-    // Elevated keys are opt-in for members: the Admin Control member has them turned on.
+    // A User's stored Admin Control grant with elevated keys is from before they needed an Admin account: it is held to Control.
     (d.members ??= []).push({ id: username(access), username: username(access), name: access === "full" ? "Test Member" : access + " member", createdAt: new Date().toISOString() });
     d.grants.push({ id: access, deviceId: id, userId: username(access), access, accepted: true,
       expiresAt: access === "user" ? Date.now() + 600_000 : null, inviteUntil: 0, ...(access === "full" ? { permissions: { elevated: true } } : {}) });
   }
+  // An Admin has Admin Control on every device without a grant.
+  d.members.push({ id: "admin", username: "admin", name: "Admin member", role: "Admin", createdAt: new Date().toISOString() });
+  d.grants.push({ id: "admin", deviceId: id, userId: "admin", access: "full", accepted: true, expiresAt: null, inviteUntil: 0, allDevices: true, role: "Admin" });
 });
 const ownerToken = createSession(load().revision);
 const server = createApp().listen(52817, "127.0.0.1");
@@ -103,7 +112,8 @@ try {
   browser = await chromium.launch({ executablePath: process.env.REMOTE_CHROMIUM });
   const cases = [
     { key: "owner", grant: "full", access: "view", width: 1280, token: ownerToken },
-    { key: "full-member", grant: "full", access: "full", width: 1280 },
+    { key: "admin-member", grant: "full", access: "full", width: 1280, token: memberSession("admin") },
+    { key: "full-member", grant: "user", access: "user", width: 1280, token: memberSession("full") },
     { key: "user-member", grant: "user", access: "user", width: 1280 },
     { key: "view-member", grant: "view", access: "view", width: 390 },
   ];
@@ -114,6 +124,8 @@ try {
     const trigger = chooseAccess(page);
     for (const [surface, path] of [["list", "/devices"], ["overview", "/devices/" + id]]) {
       await page.goto(origin + path);
+      const connectIcon = page.getByRole("button", { name: /^Connect to .* in .* mode$/ }).locator("svg path").first();
+      assert.equal(await connectIcon.getAttribute("d"), powerPath, `${key} ${surface}: Connect shows the power icon`);
       await trigger.focus();
       await page.keyboard.press("ArrowDown");
       const order = Object.keys(modes);
@@ -140,10 +152,12 @@ try {
     assert.equal(await entry.count(), 1, `${key}: one palette entry per device`);
     const entryText = await entry.evaluate(el => el.closest("[role=option]")?.textContent ?? "");
     assert.match(entryText, new RegExp(modes.view), `${key}: the palette connects at the default access`);
+    const paletteIcon = await entry.evaluate(el => el.closest("[role=option]")?.querySelector("svg path")?.getAttribute("d"));
+    assert.equal(paletteIcon, powerPath, `${key}: the palette's Connect entry shows the power icon`);
     for (const other of ["full", "user"]) assert.doesNotMatch(entryText, new RegExp(`${modes[other]}$`), `${key}: no ${modes[other]} entry`);
     await page.keyboard.press("Escape");
     await entry.first().waitFor({ state: "hidden" });
-    assert.equal(await page.getByRole("button", { name: `More actions for ${name}` }).count(), key === "owner" ? 1 : 0);
+    assert.equal(await page.getByRole("button", { name: `More actions for ${name}` }).count(), key === "owner" || key === "admin-member" ? 1 : 0, "the Owner and Admins manage devices");
     if (key === "owner") {
       await page.getByRole("button", { name: `Connect to ${name} in View Only mode` }).click();
     } else if (width < 640) {
@@ -279,8 +293,10 @@ try {
   await member.getByRole("heading", { name: "Waiting for approval" }).waitFor();
   await owner.getByRole("button", { name: "Approve", exact: true }).click();
   await activeMode(member, "user").waitFor();
-  // This member holds elevated keys, so the Control stream runs the engine in elevated mode, never full.
-  assert.equal(starts.at(-1).access, "elevated");
+  // This User's stored elevated keys are ignored: only an Admin account gets them, so the engine runs in user mode.
+  assert.equal(starts.at(-1).access, "user");
+  assert.equal(starts.at(-1).admin, false);
+  assert.equal(starts.at(-1).permissions.elevated, false);
   // From Devices the admin can cancel or confirm replacing this exact session.
   await owner.goto(origin + "/devices");
   const connect = owner.getByRole("button", { name: `Connect to ${name} in View Only mode` });
@@ -302,8 +318,10 @@ try {
   await activeMode(member, "user").waitFor({ state: "hidden" });
   await disconnect(owner);
   await owner.goto(origin + `/devices/${id}/settings`);
-  await owner.getByRole("button", { name: "Save changes" }).waitFor();
-  console.log("Connect access passed for all four roles, including keyboard, touch, reconnect and owner approval.");
+  await owner.getByLabel("Device name").waitFor();
+  // The save bar appears only once something changed.
+  assert.equal(await owner.getByRole("button", { name: "Save changes" }).count(), 0);
+  console.log("Connect access passed for the Owner, an Admin and three Users, including keyboard, touch, reconnect and owner approval.");
 } finally {
   await browser?.close();
   host?.terminate();

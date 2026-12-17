@@ -58,7 +58,7 @@ test("only a virtual display can be turned, and the other choices say why they a
   const physical = { virtual: false, width: 1920, height: 1080, rotation: 0 };
   const reasons = orientationReasons(physical, "");
   assert.equal(reasons[0], "");
-  assert.match(reasons[1], /Only a virtual display can be turned/);
+  assert.match(reasons[1], /Only (?:a virtual display|virtual displays) can be turned/);
   const virtual = { ...physical, virtual: true };
   assert.deepEqual(Object.values(orientationReasons(virtual, "")), ["", ""]);
   assert.match(orientationReasons(virtual, "Only the owner can change a virtual display.")[1], /Only the owner/);

@@ -40,6 +40,8 @@ const received = [];
 let browser, host;
 /** The upload or download in progress on the host side. */
 let job;
+/** While set, the host takes uploaded data but does not acknowledge it, so a transfer stays in progress. */
+let holdAcks = false;
 
 function answer(sid, msg) {
   host.send(JSON.stringify({ op: "files", id: sid, msg }));
@@ -57,7 +59,7 @@ function onHost(raw, binary) {
     if (!job?.up) return;
     job.parts.push(data);
     job.got += data.length;
-    answer(job.sid, { t: "ack", xid: job.xid, bytes: job.got });
+    if (!holdAcks) answer(job.sid, { t: "ack", xid: job.xid, bytes: job.got });
     return;
   }
   let m;
@@ -68,10 +70,11 @@ function onHost(raw, binary) {
   if (m.op !== "files") return;
   const sid = m.id;
   const msg = m.msg;
+  if (msg.t === "list" && msg.path[0] === "Locked") return answer(sid, { t: "error", rid: msg.rid, reason: "denied" });
   const folder = folderOf(msg.path ?? []);
   switch (msg.t) {
     case "list": {
-      const entries = [...(msg.path.length === 0 ? [{ name: "Reports", dir: true, size: 0, modified: Date.UTC(2026, 0, 2) }] : []),
+      const entries = [...(msg.path.length === 0 ? [{ name: "Reports", dir: true, size: 0, modified: Date.UTC(2026, 0, 2) }, { name: "Locked", dir: true, size: 0, modified: Date.UTC(2026, 0, 3) }] : []),
         ...[...folder.entries()].map(([n, data]) => ({ name: n, dir: false, size: data.length, modified: Date.UTC(2026, 11, 1) }))];
       return answer(sid, { t: "listing", rid: msg.rid, root: msg.root, path: msg.path, entries, truncated: false });
     }
@@ -134,6 +137,7 @@ async function owner() {
   await page.getByRole("tab", { name: "Files" }).click();
   await page.waitForURL(`${origin}/devices/${id}/files`);
   const list = page.getByLabel(`Contents of ${name}`);
+  await capture(page, "files-places");
   await list.getByRole("button", { name: "Documents", exact: true }).click();
   const documentsList = page.getByLabel("Contents of Documents");
   await documentsList.getByText("notes.txt").waitFor();
@@ -170,7 +174,7 @@ async function owner() {
   // Right-click a file to download it to this device.
   await documentsList.getByRole("row", { name: /notes\.txt/ }).click({ button: "right" });
   const download = page.waitForEvent("download");
-  await page.getByRole("menuitem", { name: "Download to this device" }).click();
+  await page.getByRole("menuitem", { name: "Download", exact: true }).click();
   const file = await download;
   assert.equal(file.suggestedFilename(), "notes.txt");
   assert.deepEqual(readFileSync(await file.path()), documents.get("notes.txt"));
@@ -193,8 +197,76 @@ async function owner() {
   // Into a folder, and back with the folder path.
   await documentsList.getByRole("button", { name: "Reports", exact: true }).click();
   await page.getByLabel("Contents of Documents\\Reports").getByText("This folder is empty").waitFor();
-  await page.getByRole("navigation", { name: "Folder" }).getByRole("button", { name: "Documents", exact: true }).click();
+  await page.getByRole("navigation", { name: "Folder path" }).getByRole("button", { name: "Documents", exact: true }).click();
   await documentsList.getByText("plan-final.txt").waitFor();
+
+  // A transfer in progress: per-file progress, a queued file that can be removed, and cancel.
+  holdAcks = true;
+  const chooser2 = page.waitForEvent("filechooser");
+  await page.getByRole("button", { name: "Upload" }).click();
+  await (await chooser2).setFiles([
+    { name: "big.bin", mimeType: "application/octet-stream", buffer: Buffer.alloc(6 * 1024 * 1024, 7) },
+    { name: "after.bin", mimeType: "application/octet-stream", buffer: Buffer.alloc(1024, 1) },
+  ]);
+  const live = page.getByRole("region", { name: "Transfers" });
+  await live.getByRole("progressbar", { name: "Uploading big.bin" }).waitFor();
+  await live.getByRole("button", { name: "Remove after.bin from the queue" }).waitFor();
+  await capture(page, "files-progress");
+  await live.getByRole("button", { name: "Remove after.bin from the queue" }).click();
+  await live.getByRole("button", { name: "Cancel", exact: true }).click();
+  await live.getByText("Cancelled").waitFor();
+  assert.equal(await live.getByText("after.bin").count(), 0, "a removed file never uploads");
+  await capture(page, "files-cancelled");
+  holdAcks = false;
+  job = undefined;
+
+  // The transfers panel keeps each finished file with its result.
+  const transfers = page.getByRole("region", { name: "Transfers" });
+  await transfers.getByText("Uploaded", { exact: false }).first().waitFor();
+  assert.ok(await transfers.getByText("Downloaded").count() >= 1, "the download is listed as done");
+  await capture(page, "files-transfers");
+  await transfers.getByRole("button", { name: "Clear finished" }).click();
+  assert.equal(await transfers.count(), 0, "clearing finished transfers closes the panel");
+
+  // Sorting: folders stay first; a header click flips the order.
+  const names = async () => (await documentsList.getByRole("row").allInnerTexts()).slice(1).map(t => t.split("\n")[0]);
+  assert.equal((await names())[0], "Locked");
+  await documentsList.getByRole("button", { name: "Size" }).click();
+  assert.deepEqual((await names()).slice(0, 2), ["Locked", "Reports"], "folders stay first");
+  assert.equal(await documentsList.getByRole("columnheader", { name: "Size" }).getAttribute("aria-sort"), "descending");
+  await documentsList.getByRole("button", { name: "Name" }).click();
+
+  // Filter the folder, then clear it.
+  await page.getByRole("textbox", { name: "Filter this folder" }).fill("final");
+  await documentsList.getByText("plan-final.txt").waitFor();
+  assert.equal(await documentsList.getByText("notes.txt").count(), 0);
+  await capture(page, "files-filtered");
+  await page.getByRole("textbox", { name: "Filter this folder" }).fill("zzz");
+  await documentsList.getByText("Nothing here matches").waitFor();
+  await documentsList.getByRole("button", { name: "Clear filter" }).click();
+  await documentsList.getByText("notes.txt").waitFor();
+
+  // Keyboard: arrows move the selection and Enter opens a folder. Up, Back and Forward move through the history.
+  await documentsList.getByRole("row", { name: /Locked/ }).focus();
+  await page.keyboard.press("ArrowDown");
+  assert.equal(await page.evaluate(() => document.activeElement?.dataset.name), "Reports");
+  await page.keyboard.press("Enter");
+  await page.getByLabel("Contents of Documents\\Reports").getByText("This folder is empty").waitFor();
+  await page.getByRole("button", { name: "Up one level" }).click();
+  await documentsList.getByText("notes.txt").waitFor();
+  await page.getByRole("button", { name: "Back" }).click();
+  await page.getByLabel("Contents of Documents\\Reports").waitFor();
+  await page.getByRole("button", { name: "Forward" }).click();
+  await documentsList.getByText("notes.txt").waitFor();
+
+  // A folder the account can not open shows the reason in the list, with no toast.
+  await documentsList.getByRole("button", { name: "Locked", exact: true }).click();
+  const locked = page.getByLabel("Contents of Documents\\Locked");
+  await locked.getByText("Can't open this folder").waitFor();
+  await locked.getByRole("button", { name: "Try again" }).waitFor();
+  await capture(page, "files-denied");
+  await page.getByRole("button", { name: "Up one level" }).click();
+  await documentsList.getByText("notes.txt").waitFor();
 
   const history = await (await fetch(`${origin}/api/dashboard`, { headers: { cookie: `__Host-remote_session=${ownerToken}` } })).json();
   const recorded = history.events.filter(e => e.tag === "Files").map(e => e.text);

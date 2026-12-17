@@ -263,10 +263,28 @@ impl Drop for Privacy {
 
 pub fn show_main(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
-        let _ = window.show();
-        let _ = window.unminimize();
+        if show_main_window(&window).is_err() { return; }
         let _ = window.set_focus();
     }
+}
+
+pub fn show_main_window(window: &tauri::WebviewWindow) -> tauri::Result<()> {
+    window.show()?;
+    window.unminimize()?;
+    #[cfg(windows)]
+    AsRef::<tauri::Webview>::as_ref(window).show()?;
+    Ok(())
+}
+
+pub fn hide_main(window: &tauri::WebviewWindow) -> tauri::Result<()> {
+    // Tauri's window hide only hides the parent HWND. Hide the WebView2 child and
+    // controller first so its compositor surface is withdrawn even on a cloaked window.
+    #[cfg(windows)]
+    let webview = AsRef::<tauri::Webview>::as_ref(window).hide();
+    window.hide()?;
+    #[cfg(windows)]
+    webview?;
+    Ok(())
 }
 
 /// A Windows notification. Shown under the installer's Start Menu shortcut, which carries the app id; a copy run

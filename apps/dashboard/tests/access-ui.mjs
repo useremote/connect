@@ -9,12 +9,12 @@ import { WebSocket } from "ws";
 
 const temp = mkdtempSync(join(tmpdir(), "remote-ui-"));
 process.env.REMOTE_AUTH_FILE = join(temp, "auth.json");
-process.env.REMOTE_ORIGIN = "http://localhost:52791";
+process.env.REMOTE_ORIGIN = "http://localhost:4711";
 const { createApp } = await import("../server/app.ts");
 const { update, load, memberSession } = await import("../server/store.ts");
-const server = createApp().listen(52791, "127.0.0.1");
+const server = createApp().listen(4711, "127.0.0.1");
 await once(server, "listening");
-const browser = await chromium.launch({ executablePath: process.env.REMOTE_CHROMIUM });
+const browser = await chromium.launch({ headless: true, executablePath: process.env.REMOTE_CHROMIUM });
 const page = await browser.newPage({ reducedMotion: "reduce", hasTouch: true });
 page.setDefaultTimeout(4500);
 const origin = process.env.REMOTE_ORIGIN;
@@ -48,7 +48,7 @@ try {
     await button("Add device").click();
     const add = page.getByRole("dialog");
     // One code for the Remote app, carrying this dashboard's address.
-    await add.getByTestId("setup-code").getByText(/^localhost:52791\/[0-9A-HJKMNP-TV-Z]{5}-[0-9A-HJKMNP-TV-Z]{5}$/).waitFor();
+    await add.getByTestId("setup-code").getByText(/^localhost:4711\/[0-9A-HJKMNP-TV-Z]{5}-[0-9A-HJKMNP-TV-Z]{5}$/).waitFor();
     assert.equal(await add.locator("input:not([readonly])").count(), 1, "the pairing code is the only field");
     await add.getByLabel("Pairing code", { exact: false }).fill("abcde fghjk");
     assert.equal(await add.getByLabel("Pairing code", { exact: false }).inputValue(), "ABCDE FGHJK");
@@ -166,7 +166,7 @@ try {
   await shot("invite-access-open");
   await page.getByRole("option", { name: "Control", exact: true }).click();
   assert.equal(await dialog.getByRole("checkbox", { name: "Clipboard sync" }).isChecked(), false, "clipboard is opt-in");
-  // PIN and devices are optional: access is enough.
+  // Remote generates the PIN.
   assert.ok(await button("Create invite").isEnabled());
   const devicesButton = dialog.getByRole("button", { name: /^Devices/ });
   assert.match(await devicesButton.innerText(), /All devices/);
@@ -186,12 +186,7 @@ try {
   update(d => d.devices.unshift(removed));
   await dialog.getByText(/A selected device is no longer available/).waitFor({ state: "hidden", timeout: 15000 });
   assert.match(await devicesButton.innerText(), /2 devices/);
-  const pinField = dialog.getByLabel("PIN", { exact: true });
-  await pinField.fill("ab12c");
-  await dialog.getByText("6 letters or digits.", { exact: true }).waitFor();
-  assert.ok(await button("Create invite").isDisabled());
-  await pinField.fill("ab12cd");
-  assert.equal(await pinField.inputValue(), "AB12CD");
+  assert.equal(await dialog.getByLabel("PIN").count(), 0);
   await duration.fill("0");
   await dialog.getByText("1 to 8760 hours.", { exact: true }).waitFor();
   assert.ok(await button("Create invite").isDisabled());
@@ -209,7 +204,10 @@ try {
   assert.equal(invitationBody.hours, 2);
   assert.equal(invitationBody.allDevices, false);
   assert.equal("email" in invitationBody, false);
-  assert.equal(invitationBody.pin, "AB12CD");
+  assert.equal(invitationBody.pin, undefined);
+  const pin = await dialog.getByLabel("PIN", { exact: true }).inputValue();
+  assert.match(pin, /^[0-9A-F]{6}$/);
+  assert.equal(new URL(link).search, "");
   assert.deepEqual([...invitationBody.deviceIds].sort(), load().devices.filter(d => ["Test desktop", "Studio desktop"].includes(d.name)).map(d => d.id).sort());
   assert.equal(invitationBody.role, "User");
   assert.equal(await button("Send email").count(), 0, "no email delivery");
@@ -227,10 +225,23 @@ try {
   await recipient.getByRole("button", { name: "Use a password" }).click();
   await recipient.getByLabel(/^Password\*?$/).fill("a long enough password");
   await recipient.getByLabel(/^Confirm password\*?$/).fill("a long enough password");
+  // Three dots like pairing on the computer, all grey until a wrong PIN turns the first one red.
+  const dots = recipient.getByRole("status").filter({ hasText: "attempts left" });
+  const dotColors = () => dots.locator("span[aria-hidden]").evaluateAll(list => list.map(el => getComputedStyle(el).backgroundColor));
+  await dots.getByText("3 of 3 attempts left").waitFor({ state: "attached" });
+  const grey = (await dotColors())[0];
   await recipient.getByLabel(/^PIN\*?$/).fill("zzzzzz");
   await recipient.getByRole("button", { name: "Create account" }).click();
   await recipient.getByRole("alert").getByText("That PIN isn't right.").waitFor();
-  await recipient.getByLabel(/^PIN\*?$/).fill("ab12cd");
+  await dots.getByText("2 of 3 attempts left").waitFor({ state: "attached" });
+  const colors = await dotColors();
+  assert.equal(colors.length, 3);
+  assert.notEqual(colors[0], grey, "the first dot is red after one wrong PIN");
+  assert.deepEqual(colors.slice(1), [grey, grey]);
+  const sizes = await dots.locator("span[aria-hidden]").evaluateAll(list => list.map(el => [el.offsetWidth, el.offsetHeight]));
+  assert.deepEqual(sizes, [[6, 6], [6, 6], [6, 6]], "the same 6px dots as pairing on the computer");
+  assert.ok((await dots.boundingBox()).width <= 30);
+  await recipient.getByLabel(/^PIN\*?$/).fill(pin);
   await recipient.getByRole("button", { name: "Create account" }).click();
   await recipient.getByRole("heading", { name: "Waiting for approval" }).waitFor();
   const pendingRequests = [];
@@ -309,7 +320,8 @@ try {
   await permissionDialog.getByRole("checkbox", { name: "Clipboard sync" }).waitFor();
   await permissionDialog.getByRole("combobox", { name: "Access", exact: true }).click();
   await page.getByRole("option", { name: "Control", exact: true }).click();
-  for (const name of ["File transfers", "Elevated keys", "Terminal"]) await permissionDialog.getByRole("checkbox", { name }).waitFor();
+  assert.equal(await permissionDialog.getByRole("checkbox", { name: "Elevated keys" }).count(), 0);
+  for (const name of ["File transfers", "Terminal"]) await permissionDialog.getByRole("checkbox", { name }).waitFor();
   await permissionDialog.getByRole("checkbox", { name: "File transfers" }).click();
   await shot("permissions-dialog");
   await permissionDialog.getByRole("button", { name: "Save permissions" }).click();
@@ -483,9 +495,12 @@ try {
   assert.equal(await member.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
   await member.goto(origin + "/settings");
   await member.getByRole("heading", { name: "Your preferences", exact: true }).waitFor();
-  assert.ok(await member.getByLabel("Server name", { exact: true }).isDisabled());
-  assert.ok(await member.getByLabel("End idle sessions after", { exact: true }).isDisabled());
-  await member.getByText("Only admins can change server settings.").first().waitFor();
+  // Server settings are for Admins and the Owner: a User doesn't see them, and the server doesn't send them.
+  assert.equal(await member.getByLabel("Server name", { exact: true }).count(), 0);
+  assert.equal(await member.getByLabel("End idle sessions after", { exact: true }).count(), 0);
+  assert.equal(await member.getByRole("heading", { name: "Server", exact: true }).count(), 0);
+  assert.equal(await member.evaluate(() => fetch("/api/dashboard").then(r => r.json()).then(j => "server" in j)), false);
+  assert.equal(await member.evaluate(() => fetch("/api/settings", { method: "PUT", headers: { "content-type": "application/json" }, body: "{}" }).then(r => r.status)) >= 400, true);
   assert.equal(await member.getByRole("button", { name: "Transfer ownership" }).count(), 0, "only the Owner can transfer ownership");
   const theme = member.getByRole("combobox", { name: "Theme" });
   await theme.tap();

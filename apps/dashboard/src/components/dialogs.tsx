@@ -348,11 +348,10 @@ const MAX_HOURS = 8760;
 const inviteSwitches = [
   { key: "clipboard", label: "Clipboard sync" },
   { key: "files", label: "File transfers" },
-  { key: "elevated", label: "Elevated keys", needsControl: true },
   { key: "terminal", label: "Terminal", needsControl: true },
 ] as const;
 type InviteSwitch = (typeof inviteSwitches)[number]["key"];
-const noSwitches: Record<InviteSwitch, boolean> = { clipboard: false, files: false, elevated: false, terminal: false };
+const noSwitches: Record<InviteSwitch, boolean> = { clipboard: false, files: false, terminal: false };
 
 /** A dropdown of checkboxes. Nothing checked means every device. */
 function DevicePicker({ devices, value, onChange }: { devices: Device[]; value: string[]; onChange: (ids: string[]) => void }) {
@@ -392,7 +391,6 @@ function DevicePicker({ devices, value, onChange }: { devices: Device[]; value: 
   );
 }
 
-const PIN_PATTERN = /^[A-Za-z0-9]{6}$/;
 
 function InviteDialog() {
   const d = useDialog("invite");
@@ -404,9 +402,8 @@ function InviteDialog() {
   const [deviceIds, setDeviceIds] = useState<string[]>([]);
   const [access, setAccess] = useState<"user" | "view" | null>(null);
   const [hours, setHours] = useState("");
-  const [pin, setPin] = useState("");
   const [busy, setBusy] = useState(false);
-  const [invite, setInvite] = useState<{ url: string } | null>(null);
+  const [invite, setInvite] = useState<{ url: string; pin: string } | null>(null);
   const [copied, setCopied] = useState(false);
   useLayoutEffect(() => {
     if (d.open) {
@@ -415,7 +412,6 @@ function InviteDialog() {
       setDeviceIds(d.payload.deviceId ? [d.payload.deviceId] : []);
       setAccess(null);
       setHours("");
-      setPin("");
       setInvite(null);
       setCopied(false);
     }
@@ -424,21 +420,20 @@ function InviteDialog() {
   const trimmed = hours.trim();
   const hoursValue = trimmed === "" ? undefined : Number(trimmed);
   const hoursBad = hoursValue !== undefined && (!Number.isInteger(hoursValue) || hoursValue < 1 || hoursValue > MAX_HOURS);
-  const pinBad = pin !== "" && !PIN_PATTERN.test(pin);
   const missing = deviceIds.some(id => !devices.some(device => device.id === id));
   const makingAdmin = role === "Admin";
-  const ready = !missing && devices.length > 0 && (makingAdmin || !!access) && !hoursBad && !pinBad;
+  const ready = !missing && devices.length > 0 && (makingAdmin || !!access) && !hoursBad;
 
   const create = async () => {
     if (!ready || busy) return;
     setBusy(true);
     // An Admin has every permission on every device, so none of that is sent for one.
     const result = await actions.inviteUser(makingAdmin
-      ? { role: "Admin", deviceIds: [], allDevices: true, access: "user", hours: hoursValue, pin: pin || undefined, delivery: "copy" }
+      ? { role: "Admin", deviceIds: [], allDevices: true, access: "user", hours: hoursValue, delivery: "copy" }
       : { role: "User", deviceIds, allDevices: deviceIds.length === 0, access: access!, permissions: access === "view" ? { ...switches, elevated: false, terminal: false } : switches,
-        hours: hoursValue, pin: pin || undefined, delivery: "copy" });
+        hours: hoursValue, delivery: "copy" });
     setBusy(false);
-    if (result?.url) setInvite({ url: result.url });
+    if (result?.url && "pin" in result && typeof result.pin === "string") setInvite({ url: result.url, pin: result.pin });
   };
 
   return (
@@ -446,7 +441,8 @@ function InviteDialog() {
       <Dialog size="lg" className="grid max-h-[calc(100dvh-2rem)] gap-6 overflow-y-auto p-6 sm:p-8">
         {invite ? (
           <>
-            <DialogHeader title="Invite link ready" description="Send it privately. It works once and expires in 10 minutes." />
+            <DialogHeader title="Invite link ready" description="Send the PIN separately. It appears only here. The link expires in 10 minutes." />
+            <Input label="PIN" value={invite.pin} readOnly onFocus={e => e.currentTarget.select()} />
             <div className="flex items-center gap-2">
               <Input aria-label="Invite link" value={invite.url} readOnly className="min-w-0 flex-1" onFocus={(e) => e.currentTarget.select()} />
               <Button
@@ -507,9 +503,6 @@ function InviteDialog() {
                   </p>}
                 </>
               )}
-              <Input label="PIN" placeholder="Optional" value={pin} maxLength={6} autoComplete="off" spellCheck={false}
-                onChange={(e) => setPin(e.currentTarget.value.replace(/[^A-Za-z0-9]/g, "").toUpperCase())}
-                error={pinBad ? { message: "6 letters or digits.", match: true } : undefined} />
               <InputGroup
                 label="Access duration"
                 error={hoursBad ? { message: `1 to ${MAX_HOURS} hours.`, match: true } : undefined}

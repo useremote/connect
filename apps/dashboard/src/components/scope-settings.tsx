@@ -18,7 +18,6 @@ type Set = (entries: Record<string, SettingValue>) => void;
 
 /** Why the browser cannot use a control, or undefined when it can. */
 function unavailable(field: Field): string | undefined {
-  if (field.needs === "touch" && !(navigator.maxTouchPoints > 0)) return "This screen has no touch input.";
   if (field.needs === "tearing" && !(/chrome\/\d+/i.test(navigator.userAgent) && !/mobi|android|tablet/i.test(navigator.userAgent))) return "Only Chromium on a computer can do this.";
   if (field.needs === "microphone" && !navigator.mediaDevices?.getUserMedia) return "This browser cannot open a microphone.";
   return undefined;

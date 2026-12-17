@@ -77,13 +77,13 @@ async function pair(name: string) {
   const host = new WebSocket(ws + "/api/host", { headers: { authorization: "Bearer " + credential, "x-remote-device": deviceId } });
   assert.equal((await receive(host)).op, "paired");
   // Hosts report health as soon as they are accepted; viewers are refused until then.
-  host.send(JSON.stringify({ op: "health", enabled: true, uptime: 1, monitors: [] }));
+  host.send(JSON.stringify({ op: "health", enabled: true, files: { restricted: true }, uptime: 1, monitors: [] }));
   await new Promise(r => setTimeout(r, 25));
   return { host, id: deviceId as string, ...recorder(host) };
 }
 
 function grant(username: string, deviceId: string, access: "full" | "user" | "view") {
-  // Elevated keys are opt-in for members: these grants turn them on, as the owner would for Full Access.
+  // Deliberately store a legacy elevated grant.
   update(d => { d.grants.push({ id: "g-" + username + deviceId, userId: username, deviceId, access, expiresAt: null, inviteUntil: Date.now() + 60_000, accepted: true,
     permissions: { elevated: true } } as Grant);
     if (!d.members?.some(m => m.username === username)) (d.members ??= []).push({ id: username, username, name: username, createdAt: new Date().toISOString() }); });
@@ -148,7 +148,7 @@ test("the chosen mode is enforced, never above the maximum, and View Only is gen
   const snapshot = await (await api("/api/dashboard")).json() as { sessions: { access: string; user: string }[]; devices: { id: string; access: string }[] };
   assert.equal(snapshot.sessions.find(s => s.user === "full")?.access, "view", "sessions show the effective mode");
   const mine = await (await api("/api/dashboard", "GET", undefined, full)).json() as { devices: { id: string; access: string }[] };
-  assert.equal(mine.devices.find(x => x.id === id)?.access, "full", "devices show the current maximum");
+  assert.equal(mine.devices.find(x => x.id === id)?.access, "user", "devices show the current maximum");
   lowered.viewer.close();
   host.terminate();
   await api("/api/devices/" + id, "DELETE");
@@ -162,6 +162,7 @@ test("Users see every session but end only their own; device policy and settings
   const sessions = async (as: string) => (await (await api("/api/dashboard", "GET", undefined, as)).json() as { sessions: { id: string; canDisconnect: boolean; role: string; ip?: string }[] }).sessions;
   const [ownerSession] = await sessions(owner);
   assert.ok(ownerSession);
+  assert.equal(Object.hasOwn(await (await api("/api/dashboard", "GET", undefined, full)).json() as object, "server"), false);
   const seen = await sessions(full);
   assert.deepEqual(seen.map(s => [s.id, s.role, s.canDisconnect]), [[ownerSession.id, "Owner", false]], "a User sees the Owner's session but can't end it");
   assert.ok(!seen[0]!.ip, "network details stay with Admins");
@@ -173,7 +174,9 @@ test("Users see every session but end only their own; device policy and settings
     ["/api/grants/g-admin-full" + id + "/permissions", "PUT", { files: true }],
     ["/api/overrides", "POST", { deviceId: id, userId: "admin-full", access: "full", minutes: 5 }],
     ["/api/sessions/" + ownerSession.id + "/approve", "POST", {}],
-    ["/api/settings", "PUT", {}],
+    ["/api/settings", "PUT", { role: "Owner", native_host_enabled: false }],
+    ["/api/invitations", "POST", { role: "Admin", allDevices: true, delivery: "copy", access: "full" }],
+    ["/api/users/admin-full/permissions", "PUT", { role: "Admin", permissions: { elevated: true } }],
   ] as const) assert.equal((await api(path, method, body, full)).status, 404, path);
   const closed = closeCode(own.viewer);
   assert.equal((await api("/api/sessions/" + ownerSession.id, "DELETE")).status, 204);
@@ -194,32 +197,32 @@ test("temporary overrides raise access for a while, lower live sessions on expir
   const { host, id, take } = await pair("Temporary");
   const username = "temp";
   assert.equal((await api("/api/overrides", "POST", { deviceId: id, userId: username, access: "full", minutes: 5 })).status, 400, "an override needs a grant");
-  const member = grant(username, id, "user");
+  const member = grant(username, id, "view");
   assert.equal((await api("/api/overrides", "POST", { deviceId: id, userId: username, access: "full", minutes: 0 })).status, 400);
   assert.equal((await api("/api/overrides", "POST", { deviceId: id, userId: username, access: "admin", minutes: 5 })).status, 400);
-  const created = await api("/api/overrides", "POST", { deviceId: id, userId: username, access: "full", minutes: 5 });
+  assert.equal((await api("/api/overrides", "POST", { deviceId: id, userId: username, access: "full", minutes: 5 })).status, 400);
+  const created = await api("/api/overrides", "POST", { deviceId: id, userId: username, access: "user", minutes: 5 });
   assert.equal(created.status, 201);
   const { id: overrideId } = await created.json() as { id: string };
   const listed = await (await api("/api/dashboard", "GET", undefined, member)).json() as { devices: { id: string; access: string }[]; overrides: { id: string }[] };
-  assert.equal(listed.devices.find(x => x.id === id)?.access, "full");
+  assert.equal(listed.devices.find(x => x.id === id)?.access, "user");
   assert.deepEqual(listed.overrides.map(o => o.id), [overrideId]);
 
   const raised = await connect(id, member, "full");
-  assert.equal(raised.first.access, "full");
+  assert.equal(raised.first.access, "user");
   await take("start");
-  raised.viewer.send("attention");
-  assert.equal((await take("input")).line, "attention");
+  assert.equal(raised.first.permissions.elevated, false);
   // Expiry during the stream: the viewer is told to reconnect, and the reconnect is clamped.
   const lowered = closeCode(raised.viewer);
   offset += 5 * 60_000 + 1;
   assert.equal(await lowered, 4005);
   const again = await connect(id, member, "full");
-  assert.equal(again.first.access, "user");
+  assert.equal(again.first.access, "view");
   again.viewer.close();
   await new Promise(resolve => setTimeout(resolve, 100));
 
   // Revoking the grant takes any override with it.
-  await api("/api/overrides", "POST", { deviceId: id, userId: username, access: "full", minutes: 5 });
+  await api("/api/overrides", "POST", { deviceId: id, userId: username, access: "user", minutes: 5 });
   update(d => { d.grants = d.grants.filter(g => g.userId !== username); });
   const gone = await (await api("/api/dashboard")).json() as { overrides: { username: string; active: boolean }[] };
   assert.ok(gone.overrides.filter(o => o.username === username).every(o => !o.active));
@@ -231,16 +234,17 @@ test("temporary overrides raise access for a while, lower live sessions on expir
   assert.ok(!JSON.stringify(load()).includes(id), "removing the device removes its policy and overrides");
 });
 
-test("a Control stream sends elevated keys only for a User who has the permission, and View Only never does", { timeout: 15000 }, async () => {
+test("User streams reject elevated input even with legacy full grants", { timeout: 15000 }, async () => {
   const { host, id, take } = await pair("Elevated on Control");
-  // The grant allows Admin Control, but the person chose Control: the permission is what counts.
+  // Simulate a legacy full grant.
   const allowed = grant("elevated-user", id, "full");
   const on = await connect(id, allowed, "user");
-  assert.deepEqual([on.first.access, on.first.permissions.input, on.first.permissions.elevated], ["user", true, true]);
-  assert.equal((await take("start")).access, "elevated", "Control with elevated keys runs the elevated engine mode, never full");
+  assert.deepEqual([on.first.access, on.first.permissions.input, on.first.permissions.elevated], ["user", true, false]);
+  const start = await take("start");
+  assert.deepEqual([start.access, start.admin], ["user", false]);
+  const blocked = closeCode(on.viewer);
   on.viewer.send("attention");
-  assert.equal((await take("input")).line, "attention");
-  on.viewer.close();
+  assert.equal(await blocked, 4001);
   await new Promise(resolve => setTimeout(resolve, 100));
 
   // Without the permission the same Control stream rejects them, and the engine stays in user mode.
@@ -273,15 +277,15 @@ test("granular permissions and device privacy apply to live sessions, the owner'
   const started = await take("start");
   assert.equal((started.permissions as { files: boolean }).files, false, "the host gets the same permissions");
   assert.equal((await api("/api/grants/g-" + username + id + "/permissions", "PUT", { files: true, bogus: true })).status, 400);
-  assert.equal(started.access, "full");
+  assert.equal(started.access, "user");
   const update1 = receive(stream.viewer);
   assert.equal((await api("/api/grants/g-" + username + id + "/permissions", "PUT", { files: true })).status, 204);
   assert.equal((await update1).permissions.files, true);
   assert.equal((await take("permissions")).id, started.id, "the host is told too");
-  // The engine runs in full mode, so losing elevated keys restarts the stream in a lower engine mode.
-  const restarted = closeCode(stream.viewer);
+  assert.equal((await api("/api/grants/g-" + username + id + "/permissions", "PUT", { elevated: true })).status, 400);
   assert.equal((await api("/api/grants/g-" + username + id + "/permissions", "PUT", { elevated: false })).status, 204);
-  assert.equal(await restarted, 4005);
+  stream.viewer.close();
+  await take("stop");
   const again = await connect(id, member, "full");
   assert.deepEqual([again.first.access, again.first.permissions.elevated], ["user", false], "Control without elevated keys is User access");
   assert.equal((await take("start")).access, "user", "a host that ignores permissions never runs a full engine without elevated keys");
@@ -351,9 +355,9 @@ test("optional approval holds a member's stream until the owner decides, and sur
   adjusted.viewer.close(STREAM_RESTART_CLOSE);
   await take("stop");
   const higher = await connect(id, member, "full");
-  assert.deepEqual(higher.first, { pending: "approval" }, "the earlier consent cannot authorize higher access");
+  assert.equal(higher.first.access, "user", "full is clamped to the previously approved Control level");
   const higherClosed = closeCode(higher.viewer);
-  higher.viewer.close(STREAM_RESTART_CLOSE);
+  higher.viewer.close();
   await higherClosed;
 
   // A deliberate new session asks again; the owner can refuse it, or it times out.
@@ -433,7 +437,7 @@ test("only the Owner promotes or demotes Admins, and Admins edit Users but not t
   const { host, id, take } = await pair("Role controls");
   const [delegate, other, direct] = ["delegate", "other-admin", "direct-access"];
   const admin = grant(delegate, id, "user");
-  grant(other, id, "user");
+  const demoted = grant(other, id, "user");
   const member = grant(direct, id, "full");
   const path = (username: string) => "/api/users/" + username + "/permissions";
   const grantId = "g-" + direct + id;
@@ -458,7 +462,7 @@ test("only the Owner promotes or demotes Admins, and Admins edit Users but not t
     // They do edit Users: access, then permissions one by one.
     assert.equal((await api(path(direct), "PUT", { access: "view", permissions: { files: true } }, admin)).status, 400, "file transfer needs Control");
     assert.equal((await api(path(direct), "PUT", { access: "view", permissions: { terminal: true } }, admin)).status, 400, "so does the terminal");
-    assert.equal(load().grants.find(g => g.id === grantId)!.access, "full", "a refused change changes nothing");
+    assert.equal(load().grants.find(g => g.id === grantId)!.access, "user", "a refused change changes nothing");
     assert.equal((await api(path(direct), "PUT", { access: "view" }, admin)).status, 204);
     const current = await connect(id, member, "full");
     assert.equal((await take("start")).access, "view");
@@ -467,9 +471,20 @@ test("only the Owner promotes or demotes Admins, and Admins edit Users but not t
     current.viewer.terminate();
     await take("stop");
     assert.equal(load().grants.find(g => g.id === grantId)!.access, "view");
-    // The Owner demotes an Admin; the grants stay but are no longer all-device and full.
+    host.send(JSON.stringify({ op: "health", enabled: true, liveAccess: true, uptime: 2, monitors: [] }));
+    const elevated = await connect(id, demoted, "full");
+    assert.equal((await take("start")).admin, true);
+    const reduced = receive(elevated.viewer);
     assert.equal((await api(path(other), "PUT", { role: "User" })).status, 204);
     assert.equal(load().members?.find(m => m.username === other)?.role, undefined);
+    const hostChange = await take("access");
+    assert.deepEqual([hostChange.admin, hostChange.access, (await reduced).permissions.elevated], [false, "user", false]);
+    elevated.viewer.close();
+    await take("stop");
+    const reconnect = await connect(id, demoted, "full");
+    assert.deepEqual([reconnect.first.access, reconnect.first.permissions.elevated, (await take("start")).admin], ["user", false, false]);
+    reconnect.viewer.close();
+    await take("stop");
     assert.equal((await api(path(direct), "PUT", { role: "Admin" }, member)).status, 404);
   } finally {
     host.terminate();
@@ -525,6 +540,12 @@ test("personal settings are validated and isolated from the server and other use
     assert.deepEqual([personal.theme, personal.fullscreen_on_start, personal.check_updates, personal.stream_fps, personal.mouse_sensitivity], ["light", true, true, 30, 1.2]);
     assert.equal((await dashboard(other)).personal.theme, "dark");
     assert.equal((await dashboard(owner)).personal.theme, "dark");
+    // Touchscreen input was removed. Its old keys are ignored, whether a page sends them or they are saved.
+    assert.equal((await api("/api/preferences", "PUT", { touch_input: "native", touch_screen: true, touch_sensitivity: 3, stream_fps: 30 }, member)).status, 200);
+    update(d => { const m = d.members?.find(m => m.id === "pref-viewer"); if (m) m.preferences = { ...m.preferences, touch_input: "native", touch_screen: true }; });
+    const cleaned = (await dashboard(member)).personal;
+    for (const key of ["touch_input", "touch_screen", "touch_sensitivity"]) assert.equal(key in cleaned, false, key);
+    assert.equal(cleaned.stream_fps, 30);
     assert.equal(load().devices.find(d => d.id === id)?.name, "Personal settings");
     assert.equal(load().server.max_allowed_frame_rate, 45);
   } finally {
@@ -627,11 +648,11 @@ test("a stream ends the moment its account is deleted or its access ends, and th
   assert.equal((await ask(person, "clipboard")).status, 204, "allowed while it is");
   assert.equal((await ask(person, "terminal")).status, 204);
   assert.equal((await ask(person, "files")).status, 204);
-  assert.equal((await ask(person, "elevated")).status, 204);
+  assert.equal((await ask(person, "elevated")).status, 403);
   assert.equal((await ask(person, "nonsense")).status, 400, "an unknown question is refused");
   assert.equal((await ask("", "files")).status, 401);
   const picture = await (await ask(person)).json() as { access: string; permissions: Record<string, boolean>; terminal: boolean };
-  assert.deepEqual([picture.access, picture.permissions.files, picture.terminal], ["full", true, true]);
+  assert.deepEqual([picture.access, picture.permissions.files, picture.terminal], ["user", true, true]);
 
   // Taking one permission away shows at once, even though the stream stays open.
   const stream = await connect(id, person, "full");

@@ -191,8 +191,9 @@ test("actions that create lasting access need a fresh verification; narrowing on
   fresh();
   const made = await api("/api/invitations", "POST", invite);
   assert.equal(made.status, 201);
-  const token = new URL((await made.json() as { url: string }).url).hash.slice(1);
-  assert.equal((await api("/api/member/register", "POST", { token, name: "Member", username: memberEmail, password: "correct horse battery" }, "")).status, 200);
+  const { url, pin } = await made.json() as { url: string; pin: string };
+  const token = new URL(url).hash.slice(1);
+  assert.equal((await api("/api/member/register", "POST", { token, pin, name: "Member", username: memberEmail, password: "correct horse battery" }, "")).status, 200);
 
   // Approval of a claimed invitation.
   const grantId = load().grants.find(g => g.userId === idOf(memberEmail))!.id;
@@ -213,7 +214,7 @@ test("actions that create lasting access need a fresh verification; narrowing on
 
   // Temporary overrides only ever add access.
   stale();
-  const override = { deviceId, userId: idOf(memberEmail), permissions: { elevated: true }, minutes: 5 };
+  const override = { deviceId, userId: idOf(memberEmail), permissions: { terminal: true }, minutes: 5 };
   await expectReverify(await api("/api/overrides", "POST", override));
   fresh();
   const created = await api("/api/overrides", "POST", override);
@@ -238,9 +239,9 @@ test("actions that create lasting access need a fresh verification; narrowing on
   assert.equal((await api("/api/devices", "POST", { pairingCode: waiting.code })).status, 201);
   assert.equal((await enrolled).op, "enrolled");
 
-  // Revoking access is free.
+  // Invitation cancellation cannot bypass account deletion confirmation.
   stale();
-  assert.equal((await api(`/api/invitations/${grantId}`, "DELETE")).status, 204);
+  assert.equal((await api(`/api/invitations/${grantId}`, "DELETE")).status, 409);
 });
 
 test("signing out the owner's other browsers needs a fresh verification, a member's doesn't (I2)", async () => {
@@ -291,7 +292,7 @@ test("following a less stable update channel needs a fresh verification; a more 
   }
 });
 
-test("elevated keys are opt-in for new grants, and grants from before keep them (L8)", () => {
+test("legacy grants cannot give Users elevated keys (L8)", () => {
   const deviceId = load().devices[0]!.id;
   // A file from before the change: no marker, one grant relying on the old default and one that turned it off.
   const raw = JSON.parse(readFileSync(file, "utf8"));
@@ -303,18 +304,18 @@ test("elevated keys are opt-in for new grants, and grants from before keep them 
   raw.members = [...(raw.members ?? []), ...["old", "off"].map(u => ({ id: u, username: u, name: u, createdAt: "2026-01-01T00:00:00Z" }))];
   writeFileSync(file, JSON.stringify(raw));
   const migrated = load();
-  assert.equal(grantPermissions(migrated.grants.find(g => g.id === "old-default")!).elevated, true, "nothing changes for an existing member");
+  assert.equal(grantPermissions(migrated.grants.find(g => g.id === "old-default")!).elevated, false, "legacy User grants are restricted");
   assert.deepEqual((migrated.grants.find(g => g.id === "old-off") as { permissions?: object }).permissions, { elevated: false, files: true });
   // The first write keeps the migration and the marker, so it runs once.
   update(d => { (d.members ??= []).push({ id: "new", username: "new", name: "new", createdAt: new Date().toISOString() }); d.grants.push({ id: "new", userId: "new", deviceId, access: "full", expiresAt: null, inviteUntil: Date.now() + 60_000, accepted: true }); });
   const saved = JSON.parse(readFileSync(file, "utf8"));
   assert.equal(saved.elevatedOptIn, true);
-  assert.deepEqual(saved.grants.find((g: { id: string }) => g.id === "old-default").permissions, { elevated: true });
+  assert.deepEqual(saved.grants.find((g: { id: string }) => g.id === "old-default").permissions, { elevated: false });
   assert.equal(grantPermissions(load().grants.find(g => g.id === "new")!).elevated, false, "new grants start without elevated keys");
   const newcomer = memberSession("new");
   const existing = memberSession("old");
   assert.equal(capabilities(load(), newcomer, deviceId, "full").elevated, false);
-  assert.equal(capabilities(load(), existing, deviceId, "full").elevated, true);
+  assert.equal(capabilities(load(), existing, deviceId, "full").elevated, false);
 });
 
 // How a dashboard from before elevated keys were opt-in reads a grant (missing = on), and how this one does.
@@ -333,7 +334,7 @@ test("new grants save elevated: false, so an older dashboard on the same file ag
   assert.equal(grantPermissions(saved).elevated, false);
 });
 
-test("a marked file's grants without a value are written as elevated: false; explicit choices are kept (A-1)", () => {
+test("a marked file's grants without a value are written as elevated: false; User grants are restricted (A-1)", () => {
   const deviceId = load().devices[0]!.id;
   const raw = JSON.parse(readFileSync(file, "utf8"));
   assert.equal(raw.elevatedOptIn, true);
@@ -345,7 +346,7 @@ test("a marked file's grants without a value are written as elevated: false; exp
   const byId = Object.fromEntries(JSON.parse(readFileSync(file, "utf8")).grants.map((g: { id: string }) => [g.id, g]));
   assert.deepEqual(byId.missing.permissions, { elevated: false });
   assert.deepEqual(byId.files.permissions, { files: true, elevated: false });
-  assert.deepEqual(byId.on.permissions, { elevated: true }, "explicit legacy choice kept");
+  assert.deepEqual(byId.on.permissions, { elevated: false }, "legacy User elevation removed");
   assert.deepEqual(byId.off.permissions, { elevated: false });
   for (const id of ["missing", "files", "on", "off"]) assert.equal(oldReader(byId[id]), newReader(byId[id]), `both readings agree on ${id}`);
 });

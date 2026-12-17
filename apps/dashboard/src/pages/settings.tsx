@@ -24,7 +24,7 @@ const personal = [...personalFields, ...sessionFields];
 const defaults: PersonalSettings = { ...defaultSessionSettings, theme: "dark", clock: "12h", check_updates: false, fullscreen_on_start: false, connect_access: "view" };
 const serverFields = globalFields.filter(field => field.key !== "check_updates" && field.key !== "fullscreen_on_start");
 const serverDescriptions = { "Stream defaults": "New browsers and devices start with these." };
-const ownershipLabels = ["Ownership", "Transfer ownership", "Hand this server to another account. You become an Admin."];
+const ownershipLabels = ["Ownership", "Transfer ownership"];
 const words = (fields: typeof personal) => fields.flatMap(f => [f.section, f.label, f.help ?? "", f.tip ?? ""]);
 const personalWords = words(personal);
 const serverWords = [...words(serverFields), ...ownershipLabels, "Updates", "Update channel", "Installed version"];
@@ -55,7 +55,8 @@ function General() {
   const q = query.trim().toLowerCase();
   const matches = (list: string[]) => !q || list.some(l => l.toLowerCase().includes(q));
   const personalMatch = matches(personalWords);
-  const serverMatch = matches(serverWords);
+  // Users have no server settings to see.
+  const serverMatch = admin && matches(serverWords);
   const problem = serverChanged ? focusTimingsProblem(draft) : undefined;
 
   const setPreference = (key: string, value: SettingValue) => setPreferences(p => changeSetting(p, key, value));
@@ -71,21 +72,21 @@ function General() {
   }
 
   return (
-    <div className="grid w-full max-w-[800px] grid-cols-[minmax(0,1fr)] gap-10">
+    <div className="mx-auto grid w-full max-w-[800px] grid-cols-[minmax(0,1fr)] gap-10">
       <SearchInput label="Search settings" value={query} onChange={setQuery} className="w-full max-w-80" />
       {q && !personalMatch && !serverMatch && <NoMatches query={query} />}
-      {personalMatch && <SettingsGroup id="personal-settings" title="Your preferences" description="Only for your account.">
+      {personalMatch && <SettingsGroup id="personal-settings" title="Your preferences">
         <ScopeSettings fields={personalForRole} values={preferences} query={query} onChange={setPreference}
           defaults={defaults} onResetMany={entries => setPreferences(p => ({ ...p, ...entries }))} showNoMatches={false} />
       </SettingsGroup>}
-      {serverMatch && <SettingsGroup id="server-settings" title="Server" description={admin ? "For everyone on this server." : "Only admins can change server settings."}>
-        <ScopeSettings locked={!admin} fields={serverFields} values={draft} query={query} onChange={setServer} descriptions={serverDescriptions}
+      {serverMatch && <SettingsGroup id="server-settings" title="Server">
+        <ScopeSettings fields={serverFields} values={draft} query={query} onChange={setServer} descriptions={serverDescriptions}
           defaults={defaultGlobalSettings} onResetMany={entries => setDraft(d => ({ ...d, ...entries }))} showNoMatches={false}
-          extra={<UpdateChannelSection locked={!admin} />} />
+          extra={<UpdateChannelSection />} />
         {owner && (
           <SettingsSearchScope query={query}>
             <SettingsSection title="Ownership" labels={ownershipLabels}>
-              <SettingRow label="Transfer ownership" help="Hand this server to another account. You become an Admin.">
+              <SettingRow label="Transfer ownership">
                 <TransferOwnership />
               </SettingRow>
             </SettingsSection>

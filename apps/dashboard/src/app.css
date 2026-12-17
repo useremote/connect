@@ -41,8 +41,16 @@ body {
 }
 [data-sidebar="footer"] {
   /* The extra 1px on the right is the sidebar's border, which Figma draws inside its 260px. */
-  padding: 0 9px 0 8px !important;
+  padding: 8px 9px 8px 8px !important;
   gap: 4px !important;
+}
+/* Icons only: the 36px footer buttons sit on the same centre line as the logo and the menu icons (28px). */
+aside[data-state="collapsed"] [data-sidebar="footer"] {
+  padding: 8px 10px !important;
+}
+/* Kumo nudges the icons 3px left while collapsed. They sit centred in the 40px button instead. */
+[data-sidebar="menu-button"] > div {
+  translate: none !important;
 }
 /* Menu buttons: 10px between icon and label, icons in the default text colour, as in Figma. */
 [data-sidebar="menu-button"] > div {

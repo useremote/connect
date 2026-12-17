@@ -24,7 +24,7 @@ const invalid = () => new HttpError(403, "That invitation is invalid or expired.
 /** How long an invitation link works. The Owner then has a week to approve the person who used it. */
 export const INVITE_MS = 10 * 60_000;
 /** Wrong PINs an invitation takes before it is revoked. */
-export const PIN_TRIES = 5;
+export const PIN_TRIES = 3;
 const PIN = /^[A-Z0-9]{6}$/;
 const pinOf = (value: unknown) => text(value).toUpperCase();
 
@@ -34,7 +34,7 @@ const linked = (d: AuthData, digest: string) => d.grants.filter(g => g.digest ==
 /** The invitation's grants, while its link is still unclaimed and in date. */
 function openInvite(d: AuthData, digest: string) {
   const list = linked(d, digest);
-  if (!list.length || list.some(g => g.accepted || !active(g))) throw invalid();
+  if (!list[0]?.pin || list.some(g => g.accepted || !active(g))) throw invalid();
   return list;
 }
 
@@ -44,28 +44,29 @@ const checking = new Map<string, number>();
 async function checkPin(req: IncomingMessage, digest: string, given: unknown) {
   const data = load();
   const first = openInvite(data, digest)[0]!;
-  if (!first.pin) return;
+  if (!first.pin) throw invalid();
   const pending = checking.get(digest) ?? 0;
   if ((first.pinTries ?? 0) + pending >= PIN_TRIES)
     throw new HttpError(429, "Wait for the previous PIN checks to finish.");
   checking.set(digest, pending + 1);
   try {
     const pin = pinOf(given);
-    const right = PIN.test(pin) && await verifyPassword(pin, first.pin);
-    const revoked = update(d => {
+    const right = PIN.test(pin) && await verifyPassword(digest + pin, first.pin);
+    const failures = update(d => {
       const list = openInvite(d, digest);
-      const failures = right ? 0 : (list[0]!.pinTries ?? 0) + 1;
+      const failures = (list[0]!.pinTries ?? 0) + Number(!right);
       if (failures < PIN_TRIES) {
         for (const g of list) g.pinTries = failures;
-        return false;
+        return failures;
       }
       d.grants = d.grants.filter(g => g.digest !== digest);
       prunePermissions(d);
-      return true;
+      return failures;
     });
     if (right) return;
+    const revoked = failures >= PIN_TRIES;
     if (data.owner) failedSignIn(data.owner.id, "Invitation", revoked ? "Invitation deleted after wrong PINs" : "Invitation PIN refused", clientAddress(req));
-    throw new HttpError(403, revoked ? "Too many wrong PINs. Ask for a new invitation." : "That PIN isn't right.");
+    throw new HttpError(403, revoked ? "Too many wrong PINs. Ask for a new invitation." : "That PIN isn't right.", { pinTries: failures });
   } finally {
     const left = checking.get(digest)! - 1;
     if (left) checking.set(digest, left);
@@ -108,7 +109,7 @@ export const loginRoutes: Routes = {
   "POST /api/invitations/preview": async (req, res) => {
     const digest = hashToken(text((await jsonBody<{ token: string }>(req)).token));
     const first = openInvite(load(), digest)[0]!;
-    send(res, 200, { pin: !!first.pin });
+    send(res, 200, { pin: true, pinTries: first.pinTries ?? 0 });
   },
   // A new account with a password. The person chooses their username; the invitation is spent as the account is made.
   "POST /api/member/register": async (req, res) => {
@@ -239,6 +240,7 @@ function claim(d: AuthData, digest: string, userId: string): Claimed {
     g.pendingApproval = true;
     delete g.digest;
     delete g.pin;
+    delete g.pinBound;
     delete g.pinTries;
     // A link claimed just before it expired still leaves the Owner a full week to approve. The link itself is spent.
     g.inviteUntil = Math.max(g.inviteUntil, Date.now() + 7 * 86400_000);
@@ -296,19 +298,19 @@ export const inviteRoutes: Routes = {
     const allDevices = body.allDevices === true || role === "Admin";
     if (allDevices === (named.length > 0) || named.length > 500 || named.some(id => !id))
       throw new HttpError(400, "Choose devices or select all devices.");
-    const pin = pinOf(body.pin);
-    if (pin && !PIN.test(pin)) throw new HttpError(400, "Enter a PIN of 6 letters or digits.");
-    const pinHash = pin ? await hashPassword(pin) : undefined;
+    if (body.pin !== undefined) throw new HttpError(400, "Remote generates the PIN.");
+    if (!administrator(load(), cookies(req)[config.sessionCookie])) throw invalid();
+    const pin = randomBytes(3).toString("hex").toUpperCase();
     const token = randomBytes(32).toString("base64url");
     const invite = randomBytes(16).toString("hex");
     const now = Date.now();
     const digest = hashToken(token);
-    // Control or View only. Elevated keys are an extra that makes Control Full; an Admin has all of it.
+    const pinHash = await hashPassword(digest + pin);
     const view = role === "User" && access === "view";
     // File transfers, elevated keys and the terminal need Control: View only never carries them.
     const switches = role === "Admin"
       ? { clipboard: true, files: true, elevated: true, terminal: true }
-      : { clipboard: given?.clipboard === true, files: !view && given?.files === true, elevated: !view && (given?.elevated === true || access === "full"), terminal: !view && given?.terminal === true };
+      : { clipboard: given?.clipboard === true, files: !view && given?.files === true, elevated: false, terminal: !view && given?.terminal === true };
     const { owner, actor, grants } = update(d => {
       const session = cookies(req)[config.sessionCookie];
       const who = administrator(d, session);
@@ -320,9 +322,9 @@ export const inviteRoutes: Routes = {
       if (!ids.length) throw new HttpError(400, "Add a device first.");
       if (ids.some(id => !d.devices.some(device => device.id === id))) throw new HttpError(404, "Device not found.");
       const grants: Grant[] = ids.map(deviceId => ({
-        id: randomBytes(16).toString("hex"), deviceId, userId: "", access: role === "Admin" ? "full" : view ? "view" : switches.elevated ? "full" : "user", invite, allDevices,
+        id: randomBytes(16).toString("hex"), deviceId, userId: "", access: role === "Admin" ? "full" : view ? "view" : "user", invite, allDevices,
         digest, inviteUntil: now + INVITE_MS, role,
-        expiresAt: null, hours, ...(pinHash ? { pin: pinHash, pinTries: 0 } : {}),
+        expiresAt: null, hours, pin: pinHash, pinTries: 0, pinBound: true,
         // Explicit, so a dashboard that reads a missing value as on (before elevated keys were opt-in) agrees (A-1).
         permissions: { ...switches },
       }));
@@ -332,7 +334,7 @@ export const inviteRoutes: Routes = {
     });
     for (const grant of grants) activity(owner.id, actor.name, "Invite", `${role} invitation created`, "Link", grant.deviceId, clientAddress(req));
     const url = config.origin + "/invitation#" + token;
-    send(res, 201, { url, expiresAt: new Date(now + INVITE_MS).toISOString() });
+    send(res, 201, { url, pin, expiresAt: new Date(now + INVITE_MS).toISOString() });
   },
   "POST /api/invitations/:id/approve": async (req, res, params) => {
     const userId = text((await jsonBody<{ userId: string }>(req)).userId);
@@ -358,16 +360,15 @@ export const inviteRoutes: Routes = {
       if (!d.owner || !who) throw invalid();
       const grant = d.grants.find(g => g.id === params.id);
       if (!grant) throw new HttpError(404, "Invitation not found.");
-      // An Admin revokes a User's access or an unclaimed link; only the Owner revokes an Admin's.
-      if (grant.userId && memberAccount(d, grant.userId)?.role === "Admin" && !ownerIdentity(d, token))
-        throw new HttpError(403, "Only the Owner can revoke an Admin.");
-      if (grant.userId && grant.userId === who.id) throw new HttpError(403, "You can't revoke your own access.");
-      d.grants = d.grants.filter(g => g.id !== params.id);
+      // Once claimed, deletion must go through the typed confirmation and strong step-up in accounts.ts.
+      if (grant.userId || !grant.digest) throw new HttpError(409, "Use Delete account for a claimed invitation.");
+      if (grant.role === "Admin" && !ownerIdentity(d, token)) throw new HttpError(403, "Only the Owner can cancel an Admin invitation.");
+      d.grants = d.grants.filter(g => g.digest !== grant.digest);
       pruneSessions(d);
       prunePermissions(d);
       return { owner: d.owner, who, grant, username: usernameOf(d, grant.userId) };
     });
-    activity(revoked.owner.id, revoked.who.name, "User", "Access deleted", revoked.username || "Unclaimed link", revoked.grant.deviceId, clientAddress(req), revoked.grant.userId);
+    activity(revoked.owner.id, revoked.who.name, "User", "Invitation cancelled", revoked.username || "Unclaimed link", revoked.grant.deviceId, clientAddress(req), revoked.grant.userId);
     send(res, 204);
   },
 };

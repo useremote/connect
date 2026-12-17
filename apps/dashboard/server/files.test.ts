@@ -87,7 +87,7 @@ async function connect(id: string, credential: string, files = { read: true, wri
 
 function report(host: WebSocket, files: { read: boolean; write: boolean }) {
   // Keys out of order, as the host's JSON library sorts them.
-  host.send(JSON.stringify({ enabled: false, files, localAllow: { input: true, elevated: true, displays: true, audio: true }, monitors: [], op: "health", uptime: 1 }));
+  host.send(JSON.stringify({ enabled: false, files: { ...files, restricted: true }, localAllow: { input: true, elevated: true, displays: true, audio: true }, monitors: [], op: "health", uptime: 1 }));
 }
 
 async function ticket(id: string, cookie = owner) {
@@ -112,6 +112,7 @@ async function open(id: string, host: WebSocket, cookie = owner) {
   const b = await browser(id, t, cookie);
   const ready = next(b.socket);
   const request = (await asked)!;
+  assert.equal(request.admin, cookie === owner);
   host.send(JSON.stringify({ id: request.id, op: "files-opened", roots: [{ id: "documents", name: "Documents" }] }));
   assert.deepEqual(await ready, { t: "ready", roots: [{ id: "documents", name: "Documents" }], read: true, write: true });
   return { b, session: request.id as string };
@@ -284,7 +285,18 @@ test("members need a grant with files in a mode with control, and no approval ru
   assert.equal((await api(`/api/devices/${id}/files`, "POST", {}, without)).status, 403);
 
   const allowed = member("files", id, "user", true);
-  const { b } = await open(id, host, allowed);
+  host.send(JSON.stringify({ op: "health", enabled: true, files: { read: true, write: true }, monitors: [], uptime: 1 }));
+  await wait(50);
+  assert.equal((await api("/api/devices/" + id + "/files", "POST", { admin: true, role: "Owner" }, allowed)).status, 403);
+  report(host, { read: true, write: true });
+  await wait(50);
+  const { b, session } = await open(id, host, allowed);
+  b.socket.send(JSON.stringify({ t: "list", rid: "acl", root: "documents", path: ["Private"], admin: true }));
+  const forwarded = (await next(host, 1000, "files"))!;
+  assert.equal(forwarded.msg.admin, undefined);
+  const denied = next(b.socket);
+  host.send(JSON.stringify({ op: "files", id: session, msg: { t: "error", rid: "acl", reason: "admin-required" } }));
+  assert.equal((await denied)?.reason, "admin-required");
   // The owner asks for approval per connection: members can't open files without a stream.
   update(d => { (d as unknown as { policies: Record<string, unknown> }).policies = { [id]: { requireApproval: true } }; });
   await api("/api/dashboard");

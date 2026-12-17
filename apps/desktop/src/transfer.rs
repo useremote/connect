@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -208,7 +208,7 @@ pub enum ClipError {
 }
 
 enum Job {
-    Receiving { xid: String, name: String, size: u64, got: u64, acked: u64, part: PathBuf, file: Option<File>, finishing: bool },
+    Receiving { _locks: Vec<File>, xid: String, name: String, size: u64, got: u64, acked: u64, part: PathBuf, file: Option<File>, finishing: bool },
     Sending { xid: String, name: String, size: u64, sent: u64, acked: u64, file: File, accepted: bool, done: bool },
 }
 
@@ -230,8 +230,7 @@ impl Drop for Job {
     fn drop(&mut self) {
         // A transfer that never completed leaves nothing behind.
         if let Job::Receiving { part, file, .. } = self {
-            drop(file.take());
-            let _ = fs::remove_file(part);
+            crate::files::discard(file, part);
         }
     }
 }
@@ -239,6 +238,7 @@ impl Drop for Job {
 struct Stream {
     id: String,
     prefix: Vec<u8>,
+    admin: bool,
     allowed: Allowed,
 }
 
@@ -324,7 +324,7 @@ impl Transfers {
     pub fn begin(&mut self, id: &str, permissions: &Value) {
         self.end();
         let Some(prefix) = session_prefix(id) else { return };
-        self.stream = Some(Stream { id: id.to_owned(), prefix, allowed: Allowed::from_json(permissions) });
+        self.stream = Some(Stream { id: id.to_owned(), prefix, admin: permissions["admin"] == true, allowed: Allowed::from_json(permissions) });
         self.shown = None;
         self.refresh();
     }
@@ -332,6 +332,10 @@ impl Transfers {
     /// The dashboard changed the stream's permissions.
     pub fn permissions(&mut self, id: &str, permissions: &Value) {
         let Some(stream) = self.stream.as_mut().filter(|s| s.id == id) else { return };
+        if stream.admin != (permissions["admin"] == true) {
+            stream.admin = permissions["admin"] == true;
+            self.job = None;
+        }
         stream.allowed = Allowed::from_json(permissions);
         self.refresh();
     }
@@ -383,7 +387,10 @@ impl Transfers {
                 if self.stream.is_none() || !self.effective().files_out || self.job.is_some() {
                     return;
                 }
-                let Ok(file) = File::open(&path) else { return record("Could not open the file to send".into()) };
+                let Ok(file) = crate::files::as_account(self.stream.as_ref().is_some_and(|s| s.admin), || {
+                    let _locks = crate::files::pin_dirs(path.parent().ok_or("invalid")?, false)?;
+                    crate::files::read_regular(&path)
+                }) else { return record("Could not open the file to send".into()) };
                 let Ok(meta) = file.metadata() else { return };
                 let name = safe_name(&path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
                 if !meta.is_file() || name.is_empty() {
@@ -507,9 +514,12 @@ impl Transfers {
                     return self.emit(refuse("too-large"));
                 }
                 let part = self.inbox.join(format!(".{xid}.remote-part"));
-                let file = fs::create_dir_all(&self.inbox).and_then(|_| OpenOptions::new().write(true).create_new(true).open(&part));
-                let Ok(file) = file else { return self.emit(refuse("failed")) };
-                self.job = Some(Job::Receiving { xid: xid.clone(), name, size, got: 0, acked: 0, part, file: Some(file), finishing: false });
+                let opened = crate::files::as_account(self.stream.as_ref().is_some_and(|s| s.admin), || {
+                    let locks = crate::files::pin_dirs(&self.inbox, true)?;
+                    Ok((locks, crate::files::partial(&part)?))
+                });
+                let Ok((locks, file)) = opened else { return self.emit(refuse("failed")) };
+                self.job = Some(Job::Receiving { _locks: locks, xid: xid.clone(), name, size, got: 0, acked: 0, part, file: Some(file), finishing: false });
                 self.emit(json!({ "t": "accept", "xid": xid }));
                 self.refresh();
             }
@@ -519,8 +529,8 @@ impl Transfers {
                     return self.cancel("failed");
                 }
                 *finishing = true;
-                let job = self.job.take();
-                match job.as_ref().map(|j| self.save(j)) {
+                let mut job = self.job.take();
+                match job.as_mut().map(|j| crate::files::as_account(self.stream.as_ref().is_some_and(|s| s.admin), || self.save(j).map_err(|_| "failed"))) {
                     Some(Ok(saved)) => {
                         let xid = job.as_ref().map(|j| j.xid().to_owned()).unwrap_or_default();
                         record(format!("Received {saved} from the viewer"));
@@ -592,9 +602,9 @@ impl Transfers {
     }
 
     /// Moves a complete file into the inbox under a name nothing else has, and marks it as from the internet.
-    fn save(&self, job: &Job) -> Result<String, ()> {
-        let Job::Receiving { name, part, file, .. } = job else { return Err(()) };
-        if let Some(f) = file {
+    fn save(&self, job: &mut Job) -> Result<String, ()> {
+        let Job::Receiving { _locks, name, part, file, .. } = job else { return Err(()) };
+        if let Some(f) = file.as_ref() {
             f.sync_all().map_err(|_| ())?;
         }
         let name = neutralize(name);
@@ -609,6 +619,17 @@ impl Transfers {
         for n in 0..1000 {
             let candidate = if n == 0 { name.clone() } else { format!("{stem} ({n}){ext}") };
             let target = self.inbox.join(&candidate);
+            #[cfg(windows)]
+            {
+                mark_downloaded(part);
+                match crate::files::move_handle(_locks, file.as_ref().ok_or(())?, &target, false) {
+                    Ok(()) => { drop(file.take()); return Ok(candidate); }
+                    Err("exists") => continue,
+                    Err(_) => return Err(()),
+                }
+            }
+            #[cfg(not(windows))]
+            {
             // A hard link is instant, so a large file never holds up the session loop (and emergency disconnect),
             // and like create_new it fails rather than replace a file already there.
             match fs::hard_link(part, &target) {
@@ -622,7 +643,7 @@ impl Transfers {
                 Err(_) => {}
             }
             // create_new never replaces an existing file, so nothing already there is overwritten.
-            let Ok(mut out) = OpenOptions::new().write(true).create_new(true).open(&target) else { continue };
+            let Ok(mut out) = fs::OpenOptions::new().write(true).create_new(true).open(&target) else { continue };
             let copied = File::open(part).and_then(|mut source| std::io::copy(&mut source, &mut out)).and_then(|_| out.sync_all());
             drop(out);
             if copied.is_err() {
@@ -631,6 +652,7 @@ impl Transfers {
             }
             mark_downloaded(&target);
             return Ok(candidate);
+            }
         }
         Err(())
     }

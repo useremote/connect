@@ -91,6 +91,8 @@ export interface Grant {
   invite?: string;
   /** scrypt hash of the invitation's PIN, kept on each grant of the invitation until it is claimed. */
   pin?: string;
+  /** The server generated and hashed the PIN together with this invitation digest. */
+  pinBound?: true;
   /** Confirmed wrong PINs. The invitation is revoked at the limit. */
   pinTries?: number;
   /** The role the invitation gives the account that claims it. */
@@ -206,6 +208,14 @@ export function load(): AuthData {
       const storedChannel: unknown = data.updateChannel;
       if (storedChannel === "beta" || storedChannel === "experimental") data.updateChannel = "dev";
       normalizeElevated(data);
+      // Unclaimed legacy links have no server-generated, invite-bound PIN.
+      data.grants = (data.grants ?? []).filter(g => !g.digest || g.pinBound === true);
+      const admins = new Set(data.members?.filter(m => m.role === "Admin").map(m => m.id));
+      for (const g of data.grants) {
+        if (g.userId ? admins.has(g.userId) : g.role === "Admin") continue;
+        if (g.access === "full") g.access = "user";
+        if (g.permissions) g.permissions.elevated = false;
+      }
       // Single sign-on was removed. Drop its saved client secret.
       delete (data as { sso?: unknown }).sso;
       // Existing files predate revisions. Keep their sessions valid until an edit.

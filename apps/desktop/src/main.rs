@@ -1428,7 +1428,9 @@ fn main() {
                 configure_webview(&window)?;
                 window.set_title(channel::display_name())?;
                 if !test_run && !(minimized && has_tray) {
-                    let _ = window.show();
+                    tray::show_main_window(&window)?;
+                } else {
+                    tray::hide_main(&window)?;
                 }
             }
             watch(app.handle().clone());
@@ -1448,7 +1450,9 @@ fn main() {
                 let keep = app.try_state::<Host>().is_some_and(|h| h.settings.lock().unwrap().keep_in_tray);
                 if keep && !QUITTING.load(Ordering::SeqCst) && app.try_state::<tray::Tray>().is_some() {
                     api.prevent_close();
-                    let _ = window.hide();
+                    if let Some(main) = app.get_webview_window("main") {
+                        let _ = tray::hide_main(&main);
+                    }
                     static TOLD: AtomicBool = AtomicBool::new(false);
                     if !TOLD.swap(true, Ordering::SeqCst) {
                         tray::notify(app, "Remote is still running".into(), "Open Remote from the notification area.".into());

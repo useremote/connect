@@ -24,13 +24,6 @@ const ms = (n: number | undefined) => (n === undefined ? undefined : `${n} ms`);
 const tenths = (n: number) => Math.round(n * 10) / 10;
 const fps = (n: number | undefined) => (n === undefined ? undefined : `${Math.round(n)} FPS`);
 
-export function dashboardPathStatus(stats: ViewerStats | undefined) {
-  const t = stats?.telemetry;
-  if (t?.pingStalled) return "Dashboard reply overdue";
-  if (t?.queueDelayMs !== undefined) return t.queueDelayMs > 150 ? "High dashboard delay" : "Dashboard responding";
-  return "Measuring dashboard connection";
-}
-
 const ADVANCED_KEY = "remote.stats_advanced";
 const readAdvanced = () => {
   try { return localStorage.getItem(ADVANCED_KEY) === "1"; } catch { return false; }
@@ -128,9 +121,7 @@ export function StreamStatus({ stats, deviceId, ready = true, onReconnect }: { s
         <div className="grid max-w-sm justify-items-center gap-3 text-center text-base text-white">
           <p className="m-0 text-lg font-semibold">The stream ended</p>
           <p className="m-0" data-testid="stream-ended-reason">{stats?.message ?? "The session ended."}</p>
-          <p className="m-0 text-sm text-white/70" data-testid="stream-ended-host">
-            {ready ? "This computer is ready. Reconnect to start a new stream." : "This computer isn't sharing right now. Reconnect once it has started again."}
-          </p>
+          {!ready && <p className="m-0 text-sm text-white/70" data-testid="stream-ended-host">This computer isn't sharing right now.</p>}
           <Button variant={ready ? "primary" : "secondary"} onClick={onReconnect}>Reconnect</Button>
         </div>
       </div>
@@ -179,7 +170,6 @@ const scalingOptions = [
 /** The three session levels as buttons. Picking one opens a confirmation, which the caller owns. */
 function AccessControl({ stats, reasonFor, onPick }: { stats: ViewerStats | undefined; reasonFor: (level: Access) => string; onPick: (level: Access) => void }) {
   const current = stats?.access;
-  const blocked = accessModes.filter(level => reasonFor(level));
   return (
     <Field label="Access">
       <div role="group" aria-label="Access level" className={segmentTrack}>
@@ -191,7 +181,6 @@ function AccessControl({ stats, reasonFor, onPick }: { stats: ViewerStats | unde
           </Button>
         ))}
       </div>
-      {blocked.length > 0 && <p className="text-sm text-kumo-subtle">{reasonFor(blocked[0])}</p>}
     </Field>
   );
 }
@@ -253,7 +242,7 @@ export function StreamControls({ deviceId, stats, onAdvanced }: { deviceId: stri
             <AccessControl stats={stats} reasonFor={reasonFor} onPick={level => { setOpen(false); setTarget(level); }} />
           </div>
           <div className="flex items-center justify-between gap-3 border-t border-kumo-line px-4 py-3">
-            <span className="text-sm text-kumo-subtle" role="status">{pending ? "Changes apply when the stream restarts." : stats?.phase === "Connected" ? "Up to date." : "Changes apply on connection."}</span>
+            <span className="text-sm text-kumo-subtle" role="status">{pending ? "Restart to apply." : ""}</span>
             <div className="flex items-center gap-2">
               <Button size="sm" onClick={() => { setOpen(false); onAdvanced(); }}>Advanced</Button>
               <Button size="sm" variant="primary" disabled={!pending} onClick={() => restartStream(deviceId)}>

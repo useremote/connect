@@ -12,7 +12,6 @@ import { Input } from "@cloudflare/kumo/components/input";
 import { InputGroup } from "@cloudflare/kumo/components/input-group";
 import { LayerCard } from "@cloudflare/kumo/components/layer-card";
 import { Radio } from "@cloudflare/kumo/components/radio";
-import { Select } from "@cloudflare/kumo/components/select";
 import { Switch } from "@cloudflare/kumo/components/switch";
 import { Toasty, createKumoToastManager } from "@cloudflare/kumo/components/toast";
 import { Text } from "@cloudflare/kumo/components/text";
@@ -50,7 +49,7 @@ import {
 } from "@phosphor-icons/react";
 import { startListMotion } from "@remote/ui/list-motion";
 import { Keys } from "@remote/ui/keys";
-import { CHANNELS, CHANNEL_INFO, isChannel, parseNotes, type BuildChannel, type Channel, type Inline, type Release, type ReleaseCheck } from "@remote/shared/releases";
+import { CHANNELS, CHANNEL_INFO, parseNotes, type BuildChannel, type Channel, type Inline, type Release, type ReleaseCheck } from "@remote/shared/releases";
 
 /** What the Rust side reports. */
 type DeviceType = "desktop" | "laptop" | "server" | "mini-pc" | "monitor" | "tv" | "console" | "tablet" | "phone" | "vm";
@@ -309,6 +308,7 @@ function req(label: string) {
 // the dashboard's confirmation page in the browser; the request id behind it stays in Rust.
 
 type PairView = "code" | "find" | "enter" | "trust";
+const PAIR_ATTEMPTS = 3;
 
 /** host[:port] of an origin, as the confirmation names it. */
 const hostOf = (origin: string) => { try { return new URL(origin).host; } catch { return origin; } };
@@ -318,12 +318,20 @@ function PairDialog({ open, status, onOpenChange, onStatus }: { open: boolean; s
   const [found, setFound] = useState<string[] | null>(null);
   const [text, setText] = useState("");
   const [error, setError] = useState("");
+  const [wrongCodes, setWrongCodes] = useState(0);
   const [origin, setOrigin] = useState<string | null>(null);
   // The confirmation id of the Add device code waiting for its address to be confirmed (src/dashboard.rs). Null when
   // the address came from discovery.
   const [pending, setPending] = useState<string | null>(null);
   const [busy, setBusy] = useState<"pair" | "browser" | "trust" | "check" | null>(null);
   const dashboard = status?.dashboard ?? null;
+  const exhausted = wrongCodes >= PAIR_ATTEMPTS;
+  const pairingError = (error: unknown) => {
+    const detail = message(error);
+    // This is the rejection reported by the dashboard through bridge.rs.
+    if (detail.startsWith("That code is wrong, used or expired.")) setWrongCodes(n => n + 1);
+    setError(detail);
+  };
 
   const pair = async () => {
     setBusy("pair");
@@ -351,6 +359,7 @@ function PairDialog({ open, status, onOpenChange, onStatus }: { open: boolean; s
     if (!open) return;
     setText("");
     setError("");
+    setWrongCodes(0);
     setOrigin(null);
     setPending(null);
     if (dashboard) {
@@ -371,7 +380,7 @@ function PairDialog({ open, status, onOpenChange, onStatus }: { open: boolean; s
       try {
         onStatus(await invoke<Status>("pair_with_code", { confirmation: pending }));
       } catch (e) {
-        setError(message(e));
+        pairingError(e);
         setView("enter");
       } finally {
         setBusy(null);
@@ -450,6 +459,7 @@ function PairDialog({ open, status, onOpenChange, onStatus }: { open: boolean; s
           id="pairing-code"
           onSubmit={async (e) => {
             e.preventDefault();
+            if (exhausted || busy) return;
             setBusy("check");
             try {
               const checked = await invoke<{ origin: string | null; confirmation: string }>("check_pairing_code", { code: text });
@@ -464,7 +474,7 @@ function PairDialog({ open, status, onOpenChange, onStatus }: { open: boolean; s
                 onStatus(await invoke<Status>("pair_with_code", { confirmation: checked.confirmation }));
               }
             } catch (err) {
-              setError(message(err));
+              pairingError(err);
             } finally {
               setBusy(null);
             }
@@ -476,14 +486,21 @@ function PairDialog({ open, status, onOpenChange, onStatus }: { open: boolean; s
             value={text}
             onChange={(e) => { setText(e.currentTarget.value); setError(""); }}
             required
+            disabled={exhausted}
             autoComplete="off"
             spellCheck={false}
-            error={error || undefined}
+            error={exhausted ? "No attempts left. Get a new code and reopen pairing." : error || undefined}
           />
         </form>
+        <div role="status" className="flex gap-1.5">
+          <span className="sr-only">{Math.max(0, PAIR_ATTEMPTS - wrongCodes)} of {PAIR_ATTEMPTS} attempts left</span>
+          {Array.from({ length: PAIR_ATTEMPTS }, (_, i) => (
+            <span key={i} aria-hidden className={`size-1.5 rounded-full ${i < wrongCodes ? "bg-kumo-danger" : "bg-kumo-line"}`} />
+          ))}
+        </div>
         <div className="flex justify-end gap-2">
           <Button onClick={() => (dashboard ? setView("code") : void find())}>Back</Button>
-          <Button variant="primary" type="submit" form="pairing-code" loading={busy === "check" || busy === "trust"}>Continue</Button>
+          <Button variant="primary" type="submit" form="pairing-code" disabled={exhausted} loading={busy === "check" || busy === "trust"}>Continue</Button>
         </div>
       </>
     );
@@ -812,7 +829,7 @@ const timeFormat = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute:
  * exists. Installing is offered only when the check says it can be done, and asks first. Nothing is installed otherwise.
  */
 function useUpdates(running: boolean, engineVersion: string | undefined, onStatus: (s: Status) => void, report: (title: string, error: unknown) => void, tell: (title: string, description?: string) => void,
-  channel: Channel | undefined, buildChannel: BuildChannel | undefined, onChannel: (channel: Channel) => void) {
+  channel: Channel | undefined, buildChannel: BuildChannel | undefined) {
   const [check, setCheck] = useState<Check | null>(null);
   const [installed, setInstalled] = useState("");
   useEffect(() => { void getVersion().then(setInstalled, () => {}); }, []);
@@ -1003,26 +1020,7 @@ function useUpdates(running: boolean, engineVersion: string | undefined, onStatu
     </>
   );
 
-  const channelPicker = (
-      <Row>
-        <span id="update-channel-label" className="min-w-0 flex-1 text-sm">Update channel</span>
-        <Select<Channel>
-          aria-labelledby="update-channel-label"
-          className="w-40"
-          value={channel ?? "stable"}
-          disabled={!channel}
-          renderValue={(value) => CHANNEL_INFO[value].label}
-          onValueChange={(value) => isChannel(value) && value !== channel && onChannel(value)}
-        >
-          {CHANNELS.map((c) => (
-            <Select.Option key={c} value={c}>
-              {CHANNEL_INFO[c].label}
-            </Select.Option>
-          ))}
-        </Select>
-      </Row>
-  );
-  return { section, dialogs, channelPicker };
+  return { section, dialogs };
 }
 
 function SettingRow({ id, label, hint, checked, disabled, onChange }: { id: string; label: string; hint?: string; checked: boolean; disabled?: boolean; onChange: (on: boolean) => void }) {
@@ -1039,13 +1037,13 @@ function SettingRow({ id, label, hint, checked, disabled, onChange }: { id: stri
 
 const terminalHint = "The dashboard owner can run commands as your Windows account.";
 
-function TerminalSection({ status, busy, onAllow }: { status: Status | null; busy: boolean; onAllow: (on: boolean) => void }) {
+function TerminalSection({ status, allowed, busy, onAllow }: { status: Status | null; allowed: boolean; busy: boolean; onAllow: (on: boolean) => void }) {
   const config = status?.terminal;
   const hint = config && (config.elevated ? "Run Remote without administrator rights to use the terminal."
     : !config.supported ? "Unavailable on this computer." : terminalHint);
   return (
     <Section title="Remote terminal">
-      <SettingRow id="terminal-allow" label="Allow remote terminal" hint={hint} checked={config?.allowed ?? false}
+      <SettingRow id="terminal-allow" label="Allow remote terminal" hint={hint} checked={allowed}
         disabled={busy || !config?.editable || (!config.allowed && !config.supported)} onChange={onAllow} />
     </Section>
   );
@@ -1067,15 +1065,14 @@ const WAKE_MEDIA = { wired: "Wired", wifi: "Wi-Fi", other: "Network" } as const;
 const WAKE_MAGIC = { enabled: "Wake on Magic Packet on", disabled: "Wake on Magic Packet off", unsupported: "Can't wake on a magic packet", unknown: "Wake setting unknown" } as const;
 
 /** Wake-on-LAN: what this computer reports, and whether it sends wake packets for others (src/wake.rs). */
-function WakeSection({ status, busy, onChange }: { status: Status | null; busy: boolean; onChange: (on: boolean) => void }) {
-  const on = status?.settings.wakeOthers ?? false;
+function WakeSection({ status, enabled, busy, onChange }: { status: Status | null; enabled: boolean; busy: boolean; onChange: (on: boolean) => void }) {
   const wake = status?.wake;
   return (
     <Section title="Wake on LAN">
       <SettingRow
         id="wake-others"
         label="Wake other computers"
-        checked={on}
+        checked={enabled}
         disabled={busy}
         onChange={onChange}
       />
@@ -1154,31 +1151,14 @@ const transferRows = [
   ["filesIn", "Let the dashboard add and change files"],
 ] as const;
 
-function TransferSection({ disabled }: { disabled: boolean }) {
-  const [policy, setPolicy] = useState<TransferPolicy | null>(null);
-  const [busy, setBusy] = useState(false);
-  useEffect(() => {
-    void invoke<TransferStatus>("transfer_status").then(s => setPolicy(s.policy), e => fail("Couldn't read transfer settings", e));
-  }, []);
-
-  const change = async (key: keyof TransferPolicy, checked: boolean) => {
-    setBusy(true);
-    try {
-      const current = await invoke<TransferStatus>("transfer_status");
-      const next = await invoke<TransferStatus>("set_transfer_policy", { policy: { ...current.policy, [key]: checked } });
-      setPolicy(next.policy);
-    } catch (e) {
-      fail("Couldn't save the setting", e);
-    } finally {
-      setBusy(false);
-    }
-  };
-
+function TransferSection({ policy, disabled, onChange }: {
+  policy: TransferPolicy | null; disabled: boolean; onChange: (key: keyof TransferPolicy, checked: boolean) => void;
+}) {
   return (
     <Section title="Clipboard and files">
       {transferRows.map(([key, label]) => (
-        <SettingRow key={key} id={key} label={label} checked={policy?.[key] ?? false} disabled={disabled || !policy || busy}
-          onChange={checked => void change(key, checked)} />
+        <SettingRow key={key} id={key} label={label} checked={policy?.[key] ?? false} disabled={disabled || !policy}
+          onChange={checked => onChange(key, checked)} />
       ))}
     </Section>
   );
@@ -1446,14 +1426,36 @@ function SetupWalkthrough({ status, onStatus, onPair, onFinish, onCancel, stop }
   );
 }
 
+type SettingsDraft = {
+  local?: Partial<Omit<Settings, "allow">>;
+  allow?: Partial<Permissions>;
+  transfer?: Partial<TransferPolicy>;
+  power?: Partial<Record<PowerAction, boolean>>;
+  terminal?: boolean;
+  startup?: boolean;
+  minimized?: boolean;
+};
+
 function App() {
   const [status, setStatus] = useState<Status | null>(null);
-  const refresh = () => invoke<Status>("status").then(setStatus, () => {});
+  const [draft, setDraft] = useState<SettingsDraft>({});
+  const [savingSettings, setSavingSettings] = useState(false);
+  const [saveProblem, setSaveProblem] = useState("");
+  const [transfer, setTransfer] = useState<TransferPolicy | null>(null);
+  const saving = useRef(false);
+  const statusVersion = useRef(0);
+  const refresh = () => {
+    if (saving.current) return Promise.resolve();
+    const version = statusVersion.current;
+    return invoke<Status>("status").then(next => {
+      if (version === statusVersion.current) setStatus(next);
+    }, () => {});
+  };
   useEffect(() => {
     const timer = setInterval(() => void refresh(), 1000);
     return () => clearInterval(timer);
   }, []);
-  const [busy, setBusy] = useState<"power" | "pair" | "unpair" | "startup" | "export" | "lock" | "settings" | null>(null);
+  const [busy, setBusy] = useState<"power" | "pair" | "unpair" | "export" | "lock" | null>(null);
   const [unlockOpen, setUnlockOpen] = useState(false);
   const [resetPrivacyOpen, setResetPrivacyOpen] = useState(false);
   const [editOpen, setEditOpen] = useState(false);
@@ -1464,11 +1466,13 @@ function App() {
 
   useEffect(() => {
     invoke<Status>("status").then(setStatus, (e) => fail("Couldn't read this computer's status", e));
+    if (isSettings) {
+      void invoke<TransferStatus>("transfer_status").then(s => setTransfer(s.policy), e => fail("Couldn't read transfer settings", e));
+    }
   }, []);
 
   const running = status?.running ?? false;
-  const updates = useUpdates(running, status?.engineVersion, setStatus, fail, tell, status?.settings.updateChannel, status?.buildChannel,
-    (updateChannel) => saveSettings({ updateChannel }));
+  const updates = useUpdates(running, status?.engineVersion, setStatus, fail, tell, status?.settings.updateChannel, status?.buildChannel);
 
   // Said here as well as in Windows notifications, for when the window is open.
   const streamingBefore = useRef<boolean | null>(null);
@@ -1516,19 +1520,8 @@ function App() {
     if (await act("lock", "unlock", "Couldn't unlock", undefined, "Emergency lock is off")) setUnlockOpen(false);
   };
 
-  const saveSettings = (change: Partial<Settings>) => {
-    if (!status) return;
-    void act("settings", "save_settings", "Couldn't save the setting", { settings: { ...status.settings, ...change } });
-  };
-  const allow = (change: Partial<Permissions>) => status && saveSettings({ allow: { ...status.settings.allow, ...change } });
-  const allowPower = (action: PowerAction, enabled: boolean) => {
-    void act("settings", "set_power_permission", "Couldn't save the power setting", { action, enabled });
-  };
-
-  const allowTerminal = (enabled: boolean) => {
-    void act("settings", "set_terminal_permission", "Couldn't save the terminal setting", { enabled },
-      enabled ? undefined : "Remote terminal turned off");
-  };
+  const editLocal = (change: SettingsDraft["local"]) => setDraft(d => ({ ...d, local: { ...d.local, ...change } }));
+  const allow = (change: Partial<Permissions>) => setDraft(d => ({ ...d, allow: { ...d.allow, ...change } }));
   const endTerminal = () => {
     void invoke<Status>("end_terminal").then(next => { setStatus(next); tell("Terminal ended"); }, e => fail("Couldn't end the terminal", e));
   };
@@ -1559,20 +1552,6 @@ function App() {
     }
   };
 
-  const setStartup = async (enabled: boolean) => {
-    setBusy("startup");
-    try {
-      await invoke("set_startup", { enabled, minimized: status?.startupMinimized ?? false });
-      await refresh();
-      tell(enabled ? "Remote will start with Windows" : "Remote won't start with Windows");
-    } catch (e) {
-      fail("Couldn't change startup", e);
-      await refresh();
-    } finally {
-      setBusy(null);
-    }
-  };
-
   const exportDiagnostics = async () => {
     setBusy("export");
     try {
@@ -1586,10 +1565,67 @@ function App() {
     }
   };
 
-  const settings = status?.settings;
-  const settingsBusy = !status || running || busy === "settings";
-  const [shortcut, setShortcut] = useState<string | undefined>();
-  const savedShortcut = settings?.lockShortcut ?? "";
+  const saved = status?.settings;
+  const settings = saved && { ...saved, ...draft.local, allow: { ...saved.allow, ...draft.allow } };
+  const settingsBusy = !status || running || savingSettings;
+  const savedShortcut = saved?.lockShortcut ?? "";
+  const startup = draft.startup ?? status?.startup ?? false;
+  const minimized = draft.minimized ?? status?.startupMinimized ?? false;
+  const terminal = draft.terminal ?? status?.terminal?.allowed ?? false;
+  const transferPolicy = transfer && { ...transfer, ...draft.transfer };
+  const localChanged = JSON.stringify(settings && { ...settings, lockShortcut: settings.lockShortcut?.trim() || null })
+    !== JSON.stringify(saved && { ...saved, lockShortcut: saved.lockShortcut ?? null });
+  const startupChanged = !!status && (startup !== status.startup || (startup && minimized !== status.startupMinimized));
+  const terminalChanged = !!status?.terminal && terminal !== status.terminal.allowed;
+  const transferChanged = !!transfer && transferRows.some(([key]) => transferPolicy?.[key] !== transfer[key]);
+  const powerChanges = powerActions.flatMap(([action]) => {
+    const enabled = draft.power?.[action];
+    return enabled !== undefined && enabled !== status?.powerSettings?.allowed.includes(action) ? [{ action, enabled }] : [];
+  });
+  const dirty = localChanged || startupChanged || terminalChanged || transferChanged || powerChanges.length > 0;
+
+  const saveChanges = async () => {
+    if (!status || settingsBusy || saving.current || !dirty) return;
+    saving.current = true;
+    statusVersion.current++;
+    setSavingSettings(true);
+    setSaveProblem("");
+    const remaining = { ...draft, power: { ...draft.power } };
+    const save = async (command: string, args: Record<string, unknown>) => setStatus(await invoke<Status>(command, args));
+    try {
+      if (localChanged && settings) {
+        await save("save_settings", { settings: { ...settings, lockShortcut: settings.lockShortcut?.trim() || null } });
+        delete remaining.local;
+        delete remaining.allow;
+      }
+      if (startupChanged) {
+        await save("set_startup", { enabled: startup, minimized });
+        delete remaining.startup;
+        delete remaining.minimized;
+      }
+      if (terminalChanged) {
+        await save("set_terminal_permission", { enabled: terminal });
+        delete remaining.terminal;
+      }
+      for (const change of powerChanges) {
+        await save("set_power_permission", change);
+        delete remaining.power[change.action];
+      }
+      if (transferChanged) {
+        const current = await invoke<TransferStatus>("transfer_status");
+        const next = await invoke<TransferStatus>("set_transfer_policy", { policy: { ...current.policy, ...draft.transfer } });
+        setTransfer(next.policy);
+      }
+      setDraft({});
+    } catch (e) {
+      setDraft(remaining);
+      setSaveProblem(message(e));
+    } finally {
+      saving.current = false;
+      setSavingSettings(false);
+      void refresh();
+    }
+  };
   const showSetup = !!status && (setupOpen || (!isSettings && !status.setupComplete));
   const startStop = status && (running ? (
     <Button type="button" variant="destructive" icon={<StopCircleIcon />} loading={busy === "power"} onClick={power}>Stop</Button>
@@ -1603,7 +1639,7 @@ function App() {
     <div className="flex h-full flex-col">
       <TitleBar paired={!!status?.paired} keepInTray={!isSettings && (status?.settings.keepInTray ?? true)} buildChannel={status?.buildChannel} />
       {isSettings && running && !showSetup && <p role="status" className="border-b border-kumo-line px-8 py-3 text-sm text-kumo-default">Click Stop in the main window to change settings.</p>}
-      <main className="grid min-h-0 flex-1 grid-cols-1 content-start gap-6 overflow-y-auto px-8 pt-6 pb-8">
+      <main className={`grid min-h-0 flex-1 content-start gap-6 overflow-y-auto px-8 pt-6 pb-8 ${isSettings ? "settings-width" : "grid-cols-1"}`}>
         {status?.locked && (
           <Banner
             variant="error"
@@ -1684,27 +1720,22 @@ function App() {
         {updates.section}
         </>}
         {isSettings && !showSetup && (
-        <fieldset disabled={running || !status} className="grid min-w-0 gap-6 disabled:opacity-75">
+        <fieldset disabled={settingsBusy} className="grid min-w-0 gap-6 disabled:opacity-75">
         <Section title="General">
           <SettingRow
             id="startup"
             label="Start with Windows"
-            checked={status?.startup ?? false}
-            disabled={!status || busy === "startup"}
-            onChange={(enabled) => void setStartup(enabled)}
+            checked={startup}
+            disabled={settingsBusy}
+            onChange={startup => setDraft(d => ({ ...d, startup }))}
           />
-          {status?.startup && (
+          {startup && (
             <SettingRow
               id="start-minimized"
               label="Start in the notification area"
-              checked={status.startupMinimized ?? false}
-              disabled={busy === "startup"}
-              onChange={(minimized) => {
-                setBusy("startup");
-                invoke("set_startup", { enabled: true, minimized })
-                  .then(refresh, (e) => fail("Couldn't change startup", e))
-                  .finally(() => setBusy(null));
-              }}
+              checked={minimized}
+              disabled={settingsBusy}
+              onChange={minimized => setDraft(d => ({ ...d, minimized }))}
             />
           )}
           <SettingRow
@@ -1712,23 +1743,29 @@ function App() {
             label="Start hosting when Remote opens"
             checked={settings?.autoEngine ?? false}
             disabled={settingsBusy}
-            onChange={(autoEngine) => saveSettings({ autoEngine })}
+            onChange={autoEngine => editLocal({ autoEngine })}
           />
           <SettingRow
             id="keep-in-tray"
             label="Keep running when closed"
             checked={settings?.keepInTray ?? true}
             disabled={settingsBusy}
-            onChange={(keepInTray) => saveSettings({ keepInTray })}
+            onChange={keepInTray => editLocal({ keepInTray })}
           />
           <SettingRow
             id="notify"
             label="Notify me when someone connects"
             checked={settings?.notifyViewers ?? true}
             disabled={settingsBusy}
-            onChange={(notifyViewers) => saveSettings({ notifyViewers })}
+            onChange={notifyViewers => editLocal({ notifyViewers })}
           />
-          {updates.channelPicker}
+          <Row>
+            <span id="update-channel-label" className="min-w-0 flex-1 text-sm">Update channel</span>
+            <Radio<Channel> aria-labelledby="update-channel-label" appearance="segmented" orientation="horizontal"
+              disabled={settingsBusy} value={settings?.updateChannel ?? "stable"} onValueChange={updateChannel => editLocal({ updateChannel })}>
+              {CHANNELS.map(c => <Radio.Item key={c} value={c} label={CHANNEL_INFO[c].label} />)}
+            </Radio>
+          </Row>
         </Section>
         <Section title="Access" action={
           <Button variant="ghost" size="sm" aria-label="Reset Access section to defaults" disabled={settingsBusy || !settings || running || (settings.shareHealth === privacyDefaults.shareHealth && (Object.keys(privacyDefaults.allow) as (keyof Permissions)[]).every(k => settings.allow[k] === privacyDefaults.allow[k]))}
@@ -1779,11 +1816,13 @@ function App() {
             hint="CPU, memory and uptime on the dashboard."
             checked={settings?.shareHealth ?? false}
             disabled={settingsBusy}
-            onChange={(shareHealth) => saveSettings({ shareHealth })}
+            onChange={shareHealth => editLocal({ shareHealth })}
           />
         </Section>
-        <TransferSection disabled={settingsBusy} />
-        <TerminalSection status={status} busy={settingsBusy} onAllow={allowTerminal} />
+        <TransferSection policy={transferPolicy} disabled={settingsBusy}
+          onChange={(key, checked) => setDraft(d => ({ ...d, transfer: { ...d.transfer, [key]: checked } }))} />
+        <TerminalSection status={status} allowed={terminal} busy={settingsBusy}
+          onAllow={terminal => setDraft(d => ({ ...d, terminal }))} />
         <Section title="Remote power">
           {status?.powerSettings?.editable === false && <Row><span className="text-sm">Remote couldn't locate its settings.</span></Row>}
           {powerActions.map(([action, label]) => {
@@ -1798,20 +1837,19 @@ function App() {
                   {unavailable && <span id={`power-${action}-hint`} className="text-kumo-subtle">Unavailable on this computer</span>}
                 </div>
                 <Switch aria-labelledby={`power-${action}-label`} aria-describedby={unavailable ? `power-${action}-hint` : undefined}
-                  checked={allowed} disabled={settingsBusy || !config?.editable || (!allowed && !supported)}
-                  onCheckedChange={enabled => allowPower(action, enabled)} />
+                  checked={draft.power?.[action] ?? allowed} disabled={settingsBusy || !config?.editable || (!allowed && !supported)}
+                  onCheckedChange={enabled => setDraft(d => ({ ...d, power: { ...d.power, [action]: enabled } }))} />
               </Row>
             );
           })}
         </Section>
-        <WakeSection status={status} busy={settingsBusy} onChange={wakeOthers => saveSettings({ wakeOthers })} />
+        <WakeSection status={status} enabled={settings?.wakeOthers ?? false} busy={settingsBusy} onChange={wakeOthers => editLocal({ wakeOthers })} />
         <Section title="Emergency lock">
           <Row>
             <span id="lock-shortcut-label" className="min-w-0 flex-1 text-sm">Lock shortcut</span>
-            <Input aria-labelledby="lock-shortcut-label" aria-describedby="lock-shortcut-hint" className="w-44" placeholder="Ctrl+Alt+Shift+L" value={shortcut ?? savedShortcut}
-              onChange={e => setShortcut(e.currentTarget.value)} />
-            <Button disabled={settingsBusy || (shortcut ?? savedShortcut) === savedShortcut}
-              onClick={() => saveSettings({ lockShortcut: shortcut?.trim() || null })}>Save</Button>
+            <Input aria-labelledby="lock-shortcut-label" aria-describedby="lock-shortcut-hint" className="w-44" placeholder="Ctrl+Alt+Shift+L"
+              value={settings?.lockShortcut ?? ""} disabled={settingsBusy}
+              onChange={e => editLocal({ lockShortcut: e.currentTarget.value || null })} />
           </Row>
           <Row>
             <span id="lock-shortcut-hint" className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5 text-sm text-kumo-subtle">
@@ -1837,10 +1875,25 @@ function App() {
         </fieldset>
         )}
       </main>
+      {isSettings && !showSetup && (
+        <footer className="settings-width grid shrink-0 overflow-hidden px-8">
+          <div className="flex flex-wrap items-center justify-end gap-2 border-t border-kumo-line py-3">
+            <span role="status" className={`mr-auto text-sm ${saveProblem ? "text-kumo-danger" : "text-kumo-subtle"}`}>
+              {saveProblem || (status && (dirty ? "Unsaved changes" : "All changes saved"))}
+            </span>
+            <Button disabled={savingSettings || !dirty} onClick={() => { setDraft({}); setSaveProblem(""); }}>Discard</Button>
+            <Button variant="primary" loading={savingSettings} disabled={settingsBusy || !dirty}
+              onClick={() => void saveChanges()}>Save changes</Button>
+          </div>
+        </footer>
+      )}
       {updates.dialogs}
       <PairDialog open={dashboardOpen} status={status} onOpenChange={setDashboardOpen} onStatus={setStatus} />
       <EditDeviceDialog open={editOpen} device={status?.device ?? null} systemName={status?.systemName ?? ""} onOpenChange={setEditOpen} onSaved={setStatus} />
-      <ResetPrivacyDialog open={resetPrivacyOpen} onOpenChange={setResetPrivacyOpen} onConfirm={() => saveSettings(privacyDefaults)} />
+      <ResetPrivacyDialog open={resetPrivacyOpen} onOpenChange={setResetPrivacyOpen} onConfirm={() => {
+        editLocal({ shareHealth: privacyDefaults.shareHealth });
+        allow(privacyDefaults.allow);
+      }} />
       <UnlockDialog open={unlockOpen} onOpenChange={setUnlockOpen} busy={busy === "lock"} onConfirm={() => void unlock()} />
       <UnpairDialog open={unpairOpen} onOpenChange={setUnpairOpen} busy={busy === "unpair"} offline={!status?.connected} onConfirm={() => void unpair()} />
     </div>

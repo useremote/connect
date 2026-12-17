@@ -1,7 +1,7 @@
 // Who may do what on a device, apart from who may administer Remote.
 // There are three roles. The Owner and Admins have every permission on every device, including devices paired later.
 // A User has Control or View only, and extra permissions the Owner or an Admin turns on one by one: clipboard sync, file
-// transfers, elevated keys and the terminal. File transfers, elevated keys and the terminal need Control: on a View only
+// transfers and the terminal. Elevated keys require an administrator. File transfers and the terminal need Control: on a View only
 // grant the server refuses them when they are set, and ignores them when they are stored. Only the Owner changes an Admin's role. A stream's mode is chosen per
 // session and is never above the person's current maximum: their grant, raised by an active temporary override.
 // Device privacy restricts every session on the device, the Owner's included.
@@ -74,7 +74,7 @@ export function maxAccess(d: AuthData, token: string | undefined, deviceId: stri
   if (administrator(d, token)) return "full";
   const grant = grantFor(d, person.id, deviceId);
   if (!grant) return;
-  return overrideFor(d, person.id, deviceId).reduce<Access>((max, o) => (o.access ? higher(max, o.access) : max), grant.access);
+  return lower("user", overrideFor(d, person.id, deviceId).reduce<Access>((max, o) => (o.access ? higher(max, o.access) : max), grant.access));
 }
 
 /** Recheck before forwarding any packet at the next permission deadline, including capability-only overrides. */
@@ -91,14 +91,14 @@ export function accessUntil(d: AuthData, token: string | undefined, deviceId: st
 /** The extra permissions a session has on the device: all of them for an Owner or Admin, the grant's and overrides' for a User. */
 export function permissionsFor(d: AuthData, token: string | undefined, deviceId: string): Required<GrantPermissions> {
   const person = identity(token, d);
-  if (!person || administrator(d, token)) return { ...ALL_PERMISSIONS };
-  // Least privilege: only an explicit grant or override allows anything. Grants from before elevated keys were
-  // opt-in were given elevated: true when loaded (store.ts), and clipboard and terminal are written by the account migration.
+  if (!person) return { clipboard: false, files: false, elevated: false, terminal: false };
+  if (administrator(d, token)) return { ...ALL_PERMISSIONS };
   const granted = grantPermissions(grantFor(d, person.id, deviceId) ?? ({} as Grant));
   for (const o of overrideFor(d, person.id, deviceId)) for (const key of PERMISSION_KEYS) if (o.permissions?.[key] === true) granted[key] = true;
   // File transfers, elevated keys and the terminal need Control, whatever is stored: a View only account has none of them.
   const max = maxAccess(d, token, deviceId);
   if (max !== "user" && max !== "full") for (const key of NEEDS_CONTROL) granted[key] = false;
+  granted.elevated = false;
   return granted;
 }
 
@@ -109,8 +109,7 @@ export function capabilities(d: AuthData, token: string | undefined, deviceId: s
   const control = mode !== "view";
   return {
     input: control,
-    // A User with the elevated keys permission has them on a Control stream too; an Admin chooses Admin Control for them.
-    elevated: control && granted.elevated && privacy.elevated && (mode === "full" || !administrator(d, token)),
+    elevated: mode === "full" && !!administrator(d, token) && privacy.elevated,
     displays: true,
     // Clipboard writes, file transfers and elevated keys act on the computer, so they need control.
     clipboard: control && granted.clipboard && privacy.clipboard,
@@ -184,16 +183,13 @@ export function grantPermissions(g: Grant): Required<GrantPermissions> {
 
 const session = (req: IncomingMessage) => cookies(req)[config.sessionCookie];
 
-/**
- * A User's access is Control or View only; elevated keys are an extra switch, and Control with it is the engine's Full
- * mode. Keeps the stored level in step with the switch. Turning Full on by access alone turns the switch on.
- */
-function settle(grant: Grant, askedFull = false) {
-  if (askedFull && (grant as StoredGrant).permissions?.elevated === undefined) grant.permissions = { ...grant.permissions, elevated: true };
-  if (grant.access !== "view") grant.access = grantPermissions(grant).elevated ? "full" : "user";
+function settle(grant: Grant) {
+  grant.permissions = { ...grant.permissions, elevated: false };
+  if (grant.access !== "view") grant.access = "user";
 }
 
 function editGrant(d: AuthData, token: string | undefined, grant: Grant, access: Access | undefined, perms: GrantPermissions) {
+  if (access === "full" || perms.elevated) throw new HttpError(400, "Elevated keys require an Admin account.");
   const current = grantPermissions(grant);
   // File transfers, elevated keys and the terminal need Control: refused on a View only grant, and when switching to it.
   if ((access ?? grant.access) === "view" && NEEDS_CONTROL.some(k => perms[k] === true))
@@ -209,7 +205,7 @@ function editGrant(d: AuthData, token: string | undefined, grant: Grant, access:
   grant.permissions = { ...grant.permissions, ...perms };
   // Moving to View only drops what needs Control, so it doesn't come back by itself with Control later.
   if (grant.access === "view") for (const key of NEEDS_CONTROL) grant.permissions[key] = false;
-  settle(grant, access === "full");
+  settle(grant);
 }
 
 const newId = () => randomBytes(16).toString("hex");
@@ -398,6 +394,7 @@ export const permissionRoutes: Routes = {
       const grant = device && grantFor(d, userId, device.id);
       if (!device || !grant) throw new HttpError(400, "Overrides add to an active grant. Invite this person to the device first.");
       mayChange(d, role, userId);
+      if (permissions.elevated || body.access === "full") throw new HttpError(400, "Elevated keys require an Admin account.");
       if (roleOf(d, userId) === "Admin") throw new HttpError(400, "Admins already have every permission.");
       // Control is what file transfers, elevated keys and the terminal need: a temporary permission can't add them to View only.
       if ((body.access && rank(body.access as Access) > rank(grant.access) ? body.access : grant.access) === "view" && NEEDS_CONTROL.some(k => permissions[k] === true))

@@ -275,7 +275,7 @@ export function SettingsSection({ title, description, labels, children, action }
   const anyRow = labels.some((l) => l.toLowerCase().includes(q));
   if (!sectionMatch && !anyRow) return null;
   return (
-    <section className="grid grid-cols-[minmax(0,1fr)] gap-2">
+    <section className="grid grid-cols-[minmax(0,1fr)] gap-3">
       <div className="flex min-h-7 items-end justify-between gap-2">
         <div className="grid gap-0.5">
           <Text as="h3" variant="heading">
@@ -310,18 +310,19 @@ export function SettingRow({ label, help, tip, children }: { label: string; help
 }
 
 /**
- * The one Save for a settings page. It stays at the bottom of the window and saves every part of the page that
- * changed. `problem` explains why saving is blocked.
+ * The one Save for a settings page. It sits at the bottom of the window with no surface of its own, in line with the
+ * content column, and appears while something is unsaved. `problem` explains why saving is blocked.
  */
 export function SaveBar({ dirty, saving, problem, onSave, onDiscard }: { dirty: boolean; saving?: boolean; problem?: string; onSave: () => void; onDiscard: () => void }) {
+  if (!dirty && !saving && !problem) return null;
   return (
-    <div className="sticky bottom-0 z-10 -mb-10 flex flex-wrap items-center gap-x-4 gap-y-2 border-t border-kumo-line bg-kumo-base py-3">
+    <div className="sticky bottom-0 z-10 -mb-10 flex flex-wrap items-center justify-end gap-x-4 gap-y-2 py-4">
       <span role="status" className={cx("min-w-0 flex-1 text-base", problem ? "text-kumo-danger" : "text-kumo-subtle")}>
-        {problem ?? (dirty ? "You have unsaved changes." : "All changes saved.")}
+        {problem ?? "You have unsaved changes."}
       </span>
       <div className="flex gap-2">
-        <Button disabled={!dirty || saving} onClick={onDiscard}>Discard</Button>
-        <Button variant="primary" loading={saving} disabled={!dirty || saving || !!problem} onClick={onSave}>Save changes</Button>
+        <Button disabled={saving} onClick={onDiscard}>Discard</Button>
+        <Button variant="primary" loading={saving} disabled={saving || !!problem} onClick={onSave}>Save changes</Button>
       </div>
     </div>
   );

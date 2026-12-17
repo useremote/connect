@@ -6,6 +6,7 @@ import {
   GearSixIcon,
   MonitorPlayIcon,
   PlusIcon,
+  PowerIcon,
   UserGearIcon,
   UserPlusIcon,
   UsersIcon,
@@ -13,7 +14,6 @@ import {
 import { navigate } from "../lib/router";
 import { accessLabel, connectAccessFor, defaultConnectionAccess, isAdmin } from "../lib/access";
 import { getState, openDialog, setState, useStore } from "../lib/store";
-import { deviceIcon } from "../lib/icons";
 import { connectModeUnavailable, startConnect } from "../pages/connect";
 
 interface Item {
@@ -49,7 +49,6 @@ export function AppCommandPalette() {
   }, []);
 
   const groups = useMemo<Group[]>(() => {
-    const Icon = (I: ReturnType<typeof deviceIcon>) => <I size={16} />;
     const all: Group[] = [
       {
         id: "devices",
@@ -62,7 +61,8 @@ export function AppCommandPalette() {
             title: `Connect to ${d.name}`,
             hint: accessLabel[access],
             unavailable: connectModeUnavailable(d, access),
-            icon: Icon(deviceIcon(d.type)),
+            // The same icon as the Connect button.
+            icon: <PowerIcon size={16} />,
             run: () => startConnect(d.id, access),
           };
         }),

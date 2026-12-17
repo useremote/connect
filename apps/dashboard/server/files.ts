@@ -25,7 +25,7 @@ import { Bucket } from "@remote/shared/terminal";
 import { config } from "./config.ts";
 import { checkSameOrigin, cookies, HttpError, send, type Routes } from "./http.ts";
 import { administrator, authStamp, hashToken, identity, load, type AuthData } from "./store.ts";
-import { capabilities, maxAccess, policy } from "./permissions.ts";
+import { accessUntil, capabilities, maxAccess, policy } from "./permissions.ts";
 import { activity, clientAddress, clientName, filesAudit } from "./activity.ts";
 import { Pipe } from "./transfer.ts";
 
@@ -49,11 +49,12 @@ const CLOSE_TEXT: Record<CloseReason, string> = {
   disabled: "file access was turned off on the computer", idle: "no activity for 30 minutes", error: "error", refused: "refused by the computer",
 };
 
-type Link = { socket: WebSocket; credentialHash: string; read: boolean; write: boolean; input: () => boolean | undefined; sessions: Set<Sess> };
+type Link = { restricted?: boolean; socket: WebSocket; credentialHash: string; read: boolean; write: boolean; input: () => boolean | undefined; sessions: Set<Sess> };
 type Person = { id: string; name: string };
 type Job = { xid: string; up: boolean; name: string; label: string; size: number; offered: boolean; running: boolean; finishing: boolean;
   sent: number; acked: number; touched: number };
 type Sess = {
+  admin: boolean;
   id: string; prefix: Buffer; deviceId: string; device: string; token: string; person: Person; journal: string; browser: WebSocket; link: Link;
   ip: string; client: string; started: number; lastInput: number; open: boolean; ended: boolean; timer?: NodeJS.Timeout;
   roots: Map<string, string>; pending: Map<string, { t: string; label: string; until: number }>; job?: Job; pipe: Pipe; messages: Bucket;
@@ -121,6 +122,8 @@ function unavailable(d: AuthData, token: string | undefined, deviceId: string): 
   if (!device.credentialHash || !link || link.credentialHash !== device.credentialHash || link.socket.readyState !== WebSocket.OPEN)
     return { status: 409, reason: "The computer is offline. It may be turned off, locked or disconnected in Remote on the computer.", code: OFFLINE };
   // The computer's own input switch limits every session to viewing, and that never includes files, whatever the account allows.
+  if (!administrator(d, token) && !link.restricted)
+    return { status: 403, reason: "Update Remote on this computer to allow User file access.", code: DENIED };
   if (link.input() === false)
     return { status: 403, reason: "The computer only allows viewing, which doesn't include files.", code: DENIED };
   if (!link.read && !link.write)
@@ -146,9 +149,10 @@ export function filesHost(deviceId: string, socket: WebSocket, credentialHash: s
 export function filesMessage(deviceId: string, socket: WebSocket, data: Buffer): boolean {
   const link = links.get(deviceId);
   if (!link || link.socket !== socket || data[0] !== 0x7b || data.length > MAX_REPLY_BYTES) return false;
-  let m: { op?: unknown; id?: unknown; files?: { read?: unknown; write?: unknown }; roots?: unknown; reason?: unknown; detail?: unknown; msg?: unknown };
+  let m: { op?: unknown; id?: unknown; files?: { restricted?: unknown; read?: unknown; write?: unknown }; roots?: unknown; reason?: unknown; detail?: unknown; msg?: unknown };
   try { m = JSON.parse(data.toString()); } catch { return false; }
   if (m?.op === "health") {
+    link.restricted = m.files?.restricted === true;
     link.read = m.files?.read === true;
     link.write = m.files?.write === true;
     for (const s of [...link.sessions]) if (s.open && !link.read && !link.write) end(s, "disabled");
@@ -157,6 +161,7 @@ export function filesMessage(deviceId: string, socket: WebSocket, data: Buffer):
   if (typeof m?.op !== "string" || !m.op.startsWith("files")) return false;
   const s = typeof m.id === "string" ? sessions.get(m.id) : undefined;
   if (!s || s.ended || s.link !== link) return true;
+  if (!stillAllowed(s, Date.now())) return true;
   switch (m.op) {
     case "files-opened": {
       const roots = parseRoots(m.roots);
@@ -186,6 +191,7 @@ export function filesFrame(deviceId: string, socket: WebSocket, frame: Buffer): 
   const s = sessions.get(frame.subarray(0, 16).toString("hex"));
   const job = s?.job;
   if (!s || s.link !== link || s.ended || !s.open || !job || job.up || !job.running || job.finishing) return true;
+  if (!stillAllowed(s, Date.now())) return true;
   const chunk = frame.subarray(16);
   if (chunk.length < 10 || chunk.length > CHUNK_BYTES + 9 || xidHex(chunk.subarray(1, 9)) !== job.xid) return true;
   const bytes = chunk.length - 9;
@@ -404,7 +410,20 @@ export function revalidateFiles() {
   for (const s of [...sessions.values()]) check(d, s, now);
 }
 
+// Both directions, including binary transfers. A grant or override can expire without a file write.
+function stillAllowed(s: Sess, now: number) {
+  const stamp = authStamp();
+  if (!stamp || stamp !== s.checked.stamp || now >= s.checked.until) {
+    let d: AuthData;
+    try { d = load(); } catch { end(s, "error", "authorization unavailable"); return false; }
+    s.checked = { stamp, until: Math.min(d.sessions[hashToken(s.token)]?.expiresAt ?? 0, accessUntil(d, s.token, s.deviceId, "user")) };
+    check(d, s, now);
+  } else live(s, now);
+  return !s.ended;
+}
+
 function check(d: AuthData, s: Sess, now: number) {
+  if (s.admin !== !!administrator(d, s.token)) return end(s, "denied");
   const why = unavailable(d, s.token, s.deviceId);
   if (why) return end(s, why.status === 401 ? "signed-out" : why.status === 404 ? "removed" : why.code === OFFLINE ? "disconnected" : "denied", why.status === 401 || why.status === 404 ? undefined : why.reason);
   live(s, now);
@@ -473,7 +492,7 @@ function attach(browser: WebSocket, token: string, deviceId: string, ip: string,
     if (link.sessions.size >= SESSIONS_MAX) return refuse("Too many file managers are open on this computer. Close one first.");
     const now = Date.now();
     const id = randomBytes(16).toString("hex");
-    const s: Sess = { id, prefix: Buffer.from(id, "hex"), deviceId, device: device!.name, token, person: { id: person.id, name: person.name },
+    const s: Sess = { admin: !!administrator(d, token), id, prefix: Buffer.from(id, "hex"), deviceId, device: device!.name, token, person: { id: person.id, name: person.name },
       journal: d.owner.id, browser, link, ip, client, started: now, lastInput: now, open: false, ended: false, roots: new Map(), pending: new Map(),
       pipe: undefined as unknown as Pipe, messages: new Bucket(MESSAGES_PER_SECOND, MESSAGE_BURST, now), checked: { stamp: "", until: 0 } };
     s.pipe = new Pipe(link.socket, () => end(s, "error", "the computer couldn't keep up"));
@@ -485,15 +504,7 @@ function attach(browser: WebSocket, token: string, deviceId: string, ip: string,
       if (s.ended) return;
       const at = Date.now();
       if (!s.messages.take(1, at)) return end(s, "error", "too many messages from the browser");
-      // Access is checked again for every message; the account file is read again only when it changed.
-      const stamp = authStamp();
-      if (!stamp || stamp !== s.checked.stamp || at >= s.checked.until) {
-        let current: AuthData;
-        try { current = load(); } catch { return end(s, "error", "authorization unavailable"); }
-        s.checked = { stamp, until: current.sessions[hashToken(s.token)]?.expiresAt ?? 0 };
-        check(current, s, at);
-      } else live(s, at);
-      if (s.ended || !s.open) return;
+      if (!stillAllowed(s, at) || !s.open) return;
       s.lastInput = at;
       const buffer = asBuffer(raw);
       if (isBinary) {
@@ -504,7 +515,7 @@ function attach(browser: WebSocket, token: string, deviceId: string, ip: string,
       try { msg = buffer.length <= MAX_REQUEST_BYTES ? parseRequest(JSON.parse(buffer.toString())) : undefined; } catch { msg = undefined; }
       if (!msg || !fromBrowser(s, msg)) end(s, "error", "invalid message from the browser");
     });
-    link.socket.send(JSON.stringify({ op: "files-open", id, user: person.name, ttlMs: OPEN_MS, expiresAt: now + OPEN_MS }));
+    link.socket.send(JSON.stringify({ op: "files-open", id, admin: s.admin, user: person.name, ttlMs: OPEN_MS, expiresAt: now + OPEN_MS }));
   });
 }
 

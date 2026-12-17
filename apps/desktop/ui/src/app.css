@@ -24,6 +24,21 @@ input, textarea {
   cursor: auto;
 }
 
+.settings-width {
+  grid-template-columns: minmax(0, 800px);
+  justify-content: center;
+  scrollbar-gutter: stable both-edges;
+}
+
+input[type="number"] {
+  appearance: textfield;
+}
+
+input[type="number"]::-webkit-inner-spin-button,
+input[type="number"]::-webkit-outer-spin-button {
+  appearance: none;
+}
+
 /* Dialogs blur the window behind them instead of covering it with the recessed tint. */
 [data-base-ui-portal] > [role="presentation"][class*="bg-kumo-recessed"] {
   backdrop-filter: blur(8px);

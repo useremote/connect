@@ -314,6 +314,10 @@ async function desktop(connected, width) {
     await capture(page, "desktop-terminal-connected");
   } else {
     await allow.click();
+    // Settings changes wait in a draft until Save changes.
+    assert.deepEqual(await page.evaluate(() => window.calls), []);
+    await page.getByRole("button", { name: "Save changes", exact: true }).click();
+    await page.getByText("All changes saved", { exact: true }).waitFor();
     await page.getByRole("switch", { name: "Allow remote terminal", checked: true }).waitFor();
     await page.evaluate(() => window.openTerminal());
     const banner = page.getByText("Owner has a terminal open on this computer");

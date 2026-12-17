@@ -40,9 +40,9 @@ export const PENDING_MAX = 8;
 export const MAX_BROWSER_FRAME = CHUNK_BYTES + 9;
 
 export type Reason =
-  | "not-found" | "exists" | "denied" | "disabled" | "invalid" | "too-large" | "busy" | "failed" | "timeout"
+  | "admin-required" | "not-found" | "exists" | "denied" | "disabled" | "invalid" | "too-large" | "busy" | "failed" | "timeout"
   | "cancelled" | "checksum" | "rate" | "unavailable";
-export const REASONS: readonly Reason[] = ["not-found", "exists", "denied", "disabled", "invalid", "too-large", "busy", "failed",
+export const REASONS: readonly Reason[] = ["admin-required", "not-found", "exists", "denied", "disabled", "invalid", "too-large", "busy", "failed",
   "timeout", "cancelled", "checksum", "rate", "unavailable"];
 
 /** What to do when an upload's name is taken. "fail" is the default; the others are the person's explicit choice. */
@@ -192,6 +192,7 @@ export function reasonText(reason: Reason) {
   switch (reason) {
     case "not-found": return "It isn't there any more. Refresh the folder.";
     case "exists": return "Something with that name is already there.";
+    case "admin-required": return "You need admin rights to access this item.";
     case "denied": return "Your access doesn't allow this.";
     case "disabled": return "File access is turned off on the computer.";
     case "invalid": return "That name or place isn't allowed.";

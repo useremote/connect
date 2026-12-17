@@ -15,7 +15,7 @@ if (token) history.replaceState(null, "", "/invitation");
 
 /** create: a new account from this link. password and authenticator: someone who already has an account and signs in to accept it. */
 type Mode = "create" | "create-password" | "password" | "authenticator";
-type Preview = { pin: boolean };
+type Preview = { pin: boolean; pinTries: number };
 
 export function InvitationPage() {
   const me = useStore(s => s.me);
@@ -47,6 +47,10 @@ export function InvitationPage() {
     try {
       await task();
     } catch (e) {
+      if (e instanceof Error && "pinTries" in e && typeof e.pinTries === "number") {
+        setPreview({ pin: true, pinTries: e.pinTries });
+        setPin("");
+      }
       setError(e instanceof Error ? e.message : "Please try again.");
     } finally {
       setBusy(null);
@@ -79,16 +83,24 @@ export function InvitationPage() {
     });
 
   const submit = () => {
-    if (busy) return;
+    if (busy || preview?.pinTries === 3) return;
     if (me) return void run("password", async () => { if (token) await accept(); else location.replace("/devices"); });
     if (mode === "create") return void withAuthenticator("passkey");
     if (mode === "create-password") return void withPassword();
     return void signInAndAccept();
   };
 
+  const exhausted = preview?.pinTries === 3;
   const pinField = token && preview?.pin && (
-    <Input label={req("PIN")} autoComplete="off" spellCheck={false} maxLength={6} pattern="[A-Za-z0-9]{6}" value={pin}
+    <div className="grid gap-2">
+      <Input disabled={exhausted} label={req("PIN")} autoComplete="off" spellCheck={false} maxLength={6} pattern="[A-Za-z0-9]{6}" value={pin}
       onChange={e => setPin(e.currentTarget.value.replace(/[^A-Za-z0-9]/g, "").toUpperCase())} required />
+      {/* The same row of dots as pairing on the computer: a red dot for each wrong PIN, from the left. */}
+      <div role="status" className="flex w-fit gap-1.5">
+        <span className="sr-only">{Math.max(0, 3 - preview.pinTries)} of 3 attempts left</span>
+        {[0, 1, 2].map(i => <span key={i} aria-hidden className={`size-1.5 rounded-full ${i < preview.pinTries ? "bg-kumo-danger" : "bg-kumo-line"}`} />)}
+      </div>
+    </div>
   );
   const switchMode = (next: Mode) => { setMode(next); setPassword(""); setAgain(""); setCode(""); setError(""); };
 
@@ -135,7 +147,7 @@ export function InvitationPage() {
           )}
           {pinField}
           {error && <p role="alert" className="text-kumo-danger">{error}</p>}
-          <div className="grid gap-2">
+          <div className="grid gap-2" hidden={exhausted}>
             {me && <>
               <Button type="submit" variant="primary" loading={busy !== null} disabled={!!token && !preview}>{token ? "Accept invitation" : "Open devices"}</Button>
               <Button type="button" onClick={() => { switchMode("create"); void actions.signOut(); }}>Switch account</Button>

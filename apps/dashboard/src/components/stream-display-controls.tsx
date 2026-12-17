@@ -1,5 +1,6 @@
 import { useMemo, useState, type RefObject } from "react";
 import { Select } from "@cloudflare/kumo/components/select";
+import { Tooltip } from "@cloudflare/kumo/components/tooltip";
 import { SelectWithCustom } from "@remote/ui/select-with-custom";
 import { editDisplays, type ViewerStats } from "../lib/stream";
 import { isOwnerAccount } from "../lib/owner";
@@ -95,19 +96,18 @@ export function OrientationControl({ deviceId, stats, container }: { deviceId: s
   const reasons = orientationReasons(display, editReason);
   const current = display ? orientationOf(display) : 0;
   const items = Object.fromEntries(orientations.map(o => [String(o.value), reasons[o.value]
-    ? { label: o.label, disabled: true, disabledReason: reasons[o.value] } : o.label]));
-  const blocked = orientations.filter(o => reasons[o.value]);
-  return (
-    <div className="grid gap-2">
-      <Select aria-label="Orientation" className="w-full" container={container} disabled={!display} value={String(current)} items={items}
-        onValueChange={next => {
-          const orientation = Number(next) as Orientation;
-          if (!remake || !screen || !display || orientation === current) return;
-          editDisplays(deviceId, { arrange: [turnedScreen(screen, orientation)] });
-          toasts.add({ title: `Turning ${display.label} to ${orientations[orientation].label.toLowerCase()}`, timeout: 4000 });
-        }} />
-      {blocked.length > 0 && <p className="text-sm text-kumo-subtle" data-testid="orientation-reason">{reasons[blocked[0].value]}</p>}
-    </div>
+    ? { label: o.label, disabled: true } : o.label]));
+  // Kumo's options carry no tooltip, so the reason sits on the select.
+  const reason = orientations.map(o => reasons[o.value]).find(Boolean);
+  const select = (
+    <Select aria-label="Orientation" className="w-full" container={container} disabled={!display} value={String(current)} items={items}
+      onValueChange={next => {
+        const orientation = Number(next) as Orientation;
+        if (!remake || !screen || !display || orientation === current) return;
+        editDisplays(deviceId, { arrange: [turnedScreen(screen, orientation)] });
+        toasts.add({ title: `Turning ${display.label} to ${orientations[orientation].label.toLowerCase()}`, timeout: 4000 });
+      }} />
   );
+  return reason ? <Tooltip content={reason} side="bottom" render={<div className="w-full">{select}</div>} /> : select;
 }
 

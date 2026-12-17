@@ -157,6 +157,30 @@ viewerChecks: try {
   assert.equal(await page.locator("canvas").getAttribute("data-decoded-size"), "640x360");
 
   assert.equal(await page.evaluate(() => localStorage.getItem("remote.monitors.test")), null);
+  assert.equal("touch" in await page.evaluate(() => ws.hello), false, "the stream no longer announces a touch screen");
+
+  // The top bar: the device icon, its name and state, then the stream numbers. Nothing else on the left.
+  {
+    const bar = page.locator("header");
+    await page.waitForFunction(() => /fps/.test(document.querySelector("header")?.textContent ?? ""));
+    const left = await bar.evaluate(h => [...h.children].slice(0, 4).map(c => c.textContent?.trim()));
+    assert.deepEqual(left.slice(0, 3), ["", "Office PC", "Connected"], "device icon, name and state");
+    assert.match(left[3], /\d+ x \d+.*\d+ fps/, "then resolution and frame rate");
+    const text = await bar.textContent();
+    for (const gone of ["Relayed", "Dashboard", "RTT", "Remote", "Stable", "Beta", "Dev"]) assert.equal(text.includes(gone), false, `the bar no longer shows ${gone}`);
+    // Every button on the right is one step from the next. Only the two dividers add room.
+    const gaps = await bar.evaluate(h => {
+      const group = h.querySelector(":scope > div.flex.items-center.gap-1");
+      const boxes = [...group.querySelectorAll(":scope > button, :scope > div > button, :scope > span")].filter(el => el.offsetParent).map(el => el.getBoundingClientRect()).sort((a, b) => a.left - b.left);
+      return boxes.slice(1).map((b, i) => Math.round(b.left - boxes[i].right));
+    });
+    assert.equal(gaps.filter(g => g > 4).length, 2, `two dividers, got gaps ${gaps}`);
+    assert.ok(gaps.every(g => g === 4 || g === 17), `buttons sit one step apart: ${gaps}`);
+    assert.equal(await bar.locator("span.h-5.w-px").count(), 2, "the bar keeps its two dividers");
+    // The area around the picture is plain black.
+    const screen = page.getByRole("application");
+    assert.deepEqual(await screen.evaluate(el => [getComputedStyle(el).backgroundColor, getComputedStyle(el).backgroundImage]), ["rgb(0, 0, 0)", "none"]);
+  }
   if (process.env.VIEWER_CAPTURE) await page.screenshot({path: resolve(process.env.VIEWER_CAPTURE, "toolbar.png")});
 
   // Monitors and input under the granted permissions.
@@ -204,11 +228,65 @@ viewerChecks: try {
   const virtualTitle = await menu.getByText("Virtual displays", { exact:true }).boundingBox();
   assert.ok(wide.y < virtualTitle.y && virtualTitle.y < (await menu.getByText("Virtual display 1", { exact:true }).boundingBox()).y, "physical first, then the virtual group");
   const x = menu.getByRole("button", { name: /delete Virtual display 1/i });
-  const rowBox = await menu.getByRole("menuitem", { name: /Virtual display 1/ }).boundingBox();
+  const rowBox = await menu.locator("[data-monitor-row]").boundingBox();
   const xBox = await x.boundingBox();
   assert.ok(rowBox.x + rowBox.width - (xBox.x + xBox.width) < 16, "the remove control is at the row's right edge");
   assert.equal(await menu.getByRole("button", { name: /Delete/ }).count(), 1, "only a virtual display can be removed");
+  // The checkmark of the streamed monitor sits to the left of its name.
+  {
+    const wide = menu.getByRole("menuitem", { name: "Wide" });
+    assert.equal(await wide.getAttribute("aria-current"), "true");
+    const check = await wide.locator("svg").boundingBox();
+    const name = await wide.getByText("Wide", { exact: true }).boundingBox();
+    assert.ok(check.x + check.width <= name.x, "the checkmark is left of the monitor name");
+    assert.equal(await menu.getByRole("menuitem", { name: "Virtual display 1" }).getAttribute("aria-current"), null);
+  }
   if (process.env.VIEWER_CAPTURE) await page.screenshot({path: resolve(process.env.VIEWER_CAPTURE, "monitor-menu.png")});
+
+  // Quick edits of a virtual display, from its row. Edit is a button of its own, left of Delete.
+  {
+    const edit = menu.getByRole("button", { name: "Edit Virtual display 1" });
+    const editBox = await edit.boundingBox();
+    assert.ok(editBox.x + editBox.width <= xBox.x, "Edit sits left of Delete");
+    assert.equal(await menu.getByRole("button", { name: /^Edit/ }).count(), 1, "only a virtual display can be edited");
+    await edit.click();
+    const dialog = page.getByRole("dialog", { name: "Edit Virtual display 1" });
+    await dialog.waitFor();
+    assert.equal(await page.getByRole("menu").count(), 0, "the menu closes behind the popup");
+    assert.equal(await dialog.getByRole("combobox", { name: "Resolution" }).textContent(), "1920 × 1080");
+    assert.equal(await dialog.getByRole("combobox", { name: "Refresh rate" }).textContent(), "60 Hz");
+    assert.equal(await dialog.getByRole("combobox", { name: "Orientation" }).textContent(), "Landscape");
+    assert.equal(await dialog.getByRole("button", { name: "Apply" }).isDisabled(), true, "nothing to apply yet");
+    if (process.env.VIEWER_CAPTURE) await page.screenshot({path: resolve(process.env.VIEWER_CAPTURE, "monitor-edit.png")});
+    // Advanced leaves for the session settings.
+    await dialog.getByRole("button", { name: "Advanced" }).click();
+    await page.getByRole("dialog", { name: "Session settings" }).waitFor();
+    await page.getByRole("dialog", { name: "Session settings" }).getByRole("button", { name: "Cancel" }).click();
+    await page.getByRole("dialog").waitFor({ state: "detached" });
+    // A bad custom size cannot be applied.
+    await picker.click();
+    await menu.getByRole("button", { name: "Edit Virtual display 1" }).click();
+    await dialog.waitFor();
+    await dialog.getByRole("combobox", { name: "Resolution" }).click();
+    await page.getByRole("option", { name: "Custom" }).click();
+    await dialog.getByRole("textbox", { name: "Resolution, custom size" }).fill("100 x 100");
+    assert.equal(await dialog.getByRole("button", { name: "Apply" }).isDisabled(), true);
+    await dialog.getByRole("combobox", { name: "Resolution" }).click();
+    await page.getByRole("option", { name: "1920 × 1080" }).click();
+    // Refresh rate and orientation go out in one change.
+    await dialog.getByRole("combobox", { name: "Refresh rate" }).click();
+    await page.getByRole("option", { name: "144 Hz" }).click();
+    await dialog.getByRole("combobox", { name: "Orientation" }).click();
+    await page.getByRole("option", { name: "Portrait" }).click();
+    await dialog.getByRole("button", { name: "Apply" }).click();
+    await dialog.waitFor({ state: "detached" });
+    assert.equal((await sent()).at(-1), "virtual edit " + JSON.stringify({ arrange: [{ id: 7, virtualized: true, x: 0, y: 0, width: 1080, height: 1920, hz: 144, rotation: 1 }] }));
+    // The picker waits for the host before it takes another change.
+    await page.waitForFunction(() => !document.querySelector('[aria-label="Select monitor"][aria-expanded="true"]'));
+    await page.waitForTimeout(2400);
+    await picker.click();
+    await menu.waitFor();
+  }
   const trashColor = () => x.locator("svg").evaluate(icon => getComputedStyle(icon).color);
   const idleColor = await trashColor();
   const initialEdits = (await sent()).filter(line => line.startsWith("virtual edit")).length;
@@ -251,9 +329,11 @@ viewerChecks: try {
   assert.equal((await sent()).length, before, "nothing crosses after a revoke");
   assert.equal(await page.evaluate(() => stats().permissions.input), false);
   await picker.click();
-  await page.getByText("Display changes are not allowed.").filter({ visible: true }).first().waitFor();
+  await page.getByRole("menu").waitFor();
   assert.equal(await page.getByText("Add virtual display", { exact:true }).getAttribute("aria-disabled"), "true");
+  assert.equal(await page.getByRole("menuitem", { name: "Add virtual display" }).getAttribute("title"), "Display changes are not allowed.");
   assert.equal(await page.getByRole("button", { name: "Delete Virtual display 1" }).isDisabled(), true);
+  assert.equal(await page.getByRole("button", { name: "Edit Virtual display 1" }).isDisabled(), true);
   await page.keyboard.press("Escape");
   await page.evaluate(all => ws.receive({ permissions: all }), all);
   await page.locator("canvas").press("c");
@@ -412,7 +492,7 @@ viewerChecks: try {
   // Personal controls: a video change waits for Apply now, which restarts the stream with it.
   {
     await page.getByRole("button", { name: "Stream settings" }).click();
-    await page.getByText("Up to date.").waitFor();
+    assert.equal(await page.getByRole("status").filter({ hasText: /\S/ }).count(), 0, "no note while the stream is up to date");
     assert.equal(await page.getByRole("switch", { name: "Adapt to the connection" }).count(), 0, "advanced options stay out of the popover");
     assert.equal(await page.getByRole("slider", { name: "Maximum bitrate" }).count(), 0);
     // Frame rate lists common rates and ends in Custom.
@@ -463,8 +543,9 @@ viewerChecks: try {
       assert.equal(await page.getByRole("option", { name: /^Portrait$/ }).getAttribute("aria-disabled"), "true");
       assert.equal(await page.getByRole("option", { name: /^Landscape$/ }).getAttribute("aria-disabled"), null);
       await page.keyboard.press("Escape");
-      await page.getByTestId("orientation-reason").waitFor();
-      assert.match(await page.getByTestId("orientation-reason").textContent(), /Only a virtual display can be turned/);
+      await orientation.hover();
+      await page.getByText("Only virtual displays can be turned.").waitFor();
+      assert.equal(await page.getByTestId("orientation-reason").count(), 0, "no note under the select");
       // A monitor already at 1080 x 1920 is portrait without being asked.
       await page.evaluate(() => setState(s => ({ devices: [{ ...s.devices[0], displays: s.devices[0].displays.map(d => d.id === "2" ? { ...d, width: 1080, height: 1920 } : d) }] })));
       await page.waitForFunction(() => document.querySelector('[role=combobox][aria-label="Orientation"]')?.textContent === "Portrait");
@@ -517,7 +598,7 @@ viewerChecks: try {
     assert.deepEqual(await page.evaluate(() => [settings().stream_custom_width, settings().stream_custom_height]), [1600, 900], "an unusable size is never saved");
     await typed.fill("1600 x 900");
     assert.equal(await sockets(), 8, "pending controls leave the active stream running");
-    await page.getByText("Changes apply when the stream restarts.").waitFor();
+    await page.getByText("Restart to apply.").waitFor();
     if (process.env.VIEWER_CAPTURE) await page.screenshot({path: resolve(process.env.VIEWER_CAPTURE,"viewer-controls.png")});
     await page.getByRole("button", { name: "Apply now" }).click();
     await page.waitForFunction(() => sockets.length === 9);
@@ -702,7 +783,7 @@ viewerChecks: try {
   await page.getByText(/isn't sharing right now/).waitFor();
   // The computer starts again.
   await page.evaluate(() => setState({ devices: [{ ...getDevice(), status: "online", health: { enabled: true } }] }));
-  await page.getByText(/This computer is ready/).waitFor();
+  await page.getByText(/isn't sharing right now/).waitFor({ state: "detached" });
   assert.equal(await sockets(), base + 1, "nothing reconnects by itself");
   await page.getByRole("button", { name: "Reconnect" }).click();
   await page.waitForFunction(n => sockets.length === n + 2, base);

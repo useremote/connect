@@ -1,5 +1,4 @@
 import { Keys } from "@remote/ui/keys";
-import { BuildChannelBadge } from "../components/build-channel-badge";
 import { PreferenceBackup } from "../components/preference-backup";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { Badge } from "@cloudflare/kumo/components/badge";
@@ -25,16 +24,16 @@ import {
 import type { Access, SessionSettings } from "../lib/types";
 import { defaultConnectAccess } from "../lib/access";
 import { MonitorPicker } from "../components/monitor-picker";
-import { applyViewerSettings, hasPendingStreamSettings, restartStream, type ViewerStats } from "../lib/stream";
+import { applyViewerSettings, hasPendingStreamSettings, restartStream, type ViewerPhase, type ViewerStats } from "../lib/stream";
 import { backend } from "../lib/backend";
 import { Redirect, navigate } from "../lib/router";
 import { actions, deviceById, differsFromDefaults, getState, setState, toasts, useStore } from "../lib/store";
 import { deviceIcon } from "../lib/icons";
-import { AdvancedSection, ConfirmDialog, Meta, SearchInput, StatusBadge, cx } from "../components/common";
+import { AdvancedSection, ConfirmDialog, Meta, SearchInput, cx } from "../components/common";
 import { ScopeSettings } from "../components/scope-settings";
 import { ShortcutReferenceDialog, ShortcutSettings } from "../components/shortcut-reference";
 import { TransferMenu, TransferOverlay } from "../components/transfer";
-import { dashboardPathStatus, StreamControls, StreamStatsPanel, StreamStatus } from "../components/stream-panels";
+import { StreamControls, StreamStatsPanel, StreamStatus } from "../components/stream-panels";
 import { sessionDialogFields } from "../lib/settings";
 import { combos } from "../lib/shortcuts";
 import { BRAND } from "../lib/brand";
@@ -152,6 +151,9 @@ function SessionSettingsDialog({ open, onOpenChange, deviceId, deviceName, stats
 }
 
 // ---------- page ----------
+
+const phaseVariant = (phase: ViewerPhase) => (phase === "Connected" ? "success" : phase === "Disconnected" ? "neutral" : "warning");
+const phaseLabel: Partial<Record<ViewerPhase, string>> = { Approval: "Waiting for approval", Adapting: "Restarting" };
 
 export function SessionPage({ id, requestedAccess = defaultConnectAccess }: { id: string; requestedAccess?: Access }) {
   useEffect(() => {
@@ -329,6 +331,7 @@ export function SessionPage({ id, requestedAccess = defaultConnectAccess }: { id
     navigate(`/devices/${device.id}`);
   };
   const statsOpen = settings.show_performance_stats;
+  const phase = stats?.phase ?? "Connecting";
 
   return (
     <div ref={rootRef} className="flex h-svh flex-col bg-kumo-canvas">
@@ -339,27 +342,22 @@ export function SessionPage({ id, requestedAccess = defaultConnectAccess }: { id
       )}
       {!toolbarHidden && (
         <header className="flex h-[52px] shrink-0 items-center gap-1.5 border-b border-kumo-line px-2 sm:gap-3 sm:px-4">
-          <div className="flex shrink-0 items-center gap-1.5 text-sm font-medium">
-            {BRAND}
-            <BuildChannelBadge />
-          </div>
-          <DevIcon size={16} className="text-kumo-subtle" aria-hidden />
+          <DevIcon size={16} className="shrink-0 text-kumo-subtle" aria-hidden />
           <Text as="h1" bold truncate DANGEROUS_className="min-w-0">
             {device.name}
           </Text>
-          <span className="hidden lg:contents">
-            {connected ? <StatusBadge status="connected" /> : <Badge variant="secondary">{stats?.phase ?? "Connecting"}</Badge>}
-            <Badge variant="secondary">{device.path}</Badge>
-          </span>
+          <Badge appearance="dot" variant={phaseVariant(phase)} className="shrink-0">{phaseLabel[phase] ?? phase}</Badge>
           {connected && (
-            <Meta className="hidden xl:flex">
-              {stats.latencyMs != null ? `${dashboardPathStatus(stats)} (${stats.latencyMs} ms RTT)` : dashboardPathStatus(stats)}
+            <Meta className="hidden md:flex">
               {stats.resolution}
               {stats.fps != null && `${stats.fps} fps`}
+              {stats.latencyMs != null && `${stats.latencyMs} ms`}
             </Meta>
           )}
           <span className="flex-1" />
-          <MonitorPicker id={id} selected={selected} offer={virtualDisplay} reason={!connected ? "Connect to change displays." :
+          {/* One group, so every button sits the same distance from the next and only the dividers add room. */}
+          <div className="flex items-center gap-1">
+          <MonitorPicker id={id} selected={selected} offer={virtualDisplay} onAdvanced={() => setSettingsOpen(true)} reason={!connected ? "Connect to change displays." :
             stats.permissions?.displays !== true ? "Display changes are not allowed." : ""} />
           <TransferMenu deviceId={device.id} permissions={stats?.permissions} connected={connected} />
           {/* Compact screens group secondary tools in one menu. */}
@@ -397,7 +395,7 @@ export function SessionPage({ id, requestedAccess = defaultConnectAccess }: { id
               </DropdownMenu.Item>
             </DropdownMenu.Content>
           </DropdownMenu>
-          <div className="hidden items-center gap-1 lg:flex">
+          <div className="hidden items-center gap-1 lg:contents">
             {canSendKeys && <SendKeysMenu deviceId={device.id} />}
             <ToolButton label={locked ? "Unlock mouse" : "Lock mouse"} icon={<MouseSimpleIcon />} pressed={locked} disabled={!locked && !!lockUnavailable} reason={lockUnavailable} onClick={toggleLock} />
             <ToolButton
@@ -418,6 +416,7 @@ export function SessionPage({ id, requestedAccess = defaultConnectAccess }: { id
             <ToolButton label="Session settings" icon={<GearSixIcon />} onClick={() => setSettingsOpen(true)} />
           </div>
           <StreamControls deviceId={device.id} stats={stats} onAdvanced={() => setSettingsOpen(true)} />
+          </div>
           <Button variant="destructive" icon={<PowerIcon />} onClick={() => setConfirmDisconnect(true)} className="hidden lg:inline-flex">
             Disconnect
           </Button>
@@ -427,7 +426,7 @@ export function SessionPage({ id, requestedAccess = defaultConnectAccess }: { id
 
       <div
         ref={screenRef}
-        className={cx("relative z-0 min-h-0 flex-1 overflow-hidden bg-[radial-gradient(ellipse_at_top_left,#1b1e4a_0%,#0b0b1f_45%,#000_100%)]", locked && "cursor-none")}
+        className={cx("relative z-0 min-h-0 flex-1 overflow-hidden bg-black", locked && "cursor-none")}
         onClick={() => {
           if (fullscreen && toolbarHidden === false) setToolbarHidden(true);
         }}

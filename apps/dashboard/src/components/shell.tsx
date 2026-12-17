@@ -46,9 +46,10 @@ function useCollapsed() {
 
 /**
  * Content that keeps its open width while the sidebar's own width animates, so a label is clipped as it closes and
- * revealed as it opens, never squeezed or re-wrapped. 28px is the sidebar's side padding.
+ * revealed as it opens, never squeezed or re-wrapped. 17px is the 8px of padding on both sides plus the 1px border,
+ * which leaves the same width as a menu button.
  */
-const FULL_WIDTH = "w-[calc(var(--sidebar-width)-28px)] shrink-0";
+const FULL_WIDTH = "w-[calc(var(--sidebar-width)-17px)] shrink-0";
 
 const nav = [
   { href: "/devices", label: "Devices", icon: DesktopIcon, match: ["/devices", "/connect", "/session"] },
@@ -78,9 +79,9 @@ function SearchTrigger({ collapsed }: { collapsed: boolean }) {
           aria-label="Search"
           aria-keyshortcuts="Control+K"
           onClick={open}
-          className="flex size-[34px] items-center justify-center rounded-lg bg-kumo-control text-kumo-subtle ring ring-kumo-line hover:bg-kumo-tint focus-visible:ring-2 focus-visible:ring-kumo-brand focus-visible:outline-none"
+          className="flex h-[34px] w-full items-center justify-center rounded-lg bg-kumo-control text-kumo-subtle ring ring-kumo-line hover:bg-kumo-tint focus-visible:ring-2 focus-visible:ring-kumo-brand focus-visible:outline-none"
         >
-          <MagnifyingGlassIcon size={14} />
+          <MagnifyingGlassIcon size={16} />
         </button>
       }
     />
@@ -90,9 +91,9 @@ function SearchTrigger({ collapsed }: { collapsed: boolean }) {
       type="button"
       data-kumo-component="SearchTrigger"
       onClick={open}
-      className={cx(FULL_WIDTH, "flex h-[34px] items-center gap-2 rounded-lg bg-kumo-control pr-1.5 pl-2.5 text-left text-base text-kumo-subtle ring ring-kumo-line hover:bg-kumo-tint focus-visible:ring-2 focus-visible:ring-kumo-brand focus-visible:outline-none")}
+      className={cx(FULL_WIDTH, "flex h-[34px] items-center gap-2.5 rounded-lg bg-kumo-control pr-1.5 pl-3 text-left text-base text-kumo-subtle ring ring-kumo-line hover:bg-kumo-tint focus-visible:ring-2 focus-visible:ring-kumo-brand focus-visible:outline-none")}
     >
-      <MagnifyingGlassIcon size={14} />
+      <MagnifyingGlassIcon size={16} />
       <span className="flex-1">Search</span>
       <Keys keys="Ctrl+K" />
     </button>
@@ -114,7 +115,7 @@ function AccountMenu({ collapsed }: { collapsed: boolean }) {
       {!collapsed && (
         <>
           <span className="flex-1 truncate">{me?.name ?? "Account"}</span>
-          <CaretUpIcon size={14}className="text-kumo-subtle" />
+          <CaretUpIcon size={14} className="text-kumo-subtle" />
         </>
       )}
     </button>
@@ -185,7 +186,7 @@ function AppSidebar() {
         />
       </Sidebar.Header>
       <Sidebar.Content>
-        <div className="pb-[9px]">
+        <div className="pb-3">
           <SearchTrigger collapsed={collapsed} />
         </div>
         <Sidebar.Group>
@@ -199,7 +200,7 @@ function AppSidebar() {
         </Sidebar.Group>
         {pinned.length > 0 && (
           <Sidebar.Group>
-            {collapsed ? <div className="mx-2 my-3 h-px bg-kumo-line" role="separator" /> : <div className="pt-4 pb-1 pl-3 text-xs font-medium text-kumo-subtle">Pinned</div>}
+            {collapsed ? <div className="mx-1 my-2 h-px bg-kumo-line" role="separator" /> : <div className="pt-5 pb-1.5 pl-3 text-xs font-medium text-kumo-subtle">Pinned</div>}
             <Sidebar.Menu>
               {pinned.map((d) => (
                 <Sidebar.MenuButton key={d.id} href={`/devices/${d.id}`} icon={deviceIcon(d.type)} tooltip={d.name} active={path === `/devices/${d.id}` || path === `/devices/${d.id}/settings`}>
@@ -211,8 +212,8 @@ function AppSidebar() {
         )}
       </Sidebar.Content>
       {/* Open: account, settings and updates in a row. Icons only: the same three, stacked. */}
-      <Sidebar.Footer className={cx("border-t border-kumo-line", collapsed && "h-auto items-start gap-1 px-[10px] py-2")}>
-        <div className={cx("flex items-center gap-1", collapsed ? "w-9 shrink-0 flex-col" : "w-[calc(var(--sidebar-width)-2rem)] shrink-0")}>
+      <Sidebar.Footer className="h-auto items-start border-t border-kumo-line">
+        <div className={cx("flex items-center gap-1", collapsed ? "w-9 shrink-0 flex-col" : FULL_WIDTH)}>
           <AccountMenu collapsed={collapsed} />
           <Tooltip
             content="Settings"
@@ -247,6 +248,9 @@ export function AppShell({ crumbs, children }: { crumbs: Crumb[]; children: Reac
   const name = useStore(s => s.server.instance_name);
   const endsAt = useStore(s => s.me?.expiresAt);
   const title = crumbs[crumbs.length - 1]?.label;
+  const { path } = useLocation();
+  // Settings pages read as one centred column. 864px is the 800px column plus the page padding.
+  const narrow = /^\/(settings|account)$|^\/devices\/[^/]+\/settings$/.test(path);
   // Read once per page, so a page that opens in the remembered state doesn't animate into it.
   const [startOpen] = useState(() => !storedCollapsed());
   useEffect(() => {
@@ -256,25 +260,32 @@ export function AppShell({ crumbs, children }: { crumbs: Crumb[]; children: Reac
     <Sidebar.Provider defaultOpen={startOpen} onOpenChange={(open) => keepCollapsed(!open)} mobileBreakpoint={768} className="h-svh">
       <AppSidebar />
       <div className="flex h-svh min-w-0 flex-1 flex-col bg-kumo-canvas">
-        <header className="flex h-[58px] shrink-0 items-center gap-2 border-b border-kumo-line px-4 md:px-8">
+        <header className="flex h-[58px] shrink-0 items-center gap-1 border-b border-kumo-line px-3">
           <SidebarToggle />
           <div className="flex min-w-0 items-center gap-2 md:hidden">
             <span className="truncate text-sm font-medium">{name || BRAND}</span>
             <BuildChannelBadge />
           </div>
           <Breadcrumbs>
-            {crumbs.map((c, i) => (
-              <span key={i} className="contents">
-                {i > 0 && <Breadcrumbs.Separator />}
-                {c.href && i < crumbs.length - 1 ? <Breadcrumbs.Link href={c.href}>{c.label}</Breadcrumbs.Link> : <Breadcrumbs.Current>{c.label}</Breadcrumbs.Current>}
-              </span>
-            ))}
+            {crumbs.map((c, i) => {
+              const last = i === crumbs.length - 1;
+              // A crumb that names no page links to the matching part of the address, so every segment is a real link.
+              const href = c.href ?? (last ? path : "/" + path.split("/").filter(Boolean).slice(0, i + 1).join("/"));
+              return (
+                <span key={i} className="contents">
+                  {i > 0 && <Breadcrumbs.Separator />}
+                  <span aria-current={last ? "page" : undefined} className={cx("flex min-w-0 items-center", last && "font-medium [&_a]:text-kumo-default")}>
+                    <Breadcrumbs.Link href={href}>{c.label}</Breadcrumbs.Link>
+                  </span>
+                </span>
+              );
+            })}
           </Breadcrumbs>
           {/* An account with an end date sees the countdown wherever it goes. The Owner never has one. */}
           {endsAt && <div className="ml-auto shrink-0"><AccessCountdown expiresAt={endsAt} /></div>}
         </header>
         <main className="min-h-0 flex-1 overflow-y-auto">
-          <div className="mx-auto grid w-full max-w-[1100px] grid-cols-[minmax(0,1fr)] gap-6 px-4 pt-6 pb-10 md:px-8">{children}</div>
+          <div className={cx("mx-auto grid w-full grid-cols-[minmax(0,1fr)] gap-6 px-4 pt-6 pb-10 md:px-8", narrow ? "max-w-[864px]" : "max-w-[1100px]")}>{children}</div>
         </main>
       </div>
     </Sidebar.Provider>

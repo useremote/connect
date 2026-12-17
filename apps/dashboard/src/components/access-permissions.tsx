@@ -70,7 +70,7 @@ export function UserPermissions({ user, open, onOpenChange }: { user: User; open
   }
 
   const view = access === "view";
-  const visible = (key: keyof Switches) => !(view && needsControl.includes(key));
+  const visible = (key: keyof Switches) => key !== "elevated" && !(view && needsControl.includes(key));
   const shown = (key: keyof Switches) => (visible(key) ? permissions[key] : false);
   const sameDevices = (a: string[], b: string[]) => a.length === b.length && a.every(x => b.includes(x));
   const accessChanged = access !== now.access;

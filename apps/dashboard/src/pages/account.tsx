@@ -262,7 +262,7 @@ function ProfileForm({ onDone }: { onDone: () => void }) {
 function ProfileSection({ onEdit, onUsername }: { onEdit: () => void; onUsername: () => void }) {
   const me = useStore((s) => s.me);
   return (
-    <section className="grid grid-cols-[minmax(0,1fr)] gap-2">
+    <section className="grid grid-cols-[minmax(0,1fr)] gap-3">
       <SectionHeading title="Profile" />
       <Card>
         <Method
@@ -389,7 +389,7 @@ export function AccountPage() {
       <PageHeader title="Account settings" />
       <div className="grid w-full max-w-[800px] grid-cols-[minmax(0,1fr)] gap-8">
       <ProfileSection onEdit={() => (primaryOwner || member) && show("profile")} onUsername={() => setUsernameOpen(true)} />
-      <section className="grid grid-cols-[minmax(0,1fr)] gap-2">
+      <section className="grid grid-cols-[minmax(0,1fr)] gap-3">
         <SectionHeading title="Sign-in methods" />
         <Card>
           <Method
@@ -429,7 +429,7 @@ export function AccountPage() {
         </Card>
       </section>
 
-      <section className="grid grid-cols-[minmax(0,1fr)] gap-2">
+      <section className="grid grid-cols-[minmax(0,1fr)] gap-3">
         <SectionHeading title="Delete account" />
         <Card>
           <Method

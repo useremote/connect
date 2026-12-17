@@ -2,7 +2,7 @@ import { useId, useState } from "react";
 import { Button } from "@cloudflare/kumo/components/button";
 import { ButtonGroup } from "@cloudflare/kumo/components/button-group";
 import { DropdownMenu } from "@cloudflare/kumo/components/dropdown";
-import { CaretDownIcon, PlugsConnectedIcon } from "@phosphor-icons/react";
+import { CaretDownIcon, PowerIcon } from "@phosphor-icons/react";
 import { accessAtMost, accessLabel, accessModes, connectAccessFor, defaultConnectionAccess, isAdmin } from "../lib/access";
 import type { Access, Device } from "../lib/types";
 import { connectModeUnavailable, connectUnavailable, startConnect } from "../pages/connect";
@@ -28,7 +28,7 @@ export function ConnectButton({ device, allowTakeover = false }: { device: Devic
     <ButtonGroup aria-label={`Connect to ${device.name}`}>
       <Button
         variant={variant}
-        icon={<PlugsConnectedIcon />}
+        icon={<PowerIcon />}
         disabled={!!unavailable}
         title={unavailable ?? `Connect in ${accessLabel[mainAccess]} mode`}
         aria-label={`Connect to ${device.name} in ${accessLabel[mainAccess]} mode`}
