@@ -54,6 +54,17 @@ jobs:
         working-directory: apps/desktop
       - run: cargo test --locked
         working-directory: apps/desktop
+      # Remote Server: the CLI starts and stops a real server and checks Windows file permissions.
+      - run: node --test apps/server/cli/*.test.ts
+      # The Remote Server app embeds apps/server/ui/dist.
+      - run: npm run build -w apps/server/ui
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: apps/server/desktop
+      - run: cargo check --locked
+        working-directory: apps/server/desktop
+      - run: cargo test --locked
+        working-directory: apps/server/desktop
 
   engine-pin:
     name: Engine submodule
