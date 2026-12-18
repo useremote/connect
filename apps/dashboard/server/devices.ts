@@ -19,7 +19,7 @@ import { backgroundTune, focusStage, focusTimings, fullTune, HELD_REASON, Holds,
 import { enrollId, enrollProof, pairLink, PIN_PATTERN, pinFingerprint, sameMac, serverPin } from "./pairing-pin.ts";
 import { accessUntil, capabilities, grantFor, grantPermissions, isAccess, lower, maxAccess, mayTerminal, overrideRows, permissionsFor, permitsLine, policy, prunePermissions, rank, type Capabilities } from "./permissions.ts";
 
-import { consentMs, endSupport, mayHelp, redeemSupport, supportAccess, supportAudit, supportDevice, supportDevices, supportPreview, supportRoutes, sweepSupport, visibleSupport, type SupportDevice } from "./support.ts";
+import { consentMs, endSupport, hasSupport, mayHelp, redeemSupport, supportAccess, supportAudit, supportDevice, supportDevices, supportPreview, supportRoutes, sweepSupport, visibleSupport, type SupportDevice } from "./support.ts";
 
 // Close codes a viewer acts on. Only "host offline" and "access changed" are worth reconnecting after.
 export const Close = {
@@ -416,12 +416,12 @@ function stop(host: Host, code: number = Close.ended, reason = code === Close.ho
   if (!viewer.support) {
     finishStream(viewer.id, reason);
     activity(viewer.owner, viewer.user, "Session", reason, viewer.device, viewer.deviceId, viewer.ip);
-  } else if (code !== Close.denied) code = Close.ended;
+  } else if (viewer.pending && (code === Close.denied || reason === "Approval timed out")) {
+    supportAudit(viewer.support, "denied", viewer.ip);
+  }
   viewer.socket.close(code, reason === "Settings are open on this computer" ? reason : code === Close.hostOffline ? "Host offline" : code === Close.accessChanged ? "Access changed" : code === Close.away ? "Paused while away" : "Session ended");
-  if (viewer.support) {
-    if (viewer.pending) supportAudit(viewer.support, "denied", viewer.ip);
-    endSupport(viewer.support, now >= viewer.support.expiresAt ? "expired" : "ended");
-  } else if (!viewer.pending && host.socket.readyState === WebSocket.OPEN) host.socket.send(JSON.stringify({ op: "stop", id: viewer.id }));
+  if ((viewer.support || !viewer.pending) && host.socket.readyState === WebSocket.OPEN)
+    host.socket.send(JSON.stringify({ op: "stop", id: viewer.id }));
 }
 
 /** What the host should run at: the quality the viewer asked for, lowered while its tab is away. */
@@ -487,7 +487,7 @@ function check(d: AuthData, host: Host, v: Viewer, idle: number) {
   // Policy changes still revoke the old mode immediately.
   if (rank(v.access) > rank(localMode(max, host.health?.localAllow))) return stop(host, Close.accessChanged, "Access level lowered");
   if (v.pending) {
-    if (now >= v.pending.expires) return stop(host, Close.ended, "Approval timed out");
+    if (now >= v.pending.expires) return stop(host, v.support ? Close.denied : Close.ended, "Approval timed out");
     // Do not start with a permission snapshot that changed while the owner was deciding.
     if (!sameCaps(v.caps, sessionCaps(d, v.token, v.deviceId, v.access))) return stop(host, Close.ended, "Permissions changed while waiting");
     return;
@@ -539,6 +539,7 @@ export function revalidate() {
   for (const h of holds.expired(Date.now())) activity(h.owner, h.user, "Session", "Released the device after being away", h.device, h.deviceId, h.ip);
   const kept = new Set(holds.sessionIds());
   for (const id of heldViewers.keys()) if (!kept.has(id)) heldViewers.delete(id);
+  if (!hosts.size && !hasSupport()) return;
   try {
     const d = load();
     sweepSupport(d);

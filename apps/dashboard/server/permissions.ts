@@ -237,6 +237,7 @@ function applyRole(d: AuthData, id: string, role: MemberRole) {
   const account = (d.members ??= []).find(m => m.id === id);
   if (!account) throw new HttpError(409, "This person needs to sign in before their role can be changed.");
   if (role === "Admin") account.role = "Admin"; else delete account.role;
+  delete account.helpOthers;
   for (const g of d.grants) {
     if (g.userId !== id) continue;
     if (role === "Admin") {

@@ -1048,6 +1048,7 @@ async fn session_link(origin: &str, credential: &DeviceCredential, state: &Share
     let mut process: Option<Engine> = None;
     let mut consent_task = None::<tokio::sync::oneshot::Receiver<(String, Option<Permissions>)>>;
     let mut support_prompt_until = None;
+    let mut support_request = None::<String>;
     let mut consent = None::<(String, Permissions)>;
     let mut options = String::new();
     let mut recovering = None::<Instant>;
@@ -1080,7 +1081,13 @@ async fn session_link(origin: &str, credential: &DeviceCredential, state: &Share
                 Message::text(json!({ "op": "support-consent", "id": id, "allow": granted.is_some(),
                     "clipboard": granted.is_some_and(|p| p.clipboard), "elevated": granted.is_some_and(|p| p.elevated) }).to_string())
             }
-            _ = async { tokio::time::sleep_until(support_prompt_until.unwrap()).await }, if support_prompt_until.is_some() => return Ended::Held,
+            _ = async { tokio::time::sleep_until(support_prompt_until.unwrap()).await }, if support_prompt_until.is_some() => {
+                support_prompt_until = None;
+                consent_task = None;
+                let id = support_request.as_deref().unwrap();
+                crate::support::stream_stopped(id);
+                Message::text(json!({ "op": "support-consent", "id": id, "allow": false }).to_string())
+            }
             _ = tokio::time::sleep_until(deadline) => return Ended::Dropped("Dashboard timed out. Reconnecting..."),
             // The guard from wait_for is released inside the block, so releasing a hold never waits on this task.
             true = async { hold.wait_for(|h| *h).await.is_ok() } => {
@@ -1200,7 +1207,8 @@ async fn session_link(origin: &str, credential: &DeviceCredential, state: &Share
                             continue;
                         }
                         match data["op"].as_str() {
-                            Some("support-request") if support && validated && process.is_none() && consent_task.is_none() && consent.is_none() => {
+                            Some("support-request") if support && validated && process.is_none() && support_request.is_none() => {
+                                support_request = Some(id.to_owned());
                                 let local = state.lock().unwrap().policy.allow;
                                 consent_task = Some(crate::support::request(id, data["access"].as_str(), local));
                                 support_prompt_until = Some(tokio::time::Instant::now() + crate::support::WAIT);
@@ -1275,7 +1283,13 @@ async fn session_link(origin: &str, credential: &DeviceCredential, state: &Share
                                 }
                             }
                             Some("stop") => {
-                                if support { return Ended::Held; }
+                                if support && support_request.as_deref() == Some(id) {
+                                    support_request = None;
+                                    support_prompt_until = None;
+                                    consent_task = None;
+                                    consent = None;
+                                    crate::support::stream_stopped(id);
+                                }
                                 if process.as_ref().is_some_and(|p| p.id == id) {
                                     process = None;
                                     set(state, LinkState::clear_stream);

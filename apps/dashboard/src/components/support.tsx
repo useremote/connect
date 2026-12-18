@@ -5,6 +5,7 @@ import { Input } from "@cloudflare/kumo/components/input";
 import { Link } from "@cloudflare/kumo/components/link";
 import { LayerCard } from "@cloudflare/kumo/components/layer-card";
 import { Select } from "@cloudflare/kumo/components/select";
+import { isOwner } from "../lib/access";
 import { call, dashboard } from "../lib/remote-backend";
 import { useStore } from "../lib/store";
 import type { Device } from "../lib/types";
@@ -112,12 +113,36 @@ export function HelpSomeone() {
 }
 
 export function SupportRows({ devices }: { devices: Device[] }) {
+  const owner = useStore(s => isOwner(s.me));
   const [error, setError] = useState("");
-  if (!devices.length) return null;
+  const [invitations, setInvitations] = useState<{ id: string; helper: string; access: keyof typeof modes; expiresAt: number }[]>([]);
+  const [refresh, setRefresh] = useState(0);
+  useEffect(() => {
+    if (!owner) {
+      setInvitations([]);
+      return;
+    }
+    let live = true, pending = false;
+    const poll = async () => {
+      if (pending) return;
+      pending = true;
+      try {
+        const rows = await call<typeof invitations>("GET", "/api/support");
+        if (live) setInvitations(rows);
+      } catch { /* Retry on the next poll. */ }
+      finally { pending = false; }
+    };
+    void poll();
+    const timer = setInterval(() => void poll(), 5000);
+    return () => { live = false; clearInterval(timer); };
+  }, [owner, refresh]);
+  if (!devices.length && (!owner || !invitations.length)) return null;
   async function end(id: string) {
     try {
       setError("");
       await call("DELETE", "/api/support/" + id);
+      setInvitations(rows => rows.filter(row => row.id !== id));
+      setRefresh(value => value + 1);
       await dashboard();
     } catch (e) { setError(String(e instanceof Error ? e.message : e)); }
   }
@@ -125,6 +150,16 @@ export function SupportRows({ devices }: { devices: Device[] }) {
     <h2 id="temporary-support" className="text-lg font-semibold">Temporary support</h2>
     {error && <p role="alert" className="text-sm text-kumo-danger">{error}</p>}
     <LayerCard className="divide-y divide-kumo-line p-0">
+      {owner && invitations.map(invite => <div key={invite.id} className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+        <div className="grid gap-1">
+          <span className="text-sm font-medium">{invite.helper}</span>
+          <span className="text-sm text-kumo-subtle">Invitation pending. {modes[invite.access]}</span>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <AccessCountdown expiresAt={new Date(invite.expiresAt).toISOString()} who="Invitation" />
+          <Button onClick={() => void end(invite.id)}>Cancel invitation</Button>
+        </div>
+      </div>)}
       {devices.map(d => d.support && <div key={d.id} className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
         <div className="grid gap-1">
           <span className="text-sm font-medium">{d.support.helper}</span>

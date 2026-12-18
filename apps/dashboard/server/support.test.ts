@@ -180,7 +180,7 @@ test("only helper and owner see the device, only helper connects, and consent ga
   assert.ok(adminSnapshot.events.every((row: { deviceId: string }) => row.deviceId !== deviceId));
 });
 
-test("a denial consumes the session and expiry refuses further connections", async () => {
+test("denying or dropping a stream requires fresh consent, and expiry refuses further connections", async () => {
   const invitation = await issue();
   const { enrolled } = await redeem(invitation.typed);
   const { deviceId } = enrolled!;
@@ -191,9 +191,39 @@ test("a denial consumes the session and expiry refuses further connections", asy
   browser.send("{}");
   await pending;
   const ask = await approval;
-  const browserClosed = wait(browser, "close");
+  const browserClosed = wait(browser, "close"), denied = receive(host);
   host.send(JSON.stringify({ op: "support-consent", id: ask.id, allow: false }));
   assert.equal((await browserClosed)[0], 4003);
+  assert.deepEqual(await denied, { op: "stop", id: ask.id });
+  assert.ok(supportDevice(deviceId));
+
+  let oldRequest = ask.id;
+  for (const end of ["cancel pending", "network loss", "viewer disconnect"]) {
+    const next = connect("/api/stream/" + deviceId, { origin, cookie: owner });
+    await wait(next, "open");
+    const prompt = receive(host), waiting = receive(next);
+    next.send("{}");
+    assert.equal((await waiting).pending, "approval");
+    const attempt = await prompt;
+    assert.notEqual(attempt.id, oldRequest);
+    if (end !== "cancel pending") {
+      const start = receive(host), intro = receive(next);
+      host.send(JSON.stringify({ op: "support-consent", id: oldRequest, allow: true }));
+      host.send(JSON.stringify({ op: "support-consent", id: attempt.id, allow: true }));
+      assert.equal((await start).id, attempt.id);
+      assert.equal((await intro).sessionId, attempt.id);
+    }
+    const stopped = receive(host);
+    if (end === "viewer disconnect") {
+      assert.equal((await request("/api/sessions/" + attempt.id, owner, "DELETE")).status, 204);
+    } else next.terminate();
+    assert.deepEqual(await stopped, { op: "stop", id: attempt.id });
+    assert.ok(supportDevice(deviceId), end);
+    oldRequest = attempt.id;
+  }
+  const hostEnded = wait(host, "close");
+  host.send("support-end");
+  await hostEnded;
   await refused("/api/stream/" + deviceId, { origin, cookie: owner });
   assert.ok(records("journal").events.some(row => row.deviceId === deviceId && row.text === "Support denied"));
 
@@ -238,4 +268,31 @@ test("the help permission can be granted and revoked while a session is active",
   assert.equal((await ended)[0], 4001);
   await stopped;
   await refused("/api/stream/" + deviceId, { origin, cookie: viewer });
+});
+
+
+test("the Owner can see and cancel another helper's pending invitation", async () => {
+  const invite = await issue(helper);
+  const response = await request("/api/support", owner);
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), [{ id: invite.id, helper: "helper", access: "user", expiresAt: invite.expiresAt }]);
+  assert.equal((await request("/api/support", admin)).status, 403);
+  const path = "/api/support/" + invite.id;
+  assert.deepEqual(await (await request(path, owner)).json(), { status: "waiting" });
+  assert.deepEqual(await (await request(path, admin)).json(), { status: "ended" });
+  assert.equal((await request(path, admin, "DELETE")).status, 404);
+  assert.equal((await request(path, owner, "DELETE")).status, 204);
+  assert.equal((await redeem(invite.typed)).status, 4003);
+  assert.equal(supportPreview(invite.token), undefined);
+  assert.ok(records("journal").events.some(event => event.user === "Owner" && event.text === "Support invitation cancelled"));
+});
+
+test("promoting and demoting a helper clears their User permission", async () => {
+  const path = "/api/users/helper/permissions";
+  for (const role of ["Admin", "User"]) {
+    assert.equal((await request(path, owner, "PUT", { role })).status, 204);
+  }
+  assert.equal(load().members?.find(member => member.id === "helper")?.helpOthers, undefined);
+  const signedIn = cookie(memberSession("helper"));
+  assert.equal((await request("/api/support", signedIn, "POST", { access: "view" })).status, 403);
 });

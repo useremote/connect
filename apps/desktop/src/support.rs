@@ -43,6 +43,14 @@ struct Current {
     stop: watch::Sender<bool>,
     approval: Option<Approval>,
     deadline: Option<Instant>,
+    restore_running: bool,
+}
+
+impl Current {
+    fn stop_hosting(&mut self) {
+        self.restore_running = false;
+        self.stop.send_replace(true);
+    }
 }
 
 static CURRENT: Mutex<Option<Current>> = Mutex::new(None);
@@ -65,6 +73,23 @@ pub fn support_status() -> Status {
 pub fn support_end() {
     if let Some(current) = CURRENT.lock().unwrap().as_ref() {
         current.stop.send_replace(true);
+    }
+}
+
+pub fn stop_hosting() {
+    if let Some(current) = CURRENT.lock().unwrap().as_mut() {
+        current.stop_hosting();
+    }
+}
+
+pub fn stream_stopped(id: &str) {
+    if let Some(current) = CURRENT.lock().unwrap().as_mut() {
+        if current.status.prompt.as_ref().is_some_and(|prompt| prompt.id == id) {
+            current.status.prompt = None;
+            current.approval = None;
+        }
+        current.status.active = false;
+        current.status.waiting = true;
     }
 }
 
@@ -141,7 +166,7 @@ pub async fn support_begin(app: AppHandle, host: State<'_, Host>, confirmation: 
     {
         let mut slot = CURRENT.lock().unwrap();
         if slot.is_some() { return Err("End the current support session first.".into()); }
-        *slot = Some(Current { status: Status { waiting: true, ..Status::default() }, stop, approval: None, deadline: None });
+        *slot = Some(Current { status: Status { waiting: true, ..Status::default() }, stop, approval: None, deadline: None, restore_running: true });
     }
     let restore = saved.as_ref().is_some_and(|b| !b.held());
     let running = saved.as_ref().is_some_and(|b| b.state().running);
@@ -162,14 +187,16 @@ pub async fn support_begin(app: AppHandle, host: State<'_, Host>, confirmation: 
         } => result,
     };
     // Dropping the link above stops the engine and closes the socket before the saved pairing resumes.
+    let host = app.state::<Host>();
+    let bridge = host.current();
+    let mut slot = CURRENT.lock().unwrap();
     if let Some(b) = &saved {
-        let current = app.state::<Host>();
-        if restore && current.current().is_some_and(|active| std::sync::Arc::ptr_eq(&active, b))
-            && !current.paused.load(std::sync::atomic::Ordering::SeqCst) && !settings::locked() {
-            b.resume_after_support(running);
+        if restore && bridge.is_some_and(|active| std::sync::Arc::ptr_eq(&active, b))
+            && !host.paused.load(std::sync::atomic::Ordering::SeqCst) && !settings::locked() {
+            b.resume_after_support(running && slot.as_ref().is_some_and(|current| current.restore_running));
         }
     }
-    *CURRENT.lock().unwrap() = None;
+    *slot = None;
     result
 }
 
@@ -217,6 +244,16 @@ fn remaining_ms(data: &Value) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stopping_hosting_cancels_support_and_prevents_a_running_bridge_from_restarting() {
+        let (stop, stopped) = watch::channel(false);
+        let mut current = Current { status: Status::default(), stop, approval: None, deadline: None, restore_running: true };
+        assert!(current.restore_running);
+        current.stop_hosting();
+        assert!(*stopped.borrow());
+        assert!(!current.restore_running);
+    }
 
     #[test]
     fn deadlines_use_the_servers_remaining_time_and_have_a_ceiling() {

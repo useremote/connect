@@ -483,7 +483,7 @@ async fn start(host: State<'_, Host>) -> Result<Status, String> {
 
 #[tauri::command]
 fn stop(host: State<Host>) -> Result<Status, String> {
-    support::support_end();
+    support::stop_hosting();
     if let Some(bridge) = host.bridge.lock().unwrap().as_ref() {
         bridge.enable(false)?;
     }
@@ -545,7 +545,7 @@ fn unlock(host: State<Host>) -> Result<Status, String> {
 /// Saves all of this computer's choices at once. New limits apply to the next stream and health report.
 #[tauri::command]
 fn save_settings(app: AppHandle, host: State<Host>, settings: Settings) -> Result<Status, String> {
-    support::support_end();
+    support::stop_hosting();
     host.require_stopped()?;
     let old = shortcut(host.settings.lock().unwrap().lock_shortcut.as_deref()).unwrap_or(None);
     let next = shortcut(settings.lock_shortcut.as_deref())?;

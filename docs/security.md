@@ -153,13 +153,13 @@ This applies only to a stock Moonlight Web server. Remote's own `remote-engine.e
 
 ## Temporary remote support
 
-The Owner and Admins can create support invitations. A User needs **Help others**, which an administrator can grant in their permissions. The Owner and the helper can see and end the temporary device. Only the helper can connect.
+The Owner and Admins can create support invitations. A User needs **Help others**, which an administrator can grant in their permissions. The Owner and the helper can see and end the temporary device. The Owner can also see and cancel any pending support invitation. Only the helper can connect.
 
 The link and typed code redeem the same invitation once within 10 minutes. The dashboard keeps their digests in memory and keeps the typed code in memory while pinned pairing needs it. The link carries a separate random token and, in LAN mode, the dashboard certificate pin. A typed code on an untrusted LAN certificate uses the [pinned pairing exchange](#pinned-pairing). Enter the whole code, including the dashboard address, and share invitations privately.
 
 The recipient confirms the dashboard and accepts the invitation in Remote Host. Every connection also needs local approval. An unanswered request expires after one minute. Control can use clipboard text only when the person allows it and the host's clipboard settings permit it. Elevated input also needs explicit approval, the Administrative host level, and the local input settings. Support has no file transfers, terminal, wake, power, audio, or display changes.
 
-The temporary device and its credential stay in memory and are removed when either side ends the session, the connection closes, or access expires. An app or dashboard restart drops support access. Remote Host pauses its saved dashboard connection during support and resumes it afterward. Its pairing and certificate pin stay saved. The dashboard records creation, redemption, approval or refusal, connection, and ending or expiry in its security journal.
+Closing or losing the viewer ends that stream. The helper can connect again before expiry, with fresh approval each time. The temporary device and its credential stay in memory and are removed when either side ends support, Remote Host loses its dashboard connection, or access expires. An app or dashboard restart drops support access. Remote Host pauses its saved dashboard connection during support and resumes it afterward. Its pairing and certificate pin stay saved. The dashboard records creation, redemption, approval or refusal, connection, and ending or expiry in its security journal.
 
 ## Known limitations
 

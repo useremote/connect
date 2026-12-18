@@ -22,9 +22,11 @@ export function GetHelp({ link, clearLink, locked }: { link: SupportLink | null;
   const [busy, setBusy] = useState(false);
   const [checking, setChecking] = useState(false);
   const [error, setError] = useState("");
-  const [clipboard, setClipboard] = useState(false);
-  const [elevated, setElevated] = useState(false);
+  const [clipboardFor, setClipboardFor] = useState<string>();
+  const [elevatedFor, setElevatedFor] = useState<string>();
   const prompt = status?.prompt;
+  const clipboard = !!prompt && clipboardFor === prompt.id;
+  const elevated = !!prompt && elevatedFor === prompt.id;
   const offer = status?.offer;
   const initial = prompt?.id === "invitation";
 
@@ -44,10 +46,6 @@ export function GetHelp({ link, clearLink, locked }: { link: SupportLink | null;
     setOpen(true);
     clearLink();
   }, [link]);
-  useEffect(() => {
-    setClipboard(false);
-    setElevated(false);
-  }, [prompt?.id]);
 
   const end = () => void invoke("support_end");
   async function check() {
@@ -109,8 +107,8 @@ export function GetHelp({ link, clearLink, locked }: { link: SupportLink | null;
           {" "}Access ends at {expires}.
         </Dialog.Description>
         {!initial && prompt?.access === "user" && <div className="grid gap-2">
-          <Checkbox label="Allow clipboard text" checked={clipboard} onCheckedChange={value => setClipboard(value === true)} />
-          {prompt.elevated && <Checkbox label="Allow input in administrator windows" checked={elevated} onCheckedChange={value => setElevated(value === true)} />}
+          <Checkbox label="Allow clipboard text" checked={clipboard} onCheckedChange={value => setClipboardFor(value === true ? prompt.id : undefined)} />
+          {prompt.elevated && <Checkbox label="Allow input in administrator windows" checked={elevated} onCheckedChange={value => setElevatedFor(value === true ? prompt.id : undefined)} />}
         </div>}
         {error && <p role="alert" className="text-sm text-kumo-danger">{error}</p>}
         <div className="flex justify-end gap-2">

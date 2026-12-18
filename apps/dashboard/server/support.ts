@@ -24,8 +24,13 @@ type Invitation = {
 const invitations = new Map<string, Invitation>();
 const devices = new Map<string, SupportDevice>();
 const failures = new Map<string, number[]>();
+let nextFailureSweep = 0;
 const inviteMs = 600_000;
 export const consentMs = 60_000;
+
+export function hasSupport() {
+  return invitations.size > 0 || devices.size > 0;
+}
 
 export function mayHelp(d: AuthData, id: string) {
   const role = roleOf(d, id);
@@ -62,12 +67,13 @@ export function supportAudit(row: SupportDevice, event: string, ip = "") {
   activity(row.journal, row.helperName, "Security", "Support " + event, row.name, row.id, ip, row.helper);
 }
 
-export function endSupport(row: SupportDevice, event = "ended") {
+export function endSupport(row: SupportDevice, event = "ended", by?: { name: string; ip: string }) {
   if (!devices.delete(row.id)) return;
   // Removing the credential first makes any pending stream or new upgrade fail authorization.
   row.onEnd?.();
   row.socket?.close(4401, "Support ended");
-  supportAudit(row, event);
+  if (by) activity(row.journal, by.name, "Security", "Support " + event, row.name, row.id, by.ip, row.helper);
+  else supportAudit(row, event);
 }
 
 export function sweepSupport(d: AuthData, now = Date.now()) {
@@ -84,7 +90,6 @@ export function sweepSupport(d: AuthData, now = Date.now()) {
       endSupport(row);
     } else if (!helperAvailable(d, row)) endSupport(row);
   }
-  for (const [key, times] of failures) if (times.at(-1)! <= now - inviteMs) failures.delete(key);
 }
 
 function activeInvitations(d: AuthData) {
@@ -131,6 +136,14 @@ export function supportRoutes({ newCode, setupCode }: CodeTools): Routes {
       activity(d.owner.id, actor.name, "Security", "Support created", "", "", clientAddress(req), actor.id);
       send(res, 201, { id, code: setupCode(config.origin, code), link: config.origin + "/help/" + token, expiresAt });
     },
+    "GET /api/support": async (req, res) => {
+      const d = load(), actor = identity(cookies(req)[config.sessionCookie], d);
+      if (!d.owner || !actor || actor.id !== ownerUserId(d)) throw new HttpError(403, "Only the Owner can list support invitations.");
+      send(res, 200, activeInvitations(d).map(invite => ({
+        id: invite.id, helper: invite.helper === actor.id ? actor.name : memberAccount(d, invite.helper)?.name,
+        access: invite.mode, expiresAt: invite.expiresAt,
+      })));
+    },
     "GET /api/support/:id": async (req, res, params) => {
       const d = load(), actor = identity(cookies(req)[config.sessionCookie], d);
       const invite = invitations.get(params.id!);
@@ -138,7 +151,7 @@ export function supportRoutes({ newCode, setupCode }: CodeTools): Routes {
       if (actor && row && supportDevice(row.id) && visibleSupport(d, actor.id, row)) {
         return send(res, 200, { status: row.socket ? "ready" : "waiting", deviceId: row.socket ? row.id : undefined });
       }
-      if (actor && invite?.helper === actor.id && helperAvailable(d, invite) && invite.expiresAt > Date.now())
+      if (actor && invite && (invite.helper === actor.id || actor.id === ownerUserId(d)) && helperAvailable(d, invite) && invite.expiresAt > Date.now())
         return send(res, 200, { status: "waiting" });
       send(res, 200, { status: "ended" });
     },
@@ -146,10 +159,11 @@ export function supportRoutes({ newCode, setupCode }: CodeTools): Routes {
       const d = load(), actor = identity(cookies(req)[config.sessionCookie], d);
       const invite = invitations.get(params.id!);
       const row = devices.get(params.id!) ?? [...devices.values()].find(row => row.invitationId === params.id);
-      if (actor && invite?.helper === actor.id) {
+      if (actor && invite && d.owner?.id === invite.journal && (invite.helper === actor.id || actor.id === ownerUserId(d))) {
         invitations.delete(invite.id);
-        if (d.owner) activity(d.owner.id, actor.name, "Security", "Support ended", "", "", clientAddress(req), actor.id);
-      } else if (actor && row && visibleSupport(d, actor.id, row)) endSupport(row);
+        const helper = invite.helper === ownerUserId(d) ? d.owner?.name : memberAccount(d, invite.helper)?.name;
+        activity(invite.journal, actor.name, "Security", "Support invitation cancelled", helper ?? "", invite.id, clientAddress(req), invite.helper);
+      } else if (actor && row && visibleSupport(d, actor.id, row)) endSupport(row, "ended", { name: actor.name, ip: clientAddress(req) });
       else throw new HttpError(404, "Support session ended.");
       send(res, 204);
     },
@@ -159,6 +173,11 @@ export function supportRoutes({ newCode, setupCode }: CodeTools): Routes {
 export function redeemSupport(socket: WebSocket, ip: string, raw: unknown, pinned: boolean, normalizeCode: CodeTools["normalizeCode"]) {
   const keys = [["address:" + failureClient(ip), 10], ["network:" + failureNetwork(ip), 30]] as const;
   const blocked = () => keys.some(([key, limit]) => (failures.get(key) ?? []).filter(at => at > Date.now() - inviteMs).length >= limit);
+  const now = Date.now();
+  if (now >= nextFailureSweep) {
+    for (const [key, times] of failures) if (times.at(-1)! <= now - inviteMs) failures.delete(key);
+    nextFailureSweep = now + 60_000;
+  }
   const fail = () => {
     for (const [key] of keys) failures.set(key, [...(failures.get(key) ?? []).filter(at => at > Date.now() - inviteMs), Date.now()]);
     socket.close(4003, "Invalid or expired support code");
