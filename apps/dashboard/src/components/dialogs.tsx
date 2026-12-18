@@ -2,33 +2,28 @@ import { Switch } from "@cloudflare/kumo/components/switch";
 import { Banner } from "@cloudflare/kumo/components/banner";
 import { useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
 import { Button } from "@cloudflare/kumo/components/button";
-import { Checkbox } from "@cloudflare/kumo/components/checkbox";
 import { Dialog } from "@cloudflare/kumo/components/dialog";
 import { DropdownMenu } from "@cloudflare/kumo/components/dropdown";
 import { Input } from "@cloudflare/kumo/components/input";
-import { InputGroup } from "@cloudflare/kumo/components/input-group";
-import { Select } from "@cloudflare/kumo/components/select";
 import { Tooltip } from "@cloudflare/kumo/components/tooltip";
 import {
-  CaretDownIcon,
-  CheckIcon,
   DotsThreeIcon,
   FolderIcon,
-  LinkIcon,
   ArrowSquareOutIcon,
   TerminalWindowIcon,
   TrashIcon,
 } from "@phosphor-icons/react";
-import { isAdmin, isOwner as isOwnerRole, userAccessLabel } from "../lib/access";
+import { isAdmin } from "../lib/access";
 import type { Device, DeviceType } from "../lib/types";
 import { navigate } from "../lib/router";
-import { actions, toasts, closeDialog, deviceById, openDialog, useStore } from "../lib/store";
+import { actions, closeDialog, deviceById, openDialog, useStore } from "../lib/store";
 import { deviceIcons } from "../lib/icons";
-import { ConfirmDialog, CopyButton, CopyableValue, cx, req } from "./common";
+import { ConfirmDialog, CopyButton, cx, req } from "./common";
 import { DevicePowerDialog, DevicePowerItems } from "./device-power";
 import { DeviceWakeDialog } from "./device-wake";
 import { StepUpDialog } from "./confirm-identity";
 import { backend, type PairingPreview, type PairingSetup } from "../lib/backend";
+import { InviteDialog } from "./invite-dialog";
 
 // ---------- features Remote doesn't have yet ----------
 
@@ -353,198 +348,6 @@ function AddDeviceDialog() {
             {preview ? "Pair device" : "Continue"}
           </Button>
         </Actions>
-      </Dialog>
-    </Dialog.Root>
-  );
-}
-
-const MAX_HOURS = 8760;
-
-/** What a new User can be given besides viewing or controlling. All off until chosen. */
-const inviteSwitches = [
-  { key: "clipboard", label: "Clipboard sync" },
-  { key: "files", label: "File transfers" },
-  { key: "terminal", label: "Terminal", needsControl: true },
-] as const;
-type InviteSwitch = (typeof inviteSwitches)[number]["key"];
-const noSwitches: Record<InviteSwitch, boolean> = { clipboard: false, files: false, terminal: false };
-
-/** A dropdown of checkboxes. Nothing checked means every device. */
-function DevicePicker({ devices, value, onChange }: { devices: Device[]; value: string[]; onChange: (ids: string[]) => void }) {
-  const chosen = devices.filter((x) => value.includes(x.id));
-  const summary = chosen.length !== value.length ? "Device unavailable" : chosen.length === 0 ? "All devices" : chosen.length === 1 ? chosen[0]!.name : `${chosen.length} devices`;
-  return (
-    <div className="grid gap-1.5">
-      <span id="invite-devices-label" className="text-base font-medium text-kumo-default">Devices</span>
-      <DropdownMenu>
-        <DropdownMenu.Trigger
-          render={
-            <button
-              type="button"
-              aria-labelledby="invite-devices-label invite-devices-value"
-              disabled={devices.length === 0}
-              className="flex h-9 w-full items-center justify-between gap-2 rounded-lg bg-kumo-control px-3 text-left text-base text-kumo-default ring ring-kumo-line focus-visible:ring-2 focus-visible:ring-kumo-brand focus-visible:outline-none disabled:opacity-50"
-            >
-              <span id="invite-devices-value" className="truncate">{devices.length === 0 ? "No devices" : summary}</span>
-              <CaretDownIcon size={14} className="text-kumo-subtle" />
-            </button>
-          }
-        />
-        <DropdownMenu.Content align="start" className="max-h-72 min-w-(--anchor-width) overflow-y-auto">
-          {devices.map((x) => (
-            <DropdownMenu.CheckboxItem
-              key={x.id}
-              closeOnClick={false}
-              checked={value.includes(x.id)}
-              onCheckedChange={(on) => onChange(on ? [...value, x.id] : value.filter((id) => id !== x.id))}
-            >
-              {x.name}
-            </DropdownMenu.CheckboxItem>
-          ))}
-        </DropdownMenu.Content>
-      </DropdownMenu>
-    </div>
-  );
-}
-
-
-function InviteDialog() {
-  const d = useDialog("invite");
-  const admin = useStore((s) => isAdmin(s.me));
-  const owner = useStore((s) => isOwnerRole(s.me));
-  const devices = useStore((s) => s.devices);
-  const [role, setRole] = useState<"User" | "Admin">("User");
-  const [switches, setSwitches] = useState(noSwitches);
-  const [deviceIds, setDeviceIds] = useState<string[]>([]);
-  const [access, setAccess] = useState<"user" | "view" | null>(null);
-  const [hours, setHours] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [invite, setInvite] = useState<{ url: string; pin: string } | null>(null);
-  const [copied, setCopied] = useState(false);
-  useLayoutEffect(() => {
-    if (d.open) {
-      setRole("User");
-      setSwitches(noSwitches);
-      setDeviceIds(d.payload.deviceId ? [d.payload.deviceId] : []);
-      setAccess(null);
-      setHours("");
-      setInvite(null);
-      setCopied(false);
-    }
-  }, [d.open]);
-
-  const trimmed = hours.trim();
-  const hoursValue = trimmed === "" ? undefined : Number(trimmed);
-  const hoursBad = hoursValue !== undefined && (!Number.isInteger(hoursValue) || hoursValue < 1 || hoursValue > MAX_HOURS);
-  const missing = deviceIds.some(id => !devices.some(device => device.id === id));
-  const makingAdmin = role === "Admin";
-  const ready = !missing && devices.length > 0 && (makingAdmin || !!access) && !hoursBad;
-
-  const create = async () => {
-    if (!ready || busy) return;
-    setBusy(true);
-    // An Admin has every permission on every device, so none of that is sent for one.
-    const result = await actions.inviteUser(makingAdmin
-      ? { role: "Admin", deviceIds: [], allDevices: true, access: "user", hours: hoursValue, delivery: "copy" }
-      : { role: "User", deviceIds, allDevices: deviceIds.length === 0, access: access!, permissions: access === "view" ? { ...switches, elevated: false, terminal: false } : switches,
-        hours: hoursValue, delivery: "copy" });
-    setBusy(false);
-    if (result?.url && "pin" in result && typeof result.pin === "string") setInvite({ url: result.url, pin: result.pin });
-  };
-
-  return (
-    <Dialog.Root open={d.open && admin} onOpenChange={d.onOpenChange}>
-      <Dialog size="lg" className="grid max-h-[calc(100dvh-2rem)] gap-6 overflow-y-auto p-6 sm:p-8">
-        {invite ? (
-          <>
-            <DialogHeader title="Invite link ready" description="Send the PIN separately. The link expires in 10 minutes." />
-            <div className="grid gap-1.5">
-              <span className="text-base font-medium text-kumo-default">PIN</span>
-              <CopyableValue value={invite.pin} label="Copy PIN" />
-            </div>
-            <div className="flex items-center gap-2">
-              <Input aria-label="Invite link" value={invite.url} readOnly className="min-w-0 flex-1" onFocus={(e) => e.currentTarget.select()} />
-              <Button
-                icon={copied ? <CheckIcon /> : <LinkIcon />}
-                onClick={() => {
-                  void navigator.clipboard.writeText(invite.url).then(() => setCopied(true),
-                    () => toasts.add({ title: "Select and copy the link manually", timeout: 5000 }));
-                }}
-              >
-                {copied ? "Copied" : "Copy link"}
-              </Button>
-            </div>
-            <div className="flex justify-end">
-              <Button variant="primary" onClick={closeDialog}>
-                Done
-              </Button>
-            </div>
-          </>
-        ) : (
-          <>
-            <DialogHeader title="Invite user" />
-            <form
-              id="invite"
-              className="grid gap-4"
-              onSubmit={(e) => {
-                e.preventDefault();
-                void create();
-              }}
-            >
-              {owner && (
-                <Select className="w-full min-w-0" label="Role" value={role} onValueChange={(v) => setRole(v === "Admin" ? "Admin" : "User")}
-                  items={{ User: "User", Admin: "Admin" }} />
-              )}
-              {makingAdmin ? (
-                <p className="text-base text-kumo-subtle">An Admin has full control and every permission on every device, including devices paired later. Only invite someone you trust with the whole server.</p>
-              ) : (
-                <>
-                  <Select
-                    className="w-full min-w-0"
-                    label={req("Access")}
-                    placeholder="Choose access"
-                    value={access}
-                    onValueChange={(v) => setAccess(v === "view" ? "view" : "user")}
-                    items={userAccessLabel}
-                  />
-                  <fieldset className="grid gap-2 border-0 p-0">
-                    <legend className="mb-1 text-base font-medium text-kumo-default">Permissions</legend>
-                    {inviteSwitches.map(({ key, label, ...rest }) => (
-                      <Checkbox key={key} label={label} checked={switches[key] && !(access === "view" && "needsControl" in rest)}
-                        disabled={access === "view" && "needsControl" in rest}
-                        onCheckedChange={(checked) => setSwitches((s) => ({ ...s, [key]: checked === true }))} />
-                    ))}
-                  </fieldset>
-                  <DevicePicker devices={devices} value={deviceIds} onChange={setDeviceIds} />
-                  {missing && <p role="alert" className="text-sm text-kumo-danger">
-                    A selected device is no longer available.{" "}
-                    <button type="button" className="underline" onClick={() => setDeviceIds([])}>Reset to all devices</button>
-                  </p>}
-                </>
-              )}
-              <InputGroup
-                label="Access duration"
-                error={hoursBad ? { message: `1 to ${MAX_HOURS} hours.`, match: true } : undefined}
-              >
-                <InputGroup.Input
-                  inputMode="numeric"
-                  pattern="[0-9]*"
-                  autoComplete="off"
-                  placeholder="No expiration"
-                  value={hours}
-                  onChange={(e) => setHours(e.currentTarget.value)}
-                />
-                <InputGroup.Addon align="end">hours</InputGroup.Addon>
-              </InputGroup>
-            </form>
-            <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
-              <Button onClick={closeDialog}>Cancel</Button>
-              <Button variant="primary" type="submit" form="invite" disabled={!ready} loading={busy}>
-                Create invite
-              </Button>
-            </div>
-          </>
-        )}
       </Dialog>
     </Dialog.Root>
   );
