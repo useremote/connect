@@ -16,6 +16,7 @@ import { wakeHost, wakeMessage } from "./wake.ts";
 import { revalidateTerminals, terminalHost, terminalMessage, terminalServer, terminalUpgrade } from "./terminal.ts";
 import { filesDenied, filesFrame, filesHost, filesMessage, filesServer, filesUpgrade, revalidateFiles } from "./files.ts";
 import { backgroundTune, focusStage, focusTimings, fullTune, HELD_REASON, Holds, readTune, sameTune, type Tune, type TuneCeiling } from "../src/lib/stream-focus.ts";
+import { enrollId, enrollProof, pairLink, pairLinkQr, PIN_PATTERN, sameMac, serverPin } from "./pairing-pin.ts";
 import { accessUntil, capabilities, grantFor, grantPermissions, isAccess, lower, maxAccess, mayTerminal, overrideRows, permissionsFor, permitsLine, policy, prunePermissions, rank, type Capabilities } from "./permissions.ts";
 
 // Close codes a viewer acts on. Only "host offline" and "access changed" are worth reconnecting after.
@@ -52,7 +53,9 @@ type Viewer = { admin: boolean; user: string; /** The viewer's permanent account
 /** `uptime` is the host computer's. Engine and app uptimes come from hosts that report them. */
 /** `codecs` is what the host's engine encodes, from hosts that report it. */
 type LocalAllow = Pick<Capabilities, "input" | "elevated" | "displays" | "audio">;
-type Health = { restrictedFiles?: boolean; liveAccess?: boolean; localAllow?: LocalAllow; enabled: boolean; uptime: number; engineUptime?: number; appUptime?: number; cpu?: number; memory?: number; monitors: { id: number; name: string; hdr?: boolean; primary?: boolean }[]; codecs?: EncoderReport; /** The host takes `tune` lines: bitrate, frame rate and picture size on a running stream. */ liveTune?: boolean;
+/** The host computer's machine-wide ceiling (apps/desktop/src/level.rs), from hosts that report it. */
+export type HostLevel = "view" | "control" | "administrative";
+type Health = { level?: HostLevel; restrictedFiles?: boolean; liveAccess?: boolean; localAllow?: LocalAllow; enabled: boolean; uptime: number; engineUptime?: number; appUptime?: number; cpu?: number; memory?: number; monitors: { id: number; name: string; hdr?: boolean; primary?: boolean }[]; codecs?: EncoderReport; /** The host takes `tune` lines: bitrate, frame rate and picture size on a running stream. */ liveTune?: boolean;
   /** The virtual display the owner may switch, from hosts that offer it (apps/desktop/src/virtual_display.rs). */
   virtualDisplay?: VirtualDisplay };
 import { viewDisplays, type Screen as DisplayRow } from "@remote/shared/displays";
@@ -133,9 +136,12 @@ function healthReport(raw: string): (Health & System) | undefined {
   const seconds = (x?: number) => Number.isSafeInteger(x) && x! >= 0 ? x : undefined;
   const label = (x: unknown, max: number) => typeof x === "string" && x.trim() && x.length <= max && !/[\u0000-\u001f]/.test(x) ? x.trim() : undefined;
   const local = h.localAllow;
-  const localAllow = local === undefined ? undefined : { input: local?.input === true, elevated: local?.elevated === true,
+  const level = (["view", "control", "administrative"] as const).find(l => l === h.level);
+  // The level is the computer's ceiling: it narrows the allow list it came with, whatever that says.
+  const localAllow = local === undefined ? undefined : { input: local?.input === true && level !== "view",
+    elevated: local?.elevated === true && level !== "view" && level !== "control",
     displays: local?.displays === true, audio: local?.audio === true };
-  return { localAllow, enabled: h.enabled, uptime: h.uptime, engineUptime: h.enabled ? seconds(h.engineUptime) : undefined, appUptime: seconds(h.appUptime),
+  return { level, localAllow, enabled: h.enabled, uptime: h.uptime, engineUptime: h.enabled ? seconds(h.engineUptime) : undefined, appUptime: seconds(h.appUptime),
     cpu: percent(h.cpu), memory: percent(h.memory), monitors: h.monitors.map(({id, name, hdr, primary}) => ({id, name,
       hdr: typeof hdr === "boolean" ? hdr : undefined, primary: primary === true ? true : undefined })),
     hardware: { processor: label(h.hardware?.processor, 160), graphics: label(h.hardware?.graphics, 512),
@@ -244,10 +250,14 @@ export const formatCode = (code: string) => code.slice(0, 5) + "-" + code.slice(
 /**
  * Add device's code, the other way round: this dashboard issues it to the signed-in owner, and Remote Host enters it
  * with the dashboard's address in front, as host[:port]/XXXXX-XXXXX (src/dashboard.rs). https is implied, or http for
- * localhost and 127.0.0.1; any other combination keeps its scheme. One is valid at a time, once, for CODE_MS, and only
- * its digest is kept. The app confirms the address before it connects, so a code alone can't point it elsewhere.
+ * localhost and 127.0.0.1; any other combination keeps its scheme. One is valid at a time, once, for CODE_MS. The app
+ * confirms the address before it connects, so a code alone can't point it elsewhere.
+ *
+ * Only its digest is saved anywhere. The code itself stays in this process's memory for its five minutes, and only
+ * while this server presents its own certificate (serverPin): the pinned redeem keys an HMAC with it, which a digest
+ * can't do. It is dropped when used, replaced, withdrawn or expired, and never written to disk or logs.
  */
-let issued: { digest: string; until: number } | undefined;
+let issued: { digest: string; until: number; code?: string } | undefined;
 const failedRedeems = new Limiter(10);
 
 export function setupCode(origin: string, code: string) {
@@ -267,6 +277,51 @@ function redeem(socket: WebSocket, ip: string, name: string, type: string, raw: 
     return socket.close(Close.denied, "Invalid or expired pairing code");
   }
   issued = undefined;
+  const paired = pairIssued(ip, name, type);
+  if (!paired) return socket.close(1011, "Pairing failed");
+  socket.send(JSON.stringify({ op: "enrolled", ...paired }), () => socket.close(1000));
+}
+
+/** How long a host has to answer the pinned redeem's challenge. It computes one HMAC, so this is generous. */
+const REDEEM_MS = 10_000;
+
+/**
+ * Add device's code entered in a Remote Host that can't verify this server's certificate (pairing-pin.ts). The host
+ * never sends the code: it proves it knows it with an HMAC bound to a fresh nonce and the key it saw, and this server
+ * answers with the credential and its own HMAC over the key it holds. Behind a man in the middle the keys differ, so the
+ * id doesn't match here (and counts as a wrong code) and the host refuses the proof. Only one code is issued at a time,
+ * so each attempt costs one HMAC.
+ */
+function pinnedRedeem(socket: WebSocket, ip: string, name: string, type: string) {
+  const client = failureClient(ip);
+  const pin = serverPin();
+  if (!pin) return socket.close(Close.denied, "This dashboard doesn't present its own certificate");
+  if (failedRedeems.blocked(client)) return socket.close(1013, "Try again later");
+  const nonce = randomBytes(32).toString("base64url");
+  const timeout = setTimeout(() => socket.terminate(), REDEEM_MS);
+  socket.once("message", (data, binary) => {
+    clearTimeout(timeout);
+    if (failedRedeems.blocked(client)) return socket.close(1013, "Try again later");
+    let reply: { op?: unknown; id?: unknown } | null = null;
+    try { reply = JSON.parse(data.toString()); } catch { /* counted below */ }
+    const id = typeof reply?.id === "string" ? reply.id : "";
+    const entry = issued;
+    const code = entry?.code;
+    if (binary || reply?.op !== "redeem" || !PIN_PATTERN.test(id) || !entry || !code || entry.until <= Date.now() || serverPin() !== pin ||
+        !sameMac(enrollId(code, nonce, pin), id)) {
+      failedRedeems.add(client);
+      return socket.close(Close.denied, "Invalid or expired pairing code");
+    }
+    issued = undefined;
+    const paired = pairIssued(ip, name, type);
+    if (!paired) return socket.close(1011, "Pairing failed");
+    socket.send(JSON.stringify({ op: "enrolled", ...paired, proof: enrollProof(code, nonce, pin) }), () => socket.close(1000));
+  });
+  socket.send(JSON.stringify({ op: "challenge", nonce }));
+}
+
+/** Creates the device for a redeemed Add device code, as the owner who issued it. Undefined when that fails. */
+function pairIssued(ip: string, name: string, type: string) {
   const credential = randomBytes(32).toString("base64url");
   const id = randomBytes(16).toString("hex");
   let owner: { id: string; name: string };
@@ -277,9 +332,9 @@ function redeem(socket: WebSocket, ip: string, name: string, type: string, raw: 
       grantAllDevices(d, id);
       return d.owner;
     });
-  } catch { return socket.close(1011, "Pairing failed"); }
+  } catch { return undefined; }
   activity(owner.id, owner.name, "Pairing", "Device paired", name, id, ip);
-  socket.send(JSON.stringify({ op: "enrolled", deviceId: id, credential }), () => socket.close(1000));
+  return { deviceId: id, credential };
 }
 
 /** The highest mode this browser session may stream in on the device now. A session's own mode may be lower. */
@@ -496,9 +551,14 @@ function enroll(socket: WebSocket, ip: string) {
   const timeout = setTimeout(() => socket.terminate(), HELLO_MS);
   socket.once("message", (data, binary) => {
     clearTimeout(timeout);
-    let hello: { op?: unknown; name?: unknown; type?: unknown; code?: unknown };
+    let hello: { op?: unknown; name?: unknown; type?: unknown; code?: unknown; pinned?: unknown };
     try { hello = JSON.parse(data.toString()); } catch { return socket.close(Close.denied); }
     if (binary || hello?.op !== "enroll") return socket.close(Close.denied);
+    if (hello.pinned === true) {
+      if (hello.code !== undefined) return socket.close(Close.denied);
+      const type = typeof hello.type === "string" && DEVICE_TYPES.includes(hello.type) ? hello.type : "desktop";
+      return pinnedRedeem(socket, ip, text(hello.name).slice(0, 60) || "Computer", type);
+    }
     if (hello.code !== undefined) {
       const type = typeof hello.type === "string" && DEVICE_TYPES.includes(hello.type) ? hello.type : "desktop";
       return redeem(socket, ip, text(hello.name).slice(0, 60) || "Computer", type, hello.code);
@@ -1352,8 +1412,13 @@ export const deviceRoutes: Routes = {
     // Whoever enters the code pairs a computer: a fresh proof first, as for entering the computer's code.
     requireStepUp(load(), token);
     const code = newCode();
-    issued = { digest: hashToken(code), until: Date.now() + CODE_MS };
-    send(res, 201, { code: setupCode(config.origin, code), expiresIn: CODE_MS / 1000 });
+    // With its own certificate, this server can pair hosts that can't verify it (pinnedRedeem), and offers a link and QR
+    // code that carry the pin. The pin is public; the code is not, and stays in memory only (see `issued`).
+    const pin = serverPin();
+    issued = { digest: hashToken(code), until: Date.now() + CODE_MS, ...(pin ? { code } : {}) };
+    const link = pin ? pairLink(config.origin, formatCode(code), pin) : undefined;
+    send(res, 201, { code: setupCode(config.origin, code), expiresIn: CODE_MS / 1000,
+      ...(pin && link ? { pin, link, qr: await pairLinkQr(link) } : {}) });
   },
   "DELETE /api/devices/codes": async (req, res) => {
     requireOwner(session(req) ?? "");

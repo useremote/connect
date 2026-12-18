@@ -19,8 +19,16 @@ export function connectUnavailable(device: Device, replacing = false) {
   return undefined;
 }
 
+/** Why the computer itself doesn't offer this mode: its administrator chose a lower level there. */
+export function hostLevelLimit(device: Device, access: Access) {
+  const level = device.health?.level;
+  if (level === "view" && access !== "view") return "This computer allows View Only at most.";
+  if (level === "control" && access === "full") return "This computer allows Control at most.";
+  return undefined;
+}
+
 export function connectModeUnavailable(device: Device, access: Access, replacing = false) {
-  if (!accessAtMost(access, device.access)) return `Your access to this device is ${accessLabel[device.access]}.`;
+  if (!accessAtMost(access, device.access)) return hostLevelLimit(device, access) ?? `Your access to this device is ${accessLabel[device.access]}.`;
   return connectUnavailable(device, replacing);
 }
 

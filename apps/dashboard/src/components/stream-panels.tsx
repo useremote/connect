@@ -12,6 +12,7 @@ import { isOwnerAccount } from "../lib/owner";
 import { actions, failed, toasts, useStore } from "../lib/store";
 import { backend } from "../lib/backend";
 import { accessAtMost, accessLabel, accessModes } from "../lib/access";
+import { hostLevelLimit } from "../pages/connect";
 import { ConfirmDialog } from "./common";
 import { CustomSelect } from "./custom-select";
 import { sessionFields } from "../lib/settings";
@@ -154,10 +155,11 @@ const accessText: Record<Access, string> = {
 
 /** The levels this person may pick now, each with the reason it is off, or an empty string. */
 function useAccessLevels(deviceId: string, stats: ViewerStats | undefined) {
-  const maximum = useStore(st => st.devices.find(d => d.id === deviceId)?.access);
+  const device = useStore(st => st.devices.find(d => d.id === deviceId));
+  const maximum = device?.access;
   const ready = stats?.phase === "Connected" && !!stats.sessionId;
   return (level: Access) => !ready ? "Connect to change the access level."
-    : maximum && !accessAtMost(level, maximum) ? `Your access to this device is ${accessLabel[maximum]}.` : "";
+    : maximum && !accessAtMost(level, maximum) ? (device && hostLevelLimit(device, level)) ?? `Your access to this device is ${accessLabel[maximum]}.` : "";
 }
 
 const segmentTrack = "grid grid-cols-3 gap-1 rounded-xl bg-kumo-tint p-1";

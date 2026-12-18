@@ -6,6 +6,8 @@ export type DeviceStatus = "online" | "connected" | "offline";
 
 export interface Health {
   enabled: boolean;
+  /** What the computer allows at most, set by an administrator there (owner only): View only, Control or Administrative. */
+  level?: "view" | "control" | "administrative";
   /** Seconds since the host computer started. */
   uptime?: number;
   /** Seconds since the engine was started, only while it runs. */

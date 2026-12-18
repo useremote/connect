@@ -15,6 +15,7 @@ import {
   DotsThreeIcon,
   FolderIcon,
   LinkIcon,
+  ArrowSquareOutIcon,
   TerminalWindowIcon,
   TrashIcon,
 } from "@phosphor-icons/react";
@@ -27,7 +28,7 @@ import { ConfirmDialog, CopyButton, CopyableValue, cx, req } from "./common";
 import { DevicePowerDialog, DevicePowerItems } from "./device-power";
 import { DeviceWakeDialog } from "./device-wake";
 import { StepUpDialog } from "./confirm-identity";
-import { backend, type PairingPreview } from "../lib/backend";
+import { backend, type PairingPreview, type PairingSetup } from "../lib/backend";
 
 // ---------- features Remote doesn't have yet ----------
 
@@ -219,7 +220,7 @@ function AddDeviceDialog() {
   const [preview, setPreview] = useState<PairingPreview | null>(null);
   // The code for Remote Host carries this dashboard's address. Closing the dialog withdraws it; `round` drops
   // answers that arrive after that.
-  const [setup, setSetup] = useState<{ code: string; expiresIn: number } | null>(null);
+  const [setup, setSetup] = useState<PairingSetup | null>(null);
   const [setupError, setSetupError] = useState("");
   const round = useRef(0);
   const getSetup = async () => {
@@ -266,6 +267,21 @@ function AddDeviceDialog() {
             <div className="flex items-center justify-between gap-2">
               <p className="text-sm text-kumo-subtle">Works once, for {Math.round((setup?.expiresIn ?? 300) / 60)} minutes. The app asks you to confirm this address.</p>
               <Button size="sm" variant="ghost" disabled={!setup} onClick={() => void getSetup()}>New code</Button>
+            </div>
+          )}
+          {setup?.link && (
+            <div className="flex flex-wrap items-center gap-4 pt-2" data-testid="setup-link">
+              {setup.qr && (
+                <div className="flex size-28 shrink-0 items-center justify-center overflow-hidden rounded-lg bg-white p-1.5">
+                  <img src={setup.qr} alt="QR code with the pairing link" className="size-full" />
+                </div>
+              )}
+              <div className="grid min-w-0 flex-1 gap-2">
+                <p className="text-sm text-kumo-subtle">On the computer you're adding, open this page and choose Open in Remote Host. The link carries this dashboard's certificate, so the app can check it.</p>
+                <Button className="justify-self-start" icon={<ArrowSquareOutIcon />} onClick={() => { window.location.href = setup.link!; }}>
+                  Open in Remote Host
+                </Button>
+              </div>
             </div>
           )}
         </div>
