@@ -5,9 +5,9 @@ title = "remote gitleaks config"
 useDefault = true
 
 [[allowlists]]
-description = "Settings table: field names such as `key: \"hdr_enabled\"` match the generic key rule"
+description = "Settings table (and its archived copy on the scrapped branch): field names such as `key: \"hdr_enabled\"` match the generic key rule"
 targetRules = ["generic-api-key"]
-paths = ['''apps/dashboard/src/lib/settings\.ts''']
+paths = ['''apps/dashboard/src/lib/settings\.ts''', '''moonlight-web-settings/removal\.diff''']
 
 [[allowlists]]
 description = "RFC 6455 sample WebSocket key used by raw upgrade tests"
@@ -15,3 +15,10 @@ condition = "AND"
 targetRules = ["generic-api-key"]
 regexes = ['''dGhlIHNhbXBsZSBub25jZQ==''']
 paths = ['''apps/dashboard/server/access\.test\.ts''']
+
+[[allowlists]]
+description = "Truncated, unusable PEM key that the diagnostics redaction test expects to be removed"
+condition = "AND"
+targetRules = ["private-key"]
+regexes = ['''MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg''']
+paths = ['''apps/dashboard/server/diagnostics\.test\.ts''']
