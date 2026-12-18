@@ -269,7 +269,7 @@ function ProfileSection({ onEdit, onUsername }: { onEdit: () => void; onUsername
           name={me?.name ?? ""}
           detail={me?.username ?? ""}
           status={me && <><RoleBadge role={me.role} /><AccessCountdown expiresAt={me.expiresAt} /></>}
-          action={<span className="flex flex-wrap gap-2"><Button onClick={onUsername}>Change username</Button><Button icon={<PencilSimpleIcon />} onClick={onEdit}>Edit</Button></span>}
+          action={<span className="flex flex-wrap gap-2"><Button onClick={onUsername}>Change username</Button><Button icon={<PencilSimpleIcon />} onClick={onEdit}>Edit profile</Button></span>}
         />
       </Card>
     </section>

@@ -4,9 +4,9 @@ export const accessModes = ["full", "user", "view"] as const;
 export const defaultConnectAccess = "view";
 
 export const accessLabel: Record<Access, string> = {
-  full: "Admin Control",
+  full: "Administrative",
   user: "Control",
-  view: "View Only",
+  view: "View only",
 };
 
 /** The Owner and Admins administer: users, devices, sessions and settings. Users only use the devices they were given. */
@@ -28,7 +28,7 @@ export function accessAtMost(access: Access, maximum: Access) {
 
 /**
  * The person's default connection access: what a plain "Connect" asks for. It is read from their personal settings
- * (`connect_access`) when they have chosen one, and is View Only until then.
+ * (`connect_access`) when they have chosen one, and is View only until then.
  */
 export function defaultConnectionAccess(personal: unknown): Access {
   const chosen = (personal as { connect_access?: unknown } | null | undefined)?.connect_access;

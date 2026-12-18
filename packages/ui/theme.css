@@ -35,6 +35,13 @@
   /* Figma brand is blue for fills and text alike. Kumo's brand text defaults to Cloudflare orange. */
   --color-kumo-brand: #056dff;
   --text-color-kumo-brand: #056dff;
+  /* Kumo's placeholder grey is 3.7:1 on the control colour. This one is 5.5:1, still quieter than typed text. */
+  --text-color-kumo-placeholder: #8f8f8f;
+}
+
+/* The same for light mode: 4.7:1 on white instead of 2.5:1. */
+:root[data-mode="light"] {
+  --text-color-kumo-placeholder: #737373;
 }
 
 html,

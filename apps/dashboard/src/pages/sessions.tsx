@@ -64,28 +64,30 @@ export function SessionsPage() {
   };
 
   return (
-    <AppShell crumbs={[{ label: "Sessions" }]}>
-      <PageHeader title="Sessions" />
+    <AppShell crumbs={[{ label: "Active connections" }]}>
+      <PageHeader title="Active connections" description="Who is connected right now. Ended connections are in History." />
       {banner && (
         <Banner
           variant="secondary"
-          title="Session ended"
+          title="Connection ended"
           description={banner}
           action={<Button variant="ghost" size="sm" shape="square" aria-label="Dismiss" icon={<XIcon />} onClick={() => setState({ endedBanner: null })} />}
         />
       )}
-      <div className="flex flex-wrap items-center justify-between gap-3">
+      {sessions.length > 0 && <div className="flex flex-wrap items-center justify-between gap-3">
         <span className="text-base text-kumo-subtle">
-          {active} active {active === 1 ? "session" : "sessions"}{pending > 0 && `, ${pending} awaiting approval`}
+          {active} {active === 1 ? "connection" : "connections"} now{pending > 0 && `, ${pending} waiting for approval`}
         </span>
-        <SearchInput label="Search sessions" value={search} onChange={setSearch} className="w-full sm:w-60" />
-      </div>
+        <SearchInput label="Search connections" value={search} onChange={setSearch} className="w-full sm:w-60" />
+      </div>}
       <Card>
         {rows.length === 0 ? (
           <Empty
             size="sm"
             icon={<MonitorPlayIcon size={32} className="text-kumo-inactive" />}
-            title={sessions.length ? "No sessions match" : "Nobody is connected"}
+            title={sessions.length ? "No connections match" : "Nobody is connected right now"}
+            description={sessions.length ? undefined : "Connections show here while they last, so you can end one. Past connections are in History."}
+            contents={sessions.length ? <Button onClick={() => setSearch("")}>Clear search</Button> : <Button onClick={() => navigate("/history")}>View past connections</Button>}
             className="py-12"
           />
         ) : (
@@ -93,8 +95,8 @@ export function SessionsPage() {
             <Table>
               <Table.Header>
                 <Table.Row>
-                  <Table.Head>Device</Table.Head>
-                  <Table.Head className="hidden sm:table-cell">User</Table.Head>
+                  <Table.Head>Computer</Table.Head>
+                  <Table.Head className="hidden sm:table-cell">Person</Table.Head>
                   <Table.Head className="hidden xl:table-cell">Client</Table.Head>
                   <Table.Head className="hidden lg:table-cell">Duration</Table.Head>
                   <Table.Head className="hidden xl:table-cell">Access</Table.Head>
@@ -118,7 +120,7 @@ export function SessionsPage() {
                             <span className="text-base text-kumo-subtle sm:hidden">{s.user}</span>
                             {s.username && s.username !== s.user && <span className="wrap-anywhere text-sm text-kumo-subtle sm:hidden">{s.username}</span>}
                             <span className="text-base text-kumo-subtle xl:hidden">{accessLabel[s.access]}</span>
-                            {s.pending && <div><Badge variant="warning">Awaiting approval</Badge></div>}
+                            {s.pending && <div><Badge variant="warning">Waiting for approval</Badge></div>}
                           </div>
                         </div>
                       </Table.Cell>

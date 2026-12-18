@@ -28,6 +28,9 @@ import { AccessCountdown } from "./access-countdown";
 import { RoleBadge } from "./role-badge";
 import { UpdateButton } from "./update";
 import { BRAND } from "../lib/brand";
+import { Banner } from "@cloudflare/kumo/components/banner";
+import { useStaleSince } from "../lib/reachability";
+import { useClock } from "../lib/clock";
 
 export type Crumb = { label: string; href?: string };
 
@@ -66,8 +69,8 @@ const FADE = "transition-opacity delay-100 duration-150 ease-out group-data-[ico
 
 const nav = [
   { href: "/devices", label: "Devices", icon: DesktopIcon, match: ["/devices", "/connect", "/session"] },
-  { href: "/sessions", label: "Sessions", icon: MonitorPlayIcon, match: ["/sessions"] },
-  { href: "/users", label: "Users", icon: UsersIcon, match: ["/users"] },
+  { href: "/sessions", label: "Active connections", icon: MonitorPlayIcon, match: ["/sessions"] },
+  { href: "/people", label: "People", icon: UsersIcon, match: ["/people", "/users"] },
   { href: "/history", label: "History", icon: ClockCounterClockwiseIcon, match: ["/history"] },
 ];
 
@@ -267,25 +270,57 @@ function SidebarToggle() {
   return <Tooltip content={expanded ? "Collapse sidebar" : "Expand sidebar"} disabled={isMobile} render={<Sidebar.Trigger />} />;
 }
 
+/** The path of the page shown before this one, so a page reached by navigating (not the first load) can take focus. */
+let shownPath: string | null = null;
+
+/** Says when the page shows old data because the server can't be reached, and when it was last updated. */
+function StaleBanner() {
+  const since = useStaleSince();
+  const { time } = useClock();
+  if (!since) return null;
+  return (
+    <Banner
+      variant="alert"
+      title="Can't reach Remote right now"
+      description={`Showing what was last loaded at ${time(since)}. This page catches up on its own once the connection is back.`}
+      action={<Button size="sm" onClick={() => location.reload()}>Reload</Button>}
+    />
+  );
+}
+
 export function AppShell({ crumbs, children }: { crumbs: Crumb[]; children: ReactNode }) {
   const name = useStore(s => s.server.instance_name);
   const endsAt = useStore(s => s.me?.expiresAt);
   const title = crumbs[crumbs.length - 1]?.label;
   const { path } = useLocation();
   // Settings pages read as one centred column. 864px is the 800px column plus the page padding.
-  const narrow = /^\/(settings|account)$|^\/devices\/[^/]+\/settings$/.test(path);
+  const narrow = /^\/(settings|settings\/diagnostics|account)$|^\/devices\/[^/]+\/settings$/.test(path);
   // Read once per page, so a page that opens in the remembered state doesn't animate into it.
   const [startOpen] = useState(() => !storedCollapsed());
   useEffect(() => {
     document.title = title ? `${title} | ${BRAND}` : BRAND;
   }, [title]);
+  // After moving to another page, the new heading takes focus so keyboard and screen reader users start there. Only
+  // when focus was lost with the old page, never taken from something the person is using.
+  useEffect(() => {
+    const moved = shownPath !== null && shownPath !== path;
+    shownPath = path;
+    if (!moved || (document.activeElement && document.activeElement !== document.body)) return;
+    const heading = document.querySelector<HTMLElement>("#main h1");
+    if (!heading) return;
+    heading.tabIndex = -1;
+    heading.focus({ preventScroll: true });
+  }, [path]);
   return (
     <Sidebar.Provider defaultOpen={startOpen} onOpenChange={(open) => keepCollapsed(!open)} mobileBreakpoint={768} className="h-svh">
       <AppSidebar />
       <div className="flex h-svh min-w-0 flex-1 flex-col bg-kumo-canvas">
+        <a href="#main" className="sr-only rounded-md bg-kumo-base px-3 py-2 text-base text-kumo-default focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50 focus:ring-2 focus:ring-kumo-brand"
+          onClick={(e) => { e.preventDefault(); const main = document.getElementById("main"); main?.focus(); }}>Skip to content</a>
         <header className="flex h-[58px] shrink-0 items-center gap-1 border-b border-kumo-line px-3">
           <SidebarToggle />
-          <div className="flex min-w-0 items-center gap-2 md:hidden">
+          {/* On a phone the server's name gives way to the page's place when there is more than one crumb. */}
+          <div className={cx("min-w-0 items-center gap-2 md:hidden", crumbs.length > 1 ? "hidden" : "flex")}>
             <span className="truncate text-sm font-medium">{name || BRAND}</span>
             <BuildChannelBadge />
           </div>
@@ -295,9 +330,11 @@ export function AppShell({ crumbs, children }: { crumbs: Crumb[]; children: Reac
                 const last = i === crumbs.length - 1;
                 // A crumb that names no page links to the matching part of the address, so every segment is a real link.
                 const href = c.href ?? (last ? path : "/" + path.split("/").filter(Boolean).slice(0, i + 1).join("/"));
+                // Below 768px only the parent and the current page show, so the current page is never cut off.
+                const early = i < crumbs.length - 2;
                 return (
-                  <span key={i} className="contents">
-                    {i > 0 && <Breadcrumbs.Separator />}
+                  <span key={i} className={early ? "hidden md:contents" : "contents"}>
+                    {i > 0 && <span className={i === crumbs.length - 2 ? "hidden md:contents" : "contents"}><Breadcrumbs.Separator /></span>}
                     <span aria-current={last ? "page" : undefined} className={cx("flex min-w-0 items-center", last && "font-medium [&_a]:text-kumo-default")}>
                       <Breadcrumbs.Link href={href}>{c.label}</Breadcrumbs.Link>
                     </span>
@@ -309,8 +346,8 @@ export function AppShell({ crumbs, children }: { crumbs: Crumb[]; children: Reac
           {/* An account with an end date sees the countdown wherever it goes. The Owner never has one. */}
           {endsAt && <div className="ml-auto shrink-0"><AccessCountdown expiresAt={endsAt} /></div>}
         </header>
-        <main className="min-h-0 flex-1 overflow-y-auto">
-          <div className={cx("mx-auto grid w-full grid-cols-[minmax(0,1fr)] gap-6 px-4 pt-6 pb-10 md:px-8", narrow ? "max-w-[864px]" : "max-w-[1100px]")}>{children}</div>
+        <main id="main" tabIndex={-1} className="min-h-0 flex-1 overflow-y-auto focus:outline-none">
+          <div className={cx("mx-auto grid w-full grid-cols-[minmax(0,1fr)] gap-6 px-4 pt-6 pb-10 md:px-8", narrow ? "max-w-[864px]" : "max-w-[1100px]")}><StaleBanner />{children}</div>
         </main>
       </div>
     </Sidebar.Provider>

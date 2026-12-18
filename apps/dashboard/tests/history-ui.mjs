@@ -44,7 +44,7 @@ try {
   await page.goto(origin + "/history");
   await page.getByRole("tab", { name: "Security" }).waitFor();
   assert.equal(await rowsShown(), 4);
-  for (const label of ["Admin Control", "View Only", "Control", "Not recorded"]) await page.getByRole("cell", { name: label }).first().waitFor();
+  for (const label of ["Administrative", "View only", "Control", "Not recorded"]) await page.getByRole("cell", { name: label }).first().waitFor();
 
   await page.getByRole("combobox", { name: "Device", exact: true }).click();
   await page.getByRole("option", { name: "Desk", exact: true }).click();
@@ -58,7 +58,7 @@ try {
   await page.getByRole("tab", { name: "Security" }).waitFor();
   // Filters: mode, then person.
   await page.getByRole("combobox", { name: "Mode" }).click();
-  await page.getByRole("option", { name: "View Only" }).click();
+  await page.getByRole("option", { name: "View only" }).click();
   assert.equal(await rowsShown(), 1);
   await page.getByRole("combobox", { name: "Mode" }).click();
   await page.getByRole("option", { name: "All modes" }).click();
@@ -82,25 +82,25 @@ try {
   await page.setViewportSize({ width: 1280, height: 800 });
 
   // Delete one, by keyboard; Escape cancels first.
-  const del = page.getByRole("button", { name: /^Delete the Laptop session/ }).first();
+  const del = page.getByRole("button", { name: /^Delete the Laptop connection/ }).first();
   await del.focus();
   await page.keyboard.press("Enter");
-  await page.getByRole("dialog").getByText("Delete this session from history?").waitFor();
+  await page.getByRole("dialog").getByText("Delete this connection from history?").waitFor();
   await shot("history-delete-dialog");
   await page.keyboard.press("Escape");
   await page.getByRole("dialog").waitFor({ state: "detached" });
   assert.equal(await rowsShown(), 4);
   await del.click();
-  await page.getByRole("dialog").getByRole("button", { name: "Delete session" }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "Delete connection" }).click();
   await page.waitForFunction(() => document.querySelectorAll("tbody tr").length === 3);
 
   // Clear with confirmation.
   await page.getByRole("button", { name: "Clear history" }).click();
-  await page.getByRole("dialog").getByText("All 3 ended sessions are deleted for good", { exact: false }).waitFor();
+  await page.getByRole("dialog").getByText("All 3 past connections are deleted for good", { exact: false }).waitFor();
   await shot("history-clear-dialog");
   await page.getByRole("dialog").getByRole("button", { name: "Clear history" }).click();
-  await page.getByText("Nothing here yet").waitFor();
-  assert.equal(await page.getByRole("button", { name: "Clear history" }).isDisabled(), true);
+  await page.getByText("No past connections yet").waitFor();
+  assert.equal(await page.getByRole("button", { name: "Clear history" }).count(), 0, "an empty list has no toolbar");
 
   // Security lists the audit of both deletions; activity does not.
   await page.getByRole("tab", { name: "Security" }).click();
@@ -121,9 +121,9 @@ try {
   await shot("history-activity-dark");
   // Clear activity: confirmed in a dialog, removes only activity, and the clearing shows up under Security.
   await page.getByRole("button", { name: "Clear activity" }).click();
-  await page.getByRole("dialog").getByText("Security events and session history are kept", { exact: false }).waitFor();
+  await page.getByRole("dialog").getByText("Security events and past connections are kept", { exact: false }).waitFor();
   await page.getByRole("dialog").getByRole("button", { name: "Clear activity" }).click();
-  await page.getByText("Nothing here yet").waitFor();
+  await page.getByText("No activity yet").waitFor();
   await page.getByRole("tab", { name: "Security" }).click();
   await page.waitForURL("**/history/security");
   await page.locator("tbody").getByText("Activity cleared").waitFor();

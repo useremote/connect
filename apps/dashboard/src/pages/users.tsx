@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { Badge } from "@cloudflare/kumo/components/badge";
+import { Banner } from "@cloudflare/kumo/components/banner";
 import { Button } from "@cloudflare/kumo/components/button";
 import { Empty } from "@cloudflare/kumo/components/empty";
 import { Table } from "@cloudflare/kumo/components/table";
@@ -18,11 +19,11 @@ import { UserPermissions } from "../components/access-permissions";
 import { AccessPill, useNow } from "../components/access-countdown";
 import { DeleteAccountDialog, UsernameDialog } from "../components/account-dialogs";
 
-/** What a person has: Owner, Admin, or for a User Control or View Only. Elevated keys and the other extras are on the permissions, not here. */
+/** What a person has: Owner, Admin, or for a User Control or View only. Elevated keys and the other extras are on the permissions, not here. */
 function AccessBadge({ access, role }: { access: Access; role: User["role"] }) {
   if (role === "Owner") return <Badge variant="success">Owner</Badge>;
   if (role === "Admin") return <Badge variant="info">Admin</Badge>;
-  return <Badge variant={access === "view" ? "outline" : "secondary"}>{access === "view" ? "View Only" : "Control"}</Badge>;
+  return <Badge variant={access === "view" ? "outline" : "secondary"}>{access === "view" ? "View only" : "Control"}</Badge>;
 }
 
 /** Grants that still count: the expired ones only show when nothing else is left. */
@@ -44,16 +45,16 @@ function AccessCell({ person }: { person: User }) {
   );
 }
 
-/** The devices a person can use: "All devices", or the names in a line that is cut short, with the full list on hover and focus. */
+/** The computers a person can use: "All computers", or the names in a line that is cut short, with the full list on hover and focus. */
 function DevicesCell({ person }: { person: User }) {
-  if (person.primaryOwner || person.role === "Owner" || person.allDevices) return <span>All devices</span>;
+  if (person.primaryOwner || person.role === "Owner" || person.allDevices) return <span>All computers</span>;
   const names = [...new Set(liveGrants(person).map((g) => g.device).filter((n): n is string => !!n))];
-  if (!names.length) return <span className="text-kumo-subtle">No devices</span>;
+  if (!names.length) return <span className="text-kumo-subtle">No computers</span>;
   const line = names.join(", ");
   return (
     <Tooltip
       content={<span className="grid gap-0.5">{names.map((n) => <span key={n}>{n}</span>)}</span>}
-      render={<span tabIndex={0} aria-label={`Devices: ${line}`} className="block truncate rounded-sm focus-visible:ring-2 focus-visible:ring-kumo-brand focus-visible:outline-none">{line}</span>}
+      render={<span tabIndex={0} aria-label={`Computers: ${line}`} className="block truncate rounded-sm focus-visible:ring-2 focus-visible:ring-kumo-brand focus-visible:outline-none">{line}</span>}
     />
   );
 }
@@ -98,7 +99,7 @@ function LinkCountdown({ expiresAt, now }: { expiresAt: string; now: number }) {
   );
 }
 
-const invitationName = (i: OutgoingInvitation) => (i.role === "Admin" ? "Admin invitation" : "User invitation");
+const invitationName = (i: OutgoingInvitation) => (i.role === "Admin" ? "Admin invitation" : "Invitation");
 
 /**
  * Invitations nobody has used yet, below the people. Nothing shows while there are none. The Owner sees every one, an Admin only their own; the server
@@ -111,7 +112,9 @@ function OutgoingInvitations() {
   const [deleting, setDeleting] = useState<OutgoingInvitation | null>(null);
   const [deleteOpen, setDeleteOpen] = useState(false);
   const now = useNow(1000);
-  const refresh = useCallback(() => backend.listInvitations().then(setRows, () => setRows((old) => old ?? [])), []);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const refresh = useCallback(() => backend.listInvitations().then((list) => { setRows(list); setLoadFailed(false); },
+    () => { setRows((old) => old ?? []); setLoadFailed(true); }), []);
   // Again whenever the people change (a new invitation, or one claimed), and every half minute.
   useEffect(() => {
     void refresh();
@@ -136,6 +139,14 @@ function OutgoingInvitations() {
 
   return (
     <>
+      {loadFailed && (
+        <Banner
+          variant="error"
+          title="Couldn't load invitations"
+          description="Links you made still work. Check your connection, then try again."
+          action={<Button size="sm" onClick={() => void refresh()}>Try again</Button>}
+        />
+      )}
       {live.length > 0 && (
         <section aria-labelledby="invitations-heading" className="grid gap-3">
           <Text as="h2" variant="heading" id="invitations-heading">Invitations</Text>
@@ -153,7 +164,7 @@ function OutgoingInvitations() {
                 <Table.Body data-motion-list="">
                   {live.map((i) => {
                     const name = invitationName(i);
-                    const devices = i.allDevices ? "All devices" : i.devices.join(", ") || "No devices";
+                    const devices = i.allDevices ? "All computers, including ones added later" : i.devices.join(", ") || "No computers";
                     return (
                       <Table.Row key={i.id} data-testid="invitation-row" className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-2 @max-2xl:px-3 @max-2xl:py-3 @2xl:table-row">
                         <Table.Cell className="col-start-1 row-start-1 min-w-0 @max-2xl:p-0! @2xl:w-full @2xl:max-w-0 @2xl:align-middle">
@@ -237,13 +248,14 @@ export function UsersPage() {
   const approve = (u: User, grants: Grant[]) => setApproving({ name: u.name, username: u.username ?? "", userId: u.accountId ?? "", grants });
 
   return (
-    <AppShell crumbs={[{ label: "Users" }]}>
+    <AppShell crumbs={[{ label: "People" }]}>
       <PageHeader
-        title="Users"
+        title="People"
+        description="Who can use your computers, and what they can do."
         actions={
           admin && (
             <Button variant="primary" icon={<UserPlusIcon />} onClick={() => openDialog("invite")}>
-              Invite user
+              Invite someone
             </Button>
           )
         }
@@ -252,15 +264,16 @@ export function UsersPage() {
         <span className="text-base text-kumo-subtle">
           {users.length} {users.length === 1 ? "person" : "people"}, {connected} connected now
         </span>
-        <SearchInput label="Search users" value={search} onChange={setSearch} className="min-w-0 flex-1 sm:w-60 sm:flex-none" />
+        <SearchInput label="Search people" value={search} onChange={setSearch} className="min-w-0 flex-1 sm:w-60 sm:flex-none" />
       </div>
       <Card className="@container">
         {shown.length === 0 ? (
           <Empty
             size="sm"
             icon={<UsersIcon size={32} className="text-kumo-inactive" />}
-            title={users.length ? "No users match" : "No users yet"}
-            contents={users.length ? <Button onClick={() => setSearch("")}>Clear search</Button> : admin ? <Button variant="primary" icon={<UserPlusIcon />} onClick={() => openDialog("invite")}>Invite user</Button> : undefined}
+            title={users.length ? "Nobody matches" : "Nobody else uses Remote yet"}
+            description={users.length ? undefined : admin ? "Invite someone to share your computers with them. You choose which computers and what they can do." : undefined}
+            contents={users.length ? <Button onClick={() => setSearch("")}>Clear search</Button> : admin ? <Button variant="primary" icon={<UserPlusIcon />} onClick={() => openDialog("invite")}>Invite someone</Button> : undefined}
             className="py-12"
           />
         ) : (
@@ -268,9 +281,9 @@ export function UsersPage() {
             <Table>
               <Table.Header className="@max-2xl:hidden">
                 <Table.Row>
-                  <Table.Head>User</Table.Head>
+                  <Table.Head>Person</Table.Head>
                   <Table.Head>Access</Table.Head>
-                  <Table.Head>Devices</Table.Head>
+                  <Table.Head>Computers</Table.Head>
                   <Table.Head className="hidden @4xl:table-cell">Last sign-in</Table.Head>
                   <Table.Head className="w-px">
                     <span className="sr-only">Actions</span>
@@ -363,8 +376,8 @@ export function UsersPage() {
       <ConfirmDialog
         open={!!approving}
         onOpenChange={(open) => { if (!open) setApproving(null); }}
-        title="Approve device access?"
-        description={approving ? "Grant " + approving.grants.map((g) => accessLabel[g.access] + " on " + (g.device ?? "this device")).join(", ") + " to " + approving.name + " (" + approving.username + ")" + (approving.grants[0]?.hours ? " for " + approving.grants[0].hours + " hours?" : " without expiration?") : ""}
+        title={approving ? `Approve ${approving.name}?` : "Approve access?"}
+        description={approving ? approving.name + (approving.username ? " (" + approving.username + ")" : "") + " gets " + approving.grants.map((g) => accessLabel[g.access] + " on " + (g.device ?? "this computer")).join(", ") + (approving.grants[0]?.hours ? " for " + approving.grants[0].hours + " hours." : ", with no end date.") : ""}
         confirm="Approve access"
         tone="primary"
         onConfirm={() => approving && run(async () => { for (const g of approving.grants) await backend.approveInvite(g.id, approving.userId); }, "Couldn't approve access", "Access approved")}

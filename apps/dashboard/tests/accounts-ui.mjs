@@ -1,4 +1,4 @@
-// Usernames, account deletion, the Users page countdown and the Clock setting, in the dashboard, with temporary data.
+// Usernames, account deletion, the People page countdown and the Clock setting, in the dashboard, with temporary data.
 import { chromium } from "playwright-core";
 import { once } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -43,17 +43,17 @@ try {
   seed("kim", "Kim Lee", "view");
   seed("lee", "Lee Park");
 
-  // Users: the access column says only Owner, Admin, Control or View Only; temporary access has a live countdown and a hover.
-  await page.goto(origin + "/users");
-  await page.getByRole("heading", { name: "Users", exact: true }).waitFor();
+  // People: the access column says only Owner, Admin, Control or View only; temporary access has a live countdown and a hover.
+  await page.goto(origin + "/people");
+  await page.getByRole("heading", { name: "People", exact: true }).waitFor();
   assert.equal(await page.getByRole("columnheader", { name: "Sign-in methods" }).count(), 0, "no sign-in methods column");
   const row = name => page.getByRole("row").filter({ hasText: name }).first();
-  assert.deepEqual(await page.getByRole("columnheader").allInnerTexts(), ["User", "Access", "Devices", "Last sign-in", "Actions"]);
-  assert.equal(await row("Kim Lee").locator("td:visible").nth(1).innerText(), "View Only");
+  assert.deepEqual(await page.getByRole("columnheader").allInnerTexts(), ["Person", "Access", "Computers", "Last sign-in", "Actions"]);
+  assert.equal(await row("Kim Lee").locator("td:visible").nth(1).innerText(), "View only");
   assert.equal(await row("Lee Park").locator("td:visible").nth(1).innerText(), "Control");
   assert.equal(await row("Owner").locator("td:visible").nth(1).innerText(), "Owner");
-  // Devices have their own column, not the user cell: "All devices" or a short list. The rows carry no dates but the sign-in column.
-  assert.equal(await row("Owner").locator("td:visible").nth(2).innerText(), "All devices");
+  // Devices have their own column, not the user cell: "All computers" or a short list. The rows carry no dates but the sign-in column.
+  assert.equal(await row("Owner").locator("td:visible").nth(2).innerText(), "All computers");
   assert.equal(await row("Kim Lee").locator("td:visible").nth(2).innerText(), "Test desktop");
   assert.doesNotMatch(await row("Kim Lee").locator("td:visible").nth(0).innerText(), /Test desktop/);
   assert.doesNotMatch(await page.getByRole("table").innerText(), /Signed in |Access ends /);
@@ -97,7 +97,7 @@ try {
   await transfer.waitFor();
   await page.keyboard.press("Escape");
   await transfer.waitFor({ state: "hidden" });
-  await page.goto(origin + "/users");
+  await page.goto(origin + "/people");
   await page.locator("[data-testid=access-pill]:visible").first().hover();
   const tip24 = page.locator("[data-side=top]").getByText(/^(Access ends|Expires) /).first();
   await tip24.waitFor();
@@ -106,7 +106,7 @@ try {
   await page.mouse.move(0, 0);
 
   // Another account's username: the old one is kept, and the row shows the new one.
-  await page.goto(origin + "/users");
+  await page.goto(origin + "/people");
   await button("More for Lee Park").click();
   await page.getByRole("menuitem", { name: "Change username" }).click();
   const rename = page.getByRole("dialog", { name: "Change Lee Park's username" });

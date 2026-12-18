@@ -126,14 +126,14 @@ export const globalFields: Field[] = [
 
 export const personalFields: Field[] = [
   { section: "General", key: "theme", label: "Theme", control: "select", options: [["dark", "Dark"], ["light", "Light"]] },
-  { section: "General", key: "clock", label: "Time format", tip: "Used in History, Sessions and hover details.", control: "select", options: [["12h", "12-hour"], ["24h", "24-hour"]] },
+  { section: "General", key: "clock", label: "Time format", tip: "Used in History, Active connections and hover details.", control: "select", options: [["12h", "12-hour"], ["24h", "24-hour"]] },
   { section: "General", key: "check_updates", label: "Show available updates", control: "switch" },
   { section: "General", key: "fullscreen_on_start", label: "Start sessions in full screen", control: "switch" },
   { section: "General", key: "connect_access", label: "Default access", tip: "What Connect asks for. A device that allows less lowers it.", control: "select",
-    options: [["full", "Admin Control"], ["user", "Control"], ["view", "View Only"]] },
+    options: [["full", "Administrative"], ["user", "Control"], ["view", "View only"]] },
 ];
 
-/** The default access levels a role can ever have: Users never get Admin Control. */
+/** The default access levels a role can ever have: Users never get Administrative. */
 export const connectAccessOptions = (admin: boolean) => admin ? ["full", "user", "view"] : ["user", "view"];
 
 export const deviceFields: Field[] = [

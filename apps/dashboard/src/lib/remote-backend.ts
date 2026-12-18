@@ -4,6 +4,7 @@ import { failed, getState, hydrate, setState, type ServerData } from "./store";
 import { closeStream, connectStream, mountStream, sendKeys } from "./stream";
 import { formatDate, formatTime } from "./clock";
 import { isAdmin } from "./access";
+import { markReachable, markUnreachable } from "./reachability";
 import { forgetSetupCode, setupCodeFromLink } from "./setup-code";
 import type { Access, AuthSettings, Me, OutgoingInvitation, Passkey, PersonalSettings, ReleaseCheck, SignInMethods } from "./types";
 
@@ -256,6 +257,7 @@ export async function dashboard() {
   const data = await call<Partial<ServerData>>("GET", "/api/dashboard");
   if (request !== generation) return;
   hydrate(data);
+  markReachable();
   refresh ??= setInterval(async () => {
     if (document.visibilityState !== "visible" || polling) return;
     const id = generation;
@@ -276,10 +278,13 @@ export async function dashboard() {
           if (id === generation && session.me?.pendingApproval) setState({ me: await signedIn(session.me) });
         }
       }
-      if (!response.ok) return;
+      if (!response.ok) { if (response.status >= 500) markUnreachable(); return; }
       const fresh = await response.json() as Partial<ServerData>;
-      if (id === generation) hydrate(fresh);
-    } catch { /* Keep the last snapshot during a transient outage. */ }
+      if (id === generation) { hydrate(fresh); markReachable(); }
+    } catch {
+      // Keep the last snapshot during an outage, and let the shell say how old it is.
+      if (id === generation) markUnreachable();
+    }
     finally { polling = false; }
   }, 5000);
 }

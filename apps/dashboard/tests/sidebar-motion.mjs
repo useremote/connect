@@ -33,8 +33,8 @@ async function open(reducedMotion) {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ username: "owner", name: "Owner", password }),
   }).then(r => r.status), crypto.randomUUID());
   cookies ??= await context.cookies();
-  await page.goto(origin + "/users");
-  await page.getByRole("heading", { name: "Users", exact: true }).waitFor();
+  await page.goto(origin + "/people");
+  await page.getByRole("heading", { name: "People", exact: true }).waitFor();
   return { context, page };
 }
 

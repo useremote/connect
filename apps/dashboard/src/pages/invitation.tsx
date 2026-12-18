@@ -29,12 +29,19 @@ export function InvitationPage() {
   const [code, setCode] = useState("");
   const [busy, setBusy] = useState<"passkey" | "key" | "password" | null>(null);
   const [error, setError] = useState("");
+  /** Why the link can't be used: the server's words when it answered, or null while it is fine or still checking. */
+  const [unusable, setUnusable] = useState<{ reason: string; offline: boolean } | null>(null);
+  const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
     if (!token) return;
-    call<Preview>("POST", "/api/invitations/preview", { token }).then(setPreview,
-      e => setError(e instanceof Error ? e.message : "This invitation is invalid or expired."));
-  }, []);
+    setUnusable(null);
+    call<Preview>("POST", "/api/invitations/preview", { token }).then(setPreview, e => {
+      // fetch itself failing means the server wasn't reached; anything else is the server saying no.
+      const offline = e instanceof TypeError;
+      setUnusable({ offline, reason: offline ? "Check your internet connection, then try again." : e instanceof Error ? e.message : "This invitation is invalid or expired." });
+    });
+  }, [attempt]);
 
   const accept = async () => {
     await call("POST", "/api/invitations/accept", { token, pin });
@@ -104,6 +111,24 @@ export function InvitationPage() {
   );
   const switchMode = (next: Mode) => { setMode(next); setPassword(""); setAgain(""); setCode(""); setError(""); };
 
+  if (token && unusable) {
+    return (
+      <PageCenter>
+        <LayerCard className="grid w-full max-w-sm gap-5 px-6 py-5">
+          <div className="grid gap-1.5">
+            <Text as="h1" variant="heading" size="lg">{unusable.offline ? "Couldn't reach Remote" : "This invitation can't be used"}</Text>
+            <Text variant="secondary">{unusable.reason}</Text>
+            {!unusable.offline && <Text variant="secondary">Invitations work once and last ten minutes. Ask the person who invited you for a new link and PIN.</Text>}
+          </div>
+          <div className="grid gap-2">
+            {unusable.offline && <Button variant="primary" onClick={() => setAttempt(a => a + 1)}>Try again</Button>}
+            <Button onClick={() => location.assign("/sign-in")}>I already have an account</Button>
+          </div>
+        </LayerCard>
+      </PageCenter>
+    );
+  }
+
   if (!token && !me) {
     return (
       <PageCenter>
@@ -128,6 +153,7 @@ export function InvitationPage() {
           {token && !me && (mode === "create" || mode === "create-password") && (
             <Text variant="secondary">The owner approves your access after you sign up.</Text>
           )}
+          {token && !preview && <Text variant="secondary" role="status">Checking your invitation</Text>}
         </div>
         <form className="grid gap-4 text-base" onSubmit={e => { e.preventDefault(); submit(); }}>
           {me ? <Text>Signed in as {me.name} ({me.username})</Text> : mode === "create" || mode === "create-password" ? <>

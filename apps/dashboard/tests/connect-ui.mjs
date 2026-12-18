@@ -25,7 +25,7 @@ const { createSession, hashToken, load, memberSession, update } = await import("
 const id = "a".repeat(32);
 const name = "Lab desktop";
 const credential = randomBytes(32).toString("base64url");
-const modes = { full: "Admin Control", user: "Control", view: "View Only" };
+const modes = { full: "Administrative", user: "Control", view: "View only" };
 const members = Object.keys(modes);
 const username = access => access;
 const expiry = Date.now() + 600_000;
@@ -213,7 +213,7 @@ try {
     await entry.first().waitFor({ state: "hidden" });
     assert.equal(await page.getByRole("button", { name: `More actions for ${name}` }).count(), key === "owner" || key === "admin-member" ? 1 : 0, "the Owner and Admins manage devices");
     if (key === "owner") {
-      await page.getByRole("button", { name: `Connect to ${name} in View Only mode` }).click();
+      await page.getByRole("button", { name: `Connect to ${name} in View only mode` }).click();
     } else if (width < 640) {
       await trigger.tap();
       await modeItem(page, access).tap();
@@ -314,9 +314,9 @@ try {
     assert.equal(await savePreference(viewer, { connect_access: "bogus" }), 400);
     assert.equal(await savePreference(viewer, { connect_access: "user" }), 200);
     await viewer.goto(origin + "/devices");
-    await viewer.getByRole("button", { name: `Connect to ${name} in View Only mode` }).waitFor();
+    await viewer.getByRole("button", { name: `Connect to ${name} in View only mode` }).waitFor();
     assert.match(await paletteHint(viewer), new RegExp(`${modes.view}$`), "the palette lowers the default to what the device allows");
-    await viewer.getByRole("button", { name: `Connect to ${name} in View Only mode` }).click();
+    await viewer.getByRole("button", { name: `Connect to ${name} in View only mode` }).click();
     await viewer.waitForURL(`**/session/${id}?access=view`);
     await activeMode(viewer).waitFor();
     assert.equal(starts.at(-1).access, "view");
@@ -339,7 +339,7 @@ try {
   await modeItem(member, "user").click();
   await member.getByRole("heading", { name: "Waiting for approval" }).waitFor();
   await owner.goto(origin + "/sessions");
-  await owner.getByText("Awaiting approval", { exact: true }).waitFor();
+  await owner.getByText("Waiting for approval", { exact: true }).waitFor();
   for (const width of [1280, 390]) {
     await owner.setViewportSize({ width, height: 800 });
     for (const text of ["Test Member", username("full")])
@@ -365,7 +365,7 @@ try {
   assert.equal(starts.at(-1).permissions.elevated, false);
   // From Devices the admin can cancel or confirm replacing this exact session.
   await owner.goto(origin + "/devices");
-  const connect = owner.getByRole("button", { name: `Connect to ${name} in View Only mode` });
+  const connect = owner.getByRole("button", { name: `Connect to ${name} in View only mode` });
   try {
     await connect.focus();
   } catch (cause) {

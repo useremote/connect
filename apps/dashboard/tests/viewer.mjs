@@ -557,8 +557,8 @@ viewerChecks: try {
     assert.equal(await page.evaluate(() => settings().stream_fps), 0);
     // Access: the current level is marked, a change asks first and Cancel changes nothing.
     assert.equal(await page.getByRole("button", { name: "Control", exact: true }).getAttribute("aria-pressed"), "true");
-    await page.getByRole("button", { name: "View Only" }).click();
-    await page.getByRole("dialog", { name: "Switch to View Only?" }).getByRole("button", { name: "Cancel" }).click();
+    await page.getByRole("button", { name: "View only" }).click();
+    await page.getByRole("dialog", { name: "Switch to View only?" }).getByRole("button", { name: "Cancel" }).click();
     assert.equal(await page.evaluate(() => stats().access), "user");
     // Advanced options are set outside the popover: the popup holds them, not the toolbar.
     await page.evaluate(() => setState({ sessionSettings: { test: { ...settings(), stream_adaptive: false, stream_bitrate_auto: false, stream_bitrate: 19000 } } }));
@@ -573,7 +573,7 @@ viewerChecks: try {
       assert.ok(Math.max(...widths) - Math.min(...widths) <= 1, `Segment widths: ${widths.join(", ")}`);
       assert.equal(await group.getByRole("button", { pressed: true }).count(), 1);
     }
-    assert.deepEqual(await groups[1].getByRole("button").allTextContents(), ["Admin Control", "Control", "View Only"]);
+    assert.deepEqual(await groups[1].getByRole("button").allTextContents(), ["Administrative", "Control", "View only"]);
     if (process.env.VIEWER_CAPTURE) {
       await page.screenshot({path: resolve(process.env.VIEWER_CAPTURE, "stream-panel.png")});
       const viewport = page.viewportSize();

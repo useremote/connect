@@ -146,17 +146,24 @@ try {
   await page.setViewportSize({ width: 1280, height: 720 });
   let invitationBody;
   page.on("request", r => { if (r.url().endsWith("/api/invitations") && r.method() === "POST") invitationBody = r.postDataJSON(); });
-  await page.goto(origin + "/users");
-  await button("Invite user").click();
+  await page.goto(origin + "/people");
+  await button("Invite someone").click();
   const dialog = page.getByRole("dialog");
   await dialog.waitFor();
-  assert.ok(await button("Create invite").isDisabled());
+  // Nothing is shared until a computer is chosen, and the dialog says so beside the button.
+  assert.ok(await button("Create invitation").isDisabled());
+  await dialog.getByText("Choose at least one computer.", { exact: true }).waitFor();
   const accessSelect = dialog.getByRole("combobox", { name: "Access", exact: false }).first();
+  assert.ok((await dialog.locator("label, [id$='-label']").allInnerTexts()).some(text => /^Access/.test(text)));
+  assert.match(await accessSelect.innerText(), /View only/, "View only is the safe start");
+  assert.equal(await dialog.getByLabel("Email").count(), 0, "invitations have no email");
+  // Role, extra permissions, computers added later and the duration wait under Advanced.
+  assert.equal(await dialog.getByLabel("Access duration").count(), 0, "Advanced starts closed");
+  await button("Advanced").click();
   const labels = await dialog.locator("label, [id$='-label']").allInnerTexts();
   assert.ok(labels.some(text => /^Role/.test(text)), "the Owner chooses a role");
-  assert.ok(labels.some(text => /^Access/.test(text)));
-  assert.match(await accessSelect.innerText(), /Choose access/);
-  assert.equal(await dialog.getByLabel("Email").count(), 0, "invitations have no email");
+  const later = dialog.getByRole("checkbox", { name: "All computers, including ones added later" });
+  assert.equal(await later.isChecked(), false, "computers added later are never shared by default");
   const duration = dialog.getByLabel("Access duration");
   assert.equal(await duration.getAttribute("inputmode"), "numeric");
   await shot("invite-empty");
@@ -167,9 +174,9 @@ try {
   await page.getByRole("option", { name: "Control", exact: true }).click();
   assert.equal(await dialog.getByRole("checkbox", { name: "Clipboard sync" }).isChecked(), false, "clipboard is opt-in");
   // Remote generates the PIN.
-  assert.ok(await button("Create invite").isEnabled());
-  const devicesButton = dialog.getByRole("button", { name: /^Devices/ });
-  assert.match(await devicesButton.innerText(), /All devices/);
+  assert.ok(await button("Create invitation").isDisabled());
+  const devicesButton = dialog.getByRole("button", { name: /^Computers/ });
+  assert.match(await devicesButton.innerText(), /Choose computers/);
   await devicesButton.click();
   const deviceItems = page.getByRole("menuitemcheckbox");
   await deviceItems.first().waitFor();
@@ -178,25 +185,26 @@ try {
   await page.getByRole("menuitemcheckbox", { name: "Studio desktop" }).click();
   await shot("invite-devices-open");
   await page.keyboard.press("Escape");
-  assert.match(await devicesButton.innerText(), /2 devices/);
+  assert.match(await devicesButton.innerText(), /2 computers/);
+  assert.ok(await button("Create invitation").isEnabled());
   // The latest poll loses a selection. Preserve it and block creation until the owner reselects or it returns.
   const removed = update(d => d.devices.splice(d.devices.findIndex(x => x.name === "Test desktop"), 1)[0]);
-  await dialog.getByText(/A selected device is no longer available/).waitFor({ timeout: 15000 });
-  assert.ok(await button("Create invite").isDisabled());
+  await dialog.getByText(/A chosen computer is no longer available/).first().waitFor({ timeout: 15000 });
+  assert.ok(await button("Create invitation").isDisabled());
   update(d => d.devices.unshift(removed));
-  await dialog.getByText(/A selected device is no longer available/).waitFor({ state: "hidden", timeout: 15000 });
-  assert.match(await devicesButton.innerText(), /2 devices/);
+  await dialog.getByText(/A chosen computer is no longer available/).first().waitFor({ state: "hidden", timeout: 15000 });
+  assert.match(await devicesButton.innerText(), /2 computers/);
   assert.equal(await dialog.getByLabel("PIN").count(), 0);
   await duration.fill("0");
   await dialog.getByText("1 to 8760 hours.", { exact: true }).waitFor();
-  assert.ok(await button("Create invite").isDisabled());
+  assert.ok(await button("Create invitation").isDisabled());
   await shot("invite-duration-error");
   await duration.fill("2");
   await shot("invite");
   await page.setViewportSize({ width: 390, height: 844 });
   await shot("invite-mobile");
-  await button("Create invite").tap();
-  await page.getByText("Invite link ready", { exact: true }).waitFor();
+  await button("Create invitation").tap();
+  await page.getByText("Invitation ready", { exact: true }).waitFor();
   await dialog.getByText("10 minutes", { exact: false }).waitFor();
   await shot("invite-mobile-link-ready");
   const link = await dialog.getByLabel("Invite link").inputValue();
@@ -265,24 +273,27 @@ try {
     await page.setViewportSize({ width, height: 800 });
     await button("Approve").first().waitFor();
     await button("Approve").first().click();
-    await page.getByText(/^Grant .*Invited Friend \(friend\)/).waitFor();
+    await page.getByText(/^Invited Friend \(friend\) gets /).waitFor();
     await shot("approval-" + width);
     await page.keyboard.press("Escape");
-    await page.getByText("Approve device access?").waitFor({ state: "hidden" });
-    await button("Invite user").click();
+    await page.getByText("Approve Invited Friend?").waitFor({ state: "hidden" });
+    await button("Invite someone").click();
     await dialog.waitFor();
     await shot("invite-start-" + width);
     await dialog.getByRole("combobox", { name: "Access", exact: false }).first().click();
     await page.getByRole("option", { name: "View only", exact: true }).waitFor();
     await shot("invite-select-open-" + width);
     await page.getByRole("option", { name: "View only", exact: true }).click();
+    await button("Advanced").click();
     assert.equal(await dialog.getByRole("checkbox", { name: "Terminal" }).isDisabled(), true, "View only has no terminal");
+    // Every computer, now and later, only when ticked.
+    await dialog.getByRole("checkbox", { name: "All computers, including ones added later" }).click();
     await dialog.getByLabel("Access duration").fill("24");
     await shot("invite-filled-" + width);
-    await button("Create invite").scrollIntoViewIfNeeded();
-    assert.ok(await button("Create invite").isVisible());
-    await button("Create invite").click();
-    await page.getByText("Invite link ready", { exact: true }).waitFor();
+    await button("Create invitation").scrollIntoViewIfNeeded();
+    assert.ok(await button("Create invitation").isVisible());
+    await button("Create invitation").click();
+    await page.getByText("Invitation ready", { exact: true }).waitFor();
     assert.ok(await button("Copy link").isVisible());
     await shot("invite-link-ready-" + width);
     assert.equal(invitationBody.access, "view");
@@ -300,7 +311,7 @@ try {
   // Permissions: role, Control or View only, extra permissions one by one, devices and when access ends.
   // A tall window keeps the save toast clear of the second dialog's button.
   await page.setViewportSize({ width: 1280, height: 1200 });
-  await page.goto(origin + "/users");
+  await page.goto(origin + "/people");
   await openPermissions("Invited Friend");
   const permissionDialog = page.getByRole("dialog", { name: "Permissions for Invited Friend" });
   await permissionDialog.getByRole("combobox", { name: "Role" }).click();
@@ -355,7 +366,7 @@ try {
   await permissionDialog.waitFor({ state: "hidden" });
   const ending = load().grants.find(g => g.userId === idOf("friend")).expiresAt;
   assert.ok(ending > Date.now() + 3_500_000 && ending < Date.now() + 3_700_000);
-  // The Users page shows only Owner, Admin, Control or View Only, with a small live countdown beside temporary access.
+  // The People page shows only Owner, Admin, Control or View only, with a small live countdown beside temporary access.
   await page.reload();
   await page.locator("[data-testid=access-pill]:visible").first().waitFor();
   assert.match(await page.locator("[data-testid=access-pill]:visible").first().innerText(), /^0:(59|58):\d\d$/);
@@ -378,7 +389,7 @@ try {
   await page.getByRole("heading", { name: "Account settings", level: 1 }).waitFor();
   await page.getByRole("heading", { name: "Profile" }).waitFor();
   await page.getByRole("heading", { name: "Sign-in methods" }).waitFor();
-  await button("Edit").click();
+  await button("Edit profile").click();
   const profile = page.getByRole("dialog", { name: "Edit profile" });
   await profile.getByLabel(/^Name\*?$/).fill("Owner Renamed");
   await profile.getByRole("button", { name: "Save" }).click();
@@ -520,7 +531,8 @@ try {
   });
   assert.equal(load().ownerPreferences, undefined);
   await member.goto(origin + "/users");
-  await member.getByRole("heading", { name: "Users" }).waitFor();
+  // The old address still arrives at People.
+  await member.getByRole("heading", { name: "People" }).waitFor();
   assert.equal(await member.getByRole("button", { name: /Permissions for/ }).count(), 0);
   assert.equal(await member.getByRole("button", { name: /^More for/ }).count(), 0, "a User has no row actions");
   await member.goto(origin + "/account");

@@ -225,7 +225,7 @@ try {
 
     const connectWith = async (viewer, mode) => {
       await button(viewer, "Choose access for " + name).click();
-      await viewer.getByRole("menuitem", { name: { full: "Admin Control", user: "Control", view: "View Only" }[mode], exact: true }).click();
+      await viewer.getByRole("menuitem", { name: { full: "Administrative", user: "Control", view: "View only" }[mode], exact: true }).click();
     };
     await connectWith(page, "full");
     const canvas = page.locator("canvas");
@@ -380,7 +380,7 @@ try {
       assert.equal(await member.evaluate(async () => (await fetch("/api/dashboard")).status), 401);
       console.log(i, access, "grant expired: stream ended live and the member was signed out");
     }
-    await page.goto(origin + "/users");
+    await page.goto(origin + "/people");
     await button(page, "Delete access").click();
     await page.getByRole("dialog").getByRole("button", { name: /Delete access/ }).click();
     await view.waitFor({ state: "detached" });

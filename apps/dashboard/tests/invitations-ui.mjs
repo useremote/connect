@@ -1,4 +1,4 @@
-// Users > Invitations: links nobody has used yet, with who made them, a live countdown, Copy link, Copy PIN and Delete.
+// People > Invitations: links nobody has used yet, with who made them, a live countdown, Copy link, Copy PIN and Delete.
 // Offline: a temporary data folder, a headless browser, nothing mailed. Set REMOTE_EVIDENCE to a folder to keep screenshots.
 import { chromium } from "playwright-core";
 import { once } from "node:events";
@@ -29,9 +29,9 @@ async function open(token, { width = 1280, height = 900, scheme = "light", invit
     "Set-Cookie": `__Host-remote_session=${token}; Path=/; Secure; HttpOnly; SameSite=Strict`,
   } }));
   await page.goto(`${origin}/test-cookie`);
-  await page.goto(origin + "/users");
+  await page.goto(origin + "/people");
   if (invitations) await page.getByRole("heading", { name: "Invitations", exact: true }).waitFor();
-  else await page.getByRole("heading", { name: "Users", exact: true }).waitFor();
+  else await page.getByRole("heading", { name: "People", exact: true }).waitFor();
   return page;
 }
 const shot = async (page, name) => {
@@ -84,7 +84,7 @@ try {
   await rows.nth(3).waitFor();
   assert.equal(await rows.count(), 4, "the Owner sees every invitation");
   const text = await owner.locator("section", { has: owner.getByRole("heading", { name: "Invitations" }) }).innerText();
-  for (const shown of ["Studio desktop", "User invitation", "Admin invitation", "Alice Admin", "Olive Owner (you)", "All devices", "Living room PC, Build server"])
+  for (const shown of ["Studio desktop", "Invitation", "Admin invitation", "Alice Admin", "Olive Owner (you)", "All computers, including ones added later", "Living room PC, Build server"])
     assert.ok(text.includes(shown), shown);
   assert.doesNotMatch(text, /Ignored label|Archived label|nobody has used yet/);
   // The link and PIN are never on the page.
@@ -108,10 +108,10 @@ try {
 
   // Copy PIN and Copy link put exactly what was made on the clipboard.
   const danaRow = rows.filter({ hasText: "Studio desktop" });
-  await danaRow.getByRole("button", { name: "Copy PIN for User invitation" }).click();
+  await danaRow.getByRole("button", { name: "Copy PIN for Invitation" }).click();
   await owner.getByText("PIN copied", { exact: true }).waitFor();
   assert.equal(await owner.evaluate(() => navigator.clipboard.readText()), dana.pin);
-  await danaRow.getByRole("button", { name: "Copy link for User invitation" }).click();
+  await danaRow.getByRole("button", { name: "Copy link for Invitation" }).click();
   await owner.getByText("Link copied", { exact: true }).waitFor();
   assert.equal(await owner.evaluate(() => navigator.clipboard.readText()), dana.url);
   // The old link offers no copy.
@@ -136,13 +136,14 @@ try {
   await shot(dark, "invitations-owner-1280-dark");
 
   // The invite dialog has no label. A new Admin invitation shows its PIN in a box with a copy button.
-  await owner.getByRole("button", { name: "Invite user", exact: true }).first().click();
-  const dialog = owner.getByRole("dialog", { name: "Invite user" });
+  await owner.getByRole("button", { name: "Invite someone", exact: true }).first().click();
+  const dialog = owner.getByRole("dialog", { name: "Invite someone" });
   assert.equal(await dialog.getByLabel("Label").count(), 0);
+  await dialog.getByRole("button", { name: "Advanced", exact: true }).click();
   await dialog.getByRole("combobox", { name: "Role" }).click();
   await owner.getByRole("option", { name: "Admin" }).click();
-  await dialog.getByRole("button", { name: "Create invite" }).click();
-  const ready = owner.getByRole("dialog", { name: "Invite link ready" });
+  await dialog.getByRole("button", { name: "Create invitation" }).click();
+  const ready = owner.getByRole("dialog", { name: "Invitation ready" });
   const shownPin = await ready.locator("code").first().innerText();
   assert.match(shownPin, /^[0-9A-F]{6}$/);
   await ready.getByRole("button", { name: "Copy PIN" }).click();
@@ -173,9 +174,9 @@ try {
   await guest.close();
 
   // Delete asks first, then the link stops working.
-  await danaRow.getByRole("button", { name: "Delete User invitation" }).click();
+  await danaRow.getByRole("button", { name: "Delete Invitation" }).click();
   const confirm = owner.getByRole("dialog", { name: "Delete invitation?" });
-  await confirm.getByText(/User invitation stop working now/).waitFor();
+  await confirm.getByText(/for Invitation stop working now/).waitFor();
   await shot(owner, "invitations-delete-1280");
   await confirm.getByRole("button", { name: "Delete invitation" }).click();
   await owner.getByText("Invitation deleted", { exact: true }).waitFor();

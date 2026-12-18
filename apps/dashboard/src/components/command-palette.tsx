@@ -71,8 +71,8 @@ export function AppCommandPalette() {
         id: "pages",
         label: "Pages",
         items: [
-          { id: "p-sessions", title: "Sessions", hint: "Page", icon: <MonitorPlayIcon size={16} />, run: () => navigate("/sessions") },
-          { id: "p-users", title: "Users", hint: "Page", icon: <UsersIcon size={16} />, run: () => navigate("/users") },
+          { id: "p-sessions", title: "Active connections", hint: "Page", icon: <MonitorPlayIcon size={16} />, run: () => navigate("/sessions") },
+          { id: "p-users", title: "People", hint: "Page", icon: <UsersIcon size={16} />, run: () => navigate("/people") },
           { id: "p-history", title: "History", hint: "Page", icon: <ClockCounterClockwiseIcon size={16} />, run: () => navigate("/history") },
           { id: "p-settings", title: "Settings", hint: "Page", icon: <GearSixIcon size={16} />, run: () => navigate("/settings") },
           { id: "p-auth", title: "Account settings", hint: "Page", icon: <UserGearIcon size={16} />, run: () => navigate("/account") },
@@ -83,7 +83,7 @@ export function AppCommandPalette() {
         label: "Actions",
         items: [
           ...(isOwner ? [{ id: "a-add", title: "Add device", hint: "Action", icon: <PlusIcon size={16} />, run: () => openDialog("add-device") }] : []),
-          ...(isOwner ? [{ id: "a-invite", title: "Invite user", hint: "Action", icon: <UserPlusIcon size={16} />, run: () => openDialog("invite") }] : []),
+          ...(isOwner ? [{ id: "a-invite", title: "Invite someone", hint: "Action", icon: <UserPlusIcon size={16} />, run: () => openDialog("invite") }] : []),
         ],
       },
     ];

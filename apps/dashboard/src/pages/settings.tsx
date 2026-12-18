@@ -10,6 +10,9 @@ import { ScopeSettings } from "../components/scope-settings";
 import { UpdateChannelSection } from "../components/update";
 import { TransferOwnership } from "../components/transfer-ownership";
 import { AppShell } from "../components/shell";
+import { Button } from "@cloudflare/kumo/components/button";
+import { StethoscopeIcon } from "@phosphor-icons/react";
+import { navigate } from "../lib/router";
 
 export function SettingsPage() {
   return (
@@ -24,9 +27,10 @@ const personal = [...personalFields, ...sessionFields];
 const defaults: PersonalSettings = { ...defaultSessionSettings, theme: "dark", clock: "12h", check_updates: false, fullscreen_on_start: false, connect_access: "view" };
 const serverFields = globalFields.filter(field => field.key !== "check_updates" && field.key !== "fullscreen_on_start");
 const ownershipLabels = ["Ownership", "Transfer ownership"];
+const diagnosticsLabels = ["Diagnostics", "Server diagnostics", "Run tests", "Troubleshoot"];
 const words = (fields: typeof personal) => fields.flatMap(f => [f.section, f.label, f.help ?? "", f.tip ?? ""]);
 const personalWords = words(personal);
-const serverWords = [...words(serverFields), ...ownershipLabels, "Updates", "Update channel", "Installed version"];
+const serverWords = [...words(serverFields), ...ownershipLabels, ...diagnosticsLabels, "Updates", "Update channel", "Installed version"];
 
 // ---------- general ----------
 
@@ -42,7 +46,7 @@ function General() {
   const savedPreferences = useStore(s => s.personal);
   const [preferences, setPreferences] = useState(savedPreferences);
   const [saving, setSaving] = useState(false);
-  // Users never see Admin Control as a default.
+  // Users never see Administrative as a default.
   const levels = connectAccessOptions(admin);
   const personalForRole = personal.filter(f => admin || f.key !== "check_updates").map(f => f.key === "connect_access" ? { ...f, options: f.options?.filter(([value]) => levels.includes(String(value))) } : f);
   useEffect(() => setPreferences(savedPreferences), [savedPreferences]);
@@ -84,6 +88,11 @@ function General() {
           extra={<UpdateChannelSection />} />
         {owner && (
           <SettingsSearchScope query={query}>
+            <SettingsSection title="Diagnostics" labels={diagnosticsLabels}>
+              <SettingRow label="Server diagnostics" help="Check that Remote Server is set up correctly and can be reached, and fix what can be fixed from here.">
+                <Button icon={<StethoscopeIcon />} onClick={() => navigate("/settings/diagnostics")}>Run tests</Button>
+              </SettingRow>
+            </SettingsSection>
             <SettingsSection title="Ownership" labels={ownershipLabels}>
               <SettingRow label="Transfer ownership">
                 <TransferOwnership />

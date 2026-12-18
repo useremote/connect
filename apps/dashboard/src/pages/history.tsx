@@ -7,13 +7,13 @@ import { Select } from "@cloudflare/kumo/components/select";
 import { Table } from "@cloudflare/kumo/components/table";
 import { Tabs } from "@cloudflare/kumo/components/tabs";
 import { Tooltip } from "@cloudflare/kumo/components/tooltip";
-import { ClockCounterClockwiseIcon, DownloadSimpleIcon, TrashIcon } from "@phosphor-icons/react";
+import { ClockCounterClockwiseIcon, DownloadSimpleIcon, FunnelSimpleIcon, TrashIcon } from "@phosphor-icons/react";
 import type { Access, AuditEvent, HistoryEntry } from "../lib/types";
 import { navigate } from "../lib/router";
 import { actions, useStore } from "../lib/store";
 import { useClock } from "../lib/clock";
 import { isAdmin } from "../lib/access";
-import { Card, ConfirmDialog, PageHeader, SearchInput } from "../components/common";
+import { Card, ConfirmDialog, PageHeader, SearchInput, cx } from "../components/common";
 import { AppShell } from "../components/shell";
 
 type Tab = "sessions" | "activity" | "security";
@@ -27,7 +27,7 @@ function HistoryTabs({ value, owner }: { value: Tab; owner: boolean }) {
       variant="underline"
       value={value}
       onValueChange={(v) => navigate(paths[v as Tab])}
-      tabs={[{ value: "sessions", label: "Sessions" }, ...(owner ? [{ value: "activity", label: "Activity" }, { value: "security", label: "Security" }] : [])]}
+      tabs={[{ value: "sessions", label: "Past connections" }, ...(owner ? [{ value: "activity", label: "Activity" }, { value: "security", label: "Security" }] : [])]}
       listClassName="w-full border-b border-kumo-line"
     />
   );
@@ -52,13 +52,30 @@ const tagChoices: Record<EventKind, Record<string, string>> = {
   security: { all: "All security", "Sign-in": "Sign-ins", Pairing: "Pairing", Invite: "Invites", User: "Access", Settings: "Settings", Power: "Power", Files: "Files", History: "History changes" },
 };
 
-const modeLabel: Record<Access | "", string> = { full: "Admin Control", user: "Control", view: "View Only", "": "Not recorded" };
+const modeLabel: Record<Access | "", string> = { full: "Administrative", user: "Control", view: "View only", "": "Not recorded" };
 
-function NoRows({ empty }: { empty: boolean }) {
+/** What each view lists once there is something, named so an empty view says what will appear there. */
+const emptyText: Record<Tab, { title: string; description: string }> = {
+  sessions: { title: "No past connections yet", description: "Each connection is listed here after it ends. Connections happening now are in Active connections." },
+  activity: { title: "No activity yet", description: "Connections, computers coming online and other everyday events appear here." },
+  security: { title: "No security events yet", description: "Sign-ins, pairing, invitations, permission changes and history changes are recorded here." },
+};
+
+function NoRows({ empty, tab, onClear }: { empty: boolean; tab: Tab; onClear: () => void }) {
   return empty ? (
-    <Empty size="sm" icon={<ClockCounterClockwiseIcon size={32} className="text-kumo-inactive" />} title="Nothing here yet" className="py-12" />
+    <Empty size="sm" icon={<ClockCounterClockwiseIcon size={32} className="text-kumo-inactive" />} title={emptyText[tab].title} description={emptyText[tab].description} className="py-12" />
   ) : (
-    <Empty size="sm" icon={<ClockCounterClockwiseIcon size={32} className="text-kumo-inactive" />} title="Nothing matches" className="py-12" />
+    <Empty size="sm" icon={<ClockCounterClockwiseIcon size={32} className="text-kumo-inactive" />} title="Nothing matches these filters"
+      contents={<Button onClick={onClear}>Clear filters</Button>} className="py-12" />
+  );
+}
+
+/** Below 640px the extra filters wait behind a button, so the list is not pushed off the screen. */
+function FilterToggle({ open, onChange, active }: { open: boolean; onChange: (open: boolean) => void; active: number }) {
+  return (
+    <Button className="sm:hidden" icon={<FunnelSimpleIcon />} aria-expanded={open} onClick={() => onChange(!open)}>
+      {active ? `Filters (${active})` : "Filters"}
+    </Button>
   );
 }
 
@@ -88,6 +105,9 @@ function SessionHistory({ owner }: { owner: boolean }) {
   const [mode, setMode] = useState("all");
   const [deleting, setDeleting] = useState<HistoryEntry | null>(null);
   const [clearing, setClearing] = useState(false);
+  const [filtersOpen, setFiltersOpen] = useState(false);
+  const activeFilters = [device, reason, day, person !== "all" ? person : "", mode !== "all" ? "mode" : ""].filter(Boolean).length;
+  const clearFilters = () => { setSearch(""); setDay(""); setDevice(""); setReason(""); setPerson("all"); setMode("all"); };
   const people = [...new Set(history.map((h) => h.user))].sort((a, b) => a.localeCompare(b));
   const options = (field: "device" | "result", label: string) => [
     { value: "", label }, ...[...new Set(history.map(h => h[field]).filter(Boolean))].sort().map(value => ({ value, label: value })),
@@ -101,12 +121,14 @@ function SessionHistory({ owner }: { owner: boolean }) {
   );
   return (
     <>
-      <div className="flex flex-wrap items-center justify-between gap-3">
+      {history.length > 0 && <div className="flex flex-wrap items-center justify-between gap-3">
         <span className="text-base text-kumo-subtle">
-          {rows.length} {rows.length === 1 ? "session" : "sessions"}
+          {rows.length} {rows.length === 1 ? "connection" : "connections"}
         </span>
         <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
-          <SearchInput label="Search history" value={search} onChange={setSearch} className="min-w-0 basis-full sm:w-60 sm:basis-auto sm:flex-none" />
+          <SearchInput label="Search past connections" value={search} onChange={setSearch} className="min-w-0 flex-1 basis-52 sm:w-60 sm:flex-none sm:basis-auto" />
+          <FilterToggle open={filtersOpen} onChange={setFiltersOpen} active={activeFilters} />
+          <div className={cx("w-full flex-wrap items-center gap-2 sm:contents", filtersOpen ? "flex" : "hidden")}>
           <Select aria-label="Device" className="w-40" items={options("device", "All devices")} value={device} onValueChange={v => setDevice(v ?? "")} />
           <Select aria-label="Disconnect reason" className="w-44" items={options("result", "All reasons")} value={reason} onValueChange={v => setReason(v ?? "")} />
           <Input aria-label="Local start date" type="date" value={day} onChange={e => setDay(e.currentTarget.value)} />
@@ -126,6 +148,7 @@ function SessionHistory({ owner }: { owner: boolean }) {
             onValueChange={(v) => setMode(v as string)}
             items={{ all: "All modes", full: modeLabel.full, user: modeLabel.user, view: modeLabel.view, "": modeLabel[""] }}
           />
+          </div>
           <Button icon={<DownloadSimpleIcon />} disabled={rows.length === 0} onClick={() => exportSessions(rows)}>
             Export CSV
           </Button>
@@ -135,17 +158,17 @@ function SessionHistory({ owner }: { owner: boolean }) {
             </Button>
           )}
         </div>
-      </div>
+      </div>}
       <Card>
         {rows.length === 0 ? (
-          <NoRows empty={history.length === 0} />
+          <NoRows empty={history.length === 0} tab="sessions" onClear={clearFilters} />
         ) : (
           <div className="overflow-x-auto whitespace-nowrap">
             <Table>
               <Table.Header>
                 <Table.Row>
-                  <Table.Head>Device</Table.Head>
-                  <Table.Head>User</Table.Head>
+                  <Table.Head>Computer</Table.Head>
+                  <Table.Head>Person</Table.Head>
                   <Table.Head>Mode</Table.Head>
                   <Table.Head>Started</Table.Head>
                   <Table.Head>Ended</Table.Head>
@@ -189,7 +212,7 @@ function SessionHistory({ owner }: { owner: boolean }) {
                               variant="ghost"
                               size="sm"
                               shape="square"
-                              aria-label={`Delete the ${h.device} session of ${dateTime(h.started)} from history`}
+                              aria-label={`Delete the ${h.device} connection of ${dateTime(h.started)} from history`}
                               icon={<TrashIcon />}
                               onClick={() => setDeleting(h)}
                             />
@@ -207,23 +230,23 @@ function SessionHistory({ owner }: { owner: boolean }) {
       <ConfirmDialog
         open={!!deleting}
         onOpenChange={(open) => !open && setDeleting(null)}
-        title="Delete this session from history?"
+        title="Delete this connection from history?"
         description={
           deleting && (
             <>
-              The {deleting.device} session by {deleting.user}, started {dateTime(deleting.started)}, is deleted for good. Activity and security
+              The {deleting.device} connection by {deleting.user}, started {dateTime(deleting.started)}, is deleted for good. Activity and security
               events are kept, and the deletion is recorded as a security event.
             </>
           )
         }
-        confirm="Delete session"
+        confirm="Delete connection"
         onConfirm={() => deleting && void actions.deleteHistorySession(deleting.id)}
       />
       <ConfirmDialog
         open={clearing}
         onOpenChange={setClearing}
-        title="Clear the session history?"
-        description={`All ${history.length} ended ${history.length === 1 ? "session is" : "sessions are"} deleted for good, including any hidden by filters. Running sessions, activity and security events are kept, and the clearing is recorded as a security event.`}
+        title="Clear past connections?"
+        description={`All ${history.length} past ${history.length === 1 ? "connection is" : "connections are"} deleted for good, including any hidden by filters. Active connections, activity and security events are kept, and the clearing is recorded as a security event.`}
         confirm="Clear history"
         onConfirm={() => void actions.clearHistory()}
       />
@@ -271,7 +294,7 @@ function Events({ kind }: { kind: EventKind }) {
   const noun = kind === "security" ? "security event" : "event";
   return (
     <>
-      <div className="flex flex-wrap items-center justify-between gap-3">
+      {events.length > 0 && <div className="flex flex-wrap items-center justify-between gap-3">
         <span className="text-base text-kumo-subtle">
           {rows.length} {rows.length === 1 ? noun : noun + "s"}
         </span>
@@ -291,27 +314,25 @@ function Events({ kind }: { kind: EventKind }) {
             </Button>
           )}
         </div>
-      </div>
+      </div>}
       <ConfirmDialog
         open={clearing}
         onOpenChange={setClearing}
         title="Clear the activity?"
-        description={`All ${events.length} activity ${events.length === 1 ? "event is" : "events are"} deleted for good, including any hidden by filters. Security events and session history are kept, and the clearing is recorded as a security event.`}
+        description={`All ${events.length} activity ${events.length === 1 ? "event is" : "events are"} deleted for good, including any hidden by filters. Security events and past connections are kept, and the clearing is recorded as a security event.`}
         confirm="Clear activity"
         onConfirm={() => void actions.clearActivity()}
       />
       <Card>
         {rows.length === 0 ? (
-          <NoRows
-            empty={events.length === 0}
-          />
+          <NoRows empty={events.length === 0} tab={kind} onClear={() => { setSearch(""); setTag("all"); }} />
         ) : (
           <div className="overflow-x-auto whitespace-nowrap">
             <Table>
               <Table.Header>
                 <Table.Row>
                   <Table.Head>Time</Table.Head>
-                  <Table.Head>User</Table.Head>
+                  <Table.Head>Person</Table.Head>
                   <Table.Head>Event</Table.Head>
                   <Table.Head>Target</Table.Head>
                   <Table.Head>Source</Table.Head>
