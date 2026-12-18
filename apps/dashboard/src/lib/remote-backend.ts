@@ -4,8 +4,8 @@ import { failed, getState, hydrate, setState, type ServerData } from "./store";
 import { closeStream, connectStream, mountStream, sendKeys } from "./stream";
 import { formatDate, formatTime } from "./clock";
 import { isAdmin } from "./access";
-import { markReachable, markUnreachable } from "./reachability";
 import { forgetSetupCode, setupCodeFromLink } from "./setup-code";
+import { markReachable, markUnreachable } from "./reachability";
 import type { Access, AuthSettings, Me, OutgoingInvitation, Passkey, PersonalSettings, ReleaseCheck, SignInMethods } from "./types";
 
 type RegistrationOptions = Parameters<typeof startRegistration>[0]["optionsJSON"];
@@ -65,8 +65,8 @@ export async function call<T>(method: string, path: string, body?: unknown): Pro
   const data = await res.json().catch(() => null);
   if (res.status === 403 && data?.reverify === true) throw new ReverificationRequired(typeof data.error === "string" ? data.error : "Confirm it's you.", typeof data.proof === "string" ? data.proof : undefined);
   if (!res.ok && Number.isInteger(data?.pinTries)) throw Object.assign(new Error(data.error), { pinTries: data.pinTries });
-  if (!res.ok) throw new Error(data?.error ?? `The server answered ${res.status}.`);
   if (!res.ok && data?.setupCodeNeeded === true) throw Object.assign(new Error(data.error), { setupCodeNeeded: true });
+  if (!res.ok) throw new Error(data?.error ?? `The server answered ${res.status}.`);
   return data as T;
 }
 
