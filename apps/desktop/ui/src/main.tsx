@@ -1,11 +1,12 @@
 import { render } from "preact";
-import { Fragment, useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { Fragment, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { getVersion } from "@tauri-apps/api/app";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { CSPProvider } from "@cloudflare/kumo/primitives/csp-provider";
 import { Badge } from "@cloudflare/kumo/components/badge";
 import { Banner } from "@cloudflare/kumo/components/banner";
+import { Breadcrumbs } from "@cloudflare/kumo/components/breadcrumbs";
 import { Button } from "@cloudflare/kumo/components/button";
 import { Dialog } from "@cloudflare/kumo/components/dialog";
 import { Input } from "@cloudflare/kumo/components/input";
@@ -14,7 +15,6 @@ import { LayerCard } from "@cloudflare/kumo/components/layer-card";
 import { Radio } from "@cloudflare/kumo/components/radio";
 import { Switch } from "@cloudflare/kumo/components/switch";
 import { Toasty, createKumoToastManager } from "@cloudflare/kumo/components/toast";
-import { Tabs } from "@cloudflare/kumo/components/tabs";
 import { Text } from "@cloudflare/kumo/components/text";
 import { Tooltip, TooltipProvider } from "@cloudflare/kumo/components/tooltip";
 import {
@@ -1443,7 +1443,7 @@ function SetupWalkthrough({ status, onStatus, onPair, onFinish, onCancel, stop }
             </Row>
           </LayerCard>
         )}
-        {step === 4 && <p className="text-sm text-kumo-subtle">{status.paired ? "Your dashboard is paired." : "You can pair from the Home tab any time."}</p>}
+        {step === 4 && <p className="text-sm text-kumo-subtle">{status.paired ? "Your dashboard is paired." : "You can pair from Home any time."}</p>}
         {error && <p role="alert" className="text-sm text-kumo-danger">{error}</p>}
         <div className="flex justify-between gap-2 border-t border-kumo-line pt-4">
           {step > 0 ? <Button type="button" disabled={busy || driverBusy} onClick={() => move(step - 1)}>Back</Button>
@@ -1467,29 +1467,38 @@ type SettingsDraft = {
   minimized?: boolean;
 };
 
-const hostTabs = [
-  { value: "home", label: "Home" },
-  { value: "settings", label: "Settings" },
-].map(tab => ({
-  ...tab,
-  render: <button id={`host-tab-${tab.value}`} aria-controls="host-panel" />,
-}));
-
 function App() {
-  const [tab, setTab] = useState("home");
-  const settingsSelected = tab === "settings";
-  const tabChange = useRef(0);
-  const selectTab = async (next: string, focus = false) => {
-    const change = ++tabChange.current;
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const settingsHeading = useRef<HTMLHeadingElement>(null);
+  const settingsButton = useRef<HTMLButtonElement>(null);
+  const previousSettingsOpen = useRef(false);
+  const viewChange = useRef(0);
+  const navigate = async (openSettings: boolean) => {
+    const change = ++viewChange.current;
     try {
-      await invoke("set_settings_tab_active", { active: next === "settings" });
-      if (change !== tabChange.current) return;
-      setTab(next);
-      if (focus) document.getElementById(`host-tab-${next}`)?.focus();
+      await invoke("set_settings_tab_active", { active: openSettings });
+      if (change === viewChange.current) setSettingsOpen(openSettings);
     } catch (e) {
-      fail("Couldn't switch tabs", e);
+      fail(openSettings ? "Couldn't open settings" : "Couldn't return to Home", e);
     }
   };
+  useLayoutEffect(() => {
+    if (settingsOpen !== previousSettingsOpen.current) {
+      previousSettingsOpen.current = settingsOpen;
+      (settingsOpen ? settingsHeading.current : settingsButton.current)?.focus();
+    }
+  }, [settingsOpen]);
+  useEffect(() => {
+    if (!settingsOpen) return;
+    const onEscape = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented || event.repeat) return;
+      if (event.target instanceof Element && event.target.closest('[role="dialog"], [role="alertdialog"]')) return;
+      event.preventDefault();
+      void navigate(false);
+    };
+    window.addEventListener("keydown", onEscape);
+    return () => window.removeEventListener("keydown", onEscape);
+  }, [settingsOpen]);
   const [status, setStatus] = useState<Status | null>(null);
   const [draft, setDraft] = useState<SettingsDraft>({});
   const [savingSettings, setSavingSettings] = useState(false);
@@ -1524,7 +1533,7 @@ function App() {
     let active = true;
     const selectSettings = async () => {
       if (await invoke<boolean>("take_settings_request") && active) {
-        await selectTab("settings", true);
+        await navigate(true);
       }
     };
     const report = (e: unknown) => fail("Couldn't open settings", e);
@@ -1536,7 +1545,7 @@ function App() {
     };
   }, []);
   useEffect(() => {
-    if (!settingsSelected || saving.current) return;
+    if (!settingsOpen || saving.current) return;
     let active = true;
     const version = statusVersion.current;
     void invoke<TransferStatus>("transfer_status").then(
@@ -1544,7 +1553,7 @@ function App() {
       e => { if (active) fail("Couldn't read transfer settings", e); },
     );
     return () => { active = false; };
-  }, [settingsSelected]);
+  }, [settingsOpen]);
 
   const running = status?.running ?? false;
   const updates = useUpdates(running, status?.engineVersion, setStatus, fail, tell, status?.settings.updateChannel, status?.buildChannel);
@@ -1700,7 +1709,7 @@ function App() {
       void refresh();
     }
   };
-  const showSetup = !!status && (settingsSelected ? setupOpen : !status.setupComplete);
+  const showSetup = !!status && (settingsOpen ? setupOpen : !status.setupComplete);
   const startStop = status && (running ? (
     <Button type="button" variant="destructive" icon={<StopCircleIcon />} loading={busy === "power"} onClick={power}>Stop</Button>
   ) : (
@@ -1712,11 +1721,23 @@ function App() {
   return (
     <div className="flex h-full flex-col">
       <TitleBar paired={!!status?.paired} keepInTray={status?.settings.keepInTray ?? true} buildChannel={status?.buildChannel} />
-      <Tabs variant="underline" tabs={hostTabs} value={tab} onValueChange={next => void selectTab(next)}
-        className="shrink-0 border-b border-kumo-line px-8" indicatorClassName="motion-reduce:transition-none" />
-      <div id="host-panel" role="tabpanel" aria-labelledby={`host-tab-${tab}`} className="flex min-h-0 flex-1 flex-col">
-      {settingsSelected && running && !showSetup && <p role="status" className="border-b border-kumo-line px-8 py-3 text-sm text-kumo-default">Click Stop on the Home tab to change settings.</p>}
-      <main key={tab} className={`grid min-h-0 flex-1 content-start gap-6 overflow-y-auto px-8 pt-6 pb-8 ${settingsSelected ? "settings-width" : "grid-cols-1"}`}>
+      {settingsOpen && (
+        <div className="settings-width grid shrink-0 overflow-hidden border-b border-kumo-line px-8 pt-4 pb-3">
+          <header className="grid gap-2">
+            <Breadcrumbs size="sm" className="-ml-1 h-8">
+              <Button type="button" variant="ghost" className="px-1 text-kumo-subtle" onClick={() => void navigate(false)}>
+                Remote Host
+              </Button>
+              <Breadcrumbs.Separator />
+              <Breadcrumbs.Current>Settings</Breadcrumbs.Current>
+            </Breadcrumbs>
+            <h1 id="settings-heading" ref={settingsHeading} tabIndex={-1} className="w-fit rounded-sm text-xl font-semibold outline-none">Settings</h1>
+            {running && !showSetup && <p role="status" className="text-sm text-kumo-default">Click Stop on Home to change settings.</p>}
+          </header>
+        </div>
+      )}
+      <main key={settingsOpen ? "settings" : "home"} aria-labelledby={settingsOpen ? "settings-heading" : undefined}
+        className={`grid min-h-0 flex-1 content-start gap-6 overflow-y-auto px-8 pb-8 ${settingsOpen ? "settings-width pt-4" : "grid-cols-1 pt-6"}`}>
         {status?.locked && (
           <Banner
             variant="error"
@@ -1743,14 +1764,14 @@ function App() {
         )}
         {showSetup && (
           <SetupWalkthrough status={status} onStatus={setStatus} onPair={() => setDashboardOpen(true)}
-            onFinish={() => setSetupOpen(false)} onCancel={settingsSelected ? () => setSetupOpen(false) : undefined} stop={startStop} />
+            onFinish={() => setSetupOpen(false)} onCancel={settingsOpen ? () => setSetupOpen(false) : undefined} stop={startStop} />
         )}
-        {!settingsSelected && !showSetup && <>
+        {!settingsOpen && !showSetup && <>
         <div className="flex min-h-9 items-center gap-2">
           {status && <DeviceHeading linked={running} device={status.device} onEdit={() => setEditOpen(true)} />}
           {startStop}
-          <Button shape="square" aria-label="Settings" title="Settings" icon={<GearSixIcon />}
-            onClick={() => void selectTab("settings", true)} />
+          <Button ref={settingsButton} shape="square" aria-label="Settings" title="Settings" icon={<GearSixIcon />}
+            onClick={() => void navigate(true)} />
         </div>
         <Section title="Pairing">
           <Row>
@@ -1796,7 +1817,7 @@ function App() {
         </Section>
         {updates.section}
         </>}
-        {settingsSelected && !showSetup && (
+        {settingsOpen && !showSetup && (
         <fieldset disabled={settingsBusy} className="grid min-w-0 gap-6 disabled:opacity-75">
         <Section title="General">
           <SettingRow
@@ -1946,7 +1967,7 @@ function App() {
         </fieldset>
         )}
       </main>
-      {settingsSelected && !showSetup && (
+      {settingsOpen && !showSetup && (
         <footer className="settings-width grid shrink-0 overflow-hidden px-8">
           <div className="flex flex-wrap items-center justify-end gap-2 border-t border-kumo-line py-3">
             <span role="status" className={`mr-auto text-sm ${saveProblem ? "text-kumo-danger" : "text-kumo-subtle"}`}>
@@ -1958,7 +1979,6 @@ function App() {
           </div>
         </footer>
       )}
-      </div>
       {updates.dialogs}
       <PairDialog open={dashboardOpen} status={status} onOpenChange={setDashboardOpen} onStatus={setStatus} />
       <EditDeviceDialog open={editOpen} device={status?.device ?? null} systemName={status?.systemName ?? ""} onOpenChange={setEditOpen} onSaved={setStatus} />

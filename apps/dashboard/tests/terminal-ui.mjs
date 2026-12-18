@@ -317,7 +317,7 @@ async function desktop(connected, width) {
     };
   }, { connected, name });
   await page.goto(origin + "/mock-desktop-terminal");
-  await page.getByRole("tab", { name: "Settings" }).click();
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
   const allow = page.getByRole("switch", { name: "Allow remote terminal" });
   await page.getByText("Remote terminal", { exact: true }).waitFor();
   await allow.scrollIntoViewIfNeeded();
@@ -363,7 +363,7 @@ try {
   });
   await once(host, "message", { signal: AbortSignal.timeout(5000) });
   host.send(JSON.stringify({ op: "health", enabled: false, uptime: 1, monitors: [], terminal: true }));
-  browser = await chromium.launch({ executablePath: process.env.REMOTE_CHROMIUM });
+  browser = await chromium.launch({ headless: true, executablePath: process.env.REMOTE_CHROMIUM });
   await dashboard();
   await desktop(false, 1050);
   await desktop(true, 480);

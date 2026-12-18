@@ -170,10 +170,12 @@ async function desktop(running, width, height = 800) {
     };
   }, { running, name });
   await page.goto(origin + "/mock-desktop-power");
-  const home = page.getByRole("tab", { name: "Home" });
-  const settings = page.getByRole("tab", { name: "Settings" });
   const gear = page.getByRole("button", { name: "Settings", exact: true });
+  const heading = page.getByRole("heading", { name: "Settings", exact: true });
+  const breadcrumb = page.getByRole("navigation", { name: "breadcrumb" });
+  const back = breadcrumb.getByRole("button", { name: "Remote Host" });
   await gear.waitFor();
+  assert.equal(await page.getByRole("tablist").count(), 0);
   await page.waitForFunction(() => window.updateChecks > 0);
   assert.equal(await page.getByRole("button", { name: "Edit device" }).isDisabled(), running);
   assert.deepEqual(await page.locator("main section h2").allTextContents(), ["Pairing", "Access", "Updates"]);
@@ -186,20 +188,23 @@ async function desktop(running, width, height = 800) {
 
   await gear.focus();
   await page.keyboard.press("Enter");
-  await page.getByRole("tabpanel", { name: "Settings" }).waitFor();
+  await heading.waitFor();
   await page.waitForFunction(() => window.transferReads > 0);
-  assert.equal(await settings.getAttribute("aria-selected"), "true");
+  assert.equal(await heading.evaluate(el => el === document.activeElement), true);
   assert.equal(await page.evaluate(() => window.settingsTabActive), true);
-  assert.equal(await settings.getAttribute("aria-controls"), "host-panel");
+  assert.equal(await breadcrumb.locator('[aria-current="page"]:visible').textContent(), "Settings");
+  assert.equal(await gear.count(), 0);
   if (height === 420) await capture(page, "remote-host-settings-560x420");
 
-  await page.keyboard.press("ArrowLeft");
-  await page.keyboard.press("Enter");
-  await page.getByRole("tabpanel", { name: "Home" }).waitFor();
+  await page.keyboard.press("Escape");
+  await gear.waitFor();
+  assert.equal(await gear.evaluate(el => el === document.activeElement), true);
   assert.equal(await page.evaluate(() => window.settingsTabActive), false);
   // This is the event emitted by both native Settings entry points.
   await page.evaluate(() => window.requestSettings());
-  await page.getByRole("tabpanel", { name: "Settings" }).waitFor();
+  await heading.waitFor();
+  assert.equal(await heading.evaluate(el => el === document.activeElement), true);
+  await page.waitForFunction(() => window.transferReads === 2);
   const restart = page.getByRole("switch", { name: "Allow restart" });
   // Settings is one page: nothing waits behind Advanced.
   assert.equal(await page.getByRole("button", { name: "Advanced" }).count(), 0);
@@ -211,12 +216,22 @@ async function desktop(running, width, height = 800) {
     assert.equal(await restart.isDisabled(), true);
     await page.getByText(/Click Stop/).first().waitFor();
   } else {
+    await page.getByRole("button", { name: "Reset Access section to defaults" }).click();
+    const reset = page.getByRole("dialog", { name: "Reset access settings?" });
+    await reset.waitFor();
+    await page.keyboard.press("Escape");
+    await reset.waitFor({ state: "hidden" });
+    assert.equal(await heading.isVisible(), true);
+    assert.equal(await page.evaluate(() => window.settingsTabActive), true);
     await restart.focus();
     await page.keyboard.press("Space");
     await page.getByText("Unsaved changes", { exact: true }).waitFor();
-    await home.tap();
-    await settings.tap();
-    assert.equal(await restart.isChecked(), true, "draft survives tab switching");
+    await back.tap();
+    await gear.waitFor();
+    assert.equal(await gear.evaluate(el => el === document.activeElement), true);
+    await gear.tap();
+    await page.getByText("Unsaved changes", { exact: true }).waitFor();
+    assert.equal(await restart.isChecked(), true, "draft survives returning to Home");
     assert.equal(await page.evaluate(() => window.powerChanges.length), 0);
     await page.getByRole("button", { name: "Save changes", exact: true }).click();
     await page.waitForFunction(() => window.powerChanges.length === 1);
@@ -248,7 +263,7 @@ try {
   });
   await once(host, "message", { signal: AbortSignal.timeout(5000) });
   host.send(JSON.stringify({ op: "health", enabled: false, uptime: 1, monitors: [], power: ["restart"] }));
-  browser = await chromium.launch({ executablePath: process.env.REMOTE_CHROMIUM });
+  browser = await chromium.launch({ headless: true, executablePath: process.env.REMOTE_CHROMIUM });
   await dashboard();
   await desktop(true, 960);
   await desktop(false, 560, 420);
