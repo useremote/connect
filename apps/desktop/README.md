@@ -2,7 +2,7 @@
 
 The Windows app that runs on a host computer. It pairs the host with the dashboard, starts the headless engine for each authorized stream, enforces the host's own limits on every viewer request and keeps itself up to date from signed releases.
 
-It is a Tauri 2 app. The Rust side in `src/main.rs` owns state and commands (`status`, `start`, `stop`, `pair`, `unpair`, `edit_device`, `set_dashboard`, `set_startup`, `export_diagnostics`, `disconnect`, `reconnect`, `lock`, `unlock`, `save_settings`, `set_power_permission`, `set_terminal_permission`, `end_terminal`, `transfer_status`, `set_transfer_policy`, `cancel_transfer`, `send_file`, `quit_app`, `check_update`, `install_update`, `open_release`). The window contents in `ui/` use Kumo components and are built like the dashboard. The window has no system title bar: the app header drags the window and holds the minimize, maximize and close buttons. Theme, release notes parsing and list motion come from [`packages/ui`](../../packages/ui) and [`packages/shared`](../../packages/shared).
+It is a Tauri 2 app. The Rust side in `src/main.rs` owns state and commands (`status`, `start`, `stop`, `pair`, `unpair`, `edit_device`, `set_dashboard`, `set_startup`, `export_diagnostics`, `disconnect`, `reconnect`, `lock`, `unlock`, `save_settings`, `set_power_permission`, `set_terminal_permission`, `end_terminal`, `transfer_status`, `set_transfer_policy`, `cancel_transfer`, `send_file`, `quit_app`, `check_update`, `install_update`, `open_release`, `take_pair_link`, `set_level`, `run_checks`, `apply_fix`). The window contents in `ui/` use Kumo components and are built like the dashboard. The window has no system title bar: the app header drags the window and holds the minimize, maximize and close buttons. Theme, release notes parsing and list motion come from [`packages/ui`](../../packages/ui) and [`packages/shared`](../../packages/shared).
 
 For build commands see [development](../../docs/development.md), for settings [configuration](../../docs/configuration.md), and for the capability and CSP setup [security](../../docs/security.md#host-app).
 
@@ -16,6 +16,9 @@ The main window shows **Health**, **Pair**, **Access** and **Updates**. Use **St
 - On Control and View Only streams, the host protects Remote Host windows, including Settings. The stream shows **Hidden during stream** over their captured areas.
 
 - Pair needs only a code. With a dashboard saved from before or found on the local network, the app shows its code to enter in Add device. Otherwise "Enter a code from the dashboard" takes the code Add device shows, such as `remote.example.com/K7QM2-XPA4R`, and asks you to confirm the address it carries (src/dashboard.rs). It can change only while unpaired, and `REMOTE_ORIGIN` fixes the address for a session. A dropped connection comes back on its own.
+- A dashboard on this network with its own certificate pairs by code without sending it, and the app then pins the certificate's key (`src/tls.rs`, `bridge::enroll`). A `remote-host://pair` link from Add device's **Open in Remote Host** or QR code opens the running app (`src/deeplink.rs`, forwarded by `src/tray.rs`) with the address, code and pin filled in, and still asks first.
+- **What people may do here** shows the computer's level, View only, Control or Administrative, from `%ProgramData%\Remote\host-policy.json` (`src/level.rs`). It caps viewer permissions, the terminal, power actions and file writes. Change asks for a Windows administrator through the elevated `installer-level.ps1` step; the installer sets it too.
+- **Tests** runs checks on the dashboard connection, pairing, engine, display driver, lock and updates, and Fix issues applies the safe repairs (`src/checks.rs`). Clearing a stale pairing and unlocking ask first.
 - Pair shows a one-time code that lasts five minutes. Enter it in Add device or choose **Pair on this device** to confirm it in the browser. Pairing stores a device credential in Windows Credential Manager (`src/credstore.rs`). Unpair removes local access immediately and queues a notice for the dashboard that issued the pairing. The queue survives restarts and keeps a revocation-only key in Credential Manager until the dashboard confirms.
 - Start accepts viewers. Stop ends streaming and keeps the dashboard link. The engine, `remote-engine.exe` beside the app, runs only while someone is streaming. `src/bridge.rs` relays its frames and the viewer's allowed input.
 - The page header shows this computer's Windows name and an icon, a laptop when a battery is present and a desktop otherwise. Edit device changes both and syncs them with the dashboard in either direction. Restore puts the Windows name back.
@@ -36,6 +39,10 @@ The main window shows **Health**, **Pair**, **Access** and **Updates**. Use **St
 ```text
 src/main.rs         commands, device storage, dashboard setup, update check, tests
 src/bridge.rs       dashboard connection, pairing, engine relay
+src/tls.rs          TLS: platform verifier, certificate pins and the pinned enroll MACs
+src/deeplink.rs     remote-host:// links: strict parsing
+src/level.rs        capability level from %ProgramData%\Remote\host-policy.json
+src/checks.rs       Run tests and Fix issues
 src/credstore.rs    device credential storage
 src/platform.rs     uptime, load, displays and Windows startup
 src/policy.rs       viewer permissions: dashboard grant narrowed by this computer
@@ -51,10 +58,11 @@ src/updates.rs      signed release verification and installer download
 src/virtual_display.rs  display layout, virtual outputs, modes and host permission
 installer-hooks.nsh NSIS hooks: uninstall cleanup, the elevated Virtual Display Driver step
 installer-vdd.ps1   the driver step's script (installer-vdd.nsh is generated from it)
+installer-level.ps1 the elevated level step's script (installer-level.nsh is generated from it)
 ui/                 window UI: build.mjs, src/
 capabilities/       Tauri permissions for the main window
 tauri.conf.json     window, CSP and version
 rust-toolchain.toml pinned MSVC toolchain
 ```
 
-`cargo test` covers version parsing, release filtering, signed release metadata, permissions, the lock, settings, the Run value, holding the dashboard link and the terminal's opt-in, request checks, limits and relay (with a fake shell; one test runs `echo` in a real pseudoconsole). None of them touch the real Run key or settings folder. The binary embeds `ui/dist`, so build the UI before compiling.
+`cargo test` covers version parsing, release filtering, signed release metadata, permissions, the lock, settings, the Run value, holding the dashboard link, pinned pairing against an in-process self-signed dashboard, link parsing, level clamping and the terminal's opt-in, request checks, limits and relay (with a fake shell; one test runs `echo` in a real pseudoconsole). None of them touch the real Run key or settings folder. The binary embeds `ui/dist`, so build the UI before compiling.
