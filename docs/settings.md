@@ -23,9 +23,9 @@ When they accept, choose **Connect** and wait for them to allow the connection. 
 
 | Mode | Stored value | What it allows |
 | --- | --- | --- |
-| Admin Control | `full` | Keyboard, mouse and elevated input, subject to host limits. Available to the Owner and Admins. |
+| Administrative | `full` | Keyboard, mouse and elevated input, subject to host limits. Available to the Owner and Admins. |
 | Control | `user` | Keyboard and mouse. |
-| View Only | `view` | Watch the stream. Display changes depend on host policy. |
+| View only | `view` | Watch the stream. Display changes depend on host policy. |
 
 The server and host limit the requested mode to what the account and computer allow. See [roles and permissions](#roles) for separate account grants.
 
@@ -55,7 +55,7 @@ A username is 3 to 32 lowercase letters, digits, dots, hyphens or underscores. E
 
 ### Usernames
 
-- A person changes their own username on the Account page (Change username). The Owner changes anyone's, and an Admin a User's, from the more menu on Users. It needs a recent confirmation, like other changes to how people sign in. Everyone is signed in as before, and sign-in uses the new name from then on.
+- A person changes their own username on the Account page (Change username). The Owner changes anyone's, and an Admin a User's, from the more menu on People. It needs a recent confirmation, like other changes to how people sign in. Everyone is signed in as before, and sign-in uses the new name from then on.
 - The old username stays on the account in `oldUsernames` and is reserved for 30 days (`RESERVED_DAYS` in `server/accounts.ts`). In that time nobody else can take it, so nobody can pass as the person right after a rename. The account itself can take its own name back. Sign-in only ever matches current usernames. The name becomes available to others after 30 days. The account keeps its prior names until they are reused by that account or the account is deleted.
 - History records "Username changed from X to Y", and "by Name" when someone else did it.
 - `PUT /api/account/username` takes `{ username }`. `PUT /api/users/:id/username` takes the same for another account, where `:id` is the account id.
@@ -70,12 +70,12 @@ The Owner can delete any other account, an Admin can delete a User, and anyone c
 | Role | How many | What they can do |
 | --- | --- | --- |
 | Owner | Exactly one | Everything, on every device. Can promote or demote Admins and transfer ownership. Never has an end time. |
-| Admin | Any number | Admin Control and every account permission on every device, including devices paired later. Can invite and approve Users, change a User's permissions and end a User's session. Cannot change the Owner or another Admin. |
-| User | Any number | Control or View Only on the devices they were given, plus the extra permissions they were given. |
+| Admin | Any number | Administrative and every account permission on every device, including devices paired later. Can invite and approve Users, change a User's permissions and end a User's session. Cannot change the Owner or another Admin. |
+| User | Any number | Control or View only on the devices they were given, plus the extra permissions they were given. |
 
-In **Users > Permissions**, choose **Control** or **View Only**. Select individual devices or **All devices**, including those paired later. The Owner and Admins have all devices.
+In **People > Permissions**, choose **Control** or **View only**. Select individual devices or **All devices**, including those paired later. The Owner and Admins have all devices.
 
-Clipboard, files, elevated keys and terminal are separate account permissions. The dashboard requires a Control grant before it accepts the files, elevated keys or terminal switches. At stream time, it requires Control for clipboard and files. The relay requires Admin Control for elevated input, so switching on elevated keys for a User with Control does not enable them in that stream.
+Clipboard, files, elevated keys and terminal are separate account permissions. The dashboard requires a Control grant before it accepts the files, elevated keys or terminal switches. At stream time, it requires Control for clipboard and files. The relay requires Administrative for elevated input, so switching on elevated keys for a User with Control does not enable them in that stream.
 
 On a device with **Require session approval** enabled, Users wait for the Owner or an Admin to approve the stream. On those devices, the Files and Terminal tabs are restricted to the Owner and Admins. On other devices, Users need Control and the corresponding permission. The host can restrict access further.
 
@@ -85,15 +85,19 @@ The page asks the server before it opens the terminal or the file manager, start
 
 ### Access that ends
 
-Any account except the Owner can be given an end time, in the invitation (`hours`, counted from approval) or later in Permissions (Access ends: no end, a preset, or Custom, which shows an amount and a unit to the right of the choice). On Users, temporary access shows a small pill beside the access label with a live countdown (`8:03:01`, or `2:05:03:01` with days) and the exact end date and time on hover. The person sees a countdown in the header and on their Account page. When the time passes the server deletes the person's grants, ends their sessions and streams, removes the account and records "Access expired and was deleted".
+Any account except the Owner can be given an end time, in the invitation (`hours`, counted from approval) or later in Permissions (Access ends: no end, a preset, or Custom, which shows an amount and a unit to the right of the choice). On People, temporary access shows a small pill beside the access label with a live countdown (`8:03:01`, or `2:05:03:01` with days) and the exact end date and time on hover. The person sees a countdown in the header and on their Account page. When the time passes the server deletes the person's grants, ends their sessions and streams, removes the account and records "Access expired and was deleted".
 
 ### Ownership transfer
 
 The Owner picks an approved account with a password, passkey or security key under **Settings > Server > Ownership > Transfer ownership**. Type the new Owner's username and confirm your identity if prompted. The new Owner and former Owner keep their sign-in methods. The former Owner becomes an Admin with access to all devices. The new Owner signs in again. An account with an end time cannot become Owner. `POST /api/owner/transfer` takes `{ userId, confirm }`, where `confirm` is the new Owner's username, typed.
 
-### Sessions
+### Diagnostics
 
-Everyone sees the Sessions page. A person may always end their own session. An Admin may end a User's session, and the Owner anyone's. The server decides (`canDisconnect` on each session) and refuses the rest. Users see each session's person and device but not another person's network address or client.
+The Owner runs Remote Server's checks from **Settings > Server > Diagnostics > Run tests** (`/settings/diagnostics`, hidden from everyone else). The tests start when the page opens and are grouped by Server, Network, Data and Security, each passed, a warning, a problem or not checked. **Fix issues** runs the fixes the dashboard may run (renew the HTTPS certificate, back up now) after saying what each one does, and asks the owner to confirm it's them when the last confirmation is old. Other problems say what to do, usually in the Remote Server app on the server computer. The checks and fixes are listed in [diagnostics and repairs](server.md#diagnostics-and-repairs).
+
+### Active connections
+
+Everyone sees **Active connections** (`/sessions`), the connections happening now. Ended connections are under **History > Past connections**. A person may always end their own session. An Admin may end a User's session, and the Owner anyone's. The server decides (`canDisconnect` on each session) and refuses the rest. Users see each session's person and device but not another person's network address or client.
 
 ### Sign-in
 
@@ -101,7 +105,9 @@ New people join only through an invitation: there is no "Create an account" butt
 
 ### Invitations
 
-The Owner and Admins invite people from Users. Only the Owner can invite an Admin.
+The Owner and Admins invite people from **People** with **Invite someone** (`/people`; the old `/users` address redirects there). Only the Owner can invite an Admin.
+
+The dialog asks only for the computers and the access, which starts at View only. A computer opened the dialog, or the only computer there is, comes chosen. **Advanced** holds the role (Owner only), extra permissions, **All computers, including ones added later**, and the access duration. Computers added later are shared only when that box is ticked: with no computer chosen, **Create invitation** stays off and the dialog says why.
 
 ```ts
 backend.inviteUser(req: InviteRequest): Promise<{ url?: string }>
@@ -109,21 +115,20 @@ backend.inviteUser(req: InviteRequest): Promise<{ url?: string }>
 interface InviteRequest {
   role?: "User" | "Admin";          // Only the Owner can invite an Admin. Default User
   deviceIds: string[];              // chosen devices
-  allDevices: boolean;              // all devices, including ones paired later
-  access: "user" | "view";          // Control or View Only. No default
+  allDevices: boolean;              // all devices, including ones paired later. Never implied by an empty list
+  access: "user" | "view";          // Control or View only
   permissions?: { clipboard?: boolean; files?: boolean; elevated?: boolean; terminal?: boolean };
   hours?: number;                   // whole number, 1 to 8760, counted from approval
-  pin?: string;                     // optional, six letters or digits
   delivery: "copy";
 }
 ```
 
 - Copy the invitation link and send it privately. It works once and expires after 10 minutes (`INVITE_MS` in `server/invites.ts`). Pairing codes for devices still last 5 minutes.
 - The link carries its token in the URL fragment. The recipient chooses a name and a username, then a way to sign in: passkey, security key or password. They enter the PIN when there is one. An existing account can sign in and take the invitation instead.
-- Someone who has signed up but is not approved sees only a "Waiting for approval" screen with Sign out. The server refuses every call from them except session info and sign-out. An Admin or the Owner approves them in Users (`POST /api/invitations/:id/approve` takes `{ userId }`). After approval the person has the access and permissions the invitation chose.
+- Someone who has signed up but is not approved sees only a "Waiting for approval" screen with Sign out. The server refuses every call from them except session info and sign-out. An Admin or the Owner approves them in People (`POST /api/invitations/:id/approve` takes `{ userId }`). After approval the person has the access and permissions the invitation chose.
 - Only the Owner changes roles. The server never lets anyone change the Owner, raise their own role or change another Admin.
-- `access` has no default. The Create button stays off until one is chosen. Permissions are off unless ticked. An Admin invitation sends no per-permission options.
-- `backend.removeUser(id)` deletes access. The Users table shows each person's role, access (Owner, Admin, Control or View Only) and, for temporary access, the countdown pill.
+- Remote makes a six-character PIN for each invitation and refuses one sent by the dashboard. The server refuses an invitation unless `allDevices` is true or `deviceIds` names at least one device. Permissions are off unless ticked. An Admin invitation sends no per-permission options.
+- `backend.removeUser(id)` deletes access. The People table shows each person's role, access (Owner, Admin, Control or View only) and, for temporary access, the countdown pill.
 - `backend.saveUserPermissions(id, edit)` saves role, `access`, `permissions`, `devices` (`"all"` or a list) and `expiresInMinutes` (or `null`) in one call.
 
 ### Data schema 4

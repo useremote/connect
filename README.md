@@ -46,11 +46,12 @@ The host app connects **out** to the dashboard over an authenticated WebSocket, 
 ## Features
 
 - Set up the Owner on first run. Sign in with a username and a password, passkey or security key. Enter an authenticator code when configured.
-- Invite people from **Users** and approve them after they claim the link. Choose their devices, permissions and access end time. See [accounts and invitations](docs/settings.md#accounts-roles-and-invitations).
-- Choose **Admin Control**, **Control** or **View Only** when connecting. Switch displays and adjust stream quality from the toolbar. See [streaming settings](docs/settings.md#streaming).
+- Invite people from **People** and approve them after they claim the link. Choose their computers and access; role, extra permissions, computers added later and an end time are under Advanced. See [accounts and invitations](docs/settings.md#accounts-roles-and-invitations).
+- Choose **Administrative**, **Control** or **View only** when connecting. Switch displays and adjust stream quality from the toolbar. See [streaming settings](docs/settings.md#streaming).
 - Open a device's **Files** tab to browse, upload or download files. Open **Terminal** to start a PowerShell session when permitted. Both use the host link and work without a stream. See [host controls](docs/security.md#host-controls).
 - The Owner can restart, sleep, shut down or wake a device when its settings allow it.
-- Use **Sessions** to see active sessions and end your own. Use **History** to review past connections and audit events.
+- Use **Active connections** to see who is connected now and end your own connection. Use **History** to review past connections and audit events.
+- As the Owner, run **Settings > Server > Diagnostics** to test the server and fix what can be fixed from the dashboard. See [diagnostics](docs/settings.md#diagnostics).
 - Use the host app's notification area menu to lock or disconnect the computer. Both apps check for signed releases.
 
 ## Changes
@@ -58,7 +59,7 @@ The host app connects **out** to the dashboard over an authenticated WebSocket, 
 - Added permanent account IDs, username changes, account deletion and ownership transfer. Existing account data upgrades to schema 4.
 - Updated dashboard settings, per-person permissions and the Windows setup walkthrough. Added a Files tab and extended Terminal access to accounts with permission.
 - Added automatic reconnection, live quality tuning, hidden-tab handling, color reporting and virtual display controls.
-- Archived OIDC/SSO, gaming mode, guest links, Moonlight Web settings, privacy mode, monitor arrangement and the multiple-monitors view on [the scrapped branch](https://github.com/useremote/remote/tree/scrapped). The branch also holds ideas for organizations with multiple owners and multi-use View Only invites.
+- Archived OIDC/SSO, gaming mode, guest links, Moonlight Web settings, privacy mode, monitor arrangement and the multiple-monitors view on [the scrapped branch](https://github.com/useremote/remote/tree/scrapped). The branch also holds ideas for organizations with multiple owners and multi-use View only invites.
 
 ## Architecture
 
