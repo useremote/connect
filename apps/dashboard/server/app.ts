@@ -4,6 +4,7 @@ import { activity, clientAddress } from "./activity.ts";
 // Every /api request outside auth.ts's public routes needs a valid Remote session, so passing
 // Cloudflare Access alone unlocks nothing.
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { createServer as createTlsServer } from "node:https";
 import { readFile, stat } from "node:fs/promises";
 import { extname, join, normalize, sep } from "node:path";
 import { config } from "./config.ts";
@@ -22,6 +23,7 @@ import { wakeRoutes } from "./wake.ts";
 import { terminalRoutes } from "./terminal.ts";
 import { preferenceRoutes } from "./settings.ts";
 import { filesRoutes } from "./files.ts";
+import { diagnosticsRoutes } from "./diagnostics-routes.ts";
 import { load, identity, administrator, pendingApproval, sessionIsValid } from "./store.ts";
 
 function findRoute(routes: Routes, method: string, path: string) {
@@ -44,7 +46,7 @@ function findRoute(routes: Routes, method: string, path: string) {
 const selfService = Object.fromEntries(Object.entries(authRoutes).filter(([key]) => !["PATCH /api/profile", "PUT /api/password"].includes(key)));
 const common: Routes = { ...browserRoutes, ...acceptRoutes, ...memberRoutes, ...accountRoutes, ...preferenceRoutes, ...selfService, ...terminalRoutes, ...filesRoutes,
   ...Object.fromEntries(Object.entries(deviceRoutes).filter(([key]) => memberDevices.has(key))) };
-const protectedRoutes: Routes = { ...browserRoutes, ...memberRoutes, ...accountRoutes, ...manageAccountRoutes, ...preferenceRoutes, ...authRoutes, ...updateRoutes, ...deviceRoutes, ...inviteRoutes, ...acceptRoutes, ...historyRoutes, ...permissionRoutes, ...ownershipRoutes, ...powerRoutes, ...wakeRoutes, ...terminalRoutes, ...filesRoutes };
+const protectedRoutes: Routes = { ...browserRoutes, ...memberRoutes, ...accountRoutes, ...manageAccountRoutes, ...preferenceRoutes, ...authRoutes, ...updateRoutes, ...deviceRoutes, ...inviteRoutes, ...acceptRoutes, ...historyRoutes, ...permissionRoutes, ...ownershipRoutes, ...powerRoutes, ...wakeRoutes, ...terminalRoutes, ...filesRoutes, ...diagnosticsRoutes };
 
 async function api(req: IncomingMessage, res: ServerResponse, path: string, url: URL) {
   const method = req.method ?? "GET";
@@ -122,8 +124,11 @@ async function staticFile(req: IncomingMessage, res: ServerResponse, path: strin
   return file(res, join(config.dist, "index.html"), "no-cache", head);
 }
 
-export function createApp({ dev = false } = {}): Server {
-  const server = createServer(async (req, res) => {
+/** The key and certificate to serve HTTPS with (lan mode, tls.ts). Without them the server speaks plain HTTP. */
+export type Tls = { key: string; cert: string };
+
+export function createApp({ dev = false, tls }: { dev?: boolean; tls?: Tls } = {}): Server {
+  const handler = async (req: IncomingMessage, res: ServerResponse) => {
     res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader("Referrer-Policy", "no-referrer");
     res.setHeader("X-Frame-Options", "DENY");
@@ -148,12 +153,21 @@ export function createApp({ dev = false } = {}): Server {
     } finally {
       if (req.method !== "GET") revalidate();
     }
-  });
+  };
+  // An HTTPS server emits the same request, upgrade, listening and close events as an HTTP one, which is all
+  // mountEngine and the WebSocket servers use.
+  const server = tls ? (createTlsServer({ key: tls.key, cert: tls.cert, minVersion: "TLSv1.2" }, handler) as unknown as Server) : createServer(handler);
   mountEngine(server);
   return server;
 }
 
-export function startServer({ dev = false } = {}): Promise<Server> {
-  const server = createApp({ dev });
-  return new Promise((resolve) => server.listen(config.port, config.host, () => resolve(server)));
+export function startServer({ dev = false, tls }: { dev?: boolean; tls?: Tls } = {}): Promise<Server> {
+  const server = createApp({ dev, tls });
+  return new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(config.port, config.host, () => {
+      server.off("error", reject);
+      resolve(server);
+    });
+  });
 }

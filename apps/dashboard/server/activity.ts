@@ -9,10 +9,10 @@ import type { IncomingMessage } from "node:http";
 import { config } from "./config.ts";
 import { ACTIVITY_SCHEMA, activityFile, refuseNewerActivity } from "./data-dir.ts";
 
-/** The peer address. Behind a reverse proxy set REMOTE_TRUST_PROXY=1 to use the last X-Forwarded-For hop. */
+/** The peer address. Behind a reverse proxy (proxy mode, or REMOTE_TRUST_PROXY=1) the last X-Forwarded-For hop. */
 export function clientAddress(req: IncomingMessage) {
   const forwarded = req.headers["x-forwarded-for"];
-  if (process.env.REMOTE_TRUST_PROXY === "1" && typeof forwarded === "string") {
+  if (config.trustProxy && typeof forwarded === "string") {
     const last = forwarded.split(",").at(-1)?.trim();
     if (last) return last;
   }

@@ -1,8 +1,11 @@
-// Settings for the Remote auth server, read from the environment.
+// Settings for the Remote auth server: server.json in the data folder (server-config.ts), then the environment, which
+// wins field by field.
 //   REMOTE_ORIGIN         The address people open in the browser, e.g. https://remote.example.com.
 //                         Passkeys are bound to its hostname. Default http://localhost:5173.
 //   REMOTE_PORT           Port to listen on. Default: the origin's port, or 5173.
-//   REMOTE_HOST           Interface to listen on. Default 127.0.0.1.
+//   REMOTE_HOST           Interface to listen on. Default 127.0.0.1 (0.0.0.0 in lan mode).
+//   REMOTE_TRUST_PROXY    1 takes client addresses from X-Forwarded-For. Default: on in proxy mode, off otherwise.
+//   REMOTE_DISCOVERY      1 answers Remote Host apps on the local network (discovery.ts). Default: server.json.
 //   REMOTE_AUTH_FILE      Where the owner, passkeys and sessions are stored. Default: a per-user folder outside the
 //                         checkout (see dataFile below), so deleting or replacing the dashboard keeps its data.
 //   REMOTE_SESSION_HOURS  How long a sign-in lasts. Default 24.
@@ -16,9 +19,9 @@
 //   REMOTE_PRERELEASE_PUBLIC_KEY, REMOTE_PRERELEASE_MLDSA65_PUBLIC_KEY
 //                         The pre-release key set, for Dev releases. Without it, they are never listed.
 import { readFileSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { dirname, join, resolve } from "node:path";
+import { authFilePath, dataDirOf, readSettings, resolveNetwork } from "./server-config.ts";
 import { CHANNELS, PRERELEASE_SIGNING_KEYS, RELEASE_SIGNING_KEYS, isChannel, type BuildChannel, type Channel, type KeySet } from "@remote/shared/releases";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -40,33 +43,30 @@ function presetChannel(): Channel | undefined {
   if (!isChannel(value)) throw new Error(`REMOTE_UPDATE_CHANNEL must be one of ${CHANNELS.join(", ")}.`);
   return value;
 }
-const origin = new URL(process.env.REMOTE_ORIGIN || "http://localhost:5173");
+const authFile = authFilePath();
+const settings = readSettings(dataDirOf(authFile)).settings;
+const network = resolveNetwork(settings);
+const origin = new URL(network.origin);
 
 if (origin.protocol !== "https:" && origin.hostname !== "localhost") {
   throw new Error("REMOTE_ORIGIN must use https, except for http://localhost.");
-}
-
-/**
- * The default data file, in the user's own data folder so it survives deleting the dashboard: %LOCALAPPDATA%\Remote\dashboard
- * on Windows, ~/Library/Application Support/Remote/dashboard on macOS, $XDG_DATA_HOME/remote/dashboard elsewhere. Delete
- * that folder to remove the data. Tests that don't choose a file get a temporary one, never the real data.
- */
-function dataFile(): string {
-  if (process.env.NODE_TEST_CONTEXT) return join(tmpdir(), `remote-test-${process.pid}`, "auth.json");
-  const home = homedir();
-  const base = process.platform === "win32" ? join(process.env.LOCALAPPDATA || join(home, "AppData", "Local"), "Remote")
-    : process.platform === "darwin" ? join(home, "Library", "Application Support", "Remote")
-    : join(process.env.XDG_DATA_HOME || join(home, ".local", "share"), "remote");
-  return join(base, "dashboard", "auth.json");
 }
 
 export const config = {
   origin: origin.origin,
   rpID: origin.hostname,
   rpName: "Remote",
-  port: Number(process.env.REMOTE_PORT || process.env.PORT) || Number(origin.port) || 5173,
-  host: process.env.REMOTE_HOST || "127.0.0.1",
-  authFile: resolve(process.env.REMOTE_AUTH_FILE || dataFile()),
+  port: network.port,
+  host: network.host,
+  authFile,
+  /** local, lan or proxy (server-config.ts). */
+  mode: network.mode,
+  /** Serve HTTPS with the data folder's self-signed certificate (lan mode, tls.ts). */
+  tls: network.tls,
+  /** Take client addresses from X-Forwarded-For (activity.ts clientAddress). */
+  trustProxy: network.trustProxy,
+  /** Answer LAN discovery probes (discovery.ts). */
+  discovery: network.discovery,
   dist: join(root, "dist"),
   sessionMs: (Number(process.env.REMOTE_SESSION_HOURS) || 24) * 60 * 60 * 1000,
   /** How long a passkey prompt can stay open. */
