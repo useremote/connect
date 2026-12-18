@@ -78,8 +78,8 @@ async function connect(id: string, credential: string, terminal: boolean) {
   return host;
 }
 
-function report(host: WebSocket, terminal: boolean) {
-  host.send(JSON.stringify({ op: "health", enabled: false, uptime: 1, monitors: [], terminal }));
+function report(host: WebSocket, terminal: boolean, level?: string) {
+  host.send(JSON.stringify({ op: "health", enabled: false, uptime: 1, monitors: [], terminal, ...(level ? { level } : {}) }));
 }
 
 async function ticket(id: string, cookie = owner) {
@@ -184,7 +184,13 @@ test("the computer's opt-in, the lock and an offline computer refuse, with a rea
   assert.equal(off.status, 409);
   assert.match(off.body.error ?? "", /turned off on the computer/);
 
-  report(host, true);
+  // Below Administrative the computer refuses the terminal whatever its switch says, and the reason names the level.
+  report(host, false, "control");
+  await wait(50);
+  state = await (await api(`/api/devices/${id}/terminal`)).json() as typeof state;
+  assert.equal(state.reason, "This computer allows Control at most. Change it in Remote Host on that computer.");
+
+  report(host, true, "administrative");
   await wait(50);
   state = await (await api(`/api/devices/${id}/terminal`)).json() as typeof state;
   assert.equal(state.available, true);

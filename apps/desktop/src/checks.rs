@@ -189,7 +189,8 @@ pub fn local(f: &Facts, reach: Reach) -> Vec<Check> {
     } else if f.locked {
         check("link", "Dashboard", "Link to the dashboard", Outcome::Skip, "Down while the emergency lock is on.")
     } else if f.held {
-        Check { fix: Some(RECONNECT), ..check("link", "Dashboard", "Link to the dashboard", Outcome::Warn, "Disconnected on this computer.") }
+        // Someone here chose Disconnect: no fix, so Fix issues never undoes it.
+        check("link", "Dashboard", "Link to the dashboard", Outcome::Warn, "Disconnected on this computer. Choose Reconnect under Access to link again.")
     } else if f.connected {
         check("link", "Dashboard", "Link to the dashboard", Outcome::Pass, "Connected.")
     } else {
@@ -265,7 +266,7 @@ mod tests {
         assert_eq!(find(&checks, "emergency-lock").fix, Some(UNLOCK));
         assert!(UNLOCK.needs_confirmation, "unlocking asks first");
         let checks = local(&Facts { held: true, connected: false, ..facts() }, Reach::Reached);
-        assert_eq!(find(&checks, "link").fix, Some(RECONNECT));
+        assert_eq!(find(&checks, "link").fix, None, "Fix issues never undoes Disconnect");
         let checks = local(&Facts { connected: false, problem: Some("Cannot reach the dashboard.".into()), ..facts() }, Reach::Unreachable);
         assert_eq!(find(&checks, "link").status, Outcome::Fail);
         assert_eq!(find(&checks, "credential").fix, Some(CLEAR_PAIRING));

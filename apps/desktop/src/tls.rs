@@ -87,6 +87,19 @@ pub fn pin_of(certificate: &CertificateDer<'_>) -> Option<String> {
     Some(URL_SAFE_NO_PAD.encode(Sha256::digest(parsed.subject_public_key_info().as_ref())))
 }
 
+/// A short form of a pin for people to compare: the first 80 bits of its hash in Crockford base32, `XXXX-XXXX-XXXX-XXXX`.
+/// Add device shows the dashboard's (apps/dashboard/server/pairing-pin.ts); the host shows the one it saw or was given.
+pub fn fingerprint(pin: &str) -> Option<String> {
+    const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+    if !valid_pin(pin) {
+        return None;
+    }
+    let hash = URL_SAFE_NO_PAD.decode(pin).ok()?;
+    let bits = hash[..10].iter().fold(0u128, |acc, b| acc << 8 | u128::from(*b));
+    let chars: Vec<char> = (0..16).map(|i| ALPHABET[(bits >> (75 - 5 * i) & 31) as usize] as char).collect();
+    Some(chars.chunks(4).map(|c| c.iter().collect::<String>()).collect::<Vec<_>>().join("-"))
+}
+
 /// Whether two pins (or MACs) are equal, in constant time.
 pub fn same(a: &str, b: &str) -> bool {
     aws_lc_rs::constant_time::verify_slices_are_equal(a.as_bytes(), b.as_bytes()).is_ok()
@@ -94,7 +107,8 @@ pub fn same(a: &str, b: &str) -> bool {
 
 /// Whether an origin may be used with a pin: https on this network. That is a loopback or private IPv4 address
 /// (10/8, 172.16/12, 192.168/16, link-local 169.254/16, shared 100.64/10 as Tailscale uses), a unique local or
-/// link-local IPv6 address, or a local name (one label, or ending in .local, .lan, .home.arpa or .internal).
+/// link-local IPv6 address, or a local name: one label, or ending in .local, .lan, .home, .home.arpa, .internal or
+/// .localdomain, none of which can be a public name.
 pub fn pinnable(origin: &str) -> bool {
     let Ok(url) = reqwest::Url::parse(origin) else { return false };
     if url.scheme() != "https" {
@@ -106,7 +120,7 @@ pub fn pinnable(origin: &str) -> bool {
     }
     // The URL parser turned every numeric spelling of an IPv4 address into dotted form, so this is a name.
     let name = host.trim_end_matches('.').to_ascii_lowercase();
-    !name.is_empty() && (!name.contains('.') || [".local", ".lan", ".home.arpa", ".internal"].iter().any(|s| name.ends_with(s)))
+    !name.is_empty() && (!name.contains('.') || [".local", ".lan", ".home", ".home.arpa", ".internal", ".localdomain"].iter().any(|s| name.ends_with(s)))
 }
 
 fn local_ip(ip: IpAddr) -> bool {
@@ -158,6 +172,23 @@ pub fn config_for(origin: &str) -> Result<Arc<ClientConfig>, String> {
 
 // ---------- verifiers ----------
 
+/// What the pinned verifier refuses a different key with, so callers can tell it from other certificate problems.
+#[derive(Debug)]
+struct PinMismatch;
+
+impl std::fmt::Display for PinMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the certificate's key isn't the pinned one")
+    }
+}
+
+impl std::error::Error for PinMismatch {}
+
+/// Whether a certificate was refused because its key isn't the pinned one.
+pub fn pin_mismatch(error: &CertificateError) -> bool {
+    matches!(error, CertificateError::Other(other) if other.0.downcast_ref::<PinMismatch>().is_some())
+}
+
 /// Accepts exactly one public key. The handshake signature is still checked against it, so a server that merely
 /// copied the certificate can't complete the handshake.
 #[derive(Debug)]
@@ -171,7 +202,8 @@ impl ServerCertVerifier for PinnedVerifier {
         -> Result<ServerCertVerified, rustls::Error> {
         match pin_of(end_entity) {
             Some(pin) if same(&pin, &self.pin) => Ok(ServerCertVerified::assertion()),
-            _ => Err(rustls::Error::InvalidCertificate(CertificateError::ApplicationVerificationFailure)),
+            Some(_) => Err(rustls::Error::InvalidCertificate(CertificateError::Other(rustls::OtherError(Arc::new(PinMismatch))))),
+            None => Err(rustls::Error::InvalidCertificate(CertificateError::BadEncoding)),
         }
     }
     fn verify_tls12_signature(&self, message: &[u8], cert: &CertificateDer<'_>, dss: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
@@ -284,8 +316,12 @@ mod tests {
         assert!(verifier.verify_server_cert(&ec(), &[], &name, &[], now).is_ok());
         // Any name: a pinned origin is reached by address, and the key is what counts.
         assert!(verifier.verify_server_cert(&ec(), &[], &ServerName::try_from("other.example").unwrap(), &[], now).is_ok());
-        assert!(verifier.verify_server_cert(&rsa(), &[], &name, &[], now).is_err(), "another key");
-        assert!(verifier.verify_server_cert(&CertificateDer::from(vec![1, 2, 3]), &[], &name, &[], now).is_err(), "garbage");
+        let refused = |cert: &CertificateDer<'_>| match verifier.verify_server_cert(cert, &[], &name, &[], now) {
+            Err(rustls::Error::InvalidCertificate(why)) => why,
+            other => panic!("{other:?}"),
+        };
+        assert!(pin_mismatch(&refused(&rsa())), "another key");
+        assert!(!pin_mismatch(&refused(&CertificateDer::from(vec![1, 2, 3]))), "garbage isn't a key mismatch");
         // An intermediate with the pinned key doesn't help a leaf without it.
         assert!(verifier.verify_server_cert(&rsa(), &[ec()], &name, &[], now).is_err());
         let rsa_verifier = PinnedVerifier { pin: RSA_PIN.into(), provider: provider() };
@@ -305,14 +341,23 @@ mod tests {
     }
 
     #[test]
+    fn fingerprints_are_short_and_match_the_dashboard() {
+        // pairing-pin.test.ts checks the same value.
+        assert_eq!(fingerprint(EC_PIN).as_deref(), Some("CY2M-85AD-4T0M-78Q9"));
+        assert_ne!(fingerprint(EC_PIN), fingerprint(RSA_PIN));
+        assert_eq!(fingerprint("short"), None);
+    }
+
+    #[test]
     fn only_origins_on_this_network_take_a_pin() {
         for ok in ["https://192.168.1.20:8443", "https://10.0.0.2", "https://172.16.5.1:1", "https://172.31.255.255", "https://169.254.1.1",
             "https://100.100.1.2:8443", "https://127.0.0.1:8443", "https://desktop-7q2:8443", "https://nas.local", "https://box.home.arpa",
-            "https://server.lan:8443", "https://[fd00::1]:8443", "https://[fe80::1]"] {
+            "https://server.lan:8443", "https://[fd00::1]:8443", "https://[fe80::1]", "https://nas.home", "https://pc.localdomain:8443"] {
             assert!(pinnable(ok), "{ok}");
         }
         for bad in ["https://remote.example.com", "https://8.8.8.8", "https://172.32.0.1", "https://100.128.0.1", "http://192.168.1.20:8443",
-            "https://[2001:db8::1]", "https://local.example.com", "wss://192.168.1.2", "not a url"] {
+            "https://[2001:db8::1]", "https://local.example.com", "wss://192.168.1.2", "not a url", "https://home.example.com",
+            "https://evilhome.com", "https://localdomain.example"] {
             assert!(!pinnable(bad), "{bad}");
         }
         assert!(set_pin("https://remote.example.com", Some(EC_PIN)).is_err());

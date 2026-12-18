@@ -4,7 +4,6 @@
 // The pin is the unpadded base64url SHA-256 of the leaf certificate's SubjectPublicKeyInfo DER. It is public: it
 // names the server's key, it doesn't unlock anything. A host that saved it accepts only that key for that origin.
 import { createHash, createHmac, timingSafeEqual, X509Certificate } from "node:crypto";
-import QRCode from "qrcode";
 
 export const PIN_PATTERN = /^[A-Za-z0-9_-]{43}$/;
 
@@ -82,8 +81,18 @@ export function pairLink(origin: string, code: string, linkPin: string) {
   return "remote-host://pair?" + query.toString();
 }
 
-/** The link as a QR code image (SVG data URL), black on white like the authenticator QR code. */
-export async function pairLinkQr(link: string) {
-  const svg = await QRCode.toString(link, { type: "svg", margin: 1, errorCorrectionLevel: "M", color: { dark: "#000000", light: "#ffffff" } });
-  return `data:image/svg+xml;base64,${Buffer.from(svg).toString("base64")}`;
+/**
+ * A short form of the pin for people to compare: the first 80 bits of its hash in Crockford base32,
+ * `XXXX-XXXX-XXXX-XXXX`. Add device shows it; Remote Host shows the one it saw or was given (tls.rs fingerprint).
+ */
+export function pinFingerprint(value: string) {
+  if (!PIN_PATTERN.test(value)) throw new Error("Invalid certificate pin.");
+  const alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+  let bits = BigInt("0x" + Buffer.from(value, "base64url").subarray(0, 10).toString("hex"));
+  let out = "";
+  for (let i = 0; i < 16; i++) {
+    out = alphabet[Number(bits & 31n)] + out;
+    bits >>= 5n;
+  }
+  return out.match(/.{4}/g)!.join("-");
 }

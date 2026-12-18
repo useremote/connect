@@ -16,7 +16,7 @@ import { wakeHost, wakeMessage } from "./wake.ts";
 import { revalidateTerminals, terminalHost, terminalMessage, terminalServer, terminalUpgrade } from "./terminal.ts";
 import { filesDenied, filesFrame, filesHost, filesMessage, filesServer, filesUpgrade, revalidateFiles } from "./files.ts";
 import { backgroundTune, focusStage, focusTimings, fullTune, HELD_REASON, Holds, readTune, sameTune, type Tune, type TuneCeiling } from "../src/lib/stream-focus.ts";
-import { enrollId, enrollProof, pairLink, pairLinkQr, PIN_PATTERN, sameMac, serverPin } from "./pairing-pin.ts";
+import { enrollId, enrollProof, pairLink, PIN_PATTERN, pinFingerprint, sameMac, serverPin } from "./pairing-pin.ts";
 import { accessUntil, capabilities, grantFor, grantPermissions, isAccess, lower, maxAccess, mayTerminal, overrideRows, permissionsFor, permitsLine, policy, prunePermissions, rank, type Capabilities } from "./permissions.ts";
 
 import { consentMs, endSupport, mayHelp, redeemSupport, supportAccess, supportAudit, supportDevice, supportDevices, supportPreview, supportRoutes, sweepSupport, visibleSupport, type SupportDevice } from "./support.ts";
@@ -1495,13 +1495,13 @@ export const deviceRoutes: Routes = {
     // Whoever enters the code pairs a computer: a fresh proof first, as for entering the computer's code.
     requireStepUp(load(), token);
     const code = newCode();
-    // With its own certificate, this server can pair hosts that can't verify it (pinnedRedeem), and offers a link and QR
-    // code that carry the pin. The pin is public; the code is not, and stays in memory only (see `issued`).
+    // With its own certificate, this server can pair hosts that can't verify it (pinnedRedeem), and offers a link that
+    // carries the pin, and the pin's fingerprint to compare with the host's. The pin is public; the code is not, and stays in memory only (see `issued`).
     const pin = serverPin();
     issued = { digest: hashToken(code), until: Date.now() + CODE_MS, ...(pin ? { code } : {}) };
     const link = pin ? pairLink(config.origin, formatCode(code), pin) : undefined;
     send(res, 201, { code: setupCode(config.origin, code), expiresIn: CODE_MS / 1000,
-      ...(pin && link ? { pin, link, qr: await pairLinkQr(link) } : {}) });
+      ...(pin && link ? { pin, fingerprint: pinFingerprint(pin), link } : {}) });
   },
   "DELETE /api/devices/codes": async (req, res) => {
     requireOwner(session(req) ?? "");

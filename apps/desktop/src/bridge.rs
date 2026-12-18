@@ -60,7 +60,26 @@ fn certificate_refused(error: &tungstenite::Error) -> bool {
 }
 
 const UNTRUSTED: &str = "Windows doesn't trust this dashboard's certificate. If it runs on this network with its own certificate, enter the code from its Add device instead.";
-const WRONG_KEY: &str = "This dashboard's certificate changed since this computer paired with it. Pair again with a new code or link from Add device.";
+const WRONG_KEY: &str = "This dashboard's certificate isn't the one this computer paired with. If the dashboard was reinstalled, open Settings, choose Run tests, then Forget this pairing, and pair again with a new code from Add device.";
+const LINK_KEY: &str = "This dashboard's certificate doesn't match the link, so nothing was sent. Get a new link from Add device, or enter its code instead.";
+const BAD_CERTIFICATE: &str = "The dashboard's certificate couldn't be read. Check that the address is the dashboard's.";
+const UNTRUSTED_PUBLIC: &str = "Windows doesn't trust this dashboard's certificate. Give the dashboard a certificate Windows trusts, or pair using its address on this network, such as 192.168.1.20:8443.";
+
+/// What to tell someone about a refused certificate: a key other than the pinned one, one that couldn't be read, or
+/// one Windows doesn't trust (tls.rs). `from_link`: the pin came from a pairing link, not from pairing earlier.
+fn certificate_message(error: &tungstenite::Error, origin: &str, from_link: bool) -> String {
+    let why = match error {
+        tungstenite::Error::Io(io) => io.get_ref().and_then(|e| e.downcast_ref::<rustls::Error>()),
+        _ => None,
+    };
+    match why {
+        Some(rustls::Error::InvalidCertificate(why)) if crate::tls::pin_mismatch(why) => if from_link { LINK_KEY } else { WRONG_KEY },
+        Some(rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding)) => BAD_CERTIFICATE,
+        _ if crate::tls::pinnable(origin) => UNTRUSTED,
+        _ => UNTRUSTED_PUBLIC,
+    }
+    .to_string()
+}
 
 // Close codes from apps/dashboard/server/devices.ts.
 const REPLACED: u16 = 4000;
@@ -389,7 +408,7 @@ impl Bridge {
             .map_err(|e| match e {
                 tungstenite::Error::Http(r) if r.status() == 429 => "Too many pairing codes were requested from this network. Try again in a few minutes.".to_string(),
                 // The host-shows-code flow is only for a dashboard Windows trusts, or one this app already pinned.
-                e if certificate_refused(&e) => if crate::tls::pin_for(&self.origin).is_some() { WRONG_KEY } else { UNTRUSTED }.to_string(),
+                e if certificate_refused(&e) => certificate_message(&e, &self.origin, false),
                 _ => "Cannot reach the dashboard. Check its address and that it is running.".to_string(),
             })?;
         socket
@@ -560,7 +579,7 @@ pub(crate) async fn redeem_code(origin: &str, name: &str, kind: &str, code: &str
         .map_err(|_| "The dashboard timed out.")?
         .map_err(|e| match e {
             tungstenite::Error::Http(r) if r.status() == 429 => "Too many attempts from this network. Try again in a few minutes.".to_string(),
-            e if certificate_refused(&e) => WRONG_KEY.to_string(),
+            e if certificate_refused(&e) => certificate_message(&e, origin, link_pin.is_some()),
             _ => "Cannot reach the dashboard. Check that it is running.".to_string(),
         })?;
     let seen = seen.lock().unwrap().take();
@@ -582,7 +601,7 @@ pub(crate) async fn redeem_code(origin: &str, name: &str, kind: &str, code: &str
     };
     if !crate::tls::pinnable(origin) {
         let _ = socket.close(None).await;
-        return Err(UNTRUSTED.into());
+        return Err(UNTRUSTED_PUBLIC.into());
     }
     if support && crate::tls::valid_pin(code) {
         return Err("This link is missing the dashboard certificate. Ask the helper for a fresh link.".into());
@@ -727,6 +746,8 @@ async fn supervise(origin: String, state: Shared, wake: Arc<Notify>, mut hold: w
         match ended {
             Ended::Revoked => {
                 let deleted = revocations.clear_active(&origin, &credential.device_id);
+                // The pin goes with the pairing, so a reinstalled dashboard can be paired again with a typed code.
+                let _ = crate::tls::set_pin(&origin, None);
                 set(&state, |s| {
                     s.paired = false;
                     s.set_running(false);
@@ -1742,7 +1763,7 @@ mod tests {
         // Another key than the link names: the handshake fails and nothing reaches the server.
         let (origin, server) = self_signed_dashboard(|_| panic!("no WebSocket without the pinned key"));
         let error = enroll(&origin, "Linked", "desktop", "K7QM2-XPA4R", Some(RSA_PIN), &Queue::load(None)).await.unwrap_err();
-        assert_eq!(error, WRONG_KEY);
+        assert_eq!(error, LINK_KEY);
         assert!(!server.join().unwrap());
     }
 

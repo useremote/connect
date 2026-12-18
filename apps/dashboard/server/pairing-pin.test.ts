@@ -13,7 +13,7 @@ const origin = "https://192.168.1.20:8443";
 Object.assign(process.env, { REMOTE_ORIGIN: origin, REMOTE_AUTH_FILE: join(dir, "auth.json") });
 const { createApp } = await import("./app.ts");
 const { load, update, createSession } = await import("./store.ts");
-const { enrollId, enrollProof, pinOf, setServerPin, spkiOf } = await import("./pairing-pin.ts");
+const { enrollId, enrollProof, pinFingerprint, pinOf, setServerPin, spkiOf } = await import("./pairing-pin.ts");
 const server = createApp().listen(0, "127.0.0.1");
 await once(server, "listening");
 const addr = server.address();
@@ -36,7 +36,7 @@ after(() => {
 const issue = async () => {
   const response = await fetch(base + "/api/devices/codes", { method: "POST", headers: { origin, cookie: owner, "content-type": "application/json" }, body: "{}" });
   assert.equal(response.status, 201);
-  return await response.json() as { code: string; expiresIn: number; pin?: string; link?: string; qr?: string };
+  return await response.json() as { code: string; expiresIn: number; pin?: string; fingerprint?: string; link?: string; qr?: string };
 };
 
 /** A host's pinned enroll. `id` computes its answer from the code and nonce; the result is the close code and replies. */
@@ -56,8 +56,9 @@ async function pinned(id: (nonce: string) => string, hello: object = {}) {
 }
 
 test("the pin is the SHA-256 of the certificate's SubjectPublicKeyInfo", () => {
-  for (const name of ["pinned-ec.pem", "pinned-rsa.pem"]) {
-    const pem = readFileSync(new URL("../../desktop/tests/fixtures/" + name, import.meta.url), "utf8");
+  // The fixtures are kept as DER (the repository ignores *.pem); pinOf takes PEM as Remote Server stores it.
+  for (const name of ["pinned-ec.der", "pinned-rsa.der"]) {
+    const pem = new X509Certificate(readFileSync(new URL("../../desktop/tests/fixtures/" + name, import.meta.url))).toString();
     const cert = new X509Certificate(pem);
     const exported = cert.publicKey.export({ type: "spki", format: "der" });
     assert.deepEqual(spkiOf(cert.raw), exported, name);
@@ -65,6 +66,13 @@ test("the pin is the SHA-256 of the certificate's SubjectPublicKeyInfo", () => {
     assert.match(pinOf(cert.raw), /^[A-Za-z0-9_-]{43}$/);
   }
   assert.throws(() => setServerPin("not a pin"));
+});
+
+test("the fingerprint is the same short form Remote Host shows", () => {
+  // apps/desktop/src/tls.rs checks the same value.
+  assert.equal(pinFingerprint("Z4VEFU0mgUOi6Zg4g2Izym0BnD_JrfVlIxQ3j9kU4DE"), "CY2M-85AD-4T0M-78Q9");
+  assert.match(pinFingerprint(PIN), /^([0-9A-HJKMNP-TV-Z]{4}-){3}[0-9A-HJKMNP-TV-Z]{4}$/);
+  assert.throws(() => pinFingerprint("short"));
 });
 
 test("without its own certificate the server offers no link and refuses the pinned redeem", async () => {
@@ -86,7 +94,8 @@ test("a host that knows the code and saw the server's key pairs, and checks the 
   assert.equal(link.protocol, "remote-host:");
   assert.equal(link.host, "pair");
   assert.deepEqual(Object.fromEntries(link.searchParams), { o: origin, c: code, p: PIN });
-  assert.match(setup.qr!, /^data:image\/svg\+xml;base64,/);
+  assert.equal(setup.fingerprint, pinFingerprint(PIN));
+  assert.equal(setup.qr, undefined, "no QR code: a phone can't open remote-host:// links");
   assert.ok(!JSON.stringify(load()).includes(code.replace("-", "")), "the code isn't saved");
 
   const key = code.replace("-", "");

@@ -23,8 +23,8 @@ export function connectUnavailable(device: Device, replacing = false) {
 /** Why the computer itself doesn't offer this mode: its administrator chose a lower level there. */
 export function hostLevelLimit(device: Device, access: Access) {
   const level = device.health?.level;
-  if (level === "view" && access !== "view") return "This computer allows View Only at most.";
-  if (level === "control" && access === "full") return "This computer allows Control at most.";
+  if (level === "view" && access !== "view") return "This computer allows View only at most. Change it in Remote Host on that computer.";
+  if (level === "control" && access === "full") return "This computer allows Control at most. Change it in Remote Host on that computer.";
   return undefined;
 }
 

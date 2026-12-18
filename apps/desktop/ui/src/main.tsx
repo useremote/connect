@@ -41,6 +41,7 @@ import {
   LaptopIcon,
   LinkIcon,
   MinusCircleIcon,
+  ShieldWarningIcon,
   MonitorIcon,
   PencilSimpleIcon,
   PlayIcon,
@@ -103,6 +104,10 @@ type Status = {
   levelSaved: Level;
   /** A remote-host:// pairing link waits for take_pair_link. */
   pendingLink: boolean;
+  /** A short form of the dashboard's certificate pin, to compare with Add device's (src/tls.rs). */
+  dashboardFingerprint?: string | null;
+  /** What the level turned off that this user had on, until dismissed (src/level.rs). */
+  levelNotice?: string[];
 };
 type Level = "view" | "control" | "administrative";
 const levels: { value: Level; label: string; hint: string }[] = [
@@ -112,12 +117,12 @@ const levels: { value: Level; label: string; hint: string }[] = [
 ];
 const levelLabel = (level: Level | undefined) => levels.find(l => l.value === level)?.label ?? "Control";
 /** A pairing link checked by Rust and waiting for "Pair with <host>?" (src/deeplink.rs). */
-type PairLink = { origin: string; confirmation: string; pinned: boolean };
+type PairLink = { origin: string; confirmation: string; pinned: boolean; fingerprint?: string | null };
 /** One result of Run tests (src/checks.rs). */
 type TestResult = { id: string; area: string; title: string; status: "pass" | "warn" | "fail" | "skip"; detail: string;
   fix?: { id: string; label: string; needsConfirmation: boolean; needsAdmin: boolean } };
-/** The start of src/bridge.rs UNTRUSTED: this dashboard needs the code from its Add device. */
-const UNTRUSTED = "Windows doesn't trust this dashboard's certificate.";
+/** The start of src/bridge.rs UNTRUSTED: this dashboard on this network needs the code from its Add device. */
+const UNTRUSTED = "Windows doesn't trust this dashboard's certificate. If it runs on this network";
 
 const appWindow = getCurrentWindow();
 for (const event of ["contextmenu", "dragstart", "dragover", "drop", "auxclick"]) {
@@ -454,7 +459,16 @@ function PairDialog({ open, status, link, onOpenChange, onStatus }: { open: bool
         <div className="selectable rounded-lg bg-kumo-recessed px-4 py-3 ring ring-kumo-line">
           <span className="font-mono text-base break-all text-kumo-default">{origin}</span>
         </div>
-        {pinned && <p className="m-0 text-sm text-kumo-subtle">The link names this dashboard's certificate, so this computer connects only to it.</p>}
+        {pinned && (
+          <div className="grid gap-1.5 text-sm text-kumo-subtle">
+            <p className="m-0">Only continue if you just chose Open in Remote Host in Add device. Any web page can open a pairing link.</p>
+            {link?.fingerprint && (
+              <p className="m-0">
+                Certificate fingerprint <span className="selectable font-mono text-kumo-default">{link.fingerprint}</span>. It should match the one under the code in Add device.
+              </p>
+            )}
+          </div>
+        )}
         {dashboard && dashboard !== origin && <p className="m-0 text-sm text-kumo-subtle">It replaces {dashboard}.</p>}
         <div className="flex justify-end gap-2">
           <Button onClick={() => setView(pending ? "enter" : "find")}>Back</Button>
@@ -1508,6 +1522,44 @@ type SettingsDraft = {
 };
 
 /** What people may do here at most. Changing it asks Windows for an administrator (src/level.rs). */
+/** Once, after an update: what the level turned off that this user had on (src/level.rs). */
+function LevelNotice({ status, onStatus }: { status: Status; onStatus: (s: Status) => void }) {
+  const [busy, setBusy] = useState<"allow" | "dismiss" | null>(null);
+  const [error, setError] = useState("");
+  const lost = status.levelNotice ?? [];
+  const run = async (which: "allow" | "dismiss") => {
+    setBusy(which);
+    setError("");
+    try {
+      if (which === "allow") await invoke<Status>("set_level", { level: "administrative" });
+      onStatus(await invoke<Status>("dismiss_level_notice"));
+    } catch (e) {
+      setError(message(e));
+    } finally {
+      setBusy(null);
+    }
+  };
+  return (
+    <Banner
+      variant="alert"
+      icon={<ShieldWarningIcon />}
+      title={`This computer now allows ${levelLabel(status.level)} at most`}
+      description={
+        <>
+          Since this update, {lost.join(" and ")} {lost.length > 1 ? "are" : "is"} off for everyone, whatever Settings allow. To turn {lost.length > 1 ? "them" : "it"} back on, allow administrative control. Windows asks for an administrator, and it applies when Remote Host restarts.
+          {error && <span role="alert" className="block text-kumo-danger">{error}</span>}
+        </>
+      }
+      action={
+        <>
+          <Banner.Action variant="secondary" loading={busy === "dismiss"} disabled={busy !== null} onClick={() => void run("dismiss")}>Keep {levelLabel(status.level)}</Banner.Action>
+          <Banner.Action variant="primary" loading={busy === "allow"} disabled={busy !== null} onClick={() => void run("allow")}>Allow administrative control</Banner.Action>
+        </>
+      }
+    />
+  );
+}
+
 function LevelSection({ status, onStatus }: { status: Status | null; onStatus: (s: Status) => void }) {
   const [open, setOpen] = useState(false);
   const [choice, setChoice] = useState<Level>("control");
@@ -1934,6 +1986,7 @@ function App() {
             }
           />
         )}
+        {!!status?.levelNotice?.length && <LevelNotice status={status} onStatus={setStatus} />}
         {status?.terminal?.active && (
           <Banner
             variant="alert"
@@ -1961,6 +2014,13 @@ function App() {
           <Row>
             <span className="min-w-0 flex-1 truncate text-sm text-kumo-default">{status?.dashboard ?? <span className="text-kumo-subtle">Not set</span>}</span>
           </Row>
+          {status?.dashboardFingerprint && (
+            <Row>
+              <span className="min-w-0 flex-1 text-sm text-kumo-subtle">
+                Certificate fingerprint <span className="selectable font-mono text-kumo-default">{status.dashboardFingerprint}</span>. It should match the one under the code in Add device.
+              </span>
+            </Row>
+          )}
           <Row>
             <PairingStatus status={status} />
             {status?.paired ? (

@@ -45,7 +45,8 @@ const MESSAGE_BURST = 400;
 /** Resizes go on to the computer at most this often; the last size asked for wins. */
 const RESIZE_EVERY_MS = 100;
 
-type Link = { socket: WebSocket; credentialHash: string; available: boolean; terminal?: Term };
+/** `limited`: the computer's capability level (apps/desktop/src/level.rs) is below Administrative, which the terminal needs. */
+type Link = { socket: WebSocket; credentialHash: string; available: boolean; limited?: "view" | "control"; terminal?: Term };
 type Term = {
   id: string; deviceId: string; device: string; token: string; person: { id: string; name: string }; /** The activity journal's key: the Owner's id. */ journal: string; browser: WebSocket; link: Link;
   ip: string; client: string; started: number; lastInput: number; open: boolean; timer?: NodeJS.Timeout; input: Bucket; ended: boolean;
@@ -96,6 +97,8 @@ function unavailable(d: AuthData, deviceId: string): { status: number; reason: s
   const link = links.get(deviceId);
   if (!device.credentialHash || !link || link.credentialHash !== device.credentialHash || link.socket.readyState !== WebSocket.OPEN)
     return { status: 409, reason: "The computer is offline. It may be turned off, locked or disconnected in Remote on the computer." };
+  if (!link.available && link.limited)
+    return { status: 409, reason: `This computer allows ${link.limited === "view" ? "View only" : "Control"} at most. Change it in Remote Host on that computer.` };
   if (!link.available) return { status: 409, reason: "The terminal is turned off on the computer. Someone there can allow it in Remote, under Remote terminal." };
 }
 
@@ -120,10 +123,11 @@ const BASE64 = /^[A-Za-z0-9+/]*={0,2}$/;
 export function terminalMessage(deviceId: string, socket: WebSocket, message: string): boolean {
   const link = links.get(deviceId);
   if (!link || link.socket !== socket || !message.startsWith("{")) return false;
-  let m: { op?: unknown; id?: unknown; terminal?: unknown; data?: unknown; reason?: unknown; detail?: unknown };
+  let m: { op?: unknown; id?: unknown; terminal?: unknown; level?: unknown; data?: unknown; reason?: unknown; detail?: unknown };
   try { m = JSON.parse(message); } catch { return false; }
   if (m?.op === "health") {
     link.available = m.terminal === true;
+    link.limited = m.level === "view" || m.level === "control" ? m.level : undefined;
     return false;
   }
   if (typeof m?.op !== "string" || !m.op.startsWith("terminal-")) return false;
@@ -283,7 +287,7 @@ function attach(browser: WebSocket, token: string, deviceId: string, ip: string,
     if (!ticket || ticket.expires <= Date.now() || ticket.session !== hashToken(token) || ticket.deviceId !== deviceId)
       return refuse("This request expired or was already used. Try again.");
     const why = unavailable(d, deviceId);
-    if (why) return refuse(why.reason, why.status === 409 && !why.reason.startsWith("The terminal is turned off") ? OFFLINE : DENIED);
+    if (why) return refuse(why.reason, why.status === 409 && !/^(The terminal is turned off|This computer allows)/.test(why.reason) ? OFFLINE : DENIED);
     if (link!.socket !== ticket.socket) return refuse("The computer reconnected. Try again.", OFFLINE);
     if (link!.terminal) return refuse("A terminal is already open on this computer. End it first.");
     const now = Date.now();

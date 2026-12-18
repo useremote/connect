@@ -11,16 +11,18 @@
 //!   (elevated input) and no terminal.
 //! - Administrative: everything the other switches allow.
 //!
-//! A missing, unreadable or malformed file is Control, and so is a file (or folder) that someone other than SYSTEM or
-//! Administrators owns, or a link: anyone can create a folder under ProgramData, so only an administrator-owned file
-//! counts. The level is read at launch and pinned like power.json: a later change takes effect at once when it
-//! narrows, and at the next launch when it widens.
+//! A missing file is Control, the default for installs that never chose. A file that exists but can't count is View
+//! only (fail closed): unreadable or malformed, a link, or a file or folder that someone other than SYSTEM or
+//! Administrators owns, since anyone can create a folder under ProgramData. The level is read at launch and pinned
+//! like power.json. It is read again at most every few seconds while in use (stream starts, health reports,
+//! requests): a change takes effect then when it narrows, and at the next launch when it widens.
 use crate::policy::Permissions;
 use serde::{Deserialize, Serialize};
 use std::{
-    fs,
+    fs, io,
     path::{Path, PathBuf},
     sync::Mutex,
+    time::{Duration, Instant},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -31,8 +33,10 @@ pub enum Level {
     Administrative,
 }
 
-/// Without a policy written by an administrator.
+/// Without a policy file.
 pub const DEFAULT: Level = Level::Control;
+/// A policy file that exists but can't count.
+pub const UNTRUSTED: Level = Level::View;
 
 impl Level {
     pub const ALL: [Level; 3] = [Level::View, Level::Control, Level::Administrative];
@@ -108,16 +112,21 @@ pub fn path() -> Option<PathBuf> {
     None
 }
 
-/// The level the file at `path` sets, DEFAULT when it can't count (see the module notes).
-pub fn read(path: &Path) -> Level {
+/// The level the file at `path` sets: None when there is no file, UNTRUSTED when it can't count (module notes).
+pub fn read(path: &Path) -> Option<Level> {
     read_checked(path, true)
 }
 
-fn read_checked(path: &Path, check_owner: bool) -> Level {
-    if check_owner && !protected(path) {
-        return DEFAULT;
+fn read_checked(path: &Path, check_owner: bool) -> Option<Level> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+        Err(_) => return Some(UNTRUSTED),
+        Ok(_) => {}
     }
-    fs::read(path).ok().and_then(|bytes| parse_file(&bytes)).unwrap_or(DEFAULT)
+    if check_owner && !protected(path) {
+        return Some(UNTRUSTED);
+    }
+    Some(fs::read(path).ok().and_then(|bytes| parse_file(&bytes)).unwrap_or(UNTRUSTED))
 }
 
 /// Whether the file and its folder are plain (no links) and owned by SYSTEM or Administrators.
@@ -172,19 +181,41 @@ pub fn init() {
     *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(level);
 }
 
-/// The level in force now.
+static LAST_READ: Mutex<Option<Instant>> = Mutex::new(None);
+const REREAD: Duration = Duration::from_secs(5);
+
+/// The level in force now. Once read at launch, the file is read again at most every REREAD, and only to lower it.
+/// A missing file is ignored then: it is most likely the elevated step rewriting it, and it could only lower
+/// Administrative to Control, which Settings applies at once anyway.
 pub fn current() -> Level {
-    CURRENT.lock().unwrap_or_else(|e| e.into_inner()).unwrap_or(UNSET)
+    let running = *CURRENT.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(running) = running else { return UNSET };
+    let due = {
+        let mut last = LAST_READ.lock().unwrap_or_else(|e| e.into_inner());
+        let due = last.is_none_or(|at| at.elapsed() >= REREAD);
+        if due { *last = Some(Instant::now()); }
+        due
+    };
+    if !due {
+        return running;
+    }
+    match path().and_then(|p| read(&p)) {
+        Some(on_disk) => lower_to(on_disk),
+        None => running,
+    }
 }
 
 /// What the policy file says now. Higher than current() after an administrator raised it, until the next launch.
 pub fn saved() -> Level {
-    path().map_or(DEFAULT, |p| read(&p))
+    path().and_then(|p| read(&p)).unwrap_or(DEFAULT)
 }
 
 /// Reads the file again and lowers the level in force if it now says less. Returns the level in force.
 pub fn refresh() -> Level {
-    let on_disk = saved();
+    lower_to(saved())
+}
+
+fn lower_to(on_disk: Level) -> Level {
     let mut current = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
     let next = lowered(current.unwrap_or(UNSET), on_disk);
     *current = Some(next);
@@ -194,6 +225,40 @@ pub fn refresh() -> Level {
 /// The level in force after reading `on_disk` while `running` holds: never higher than at launch.
 fn lowered(running: Level, on_disk: Level) -> Level {
     running.min(on_disk)
+}
+
+// ---------- telling people what the level turned off ----------
+
+/// What `level` turns off that this Windows user had switched on, in words for the window.
+pub fn lost(level: Level, terminal_on: bool, elevated_on: bool) -> Vec<&'static str> {
+    let mut lost = Vec::new();
+    if terminal_on && !level.allows_terminal() { lost.push("the remote terminal"); }
+    if elevated_on && !level.clamp(Permissions::ALL).elevated { lost.push("administrator windows"); }
+    lost
+}
+
+/// Beside settings.json: `pending` while the notice waits to be dismissed, `done` after, or when none was needed.
+const NOTICE_FILE: &str = "level-notice";
+
+/// Decides once, at the first launch that knows about levels, whether to tell this user what the level turned off.
+/// Only installs from before levels (`existing`: this user had Remote Host data already) are told: a new install's
+/// installer just asked. True the first time it is needed, so the caller also sends a Windows notification.
+pub fn first_launch_notice(dir: &Path, existing: bool, lost: bool) -> bool {
+    let path = dir.join(NOTICE_FILE);
+    if fs::symlink_metadata(&path).is_ok() {
+        return false;
+    }
+    let pending = existing && lost;
+    let _ = fs::write(&path, if pending { "pending" } else { "done" });
+    pending
+}
+
+pub fn notice_pending(dir: &Path) -> bool {
+    fs::read_to_string(dir.join(NOTICE_FILE)).is_ok_and(|s| s.trim() == "pending")
+}
+
+pub fn dismiss_notice(dir: &Path) -> Result<(), String> {
+    fs::write(dir.join(NOTICE_FILE), "done").map_err(|e| format!("Couldn't save that: {e}"))
 }
 
 #[cfg(test)]
@@ -212,28 +277,28 @@ mod tests {
     }
 
     #[test]
-    fn missing_unreadable_or_malformed_files_are_control() {
+    fn a_missing_file_is_control_and_a_bad_one_view_only() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("host-policy.json");
-        assert_eq!(read_checked(&file, false), Level::Control, "missing");
+        assert_eq!(read_checked(&file, false), None, "missing: the default, Control");
         fs::write(&file, "{").unwrap();
-        assert_eq!(read_checked(&file, false), Level::Control, "malformed");
-        fs::write(&file, r#"{"level":"view"}"#).unwrap();
-        assert_eq!(read_checked(&file, false), Level::View);
+        assert_eq!(read_checked(&file, false), Some(Level::View), "malformed fails closed");
+        fs::write(&file, r#"{"level":"administrative"}"#).unwrap();
+        assert_eq!(read_checked(&file, false), Some(Level::Administrative));
         fs::remove_file(&file).unwrap();
         fs::create_dir(&file).unwrap();
-        assert_eq!(read_checked(&file, false), Level::Control, "unreadable");
+        assert_eq!(read_checked(&file, false), Some(Level::View), "unreadable fails closed");
     }
 
     #[test]
-    fn a_file_this_user_owns_never_counts() {
-        // Anyone can create a folder under ProgramData: only an administrator-owned policy may raise the level.
+    fn a_file_this_user_owns_is_view_only() {
+        // Anyone can create a folder under ProgramData: only an administrator-owned policy counts, and one that
+        // isn't fails closed.
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("host-policy.json");
         fs::write(&file, r#"{"level":"administrative"}"#).unwrap();
-        assert_eq!(read(&file), Level::Control);
-        fs::write(&file, r#"{"level":"view"}"#).unwrap();
-        assert_eq!(read(&file), Level::Control, "nor lower it: it isn't the administrator's");
+        assert_eq!(read(&file), Some(Level::View));
+        assert_eq!(read(&dir.path().join("none.json")), None);
     }
 
     #[test]
@@ -254,6 +319,24 @@ mod tests {
         assert!(Level::Administrative.allows_terminal() && !Level::Control.allows_terminal() && !Level::View.allows_terminal());
         assert!(Level::Control.allows_power() && !Level::View.allows_power());
         assert!(Level::Control.allows_changes() && !Level::View.allows_changes());
+    }
+
+    #[test]
+    fn earlier_installs_are_told_once_what_the_level_turned_off() {
+        assert_eq!(lost(Level::Control, true, true), ["the remote terminal", "administrator windows"]);
+        assert_eq!(lost(Level::Control, false, true), ["administrator windows"]);
+        assert!(lost(Level::Administrative, true, true).is_empty());
+        assert!(lost(Level::Control, false, false).is_empty());
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!first_launch_notice(dir.path(), false, true), "a new install: its installer just asked");
+        assert!(!notice_pending(dir.path()));
+        assert!(!first_launch_notice(dir.path(), true, true), "decided once");
+        let dir = tempfile::tempdir().unwrap();
+        assert!(first_launch_notice(dir.path(), true, true));
+        assert!(notice_pending(dir.path()));
+        assert!(!first_launch_notice(dir.path(), true, true), "notified once");
+        dismiss_notice(dir.path()).unwrap();
+        assert!(!notice_pending(dir.path()));
     }
 
     #[test]

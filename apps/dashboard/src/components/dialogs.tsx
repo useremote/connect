@@ -264,19 +264,17 @@ function AddDeviceDialog() {
               <Button size="sm" variant="ghost" disabled={!setup} onClick={() => void getSetup()}>New code</Button>
             </div>
           )}
+          {setup?.fingerprint && (
+            <p className="text-sm text-kumo-subtle" data-testid="setup-fingerprint">
+              Certificate fingerprint <span className="font-mono text-kumo-default select-all">{setup.fingerprint}</span>. Remote Host shows it when it pairs: they should match.
+            </p>
+          )}
           {setup?.link && (
-            <div className="flex flex-wrap items-center gap-4 pt-2" data-testid="setup-link">
-              {setup.qr && (
-                <div className="flex size-28 shrink-0 items-center justify-center overflow-hidden rounded-lg bg-white p-1.5">
-                  <img src={setup.qr} alt="QR code with the pairing link" className="size-full" />
-                </div>
-              )}
-              <div className="grid min-w-0 flex-1 gap-2">
-                <p className="text-sm text-kumo-subtle">On the computer you're adding, open this page and choose Open in Remote Host. The link carries this dashboard's certificate, so the app can check it.</p>
-                <Button className="justify-self-start" icon={<ArrowSquareOutIcon />} onClick={() => { window.location.href = setup.link!; }}>
-                  Open in Remote Host
-                </Button>
-              </div>
+            <div className="grid gap-2 pt-2" data-testid="setup-link">
+              <p className="text-sm text-kumo-subtle">Or, on the computer you're adding, open this page and choose Open in Remote Host. The app still asks before pairing.</p>
+              <Button className="justify-self-start" icon={<ArrowSquareOutIcon />} onClick={() => { window.location.href = setup.link!; }}>
+                Open in Remote Host
+              </Button>
             </div>
           )}
         </div>

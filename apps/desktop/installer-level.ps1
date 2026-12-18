@@ -21,15 +21,19 @@ function Remove-Tree($p) {
 }
 # What people may do on this computer at most (src/level.rs). The folder and file are recreated owned by
 # Administrators, changeable only by SYSTEM and Administrators, readable by users, and never through a link: anyone
-# can create a folder under ProgramData first, so its old permissions are replaced and links removed.
+# can create a folder under ProgramData first, so a folder someone else owns is deleted, not re-permissioned.
+function Test-AdminOwned($p) {
+  $owner = if ([IO.Directory]::Exists($p)) { [IO.Directory]::GetAccessControl($p) } else { [IO.File]::GetAccessControl($p) }
+  -not (Test-Link $p) -and $owner.GetOwner([Security.Principal.SecurityIdentifier]).Value -in 'S-1-5-32-544','S-1-5-18'
+}
 function Set-Level($l) {
   if ($l -notin 'view','control','administrative') { exit 1 }
   $dir = [IO.Path]::Combine([Environment]::GetFolderPath('CommonApplicationData'), 'Remote')
-  if ((Test-Exists $dir) -and ((Test-Link $dir) -or [IO.File]::Exists($dir))) { Remove-Tree $dir }
+  if ((Test-Exists $dir) -and ((Test-Link $dir) -or [IO.File]::Exists($dir) -or -not (Test-AdminOwned $dir))) { Remove-Tree $dir }
   $sec = [System.Security.AccessControl.DirectorySecurity]::new()
   $sec.SetSecurityDescriptorSddlForm('O:BAG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)')
   if (Test-Exists $dir) { [IO.Directory]::SetAccessControl($dir, $sec) } else { $null = [IO.Directory]::CreateDirectory($dir, $sec) }
-  if ((Test-Link $dir) -or [IO.Directory]::GetAccessControl($dir).GetOwner([Security.Principal.SecurityIdentifier]).Value -notin 'S-1-5-32-544','S-1-5-18') { exit 3 }
+  if (-not (Test-AdminOwned $dir)) { exit 3 }
   $file = [IO.Path]::Combine($dir, 'host-policy.json')
   Remove-Tree $file
   $fsec = [Security.AccessControl.FileSecurity]::new()
@@ -39,6 +43,7 @@ function Set-Level($l) {
     $bytes = [Text.Encoding]::UTF8.GetBytes('{"level":"' + $l + '"}')
     $stream.Write($bytes,0,$bytes.Length)
   } finally { $stream.Dispose() }
+  if (-not (Test-AdminOwned $dir) -or -not (Test-AdminOwned $file)) { Remove-Tree $file; exit 3 }
 }
 if ($verb -ne 'level') { exit 1 }
 Set-Level $src

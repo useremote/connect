@@ -43,7 +43,7 @@ export interface InviteRequest {
   delivery: "copy";
 }
 
-export type PairingSetup = { code: string; expiresIn: number; pin?: string; link?: string; qr?: string };
+export type PairingSetup = { code: string; expiresIn: number; pin?: string; fingerprint?: string; link?: string };
 
 export interface Backend {
   // devices

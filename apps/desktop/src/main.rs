@@ -187,6 +187,10 @@ struct Status {
     level_saved: level::Level,
     /// A pairing link waits for take_pair_link.
     pending_link: bool,
+    /// A short form of the dashboard's certificate pin, to compare with Add device's (tls.rs).
+    dashboard_fingerprint: Option<String>,
+    /// What the level turned off that this user had on, until they dismiss it (level.rs). Empty otherwise.
+    level_notice: Vec<&'static str>,
 }
 
 /// The dashboard address when the app cannot change it: REMOTE_ORIGIN for one run (dashboard.rs). It replaces the
@@ -241,8 +245,12 @@ impl Host {
         });
         // A pin that isn't well formed, or for an origin that may not be pinned, is never used. The connection then
         // needs a certificate Windows trusts, and fails closed until paired again.
+        // The pin goes with the pairing: without a credential (removed in the dashboard, or unpaired) it is ignored, so
+        // a reinstalled dashboard can be paired again with a typed code.
         if let Some(Connection { origin, pin: Some(pin) }) = &connection {
-            let _ = tls::set_pin(origin, Some(pin));
+            if credstore::load(origin).is_some() {
+                let _ = tls::set_pin(origin, Some(pin));
+            }
         }
         // Read the lock before any streaming bridge exists, even on a fresh start.
         let dir = file.as_ref().and_then(|f| f.parent()).map(Path::to_path_buf);
@@ -375,6 +383,7 @@ impl Host {
             startup: startup.is_some(),
             engine_version: engine_version(),
             link,
+            dashboard_fingerprint: dashboard.as_deref().and_then(tls::pin_for).as_deref().and_then(tls::fingerprint),
             dashboard,
             dashboard_fixed: fixed_origin().is_some(),
             locked: settings::locked(),
@@ -390,6 +399,9 @@ impl Host {
             level: level::current(),
             level_saved: level::saved(),
             pending_link: PENDING_LINK.lock().unwrap_or_else(|e| e.into_inner()).is_some(),
+            level_notice: self.dir().filter(|d| level::notice_pending(d)).map_or_else(Vec::new, |d| {
+                level::lost(level::current(), terminal::switched_on(d), self.settings.lock().unwrap().allow.elevated)
+            }),
         }
     }
 
@@ -480,12 +492,17 @@ fn stop(host: State<Host>) -> Result<Status, String> {
 
 #[tauri::command]
 fn unpair(host: State<Host>) -> Result<Status, String> {
-    {
+    let origin = {
         let mut slot = host.bridge.lock().unwrap();
         let bridge = slot.as_ref().ok_or("This computer isn't paired.")?;
+        let origin = bridge.origin().to_owned();
         bridge.unpair()?;
-        *slot = Some(Arc::new(host.new_bridge(bridge.origin())?));
-    }
+        // The certificate pin goes with the pairing, as in Forget this pairing.
+        tls::set_pin(&origin, None)?;
+        *slot = Some(Arc::new(host.new_bridge(&origin)?));
+        origin
+    };
+    host.save_connection(Connection { origin, pin: None })?;
     Ok(host.status())
 }
 
@@ -860,10 +877,24 @@ fn take_pair_link() -> Result<Option<serde_json::Value>, String> {
     if link.action == deeplink::Action::Help {
         return support::confirmation(dashboard::PairingCode::from_link(link)).map(Some);
     }
-    let pinned = link.pin.is_some();
     let origin = link.origin.clone();
+    // Any web page can open a link naming any key. Once this computer has pinned a dashboard's key, a link naming
+    // another key for that address could only come from someone else.
+    if let (Some(saved), Some(given)) = (tls::pin_for(&origin), link.pin.as_deref()) {
+        if !tls::same(&saved, given) {
+            return Err("This link names a different certificate than the dashboard this computer is paired with, so it was refused. Only use links from Add device in your own dashboard.".into());
+        }
+    }
+    let fingerprint = link.pin.as_deref().and_then(tls::fingerprint);
     let confirmation = dashboard::hold_for_confirmation(dashboard::PairingCode::from_link(link))?;
-    Ok(Some(serde_json::json!({ "origin": origin, "confirmation": confirmation, "pinned": pinned })))
+    Ok(Some(serde_json::json!({ "origin": origin, "confirmation": confirmation, "pinned": fingerprint.is_some(), "fingerprint": fingerprint })))
+}
+
+/// Hides the notice about what the level turned off (level.rs).
+#[tauri::command]
+fn dismiss_level_notice(host: State<Host>) -> Result<Status, String> {
+    level::dismiss_notice(host.dir().ok_or("Cannot locate host settings.")?)?;
+    Ok(host.status())
 }
 
 /// Changes what people may do on this computer at most, after Windows asks an administrator (level.rs). Lowering
@@ -920,6 +951,10 @@ async fn run_checks(host: State<'_, Host>) -> Result<Vec<checks::Check>, String>
 async fn apply_fix(host: State<'_, Host>, id: String) -> Result<Status, String> {
     match id.as_str() {
         "reconnect" => {
+            // Never undoes Disconnect: only Reconnect under Access does.
+            if host.paused.load(Ordering::SeqCst) {
+                return Err("Disconnected on this computer. Choose Reconnect under Access to link again.".into());
+            }
             host.reconnect()?;
             if let Some(bridge) = host.current() { bridge.hold(false); }
         }
@@ -1547,6 +1582,18 @@ fn main() {
             if let Some((title, body)) = dir.as_deref().and_then(|d| launch_notice(terminal::opted_in(Some(d)), &power::opted_in(Some(d)))) {
                 tray::notify(app.handle(), title, body);
             }
+            // Installs from before levels: tell this user once what the level turned off (level.rs). Decided before
+            // Host::load writes device.json, which tells an earlier install from a new one.
+            if let Some(d) = dir.as_deref() {
+                let existing = d.join("device.json").exists() || d.join("connection.json").exists() || settings::setup_complete(Some(d));
+                let elevated = Settings::load(Settings::path(Some(d)).as_deref()).0.allow.elevated;
+                let lost = level::lost(level::current(), terminal::switched_on(d), elevated);
+                if level::first_launch_notice(d, existing, !lost.is_empty()) {
+                    tray::notify(app.handle(), "Remote Host now limits what people may do here".into(),
+                        format!("This computer allows {} at most, so {} are off. Open Remote Host to allow administrative control.",
+                            if level::current() == level::Level::View { "View only" } else { "Control" }, lost.join(" and ")));
+                }
+            }
             let file = dir.map(|d| d.join("device.json"));
             app.manage(Host::load(file));
             let host = app.state::<Host>();
@@ -1596,7 +1643,7 @@ fn main() {
             }
         })
         .invoke_handler(tauri::generate_handler![status, start, stop, pair, edit_device, set_dashboard, check_pairing_code, pair_with_code, discover_dashboards, open_pair_page,
-            take_pair_link, set_level, run_checks, apply_fix, support::support_status, support::support_code, support::support_begin,
+            take_pair_link, set_level, dismiss_level_notice, run_checks, apply_fix, support::support_status, support::support_code, support::support_begin,
             support::support_answer, support::support_end,
             unpair, set_startup, export_diagnostics, check_update, install_update, open_release, finish_setup,
             disconnect, reconnect, lock, unlock, save_settings, set_power_permission, set_terminal_permission, end_terminal, open_settings, take_settings_request, set_settings_tab_active,
@@ -1657,6 +1704,7 @@ mod tests {
             wake: wake::local_status(),
             build_channel: "development",
             level: level::Level::Control, level_saved: level::Level::Administrative, pending_link: false,
+            dashboard_fingerprint: None, level_notice: vec![],
         };
         let report = diagnostics(&status);
         assert!(!report.to_string().contains("private"));

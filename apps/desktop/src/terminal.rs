@@ -128,6 +128,11 @@ struct OptIn {
     allow: bool,
 }
 
+/// Whether this user's own switch for the terminal is on, whatever the level allows (level.rs tells them the difference).
+pub fn switched_on(dir: &Path) -> bool {
+    read(dir)
+}
+
 /// Whether `terminal.json` allows a terminal. A missing file uses the default.
 /// The app's own folder is pinned at launch: from then on the file can only narrow what it allowed then or
 /// what the window saved since, so an edit behind the window's back (by a viewer typing on this desktop,
