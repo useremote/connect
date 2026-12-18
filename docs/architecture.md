@@ -18,7 +18,7 @@ The apps share code only through the packages. Add code to a package when both a
 
 ## Data flow
 
-How browsers and hosts reach the dashboard server depends on Remote Server's mode ([server.md](server.md#choosing-how-it-is-reached)): `local` serves http on 127.0.0.1, `lan` serves HTTPS itself on every IPv4 interface with a self-signed certificate that hosts pin when they pair, and `proxy` sits behind the user's proxy or tunnel as below.
+How browsers and hosts reach the dashboard server depends on Remote Server's mode ([server.md](server.md#choosing-how-it-is-reached)): `local` serves http on 127.0.0.1, `lan` serves HTTPS itself on the chosen LAN address and loopback with a self-signed certificate that hosts pin when they pair, and `proxy` sits behind the user's proxy or tunnel as below.
 
 ```text
 Browser (Preact) ---- HTTPS ----> Reverse proxy ---- HTTP ----> Dashboard server (Node)
