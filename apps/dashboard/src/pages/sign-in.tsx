@@ -9,6 +9,7 @@ import { actions, toasts, useStore } from "../lib/store";
 import { BrandMark } from "../components/shell";
 import { PageCenter, req } from "../components/common";
 import { BRAND } from "../lib/brand";
+import { setupCodeFromLink } from "../lib/setup-code";
 
 type Mode = "sign-in" | "password" | "code" | "create" | "create-password";
 type Busy = "passkey" | "key" | "password" | "code" | "create" | null;
@@ -38,6 +39,10 @@ export function AuthenticatorCode({ value, onChange, autoFocus }: CredentialFiel
 
 export function SignInPage() {
   const setupNeeded = useStore((s) => s.setupNeeded);
+  const setupCodeNeeded = useStore((s) => s.setupCodeNeeded);
+  // The app's link carries the code; the page asks for it only without one, or after the server refused it.
+  const [linkCode, setLinkCode] = useState(setupCodeFromLink);
+  const [setupCode, setSetupCode] = useState("");
   const [mode, setMode] = useState<Mode>(setupNeeded ? "create" : "sign-in");
   const [busy, setBusy] = useState<Busy>(null);
   const [name, setName] = useState("");
@@ -68,9 +73,13 @@ export function SignInPage() {
     if (mode === "sign-in") return signIn("passkey");
     if (mode === "password") return signIn("password");
     if (mode === "code") return go("code", () => actions.verifyCode(code));
-    if (mode === "create") return go("create", () => actions.createAccount(name.trim(), username.trim()));
+    const typed = setupCode.trim() || undefined;
+    const create = (pw?: string) => go("create", async () => {
+      if (!(await actions.createAccount(name.trim(), username.trim(), pw, typed))) setLinkCode(setupCodeFromLink());
+    });
+    if (mode === "create") return create();
     if (password !== confirm) return toasts.add({ title: "The passwords don't match", timeout: 5000 });
-    return go("create", () => actions.createAccount(name.trim(), username.trim(), password));
+    return create(password);
   };
 
   const switchTo = (next: Mode) => {
@@ -105,7 +114,22 @@ export function SignInPage() {
             if (!busy) submit();
           }}
         >
-          {creating && <Input label={req("Name")} autoComplete="name" value={name} onChange={(e) => setName(e.currentTarget.value)} maxLength={80} required autoFocus />}
+          {creating && setupCodeNeeded && !linkCode && (
+            <Input
+              label={req("Setup code")}
+              description="Shown in the Remote Server app on the computer running Remote, or by remote-server status."
+              autoComplete="off"
+              autoCapitalize="characters"
+              spellCheck={false}
+              placeholder="XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX"
+              value={setupCode}
+              onChange={(e) => setSetupCode(e.currentTarget.value)}
+              maxLength={60}
+              required
+              autoFocus
+            />
+          )}
+          {creating && <Input label={req("Name")} autoComplete="name" value={name} onChange={(e) => setName(e.currentTarget.value)} maxLength={80} required autoFocus={!(setupCodeNeeded && !linkCode)} />}
 
           {mode !== "code" && (
             <Input

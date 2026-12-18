@@ -13,6 +13,8 @@ export type Status = {
   mode: Mode; origin: string; listen: string | null; pin: string | null; connected: number; memoryBytes: number | null;
   systemMemoryBytes: number; cpuPercent: number | null; version: string; dataDir: string; database: { path: string; bytes: number };
   lastBackup: Backup | null; settingsError: string | null;
+  /** While there is no Owner: the one-time code that creating it needs, and the dashboard address that carries it. */
+  setupCode: string | null; setupUrl: string | null;
 };
 export type ConfigInfo = { settings: Settings; exists: boolean; error: string | null; file: string; addresses: string[]; primaryAddress: string | null };
 export type Fix = { id: string; label: string; needsConfirmation: boolean; needsAdmin: boolean };
@@ -27,31 +29,35 @@ export const api = {
   status: () => cli<Status>("status"),
   config: () => cli<ConfigInfo>("config", "get"),
   set: (pairs: [string, string | number | boolean][]) => cli<{ settings: Settings; restartNeeded: boolean }>("config", "set", ...pairs.flatMap(([k, v]) => [k, String(v)])),
-  setup: (mode: Mode, publicUrl?: string) => cli<{ origin: string; pin: string | null }>("setup", "--mode", mode, "--start", ...(publicUrl ? ["--public-url", publicUrl] : [])),
+  setup: (mode: Mode, publicUrl?: string) => cli<{ origin: string; pin: string | null; setupCode: string | null; setupUrl: string | null }>("setup", "--mode", mode, "--start", ...(publicUrl ? ["--public-url", publicUrl] : [])),
   start: () => cli<{ status: { origin: string } }>("start"),
   stop: () => cli<{ stopped: boolean }>("stop"),
   restart: () => cli<{ status: { origin: string } }>("restart"),
   diagnose: () => cli<{ checks: Check[] }>("diagnose"),
   fix: (id: string) => cli<{ message: string }>("fix", id, "--yes"),
-  exportDiagnostics: (file: string) => cli<{ file: string }>("diagnose", "export", file),
   logs: (count = 500) => cli<{ entries: LogEntry[] }>("logs", String(count)),
   backups: () => cli<{ backups: Backup[]; dir: string }>("backup", "list"),
   backup: () => cli<{ backup: Backup }>("backup", "create"),
   restore: (idOrFile: string) => cli<{ before: Backup | null; restarted: boolean }>("backup", "restore", idOrFile, "--yes"),
-  exportBackup: (id: string, file: string) => cli<{ file: string }>("backup", "export", id, file),
   db: () => cli<DbInfo>("db"),
   dbCheck: () => cli<{ ok: boolean; at: string }>("db", "check"),
   dbCompact: () => cli<{ before: number; after: number; at: string }>("db", "compact"),
 };
 
+/**
+ * What only the app can do. The window never passes a file path: each file action is a typed operation, and the app
+ * gets the path from the CLI or from a native dialog the person answers. Those with a dialog answer null when cancelled.
+ */
 export const app = {
-  reveal: (path: string) => invoke<void>("reveal_path", { path }),
-  openFolder: (path: string) => invoke<void>("open_folder", { path }),
-  openFile: (path: string) => invoke<"opened" | "open-with">("open_path", { path }),
+  openDatabase: () => invoke<"opened" | "open-with">("open_database"),
+  showDatabase: () => invoke<void>("show_database"),
+  openDataFolder: () => invoke<void>("open_data_folder"),
+  openBackupsFolder: () => invoke<void>("open_backups_folder"),
+  exportBackup: (id: string) => invoke<string | null>("export_backup", { id }),
+  exportDiagnostics: () => invoke<string | null>("export_diagnostics"),
+  saveLogs: (text: string) => invoke<string | null>("save_logs", { text }),
+  restoreFromFile: () => invoke<{ before: Backup | null; restarted: boolean } | null>("restore_backup_file"),
   openUrl: (url: string) => invoke<void>("open_url", { url }),
   openConsole: () => invoke<void>("open_console"),
-  chooseBackupFile: () => invoke<string | null>("choose_backup_file"),
-  chooseSavePath: (name: string, kind: string) => invoke<string | null>("choose_save_path", { name, kind }),
-  saveText: (path: string, text: string) => invoke<void>("save_text", { path, text }),
   setKeepRunning: (on: boolean) => invoke<void>("set_keep_running", { on }),
 };

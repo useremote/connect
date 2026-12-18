@@ -3,7 +3,8 @@
 //! Every server action runs the CLI (apps/server/cli/main.ts) with `--json` and hands its one JSON answer to the
 //! window. The CLI is the single source of truth for starting, stopping, settings, diagnostics, backups and logs, and
 //! keeps working when this app isn't running. The app adds what a CLI can't: native file dialogs, showing files in the
-//! file manager, the notification area icon, and staying open when its window closes.
+//! file manager, the notification area icon, and staying open when its window closes. The window never passes a file
+//! path: file actions are typed operations whose paths come from the CLI or a native dialog.
 //!
 //! Node: REMOTE_SERVER_NODE, then `node/node.exe` beside the app (the release sidecar, see docs/server.md), then `node`
 //! from PATH. The CLI: REMOTE_SERVER_CLI, then `cli/main.ts` beside the app, then the checkout's apps/server/cli.
@@ -55,20 +56,6 @@ fn cli_path() -> PathBuf {
     }
 }
 
-/// Checks the window's arguments: a known command first, and `--json` added here, never by the window.
-fn cli_args(args: &[String]) -> Result<Vec<String>, String> {
-    let first = args.first().ok_or("No command.")?;
-    if !ALLOWED.contains(&first.as_str()) {
-        return Err(format!("Not a Remote Server command: {first}"));
-    }
-    if args.iter().any(|a| a == "--follow" || a == "-f") {
-        return Err("Follow logs in the console instead.".into());
-    }
-    let mut out: Vec<String> = args.iter().filter(|a| a.as_str() != "--json").cloned().collect();
-    out.push("--json".into());
-    Ok(out)
-}
-
 /// The command line for the CLI, with a hidden console on Windows.
 fn cli_command(args: &[String]) -> Command {
     let mut cmd = Command::new(node_path());
@@ -86,7 +73,11 @@ fn cli_command(args: &[String]) -> Command {
 }
 
 fn run_cli(args: Vec<String>) -> Result<Value, String> {
-    let args = cli_args(&args)?;
+    run_cli_unchecked(cli_args(&args)?)
+}
+
+/// Runs the CLI with arguments Rust built itself (paths from a native dialog), past the window's checks.
+fn run_cli_unchecked(args: Vec<String>) -> Result<Value, String> {
     let out = cli_command(&args).output().map_err(|e| format!("Couldn't run the remote-server CLI with Node ({e}). Install Node 26, or reinstall Remote Server."))?;
     let text = String::from_utf8_lossy(&out.stdout);
     let last = text.lines().rev().find(|l| l.trim_start().starts_with('{')).unwrap_or("");
@@ -107,6 +98,54 @@ async fn cli(args: Vec<String>) -> Result<Value, String> {
 }
 
 // ---------- files ----------
+//
+// The window never names a path. Each file action is a typed operation whose path Rust gets from the CLI (the data
+// folder, the database, the backups folder) or from a native dialog the person answers, so a compromised page can't
+// open, reveal, read or write anything else.
+
+/// A backup id as the CLI makes them (backup.ts).
+fn is_backup_id(id: &str) -> bool {
+    let Some(rest) = id.strip_prefix("remote-") else { return false };
+    let parts: Vec<&str> = rest.split('-').collect();
+    let digits = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_digit());
+    let kind = |s: &[&str]| matches!(s, ["manual"] | ["automatic"] | ["before", "restore"]);
+    match parts.as_slice() {
+        [d, t, tail @ ..] if digits(d, 8) && digits(t, 6) => match tail {
+            [n, k @ ..] if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => kind(k),
+            k => kind(k),
+        },
+        _ => false,
+    }
+}
+
+/// Checks the window's arguments: a known command first, and `--json` added here, never by the window. Commands that
+/// take a file path are refused: those go through the typed operations below.
+fn cli_args(args: &[String]) -> Result<Vec<String>, String> {
+    let first = args.first().ok_or("No command.")?;
+    if !ALLOWED.contains(&first.as_str()) {
+        return Err(format!("Not a Remote Server command: {first}"));
+    }
+    if args.iter().any(|a| a == "--follow" || a == "-f") {
+        return Err("Follow logs in the console instead.".into());
+    }
+    if args.iter().any(|a| a == "--data-dir" || a.starts_with("--data-dir=")) {
+        return Err("The app always uses its own data folder.".into());
+    }
+    let words: Vec<&str> = args.iter().map(String::as_str).filter(|a| !a.starts_with("--")).collect();
+    match words.as_slice() {
+        ["backup", "export", ..] | ["diagnose", "export", ..] => return Err("Use the app's Export button.".into()),
+        ["backup", "restore", id, ..] if !is_backup_id(id) => return Err("Restore from a file with the app's Restore from file button.".into()),
+        _ => {}
+    }
+    let mut out: Vec<String> = args.iter().filter(|a| a.as_str() != "--json").cloned().collect();
+    out.push("--json".into());
+    Ok(out)
+}
+
+fn cli_string(args: &[&str], key: &str) -> Result<String, String> {
+    let value = run_cli(args.iter().map(|a| a.to_string()).collect())?;
+    value.get(key).and_then(Value::as_str).map(str::to_string).ok_or_else(|| format!("The CLI didn't say where {key} is."))
+}
 
 /// The program and arguments that show a file selected in its folder.
 fn reveal_command(path: &str) -> (String, Vec<String>) {
@@ -132,16 +171,6 @@ fn folder_command(path: &str) -> (String, Vec<String>) {
 
 fn spawn_detached((program, args): (String, Vec<String>)) -> Result<(), String> {
     Command::new(&program).args(&args).spawn().map(|_| ()).map_err(|e| format!("Couldn't run {program}: {e}"))
-}
-
-#[tauri::command]
-fn reveal_path(path: String) -> Result<(), String> {
-    spawn_detached(reveal_command(&path))
-}
-
-#[tauri::command]
-fn open_folder(path: String) -> Result<(), String> {
-    spawn_detached(folder_command(&path))
 }
 
 /// Whether Windows has an app for this file's type.
@@ -174,20 +203,138 @@ fn open_file_plan(path: &str, associated: bool) -> Result<(String, Vec<String>),
     }
 }
 
-/// Opens a file with its app. Answers "opened" or "open-with" (Windows asked which app to use).
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(f).await.map_err(|e| e.to_string())?
+}
+
+/// Opens the activity database with its app. Answers "opened" or "open-with" (Windows asked which app to use).
 #[tauri::command]
-fn open_path(path: String) -> Result<String, String> {
-    #[cfg(windows)]
-    let associated = has_association(&path);
-    #[cfg(not(windows))]
-    let associated = true;
-    spawn_detached(open_file_plan(&path, associated)?)?;
-    Ok(if associated { "opened".into() } else { "open-with".into() })
+async fn open_database() -> Result<String, String> {
+    blocking(|| {
+        let path = cli_string(&["db", "path"], "path")?;
+        #[cfg(windows)]
+        let associated = has_association(&path);
+        #[cfg(not(windows))]
+        let associated = true;
+        spawn_detached(open_file_plan(&path, associated)?)?;
+        Ok(if associated { "opened".into() } else { "open-with".into() })
+    })
+    .await
+}
+
+/// Shows the activity database selected in its folder.
+#[tauri::command]
+async fn show_database() -> Result<(), String> {
+    blocking(|| spawn_detached(reveal_command(&cli_string(&["db", "path"], "path")?))).await
+}
+
+#[tauri::command]
+async fn open_data_folder() -> Result<(), String> {
+    blocking(|| spawn_detached(folder_command(&cli_string(&["version"], "dataDir")?))).await
+}
+
+#[tauri::command]
+async fn open_backups_folder() -> Result<(), String> {
+    blocking(|| {
+        let dir = cli_string(&["backup", "list"], "dir")?;
+        std::fs::create_dir_all(&dir).map_err(|e| format!("Couldn't make {dir}: {e}"))?;
+        spawn_detached(folder_command(&dir))
+    })
+    .await
+}
+
+fn save_dialog(app: &AppHandle, name: &str, kind: &str) -> Option<PathBuf> {
+    let ext = Path::new(name).extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
+    let mut dialog = app.dialog().file().set_file_name(name);
+    if !ext.is_empty() {
+        dialog = dialog.add_filter(kind, &[ext.as_str()]);
+    }
+    dialog.blocking_save_file().and_then(|p| p.into_path().ok())
+}
+
+/// Copies a backup to a file the person chooses. Answers the file, or null when they cancel.
+#[tauri::command]
+async fn export_backup(app: AppHandle, id: String) -> Result<Option<String>, String> {
+    if !is_backup_id(&id) {
+        return Err("That isn't a backup.".into());
+    }
+    blocking(move || {
+        let Some(path) = save_dialog(&app, &format!("{id}.rsbak"), "Remote Server backup") else { return Ok(None) };
+        let path = path.to_string_lossy().into_owned();
+        let mut args = vec!["backup".to_string(), "export".into(), id, path];
+        args.push("--json".into());
+        run_cli_unchecked(args).map(|v| v.get("file").and_then(Value::as_str).map(str::to_string))
+    })
+    .await
+}
+
+/// Saves a diagnostics report, secrets removed by the CLI, where the person chooses.
+#[tauri::command]
+async fn export_diagnostics(app: AppHandle) -> Result<Option<String>, String> {
+    blocking(move || {
+        let name = format!("remote-server-diagnostics-{}.json", today());
+        let Some(path) = save_dialog(&app, &name, "Diagnostics report") else { return Ok(None) };
+        let args = vec!["diagnose".to_string(), "export".into(), path.to_string_lossy().into_owned(), "--json".into()];
+        run_cli_unchecked(args).map(|v| v.get("file").and_then(Value::as_str).map(str::to_string))
+    })
+    .await
+}
+
+/// Saves the log lines the window shows, where the person chooses.
+#[tauri::command]
+async fn save_logs(app: AppHandle, text: String) -> Result<Option<String>, String> {
+    blocking(move || {
+        let Some(path) = save_dialog(&app, "remote-server-logs.txt", "Text") else { return Ok(None) };
+        std::fs::write(&path, text).map_err(|e| format!("Couldn't save {}: {e}", path.display()))?;
+        Ok(Some(path.to_string_lossy().into_owned()))
+    })
+    .await
+}
+
+/// Restores a backup file the person picks. Answers the CLI's result, or null when they cancel.
+#[tauri::command]
+async fn restore_backup_file(app: AppHandle) -> Result<Option<Value>, String> {
+    blocking(move || {
+        let Some(path) = app.dialog().file().add_filter("Remote Server backup", &["rsbak"]).blocking_pick_file().and_then(|p| p.into_path().ok()) else {
+            return Ok(None);
+        };
+        let args = vec!["backup".to_string(), "restore".into(), path.to_string_lossy().into_owned(), "--yes".into(), "--json".into()];
+        run_cli_unchecked(args).map(Some)
+    })
+    .await
+}
+
+/// Today's date as YYYY-MM-DD, in UTC, for file names.
+fn today() -> String {
+    let days = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() / 86400).unwrap_or(0) as i64;
+    // Civil from days (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// Whether the window may open this address: an https page, or the dashboard on this computer over http.
+fn url_allowed(url: &str) -> bool {
+    match tauri::Url::parse(url) {
+        Ok(u) => match u.scheme() {
+            "https" => u.host_str().is_some() && u.username().is_empty() && u.password().is_none(),
+            "http" => matches!(u.host_str(), Some("localhost" | "127.0.0.1")) && u.username().is_empty() && u.password().is_none(),
+            _ => false,
+        },
+        Err(_) => false,
+    }
 }
 
 #[tauri::command]
 fn open_url(url: String) -> Result<(), String> {
-    if !(url.starts_with("https://") || url.starts_with("http://localhost:") || url.starts_with("http://127.0.0.1:")) {
+    if !url_allowed(&url) {
         return Err("Only the dashboard's address opens from here.".into());
     }
     if cfg!(windows) {
@@ -201,7 +348,8 @@ fn open_url(url: String) -> Result<(), String> {
 }
 
 /// The terminal that runs `remote-server logs --follow`: Windows Terminal, then PowerShell; Terminal.app; $TERMINAL
-/// or x-terminal-emulator.
+/// or x-terminal-emulator. Paths are passed as arguments, never pasted into a script: AppleScript gets them as `argv`
+/// and quotes them itself (`quoted form of`), and PowerShell gets them single-quoted with quotes doubled.
 fn console_command(node: &str, cli: &str, has_wt: bool) -> (String, Vec<String>) {
     if cfg!(windows) {
         if has_wt {
@@ -210,8 +358,15 @@ fn console_command(node: &str, cli: &str, has_wt: bool) -> (String, Vec<String>)
             ("powershell.exe".into(), vec!["-NoExit".into(), "-Command".into(), format!("& '{}' '{}' logs --follow", node.replace('\'', "''"), cli.replace('\'', "''"))])
         }
     } else if cfg!(target_os = "macos") {
-        let script = format!("tell application \"Terminal\" to do script \"'{node}' '{cli}' logs --follow\"");
-        ("osascript".into(), vec!["-e".into(), script])
+        let script = [
+            "on run argv",
+            "tell application \"Terminal\" to do script (quoted form of (item 1 of argv)) & \" \" & (quoted form of (item 2 of argv)) & \" logs --follow\"",
+            "end run",
+        ];
+        let mut args: Vec<String> = script.iter().flat_map(|line| ["-e".to_string(), line.to_string()]).collect();
+        args.push(node.into());
+        args.push(cli.into());
+        ("osascript".into(), args)
     } else {
         let term = std::env::var("TERMINAL").unwrap_or_else(|_| "x-terminal-emulator".into());
         (term, vec!["-e".into(), node.into(), cli.into(), "logs".into(), "--follow".into()])
@@ -224,26 +379,6 @@ fn open_console() -> Result<(), String> {
     let cli = cli_path().to_string_lossy().into_owned();
     let has_wt = cfg!(windows) && Command::new("where.exe").arg("wt.exe").output().is_ok_and(|o| o.status.success());
     spawn_detached(console_command(&node, &cli, has_wt))
-}
-
-#[tauri::command]
-async fn choose_backup_file(app: AppHandle) -> Option<String> {
-    app.dialog().file().add_filter("Remote Server backup", &["rsbak"]).blocking_pick_file().and_then(|p| p.into_path().ok()).map(|p| p.to_string_lossy().into_owned())
-}
-
-#[tauri::command]
-async fn choose_save_path(app: AppHandle, name: String, kind: String) -> Option<String> {
-    let ext = Path::new(&name).extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
-    let mut dialog = app.dialog().file().set_file_name(&name);
-    if !ext.is_empty() {
-        dialog = dialog.add_filter(kind, &[ext.as_str()]);
-    }
-    dialog.blocking_save_file().and_then(|p| p.into_path().ok()).map(|p| p.to_string_lossy().into_owned())
-}
-
-#[tauri::command]
-fn save_text(path: String, text: String) -> Result<(), String> {
-    std::fs::write(&path, text).map_err(|e| format!("Couldn't save {path}: {e}"))
 }
 
 #[tauri::command]
@@ -331,8 +466,8 @@ fn main() {
                 }
             }
         })
-        .invoke_handler(tauri::generate_handler![cli, reveal_path, open_folder, open_path, open_url, open_console, choose_backup_file, choose_save_path,
-            save_text, set_keep_running, quit])
+        .invoke_handler(tauri::generate_handler![cli, open_database, show_database, open_data_folder, open_backups_folder, export_backup,
+            export_diagnostics, save_logs, restore_backup_file, open_url, open_console, set_keep_running, quit])
         .run(tauri::generate_context!())
         .expect("Remote Server could not start");
 }
@@ -340,6 +475,48 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn commands_with_paths_are_refused_from_the_window() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(cli_args(&v(&["backup", "export", "remote-20261218-093000-manual", r"C:\Users\x\evil.rsbak"])).is_err());
+        assert!(cli_args(&v(&["diagnose", "export", r"C:\Windows\x.json"])).is_err());
+        assert!(cli_args(&v(&["backup", "restore", r"\\server\share\x.rsbak", "--yes"])).is_err());
+        assert!(cli_args(&v(&["backup", "restore", "../x.rsbak"])).is_err());
+        assert!(cli_args(&v(&["status", "--data-dir", r"C:\other"])).is_err());
+        assert!(cli_args(&v(&["status", "--data-dir=C:\\other"])).is_err());
+        assert!(cli_args(&v(&["backup", "restore", "remote-20261218-093000-manual", "--yes"])).is_ok());
+        assert!(cli_args(&v(&["backup", "restore", "remote-20261218-093000-2-before-restore", "--yes"])).is_ok());
+        assert!(cli_args(&v(&["diagnose"])).is_ok());
+    }
+
+    #[test]
+    fn backup_ids() {
+        assert!(is_backup_id("remote-20261218-093000-manual"));
+        assert!(is_backup_id("remote-20261218-093000-automatic"));
+        assert!(is_backup_id("remote-20261218-093000-12-before-restore"));
+        assert!(!is_backup_id("remote-20261218-093000-other"));
+        assert!(!is_backup_id("remote-2026121-093000-manual"));
+        assert!(!is_backup_id("C:\\x.rsbak"));
+        assert!(!is_backup_id("remote-20261218-093000-manual/../../x"));
+    }
+
+    #[test]
+    fn macos_console_passes_paths_as_arguments() {
+        if cfg!(target_os = "macos") {
+            let (program, args) = console_command("/n\"ode", "/a b/it's\"; do shell script \"x", false);
+            assert_eq!(program, "osascript");
+            assert!(args.iter().filter(|a| a.as_str() != "-e").take(3).all(|a| !a.contains("it's")), "no path inside the script");
+            assert_eq!(&args[args.len() - 2..], &["/n\"ode".to_string(), "/a b/it's\"; do shell script \"x".to_string()]);
+        }
+    }
+
+    #[test]
+    fn today_is_a_date() {
+        let t = today();
+        assert_eq!(t.len(), 10);
+        assert!(t.starts_with("20"));
+    }
 
     #[test]
     fn only_known_commands_run_and_json_is_added_here() {
@@ -371,5 +548,10 @@ mod tests {
         assert!(open_url("file:///C:/Windows".into()).is_err());
         assert!(open_url("javascript:alert(1)".into()).is_err());
         assert!(open_url("http://example.com".into()).is_err());
+        assert!(!url_allowed("http://localhost:@evil.example/"), "user info can't smuggle another host");
+        assert!(!url_allowed("http://localhost.evil.example:5173/"));
+        assert!(url_allowed("http://localhost:5173/#setup=ABCD-EFGH"));
+        assert!(url_allowed("https://192.168.1.20:5173/#setup=ABCD"));
+        assert!(!url_allowed("https://user:pw@192.168.1.20/"));
     }
 }

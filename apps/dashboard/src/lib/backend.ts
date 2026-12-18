@@ -122,9 +122,12 @@ export interface Backend {
   verifyCode(code: string): Promise<Me>;
   signOut(): Promise<void>;
   /** For the signed-out page: whether an account exists yet, and which sign-in methods are set up. Ask after restoreSession(). */
-  authStatus(): Promise<{ setupNeeded: boolean; methods: SignInMethods }>;
-  /** The first account, the Owner: with a passkey, or with a password when one is given, then sign in. */
-  createAccount(name: string, username: string, password?: string): Promise<Me>;
+  authStatus(): Promise<{ setupNeeded: boolean; setupCodeNeeded: boolean; methods: SignInMethods }>;
+  /**
+   * The first account, the Owner: with a passkey, or with a password when one is given, then sign in. `setupCode` is
+   * the code from the Remote Server app when the server asks for one; without it the code from the app's link is used.
+   */
+  createAccount(name: string, username: string, password?: string, setupCode?: string): Promise<Me>;
   updateProfile(name: string): Promise<Me>;
   // The methods below update `passkeys` and `authSettings` through hydrate().
   /** Create another passkey, or a security key, for the signed-in owner. An empty name gets a dated one. */

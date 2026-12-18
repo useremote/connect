@@ -384,8 +384,9 @@ function App() {
             {status.origin && <CopyButton text={status.origin} />}
           </span>
           <Button icon={<ArrowSquareOutIcon />} disabled={!running} title={running ? undefined : "Start the server first"}
-            onClick={() => void app.openUrl(status.origin).catch((e) => fail("The dashboard didn't open", e))}>Open dashboard</Button>
+            onClick={() => void app.openUrl(status.setupUrl ?? status.origin).catch((e) => fail("The dashboard didn't open", e))}>Open dashboard</Button>
         </Row>
+        {status.setupCode && <SetupCodeFact code={status.setupCode} />}
         <Fact label="Reached from" action={<Button size="sm" onClick={() => go("settings")}>Change</Button>}>
           <span>{MODE_COPY[status.mode].short}</span>
         </Fact>
@@ -462,12 +463,22 @@ function urlError(v: string) {
   }
 }
 
+/** The one-time code for creating the Owner. Open dashboard passes it along; this is for typing it on another computer. */
+function SetupCodeFact({ code }: { code: string }) {
+  return (
+    <Fact label="Setup code" action={<CopyButton text={code} />}>
+      <span className="font-mono text-sm tabular-nums" title="Open dashboard fills this in for you. On another computer, enter it when the dashboard asks.">{code}</span>
+    </Fact>
+  );
+}
+
 function SetupPage({ config, onDone }: { config: ConfigInfo; onDone: () => void }) {
-  const [mode, setMode] = useState<Mode>("lan");
+  // This computer only unless the person picks otherwise: nothing is reachable from the network before they choose it.
+  const [mode, setMode] = useState<Mode>("local");
   const [url, setUrl] = useState("");
   const [error, setError] = useState("");
   const [working, setWorking] = useState(false);
-  const [result, setResult] = useState<{ origin: string } | null>(null);
+  const [result, setResult] = useState<{ origin: string; setupCode: string | null; setupUrl: string | null } | null>(null);
   const noNetwork = mode === "lan" && !config.primaryAddress;
   const go = async () => {
     if (mode === "proxy") {
@@ -494,8 +505,9 @@ function SetupPage({ config, onDone }: { config: ConfigInfo; onDone: () => void 
               <span className="min-w-0 truncate text-sm tabular-nums">{result.origin}</span>
               <CopyButton text={result.origin} />
             </span>
-            <Button variant="primary" icon={<ArrowSquareOutIcon />} onClick={() => void app.openUrl(result.origin).catch((e) => fail("The dashboard didn't open", e))}>Open dashboard</Button>
+            <Button variant="primary" icon={<ArrowSquareOutIcon />} onClick={() => void app.openUrl(result.setupUrl ?? result.origin).catch((e) => fail("The dashboard didn't open", e))}>Open dashboard</Button>
           </Row>
+          {result.setupCode && <SetupCodeFact code={result.setupCode} />}
           <ActionRow label="Create the owner account in the dashboard, then add your computers there.">
             <Button onClick={onDone}>Done</Button>
           </ActionRow>
@@ -548,10 +560,8 @@ function DiagnosticsPage({ onBack, go, checks, checkedAt, checking, onRun, onCha
   };
   const ask = (list: Check[]) => (list.some((c) => c.fix!.needsConfirmation || c.fix!.needsAdmin) ? setConfirm(list) : void runFixes(list));
   const exportReport = async () => {
-    const file = await app.chooseSavePath(`remote-server-diagnostics-${new Date().toISOString().slice(0, 10)}.json`, "Diagnostics report");
-    if (!file) return;
     try {
-      await api.exportDiagnostics(file);
+      if (!(await app.exportDiagnostics())) return;
       tell("Diagnostics exported", "Passwords, keys and sessions are left out.");
     } catch (e) {
       fail("Diagnostics weren't exported", e);
@@ -601,10 +611,8 @@ function LogsPage({ onBack, logs }: { onBack: () => void; logs: LogEntry[] }) {
   const [level, setLevel] = useState<"all" | "warn" | "error">("all");
   const shown = useMemo(() => [...logs].reverse().filter((l) => (level === "all" || l.level === level) && l.text.toLowerCase().includes(query.toLowerCase())), [logs, level, query]);
   const exportLogs = async () => {
-    const file = await app.chooseSavePath("remote-server-logs.txt", "Text");
-    if (!file) return;
     try {
-      await app.saveText(file, logs.map((l) => `${l.at} ${l.level.toUpperCase()} ${l.text}`).join("\n") + "\n");
+      if (!(await app.saveLogs(logs.map((l) => `${l.at} ${l.level.toUpperCase()} ${l.text}`).join("\n") + "\n"))) return;
       tell("Logs exported");
     } catch (e) {
       fail("Logs weren't exported", e);
@@ -673,7 +681,7 @@ function DatabasePage({ onBack, go }: { onBack: () => void; go: (p: Page) => voi
   const open = async () => {
     if (!db) return;
     try {
-      const how = await app.openFile(db.path);
+      const how = await app.openDatabase();
       if (how === "open-with") tell("Choose an app", "No app opens .sqlite files yet. Pick one, such as DB Browser for SQLite.");
     } catch (e) {
       fail("The file didn't open", e);
@@ -687,7 +695,7 @@ function DatabasePage({ onBack, go }: { onBack: () => void; go: (p: Page) => voi
           <Fact label="Size"><span className="tabular-nums">{db ? size(db.bytes) : ""}</span></Fact>
           <Fact label="Location" action={
             <span className="flex gap-2">
-              <Button size="sm" icon={<FolderOpenIcon />} disabled={!db} onClick={() => db && void app.reveal(db.path).catch((e) => fail("The folder didn't open", e))}>Show in folder</Button>
+              <Button size="sm" icon={<FolderOpenIcon />} disabled={!db} onClick={() => db && void app.showDatabase().catch((e) => fail("The folder didn't open", e))}>Show in folder</Button>
               <Button size="sm" icon={<ArrowSquareOutIcon />} disabled={!db} onClick={() => void open()}>Open file</Button>
             </span>}>
             <span className="truncate" title={db?.path}>{db?.path}</span>
@@ -710,7 +718,8 @@ function BackupsPage({ onBack, backups, settings, running, busy, onChanged, setP
   onBack: () => void; backups: Backup[]; settings: Settings; running: boolean; busy: boolean; onChanged: () => void; setPower: (p: Power) => void;
 }) {
   const [creating, setCreating] = useState(false);
-  const [restoring, setRestoring] = useState<{ label: string; source: string } | null>(null);
+  // source: a backup id, or null for a file the person picks after confirming.
+  const [restoring, setRestoring] = useState<{ label: string; source: string | null } | null>(null);
   const preset = [7, 14, 30].includes(settings.backups.keepDays) ? String(settings.backups.keepDays) : "custom";
   const [keep, setKeep] = useState(preset);
   const [custom, setCustom] = useState(String(settings.backups.keepDays));
@@ -743,7 +752,8 @@ function BackupsPage({ onBack, backups, settings, running, busy, onChanged, setP
     setRestoring(null);
     setPower("restoring");
     try {
-      const r = await api.restore(source);
+      const r = source ? await api.restore(source) : await app.restoreFromFile();
+      if (!r) return;
       tell(`Restored ${label}`, r.before ? "The data from before is saved as a Before restore backup." : undefined);
     } catch (e) {
       fail("The backup wasn't restored", e);
@@ -753,23 +763,18 @@ function BackupsPage({ onBack, backups, settings, running, busy, onChanged, setP
     }
   };
   const exportOne = async (b: Backup) => {
-    const file = await app.chooseSavePath(`${b.id}.rsbak`, "Remote Server backup");
-    if (!file) return;
     try {
-      await api.exportBackup(b.id, file);
+      if (!(await app.exportBackup(b.id))) return;
       tell("Backup exported", "It holds passwords and keys, so keep it private.");
     } catch (e) {
       fail("The backup wasn't exported", e);
     }
   };
-  const fromFile = async () => {
-    const file = await app.chooseBackupFile();
-    if (file) setRestoring({ source: file, label: file.split(/[\\/]/).pop() ?? file });
-  };
+  const fromFile = () => setRestoring({ source: null, label: "the backup file you choose next" });
   return (
     <>
       <PageHeading title="Backups" onBack={onBack}>
-        <Button icon={<FileArrowUpIcon />} disabled={busy} onClick={() => void fromFile()}>Restore from file</Button>
+        <Button icon={<FileArrowUpIcon />} disabled={busy} onClick={fromFile}>Restore from file</Button>
         <Button variant="primary" icon={<DownloadSimpleIcon />} loading={creating} onClick={() => void create()}>Create backup</Button>
       </PageHeading>
       <Section title="Schedule">
@@ -800,7 +805,7 @@ function BackupsPage({ onBack, backups, settings, running, busy, onChanged, setP
           </Row>
         )}
       </Section>
-      <Section title="Saved backups">
+      <Section title="Saved backups" action={<Button variant="ghost" size="sm" icon={<FolderOpenIcon />} onClick={() => void app.openBackupsFolder().catch((e) => fail("The folder didn't open", e))}>Open folder</Button>}>
         {backups.length ? backups.map((b) => (
           <Row key={b.id}>
             <span className="grid min-w-0 flex-1 gap-0.5 text-sm">
@@ -892,7 +897,7 @@ function SettingsPage({ onBack, config, status, banner, onSaved }: { onBack: () 
         <Section title="Storage">
           <ActionRow label="Data folder" value={status.dataDir}>
             <Tooltip content="Open folder" render={<Button variant="ghost" shape="square" aria-label="Open folder" icon={<FolderOpenIcon />}
-              onClick={() => void app.openFolder(status.dataDir).catch((e) => fail("The folder didn't open", e))} />} />
+              onClick={() => void app.openDataFolder().catch((e) => fail("The folder didn't open", e))} />} />
           </ActionRow>
         </Section>
         <Section title="About">

@@ -45,6 +45,8 @@ export interface State {
   me: Me | null;
   /** No account exists yet: the sign-in page opens in create-account mode. */
   setupNeeded: boolean;
+  /** Creating the Owner needs the setup code from the Remote Server app (not from this computer in local mode). */
+  setupCodeNeeded: boolean;
   /** Which sign-in methods are set up, for the signed-out page. */
   signInMethods: SignInMethods;
   /** Password, authenticator app and single sign-on, for Account > Authentication. */
@@ -73,7 +75,7 @@ export interface State {
 }
 
 /** The parts of state that come from the backend. */
-export type ServerData = Omit<State, "authReady" | "setupNeeded" | "signInMethods" | "dialog" | "paletteOpen" | "endedBanner" | "sessionSettings">;
+export type ServerData = Omit<State, "authReady" | "setupNeeded" | "setupCodeNeeded" | "signInMethods" | "dialog" | "paletteOpen" | "endedBanner" | "sessionSettings">;
 
 // Pins and per-device stream preferences are this browser's choices, so they live in localStorage.
 const PINS = "remote.pins";
@@ -100,6 +102,7 @@ let state: State = {
   me: null,
   setupNeeded: false,
   signInMethods: { passkey: false, key: false, password: false },
+  setupCodeNeeded: false,
   authSettings: null,
   devices: [],
   sessions: [],
@@ -257,8 +260,8 @@ export const actions = {
   /** For the signed-out page: is there an account yet, and which methods are set up. */
   async refreshAuthStatus() {
     try {
-      const { setupNeeded, methods } = await backend.authStatus();
-      setState({ setupNeeded, signInMethods: methods });
+      const { setupNeeded, setupCodeNeeded, methods } = await backend.authStatus();
+      setState({ setupNeeded, setupCodeNeeded, signInMethods: methods });
     } catch {
       // Without a backend the page still shows every method; each one explains itself on use.
     }
@@ -287,10 +290,10 @@ export const actions = {
     }
   },
 
-  async createAccount(name: string, username: string, password?: string) {
+  async createAccount(name: string, username: string, password?: string, setupCode?: string) {
     try {
-      const me = await backend.createAccount(name, username, password);
-      setState({ me, setupNeeded: false });
+      const me = await backend.createAccount(name, username, password, setupCode);
+      setState({ me, setupNeeded: false, setupCodeNeeded: false });
       return true;
     } catch (e) {
       failed("Couldn't create your account", e);

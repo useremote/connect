@@ -4,6 +4,7 @@ import { failed, getState, hydrate, setState, type ServerData } from "./store";
 import { closeStream, connectStream, mountStream, sendKeys } from "./stream";
 import { formatDate, formatTime } from "./clock";
 import { isAdmin } from "./access";
+import { forgetSetupCode, setupCodeFromLink } from "./setup-code";
 import type { Access, AuthSettings, Me, OutgoingInvitation, Passkey, PersonalSettings, ReleaseCheck, SignInMethods } from "./types";
 
 type RegistrationOptions = Parameters<typeof startRegistration>[0]["optionsJSON"];
@@ -64,6 +65,7 @@ export async function call<T>(method: string, path: string, body?: unknown): Pro
   if (res.status === 403 && data?.reverify === true) throw new ReverificationRequired(typeof data.error === "string" ? data.error : "Confirm it's you.", typeof data.proof === "string" ? data.proof : undefined);
   if (!res.ok && Number.isInteger(data?.pinTries)) throw Object.assign(new Error(data.error), { pinTries: data.pinTries });
   if (!res.ok) throw new Error(data?.error ?? `The server answered ${res.status}.`);
+  if (!res.ok && data?.setupCodeNeeded === true) throw Object.assign(new Error(data.error), { setupCodeNeeded: true });
   return data as T;
 }
 
@@ -121,7 +123,8 @@ async function signedIn(me: Me) {
   return me;
 }
 
-let status: { setupNeeded: boolean; methods: SignInMethods } = { setupNeeded: false, methods: { passkey: false, key: false, password: false } };
+type AuthStatus = { setupNeeded: boolean; setupCodeNeeded: boolean; methods: SignInMethods };
+let status: AuthStatus = { setupNeeded: false, setupCodeNeeded: false, methods: { passkey: false, key: false, password: false } };
 
 export async function register(path: string, body: unknown, kind: "passkey" | "key", name = "") {
   const optionsJSON = await call<RegistrationOptions>("POST", `${path}/options`, body);
@@ -157,14 +160,14 @@ type AuthPart = Pick<
 
 const auth: AuthPart = {
   async restoreSession() {
-    const session = await call<{ me: Me | null; setupNeeded: boolean; methods: SignInMethods }>("GET", "/api/auth/session");
-    status = { setupNeeded: session.setupNeeded, methods: session.methods };
+    const session = await call<AuthStatus & { me: Me | null }>("GET", "/api/auth/session");
+    status = { setupNeeded: session.setupNeeded, setupCodeNeeded: !!session.setupCodeNeeded, methods: session.methods };
     return session.me && signedIn(session.me);
   },
 
   async authStatus() {
-    const session = await call<{ setupNeeded: boolean; methods: SignInMethods }>("GET", "/api/auth/session");
-    status = { setupNeeded: session.setupNeeded, methods: session.methods };
+    const session = await call<AuthStatus>("GET", "/api/auth/session");
+    status = { setupNeeded: session.setupNeeded, setupCodeNeeded: !!session.setupCodeNeeded, methods: session.methods };
     return status;
   },
 
@@ -186,10 +189,19 @@ const auth: AuthPart = {
     hydrate({ passkeys: [], devices: [], users: [], sessions: [], history: [], events: [], streamStats: {}, releases: null });
   },
 
-  async createAccount(name, username, password) {
-    if (password !== undefined) return signedIn((await call<{ me: Me }>("POST", "/api/auth/setup/password", { name, username, password })).me);
-    const body = await register("/api/auth/setup", { name, username }, "passkey");
-    return signedIn((await call<{ me: Me }>("POST", "/api/auth/setup/verify", body)).me);
+  async createAccount(name, username, password, code) {
+    const setupCode = code || setupCodeFromLink() || undefined;
+    try {
+      const me = password !== undefined
+        ? (await call<{ me: Me }>("POST", "/api/auth/setup/password", { name, username, password, setupCode })).me
+        : (await call<{ me: Me }>("POST", "/api/auth/setup/verify", await register("/api/auth/setup", { name, username, setupCode }, "passkey"))).me;
+      forgetSetupCode();
+      return signedIn(me);
+    } catch (e) {
+      // A code from an old link: forget it so the page asks for the current one.
+      if ((e as { setupCodeNeeded?: boolean }).setupCodeNeeded) forgetSetupCode();
+      throw e;
+    }
   },
 
   async updateProfile(name) {
