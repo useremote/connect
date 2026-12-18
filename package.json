@@ -5,13 +5,16 @@
   "workspaces": [
     "apps/dashboard",
     "apps/desktop/ui",
+    "apps/server",
+    "apps/server/ui",
     "packages/*"
   ],
   "scripts": {
-    "build": "npm run build -w apps/dashboard -w apps/desktop/ui",
-    "check": "npm run check -w apps/dashboard -w apps/desktop/ui",
+    "build": "npm run build -w apps/dashboard -w apps/desktop/ui -w apps/server/ui",
+    "check": "npm run check -w apps/dashboard -w apps/desktop/ui -w apps/server -w apps/server/ui",
     "dashboard": "npm run dev -w apps/dashboard",
-    "host": "node apps/desktop/build-host.mjs"
+    "host": "node apps/desktop/build-host.mjs",
+    "server": "node apps/server/cli/main.ts"
   },
   "devDependencies": {
     "@tauri-apps/cli": "2.13.1"

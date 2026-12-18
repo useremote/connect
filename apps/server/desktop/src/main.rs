@@ -1,0 +1,375 @@
+//! Remote Server: the desktop window for the remote-server CLI.
+//!
+//! Every server action runs the CLI (apps/server/cli/main.ts) with `--json` and hands its one JSON answer to the
+//! window. The CLI is the single source of truth for starting, stopping, settings, diagnostics, backups and logs, and
+//! keeps working when this app isn't running. The app adds what a CLI can't: native file dialogs, showing files in the
+//! file manager, the notification area icon, and staying open when its window closes.
+//!
+//! Node: REMOTE_SERVER_NODE, then `node/node.exe` beside the app (the release sidecar, see docs/server.md), then `node`
+//! from PATH. The CLI: REMOTE_SERVER_CLI, then `cli/main.ts` beside the app, then the checkout's apps/server/cli.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use serde_json::Value;
+use tauri::{
+    AppHandle, Manager,
+    menu::{Menu, MenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+};
+use tauri_plugin_dialog::DialogExt;
+
+static KEEP_RUNNING: AtomicBool = AtomicBool::new(true);
+static QUITTING: AtomicBool = AtomicBool::new(false);
+
+/// The CLI commands the window may run. `open` is left out: the app shows files itself.
+const ALLOWED: &[&str] = &["start", "stop", "restart", "status", "setup", "diagnose", "fix", "logs", "backup", "db", "config", "version"];
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn exe_dir() -> Option<PathBuf> {
+    std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf))
+}
+
+fn node_path() -> PathBuf {
+    if let Some(p) = std::env::var_os("REMOTE_SERVER_NODE") {
+        return PathBuf::from(p);
+    }
+    let bundled = exe_dir().map(|d| d.join("node").join(if cfg!(windows) { "node.exe" } else { "node" }));
+    match bundled {
+        Some(p) if p.is_file() => p,
+        _ => PathBuf::from("node"),
+    }
+}
+
+fn cli_path() -> PathBuf {
+    if let Some(p) = std::env::var_os("REMOTE_SERVER_CLI") {
+        return PathBuf::from(p);
+    }
+    match exe_dir().map(|d| d.join("cli").join("main.ts")) {
+        Some(p) if p.is_file() => p,
+        _ => PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../cli/main.ts")),
+    }
+}
+
+/// Checks the window's arguments: a known command first, and `--json` added here, never by the window.
+fn cli_args(args: &[String]) -> Result<Vec<String>, String> {
+    let first = args.first().ok_or("No command.")?;
+    if !ALLOWED.contains(&first.as_str()) {
+        return Err(format!("Not a Remote Server command: {first}"));
+    }
+    if args.iter().any(|a| a == "--follow" || a == "-f") {
+        return Err("Follow logs in the console instead.".into());
+    }
+    let mut out: Vec<String> = args.iter().filter(|a| a.as_str() != "--json").cloned().collect();
+    out.push("--json".into());
+    Ok(out)
+}
+
+/// The command line for the CLI, with a hidden console on Windows.
+fn cli_command(args: &[String]) -> Command {
+    let mut cmd = Command::new(node_path());
+    cmd.arg(cli_path()).args(args);
+    if let Ok(exe) = std::env::current_exe() {
+        // The CLI writes this into the sign-in entry, so start at sign-in opens the app rather than a console.
+        cmd.env("REMOTE_SERVER_APP", exe);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+fn run_cli(args: Vec<String>) -> Result<Value, String> {
+    let args = cli_args(&args)?;
+    let out = cli_command(&args).output().map_err(|e| format!("Couldn't run the remote-server CLI with Node ({e}). Install Node 26, or reinstall Remote Server."))?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let last = text.lines().rev().find(|l| l.trim_start().starts_with('{')).unwrap_or("");
+    let value: Value = serde_json::from_str(last).map_err(|_| {
+        let err = String::from_utf8_lossy(&out.stderr);
+        format!("The CLI gave no answer. {}", err.trim())
+    })?;
+    if value.get("ok").and_then(Value::as_bool) == Some(true) {
+        Ok(value)
+    } else {
+        Err(value.get("error").and_then(Value::as_str).unwrap_or("The command failed.").to_string())
+    }
+}
+
+#[tauri::command]
+async fn cli(args: Vec<String>) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || run_cli(args)).await.map_err(|e| e.to_string())?
+}
+
+// ---------- files ----------
+
+/// The program and arguments that show a file selected in its folder.
+fn reveal_command(path: &str) -> (String, Vec<String>) {
+    if cfg!(windows) {
+        ("explorer.exe".into(), vec![format!("/select,{path}")])
+    } else if cfg!(target_os = "macos") {
+        ("open".into(), vec!["-R".into(), path.into()])
+    } else {
+        let folder = Path::new(path).parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| path.into());
+        ("xdg-open".into(), vec![folder])
+    }
+}
+
+fn folder_command(path: &str) -> (String, Vec<String>) {
+    if cfg!(windows) {
+        ("explorer.exe".into(), vec![path.into()])
+    } else if cfg!(target_os = "macos") {
+        ("open".into(), vec![path.into()])
+    } else {
+        ("xdg-open".into(), vec![path.into()])
+    }
+}
+
+fn spawn_detached((program, args): (String, Vec<String>)) -> Result<(), String> {
+    Command::new(&program).args(&args).spawn().map(|_| ()).map_err(|e| format!("Couldn't run {program}: {e}"))
+}
+
+#[tauri::command]
+fn reveal_path(path: String) -> Result<(), String> {
+    spawn_detached(reveal_command(&path))
+}
+
+#[tauri::command]
+fn open_folder(path: String) -> Result<(), String> {
+    spawn_detached(folder_command(&path))
+}
+
+/// Whether Windows has an app for this file's type.
+#[cfg(windows)]
+fn has_association(path: &str) -> bool {
+    use windows_sys::Win32::UI::Shell::{ASSOCF_INIT_IGNOREUNKNOWN, ASSOCSTR_EXECUTABLE, AssocQueryStringW};
+    let Some(ext) = Path::new(path).extension() else { return false };
+    let ext: Vec<u16> = format!(".{}", ext.to_string_lossy()).encode_utf16().chain([0]).collect();
+    let verb: Vec<u16> = "open".encode_utf16().chain([0]).collect();
+    let mut len: u32 = 0;
+    // SAFETY: null-terminated UTF-16 strings that live through the call; a null output buffer asks only for the length.
+    let hr = unsafe { AssocQueryStringW(ASSOCF_INIT_IGNOREUNKNOWN as _, ASSOCSTR_EXECUTABLE, ext.as_ptr(), verb.as_ptr(), std::ptr::null_mut(), &mut len) };
+    hr >= 0 && len > 1
+}
+
+/// What "Open file" runs: the associated app, Windows' Open with chooser when there is none, or a message.
+fn open_file_plan(path: &str, associated: bool) -> Result<(String, Vec<String>), String> {
+    if cfg!(windows) {
+        if associated {
+            Ok(("explorer.exe".into(), vec![path.into()]))
+        } else {
+            Ok(("rundll32.exe".into(), vec!["shell32.dll,OpenAs_RunDLL".into(), path.into()]))
+        }
+    } else if cfg!(target_os = "macos") {
+        Ok(("open".into(), vec![path.into()]))
+    } else if associated {
+        Ok(("xdg-open".into(), vec![path.into()]))
+    } else {
+        Err("No app opens this file type. Install a SQLite viewer, such as DB Browser for SQLite.".into())
+    }
+}
+
+/// Opens a file with its app. Answers "opened" or "open-with" (Windows asked which app to use).
+#[tauri::command]
+fn open_path(path: String) -> Result<String, String> {
+    #[cfg(windows)]
+    let associated = has_association(&path);
+    #[cfg(not(windows))]
+    let associated = true;
+    spawn_detached(open_file_plan(&path, associated)?)?;
+    Ok(if associated { "opened".into() } else { "open-with".into() })
+}
+
+#[tauri::command]
+fn open_url(url: String) -> Result<(), String> {
+    if !(url.starts_with("https://") || url.starts_with("http://localhost:") || url.starts_with("http://127.0.0.1:")) {
+        return Err("Only the dashboard's address opens from here.".into());
+    }
+    if cfg!(windows) {
+        // rundll32 hands the URL to the default browser without a console or cmd's quoting rules.
+        spawn_detached(("rundll32.exe".into(), vec!["url.dll,FileProtocolHandler".into(), url]))
+    } else if cfg!(target_os = "macos") {
+        spawn_detached(("open".into(), vec![url]))
+    } else {
+        spawn_detached(("xdg-open".into(), vec![url]))
+    }
+}
+
+/// The terminal that runs `remote-server logs --follow`: Windows Terminal, then PowerShell; Terminal.app; $TERMINAL
+/// or x-terminal-emulator.
+fn console_command(node: &str, cli: &str, has_wt: bool) -> (String, Vec<String>) {
+    if cfg!(windows) {
+        if has_wt {
+            ("wt.exe".into(), vec!["--title".into(), "Remote Server".into(), node.into(), cli.into(), "logs".into(), "--follow".into()])
+        } else {
+            ("powershell.exe".into(), vec!["-NoExit".into(), "-Command".into(), format!("& '{}' '{}' logs --follow", node.replace('\'', "''"), cli.replace('\'', "''"))])
+        }
+    } else if cfg!(target_os = "macos") {
+        let script = format!("tell application \"Terminal\" to do script \"'{node}' '{cli}' logs --follow\"");
+        ("osascript".into(), vec!["-e".into(), script])
+    } else {
+        let term = std::env::var("TERMINAL").unwrap_or_else(|_| "x-terminal-emulator".into());
+        (term, vec!["-e".into(), node.into(), cli.into(), "logs".into(), "--follow".into()])
+    }
+}
+
+#[tauri::command]
+fn open_console() -> Result<(), String> {
+    let node = node_path().to_string_lossy().into_owned();
+    let cli = cli_path().to_string_lossy().into_owned();
+    let has_wt = cfg!(windows) && Command::new("where.exe").arg("wt.exe").output().is_ok_and(|o| o.status.success());
+    spawn_detached(console_command(&node, &cli, has_wt))
+}
+
+#[tauri::command]
+async fn choose_backup_file(app: AppHandle) -> Option<String> {
+    app.dialog().file().add_filter("Remote Server backup", &["rsbak"]).blocking_pick_file().and_then(|p| p.into_path().ok()).map(|p| p.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+async fn choose_save_path(app: AppHandle, name: String, kind: String) -> Option<String> {
+    let ext = Path::new(&name).extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
+    let mut dialog = app.dialog().file().set_file_name(&name);
+    if !ext.is_empty() {
+        dialog = dialog.add_filter(kind, &[ext.as_str()]);
+    }
+    dialog.blocking_save_file().and_then(|p| p.into_path().ok()).map(|p| p.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+fn save_text(path: String, text: String) -> Result<(), String> {
+    std::fs::write(&path, text).map_err(|e| format!("Couldn't save {path}: {e}"))
+}
+
+#[tauri::command]
+fn set_keep_running(on: bool) {
+    KEEP_RUNNING.store(on, Ordering::SeqCst);
+}
+
+#[tauri::command]
+fn quit(app: AppHandle) {
+    QUITTING.store(true, Ordering::SeqCst);
+    app.exit(0);
+}
+
+// ---------- window and tray ----------
+
+fn show_main(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.show();
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+    }
+}
+
+fn build_tray(app: &AppHandle) -> tauri::Result<()> {
+    let open = MenuItem::with_id(app, "open", "Open Remote Server", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&open, &quit])?;
+    let mut builder = TrayIconBuilder::with_id("main")
+        .tooltip("Remote Server")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "open" => show_main(app),
+            "quit" => {
+                QUITTING.store(true, Ordering::SeqCst);
+                // The server keeps running: it is a separate process, stopped only by Stop.
+                app.exit(0);
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
+                show_main(tray.app_handle());
+            }
+        });
+    if let Some(icon) = app.default_window_icon() {
+        builder = builder.icon(icon.clone());
+    }
+    builder.build(app)?;
+    Ok(())
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let minimized = args.iter().any(|a| a == "--minimized");
+    let autostart = args.iter().any(|a| a == "--autostart");
+    tauri::Builder::default()
+        // The window only ever shows its own page.
+        .plugin(tauri::plugin::Builder::<tauri::Wry>::new("local-navigation")
+            .on_navigation(|_, url| {
+                matches!((url.scheme(), url.host_str()), ("tauri", Some("localhost")) | ("http" | "https", Some("tauri.localhost")))
+                    && matches!(url.path(), "/" | "/index.html")
+            }).build())
+        .plugin(tauri_plugin_dialog::init())
+        .setup(move |app| {
+            let tray = build_tray(app.handle()).is_ok();
+            if autostart {
+                // Started at sign-in: bring the server up whether or not the window shows.
+                std::thread::spawn(|| {
+                    let _ = run_cli(vec!["start".into()]);
+                });
+            }
+            if let Some(window) = app.get_webview_window("main") {
+                if !(minimized && tray) {
+                    window.show()?;
+                }
+            }
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if KEEP_RUNNING.load(Ordering::SeqCst) && !QUITTING.load(Ordering::SeqCst) && window.app_handle().tray_by_id("main").is_some() {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+        })
+        .invoke_handler(tauri::generate_handler![cli, reveal_path, open_folder, open_path, open_url, open_console, choose_backup_file, choose_save_path,
+            save_text, set_keep_running, quit])
+        .run(tauri::generate_context!())
+        .expect("Remote Server could not start");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_known_commands_run_and_json_is_added_here() {
+        assert_eq!(cli_args(&["status".into()]).unwrap(), vec!["status", "--json"]);
+        assert_eq!(cli_args(&["backup".into(), "list".into(), "--json".into()]).unwrap(), vec!["backup", "list", "--json"]);
+        assert!(cli_args(&["open".into(), "data".into()]).is_err());
+        assert!(cli_args(&["node".into()]).is_err());
+        assert!(cli_args(&[]).is_err());
+        assert!(cli_args(&["logs".into(), "--follow".into()]).is_err());
+    }
+
+    #[test]
+    fn file_commands() {
+        let db = r"C:\Data\auth.json.activity.sqlite";
+        if cfg!(windows) {
+            assert_eq!(reveal_command(db), ("explorer.exe".to_string(), vec![format!("/select,{db}")]));
+            assert_eq!(open_file_plan(db, true).unwrap(), ("explorer.exe".to_string(), vec![db.to_string()]));
+            assert_eq!(open_file_plan(db, false).unwrap(), ("rundll32.exe".to_string(), vec!["shell32.dll,OpenAs_RunDLL".to_string(), db.to_string()]));
+            assert_eq!(folder_command(r"C:\Data").0, "explorer.exe");
+            let (program, args) = console_command(r"C:\node\node.exe", r"C:\it's\main.ts", false);
+            assert_eq!(program, "powershell.exe");
+            assert!(args[2].contains("'C:\\it''s\\main.ts' logs --follow"));
+            assert_eq!(console_command("node", "cli", true).0, "wt.exe");
+        }
+    }
+
+    #[test]
+    fn open_url_only_allows_the_dashboard() {
+        assert!(open_url("file:///C:/Windows".into()).is_err());
+        assert!(open_url("javascript:alert(1)".into()).is_err());
+        assert!(open_url("http://example.com".into()).is_err());
+    }
+}

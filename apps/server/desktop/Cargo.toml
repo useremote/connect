@@ -1,0 +1,25 @@
+[package]
+name = "remote-server-app"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "remote-server-app"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+# custom-protocol embeds ui/dist, so a plain `cargo build` runs without a dev server.
+# tray-icon draws the notification area icon and its menu.
+tauri = { version = "2", features = ["custom-protocol", "tray-icon"] }
+# Native open and save dialogs, called from Rust only: the window has no dialog permission of its own.
+tauri-plugin-dialog = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+# AssocQueryStringW tells whether a file type has an app, for "Open file" on the Database page.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_Shell"] }
