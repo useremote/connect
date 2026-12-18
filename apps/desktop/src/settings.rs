@@ -58,6 +58,20 @@ pub fn release(path: Option<&Path>) -> Result<(), String> {
     Ok(())
 }
 
+/// Held by every test that changes the process-wide lock flag.
+#[cfg(test)]
+pub static LOCK_FLAG: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Runs `test` with the lock off, then puts it back on, as a fresh process starts.
+#[cfg(test)]
+pub async fn unlocked_for_test<T>(test: impl std::future::Future<Output = T>) -> T {
+    let _flag = LOCK_FLAG.lock().unwrap_or_else(|e| e.into_inner());
+    set_locked_for_test(false);
+    let result = test.await;
+    set_locked_for_test(true);
+    result
+}
+
 #[cfg(test)]
 pub fn set_locked_for_test(on: bool) {
     LOCKED.store(on, Ordering::SeqCst);
@@ -191,9 +205,10 @@ mod tests {
         assert!(setup_complete(Some(dir.path())));
     }
 
-    /// One test owns the process-wide lock flag, so parallel tests never see each other's state.
+    /// Tests that change the process-wide lock flag hold LOCK_FLAG, so they never see each other's state.
     #[test]
     fn lock_fails_closed_and_persists() {
+        let _flag = LOCK_FLAG.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let path = lock_path(Some(dir.path()));
         assert!(locked(), "on until read");
@@ -212,7 +227,7 @@ mod tests {
         fs::create_dir(path.as_ref().unwrap()).unwrap();
         assert!(load_lock(path.as_deref()));
         assert!(release(path.as_deref()).is_err() && locked());
-        set_locked_for_test(false);
+        set_locked_for_test(true);
     }
 
     #[test]

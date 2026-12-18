@@ -146,8 +146,12 @@ pub fn local_settings(dir: Option<&Path>) -> LocalSettings {
 /// The app's own folder is pinned at launch: from then on the file can only narrow what it allowed then or
 /// what the window saved since, so an edit behind the window's back (by a viewer typing on this desktop,
 /// say) never adds an action.
+/// The machine-wide level (level.rs) caps it too: View only allows no power action.
 pub fn opted_in(dir: Option<&Path>) -> Vec<Action> {
     let Some(dir) = dir else { return Vec::new() };
+    if !crate::level::current().allows_power() {
+        return Vec::new();
+    }
     let on_disk = read(dir);
     match ceiling().get(dir) {
         Some(allowed) => on_disk.into_iter().filter(|a| allowed.contains(a)).collect(),

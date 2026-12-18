@@ -29,13 +29,38 @@ use tokio_tungstenite::{
     tungstenite::{self, Message, client::IntoClientRequest, handshake::client::Response},
 };
 
-/// Opens the dashboard link over the shared rustls configuration (src/tls.rs). Loopback `ws://` stays plain.
-pub(crate) async fn connect_async<R: IntoClientRequest + Unpin>(
-    request: R,
-) -> Result<(WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>, Response), tungstenite::Error> {
-    let config = crate::tls::client_config().map_err(|e| tungstenite::Error::Io(std::io::Error::other(e)))?;
+type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// Opens the dashboard link over the shared rustls configuration (src/tls.rs), or over a pinned one when this app
+/// holds a pin for that dashboard. Loopback `ws://` stays plain.
+pub(crate) async fn connect_async<R: IntoClientRequest + Unpin>(request: R) -> Result<(Socket, Response), tungstenite::Error> {
+    let request = request.into_client_request()?;
+    let config = crate::tls::config_for(&request_origin(&request)).map_err(|e| tungstenite::Error::Io(std::io::Error::other(e)))?;
     connect_async_tls_with_config(request, None, false, Some(Connector::Rustls(config))).await
 }
+
+/// Connects with this TLS configuration, whatever pins this app holds.
+async fn connect_with<R: IntoClientRequest + Unpin>(request: R, config: Arc<rustls::ClientConfig>) -> Result<(Socket, Response), tungstenite::Error> {
+    connect_async_tls_with_config(request, None, false, Some(Connector::Rustls(config))).await
+}
+
+/// The https origin a wss request goes to, as dashboard::normalize spells it, or "" for anything else.
+fn request_origin(request: &tungstenite::handshake::client::Request) -> String {
+    let Ok(mut url) = reqwest::Url::parse(&request.uri().to_string()) else { return String::new() };
+    if url.scheme() != "wss" || url.set_scheme("https").is_err() {
+        return String::new();
+    }
+    url.origin().ascii_serialization()
+}
+
+/// Whether a connection failed because the server's certificate was refused (untrusted, or not the pinned key).
+fn certificate_refused(error: &tungstenite::Error) -> bool {
+    let tungstenite::Error::Io(io) = error else { return false };
+    matches!(io.get_ref().and_then(|e| e.downcast_ref::<rustls::Error>()), Some(rustls::Error::InvalidCertificate(_)))
+}
+
+const UNTRUSTED: &str = "Windows doesn't trust this dashboard's certificate. If it runs on this network with its own certificate, enter the code from its Add device instead.";
+const WRONG_KEY: &str = "This dashboard's certificate changed since this computer paired with it. Pair again with a new code or link from Add device.";
 
 // Close codes from apps/dashboard/server/devices.ts.
 const REPLACED: u16 = 4000;
@@ -358,6 +383,8 @@ impl Bridge {
             .map_err(|_| "The dashboard timed out.")?
             .map_err(|e| match e {
                 tungstenite::Error::Http(r) if r.status() == 429 => "Too many pairing codes were requested from this network. Try again in a few minutes.".to_string(),
+                // The host-shows-code flow is only for a dashboard Windows trusts, or one this app already pinned.
+                e if certificate_refused(&e) => if crate::tls::pin_for(&self.origin).is_some() { WRONG_KEY } else { UNTRUSTED }.to_string(),
                 _ => "Cannot reach the dashboard. Check its address and that it is running.".to_string(),
             })?;
         socket
@@ -395,7 +422,7 @@ impl Bridge {
             let outcome = tokio::select! {
                 biased;
                 _ = held.wait_for(|on| *on) => Err("Pairing was cancelled on this computer.".to_string()),
-                done = timeout(Duration::from_secs(seconds), await_enrollment(&mut socket, &origin, &revocations)) =>
+                done = timeout(Duration::from_secs(seconds), await_enrollment(&mut socket, &origin, &revocations, None)) =>
                     done.unwrap_or_else(|_| Err("The code expired. Select Pair for a new one.".into())),
             };
             set(&state, |s| {
@@ -419,8 +446,16 @@ impl Bridge {
     }
 
     /// Pairs with a code from the dashboard's Add device: the dashboard checks it and sends the credential at once.
-    /// Any code this computer was showing stops working.
-    pub async fn pair_with_code(&self, name: &str, kind: &str, code: &str) -> Result<(), String> {
+    /// Any code this computer was showing stops working. `link_pin` is the certificate pin a pairing link carried.
+    ///
+    /// Which way the code travels depends on what this app knows about the dashboard's certificate (tls.rs):
+    /// - a pin, from the link or from an earlier pairing: only that key is accepted, and the code is sent over it;
+    /// - no pin, and Windows trusts the certificate (or loopback http): the code is sent as it always was;
+    /// - no pin, and an untrusted certificate on this network: the code is never sent. The pinned enroll proves both
+    ///   sides know it, bound to the key this app saw, and that key becomes the pin once the dashboard's proof checks out.
+    ///
+    /// Returns the pin to keep for this dashboard, if any. It is also in force for this app's connections at once.
+    pub async fn pair_with_code(&self, name: &str, kind: &str, code: &str, link_pin: Option<&str>) -> Result<Option<String>, String> {
         let mut enrollment = self.enrollment.lock().await;
         if let Some(task) = enrollment.take() {
             task.abort();
@@ -433,25 +468,14 @@ impl Bridge {
             return Err("This computer is already paired. Remove it in the dashboard to pair again.".into());
         }
         set(&self.state, |s| { s.clear_code(); s.problem = None; });
-        let url = endpoint(&self.origin, "/api/enroll")?;
-        let (mut socket, _) = timeout(Duration::from_secs(10), connect_async(url.as_str()))
-            .await
-            .map_err(|_| "The dashboard timed out.")?
-            .map_err(|e| match e {
-                tungstenite::Error::Http(r) if r.status() == 429 => "Too many attempts from this network. Try again in a few minutes.".to_string(),
-                _ => "Cannot reach the dashboard. Check that it is running.".to_string(),
-            })?;
-        socket
-            .send(Message::text(json!({ "op": "enroll", "name": name, "type": kind, "code": code }).to_string()))
-            .await
-            .map_err(|_| "The dashboard closed the connection.")?;
-        timeout(Duration::from_secs(15), await_enrollment(&mut socket, &self.origin, &self.revocations))
-            .await
-            .unwrap_or_else(|_| Err("The dashboard did not answer. Try again.".into()))?;
+        let pin = enroll(&self.origin, name, kind, code, link_pin, &self.revocations).await?;
+        if let Some(pin) = &pin {
+            crate::tls::set_pin(&self.origin, Some(pin))?;
+        }
         set(&self.state, |s| { s.paired = true; s.problem = None; });
         self.revocations.dashboard_contact(&self.origin);
         self.wake.notify_one();
-        Ok(())
+        Ok(pin)
     }
 
     /// The dashboard page where the owner confirms the code shown now (Pair on device).
@@ -495,8 +519,99 @@ pub fn format_code(raw: &str) -> Option<String> {
     (code.len() == 10 && code.chars().all(|c| CODE_ALPHABET.contains(c))).then(|| format!("{}-{}", &code[..5], &code[5..]))
 }
 
-/// Waits for the owner to enter the code. Pings are answered while waiting.
-async fn await_enrollment<S>(socket: &mut S, origin: &str, revocations: &Queue) -> Result<(), String>
+/// What the pinned enroll checks before anything is saved: the dashboard's proof for this code, nonce and key.
+struct Proof<'a> {
+    code: &'a str,
+    nonce: &'a str,
+    pin: &'a str,
+}
+
+/// Redeems Add device's code at `origin` (see Bridge::pair_with_code) and saves the credential. Returns the pin to
+/// keep. Usable without a bridge, so other flows that start from a code or link can share it.
+pub(crate) async fn enroll(origin: &str, name: &str, kind: &str, code: &str, link_pin: Option<&str>, revocations: &Queue) -> Result<Option<String>, String> {
+    let url = endpoint(origin, "/api/enroll")?;
+    let known = link_pin.map(str::to_owned).or_else(|| crate::tls::pin_for(origin)).filter(|_| url.scheme() == "wss");
+    let seen = Arc::new(Mutex::new(None));
+    let config = match &known {
+        Some(_) if !crate::tls::pinnable(origin) => return Err("Only a dashboard on this network can use its own certificate.".into()),
+        Some(pin) => crate::tls::pinned_config(pin),
+        None if url.scheme() == "wss" => crate::tls::capturing_config(seen.clone()),
+        None => crate::tls::client_config(),
+    }?;
+    let (mut socket, _) = timeout(Duration::from_secs(10), connect_with(url.as_str(), config))
+        .await
+        .map_err(|_| "The dashboard timed out.")?
+        .map_err(|e| match e {
+            tungstenite::Error::Http(r) if r.status() == 429 => "Too many attempts from this network. Try again in a few minutes.".to_string(),
+            e if certificate_refused(&e) => WRONG_KEY.to_string(),
+            _ => "Cannot reach the dashboard. Check that it is running.".to_string(),
+        })?;
+    let seen = seen.lock().unwrap().take();
+    let first_contact = match (&known, seen) {
+        (Some(_), _) | (None, None) => None,
+        (None, Some(seen)) if seen.trusted => None,
+        (None, Some(seen)) => Some(seen.pin),
+    };
+    let Some(pin_seen) = first_contact else {
+        // A pinned or trusted connection: the dashboard is who it says, so the code itself may go.
+        socket
+            .send(Message::text(json!({ "op": "enroll", "name": name, "type": kind, "code": code }).to_string()))
+            .await
+            .map_err(|_| "The dashboard closed the connection.")?;
+        timeout(Duration::from_secs(15), await_enrollment(&mut socket, origin, revocations, None))
+            .await
+            .unwrap_or_else(|_| Err("The dashboard did not answer. Try again.".into()))?;
+        return Ok(known);
+    };
+    if !crate::tls::pinnable(origin) {
+        let _ = socket.close(None).await;
+        return Err(UNTRUSTED.into());
+    }
+    let normalized: String = code.chars().filter(|c| *c != '-').collect();
+    socket
+        .send(Message::text(json!({ "op": "enroll", "pinned": true, "name": name, "type": kind }).to_string()))
+        .await
+        .map_err(|_| "The dashboard closed the connection.")?;
+    let nonce = timeout(Duration::from_secs(10), challenge(&mut socket)).await.unwrap_or_else(|_| Err("The dashboard did not answer. Try again.".into()))?;
+    let id = crate::tls::enroll_id(&normalized, &nonce, &pin_seen);
+    socket
+        .send(Message::text(json!({ "op": "redeem", "id": id }).to_string()))
+        .await
+        .map_err(|_| "The dashboard closed the connection.")?;
+    let proof = Proof { code: &normalized, nonce: &nonce, pin: &pin_seen };
+    timeout(Duration::from_secs(15), await_enrollment(&mut socket, origin, revocations, Some(proof)))
+        .await
+        .unwrap_or_else(|_| Err("The dashboard did not answer. Try again.".into()))?;
+    Ok(Some(pin_seen))
+}
+
+/// The pinned enroll's nonce: 32 random bytes as unpadded base64url, from the dashboard's first answer.
+async fn challenge<S>(socket: &mut S) -> Result<String, String>
+where
+    S: StreamExt<Item = Result<Message, tungstenite::Error>> + Unpin,
+{
+    loop {
+        match socket.next().await {
+            Some(Ok(Message::Text(text))) => {
+                let data: Value = serde_json::from_str(&text).unwrap_or_default();
+                return match (data["op"].as_str(), data["nonce"].as_str()) {
+                    (Some("challenge"), Some(nonce)) if valid_request(nonce) => Ok(nonce.to_owned()),
+                    _ => Err("The dashboard answered in a way this app doesn't know. Update the dashboard.".into()),
+                };
+            }
+            Some(Ok(Message::Close(Some(frame)))) if u16::from(frame.code) == CODE_REFUSED =>
+                return Err("This dashboard can't pair over its own certificate. Update Remote Server, or give it a certificate Windows trusts.".into()),
+            Some(Ok(Message::Close(Some(frame)))) if u16::from(frame.code) == 1013 =>
+                return Err("Too many attempts from this network. Wait ten minutes, then try again.".into()),
+            Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+            _ => return Err("Pairing was interrupted. Try again.".into()),
+        }
+    }
+}
+
+/// Waits for the owner to enter the code. Pings are answered while waiting. With `proof`, the dashboard must prove
+/// it holds the key this app saw before anything is saved.
+async fn await_enrollment<S>(socket: &mut S, origin: &str, revocations: &Queue, proof: Option<Proof<'_>>) -> Result<(), String>
 where
     S: StreamExt<Item = Result<Message, tungstenite::Error>> + SinkExt<Message> + Unpin,
 {
@@ -506,6 +621,11 @@ where
                 let data: Value = serde_json::from_str(&text).unwrap_or_default();
                 if data["op"] != "enrolled" {
                     continue;
+                }
+                if let Some(p) = &proof {
+                    if !data["proof"].as_str().is_some_and(|sent| crate::tls::proof_matches(p.code, p.nonce, p.pin, sent)) {
+                        return Err("The dashboard couldn't prove it holds the certificate this computer saw, so nothing was saved. Someone on this network may be in the way.".into());
+                    }
                 }
                 let credential = DeviceCredential {
                     device_id: data["deviceId"].as_str().unwrap_or_default().to_owned(),
@@ -626,8 +746,10 @@ fn health(enabled: bool, state: &Shared) -> Message {
         report["identity"] = json!(&*device);
     }
     report["enabled"] = json!(enabled);
+    // Already narrowed to the machine-wide level (main.rs Host::policy), which is sent too so the dashboard can say why.
     report["localAllow"] = json!({ "input": policy.allow.input, "elevated": policy.allow.elevated,
         "displays": policy.allow.displays, "audio": policy.allow.audio });
+    report["level"] = json!(crate::level::current().name());
     report["version"] = json!(env!("CARGO_PKG_VERSION"));
     if share {
         report["appUptime"] = json!(crate::platform::app_uptime());
@@ -666,6 +788,11 @@ fn health(enabled: bool, state: &Shared) -> Message {
 
 /// The engine's own report of what it can encode (`remote-engine probe`), asked once per run in the background. The
 /// probe asks the encoder APIs and captures nothing. None until it answers, and for good when it cannot.
+/// Whether `remote-engine probe` found a video encoder: None until it answered, and for good when it can't.
+pub fn encoders_found() -> Option<bool> {
+    encoder_codecs().map(|c| c["codecs"].as_array().is_some_and(|list| !list.is_empty()))
+}
+
 fn encoder_codecs() -> Option<&'static Value> {
     static CODECS: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
     static STARTED: std::sync::Once = std::sync::Once::new();
@@ -1406,6 +1533,162 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ---------- pinned pairing against a dashboard with its own certificate (tests/fixtures) ----------
+
+    const EC_PIN: &str = "Z4VEFU0mgUOi6Zg4g2Izym0BnD_JrfVlIxQ3j9kU4DE";
+    const RSA_PIN: &str = "aFnvTDhS2ZHC3JKqCyGlTRfxhYLVopHL3I0eKFxlAts";
+    type TlsSocket = tungstenite::WebSocket<rustls::StreamOwned<rustls::ServerConnection, std::net::TcpStream>>;
+
+    /// A dashboard on 127.0.0.1 with the self-signed EC certificate, serving one WebSocket with `script`. Returns its
+    /// origin and whether a WebSocket was accepted at all.
+    fn self_signed_dashboard(script: impl FnOnce(&mut TlsSocket) + Send + 'static) -> (String, std::thread::JoinHandle<bool>) {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("https://{}", listener.local_addr().unwrap());
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions().unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![CertificateDer::from(include_bytes!("../tests/fixtures/pinned-ec.der").to_vec())],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(include_bytes!("../tests/fixtures/pinned-ec.key.der").to_vec())))
+            .unwrap();
+        let server = std::thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let tls = rustls::StreamOwned::new(rustls::ServerConnection::new(Arc::new(config)).unwrap(), tcp);
+            let Ok(mut socket) = tungstenite::accept(tls) else { return false };
+            script(&mut socket);
+            let _ = socket.close(None);
+            let _ = socket.flush();
+            true
+        });
+        (origin, server)
+    }
+
+    fn read_json(socket: &mut TlsSocket) -> Value {
+        loop {
+            match socket.read().unwrap() {
+                Message::Text(text) => return serde_json::from_str(&text).unwrap(),
+                Message::Close(_) => return Value::Null,
+                _ => {}
+            }
+        }
+    }
+
+    fn enrolled(proof: Option<String>) -> Message {
+        let mut reply = json!({ "op": "enrolled", "deviceId": "a".repeat(32), "credential": "b".repeat(43) });
+        if let Some(proof) = proof { reply["proof"] = json!(proof); }
+        Message::text(reply.to_string())
+    }
+
+    #[tokio::test]
+    async fn a_typed_code_pairs_over_an_untrusted_certificate_without_sending_the_code() {
+        let nonce = "N".repeat(43);
+        let (origin, server) = self_signed_dashboard({
+            let nonce = nonce.clone();
+            move |socket| {
+                let hello = read_json(socket);
+                assert_eq!((hello["op"].as_str(), hello["pinned"].as_bool()), (Some("enroll"), Some(true)));
+                assert!(hello.get("code").is_none(), "the code never travels");
+                socket.send(Message::text(json!({ "op": "challenge", "nonce": nonce }).to_string())).unwrap();
+                let redeem = read_json(socket);
+                assert_eq!(redeem["op"], "redeem");
+                // The host saw this server's own key: the id matches what the server computes with its pin.
+                assert_eq!(redeem["id"], crate::tls::enroll_id("K7QM2XPA4R", &nonce, EC_PIN));
+                socket.send(enrolled(Some(crate::tls::enroll_proof("K7QM2XPA4R", &nonce, EC_PIN)))).unwrap();
+            }
+        });
+        let queue = Queue::load(None);
+        let pin = crate::settings::unlocked_for_test(enroll(&origin, "Pinned", "desktop", "K7QM2-XPA4R", None, &queue)).await.unwrap();
+        assert!(server.join().unwrap());
+        assert_eq!(pin.as_deref(), Some(EC_PIN), "the key seen becomes the pin");
+        assert_eq!(crate::credstore::load(&origin).map(|c| c.device_id), Some("a".repeat(32)));
+        crate::credstore::delete(&origin);
+    }
+
+    #[tokio::test]
+    async fn nothing_is_saved_when_the_dashboard_cannot_prove_the_key() {
+        // A man in the middle relays with its own key: it can't make the proof for the key this host saw.
+        let (origin, server) = self_signed_dashboard(|socket| {
+            read_json(socket);
+            socket.send(Message::text(json!({ "op": "challenge", "nonce": "N".repeat(43) }).to_string())).unwrap();
+            read_json(socket);
+            socket.send(enrolled(Some(crate::tls::enroll_proof("K7QM2XPA4R", &"N".repeat(43), RSA_PIN)))).unwrap();
+        });
+        let error = crate::settings::unlocked_for_test(enroll(&origin, "Pinned", "desktop", "K7QM2-XPA4R", None, &Queue::load(None))).await.unwrap_err();
+        assert!(server.join().unwrap());
+        assert!(error.contains("couldn't prove"), "{error}");
+        assert!(crate::credstore::load(&origin).is_none());
+        // Nor without any proof.
+        let (origin, server) = self_signed_dashboard(|socket| {
+            read_json(socket);
+            socket.send(Message::text(json!({ "op": "challenge", "nonce": "N".repeat(43) }).to_string())).unwrap();
+            read_json(socket);
+            socket.send(enrolled(None)).unwrap();
+        });
+        assert!(crate::settings::unlocked_for_test(enroll(&origin, "Pinned", "desktop", "K7QM2-XPA4R", None, &Queue::load(None))).await.is_err());
+        assert!(server.join().unwrap());
+        assert!(crate::credstore::load(&origin).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_link_pin_connects_only_to_that_key_and_then_sends_the_code() {
+        let (origin, server) = self_signed_dashboard(|socket| {
+            let hello = read_json(socket);
+            assert_eq!(hello["code"], "K7QM2-XPA4R", "the pin was checked in the handshake, so the code may go");
+            assert!(hello.get("pinned").is_none());
+            socket.send(enrolled(None)).unwrap();
+        });
+        let pin = crate::settings::unlocked_for_test(enroll(&origin, "Linked", "desktop", "K7QM2-XPA4R", Some(EC_PIN), &Queue::load(None))).await.unwrap();
+        assert!(server.join().unwrap());
+        assert_eq!(pin.as_deref(), Some(EC_PIN));
+        crate::credstore::delete(&origin);
+        // Another key than the link names: the handshake fails and nothing reaches the server.
+        let (origin, server) = self_signed_dashboard(|_| panic!("no WebSocket without the pinned key"));
+        let error = enroll(&origin, "Linked", "desktop", "K7QM2-XPA4R", Some(RSA_PIN), &Queue::load(None)).await.unwrap_err();
+        assert_eq!(error, WRONG_KEY);
+        assert!(!server.join().unwrap());
+    }
+
+    /// Against a real dashboard serving the EC fixture certificate: REMOTE_E2E_ORIGIN and REMOTE_E2E_CODE come from
+    /// Add device. Run with `cargo test --locked pinned_enroll_against_a_dashboard -- --ignored`.
+    #[tokio::test]
+    #[ignore = "needs a running dashboard"]
+    async fn pinned_enroll_against_a_dashboard() {
+        let origin = std::env::var("REMOTE_E2E_ORIGIN").unwrap();
+        let code = std::env::var("REMOTE_E2E_CODE").unwrap();
+        // A wrong code first: the dashboard refuses it without learning anything it could replay.
+        let wrong = crate::settings::unlocked_for_test(enroll(&origin, "E2E", "desktop", "AAAAA-AAAAA", None, &Queue::load(None))).await;
+        assert!(wrong.is_err(), "{wrong:?}");
+        let pin = crate::settings::unlocked_for_test(enroll(&origin, "E2E", "desktop", &code, None, &Queue::load(None))).await.unwrap();
+        assert_eq!(pin.as_deref(), Some(EC_PIN));
+        let credential = crate::credstore::load(&origin).expect("saved after the proof");
+        println!("E2E deviceId={}", credential.device_id);
+        // The pinned origin now connects only to that key.
+        crate::tls::set_pin(&origin, pin.as_deref()).unwrap();
+        // Past TLS: without the credential's headers, the dashboard answers with an HTTP refusal.
+        let pinned = connect_async(endpoint(&origin, "/api/host").unwrap().as_str()).await;
+        assert!(matches!(pinned, Ok(_) | Err(tungstenite::Error::Http(_))), "{:?}", pinned.err());
+        crate::tls::set_pin(&origin, None).unwrap();
+        assert!(connect_async(endpoint(&origin, "/api/host").unwrap().as_str()).await.is_err_and(|e| certificate_refused(&e)));
+        // A used code is refused.
+        assert!(crate::settings::unlocked_for_test(enroll(&origin, "E2E", "desktop", &code, None, &Queue::load(None))).await.is_err());
+        crate::credstore::delete(&origin);
+    }
+
+    #[tokio::test]
+    async fn a_pinned_origin_refuses_any_other_key_on_every_connection() {
+        let (origin, server) = self_signed_dashboard(|_| panic!("refused before any WebSocket"));
+        crate::tls::set_pin(&origin, Some(RSA_PIN)).unwrap();
+        let result = connect_async(endpoint(&origin, "/api/host").unwrap().as_str()).await;
+        assert!(result.as_ref().is_err_and(certificate_refused), "{:?}", result.err());
+        assert!(!server.join().unwrap());
+        crate::tls::set_pin(&origin, None).unwrap();
+        // And without a pin, an untrusted certificate is refused as before.
+        let (origin, server) = self_signed_dashboard(|_| panic!("refused before any WebSocket"));
+        assert!(connect_async(endpoint(&origin, "/api/host").unwrap().as_str()).await.is_err_and(|e| certificate_refused(&e)));
+        assert!(!server.join().unwrap());
+    }
     use tokio_tungstenite::tungstenite::{
         handshake::server::{Request, Response},
         protocol::CloseFrame,
@@ -1440,7 +1723,7 @@ mod tests {
     fn every_op_the_dashboard_sends_a_host_is_on_the_list() {
         // The ops the dashboard server writes to a host's socket. Enrollment ("code", "enrolled") and the emergency
         // lock record are answered on their own short-lived sockets, before or outside this loop.
-        let elsewhere = ["code", "enrolled", "emergency-lock-recorded"];
+        let elsewhere = ["code", "enrolled", "challenge", "emergency-lock-recorded"];
         let server = [
             include_str!("../../dashboard/server/devices.ts"),
             include_str!("../../dashboard/server/files.ts"),

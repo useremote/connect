@@ -222,7 +222,8 @@ pub fn local() -> (bool, bool) {
         return (false, false);
     }
     let policy = crate::transfer::policy();
-    (policy.files_out, policy.files_in)
+    // View only (level.rs) never changes files here.
+    (policy.files_out, policy.files_in && crate::level::current().allows_changes())
 }
 
 /// For the health report: what the dashboard may offer now.

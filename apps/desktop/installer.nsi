@@ -297,6 +297,52 @@ FunctionEnd
 !define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
 !insertmacro MUI_PAGE_DIRECTORY
 
+; 5a. What people may do on this computer (src/level.rs, installer-hooks.nsh). Shown until an administrator has chosen.
+!include nsDialogs.nsh
+Var RemoteLevel
+Var RemoteLevelView
+Var RemoteLevelControl
+Var RemoteLevelAdmin
+Page custom PageRemoteLevel PageLeaveRemoteLevel
+
+Function PageRemoteLevel
+  StrCpy $RemoteLevel ""
+  ${IfThen} $PassiveMode = 1 ${|} Abort ${|}
+  ReadEnvStr $0 ProgramData
+  ${If} $0 != ""
+  ${AndIf} ${FileExists} "$0\Remote\host-policy.json"
+    Abort
+  ${EndIf}
+  !insertmacro MUI_HEADER_TEXT "What may people do on this computer?" "This applies to everyone who connects. An administrator can change it later in Remote Host settings."
+  nsDialogs::Create 1018
+  Pop $0
+  ${IfThen} $0 == error ${|} Abort ${|}
+  ${NSD_CreateRadioButton} 0 0 100% 12u "View only"
+  Pop $RemoteLevelView
+  ${NSD_CreateLabel} 12u 13u -12u 18u "People can watch the screen. No keyboard, mouse, file changes, terminal or power actions."
+  Pop $0
+  ${NSD_CreateRadioButton} 0 34u 100% 12u "Control (recommended)"
+  Pop $RemoteLevelControl
+  ${NSD_CreateLabel} 12u 47u -12u 18u "Keyboard, mouse, clipboard and files. No administrator windows or remote terminal."
+  Pop $0
+  ${NSD_CreateRadioButton} 0 68u 100% 12u "Administrative"
+  Pop $RemoteLevelAdmin
+  ${NSD_CreateLabel} 12u 81u -12u 18u "Also administrator windows, Ctrl+Alt+Del and the remote terminal."
+  Pop $0
+  ${NSD_CreateLabel} 0 108u 100% 18u "View only and Administrative are saved for the whole computer, so Windows asks for an administrator's permission."
+  Pop $0
+  ${NSD_Check} $RemoteLevelControl
+  nsDialogs::Show
+FunctionEnd
+
+Function PageLeaveRemoteLevel
+  StrCpy $RemoteLevel ""
+  ${NSD_GetState} $RemoteLevelView $0
+  ${IfThen} $0 == ${BST_CHECKED} ${|} StrCpy $RemoteLevel "view" ${|}
+  ${NSD_GetState} $RemoteLevelAdmin $0
+  ${IfThen} $0 == ${BST_CHECKED} ${|} StrCpy $RemoteLevel "administrative" ${|}
+FunctionEnd
+
 ; 6. Start menu shortcut page
 !if "${STARTMENUFOLDER}" != ""
   !define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive

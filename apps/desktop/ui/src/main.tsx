@@ -39,6 +39,7 @@ import {
   ArrowLeftIcon,
   LaptopIcon,
   LinkIcon,
+  MinusCircleIcon,
   MonitorIcon,
   PencilSimpleIcon,
   PlayIcon,
@@ -96,7 +97,26 @@ type Status = {
   problem: string | null;
   dashboard: string | null;
   dashboardFixed: boolean;
+  /** What people may do here at most (src/level.rs), and what an administrator saved, applied at the next launch. */
+  level: Level;
+  levelSaved: Level;
+  /** A remote-host:// pairing link waits for take_pair_link. */
+  pendingLink: boolean;
 };
+type Level = "view" | "control" | "administrative";
+const levels: { value: Level; label: string; hint: string }[] = [
+  { value: "view", label: "View only", hint: "People can watch the screen. No keyboard, mouse, file changes, terminal or power actions." },
+  { value: "control", label: "Control", hint: "Keyboard, mouse, clipboard and files as allowed in Settings. No administrator windows or terminal." },
+  { value: "administrative", label: "Administrative", hint: "Also administrator windows, Ctrl+Alt+Del and the remote terminal, when allowed in Settings." },
+];
+const levelLabel = (level: Level | undefined) => levels.find(l => l.value === level)?.label ?? "Control";
+/** A pairing link checked by Rust and waiting for "Pair with <host>?" (src/deeplink.rs). */
+type PairLink = { origin: string; confirmation: string; pinned: boolean };
+/** One result of Run tests (src/checks.rs). */
+type TestResult = { id: string; area: string; title: string; status: "pass" | "warn" | "fail" | "skip"; detail: string;
+  fix?: { id: string; label: string; needsConfirmation: boolean; needsAdmin: boolean } };
+/** The start of src/bridge.rs UNTRUSTED: this dashboard needs the code from its Add device. */
+const UNTRUSTED = "Windows doesn't trust this dashboard's certificate.";
 
 const appWindow = getCurrentWindow();
 for (const event of ["contextmenu", "dragstart", "dragover", "drop", "auxclick"]) {
@@ -312,7 +332,7 @@ const PAIR_ATTEMPTS = 3;
 /** host[:port] of an origin, as the confirmation names it. */
 const hostOf = (origin: string) => { try { return new URL(origin).host; } catch { return origin; } };
 
-function PairDialog({ open, status, onOpenChange, onStatus }: { open: boolean; status: Status | null; onOpenChange: (open: boolean) => void; onStatus: (s: Status) => void }) {
+function PairDialog({ open, status, link, onOpenChange, onStatus }: { open: boolean; status: Status | null; link: PairLink | null; onOpenChange: (open: boolean) => void; onStatus: (s: Status) => void }) {
   const [view, setView] = useState<PairView>("code");
   const [found, setFound] = useState<string[] | null>(null);
   const [text, setText] = useState("");
@@ -323,6 +343,10 @@ function PairDialog({ open, status, onOpenChange, onStatus }: { open: boolean; s
   // the address came from discovery.
   const [pending, setPending] = useState<string | null>(null);
   const [busy, setBusy] = useState<"pair" | "browser" | "trust" | "check" | null>(null);
+  // The confirmation came from a link that carries the dashboard's certificate pin.
+  const [pinned, setPinned] = useState(false);
+  // This dashboard uses its own certificate: only the code from its Add device pairs.
+  const [ownCertificate, setOwnCertificate] = useState(false);
   const dashboard = status?.dashboard ?? null;
   const exhausted = wrongCodes >= PAIR_ATTEMPTS;
   const pairingError = (error: unknown) => {
@@ -337,7 +361,12 @@ function PairDialog({ open, status, onOpenChange, onStatus }: { open: boolean; s
     try {
       onStatus(await atLeast(invoke<Status>("pair")));
     } catch (e) {
-      fail("Couldn't get a pairing code", e);
+      // A dashboard with its own certificate can't show this computer a code: its Add device code pairs instead.
+      if (message(e).startsWith(UNTRUSTED)) {
+        setOwnCertificate(true);
+        setError("");
+        setView("enter");
+      } else fail("Couldn't get a pairing code", e);
     } finally {
       setBusy(null);
     }
@@ -361,7 +390,14 @@ function PairDialog({ open, status, onOpenChange, onStatus }: { open: boolean; s
     setWrongCodes(0);
     setOrigin(null);
     setPending(null);
-    if (dashboard) {
+    setPinned(false);
+    setOwnCertificate(false);
+    if (link) {
+      setOrigin(link.origin);
+      setPending(link.confirmation);
+      setPinned(link.pinned);
+      setView("trust");
+    } else if (dashboard) {
       setView("code");
       if (!status?.code && !status?.held) void pair();
     } else void find();
@@ -417,6 +453,7 @@ function PairDialog({ open, status, onOpenChange, onStatus }: { open: boolean; s
         <div className="selectable rounded-lg bg-kumo-recessed px-4 py-3 ring ring-kumo-line">
           <span className="font-mono text-base break-all text-kumo-default">{origin}</span>
         </div>
+        {pinned && <p className="m-0 text-sm text-kumo-subtle">The link names this dashboard's certificate, so this computer connects only to it.</p>}
         {dashboard && dashboard !== origin && <p className="m-0 text-sm text-kumo-subtle">It replaces {dashboard}.</p>}
         <div className="flex justify-end gap-2">
           <Button onClick={() => setView(pending ? "enter" : "find")}>Back</Button>
@@ -452,7 +489,9 @@ function PairDialog({ open, status, onOpenChange, onStatus }: { open: boolean; s
       <>
         <div className="grid gap-1.5">
           <Dialog.Title className="text-lg font-semibold">Enter a code from the dashboard</Dialog.Title>
-          <Dialog.Description className="text-sm text-kumo-subtle">Copy the code from Add device in your dashboard.</Dialog.Description>
+          <Dialog.Description className="text-sm text-kumo-subtle">
+            {ownCertificate ? "This dashboard uses its own certificate. Open Add device in the dashboard and enter its code here, or use Open in Remote Host there." : "Copy the code from Add device in your dashboard."}
+          </Dialog.Description>
         </div>
         <form
           id="pairing-code"
@@ -498,7 +537,7 @@ function PairDialog({ open, status, onOpenChange, onStatus }: { open: boolean; s
           ))}
         </div>
         <div className="flex justify-end gap-2">
-          <Button onClick={() => (dashboard ? setView("code") : void find())}>Back</Button>
+          <Button onClick={() => (dashboard && !ownCertificate ? setView("code") : void find())}>Back</Button>
           <Button variant="primary" type="submit" form="pairing-code" disabled={exhausted} loading={busy === "check" || busy === "trust"}>Continue</Button>
         </div>
       </>
@@ -1467,6 +1506,140 @@ type SettingsDraft = {
   minimized?: boolean;
 };
 
+/** What people may do here at most. Changing it asks Windows for an administrator (src/level.rs). */
+function LevelSection({ status, onStatus }: { status: Status | null; onStatus: (s: Status) => void }) {
+  const [open, setOpen] = useState(false);
+  const [choice, setChoice] = useState<Level>("control");
+  const [busy, setBusy] = useState(false);
+  const current = status?.level ?? "control";
+  const waiting = status && status.levelSaved !== status.level ? status.levelSaved : null;
+  const change = async () => {
+    setBusy(true);
+    try {
+      onStatus(await invoke<Status>("set_level", { level: choice }));
+      setOpen(false);
+      tell("Saved", choice === current ? undefined : levels.findIndex(l => l.value === choice) > levels.findIndex(l => l.value === current)
+        ? "Restart Remote Host to apply it." : undefined);
+    } catch (e) {
+      fail("Couldn't change what people may do", e);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Section title="What people may do here">
+      <Row>
+        <span className="grid min-w-0 flex-1 gap-0.5 text-sm">
+          <span className="text-kumo-default">{levelLabel(current)} at most</span>
+          <span className="text-kumo-subtle">
+            {waiting ? `${levelLabel(waiting)} after Remote Host restarts.` : levels.find(l => l.value === current)?.hint}
+          </span>
+        </span>
+        <Button disabled={!status} onClick={() => { setChoice(current); setOpen(true); }}>Change</Button>
+      </Row>
+      <Dialog.Root open={open} onOpenChange={setOpen}>
+        <Dialog size="lg" className="grid gap-6 p-8">
+          <div className="grid gap-1.5">
+            <Dialog.Title className="text-lg font-semibold">What may people do on this computer?</Dialog.Title>
+            <Dialog.Description className="text-sm text-kumo-subtle">
+              This applies to everyone who connects. Windows asks for an administrator's permission. A lower level applies at once, a higher one after Remote Host restarts.
+            </Dialog.Description>
+          </div>
+          <Radio<Level> aria-label="Level" value={choice} onValueChange={setChoice}>
+            {levels.map(l => <Radio.Item key={l.value} value={l.value} label={l.label} description={l.hint} />)}
+          </Radio>
+          <div className="flex justify-end gap-2">
+            <Button onClick={() => setOpen(false)}>Cancel</Button>
+            <Button variant="primary" loading={busy} disabled={choice === (waiting ?? current)} onClick={() => void change()}>Change</Button>
+          </div>
+        </Dialog>
+      </Dialog.Root>
+    </Section>
+  );
+}
+
+const checkIcons: Record<TestResult["status"], ReactNode> = {
+  pass: <CheckCircleIcon aria-hidden className="text-kumo-success" />,
+  warn: <WarningCircleIcon aria-hidden className="text-kumo-warning" />,
+  fail: <XCircleIcon aria-hidden className="text-kumo-danger" />,
+  skip: <MinusCircleIcon aria-hidden className="text-kumo-subtle" />,
+};
+const checkWords: Record<TestResult["status"], string> = { pass: "Passed", warn: "Needs attention", fail: "Failed", skip: "Skipped" };
+const fixQuestions: Record<string, { title: string; description: string; confirm: string }> = {
+  "clear-pairing": { title: "Forget this pairing?", confirm: "Forget",
+    description: "This computer deletes its credential for the dashboard. Remove it from the dashboard's device list too, then pair again." },
+  unlock: { title: "Unlock remote access?", confirm: "Unlock", description: "Remote Host reconnects to the dashboard. Viewers can connect again once you select Start." },
+};
+
+/** Run tests and Fix issues (src/checks.rs). Fixes that end something ask first. */
+function ChecksSection({ onStatus }: { onStatus: (s: Status) => void }) {
+  const [checks, setChecks] = useState<TestResult[] | null>(null);
+  const [busy, setBusy] = useState<"run" | "fix" | null>(null);
+  const [asking, setAsking] = useState<TestResult["fix"] | null>(null);
+  const run = async () => {
+    setBusy("run");
+    try {
+      setChecks(await atLeast(invoke<TestResult[]>("run_checks")));
+    } catch (e) {
+      fail("Couldn't run the tests", e);
+    } finally {
+      setBusy(null);
+    }
+  };
+  const apply = async (ids: string[]) => {
+    setBusy("fix");
+    try {
+      for (const id of ids) onStatus(await invoke<Status>("apply_fix", { id }));
+      setChecks(await atLeast(invoke<TestResult[]>("run_checks")));
+    } catch (e) {
+      fail("Couldn't fix that", e);
+    } finally {
+      setBusy(null);
+    }
+  };
+  // Fix issues applies what needs no confirmation, each once.
+  const quick = [...new Set((checks ?? []).flatMap(c => c.fix && !c.fix.needsConfirmation && c.status !== "pass" ? [c.fix.id] : []))];
+  const question = asking ? fixQuestions[asking.id] : undefined;
+  return (
+    <Section title="Tests">
+      <Row>
+        <span className="min-w-0 flex-1 text-sm text-kumo-default" role="status">
+          {checks === null ? "Check the connection to the dashboard and this computer's setup."
+            : checks.some(c => c.status === "fail") ? "Some tests failed." : checks.some(c => c.status === "warn") ? "Some things need attention." : "Everything passed."}
+        </span>
+        <Button loading={busy === "run"} disabled={busy === "fix"} onClick={() => void run()}>Run tests</Button>
+        <Button variant="primary" loading={busy === "fix"} disabled={!quick.length || busy === "run"} onClick={() => void apply(quick)}>Fix issues</Button>
+      </Row>
+      {checks?.map(c => (
+        <Row key={c.id}>
+          <span className="flex min-w-0 flex-1 items-start gap-2 text-sm">
+            <span className="flex h-lh items-center">{checkIcons[c.status]}</span>
+            <span className="grid min-w-0 gap-0.5">
+              <span className="text-kumo-default">{c.title}<span className="sr-only">: {checkWords[c.status]}</span></span>
+              <span className="text-kumo-subtle selectable">{c.detail}</span>
+            </span>
+          </span>
+          {c.fix && c.status !== "pass" && (
+            <Button size="sm" disabled={busy !== null} onClick={() => (c.fix!.needsConfirmation ? setAsking(c.fix) : void apply([c.fix!.id]))}>{c.fix.label}</Button>
+          )}
+        </Row>
+      ))}
+      <Dialog.Root open={!!asking} onOpenChange={open => !open && setAsking(null)}>
+        <Dialog size="base" className="max-h-[calc(100dvh-2rem)] overflow-y-auto grid gap-6 p-8">
+          <div className="grid gap-1.5">
+            <Dialog.Title className="text-lg font-semibold">{question?.title ?? asking?.label}</Dialog.Title>
+            <Dialog.Description className="text-sm text-kumo-subtle">{question?.description}</Dialog.Description>
+          </div>
+          <div className="flex justify-end gap-2">
+            <Button onClick={() => setAsking(null)}>Cancel</Button>
+            <Button variant={asking?.id === "unlock" ? "primary" : "destructive"} onClick={() => { const id = asking!.id; setAsking(null); void apply([id]); }}>{question?.confirm ?? asking?.label}</Button>
+          </div>
+        </Dialog>
+      </Dialog.Root>
+    </Section>
+  );
+}
+
 function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const settingsHeading = useRef<HTMLHeadingElement>(null);
@@ -1525,6 +1698,16 @@ function App() {
   const [setupOpen, setSetupOpen] = useState(false);
   const [unpairOpen, setUnpairOpen] = useState(false);
   const [exported, setExported] = useState<string | null>(null);
+  const [pairLink, setPairLink] = useState<PairLink | null>(null);
+  // A remote-host:// link arrived (src/main.rs receive_link): check it in Rust and ask "Pair with <host>?".
+  useEffect(() => {
+    if (!status?.pendingLink) return;
+    invoke<PairLink | null>("take_pair_link").then(next => {
+      if (!next) return;
+      setPairLink(next);
+      setDashboardOpen(true);
+    }, e => fail("Couldn't use that link", e));
+  }, [status?.pendingLink]);
 
   useEffect(() => {
     invoke<Status>("status").then(setStatus, (e) => fail("Couldn't read this computer's status", e));
@@ -1947,6 +2130,8 @@ function App() {
           </Row>
         </Section>
         <Section title="Virtual display driver"><DriverRow disabled={settingsBusy} /></Section>
+        <LevelSection status={status} onStatus={setStatus} />
+        <ChecksSection onStatus={setStatus} />
         <Section title="Troubleshooting">
           <ActionRow label="Setup walkthrough">
             <Button onClick={() => setSetupOpen(true)}>Open setup</Button>
@@ -1977,7 +2162,8 @@ function App() {
         </footer>
       )}
       {updates.dialogs}
-      <PairDialog open={dashboardOpen} status={status} onOpenChange={setDashboardOpen} onStatus={setStatus} />
+      <PairDialog open={dashboardOpen} status={status} link={pairLink} onStatus={setStatus}
+        onOpenChange={open => { setDashboardOpen(open); if (!open) setPairLink(null); }} />
       <EditDeviceDialog open={editOpen} device={status?.device ?? null} systemName={status?.systemName ?? ""} onOpenChange={setEditOpen} onSaved={setStatus} />
       <ResetPrivacyDialog open={resetPrivacyOpen} onOpenChange={setResetPrivacyOpen} onConfirm={() => {
         editLocal({ shareHealth: privacyDefaults.shareHealth });

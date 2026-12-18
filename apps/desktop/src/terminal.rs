@@ -132,9 +132,10 @@ struct OptIn {
 /// The app's own folder is pinned at launch: from then on the file can only narrow what it allowed then or
 /// what the window saved since, so an edit behind the window's back (by a viewer typing on this desktop,
 /// say) never turns it on.
+/// The machine-wide level (level.rs) caps it too: only Administrative allows the terminal.
 pub fn opted_in(dir: Option<&Path>) -> bool {
     let Some(dir) = dir else { return false };
-    read(dir) && ceiling().get(dir).copied().unwrap_or(true)
+    read(dir) && ceiling().get(dir).copied().unwrap_or(true) && crate::level::current().allows_terminal()
 }
 
 fn ceiling() -> MutexGuard<'static, std::collections::HashMap<PathBuf, bool>> {

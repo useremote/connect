@@ -74,12 +74,18 @@ fn result(code: u32, install: bool) -> Value {
 
 #[cfg(windows)]
 fn arguments(install: bool, src: &std::path::Path) -> String {
+    script_arguments(include_str!("../installer-vdd.ps1"), if install { "install" } else { "uninstall" }, src.as_os_str())
+}
+
+/// An embedded script (installer-vdd.ps1, installer-level.ps1) with `$verb` and `$src` in front, as PowerShell
+/// arguments. `src` reaches PowerShell only as base64 of its UTF-16, so no character in it can end the string or add code.
+#[cfg(windows)]
+fn script_arguments(source: &str, verb: &'static str, src: &std::ffi::OsStr) -> String {
     use base64::{engine::general_purpose::STANDARD, Engine};
     use std::os::windows::ffi::OsStrExt;
-    let verb = if install { "install" } else { "uninstall" };
-    let path = STANDARD.encode(src.as_os_str().encode_wide().flat_map(u16::to_le_bytes).collect::<Vec<_>>());
+    let path = STANDARD.encode(src.encode_wide().flat_map(u16::to_le_bytes).collect::<Vec<_>>());
     let mut script = format!("$verb='{verb}';$src=[Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('{path}'))\n");
-    for line in include_str!("../installer-vdd.ps1").lines().map(str::trim) {
+    for line in source.lines().map(str::trim) {
         if !line.is_empty() && !line.starts_with('#') && !line.starts_with("//") {
             script.push_str(line);
             script.push('\n');
@@ -87,6 +93,21 @@ fn arguments(install: bool, src: &std::path::Path) -> String {
     }
     let encoded = STANDARD.encode(script.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>());
     format!("-NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand {encoded}")
+}
+
+/// Writes the machine-wide capability level (level.rs) with installer-level.ps1, run the same way: one UAC prompt for
+/// Windows PowerShell from System32, never a program from this user's folders. Its exit code: 0 done, 3 unsafe folder, 1223
+/// declined. Never compiled into tests, so they never prompt.
+#[cfg(all(windows, not(test)))]
+pub fn set_level(level: crate::level::Level) -> Result<u32, String> {
+    let Ok(_guard) = BUSY.try_lock() else { return Ok(170); };
+    elevate(r"\WindowsPowerShell\v1.0\powershell.exe", &level_arguments(level.name()))
+        .or_else(|e| e.raw_os_error().map(|code| code as u32).ok_or_else(|| e.to_string()))
+}
+
+#[cfg(windows)]
+fn level_arguments(level: &str) -> String {
+    script_arguments(include_str!("../installer-level.ps1"), "level", std::ffi::OsStr::new(level))
 }
 
 #[cfg(windows)]
@@ -130,6 +151,8 @@ fn elevate(program: &str, arguments: &str) -> std::io::Result<u32> {
 fn embedded_setup_encodes_paths_and_reports_uac() {
     let args = arguments(true, std::path::Path::new(r"C:\Users\Name's folder\vdd"));
     assert!(!args.contains("Name"));
+    let level = level_arguments("administrative");
+    assert!(level.len() < 32500 && !level.contains("administrative"));
     assert!(args.len() < 32500);
     assert_eq!(result(1223, true)["status"], "declined");
     assert_eq!(result(3010, false)["status"], "uninstalled");

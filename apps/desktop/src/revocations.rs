@@ -205,7 +205,8 @@ mod tests {
 
     #[tokio::test]
     async fn unpair_persists_and_retries_the_original_dashboard_after_restart() {
-        timeout(Duration::from_secs(12), async {
+        // Revocations are held while the lock is on, which it is at launch.
+        crate::settings::unlocked_for_test(timeout(Duration::from_secs(12), async {
             let dir = tempfile::tempdir().unwrap();
             let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let origin = format!("http://{}", server.local_addr().unwrap());
@@ -245,7 +246,7 @@ mod tests {
             assert!(credstore::load_revocation(&id).is_none());
             assert_eq!(queue.active(&other_origin).unwrap().device_id, replacement.device_id);
             assert!(queue.clear_active(&other_origin, &replacement.device_id));
-        }).await.unwrap();
+        })).await.unwrap();
     }
 }
 

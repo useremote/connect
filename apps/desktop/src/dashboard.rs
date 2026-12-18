@@ -28,10 +28,19 @@ pub fn runtime(value: Option<&str>) -> Option<String> {
 }
 
 /// A pairing code the owner entered: the dashboard's origin when the code carries one, and the code as XXXXX-XXXXX.
-#[derive(Debug, PartialEq, Eq)]
+/// `pin` is the dashboard's certificate pin when the code came in a link that carries one (deeplink.rs).
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PairingCode {
     pub origin: Option<String>,
     pub code: String,
+    pub pin: Option<String>,
+}
+
+impl PairingCode {
+    /// The code of a pairing link: its origin, code and pin, if it has one.
+    pub fn from_link(link: crate::deeplink::Link) -> Self {
+        Self { origin: Some(link.origin), code: link.code, pin: link.pin }
+    }
 }
 
 /// Reads `host[:port]/XXXXX-XXXXX` from Add device, or a bare `XXXXX-XXXXX` for the dashboard already chosen.
@@ -43,7 +52,7 @@ pub fn parse_code(input: &str) -> Result<PairingCode, String> {
         None => (None, text),
     };
     let code = bridge::format_code(code).ok_or(INVALID)?;
-    let Some(address) = address else { return Ok(PairingCode { origin: None, code }) };
+    let Some(address) = address else { return Ok(PairingCode { origin: None, code, pin: None }) };
     let address = if address.contains("://") {
         address.to_owned()
     } else {
@@ -56,7 +65,7 @@ pub fn parse_code(input: &str) -> Result<PairingCode, String> {
         || url.fragment().is_some() || url.path() != "/" {
         return Err(INVALID.into());
     }
-    Ok(PairingCode { origin: Some(normalize(&address)?), code })
+    Ok(PairingCode { origin: Some(normalize(&address)?), code, pin: None })
 }
 
 /// How long the window has to confirm "Pair with <host>?" after a code is checked.
@@ -154,7 +163,7 @@ mod tests {
 
     #[test]
     fn reads_pairing_codes_with_and_without_an_address() {
-        let code = |origin: Option<&str>| PairingCode { origin: origin.map(str::to_owned), code: "K7QM2-XPA4R".into() };
+        let code = |origin: Option<&str>| PairingCode { origin: origin.map(str::to_owned), code: "K7QM2-XPA4R".into(), pin: None };
         assert_eq!(parse_code("remote.example.com/K7QM2-XPA4R").unwrap(), code(Some("https://remote.example.com")));
         assert_eq!(parse_code(" Remote.Example.com:8443/k7qm2xpa4r ").unwrap(), code(Some("https://remote.example.com:8443")));
         assert_eq!(parse_code("localhost:5173/K7QM2-XPA4R").unwrap(), code(Some("http://127.0.0.1:5173")));

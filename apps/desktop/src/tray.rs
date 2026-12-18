@@ -380,8 +380,56 @@ fn toast(id: &str, title: &str, body: &str) -> windows::core::Result<()> {
 /// and focus its window (show_main) and exits, so the window hidden in the notification area is never doubled by a
 /// copy that would take over the connection.
 /// Returns false when another copy runs. Debug test runs (REMOTE_TEST_DIR) use their own name.
+/// A `remote-host://` link from a second launch reaches the running copy through a small shared memory section next
+/// to the event: a length and the link's UTF-8 bytes. `Local\` names are this session's, and a link only ever leads to
+/// a confirmation in the window (main.rs receive_link), so whoever wrote it can't pair anything by it.
 #[cfg(windows)]
-pub fn claim_instance(minimized: bool) -> bool {
+struct LinkSlot(usize);
+
+#[cfg(windows)]
+impl LinkSlot {
+    const SIZE: usize = 2048;
+
+    fn open(name: &str) -> Option<Self> {
+        use windows_sys::Win32::{Foundation::INVALID_HANDLE_VALUE, System::Memory::{CreateFileMappingW, FILE_MAP_ALL_ACCESS, MapViewOfFile, PAGE_READWRITE}};
+        let wide: Vec<u16> = format!("{name}.link").encode_utf16().chain([0]).collect();
+        // SAFETY: a pagefile-backed section of SIZE bytes with default security; the view stays mapped for the process.
+        unsafe {
+            let section = CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, 0, Self::SIZE as u32, wide.as_ptr());
+            if section.is_null() {
+                return None;
+            }
+            let view = MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, Self::SIZE);
+            (!view.Value.is_null()).then(|| Self(view.Value as usize))
+        }
+    }
+
+    fn write(&self, link: &str) {
+        let bytes = link.as_bytes();
+        if bytes.len() > Self::SIZE - 4 {
+            return;
+        }
+        // SAFETY: the view is SIZE bytes; the length goes last so a reader never sees a partial link as whole.
+        unsafe {
+            let base = self.0 as *mut u8;
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), base.add(4), bytes.len());
+            std::ptr::write_volatile(base as *mut u32, bytes.len() as u32);
+        }
+    }
+
+    fn take(&self) -> Option<String> {
+        // SAFETY: as in write. The length is checked against the view before reading.
+        unsafe {
+            let base = self.0 as *mut u8;
+            let len = std::ptr::read_volatile(base as *const u32) as usize;
+            std::ptr::write_volatile(base as *mut u32, 0);
+            (len > 0 && len <= Self::SIZE - 4).then(|| String::from_utf8_lossy(std::slice::from_raw_parts(base.add(4), len)).into_owned())
+        }
+    }
+}
+
+#[cfg(windows)]
+pub fn claim_instance(minimized: bool, link: Option<&str>) -> bool {
     use windows_sys::Win32::{
         Foundation::{ERROR_ALREADY_EXISTS, GetLastError},
         System::Threading::{CreateEventW, INFINITE, SetEvent, WaitForSingleObject},
@@ -402,17 +450,24 @@ pub fn claim_instance(minimized: bool) -> bool {
         return true; // Can't tell: run rather than refuse to start.
     }
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-        if !minimized {
+        if let (Some(link), Some(slot)) = (link, LinkSlot::open(&name)) {
+            slot.write(link);
+        }
+        if !minimized || link.is_some() {
             // SAFETY: a valid event handle from CreateEventW.
             unsafe { SetEvent(event) };
         }
         return false;
     }
+    let slot = LinkSlot::open(&name);
     let handle = event as usize;
     std::thread::spawn(move || loop {
         // SAFETY: the handle is never closed while the process runs.
         if unsafe { WaitForSingleObject(handle as _, INFINITE) } != 0 {
             return;
+        }
+        if let Some(link) = slot.as_ref().and_then(LinkSlot::take) {
+            crate::receive_link(link);
         }
         if let Some(app) = crate::APP.get() {
             let app = app.clone();
@@ -423,7 +478,7 @@ pub fn claim_instance(minimized: bool) -> bool {
 }
 
 #[cfg(not(windows))]
-pub fn claim_instance(_: bool) -> bool {
+pub fn claim_instance(_: bool, _: Option<&str>) -> bool {
     true
 }
 

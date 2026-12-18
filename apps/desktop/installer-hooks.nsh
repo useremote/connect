@@ -15,12 +15,23 @@
 ; embedded script and prompts separately when the user chooses Install or Remove.
 
 !include "${TAURIDIR}\installer-vdd.nsh"
+!include "${TAURIDIR}\installer-level.nsh"
 !define REMOTE_VDD_DIR "Remote Virtual Display Driver"
 
-; Runs installer-vdd.ps1 elevated with $verb = VERB and $src = SRC. SRC reaches PowerShell only as base64 of its
-; UTF-16, so no character in a folder name can end the string or add code. Leaves its exit code in $R0, or "cancelled"
-; when it never started (UAC declined). Uses $R1-$R9 and puts them back.
+; Runs installer-vdd.ps1 elevated with $verb = VERB and $src = SRC.
 !macro RemoteVddRun VERB SRC
+  !insertmacro RemoteElevatedRun RemoteVddScript "${VERB}" "${SRC}"
+!macroend
+
+; Saves the capability level (src/level.rs) with installer-level.ps1, run the same way.
+!macro RemoteLevelRun LEVEL
+  !insertmacro RemoteElevatedRun RemoteLevelScript level "${LEVEL}"
+!macroend
+
+; Runs the script that macro SCRIPT builds elevated with $verb = VERB and $src = SRC. SRC reaches PowerShell only as
+; base64 of its UTF-16, so no character in a folder name can end the string or add code. Leaves its exit code in $R0,
+; or "cancelled" when it never started (UAC declined). Uses $R1-$R9 and puts them back.
+!macro RemoteElevatedRun SCRIPT VERB SRC
   Push $R1
   Push $R2
   Push $R3
@@ -54,7 +65,7 @@
   ${EndIf}
   StrCpy $R0 "$\n"
   System::Call 'kernel32::lstrcatW(p R1, t R0)'
-  !insertmacro RemoteVddScript
+  !insertmacro ${SCRIPT}
   System::Call 'kernel32::lstrlenW(p R1) i.R2'
   IntOp $R2 $R2 * 2
   ; Base64 of it: CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF.
@@ -111,6 +122,24 @@
   Push $R0
   Push $R1
   Push $R2
+  ; remote-host:// pairing links open Remote Host (src/deeplink.rs), for this user like the install itself.
+  WriteRegStr HKCU "Software\Classes\remote-host" "" "URL:Remote Host pairing link"
+  WriteRegStr HKCU "Software\Classes\remote-host" "URL Protocol" ""
+  WriteRegStr HKCU "Software\Classes\remote-host\DefaultIcon" "" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\",0"
+  WriteRegStr HKCU "Software\Classes\remote-host\shell\open\command" "" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\" $\"%1$\""
+  ; What people may do on this computer, when the level page chose something other than Control (the default without
+  ; a policy). Its own UAC prompt; declining leaves Control.
+  ${If} $RemoteLevel != ""
+    DetailPrint "Saving what people may do on this computer (Windows asks for permission)..."
+    !insertmacro RemoteLevelRun "$RemoteLevel"
+    ${If} $R0 == 0
+      DetailPrint "Saved: $RemoteLevel."
+    ${ElseIf} $R0 == "cancelled"
+      DetailPrint "Not saved, so people get Control. An administrator can change it in Remote Host settings."
+    ${Else}
+      DetailPrint "Could not save the level (code $R0). People get Control."
+    ${EndIf}
+  ${EndIf}
   ClearErrors
   ${GetOptions} $InstallerArgs "/NOVDD" $R0
   ${If} ${Errors}
@@ -165,6 +194,7 @@
       DetailPrint "Virtual Display Driver removal: $R0"
       Pop $R0
     ${EndIf}
+    DeleteRegKey HKCU "Software\Classes\remote-host"
     ; Forget the remembered install folder, so a later install does not default to a folder that is gone.
     DeleteRegKey HKCU "${MANUPRODUCTKEY}"
     DeleteRegKey /ifempty HKCU "${MANUKEY}"

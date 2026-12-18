@@ -4,9 +4,12 @@
 //!
 mod bridge;
 mod channel;
+mod checks;
 mod credstore;
 mod dashboard;
 mod datadir;
+mod deeplink;
+mod level;
 mod lock_events;
 mod platform;
 mod policy;
@@ -108,9 +111,23 @@ struct Device {
 
 /// The dashboard this computer pairs with. Saved as `connection.json` beside `device.json`.
 /// The device credential is not here: Windows Credential Manager keeps it (credstore.rs).
+/// `pin` is the dashboard's certificate pin when it uses its own certificate (tls.rs): only that key is accepted for
+/// `origin`, with no fallback to Windows' verifier. It is public, so a file is enough.
 #[derive(Clone, Serialize, Deserialize)]
 struct Connection {
     origin: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pin: Option<String>,
+}
+
+/// A pairing link that arrived (at launch or from a second launch, tray.rs) and waits for the window to show it.
+static PENDING_LINK: Mutex<Option<String>> = Mutex::new(None);
+
+/// Keeps a `remote-host://` link for the window, which asks before anything happens. A newer link replaces it.
+pub fn receive_link(link: String) {
+    if deeplink::is_link(&link) {
+        *PENDING_LINK.lock().unwrap_or_else(|e| e.into_inner()) = Some(link);
+    }
 }
 
 struct Host {
@@ -164,6 +181,11 @@ struct Status {
     wake: wake::LocalStatus,
     /// What this build was made as: stable, dev or development (channel.rs).
     build_channel: &'static str,
+    /// What people may do here at most (level.rs), and what an administrator saved, which may wait for a restart.
+    level: level::Level,
+    level_saved: level::Level,
+    /// A pairing link waits for take_pair_link.
+    pending_link: bool,
 }
 
 /// The dashboard address when the app cannot change it: REMOTE_ORIGIN for one run (dashboard.rs). It replaces the
@@ -205,7 +227,7 @@ impl Host {
         if let Some(dir) = file.as_ref().and_then(|f| f.parent()) {
             let _ = fs::remove_file(dir.join("host.key"));
         }
-        let connection = fixed_origin().map(|origin| Connection { origin }).or_else(|| {
+        let connection = fixed_origin().map(|origin| Connection { origin, pin: None }).or_else(|| {
             let path = file.as_ref()?.with_file_name("connection.json");
             let raw = fs::read_to_string(&path).ok()?;
             let mut saved = serde_json::from_str::<Connection>(&raw).ok()?;
@@ -216,6 +238,11 @@ impl Host {
             }
             Some(saved)
         });
+        // A pin that isn't well formed, or for an origin that may not be pinned, is never used. The connection then
+        // needs a certificate Windows trusts, and fails closed until paired again.
+        if let Some(Connection { origin, pin: Some(pin) }) = &connection {
+            let _ = tls::set_pin(origin, Some(pin));
+        }
         // Read the lock before any streaming bridge exists, even on a fresh start.
         let dir = file.as_ref().and_then(|f| f.parent()).map(Path::to_path_buf);
         let locked = settings::load_lock(settings::lock_path(dir.as_deref()).as_deref());
@@ -254,9 +281,10 @@ impl Host {
         check_local_edit(self.current().map(|bridge| bridge.state()))
     }
 
+    /// This computer's allow list, narrowed to the machine-wide level (level.rs).
     fn policy(&self) -> Policy {
         let s = self.settings.lock().unwrap();
-        Policy { allow: s.allow, share_health: s.share_health }
+        Policy { allow: level::current().clamp(s.allow), share_health: s.share_health }
     }
 
     /// A bridge that keeps this computer's lock, disconnect and settings. Start automatically applies to it.
@@ -355,6 +383,9 @@ impl Host {
             terminal: terminal::local_settings(self.dir()),
             wake: wake::local_status(),
             build_channel: channel::build_id(),
+            level: level::current(),
+            level_saved: level::saved(),
+            pending_link: PENDING_LINK.lock().unwrap_or_else(|e| e.into_inner()).is_some(),
         }
     }
 
@@ -647,9 +678,14 @@ fn diagnostics(s: &Status) -> serde_json::Value {
             "shareHealth": set.share_health, "allow": set.allow, "updateChannel": set.update_channel },
         "buildChannel": s.build_channel, "dataSchema": datadir::DATA_SCHEMA,
         "streamAccess": s.link.access, "streamPermissions": s.link.permissions,
+        "level": s.level, "levelSaved": s.level_saved,
+        "checks": checks::summary(&LAST_CHECKS.lock().unwrap_or_else(|e| e.into_inner())),
         "events": s.link.events,
     })
 }
+
+/// The last Run tests, for the export, which keeps only ids and statuses.
+static LAST_CHECKS: Mutex<Vec<checks::Check>> = Mutex::new(Vec::new());
 
 #[tauri::command]
 fn export_diagnostics(host: State<Host>) -> Result<String, String> {
@@ -762,11 +798,11 @@ fn may_switch(host: &Host, origin: &str) -> Result<bool, String> {
     Ok(true)
 }
 
-/// Makes `next` the dashboard link and saves its address.
-fn switch_to(host: &Host, next: Arc<Bridge>) -> Result<(), String> {
+/// Makes `next` the dashboard link and saves its address, with its certificate pin if it has one.
+fn switch_to(host: &Host, next: Arc<Bridge>, pin: Option<String>) -> Result<(), String> {
     let origin = next.origin().to_owned();
     *host.bridge.lock().unwrap() = Some(next);
-    host.save_connection(Connection { origin })
+    host.save_connection(Connection { origin, pin })
 }
 
 /// The dashboard to pair with, once the owner has picked one found on the local network and confirmed its address.
@@ -774,7 +810,7 @@ fn switch_to(host: &Host, next: Arc<Bridge>) -> Result<(), String> {
 fn set_dashboard(host: State<Host>, address: String) -> Result<Status, String> {
     let origin = dashboard::normalize(&address)?;
     if may_switch(&host, &origin)? {
-        switch_to(&host, Arc::new(host.new_bridge(&origin)?))?;
+        switch_to(&host, Arc::new(host.new_bridge(&origin)?), None)?;
     }
     Ok(host.status())
 }
@@ -792,13 +828,110 @@ async fn pair_with_code(host: State<'_, Host>, confirmation: String) -> Result<S
     match code.origin {
         Some(origin) if may_switch(&host, &origin)? => {
             let next = Arc::new(host.new_bridge(&origin)?);
-            next.pair_with_code(&device.name, &device.kind, &code.code).await?;
-            switch_to(&host, next)?;
+            let pin = next.pair_with_code(&device.name, &device.kind, &code.code, code.pin.as_deref()).await?;
+            switch_to(&host, next, pin)?;
         }
         _ => {
             let bridge = host.current().ok_or("This code has no dashboard address. Copy the whole code from Add device.")?;
-            bridge.pair_with_code(&device.name, &device.kind, &code.code).await?;
+            let pin = bridge.pair_with_code(&device.name, &device.kind, &code.code, code.pin.as_deref()).await?;
+            // The same dashboard: keep its address, and its pin when pairing set or changed one.
+            if pin.is_some() {
+                host.save_connection(Connection { origin: bridge.origin().to_owned(), pin })?;
+            }
         }
+    }
+    Ok(host.status())
+}
+
+/// The pairing link waiting for the window, checked and held for confirmation like a typed code: its dashboard and the
+/// one-use id pair_with_code needs. None when no link waits. A link is used up whether or not it was valid.
+#[tauri::command]
+fn take_pair_link() -> Result<Option<serde_json::Value>, String> {
+    let Some(raw) = PENDING_LINK.lock().unwrap_or_else(|e| e.into_inner()).take() else { return Ok(None) };
+    let link = deeplink::parse(&raw)?;
+    if link.action != deeplink::Action::Pair {
+        return Err("This link is for remote support, which this version of Remote Host doesn't offer yet.".into());
+    }
+    let pinned = link.pin.is_some();
+    let origin = link.origin.clone();
+    let confirmation = dashboard::hold_for_confirmation(dashboard::PairingCode::from_link(link))?;
+    Ok(Some(serde_json::json!({ "origin": origin, "confirmation": confirmation, "pinned": pinned })))
+}
+
+/// Changes what people may do on this computer at most, after Windows asks an administrator (level.rs). Lowering
+/// applies at once; raising at the next launch.
+#[tauri::command]
+async fn set_level(host: State<'_, Host>, level: String) -> Result<Status, String> {
+    let level = level::Level::parse(&level).ok_or("Choose View only, Control or Administrative.")?;
+    #[cfg(all(windows, not(test)))]
+    {
+        let code = tauri::async_runtime::spawn_blocking(move || vdd::set_level(level)).await.map_err(|e| e.to_string())??;
+        match code {
+            0 => {}
+            1223 => return Err("Windows didn't get an administrator's permission, so nothing changed.".into()),
+            170 => return Err("Another change is running. Try again in a moment.".into()),
+            code => return Err(format!("Couldn't save the level (code {code}).")),
+        }
+    }
+    #[cfg(not(all(windows, not(test))))]
+    let _ = level;
+    level::refresh();
+    if let Some(bridge) = host.current() {
+        bridge.set_policy(host.policy());
+        bridge.refresh();
+    }
+    Ok(host.status())
+}
+
+/// Run tests: the dashboard checks (network, off the main thread) and this computer's own.
+#[tauri::command]
+async fn run_checks(host: State<'_, Host>) -> Result<Vec<checks::Check>, String> {
+    let status = host.status();
+    let origin = status.dashboard.clone();
+    let pin = origin.as_deref().and_then(tls::pin_for);
+    let (mut found, reach) = tauri::async_runtime::spawn_blocking(move || checks::dashboard(origin.as_deref(), pin.as_deref()))
+        .await.map_err(|e| e.to_string())?;
+    let offers = host.verified.lock().unwrap();
+    let update = (offers.started > 0).then(|| !offers.installers.is_empty());
+    drop(offers);
+    let facts = checks::Facts {
+        has_dashboard: status.dashboard.is_some(), paired: status.link.paired, connected: status.link.connected, held: status.held,
+        locked: status.locked, running: status.link.running, problem: status.link.problem.clone(),
+        engine_present: bridge::engine_path().is_ok_and(|p| p.is_file()), encoders: bridge::encoders_found(),
+        driver: vdd::vdd_status(), level: status.level, level_saved: status.level_saved, update,
+    };
+    found.extend(checks::local(&facts, reach));
+    *LAST_CHECKS.lock().unwrap_or_else(|e| e.into_inner()) = found.clone();
+    Ok(found)
+}
+
+/// One repair from Run tests. Those that end something (unlock, forgetting the pairing) are confirmed in the window
+/// first, as their own buttons elsewhere are.
+#[tauri::command]
+async fn apply_fix(host: State<'_, Host>, id: String) -> Result<Status, String> {
+    match id.as_str() {
+        "reconnect" => {
+            host.reconnect()?;
+            if let Some(bridge) = host.current() { bridge.hold(false); }
+        }
+        "restart-engine" => {
+            let bridge = host.current().ok_or("This computer isn't paired.")?;
+            bridge.enable(false)?;
+            bridge.enable(true)?;
+        }
+        "clear-pairing" => {
+            let mut slot = host.bridge.lock().unwrap();
+            let bridge = slot.as_ref().ok_or("This computer isn't paired.")?;
+            let origin = bridge.origin().to_owned();
+            bridge.unpair()?;
+            // Forgetting the pairing forgets the certificate pin too, so the next pairing checks the dashboard afresh.
+            tls::set_pin(&origin, None)?;
+            *slot = Some(Arc::new(host.new_bridge(&origin)?));
+            drop(slot);
+            host.save_connection(Connection { origin, pin: None })?;
+        }
+        "unlock" => host.unlock()?,
+        _ => return Err("Unknown repair.".into()),
     }
     Ok(host.status())
 }
@@ -1355,9 +1488,16 @@ fn main() {
         std::process::exit(2);
     }
     let minimized = std::env::args().any(|a| a == MINIMIZED_ARG);
-    if !tray::claim_instance(minimized) {
+    // A remote-host:// link from Windows: the running copy gets it if there is one, this one keeps it otherwise.
+    let link = deeplink::from_args(std::env::args().skip(1));
+    if !tray::claim_instance(minimized, link.as_deref()) {
         return;
     }
+    if let Some(link) = link {
+        receive_link(link);
+    }
+    // Before anything reads the terminal, power or file switches, which it caps.
+    level::init();
     platform::mark_started();
     let test_run = cfg!(debug_assertions) && std::env::var_os("REMOTE_TEST_DIR").is_some();
     if !test_run {
@@ -1445,6 +1585,7 @@ fn main() {
             }
         })
         .invoke_handler(tauri::generate_handler![status, start, stop, pair, edit_device, set_dashboard, check_pairing_code, pair_with_code, discover_dashboards, open_pair_page,
+            take_pair_link, set_level, run_checks, apply_fix,
             unpair, set_startup, export_diagnostics, check_update, install_update, open_release, finish_setup,
             disconnect, reconnect, lock, unlock, save_settings, set_power_permission, set_terminal_permission, end_terminal, open_settings, take_settings_request, set_settings_tab_active,
             vdd::vdd_status, vdd::vdd_install, vdd::vdd_uninstall, vdd::vdd_restart, virtual_display_status, edit_displays, set_virtual_display, set_virtual_display_dashboard,
@@ -1503,6 +1644,7 @@ mod tests {
             terminal: terminal::local_settings(None),
             wake: wake::local_status(),
             build_channel: "development",
+            level: level::Level::Control, level_saved: level::Level::Administrative, pending_link: false,
         };
         let report = diagnostics(&status);
         assert!(!report.to_string().contains("private"));

@@ -1003,6 +1003,10 @@ pub(crate) mod tests {
     /// installer-vdd.nsh as generated from installer-vdd.ps1: comment and blank lines dropped, then whole lines in
     /// NSIS strings short enough for NSIS's 1024-character limit, appended to the buffer in $R1.
     fn installer_nsh(ps1: &str) -> String {
+        installer_nsh_for(ps1, "installer-vdd.ps1", "RemoteVddScript")
+    }
+
+    fn installer_nsh_for(ps1: &str, source: &str, macro_name: &str) -> String {
         fn push(out: &mut String, chunk: &str) {
             let escaped: String = chunk.chars().map(|c| match c {
                 '$' => "$$".into(),
@@ -1013,7 +1017,7 @@ pub(crate) mod tests {
             }).collect();
             out.push_str(&format!("  StrCpy $R0 \"{escaped}\"\n  System::Call 'kernel32::lstrcatW(p R1, t R0)'\n"));
         }
-        let mut out = String::from("; Generated from installer-vdd.ps1. Do not edit: see that file.\n!macro RemoteVddScript\n");
+        let mut out = format!("; Generated from {source}. Do not edit: see that file.\n!macro {macro_name}\n");
         let mut chunk = String::new();
         for line in ps1.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with("//")) {
             assert!(line.len() < 800, "line too long for NSIS: {line}");
@@ -1043,6 +1047,21 @@ pub(crate) mod tests {
         let script: usize = ps1.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with("//"))
             .map(|l| l.len() + 1).sum::<usize>() + 300;
         assert!(script * 2 * 4 / 3 + 200 < 32767, "the script is too long for one command line");
+    }
+
+    #[test]
+    fn installer_script_for_the_level_is_generated_too() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let ps1 = fs::read_to_string(root.join("installer-level.ps1")).unwrap().replace("\r\n", "\n");
+        let nsh = installer_nsh_for(&ps1, "installer-level.ps1", "RemoteLevelScript");
+        if std::env::var_os("REMOTE_WRITE_INSTALLER_SCRIPT").is_some() {
+            fs::write(root.join("installer-level.nsh"), &nsh).unwrap();
+        }
+        assert_eq!(fs::read_to_string(root.join("installer-level.nsh")).unwrap().replace("\r\n", "\n"), nsh,
+            "installer-level.nsh is stale: run with REMOTE_WRITE_INSTALLER_SCRIPT=1");
+        // Only the three levels, and nothing that loads modules or follows a link.
+        assert!(ps1.contains("$l -notin 'view','control','administrative'") && ps1.contains("$PSModuleAutoloadingPreference = 'None'"));
+        assert!(ps1.contains("O:BAG:SYD:PAI(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;BU)"), "users may only read the policy");
     }
 
     #[test]
