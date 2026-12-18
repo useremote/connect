@@ -6,7 +6,6 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { CSPProvider } from "@cloudflare/kumo/primitives/csp-provider";
 import { Badge } from "@cloudflare/kumo/components/badge";
 import { Banner } from "@cloudflare/kumo/components/banner";
-import { Breadcrumbs } from "@cloudflare/kumo/components/breadcrumbs";
 import { Button } from "@cloudflare/kumo/components/button";
 import { Dialog } from "@cloudflare/kumo/components/dialog";
 import { Input } from "@cloudflare/kumo/components/input";
@@ -37,6 +36,7 @@ import {
   GameControllerIcon,
   WarningCircleIcon,
   HardDrivesIcon,
+  ArrowLeftIcon,
   LaptopIcon,
   LinkIcon,
   MonitorIcon,
@@ -1722,16 +1722,13 @@ function App() {
     <div className="flex h-full flex-col">
       <TitleBar paired={!!status?.paired} keepInTray={status?.settings.keepInTray ?? true} buildChannel={status?.buildChannel} />
       {settingsOpen && (
-        <div className="settings-width grid shrink-0 overflow-hidden border-b border-kumo-line px-8 pt-4 pb-3">
+        <div className="settings-width grid shrink-0 overflow-hidden px-8 pt-4">
           <header className="grid gap-2">
-            <Breadcrumbs size="sm" className="-ml-1 h-8">
-              <Button type="button" variant="ghost" className="px-1 text-kumo-subtle" onClick={() => void navigate(false)}>
-                Remote Host
-              </Button>
-              <Breadcrumbs.Separator />
-              <Breadcrumbs.Current>Settings</Breadcrumbs.Current>
-            </Breadcrumbs>
-            <h1 id="settings-heading" ref={settingsHeading} tabIndex={-1} className="w-fit rounded-sm text-xl font-semibold outline-none">Settings</h1>
+            <div className="flex items-center gap-1.5">
+              <Button type="button" variant="ghost" shape="square" aria-label="Back to Remote Host" title="Back"
+                className="-ml-2 text-kumo-subtle" icon={<ArrowLeftIcon />} onClick={() => void navigate(false)} />
+              <h1 id="settings-heading" ref={settingsHeading} tabIndex={-1} className="w-fit rounded-sm text-xl font-semibold outline-none">Settings</h1>
+            </div>
             {running && !showSetup && <p role="status" className="text-sm text-kumo-default">Click Stop on Home to change settings.</p>}
           </header>
         </div>

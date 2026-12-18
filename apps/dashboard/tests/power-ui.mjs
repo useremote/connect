@@ -172,8 +172,7 @@ async function desktop(running, width, height = 800) {
   await page.goto(origin + "/mock-desktop-power");
   const gear = page.getByRole("button", { name: "Settings", exact: true });
   const heading = page.getByRole("heading", { name: "Settings", exact: true });
-  const breadcrumb = page.getByRole("navigation", { name: "breadcrumb" });
-  const back = breadcrumb.getByRole("button", { name: "Remote Host" });
+  const back = page.getByRole("button", { name: "Back to Remote Host" });
   await gear.waitFor();
   assert.equal(await page.getByRole("tablist").count(), 0);
   await page.waitForFunction(() => window.updateChecks > 0);
@@ -192,7 +191,7 @@ async function desktop(running, width, height = 800) {
   await page.waitForFunction(() => window.transferReads > 0);
   assert.equal(await heading.evaluate(el => el === document.activeElement), true);
   assert.equal(await page.evaluate(() => window.settingsTabActive), true);
-  assert.equal(await breadcrumb.locator('[aria-current="page"]:visible').textContent(), "Settings");
+  assert.equal(await page.getByRole("navigation", { name: "breadcrumb" }).count(), 0);
   assert.equal(await gear.count(), 0);
   if (height === 420) await capture(page, "remote-host-settings-560x420");
 
