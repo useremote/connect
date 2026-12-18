@@ -3,8 +3,8 @@
 // still win over it, field by field (docs/configuration.md).
 //
 // - mode "local": this computer only, http://localhost:<port> on 127.0.0.1.
-// - mode "lan": HTTPS with a self-signed certificate on every IPv4 interface (tls.ts), origin
-//   https://<LAN address>:<port>. Hosts pin the certificate when they pair.
+// - mode "lan": HTTPS with a self-signed certificate (tls.ts), listening on the chosen LAN address and on loopback only,
+//   origin https://<LAN address>:<port>. Hosts pin the certificate when they pair.
 // - mode "proxy": the user's own reverse proxy, Tailscale Serve or Cloudflare Tunnel in front, publicUrl as the origin,
 //   listening on 127.0.0.1 and trusting the proxy's X-Forwarded-For.
 //
@@ -240,6 +240,8 @@ export type Network = {
   /** The address people open. */
   origin: string;
   host: string;
+  /** More addresses to listen on with the same server: loopback beside the lan address in lan mode. */
+  extraHosts: string[];
   port: number;
   /** Serve HTTPS with the data folder's certificate (lan mode). */
   tls: boolean;
@@ -260,9 +262,13 @@ export function resolveNetwork(settings: ServerSettings, env: NodeJS.ProcessEnv 
   const listenPort = port || settings.port;
   let origin: string;
   let host: string;
+  let extraHosts: string[] = [];
   if (settings.mode === "lan") {
-    host = "0.0.0.0";
-    origin = `https://${settings.lanAddress || lan() || "localhost"}:${listenPort}`;
+    // Only the chosen address (and loopback), never every interface: a VPN or a second network stays out.
+    const address = settings.lanAddress || lan();
+    host = address ?? "127.0.0.1";
+    if (address) extraHosts = ["127.0.0.1"];
+    origin = `https://${address || "localhost"}:${listenPort}`;
   } else if (settings.mode === "proxy") {
     host = "127.0.0.1";
     origin = settings.publicUrl;
@@ -276,6 +282,7 @@ export function resolveNetwork(settings: ServerSettings, env: NodeJS.ProcessEnv 
   }
   if (env.REMOTE_HOST) {
     host = env.REMOTE_HOST;
+    extraHosts = [];
     overridden.push("REMOTE_HOST");
   }
   // Without server.json and REMOTE_PORT, the port follows REMOTE_ORIGIN as before.
@@ -290,7 +297,16 @@ export function resolveNetwork(settings: ServerSettings, env: NodeJS.ProcessEnv 
     discovery = env.REMOTE_DISCOVERY === "1";
     overridden.push("REMOTE_DISCOVERY");
   }
-  return { mode: settings.mode, origin: new URL(origin).origin, host, port: finalPort, tls: settings.mode === "lan", trustProxy, discovery, overridden };
+  // Forwarded client addresses are only believable when nothing but a local proxy can reach the server.
+  if (trustProxy && !isLoopbackHost(host))
+    throw new SettingsError(`REMOTE_TRUST_PROXY needs the server to listen on loopback only (127.0.0.1), not ${host}: anyone who can reach it directly could fake their address. Put the proxy on this computer, or turn REMOTE_TRUST_PROXY off.`);
+  return { mode: settings.mode, origin: new URL(origin).origin, host, extraHosts, port: finalPort, tls: settings.mode === "lan", trustProxy, discovery, overridden };
+}
+
+/** Whether a listen address is loopback only. */
+export function isLoopbackHost(host: string): boolean {
+  const h = host.replace(/^\[(.*)\]$/, "$1").toLowerCase();
+  return h === "localhost" || h === "::1" || /^127\.\d+\.\d+\.\d+$/.test(h) || h === "::ffff:127.0.0.1";
 }
 
 export const dataDirOf = (authFile: string) => dirname(authFile);

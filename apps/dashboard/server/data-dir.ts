@@ -9,6 +9,7 @@
 // - Backups hold every secret in auth.json. They are written owner-only where the platform has modes, and deleted
 //   after BACKUP_DAYS or when more than BACKUPS exist (pruneBackups, at every start).
 import { randomBytes } from "node:crypto";
+import { restrictToOwner } from "./private-files.ts";
 import { chmodSync, closeSync, existsSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, utimesSync, writeFileSync, writeSync } from "node:fs";
 import { hostname } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -231,6 +232,10 @@ function alive(pid: number) {
   }
 }
 
+let heldNonce: string | null = null;
+/** The random nonce in the lock this process holds, or null. A stop request must carry it (managed.ts). */
+export const lockNonce = () => heldNonce;
+
 /** The lock file's name in the data folder. */
 export const LOCK_FILE = "dashboard.lock";
 /** How often a held lock is touched. */
@@ -269,7 +274,17 @@ function readLock(path: string): Found | null {
  */
 function createExclusive(path: string, body: string) {
   const tmp = `${path}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
-  writeFileSync(tmp, body, { mode: 0o600, flag: "wx" });
+  // Private before the body is written: it holds the nonce that `remote-server stop` must show (managed.ts).
+  const tfd = openSync(tmp, "wx", 0o600);
+  try {
+    restrictToOwner(tmp);
+    writeSync(tfd, body);
+  } catch (e) {
+    closeSync(tfd);
+    try { unlinkSync(tmp); } catch {}
+    throw e;
+  }
+  closeSync(tfd);
   try {
     try {
       linkSync(tmp, path);
@@ -279,6 +294,7 @@ function createExclusive(path: string, body: string) {
     }
     const fd = openSync(path, "wx", 0o600);
     try {
+      restrictToOwner(path);
       writeSync(fd, body);
     } finally {
       closeSync(fd);
@@ -373,7 +389,12 @@ export function lockDataDir(dir: string, isAlive = alive, onLost = lost): () => 
   mkdirSync(dir, { recursive: true });
   const path = join(dir, LOCK_FILE);
   const nonce = randomBytes(16).toString("hex");
-  const mine = JSON.stringify({ pid: process.pid, host: hostname(), nonce, startedAt: new Date().toISOString() });
+  // processStartedAt and entry let `remote-server stop` check that a process with this pid is still this server
+  // before it ends one by force (apps/server/cli/lifecycle.ts).
+  const mine = JSON.stringify({
+    pid: process.pid, host: hostname(), nonce, startedAt: new Date().toISOString(),
+    processStartedAt: Math.round(Date.now() - process.uptime() * 1000), entry: process.argv[1] ?? "",
+  });
   for (let attempt = 0; ; attempt++) {
     try {
       createExclusive(path, mine);
@@ -390,6 +411,7 @@ export function lockDataDir(dir: string, isAlive = alive, onLost = lost): () => 
       });
     }
   }
+  heldNonce = nonce;
   const ours = () => readLock(path)?.holder?.nonce === nonce;
   const beat = setInterval(() => {
     try {
@@ -406,6 +428,7 @@ export function lockDataDir(dir: string, isAlive = alive, onLost = lost): () => 
   let held = true;
   const stop = () => {
     held = false;
+    if (heldNonce === nonce) heldNonce = null;
     clearInterval(beat);
     process.off("exit", release);
   };

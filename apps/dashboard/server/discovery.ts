@@ -9,6 +9,7 @@
 // - The reply carries only the public origin. Pairing still needs the owner, signed in, to enter or confirm the code
 //   (docs/security.md).
 import { createSocket, type Socket } from "node:dgram";
+import { networkInterfaces } from "node:os";
 
 export const DISCOVERY_PORT = 47652;
 /** The probe: this prefix, padded to at least PROBE_SIZE bytes. */
@@ -27,12 +28,37 @@ export function discoveryReply(probe: Buffer, address: string, origin: string): 
   return reply.length <= probe.length ? reply : null;
 }
 
-/** Answers probes until the returned socket is closed. */
-export function startDiscovery(origin: string, port = DISCOVERY_PORT): Socket {
+const v4 = (a: string) => {
+  const m = /^(?:::ffff:)?(\d+)\.(\d+)\.(\d+)\.(\d+)$/i.exec(a);
+  return m ? ((Number(m[1]) << 24) | (Number(m[2]) << 16) | (Number(m[3]) << 8) | Number(m[4])) >>> 0 : null;
+};
+
+/** Whether `address` is loopback or on the same IPv4 subnet as `base`/`netmask`. Pure, for tests. */
+export function inSubnet(address: string, base: string, netmask: string): boolean {
+  const a = v4(address);
+  if (a === null) return address === "::1";
+  if (a >>> 24 === 127) return true;
+  const b = v4(base);
+  const m = v4(netmask);
+  return b !== null && m !== null && (a & m) >>> 0 === (b & m) >>> 0;
+}
+
+/**
+ * A filter that answers only probes from the subnet of the interface that has `host` (the lan address the server
+ * listens on) and from loopback. Null when `host` is on no interface, which answers loopback only.
+ */
+export function subnetOf(host: string): (address: string) => boolean {
+  for (const list of Object.values(networkInterfaces()))
+    for (const a of list ?? []) if (a.family === "IPv4" && a.address === host) return (address) => inSubnet(address, a.address, a.netmask);
+  return (address) => inSubnet(address, "127.0.0.1", "255.0.0.0");
+}
+
+/** Answers probes until the returned socket is closed. With `allow`, only probes from addresses it accepts. */
+export function startDiscovery(origin: string, port = DISCOVERY_PORT, allow: (address: string) => boolean = () => true): Socket {
   const socket = createSocket({ type: "udp4", reuseAddr: true });
   const recent = new Map<string, number[]>();
   socket.on("message", (probe, peer) => {
-    if (!peer.port) return;
+    if (!peer.port || !allow(peer.address)) return;
     const reply = discoveryReply(probe, peer.address, origin);
     if (!reply) return;
     const now = Date.now();

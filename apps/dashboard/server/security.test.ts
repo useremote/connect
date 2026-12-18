@@ -46,7 +46,9 @@ function api(path: string, method = "GET", body?: object, cookie: string = owner
 }
 const firstCookie = (res: Response) => res.headers.getSetCookie()[0]!.split(";")[0]!;
 
-const setup = await api("/api/auth/setup/password", "POST", { name: "Owner", username, password }, "");
+// Trusting a proxy turns off the local exemption, so creating the Owner needs the setup code (setup-secret.ts).
+const { ensureSetupSecret } = await import("./setup-secret.ts");
+const setup = await api("/api/auth/setup/password", "POST", { name: "Owner", username, password, setupCode: ensureSetupSecret(dir) }, "");
 assert.equal(setup.status, 200);
 const owner = firstCookie(setup);
 const stale = () => update(d => { for (const s of Object.values(d.sessions)) delete s.verifiedAt; });

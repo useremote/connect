@@ -9,8 +9,11 @@ import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { activityFile } from "../../dashboard/server/data-dir.ts";
 import { authFilePath, dataDirOf, defaultSettings, lanAddresses, MODES, primaryLanAddress, readSettings, resolveNetwork, validateSettings, writeSettings, SettingsError, type Mode, type ServerSettings } from "../../dashboard/server/server-config.ts";
-import { ensureCertificate, inspectCertificate } from "../../dashboard/server/tls.ts";
-import { BackupError, createBackup, exportBackup, findBackup, listBackups, restoreArchive, unpack } from "../../dashboard/server/backup.ts";
+import { ensureCertificate, inspectCertificate, namesFor } from "../../dashboard/server/tls.ts";
+import { BackupError, createBackup, exportBackup, findBackup, listBackups, readArchiveFile, restoreArchive, unpack } from "../../dashboard/server/backup.ts";
+import { ensureSetupSecret } from "../../dashboard/server/setup-secret.ts";
+import { holdMaintenance, MaintenanceError } from "../../dashboard/server/maintenance.ts";
+import { PrivateFileError, writePrivateFile } from "../../dashboard/server/private-files.ts";
 import { applyFix, FIXES, FixError, redact, redactText, runDiagnostics, type Check, type Context } from "../../dashboard/server/diagnostics.ts";
 import { LOG_FILE } from "../../dashboard/server/managed.ts";
 import { CliError, serverState, startServer, stopServer, type Paths } from "./lifecycle.ts";
@@ -110,6 +113,25 @@ function context(paths: Paths): Context {
   };
 }
 
+/** Whether auth.json has an Owner yet. A file that can't be read counts as set up, so no code is made for it. */
+function ownerExists(authFile: string): boolean {
+  try {
+    return !!(JSON.parse(readFileSync(authFile, "utf8")) as { owner?: unknown }).owner;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code !== "ENOENT";
+  }
+}
+
+/**
+ * The setup code and the address that opens the dashboard with it, while there is no Owner (setup-secret.ts). The code
+ * goes in the URL fragment, which the browser never sends to the server.
+ */
+function setupAccess(paths: Paths, origin: string): { setupCode: string | null; setupUrl: string | null } {
+  if (ownerExists(paths.authFile)) return { setupCode: null, setupUrl: null };
+  const code = ensureSetupSecret(paths.dataDir);
+  return { setupCode: code, setupUrl: origin ? `${origin}/#setup=${code}` : null };
+}
+
 function statusData(paths: Paths) {
   const s = serverState(paths.dataDir);
   const { settings, error } = settingsOrDefaults(paths);
@@ -117,6 +139,7 @@ function statusData(paths: Paths) {
   if (!origin && !error) try { origin = resolveNetwork(settings, process.env).origin; } catch {}
   const cert = settings.mode === "lan" ? inspectCertificate(paths.dataDir) : null;
   return {
+    ...setupAccess(paths, origin),
     name: hostname(),
     state: s.state,
     pid: s.pid,
@@ -271,18 +294,74 @@ async function setup(paths: Paths, flags: Flags) {
     throw new CliError((e as Error).message);
   }
   if (mode === "lan" && !saved.lanAddress) throw new CliError("This computer isn't connected to a network. Connect it, then run setup again.");
-  const cert = mode === "lan" ? ensureCertificate(paths.dataDir, { extraIps: [saved.lanAddress] }) : null;
   const origin = resolveNetwork(saved, process.env).origin;
+  const cert = mode === "lan" ? ensureCertificate(paths.dataDir, { extraNames: namesFor(origin, saved.lanAddress) }) : null;
   let started = null;
   if (flags.start) {
     const was = serverState(paths.dataDir).state !== "stopped";
     if (was) await stopServer(paths);
     started = (await startServer(paths)).status;
   }
-  done({ settings: saved, origin, pin: cert?.pin ?? null, started: !!started },
+  const access = setupAccess(paths, origin);
+  const open = access.setupUrl ?? origin;
+  done({ settings: saved, origin, pin: cert?.pin ?? null, started: !!started, ...access },
     [`Saved ${mode} mode. The dashboard address is ${origin}.`,
       ...(cert ? [`Certificate pin ${cert.pin}`] : []),
-      started ? `Remote Server is running. Open ${origin} to create the owner account.` : `Run "remote-server start", then open ${origin} to create the owner account.`]);
+      ...(access.setupCode
+        ? [started ? `Remote Server is running. Open ${open} to create the owner account.` : `Run "remote-server start", then open ${open} to create the owner account.`,
+          `Setup code (if the page asks for it): ${access.setupCode}`]
+        : [started ? "Remote Server is running." : 'Run "remote-server start" to start it.'])]);
+}
+
+/**
+ * Restores a backup. The maintenance lock is held from before the archive is checked until its files are in place, so
+ * nothing can start the server in between (maintenance.ts). If putting the files in place fails, restoreArchive has put
+ * the old ones back, and a server that was running is started again on them. If the server doesn't start again after
+ * a successful restore, the error says so: the restored data stays in place and the old data is in a backup.
+ */
+async function restore(paths: Paths, arg: string, flags: Flags, version: string) {
+  if (!arg) throw new CliError("Usage: remote-server backup restore <id|file>");
+  const source = arg.toLowerCase().endsWith(".rsbak") || arg.includes("/") || arg.includes("\\") ? resolve(arg) : findBackup(paths.authFile, arg).file;
+  if (!existsSync(source)) throw new CliError(`${source} doesn't exist.`);
+  const release = holdMaintenance(paths.dataDir, "restoring a backup");
+  let was = false;
+  let before: ReturnType<typeof createBackup> | null = null;
+  let header: ReturnType<typeof unpack>["header"];
+  try {
+    const archive = readArchiveFile(source);
+    header = unpack(archive).header; // Checked before anything stops.
+    was = serverState(paths.dataDir).state !== "stopped";
+    await confirm(`Restore the backup from ${new Date(header.createdAt).toLocaleString()}? ${was ? "The server stops and starts again. " : ""}The current data is backed up first.`, flags);
+    if (was) await stopServer(paths);
+    before = existsSync(paths.authFile) ? createBackup(paths.authFile, "before-restore", version) : null;
+    try {
+      restoreArchive(paths.authFile, archive);
+    } catch (e) {
+      release();
+      let again = "";
+      if (was) {
+        try {
+          await startServer(paths);
+          again = " Remote Server started again with the data it had.";
+        } catch (err) {
+          again = ` Remote Server didn't start again: ${(err as Error).message}`;
+        }
+      }
+      throw new CliError(`${(e as Error).message}${before ? ` The data from before is also in backup ${before.id}.` : ""}${again}`);
+    }
+  } finally {
+    release();
+  }
+  let started = null;
+  if (was) {
+    try {
+      started = (await startServer(paths)).status;
+    } catch (e) {
+      throw new CliError(`The backup from ${new Date(header.createdAt).toLocaleString()} was restored, but Remote Server didn't start again: ${(e as Error).message}${before ? ` The data from before is backup ${before.id}.` : ""} Run "remote-server diagnose" to see what is wrong.`);
+    }
+  }
+  return done({ restored: header, before, restarted: !!started },
+    [`Restored the backup from ${new Date(header.createdAt).toLocaleString()}.`, ...(before ? [`The data from before is backup ${before.id}.`] : []), ...(started ? ["Remote Server started again."] : [])]);
 }
 
 function checkLines(checks: Check[]) {
@@ -352,6 +431,7 @@ async function main(argv: string[]) {
         ["Connected", String(s.connected)],
         ["CPU / memory", s.memoryBytes ? `${s.cpuPercent}% / ${size(s.memoryBytes)}` : "-"],
         ["Certificate pin", s.pin ?? "-"],
+        ...(s.setupCode ? [["Setup code", s.setupCode] as [string, string], ["Set up at", s.setupUrl ?? "-"] as [string, string]] : []),
         ["Version", s.version],
         ["Data folder", s.dataDir],
         ...(s.settingsError ? [["Settings", s.settingsError] as [string, string]] : []),
@@ -362,13 +442,13 @@ async function main(argv: string[]) {
     case "diagnose": {
       if (sub === "export") {
         const ctx = context(paths);
-        const report = redact({
+        const report = redact({ // The setup code is a secret too.
           generatedAt: new Date().toISOString(), ...versionInfo(), node: process.version, platform: process.platform,
           settings: settingsOrDefaults(paths), status: statusData(paths), addresses: lanAddresses(),
           checks: await runDiagnostics(ctx), logs: readLogs(paths.dataDir, 300).map((e) => ({ ...e, text: redactText(e.text) })),
         });
         const file = resolve(arg || `remote-server-diagnostics-${new Date().toISOString().slice(0, 10)}.json`);
-        writeFileSync(file, JSON.stringify(report, null, 2), { mode: 0o600 });
+        writePrivateFile(file, JSON.stringify(report, null, 2));
         return done({ file }, `Saved ${file}. Passwords, keys, tokens and sessions are removed.`);
       }
       let checks = await runDiagnostics(context(paths));
@@ -419,21 +499,7 @@ async function main(argv: string[]) {
         const file = exportBackup(paths.authFile, arg, resolve(arg2));
         return done({ file }, `Saved ${file}. It holds passwords and keys: keep it private.`);
       }
-      if (sub === "restore") {
-        if (!arg) throw new CliError("Usage: remote-server backup restore <id|file>");
-        const source = arg.toLowerCase().endsWith(".rsbak") || arg.includes("/") || arg.includes("\\") ? resolve(arg) : findBackup(paths.authFile, arg).file;
-        if (!existsSync(source)) throw new CliError(`${source} doesn't exist.`);
-        const archive = readFileSync(source);
-        const { header } = unpack(archive); // Checked before anything stops.
-        const was = serverState(paths.dataDir).state !== "stopped";
-        await confirm(`Restore the backup from ${new Date(header.createdAt).toLocaleString()}? ${was ? "The server stops and starts again. " : ""}The current data is backed up first.`, flags);
-        if (was) await stopServer(paths);
-        const before = existsSync(paths.authFile) ? createBackup(paths.authFile, "before-restore", version) : null;
-        restoreArchive(paths.authFile, archive);
-        const started = was ? (await startServer(paths)).status : null;
-        return done({ restored: header, before, restarted: !!started },
-          [`Restored the backup from ${new Date(header.createdAt).toLocaleString()}.`, ...(before ? [`The data from before is backup ${before.id}.`] : []), ...(started ? ["Remote Server started again."] : [])]);
-      }
+      if (sub === "restore") return restore(paths, arg, flags, version);
       throw new CliError(`Unknown backup command ${sub}. Use create, list, restore or export.`);
     }
     case "db": {
@@ -507,7 +573,7 @@ async function main(argv: string[]) {
         writeSettings(paths.dataDir, next);
         if (next.startup.atSignIn !== current.settings.startup.atSignIn || (next.startup.atSignIn && next.startup.minimized !== current.settings.startup.minimized))
           await applyAutostart(next.startup.atSignIn, signInCommand(process.env, fileURLToPath(import.meta.url), next.startup.minimized));
-        if (next.mode === "lan") ensureCertificate(paths.dataDir, { extraIps: [next.lanAddress] });
+        if (next.mode === "lan") ensureCertificate(paths.dataDir, { extraNames: namesFor(resolveNetwork(next, process.env).origin, next.lanAddress) });
         const changed = NETWORK_KEYS.some((k) => JSON.stringify((next as Record<string, unknown>)[k]) !== JSON.stringify((current.settings as Record<string, unknown>)[k]));
         const restart = changed && serverState(paths.dataDir).state !== "stopped";
         return done({ settings: next, restartNeeded: restart }, [...keys.map((k, i) => `${k} is now ${pairs[i * 2 + 1]}.`), ...(restart ? ['Restart the server to use it: remote-server restart'] : [])]);
@@ -527,7 +593,7 @@ async function main(argv: string[]) {
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   main(process.argv.slice(2)).catch((e: unknown) => {
-    const known = e instanceof CliError || e instanceof SettingsError || e instanceof BackupError || e instanceof FixError;
+    const known = e instanceof CliError || e instanceof SettingsError || e instanceof BackupError || e instanceof FixError || e instanceof MaintenanceError || e instanceof PrivateFileError;
     const message = known ? (e as Error).message : `Unexpected error: ${(e as Error).stack ?? String(e)}`;
     if (jsonMode) process.stdout.write(JSON.stringify({ ok: false, error: message }) + "\n");
     else process.stderr.write(message + "\n");

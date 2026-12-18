@@ -9,9 +9,11 @@
 //   POST /api/auth/login/verify      passkey or security key, step 2: starts a session, or answers { needsCode }
 //   POST /api/auth/login/password    username and password; may answer { needsCode } for the authenticator step
 //   POST /api/auth/login/code        six-digit authenticator code after the password, passkey or security key
-//   POST /api/auth/setup/options     create the Owner with a passkey, step 1 (only while there is no Owner)
+//   GET  /api/auth/session           also says whether creating the Owner needs the setup code (setup-secret.ts)
+//   POST /api/auth/setup/options     create the Owner with a passkey, step 1 (only while there is no Owner; needs the
+//                                    setup code as setupCode, except from this computer in local mode)
 //   POST /api/auth/setup/verify      create the Owner with a passkey, step 2
-//   POST /api/auth/setup/password    create the Owner with a password
+//   POST /api/auth/setup/password    create the Owner with a password (setupCode as above)
 //   POST /api/auth/logout            ends the session
 // Signed in only:
 //   PATCH  /api/profile              name
@@ -43,6 +45,8 @@ import { accountLabel, groupSecret, newSecret, qrDataUrl, verifyCode } from "./t
 import { clientName, clientAddress, failedSignIn } from "./activity.ts";
 import { accountFor } from "./members.ts";
 import { isUsername, normalizeUsername, USERNAME_HELP } from "./usernames.ts";
+import { clearSetupSecret, ensureSetupSecret, setupSecretMatches, trustedLocalSetup } from "./setup-secret.ts";
+import { dataDirOf } from "./server-config.ts";
 import {
   accessEnd, accountByUsername, changeCredentials, createSession, requireRevision, endOtherSessions, endSession, load, identity, memberAccount, memberSession, newAccountId,
   ownerUserId, pendingApproval, recentlyVerified, requireStrongStepUp, roleOf, sessionIsValid, update, usernameOf,
@@ -249,6 +253,20 @@ async function verifyPasskey(req: IncomingMessage, res: ServerResponse, reverify
 const noOwner = () => new HttpError(409, "Remote hasn't been set up yet.");
 const ownerExists = () => new HttpError(409, "Remote is already set up. Sign in instead.");
 
+const listener = () => ({ host: config.host, origin: config.origin, trustProxy: config.trustProxy });
+const setupDir = () => dataDirOf(config.authFile);
+/** Whether creating the Owner from this request needs the setup code (setup-secret.ts). */
+const setupCodeNeeded = (req: IncomingMessage) => !trustedLocalSetup(req, listener());
+
+/** Refuses to create the Owner without the setup code, unless the request is from this computer in local mode. */
+function requireSetupAccess(req: IncomingMessage, code: unknown) {
+  if (!setupCodeNeeded(req)) return;
+  // Made here too in case it was deleted while the server runs, so the app and CLI always have one to show.
+  ensureSetupSecret(setupDir());
+  if (!setupSecretMatches(setupDir(), code))
+    throw new HttpError(403, code ? "That setup code isn't right. Open the dashboard from the Remote Server app, or copy the code it shows." : "Enter the setup code from the Remote Server app.", { setupCodeNeeded: true });
+}
+
 // ---------- public routes ----------
 
 export const publicRoutes: Routes = {
@@ -259,6 +277,7 @@ export const publicRoutes: Routes = {
     send(res, 200, {
       me: token ? sessionView(token, d) : null,
       setupNeeded: !d.owner,
+      setupCodeNeeded: !d.owner && setupCodeNeeded(req),
       methods: { passkey: keys.some(k => k.kind !== "key"), key: keys.some(k => k.kind === "key"), password: !!d.password || !!d.members?.some(m => m.password) },
     });
   },
@@ -359,9 +378,11 @@ export const publicRoutes: Routes = {
 
   // The first visit only: the person who sets Remote up becomes its Owner. Everyone after joins by invitation.
   "POST /api/auth/setup/options": async (req, res) => {
-    const details = setupDetails(await jsonBody<{ name: string; username: string }>(req));
+    const body = await jsonBody<{ name: string; username: string; setupCode?: string }>(req);
     const account = load();
     if (account.owner) throw ownerExists();
+    requireSetupAccess(req, body.setupCode);
+    const details = setupDetails(body);
     const owner: Owner = { id: randomBytes(32).toString("base64url"), userId: newAccountId(), ...details };
     const options = await registrationOptions({ id: owner.userId!, username: owner.username, name: owner.name }, [], "passkey");
     send(res, 200, options, [startPending({ kind: "first", revision: account.revision, challenge: options.challenge, owner })]);
@@ -378,14 +399,16 @@ export const publicRoutes: Routes = {
       d.sessions = {};
       return d;
     });
+    clearSetupSecret(setupDir());
     signedIn(req, res, account.revision, undefined, "passkey");
   },
 
   "POST /api/auth/setup/password": async (req, res) => {
-    const body = await jsonBody<{ name: string; username: string; password: string }>(req);
-    const details = setupDetails(body);
+    const body = await jsonBody<{ name: string; username: string; password: string; setupCode?: string }>(req);
     const current = load();
     if (current.owner) throw ownerExists();
+    requireSetupAccess(req, body.setupCode);
+    const details = setupDetails(body);
     const hash = await hashPassword(checkNewPassword(body.password));
     const account = changeCredentials(current.revision, (d) => {
       if (d.owner) throw ownerExists();
@@ -394,6 +417,7 @@ export const publicRoutes: Routes = {
       d.sessions = {};
       return d;
     });
+    clearSetupSecret(setupDir());
     signedIn(req, res, account.revision, undefined, "password");
   },
 

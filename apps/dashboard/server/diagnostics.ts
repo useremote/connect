@@ -14,7 +14,7 @@ import { AUTH_SCHEMA, activityFile, checkActivitySchema, checkAuthSchema, LOCK_F
 import { createBackup, listBackups } from "./backup.ts";
 import { DISCOVERY_PORT } from "./discovery.ts";
 import { defaultSettings, lanAddresses, primaryLanAddress, readSettings, resolveNetwork, settingsPath, writeSettings, type ServerSettings } from "./server-config.ts";
-import { ensureCertificate, inspectCertificate, currentNames, renewalReason } from "./tls.ts";
+import { ensureCertificate, inspectCertificate, currentNames, namesFor, renewalReason } from "./tls.ts";
 
 export type Status = "pass" | "warn" | "fail" | "skip";
 export type Fix = { id: string; label: string; needsConfirmation: boolean; needsAdmin: boolean };
@@ -220,10 +220,19 @@ function checkCertificate(ctx: Context): Check {
   if (settings.mode !== "lan") return { ...base, status: "skip", detail: settings.mode === "proxy" ? "Your proxy or tunnel handles HTTPS" : "Not used on this computer only" };
   const info = inspectCertificate(ctx.dataDir);
   if (!info) return { ...base, status: "warn", detail: "None yet. It is made when the server starts", fix: FIXES["reissue-certificate"] };
-  const reason = renewalReason(info, currentNames(settings.lanAddress ? [settings.lanAddress] : []));
+  const reason = renewalReason(info, currentNames(certificateNames(ctx, settings)));
   if (reason.includes("expired")) return { ...base, status: "fail", detail: `Expired on ${info.notAfter.toLocaleDateString()}`, fix: FIXES["reissue-certificate"] };
   if (reason) return { ...base, status: "warn", detail: `${reason[0]!.toUpperCase()}${reason.slice(1)}`, fix: FIXES["reissue-certificate"] };
   return { ...base, status: "pass", detail: `Valid until ${info.notAfter.toLocaleDateString()}, self-signed, pinned by paired hosts` };
+}
+
+/** The extra certificate names for these settings, the same ones the server issues with (main.ts). */
+function certificateNames(ctx: Context, settings: ServerSettings): string[] {
+  let origin = "";
+  try {
+    origin = resolveNetwork(settings, ctx.env).origin;
+  } catch {}
+  return namesFor(origin, settings.lanAddress);
 }
 
 /** The firewall rule names the fix creates. */
@@ -232,18 +241,23 @@ export const DISCOVERY_RULE = "Remote Server discovery";
 
 /** The PowerShell that reports Remote Server's enabled inbound ports and the network profiles in use. */
 export const firewallQuery = `$ErrorActionPreference='SilentlyContinue'; ` +
-  `$p = @(Get-NetFirewallRule -DisplayName '${FIREWALL_RULE}' | Where-Object { $_.Enabled -eq 'True' -and $_.Direction -eq 'Inbound' } | Get-NetFirewallPortFilter | ForEach-Object { $_.LocalPort }); ` +
+  `$r = @(Get-NetFirewallRule -DisplayName '${FIREWALL_RULE}' | Where-Object { $_.Enabled -eq 'True' -and $_.Direction -eq 'Inbound' }); ` +
+  `$p = @($r | Get-NetFirewallPortFilter | ForEach-Object { $_.LocalPort }); ` +
+  `$a = @($r | Get-NetFirewallAddressFilter | ForEach-Object { $_.RemoteAddress }); ` +
   `$c = @(Get-NetConnectionProfile | ForEach-Object { [string]$_.NetworkCategory }); ` +
-  `ConvertTo-Json -Compress @{ ports = $p; categories = $c }`;
+  `ConvertTo-Json -Compress @{ ports = $p; remote = $a; categories = $c }`;
 
-/** The elevated command that adds the inbound rules: private networks only, TCP for the dashboard, UDP for discovery. */
+/**
+ * The elevated command that adds the inbound rules: private networks only, and only from computers on the same local
+ * subnet (RemoteAddress LocalSubnet), TCP for the dashboard and UDP for discovery.
+ */
 export function firewallFixCommand(port: number, discovery: boolean): { cmd: string; args: string[] } {
   const rules = [
     `Remove-NetFirewallRule -DisplayName '${FIREWALL_RULE}' -ErrorAction SilentlyContinue`,
-    `New-NetFirewallRule -DisplayName '${FIREWALL_RULE}' -Direction Inbound -Action Allow -Protocol TCP -LocalPort ${port} -Profile Private | Out-Null`,
+    `New-NetFirewallRule -DisplayName '${FIREWALL_RULE}' -Direction Inbound -Action Allow -Protocol TCP -LocalPort ${port} -Profile Private -RemoteAddress LocalSubnet | Out-Null`,
     ...(discovery ? [
       `Remove-NetFirewallRule -DisplayName '${DISCOVERY_RULE}' -ErrorAction SilentlyContinue`,
-      `New-NetFirewallRule -DisplayName '${DISCOVERY_RULE}' -Direction Inbound -Action Allow -Protocol UDP -LocalPort ${DISCOVERY_PORT} -Profile Private | Out-Null`,
+      `New-NetFirewallRule -DisplayName '${DISCOVERY_RULE}' -Direction Inbound -Action Allow -Protocol UDP -LocalPort ${DISCOVERY_PORT} -Profile Private -RemoteAddress LocalSubnet | Out-Null`,
     ] : []),
   ].join("; ");
   const encoded = Buffer.from(rules, "utf16le").toString("base64");
@@ -262,7 +276,7 @@ async function checkFirewall(ctx: Context): Promise<Check> {
   if (process.platform !== "win32") return { ...base, status: "skip", detail: "Not Windows" };
   if (settings.mode !== "lan") return { ...base, status: "skip", detail: "Only other computers on your network need it" };
   const out = await run("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", firewallQuery], 15000);
-  let parsed: { ports?: unknown; categories?: unknown };
+  let parsed: { ports?: unknown; remote?: unknown; categories?: unknown };
   try {
     parsed = JSON.parse(out.stdout.trim() || "{}") as typeof parsed;
   } catch {
@@ -273,9 +287,12 @@ async function checkFirewall(ctx: Context): Promise<Check> {
   const categories = list(parsed.categories);
   const open = ports.some((p) => p === String(net.port) || p === "Any");
   if (!open) return { ...base, status: "warn", detail: `Other computers may be blocked from port ${net.port}`, fix: FIXES["allow-firewall"] };
+  // A rule from an older version, or made by hand, that lets in any address rather than only the local subnet.
+  if (list(parsed.remote).some((a) => a.toLowerCase() !== "localsubnet"))
+    return { ...base, status: "warn", detail: `The rule for port ${net.port} lets in any address, not just your local network`, fix: FIXES["allow-firewall"] };
   if (categories.length && categories.every((c) => c === "Public"))
     return { ...base, status: "warn", detail: "Windows treats this network as public, so other computers are blocked. Set it to private in Windows network settings" };
-  return { ...base, status: "pass", detail: `Port ${net.port} is allowed on private networks` };
+  return { ...base, status: "pass", detail: `Port ${net.port} is allowed from your local network on private networks` };
 }
 
 async function checkPublicUrl(ctx: Context): Promise<Check> {
@@ -380,7 +397,7 @@ export async function applyFix(ctx: Context, id: string, onCertificate?: (cert: 
   switch (id) {
     case "reissue-certificate": {
       const { settings } = settingsOf(ctx);
-      const cert = ensureCertificate(ctx.dataDir, { force: true, extraIps: settings.lanAddress ? [settings.lanAddress] : [] });
+      const cert = ensureCertificate(ctx.dataDir, { force: true, extraNames: certificateNames(ctx, settings) });
       onCertificate?.(cert);
       return `Certificate reissued with the same key, valid until ${cert.info.notAfter.toLocaleDateString()}. Paired computers keep working.`;
     }
@@ -424,7 +441,7 @@ export async function applyFix(ctx: Context, id: string, onCertificate?: (cert: 
 
 // ---------- redaction ----------
 
-const SECRET_KEY = /secret|token|password|hash|credential|cookie|totp|session|nonce|passkey|challenge|private|^key$|apikey|authorization/i;
+const SECRET_KEY = /secret|token|password|hash|credential|cookie|totp|session|nonce|passkey|challenge|private|^key$|apikey|authorization|setupcode|setupurl/i;
 const PUBLIC_KEY = /^(pin|fingerprint|id|kind|keepDays|keepRunningWhenClosed)$/;
 
 /** Removes secrets from text: PEM blocks, bearer tokens, cookies and long random-looking strings. */
@@ -432,6 +449,7 @@ export function redactText(text: string): string {
   return text
     .replace(/-----BEGIN [A-Z ]+-----[\s\S]*?-----END [A-Z ]+-----/g, "[redacted pem]")
     .replace(/(Bearer\s+)[^\s"']+/gi, "$1[redacted]")
+    .replace(/(#setup=)[^\s"']+/g, "$1[redacted]")
     .replace(/(__Host-[A-Za-z_]+=)[^;\s"']+/g, "$1[redacted]")
     .replace(/(token|secret|password|credential)(["']?\s*[:=]\s*["']?)[^\s"',;]+/gi, "$1$2[redacted]")
     .replace(/\b[A-Za-z0-9_-]{40,}\b/g, (m) => (/^[0-9a-f]{40,}$/i.test(m) && m.length === 40 ? m : "[redacted]"));

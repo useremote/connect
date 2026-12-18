@@ -1,22 +1,24 @@
 // The self-signed certificate Remote Server serves in lan mode (server-config.ts).
 //
-// - One ECDSA P-256 key, made once and kept in <data>/tls/server.key (PKCS#8 PEM, owner-only where the platform has
-//   modes). Hosts pin its public key when they pair, so the key is never replaced automatically: reissuing the
+// - One ECDSA P-256 key, made once and kept in <data>/tls/server.key (PKCS#8 PEM, private to this account: mode 0600 or
+//   an owner-only ACL on Windows, private-files.ts; a link there is refused). Hosts pin its public key when they pair, so the key is never replaced automatically: reissuing the
 //   certificate (new addresses, near expiry) signs a new one with the same key, and the pin and paired hosts stay valid.
 // - The certificate names this computer's hostname, hostname.local, localhost, every LAN IPv4 address and 127.0.0.1,
-//   for two years. It is reissued when it expires within 30 days or stops naming a current address.
+//   plus the origin's host (a DNS name or an IP, told apart by classifyNames), for two years. It is reissued when it expires within 30 days or stops naming a current address.
 // - The pin is base64url (no padding) SHA-256 of the SubjectPublicKeyInfo DER (pairing-pin.ts, docs/security.md).
 //
 // Node parses certificates (X509Certificate) but can't write one. @peculiar/asn1-x509 encodes it: it is already in the
 // dependency tree through @simplewebauthn/server, pure TypeScript with no native code, and needs no global polyfill
 // (@peculiar/x509 would need reflect-metadata installed on the global Reflect). Node's crypto makes the key and signs.
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
+import { isIP } from "node:net";
 import { X509Certificate, createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, sign, type KeyObject } from "node:crypto";
 import { hostname } from "node:os";
 import { join } from "node:path";
 import { AsnConvert, OctetString } from "@peculiar/asn1-schema";
 import * as asn from "@peculiar/asn1-x509";
 import { lanAddresses } from "./server-config.ts";
+import { privateDir, refuseLink, writePrivateFile } from "./private-files.ts";
 
 export const TLS_DIR = "tls";
 export const KEY_FILE = "server.key";
@@ -33,11 +35,39 @@ export function spkiPin(key: KeyObject | string): string {
   return createHash("sha256").update(pub.export({ type: "spki", format: "der" })).digest("base64url");
 }
 
-/** The names a certificate for this computer should carry now. */
-export function currentNames(extraIps: string[] = []): { dns: string[]; ips: string[] } {
+/**
+ * The extra names a certificate needs for an origin and lan address: the origin's host (a DNS name from REMOTE_ORIGIN,
+ * or the lan IP) and the chosen lan address. The server, the CLI and the diagnostics' reissue all use this, so they
+ * issue the same certificate.
+ */
+export function namesFor(origin: string, lanAddress = ""): string[] {
+  let host = "";
+  try {
+    host = new URL(origin).hostname.replace(/^\[(.*)\]$/, "$1");
+  } catch {}
+  // An unspecified listen address (REMOTE_HOST=0.0.0.0) names no one.
+  return [...new Set([host, lanAddress].filter((n) => n && n !== "0.0.0.0" && n !== "::"))];
+}
+
+/** Sorts names into DNS names and IP addresses for the subjectAltName. Exported for tests. */
+export function classifyNames(names: string[]): { dns: string[]; ips: string[] } {
+  const dns: string[] = [];
+  const ips: string[] = [];
+  for (const raw of names) {
+    const name = raw.trim().toLowerCase().replace(/^\[(.*)\]$/, "$1");
+    if (!name) continue;
+    if (isIP(name)) ips.push(name);
+    else if (/^(?=.{1,253}$)([a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9_])?)(\.[a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9_])?)*$/.test(name)) dns.push(name);
+  }
+  return { dns, ips };
+}
+
+/** The names a certificate for this computer should carry now, with `extra` names (DNS names or IPs) added. */
+export function currentNames(extra: string[] = []): { dns: string[]; ips: string[] } {
   const host = hostname().toLowerCase().replace(/[^a-z0-9-]/g, "");
-  const dns = [...new Set([host, host && `${host}.local`, "localhost"].filter(Boolean))];
-  const ips = [...new Set([...lanAddresses(), ...extraIps.filter(Boolean), "127.0.0.1"])];
+  const more = classifyNames(extra);
+  const dns = [...new Set([host, host && `${host}.local`, "localhost", ...more.dns].filter(Boolean))];
+  const ips = [...new Set([...lanAddresses(), ...more.ips, "127.0.0.1"])];
   return { dns, ips };
 }
 
@@ -111,20 +141,21 @@ export function issueCertificate(key: KeyObject, names: { dns: string[]; ips: st
   return pemOf("CERTIFICATE", new Uint8Array(AsnConvert.serialize(cert)));
 }
 
-function writePrivate(file: string, body: string) {
-  const tmp = `${file}.${process.pid}.tmp`;
-  writeFileSync(tmp, body, { mode: 0o600 });
-  if (process.platform !== "win32") chmodSync(tmp, 0o600);
-  renameSync(tmp, file);
-}
-
 /** The key in the data folder, made the first time. Never replaced once it exists: hosts pin it. */
 export function loadOrCreateKey(dataDir: string): KeyObject {
   const file = keyPath(dataDir);
+  refuseLink(join(dataDir, TLS_DIR));
+  refuseLink(file);
   if (existsSync(file)) return createPrivateKey(readFileSync(file, "utf8"));
-  mkdirSync(join(dataDir, TLS_DIR), { recursive: true, mode: 0o700 });
+  privateDir(join(dataDir, TLS_DIR));
   const { privateKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
-  writePrivate(file, privateKey.export({ type: "pkcs8", format: "pem" }) as string);
+  try {
+    writePrivateFile(file, privateKey.export({ type: "pkcs8", format: "pem" }) as string, { exclusive: true });
+  } catch (e) {
+    // Another process made it first: use theirs, so both serve the same key.
+    if ((e as NodeJS.ErrnoException).code === "EEXIST") return createPrivateKey(readFileSync(file, "utf8"));
+    throw e;
+  }
   return privateKey;
 }
 
@@ -132,11 +163,11 @@ export type Certificate = { key: string; cert: string; pin: string; info: CertIn
 
 /**
  * The key and certificate to serve, reissuing the certificate with the same key when it is missing, expiring or stops
- * naming one of this computer's addresses (`force` reissues anyway). `reissued` says why, or is "".
+ * naming one of this computer's addresses or `extraNames` (`force` reissues anyway). `reissued` says why, or is "".
  */
-export function ensureCertificate(dataDir: string, { force = false, extraIps = [] as string[], now = new Date() } = {}): Certificate {
+export function ensureCertificate(dataDir: string, { force = false, extraNames = [] as string[], now = new Date() } = {}): Certificate {
   const key = loadOrCreateKey(dataDir);
-  const names = currentNames(extraIps);
+  const names = currentNames(extraNames);
   let info = inspectCertificate(dataDir);
   // A certificate made for another key (a restored or hand-copied file) is never served with this one.
   if (info && info.pin !== spkiPin(key)) info = null;
@@ -144,7 +175,8 @@ export function ensureCertificate(dataDir: string, { force = false, extraIps = [
   if (reason) {
     // Keep names the old certificate had (an address that is away for now) unless it is being replaced for them.
     const merged = info && !force ? { dns: [...new Set([...names.dns, ...info.dns])], ips: [...new Set([...names.ips, ...info.ips])] } : names;
-    writeFileSync(certPath(dataDir), issueCertificate(key, merged, now));
+    refuseLink(certPath(dataDir));
+    writePrivateFile(certPath(dataDir), issueCertificate(key, merged, now));
     info = inspectCertificate(dataDir)!;
   }
   return { key: key.export({ type: "pkcs8", format: "pem" }) as string, cert: readFileSync(certPath(dataDir), "utf8"), pin: info!.pin, info: info!, reissued: reason };

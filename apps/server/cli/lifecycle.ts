@@ -3,10 +3,13 @@
 // The server runs detached from the CLI (apps/dashboard/server/main.ts under the same Node). Its process id comes from
 // the data folder's lock file (data-dir.ts lockDataDir), not a second pid file: the lock is the one record that a
 // server holds the folder. While it runs it also writes server-status.json (managed.ts) with its address and load.
-// Stopping writes the pid into dashboard.stop, which the server answers by closing cleanly; after STOP_GRACE_MS the CLI
-// ends it by force (TerminateProcess on Windows, SIGTERM then SIGKILL elsewhere).
-import { spawn } from "node:child_process";
-import { closeSync, existsSync, openSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+// Stopping writes { pid, nonce } into dashboard.stop, the nonce being the random one in the lock (private to this
+// account), which the server answers by closing cleanly. After STOP_GRACE_MS the CLI ends it by force (TerminateProcess
+// on Windows, SIGTERM then SIGKILL elsewhere), but only once it has checked that the process with that pid is still
+// this server: started when the lock says (within START_SLACK_MS) and running the entry the lock names. A pid reused by
+// another program after a crash is never ended.
+import { execFileSync, spawn } from "node:child_process";
+import { closeSync, existsSync, openSync, readFileSync, rmSync, statSync } from "node:fs";
 import { hostname } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -14,6 +17,8 @@ import { LOCK_FILE, LOCK_STALE_MS } from "../../dashboard/server/data-dir.ts";
 import { LOG_FILE, START_LOG, STATUS_FILE, STOP_FILE, type Status } from "../../dashboard/server/managed.ts";
 import { tryListen, portOwner } from "../../dashboard/server/diagnostics.ts";
 import { readSettings, resolveNetwork } from "../../dashboard/server/server-config.ts";
+import { maintenanceHolder } from "../../dashboard/server/maintenance.ts";
+import { writePrivateFile } from "../../dashboard/server/private-files.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 /** The dashboard server's entry point. A packaged build sets REMOTE_SERVER_MAIN. */
@@ -36,17 +41,67 @@ export function alive(pid: number) {
 
 const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+export type Holder = { pid: number; startedAt: string; nonce: string; processStartedAt: number | null; entry: string };
+
 /** The lock's holder when it is a live process on this computer, or null. */
-export function lockHolder(dataDir: string): { pid: number; startedAt: string } | null {
+export function lockHolder(dataDir: string): Holder | null {
   const file = join(dataDir, LOCK_FILE);
   try {
     const age = Date.now() - statSync(file).mtimeMs;
-    const h = JSON.parse(readFileSync(file, "utf8")) as { pid?: unknown; host?: unknown; startedAt?: unknown };
+    const h = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
     if (typeof h.pid !== "number" || h.host !== hostname() || age > LOCK_STALE_MS || !alive(h.pid)) return null;
-    return { pid: h.pid, startedAt: typeof h.startedAt === "string" ? h.startedAt : "" };
+    return {
+      pid: h.pid, startedAt: typeof h.startedAt === "string" ? h.startedAt : "", nonce: typeof h.nonce === "string" ? h.nonce : "",
+      processStartedAt: typeof h.processStartedAt === "number" ? h.processStartedAt : null, entry: typeof h.entry === "string" ? h.entry : "",
+    };
   } catch {
     return null;
   }
+}
+
+/** How far the process start the lock records may be from the one the system reports. */
+export const START_SLACK_MS = 5_000;
+
+export type ProcessInfo = { startedAt: number; command: string };
+
+/** ps's elapsed time, [[dd-]hh:]mm:ss, in seconds. Exported for tests. */
+export function parseElapsed(text: string): number | null {
+  const m = /^\s*(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)\s*$/.exec(text);
+  if (!m) return null;
+  return Number(m[1] ?? 0) * 86400 + Number(m[2] ?? 0) * 3600 + Number(m[3]) * 60 + Number(m[4]);
+}
+
+/** When a process started and its command line, from the system, or null when it can't be read. */
+export function processInfo(pid: number): ProcessInfo | null {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return null;
+  try {
+    if (process.platform === "win32") {
+      const script = `$p = Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}'; if ($p) { ConvertTo-Json -Compress @{ start = ([DateTimeOffset]$p.CreationDate).ToUnixTimeMilliseconds(); cmd = [string]$p.CommandLine } }`;
+      const out = execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], { encoding: "utf8", windowsHide: true, timeout: 15_000, stdio: ["ignore", "pipe", "ignore"] }).trim();
+      if (!out) return null;
+      const j = JSON.parse(out) as { start?: unknown; cmd?: unknown };
+      return typeof j.start === "number" ? { startedAt: j.start, command: typeof j.cmd === "string" ? j.cmd : "" } : null;
+    }
+    const out = execFileSync("ps", ["-o", "etime=", "-o", "args=", "-p", String(pid)], { encoding: "utf8", timeout: 10_000, stdio: ["ignore", "pipe", "ignore"] }).trim();
+    const m = /^(\S+)\s+(.*)$/s.exec(out);
+    const elapsed = m ? parseElapsed(m[1]!) : null;
+    return elapsed === null ? null : { startedAt: Date.now() - elapsed * 1000, command: m![2]! };
+  } catch {
+    return null;
+  }
+}
+
+const norm = (p: string) => (process.platform === "win32" ? p.replace(/\//g, "\\").toLowerCase() : p);
+
+/**
+ * Whether the live process `info` is the server the lock describes. Exported for tests. Both the start time and the
+ * entry must match; a lock from an older server without them is never matched, so it is never ended by force.
+ */
+export function sameServer(lock: Pick<Holder, "processStartedAt" | "entry">, info: ProcessInfo | null, slack = START_SLACK_MS): boolean {
+  if (!info || lock.processStartedAt === null || !lock.entry) return false;
+  // ps reports whole seconds, so allow one more.
+  if (Math.abs(info.startedAt - lock.processStartedAt) > slack + (process.platform === "win32" ? 0 : 1000)) return false;
+  return norm(info.command).includes(norm(lock.entry));
 }
 
 /** The lock file's holder on another computer (a shared folder), for a clear refusal. */
@@ -103,6 +158,8 @@ export async function startServer(paths: Paths, env: NodeJS.ProcessEnv = process
   }
   const other = foreignHolder(paths.dataDir);
   if (other) throw new CliError(`A Remote dashboard on ${other} is using ${paths.dataDir}. Stop it there first.`);
+  const busy0 = maintenanceHolder(paths.dataDir);
+  if (busy0) throw new CliError(`Remote Server is busy ${busy0.what} (process ${busy0.pid}). Start it when that finishes.`);
   // Refuse a bad server.json here, with its message, rather than in a background process.
   const settings = readSettings(paths.dataDir).settings;
   const net = resolveNetwork(settings, env);
@@ -152,8 +209,8 @@ async function waitForStatus(dataDir: string, pid: number, exited: (() => number
   throw new CliError(`Remote Server didn't finish starting in ${START_TIMEOUT_MS / 1000} seconds. See "remote-server logs".`);
 }
 
-/** Stops the server: asks first, then by force. Returns false when it wasn't running. */
-export async function stopServer(paths: Paths, graceMs = STOP_GRACE_MS): Promise<{ stopped: boolean; forced: boolean; pid: number | null }> {
+/** Stops the server: asks first, then by force once it is sure the process is still the server. Returns false when it wasn't running. */
+export async function stopServer(paths: Paths, graceMs = STOP_GRACE_MS, identify: (pid: number) => ProcessInfo | null = processInfo): Promise<{ stopped: boolean; forced: boolean; pid: number | null }> {
   const current = serverState(paths.dataDir);
   if (current.state === "stopped") {
     const other = foreignHolder(paths.dataDir);
@@ -161,8 +218,9 @@ export async function stopServer(paths: Paths, graceMs = STOP_GRACE_MS): Promise
     return { stopped: false, forced: false, pid: null };
   }
   const pid = current.pid!;
+  const holder = lockHolder(paths.dataDir);
   const stopFile = join(paths.dataDir, STOP_FILE);
-  writeFileSync(stopFile, String(pid), { mode: 0o600 });
+  if (holder?.pid === pid && holder.nonce) writePrivateFile(stopFile, JSON.stringify({ pid, nonce: holder.nonce }));
   const gone = async (ms: number) => {
     const until = Date.now() + ms;
     while (Date.now() < until) {
@@ -173,6 +231,11 @@ export async function stopServer(paths: Paths, graceMs = STOP_GRACE_MS): Promise
   };
   let forced = false;
   if (!(await gone(graceMs))) {
+    // The pid may belong to another program by now (the server crashed and the system reused it): check first.
+    if (!holder || !sameServer(holder, identify(pid))) {
+      rmSync(stopFile, { force: true });
+      throw new CliError(`Process ${pid} didn't stop when asked, and Remote can't confirm it is still Remote Server, so it wasn't ended. If it is, end it in Task Manager; otherwise the lock is released ${LOCK_STALE_MS / 1000} seconds after it was last active.`);
+    }
     forced = true;
     try {
       process.kill(pid, "SIGTERM");

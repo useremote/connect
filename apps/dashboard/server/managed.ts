@@ -3,14 +3,16 @@
 //   (LOG_MAX_BYTES, LOG_KEEP old files). The CLI sets it when it starts the server in the background.
 // - It writes server-status.json beside auth.json every few seconds (origin, pin, connected hosts, memory and CPU),
 //   so `remote-server status` can answer without an API, and removes it when it stops.
-// - It stops cleanly when the CLI writes its process id into dashboard.stop. Windows has no SIGTERM a detached
-//   process can catch, so this is how `remote-server stop` asks first before it ends the process by force.
+// - It stops cleanly when the CLI writes { pid, nonce } into dashboard.stop, the nonce being the random one in the
+//   folder lock this process holds (data-dir.ts, private to this account). Windows has no SIGTERM a detached process
+//   can catch, so this is how `remote-server stop` asks first before it ends the process by force.
 // - It runs the daily backup (backup.ts) and keeps the lan certificate current (tls.ts), reading server.json each time.
 import { appendFileSync, existsSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Server } from "node:http";
 import { backupDue, createBackup, pruneBackups } from "./backup.ts";
 import { readSettings } from "./server-config.ts";
+import { lockNonce } from "./data-dir.ts";
 
 export const STATUS_FILE = "server-status.json";
 export const STOP_FILE = "dashboard.stop";
@@ -100,6 +102,18 @@ export type ManagedOptions = {
   renewCertificate?: () => string;
 };
 
+/** Whether dashboard.stop asks this process (pid and lock nonce) to stop. Exported for tests. */
+export function stopRequested(stopFile: string, pid: number, nonce: string | null): boolean {
+  if (!nonce) return false;
+  let body: { pid?: unknown; nonce?: unknown };
+  try {
+    body = JSON.parse(readFileSync(stopFile, "utf8")) as typeof body;
+  } catch {
+    return false;
+  }
+  return !!body && body.pid === pid && typeof body.nonce === "string" && body.nonce === nonce;
+}
+
 /** Starts the status file, the stop watcher and the scheduled jobs. Returns a function that stops them. */
 export function startManaged(o: ManagedOptions): () => void {
   const statusFile = join(o.dataDir, STATUS_FILE);
@@ -127,15 +141,10 @@ export function startManaged(o: ManagedOptions): () => void {
   const statusTimer = setInterval(writeStatus, STATUS_EVERY_MS);
   statusTimer.unref();
 
-  // Only a stop request naming this process counts, so a stale file never stops the next server.
+  // Only a stop request naming this process and its lock's nonce counts: a stale file never stops the next server, and
+  // only someone who can read the private lock can stop this one.
   const stopTimer = setInterval(() => {
-    let body: string;
-    try {
-      body = readFileSync(stopFile, "utf8").trim();
-    } catch {
-      return;
-    }
-    if (body !== String(process.pid)) return;
+    if (!stopRequested(stopFile, process.pid, lockNonce())) return;
     rmSync(stopFile, { force: true });
     console.log("Stopping: asked by remote-server stop.");
     o.server.close();

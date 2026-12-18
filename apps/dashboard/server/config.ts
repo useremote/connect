@@ -3,8 +3,9 @@
 //   REMOTE_ORIGIN         The address people open in the browser, e.g. https://remote.example.com.
 //                         Passkeys are bound to its hostname. Default http://localhost:5173.
 //   REMOTE_PORT           Port to listen on. Default: the origin's port, or 5173.
-//   REMOTE_HOST           Interface to listen on. Default 127.0.0.1 (0.0.0.0 in lan mode).
+//   REMOTE_HOST           Interface to listen on. Default 127.0.0.1 (the chosen LAN address and 127.0.0.1 in lan mode).
 //   REMOTE_TRUST_PROXY    1 takes client addresses from X-Forwarded-For. Default: on in proxy mode, off otherwise.
+//                         Refused unless the server listens on loopback only.
 //   REMOTE_DISCOVERY      1 answers Remote Host apps on the local network (discovery.ts). Default: server.json.
 //   REMOTE_AUTH_FILE      Where the owner, passkeys and sessions are stored. Default: a per-user folder outside the
 //                         checkout (see dataFile below), so deleting or replacing the dashboard keeps its data.
@@ -58,6 +59,8 @@ export const config = {
   rpName: "Remote",
   port: network.port,
   host: network.host,
+  /** More addresses the same server listens on (loopback in lan mode). */
+  extraHosts: network.extraHosts,
   authFile,
   /** local, lan or proxy (server-config.ts). */
   mode: network.mode,

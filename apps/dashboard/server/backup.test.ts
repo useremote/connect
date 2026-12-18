@@ -2,12 +2,13 @@ import { test } from "node:test";
 import { createRequire } from "node:module";
 const require = createRequire(import.meta.url);
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { DatabaseSync } from "node:sqlite";
-import { backupDue, BackupError, createBackup, exportBackup, listBackups, MAGIC, pack, pruneBackups, restoreArchive, unpack } from "./backup.ts";
+import { backupDue, BackupError, createBackup, exportBackup, LIMITS, listBackups, MAGIC, MAX_ARCHIVE_BYTES, MAX_CONTENT_BYTES, pack, pruneBackups, readArchiveFile, restoreArchive, unpack } from "./backup.ts";
+import { holdMaintenance, maintenanceHolder, MaintenanceError, MAINTENANCE_LOCK } from "./maintenance.ts";
 import { ensureCertificate } from "./tls.ts";
 
 function folder() {
@@ -106,4 +107,86 @@ test("restore refuses damaged, foreign, newer or crafted archives before writing
   assert.throws(() => restoreArchive(auth, craft([{ name: "../x", body: Buffer.from("x") }])));
   assert.equal(readFileSync(auth, "utf8"), before);
   mkdirSync(join(auth, "..", "unused"), { recursive: true });
+});
+
+test("archives are size-capped: a gzip bomb and an oversized entry are refused without unpacking them whole", () => {
+  assert.ok(MAX_CONTENT_BYTES <= 512 * 1024 * 1024 + 2 * 1024 * 1024, "about 512 MiB in all");
+  // 600 MiB of zeros compresses to well under a MiB.
+  const bomb = gzipSync(Buffer.alloc(MAX_CONTENT_BYTES + 1024 * 1024), { level: 9 });
+  assert.ok(bomb.length < 2 * 1024 * 1024);
+  assert.throws(() => unpack(bomb), /more than any Remote Server backup can hold/);
+  assert.throws(() => unpack(Buffer.alloc(MAX_ARCHIVE_BYTES + 1)), /larger than any Remote Server backup/);
+  // An entry over its own limit, even though the whole archive is small enough.
+  const big = Buffer.alloc(LIMITS["server.json"]! + 1, 0x20);
+  const { createHash } = require("node:crypto") as typeof import("node:crypto");
+  const files = [{ name: "auth.json", body: Buffer.from('{"schema":4}') }, { name: "server.json", body: big }];
+  const header = Buffer.from(JSON.stringify({ format: 1, createdAt: new Date().toISOString(), kind: "manual", version: "1",
+    files: files.map((f) => ({ name: f.name, size: f.body.length, sha256: createHash("sha256").update(f.body).digest("hex") })) }));
+  const len = Buffer.alloc(4);
+  len.writeUInt32BE(header.length);
+  assert.throws(() => unpack(gzipSync(Buffer.concat([MAGIC, len, header, ...files.map((f) => f.body)]))), /larger than Remote allows/);
+});
+
+test("a failed restore puts every file back as it was, sidecars included, and leaves no temporary files", () => {
+  const { dir, auth } = folder();
+  const b = createBackup(auth, "manual", "1");
+  writeFileSync(auth, JSON.stringify({ schema: 4, owner: { id: "now" } }));
+  writeFileSync(join(dir, "server.json"), '{"mode":"local"}');
+  writeFileSync(auth + ".activity.sqlite-wal", "old wal");
+  const snapshot = () => Object.fromEntries(["auth.json", "server.json", "auth.json.activity.sqlite", "auth.json.activity.sqlite-wal", "tls/server.key"]
+    .map((n) => [n, existsSync(join(dir, n)) ? readFileSync(join(dir, n)).toString("base64") : null]));
+  const before = snapshot();
+  for (const failAfter of [0, 1, 3]) {
+    assert.throws(() => restoreArchive(auth, readFileSync(b.file), { failAfter }), /nothing was changed/);
+    assert.deepEqual(snapshot(), before, `after a failure at step ${failAfter}`);
+  }
+  const leftovers = (d: string) => readdirSync(d).filter((n) => /\.(restore|tmp)$|restore-old/.test(n));
+  assert.deepEqual(leftovers(dir), []);
+  assert.deepEqual(leftovers(join(dir, "tls")), []);
+  // A good restore removes the old journal's -wal only after the database is in place.
+  restoreArchive(auth, readFileSync(b.file));
+  assert.ok(!existsSync(auth + ".activity.sqlite-wal"));
+  assert.deepEqual(rows(auth), ["first"]);
+  assert.deepEqual(leftovers(dir), []);
+});
+
+test("a damaged database in a backup is caught while staged, before anything live changes", () => {
+  const { auth } = folder();
+  const { createHash } = require("node:crypto") as typeof import("node:crypto");
+  const files = [{ name: "auth.json", body: Buffer.from('{"schema":4}') }, { name: "activity.sqlite", body: Buffer.from("SQLite format 3\0" + "x".repeat(200)) }];
+  const header = Buffer.from(JSON.stringify({ format: 1, createdAt: new Date().toISOString(), kind: "manual", version: "1",
+    files: files.map((f) => ({ name: f.name, size: f.body.length, sha256: createHash("sha256").update(f.body).digest("hex") })) }));
+  const len = Buffer.alloc(4);
+  len.writeUInt32BE(header.length);
+  const before = readFileSync(auth, "utf8");
+  assert.throws(() => restoreArchive(auth, gzipSync(Buffer.concat([MAGIC, len, header, ...files.map((f) => f.body)]))), /activity.sqlite in the backup/);
+  assert.equal(readFileSync(auth, "utf8"), before);
+  assert.deepEqual(rows(auth), ["first"]);
+});
+
+test("exports never replace or follow a file or link; reading an archive refuses links", () => {
+  const { dir, auth } = folder();
+  const b = createBackup(auth, "manual", "1");
+  const target = mkdtempSync(join(tmpdir(), "remote-backup-target-"));
+  try {
+    symlinkSync(target, join(dir, "linked"), "junction");
+  } catch {
+    return; // No links on this file system.
+  }
+  assert.throws(() => exportBackup(auth, b.id, join(dir, "linked", "copy.rsbak")), /is a link/);
+  assert.deepEqual(readdirSync(target), []);
+  assert.throws(() => readArchiveFile(join(dir, "linked")), /is a link/);
+});
+
+test("the maintenance lock: one holder at a time, released, and a dead holder's lock is cleared", () => {
+  const { dir } = folder();
+  const release = holdMaintenance(dir, "restoring a backup");
+  assert.equal(maintenanceHolder(dir)?.pid, process.pid);
+  assert.throws(() => holdMaintenance(dir, "restoring a backup"), MaintenanceError);
+  release();
+  assert.equal(maintenanceHolder(dir), null);
+  // A lock left by a process that has ended.
+  writeFileSync(join(dir, MAINTENANCE_LOCK), JSON.stringify({ pid: 2 ** 30, host: require("node:os").hostname(), what: "x", nonce: "n", at: "" }));
+  assert.equal(maintenanceHolder(dir), null);
+  holdMaintenance(dir, "again")();
 });

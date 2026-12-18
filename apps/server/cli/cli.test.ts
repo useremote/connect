@@ -1,7 +1,8 @@
 // Runs the real CLI against a temporary data folder: setup, start, status, backup and restore while running, stop.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
+import { hostname } from "node:os";
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,6 +10,9 @@ import { fileURLToPath } from "node:url";
 import { parseArgs, parseLog, setSetting } from "./main.ts";
 import { autostartPlan, openFileCommand, openFolderCommand, openWithCommand, revealCommand, signInCommand, RUN_KEY } from "./system.ts";
 import { defaultSettings } from "../../dashboard/server/server-config.ts";
+import { lockHolder, parseElapsed, processInfo, sameServer, stopServer, CliError } from "./lifecycle.ts";
+import { holdMaintenance } from "../../dashboard/server/maintenance.ts";
+import { stopRequested } from "../../dashboard/server/managed.ts";
 
 const cli = fileURLToPath(new URL("./main.ts", import.meta.url));
 const PORT = 5394;
@@ -37,6 +41,31 @@ test("start, status, backup and restore while running, stop", { timeout: 120_000
     const status = await rs(dir, "status");
     assert.equal(status.state, "running");
     assert.equal(status.pid, started.status.pid);
+    // No Owner yet: status shows the setup code and the address that carries it in the fragment.
+    assert.match(status.setupCode, /^([0-9A-Z]{4}-){7}[0-9A-Z]{4}$/);
+    assert.equal(status.setupUrl, `http://localhost:${PORT}/#setup=${status.setupCode}`);
+    assert.equal(readFileSync(join(dir, "setup-secret"), "utf8").trim(), status.setupCode);
+
+    // The lock names the server well enough to tell it from a process that later gets its pid.
+    const holder = lockHolder(dir)!;
+    assert.equal(holder.pid, status.pid);
+    assert.match(holder.nonce, /^[0-9a-f]{32}$/);
+    assert.ok(sameServer(holder, processInfo(holder.pid)), "the live server matches its lock");
+    assert.ok(!sameServer(holder, processInfo(process.pid)), "another node process doesn't");
+    // A stop request without the lock's nonce (the old bare pid, or a guess) is ignored.
+    writeFileSync(join(dir, "dashboard.stop"), String(holder.pid));
+    writeFileSync(join(dir, "dashboard.stop"), JSON.stringify({ pid: holder.pid, nonce: "0".repeat(32) }));
+    await new Promise((r) => setTimeout(r, 1500));
+    assert.equal((await rs(dir, "status")).state, "running", "a wrong stop request is ignored");
+
+    // While a restore holds the maintenance lock, nothing else restores or starts.
+    const busy = holdMaintenance(dir, "restoring a backup");
+    try {
+      const refused = await rs(dir, "backup", "restore", "remote-nope", "--yes");
+      assert.equal(refused.ok, false);
+    } finally {
+      busy();
+    }
     assert.equal(status.pin, null);
     assert.equal((await rs(dir, "start")).already, true, "a second start finds the running server");
 
@@ -59,6 +88,7 @@ test("start, status, backup and restore while running, stop", { timeout: 120_000
   } finally {
     const stopped = await rs(dir, "stop");
     assert.equal(stopped.ok, true);
+    assert.equal(stopped.forced, false, "it stopped when asked, with the lock's nonce");
   }
   assert.equal((await rs(dir, "status")).state, "stopped");
   assert.equal((await rs(dir, "stop")).stopped, false);
@@ -116,4 +146,62 @@ test("start at sign-in: the app when it called, the CLI otherwise", () => {
   assert.equal(linux.kind, "file");
   assert.match((linux as { body: string }).body, /Exec=\/usr\/bin\/node \/opt\/cli\.ts start/);
   assert.match((autostartPlan(true, ["/x"], "darwin", "/Users/a") as { path: string }).path, /LaunchAgents[\\/]dev\.remote\.server\.plist$/);
+});
+
+test("start is refused while a restore holds the maintenance lock", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "remote-cli-"));
+  assert.equal((await rs(dir, "setup", "--mode", "local", "--port", String(PORT + 1))).ok, true);
+  const release = holdMaintenance(dir, "restoring a backup");
+  try {
+    const r = await rs(dir, "start");
+    assert.equal(r.ok, false);
+    assert.match(r.error, /busy restoring a backup/);
+  } finally {
+    release();
+  }
+});
+
+test("stop never ends a process that only has the server's old pid", { timeout: 60_000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "remote-cli-"));
+  // Another program that now has the pid the lock names (the server crashed and the pid was reused).
+  const other = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { windowsHide: true, stdio: "ignore" });
+  await new Promise((r) => other.once("spawn", r));
+  try {
+    writeFileSync(join(dir, "dashboard.lock"), JSON.stringify({
+      pid: other.pid, host: hostname(), nonce: "a".repeat(32), startedAt: new Date().toISOString(),
+      processStartedAt: Date.now(), entry: join(dir, "apps", "dashboard", "server", "main.ts"),
+    }));
+    await assert.rejects(stopServer({ dataDir: dir, authFile: join(dir, "auth.json") }, 300), (e: Error) => e instanceof CliError && /can't confirm/.test(e.message));
+    assert.equal(other.exitCode, null);
+    assert.ok(!other.killed);
+    process.kill(other.pid!, 0); // Still alive.
+  } finally {
+    other.kill();
+  }
+});
+
+test("identity checks: elapsed times, matching starts and entries, stop requests", () => {
+  assert.equal(parseElapsed("05:07"), 307);
+  assert.equal(parseElapsed("1:02:03"), 3723);
+  assert.equal(parseElapsed("2-01:00:00"), 2 * 86400 + 3600);
+  assert.equal(parseElapsed("nope"), null);
+  const entry = process.platform === "win32" ? "C:\\r\\apps\\dashboard\\server\\main.ts" : "/r/apps/dashboard/server/main.ts";
+  const lock = { processStartedAt: 1_000_000, entry };
+  assert.ok(sameServer(lock, { startedAt: 1_000_400, command: `node ${entry}` }));
+  assert.ok(!sameServer(lock, { startedAt: 1_000_000 + 60_000, command: `node ${entry}` }), "started at another time");
+  assert.ok(!sameServer(lock, { startedAt: 1_000_000, command: "node other.js" }), "another program");
+  assert.ok(!sameServer({ processStartedAt: null, entry }, { startedAt: 1, command: entry }), "an old lock without identity is never matched");
+  assert.ok(!sameServer(lock, null), "unknown process");
+
+  const dir = mkdtempSync(join(tmpdir(), "remote-cli-"));
+  const file = join(dir, "dashboard.stop");
+  writeFileSync(file, "123");
+  assert.ok(!stopRequested(file, 123, "n".repeat(32)), "a bare pid isn't a stop request");
+  writeFileSync(file, JSON.stringify({ pid: 123, nonce: "x" }));
+  assert.ok(!stopRequested(file, 123, "n".repeat(32)));
+  writeFileSync(file, JSON.stringify({ pid: 124, nonce: "n".repeat(32) }));
+  assert.ok(!stopRequested(file, 123, "n".repeat(32)));
+  writeFileSync(file, JSON.stringify({ pid: 123, nonce: "n".repeat(32) }));
+  assert.ok(stopRequested(file, 123, "n".repeat(32)));
+  assert.ok(!stopRequested(file, 123, null), "a process holding no lock can't be asked");
 });

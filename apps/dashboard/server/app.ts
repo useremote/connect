@@ -161,13 +161,44 @@ export function createApp({ dev = false, tls }: { dev?: boolean; tls?: Tls } = {
   return server;
 }
 
-export function startServer({ dev = false, tls }: { dev?: boolean; tls?: Tls } = {}): Promise<Server> {
-  const server = createApp({ dev, tls });
-  return new Promise((resolve, reject) => {
+const listen = (server: Server, host: string) =>
+  new Promise<void>((resolve, reject) => {
     server.once("error", reject);
-    server.listen(config.port, config.host, () => {
+    server.listen(config.port, host, () => {
       server.off("error", reject);
-      resolve(server);
+      resolve();
     });
   });
+
+/**
+ * Listens on config.host, and on each of config.extraHosts with a second listener that hands its requests and
+ * upgrades to the first, so routes, WebSockets and counts see one server. Closing the first closes the others;
+ * setSecureContext on the first reaches them too.
+ */
+export async function startServer({ dev = false, tls }: { dev?: boolean; tls?: Tls } = {}): Promise<Server> {
+  const server = createApp({ dev, tls });
+  await listen(server, config.host);
+  const extra: Server[] = [];
+  try {
+    for (const host of config.extraHosts) {
+      const opts = { key: tls?.key, cert: tls?.cert, minVersion: "TLSv1.2" as const };
+      const next = tls ? (createTlsServer(opts) as unknown as Server) : createServer();
+      next.on("request", (req, res) => server.emit("request", req, res));
+      next.on("upgrade", (req, socket, head) => server.emit("upgrade", req, socket, head));
+      await listen(next, host);
+      extra.push(next);
+    }
+  } catch (e) {
+    for (const s of [server, ...extra]) s.close();
+    throw e;
+  }
+  if (extra.length) {
+    server.once("close", () => extra.forEach((s) => { s.close(); s.closeAllConnections?.(); }));
+    const own = (server as unknown as { setSecureContext?: (o: object) => void }).setSecureContext?.bind(server);
+    if (own) (server as unknown as { setSecureContext: (o: object) => void }).setSecureContext = (o: object) => {
+      own(o);
+      for (const s of extra) (s as unknown as { setSecureContext: (o: object) => void }).setSecureContext(o);
+    };
+  }
+  return server;
 }
