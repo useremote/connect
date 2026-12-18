@@ -10,7 +10,7 @@ For build commands see [development](../../docs/development.md), for settings [c
 
 Dev builds are named **Remote Host (Dev)**. The main window and Settings each have a minimum size of 560 by 420. First launch opens a setup walkthrough for permissions, the virtual display driver and pairing. To run it again, open **Settings > Setup walkthrough > Open setup**.
 
-The main window shows **Health**, **Pair**, **Access** and **Updates**. Use **Start** or **Stop** under **Access**. The gear opens Settings in a separate window. Streams and Files work while Settings is open. Close Settings to accept new terminal or power requests.
+The main window shows **Health**, **Pair**, **Access** and **Updates**. Use **Start** or **Stop** under **Access**. The gear and the tray's Settings item open the Settings tab. Streams and Files work while Settings is visible. Return to Home or hide the window to accept new terminal or power requests.
 
 - Use the notification area menu for **Disconnect now**, **Reconnect**, **Emergency lock** and **Force quit**. Unlock from the main window. Lock and unlock events appear in dashboard History after the host reports them.
 - On Control and View Only streams, the host protects Remote Host windows, including Settings. The stream shows **Hidden during stream** over their captured areas.

@@ -976,7 +976,7 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                                 crate::sync_identity(&data);
                                 continue;
                             }
-                            Some(op @ ("terminal-open" | "power")) if crate::SETTINGS_OPEN.load(std::sync::atomic::Ordering::SeqCst) => {
+                            Some(op @ ("terminal-open" | "power")) if crate::tray::settings_tab_visible() => {
                                 settings_refusal(true, op, id).unwrap()
                             }
                             Some("paired") if !validated => {

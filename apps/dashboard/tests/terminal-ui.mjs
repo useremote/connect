@@ -282,7 +282,7 @@ async function desktop(connected, width) {
   await page.addInitScript(({ connected, name }) => {
     const status = {
       device: { name, type: "desktop", synced: true }, systemName: name,
-      running: connected, connected, paired: true, streaming: false, uptime: 0, appUptime: 0, startup: false,
+      running: connected, connected, paired: true, setupComplete: true, streaming: false, uptime: 0, appUptime: 0, startup: false,
       startupMinimized: false, locked: false, held: false, dashboard: location.origin, dashboardFixed: false,
       settings: { autoEngine: false, keepInTray: true, notifyViewers: true, shareHealth: false, allow: {} },
       settingsProblem: null, powerSettings: { editable: true, allowed: [], supported: [] },
@@ -291,8 +291,10 @@ async function desktop(connected, width) {
     window.calls = [];
     window.openTerminal = () => (status.terminal.active = { owner: "Owner", since: Math.floor(Date.now() / 1000) });
     window.__TAURI_INTERNALS__ = {
-      metadata: { currentWindow: { label: "settings" } }, transformCallback: () => 1,
+      metadata: { currentWindow: { label: "main" } }, transformCallback: () => 1,
       invoke: async (command, args) => {
+        if (command === "take_settings_request") return false;
+        if (command === "set_settings_tab_active") return;
         if (command === "status") return structuredClone(status);
         if (command === "set_terminal_permission") {
           window.calls.push([command, args]);
@@ -315,6 +317,7 @@ async function desktop(connected, width) {
     };
   }, { connected, name });
   await page.goto(origin + "/mock-desktop-terminal");
+  await page.getByRole("tab", { name: "Settings" }).click();
   const allow = page.getByRole("switch", { name: "Allow remote terminal" });
   await page.getByText("Remote terminal", { exact: true }).waitFor();
   await allow.scrollIntoViewIfNeeded();

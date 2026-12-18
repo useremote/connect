@@ -26,8 +26,6 @@ use bridge::{Bridge, Policy};
 use settings::Settings;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
-static SETTINGS_OPEN: AtomicBool = AtomicBool::new(false);
-
 fn shortcut(value: Option<&str>) -> Result<Option<Shortcut>, String> {
     let Some(value) = value.map(str::trim).filter(|s| !s.is_empty()) else { return Ok(None) };
     let key = value.parse::<Shortcut>().map_err(|_| "Invalid keyboard shortcut.")?;
@@ -54,32 +52,21 @@ fn configure_webview(window: &tauri::WebviewWindow) -> tauri::Result<()> {
 
 #[tauri::command]
 async fn open_settings(app: AppHandle) -> Result<(), String> {
-    if let Some(window) = app.get_webview_window("settings") {
-        let _ = window.unminimize();
-        return window.set_focus().map_err(|e| e.to_string());
-    }
-    if SETTINGS_OPEN.swap(true, Ordering::SeqCst) { return Ok(()); }
-    let result = tauri::WebviewWindowBuilder::from_config(&app, app.config().app.windows.iter()
-        .find(|config| config.label == "settings").expect("settings window config"))
-        .and_then(|builder| builder.devtools(cfg!(debug_assertions)).build());
-    let result = match result {
-        Ok(window) => {
-            let result = match configure_webview(&window) {
-                Ok(()) => match window.set_title(&format!("{} settings", channel::display_name())) {
-                    Ok(()) => tray::show_settings(&window).await,
-                    Err(error) => Err(error),
-                },
-                Err(error) => Err(error),
-            };
-            if result.is_err() { let _ = window.destroy(); }
-            result
-        }
-        Err(error) => Err(error),
-    };
-    if result.is_err() { SETTINGS_OPEN.store(false, Ordering::SeqCst); }
-    result.map_err(|e| e.to_string())
+    let handle = app.clone();
+    tray::on_window_thread(&app, move || tray::show_settings(&handle))
+        .await
+        .map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+fn set_settings_tab_active(active: bool) {
+    tray::set_settings_tab_active(active);
+}
+
+#[tauri::command]
+fn take_settings_request() -> bool {
+    tray::take_settings_request()
+}
 
 use std::{
     fs,
@@ -1437,10 +1424,6 @@ fn main() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            if window.label() == "settings" {
-                if matches!(event, tauri::WindowEvent::Destroyed) { SETTINGS_OPEN.store(false, Ordering::SeqCst); }
-                return;
-            }
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 if !QUITTING.load(Ordering::SeqCst) && virtual_display::changing() {
                     api.prevent_close();
@@ -1463,7 +1446,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![status, start, stop, pair, edit_device, set_dashboard, check_pairing_code, pair_with_code, discover_dashboards, open_pair_page,
             unpair, set_startup, export_diagnostics, check_update, install_update, open_release, finish_setup,
-            disconnect, reconnect, lock, unlock, save_settings, set_power_permission, set_terminal_permission, end_terminal, open_settings,
+            disconnect, reconnect, lock, unlock, save_settings, set_power_permission, set_terminal_permission, end_terminal, open_settings, take_settings_request, set_settings_tab_active,
             vdd::vdd_status, vdd::vdd_install, vdd::vdd_uninstall, vdd::vdd_restart, virtual_display_status, edit_displays, set_virtual_display, set_virtual_display_dashboard,
             transfer_status, set_transfer_policy, cancel_transfer, send_file])
         .run(context)
@@ -1476,13 +1459,12 @@ mod tests {
     use channel::Channel;
 
     #[test]
-    fn desktop_windows_have_minimum_dimensions() {
+    fn desktop_has_one_window_with_minimum_dimensions() {
         let config: tauri::Config = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
-        for (label, create) in [("main", true), ("settings", false)] {
-            let window = config.app.windows.iter().find(|window| window.label == label).unwrap();
-            assert_eq!((window.min_width, window.min_height), (Some(560.), Some(420.)));
-            assert_eq!(window.create, create);
-        }
+        let [window] = config.app.windows.as_slice() else { panic!("Expected one window") };
+        assert_eq!(window.label, "main");
+        assert!(window.create);
+        assert_eq!((window.min_width, window.min_height), (Some(560.), Some(420.)));
     }
 
     #[test]

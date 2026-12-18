@@ -22,20 +22,6 @@
         "visible": false,
         "zoomHotkeysEnabled": false,
         "backgroundColor": "#000000"
-      },
-      {
-        "label": "settings",
-        "create": false,
-        "title": "Remote Host settings",
-        "width": 720,
-        "height": 720,
-        "minWidth": 560,
-        "minHeight": 420,
-        "center": true,
-        "decorations": false,
-        "visible": false,
-        "zoomHotkeysEnabled": false,
-        "backgroundColor": "#000000"
       }
     ],
     "security": {

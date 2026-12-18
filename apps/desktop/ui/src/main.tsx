@@ -14,6 +14,7 @@ import { LayerCard } from "@cloudflare/kumo/components/layer-card";
 import { Radio } from "@cloudflare/kumo/components/radio";
 import { Switch } from "@cloudflare/kumo/components/switch";
 import { Toasty, createKumoToastManager } from "@cloudflare/kumo/components/toast";
+import { Tabs } from "@cloudflare/kumo/components/tabs";
 import { Text } from "@cloudflare/kumo/components/text";
 import { Tooltip, TooltipProvider } from "@cloudflare/kumo/components/tooltip";
 import {
@@ -98,7 +99,6 @@ type Status = {
 };
 
 const appWindow = getCurrentWindow();
-const isSettings = appWindow.label === "settings";
 for (const event of ["contextmenu", "dragstart", "dragover", "drop", "auxclick"]) {
   window.addEventListener(event, e => e.preventDefault(), true);
 }
@@ -217,7 +217,7 @@ function TitleBar({ paired, keepInTray, buildChannel }: { paired: boolean; keepI
     <header data-tauri-drag-region className="flex h-[58px] shrink-0 items-center gap-2.5 border-b border-kumo-line pr-3 pl-6">
       <BrandMark />
       <span data-tauri-drag-region className="text-base font-semibold text-kumo-default">
-        {buildChannel === "dev" ? "Remote Host (Dev)" : "Remote Host"}{isSettings && " settings"}
+        {buildChannel === "dev" ? "Remote Host (Dev)" : "Remote Host"}
       </span>
       <div data-tauri-drag-region className="flex-1 self-stretch" />
       <Badge appearance="dot" variant="neutral">
@@ -861,7 +861,6 @@ function useUpdates(running: boolean, engineVersion: string | undefined, onStatu
     else if (!result.releases.length) tell("No verified update is available", result.blocked);
   };
   useEffect(() => {
-    if (isSettings) return;
     void run(false);
     const timer = setInterval(() => void run(false), CHECK_EVERY_MS);
     return () => clearInterval(timer);
@@ -869,7 +868,7 @@ function useUpdates(running: boolean, engineVersion: string | undefined, onStatu
   // A new channel means a new check: the releases it takes differ.
   const firstChannel = useRef(channel);
   useEffect(() => {
-    if (isSettings || channel === firstChannel.current) return;
+    if (channel === firstChannel.current) return;
     firstChannel.current = channel;
     // What was offered belonged to the old channel: close any open confirmation, so installing asks again.
     setCheck((before) => (before ? { ...before, installable: false, releases: [], downgrade: undefined } : before));
@@ -1444,7 +1443,7 @@ function SetupWalkthrough({ status, onStatus, onPair, onFinish, onCancel, stop }
             </Row>
           </LayerCard>
         )}
-        {step === 4 && <p className="text-sm text-kumo-subtle">{status.paired ? "Your dashboard is paired." : "You can pair from the main window any time."}</p>}
+        {step === 4 && <p className="text-sm text-kumo-subtle">{status.paired ? "Your dashboard is paired." : "You can pair from the Home tab any time."}</p>}
         {error && <p role="alert" className="text-sm text-kumo-danger">{error}</p>}
         <div className="flex justify-between gap-2 border-t border-kumo-line pt-4">
           {step > 0 ? <Button type="button" disabled={busy || driverBusy} onClick={() => move(step - 1)}>Back</Button>
@@ -1468,7 +1467,29 @@ type SettingsDraft = {
   minimized?: boolean;
 };
 
+const hostTabs = [
+  { value: "home", label: "Home" },
+  { value: "settings", label: "Settings" },
+].map(tab => ({
+  ...tab,
+  render: <button id={`host-tab-${tab.value}`} aria-controls="host-panel" />,
+}));
+
 function App() {
+  const [tab, setTab] = useState("home");
+  const settingsSelected = tab === "settings";
+  const tabChange = useRef(0);
+  const selectTab = async (next: string, focus = false) => {
+    const change = ++tabChange.current;
+    try {
+      await invoke("set_settings_tab_active", { active: next === "settings" });
+      if (change !== tabChange.current) return;
+      setTab(next);
+      if (focus) document.getElementById(`host-tab-${next}`)?.focus();
+    } catch (e) {
+      fail("Couldn't switch tabs", e);
+    }
+  };
   const [status, setStatus] = useState<Status | null>(null);
   const [draft, setDraft] = useState<SettingsDraft>({});
   const [savingSettings, setSavingSettings] = useState(false);
@@ -1498,10 +1519,32 @@ function App() {
 
   useEffect(() => {
     invoke<Status>("status").then(setStatus, (e) => fail("Couldn't read this computer's status", e));
-    if (isSettings) {
-      void invoke<TransferStatus>("transfer_status").then(s => setTransfer(s.policy), e => fail("Couldn't read transfer settings", e));
-    }
   }, []);
+  useEffect(() => {
+    let active = true;
+    const selectSettings = async () => {
+      if (await invoke<boolean>("take_settings_request") && active) {
+        await selectTab("settings", true);
+      }
+    };
+    const report = (e: unknown) => fail("Couldn't open settings", e);
+    const unlisten = appWindow.listen("show-settings", () => void selectSettings().catch(report));
+    void unlisten.then(selectSettings).catch(report);
+    return () => {
+      active = false;
+      void unlisten.then(stop => stop(), () => {});
+    };
+  }, []);
+  useEffect(() => {
+    if (!settingsSelected || saving.current) return;
+    let active = true;
+    const version = statusVersion.current;
+    void invoke<TransferStatus>("transfer_status").then(
+      next => { if (active && version === statusVersion.current && !saving.current) setTransfer(next.policy); },
+      e => { if (active) fail("Couldn't read transfer settings", e); },
+    );
+    return () => { active = false; };
+  }, [settingsSelected]);
 
   const running = status?.running ?? false;
   const updates = useUpdates(running, status?.engineVersion, setStatus, fail, tell, status?.settings.updateChannel, status?.buildChannel);
@@ -1657,7 +1700,7 @@ function App() {
       void refresh();
     }
   };
-  const showSetup = !!status && (setupOpen || (!isSettings && !status.setupComplete));
+  const showSetup = !!status && (settingsSelected ? setupOpen : !status.setupComplete);
   const startStop = status && (running ? (
     <Button type="button" variant="destructive" icon={<StopCircleIcon />} loading={busy === "power"} onClick={power}>Stop</Button>
   ) : (
@@ -1668,9 +1711,12 @@ function App() {
 
   return (
     <div className="flex h-full flex-col">
-      <TitleBar paired={!!status?.paired} keepInTray={!isSettings && (status?.settings.keepInTray ?? true)} buildChannel={status?.buildChannel} />
-      {isSettings && running && !showSetup && <p role="status" className="border-b border-kumo-line px-8 py-3 text-sm text-kumo-default">Click Stop in the main window to change settings.</p>}
-      <main className={`grid min-h-0 flex-1 content-start gap-6 overflow-y-auto px-8 pt-6 pb-8 ${isSettings ? "settings-width" : "grid-cols-1"}`}>
+      <TitleBar paired={!!status?.paired} keepInTray={status?.settings.keepInTray ?? true} buildChannel={status?.buildChannel} />
+      <Tabs variant="underline" tabs={hostTabs} value={tab} onValueChange={next => void selectTab(next)}
+        className="shrink-0 border-b border-kumo-line px-8" indicatorClassName="motion-reduce:transition-none" />
+      <div id="host-panel" role="tabpanel" aria-labelledby={`host-tab-${tab}`} className="flex min-h-0 flex-1 flex-col">
+      {settingsSelected && running && !showSetup && <p role="status" className="border-b border-kumo-line px-8 py-3 text-sm text-kumo-default">Click Stop on the Home tab to change settings.</p>}
+      <main key={tab} className={`grid min-h-0 flex-1 content-start gap-6 overflow-y-auto px-8 pt-6 pb-8 ${settingsSelected ? "settings-width" : "grid-cols-1"}`}>
         {status?.locked && (
           <Banner
             variant="error"
@@ -1697,14 +1743,14 @@ function App() {
         )}
         {showSetup && (
           <SetupWalkthrough status={status} onStatus={setStatus} onPair={() => setDashboardOpen(true)}
-            onFinish={() => setSetupOpen(false)} onCancel={isSettings ? () => setSetupOpen(false) : undefined} stop={startStop} />
+            onFinish={() => setSetupOpen(false)} onCancel={settingsSelected ? () => setSetupOpen(false) : undefined} stop={startStop} />
         )}
-        {!isSettings && !showSetup && <>
+        {!settingsSelected && !showSetup && <>
         <div className="flex min-h-9 items-center gap-2">
           {status && <DeviceHeading linked={running} device={status.device} onEdit={() => setEditOpen(true)} />}
           {startStop}
           <Button shape="square" aria-label="Settings" title="Settings" icon={<GearSixIcon />}
-            onClick={() => void invoke("open_settings").catch(e => fail("Couldn't open settings", e))} />
+            onClick={() => void selectTab("settings", true)} />
         </div>
         <Section title="Pairing">
           <Row>
@@ -1750,7 +1796,7 @@ function App() {
         </Section>
         {updates.section}
         </>}
-        {isSettings && !showSetup && (
+        {settingsSelected && !showSetup && (
         <fieldset disabled={settingsBusy} className="grid min-w-0 gap-6 disabled:opacity-75">
         <Section title="General">
           <SettingRow
@@ -1900,7 +1946,7 @@ function App() {
         </fieldset>
         )}
       </main>
-      {isSettings && !showSetup && (
+      {settingsSelected && !showSetup && (
         <footer className="settings-width grid shrink-0 overflow-hidden px-8">
           <div className="flex flex-wrap items-center justify-end gap-2 border-t border-kumo-line py-3">
             <span role="status" className={`mr-auto text-sm ${saveProblem ? "text-kumo-danger" : "text-kumo-subtle"}`}>
@@ -1912,6 +1958,7 @@ function App() {
           </div>
         </footer>
       )}
+      </div>
       {updates.dialogs}
       <PairDialog open={dashboardOpen} status={status} onOpenChange={setDashboardOpen} onStatus={setStatus} />
       <EditDeviceDialog open={editOpen} device={status?.device ?? null} systemName={status?.systemName ?? ""} onOpenChange={setEditOpen} onSaved={setStatus} />

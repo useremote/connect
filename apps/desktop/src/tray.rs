@@ -2,8 +2,10 @@
 //!
 //! The icon's tooltip says what Remote is doing, so a stream is visible even with the
 //! window closed. Locking works from the menu; unlocking only in the window, where it asks first.
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use tauri::{
-    AppHandle, Manager, Wry,
+    AppHandle, Emitter, Manager, Wry,
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent},
 };
@@ -61,9 +63,11 @@ impl Shown {
 }
 
 pub fn build(app: &AppHandle) -> tauri::Result<Tray> {
+    let open = MenuItem::with_id(app, "open", "Open", true, None::<&str>)?;
+    let settings = MenuItem::with_id(app, "settings", "Settings", true, None::<&str>)?;
     let lock = MenuItem::with_id(app, "lock", "Emergency lock", true, None::<&str>)?;
     let force_quit = MenuItem::with_id(app, "force-quit", format!("Force quit {}", crate::channel::display_name()), true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&lock, &force_quit])?;
+    let menu = Menu::with_items(app, &[&open, &settings, &lock, &force_quit])?;
     let mut builder = TrayIconBuilder::with_id("main")
         .tooltip(crate::channel::display_name())
         .menu(&menu)
@@ -73,6 +77,8 @@ pub fn build(app: &AppHandle) -> tauri::Result<Tray> {
             // exactly when the person at this computer most needs a way out.
             "force-quit" => force_quit_now(),
             _ if restricted() => {}
+            "open" => show_main(app),
+            "settings" => { let _ = show_settings(app); }
             "lock" => crate::tray_lock(app),
             _ => {}
         })
@@ -214,15 +220,6 @@ pub(crate) async fn on_window_thread(
     recv.await.map_err(std::io::Error::other)?
 }
 
-pub async fn show_settings(window: &tauri::WebviewWindow) -> tauri::Result<()> {
-    let app = window.app_handle().clone();
-    let window = window.clone();
-    on_window_thread(&app, move || {
-        if restricted() { protect(&window, true)?; }
-        window.show()
-    }).await
-}
-
 fn set_window_privacy(app: &AppHandle, active: bool) -> tauri::Result<()> {
     for window in app.webview_windows().into_values() {
         protect(&window, active)?;
@@ -268,6 +265,33 @@ pub fn show_main(app: &AppHandle) {
     }
 }
 
+// Keep a request made during startup until the webview has registered its listener.
+static SETTINGS_REQUESTED: AtomicBool = AtomicBool::new(false);
+static SETTINGS_TAB_ACTIVE: AtomicBool = AtomicBool::new(false);
+static MAIN_VISIBLE: AtomicBool = AtomicBool::new(false);
+
+pub fn set_settings_tab_active(active: bool) {
+    SETTINGS_TAB_ACTIVE.store(active, Ordering::SeqCst);
+}
+
+pub fn settings_tab_visible() -> bool {
+    MAIN_VISIBLE.load(Ordering::SeqCst) && SETTINGS_TAB_ACTIVE.load(Ordering::SeqCst)
+}
+
+pub fn take_settings_request() -> bool {
+    SETTINGS_REQUESTED.swap(false, Ordering::SeqCst)
+}
+
+pub fn show_settings(app: &AppHandle) -> tauri::Result<()> {
+    let Some(window) = app.get_webview_window("main") else {
+        return Err(std::io::Error::other("Remote Host window is unavailable").into());
+    };
+    show_main_window(&window)?;
+    window.set_focus()?;
+    SETTINGS_REQUESTED.store(true, Ordering::SeqCst);
+    window.emit_to(window.label(), "show-settings", ())
+}
+
 pub fn show_main_window(window: &tauri::WebviewWindow) -> tauri::Result<()> {
     #[cfg(windows)]
     cloak(window, false)?;
@@ -275,6 +299,7 @@ pub fn show_main_window(window: &tauri::WebviewWindow) -> tauri::Result<()> {
     window.unminimize()?;
     #[cfg(windows)]
     AsRef::<tauri::Webview>::as_ref(window).show()?;
+    MAIN_VISIBLE.store(true, Ordering::SeqCst);
     Ok(())
 }
 
@@ -284,6 +309,7 @@ pub fn hide_main(window: &tauri::WebviewWindow) -> tauri::Result<()> {
     #[cfg(windows)]
     let webview = AsRef::<tauri::Webview>::as_ref(window).hide();
     window.hide()?;
+    MAIN_VISIBLE.store(false, Ordering::SeqCst);
     // DWM can keep drawing a hidden WebView2 window's last surface as a white, click-through rectangle,
     // which a stream then exposes or hides. Cloaking tells DWM to draw nothing for it until it is shown again.
     #[cfg(windows)]
