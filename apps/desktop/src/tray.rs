@@ -12,6 +12,7 @@ use tauri::{
 
 pub struct Tray {
     icon: TrayIcon<Wry>,
+    end_support: MenuItem<Wry>,
 }
 
 /// The facts the icon shows. Compared each second; the icon changes only when they do.
@@ -26,6 +27,8 @@ pub struct Shown {
     pub viewer: Option<String>,
     /// Who has a terminal open here, if anyone.
     pub terminal: Option<String>,
+    pub support: bool,
+    pub support_active: bool,
 }
 
 impl Shown {
@@ -34,6 +37,8 @@ impl Shown {
         if self.locked {
             return "Emergency lock is on".into();
         }
+        if self.support_active { return "Support session active".into(); }
+        if self.support { return "Waiting for support".into(); }
         if let Some(who) = &self.terminal {
             return format!("{who} has a terminal open here");
         }
@@ -67,7 +72,8 @@ pub fn build(app: &AppHandle) -> tauri::Result<Tray> {
     let settings = MenuItem::with_id(app, "settings", "Settings", true, None::<&str>)?;
     let lock = MenuItem::with_id(app, "lock", "Emergency lock", true, None::<&str>)?;
     let force_quit = MenuItem::with_id(app, "force-quit", format!("Force quit {}", crate::channel::display_name()), true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&open, &settings, &lock, &force_quit])?;
+    let end_support = MenuItem::with_id(app, "support-end", "End support session", false, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&open, &settings, &end_support, &lock, &force_quit])?;
     let mut builder = TrayIconBuilder::with_id("main")
         .tooltip(crate::channel::display_name())
         .menu(&menu)
@@ -76,6 +82,7 @@ pub fn build(app: &AppHandle) -> tauri::Result<Tray> {
             // Force quit is never gated: a stream with limited access hides and protects the window, and that is
             // exactly when the person at this computer most needs a way out.
             "force-quit" => force_quit_now(),
+            "support-end" => crate::support::support_end(),
             _ if restricted() => {}
             "open" => show_main(app),
             "settings" => { let _ = show_settings(app); }
@@ -91,11 +98,12 @@ pub fn build(app: &AppHandle) -> tauri::Result<Tray> {
         builder = builder.icon(icon.clone());
     }
     let icon = builder.build(app)?;
-    Ok(Tray { icon })
+    Ok(Tray { icon, end_support })
 }
 
 impl Tray {
     pub fn show(&self, shown: &Shown) {
+        let _ = self.end_support.set_enabled(shown.support);
         let _ = self.icon.set_tooltip(Some(shown.tooltip()));
     }
 }

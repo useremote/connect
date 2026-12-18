@@ -256,7 +256,7 @@ export const permissionRoutes: Routes = {
   // One call for everything the permissions panel edits: role, access and permissions for all of a User's devices,
   // which devices they reach, and when their access ends. Every rule is checked here, never only in the page.
   "PUT /api/users/:id/permissions": async (req, res, params) => {
-    const body = await jsonBody<{ role?: unknown; access?: unknown; permissions?: unknown; devices?: unknown; expiresInMinutes?: unknown; grants?: unknown }>(req);
+    const body = await jsonBody<{ role?: unknown; access?: unknown; permissions?: unknown; devices?: unknown; expiresInMinutes?: unknown; grants?: unknown; helpOthers?: unknown }>(req);
     const role = body.role;
     if (role !== undefined && role !== "Admin" && role !== "User") throw new HttpError(400, "Choose Admin or User.");
     if (body.access !== undefined && !isAccess(body.access)) throw new HttpError(400, "Choose an access level.");
@@ -295,6 +295,12 @@ export const permissionRoutes: Routes = {
         if (actorRole !== "Owner") throw new HttpError(403, "Only the Owner can promote or demote Admins.");
         requireStepUp(d, token);
         applyRole(d, userId, role);
+      }
+      if (body.helpOthers !== undefined) {
+        const account = memberAccount(d, userId);
+        if (!account || target !== "User" || typeof body.helpOthers !== "boolean") throw new HttpError(400, "Choose a User account.");
+        if (body.helpOthers && !account.helpOthers) requireStepUp(d, token);
+        account.helpOthers = body.helpOthers;
       }
       const touches = body.access !== undefined || Object.keys(permissions).length > 0 || devices !== undefined || edits.length > 0;
       if (target === "Admin" && touches) throw new HttpError(400, "Admins have every permission on every device.");

@@ -1,3 +1,4 @@
+import { GetHelp, type SupportLink } from "./support";
 import { render } from "preact";
 import { Fragment, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { getVersion } from "@tauri-apps/api/app";
@@ -1698,12 +1699,14 @@ function App() {
   const [setupOpen, setSetupOpen] = useState(false);
   const [unpairOpen, setUnpairOpen] = useState(false);
   const [exported, setExported] = useState<string | null>(null);
+  const [supportLink, setSupportLink] = useState<SupportLink | null>(null);
   const [pairLink, setPairLink] = useState<PairLink | null>(null);
   // A remote-host:// link arrived (src/main.rs receive_link): check it in Rust and ask "Pair with <host>?".
   useEffect(() => {
     if (!status?.pendingLink) return;
-    invoke<PairLink | null>("take_pair_link").then(next => {
+    invoke<(PairLink & { support?: boolean }) | null>("take_pair_link").then(next => {
       if (!next) return;
+      if (next.support) { setSupportLink(next); return; }
       setPairLink(next);
       setDashboardOpen(true);
     }, e => fail("Couldn't use that link", e));
@@ -1918,6 +1921,7 @@ function App() {
       )}
       <main key={settingsOpen ? "settings" : "home"} aria-labelledby={settingsOpen ? "settings-heading" : undefined}
         className={`grid min-h-0 flex-1 content-start gap-6 overflow-y-auto px-8 pb-8 ${settingsOpen ? "settings-width pt-4" : "grid-cols-1 pt-6"}`}>
+        <GetHelp link={supportLink} clearLink={() => setSupportLink(null)} locked={!!status?.locked} />
         {status?.locked && (
           <Banner
             variant="error"

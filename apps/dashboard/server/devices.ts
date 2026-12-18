@@ -19,6 +19,8 @@ import { backgroundTune, focusStage, focusTimings, fullTune, HELD_REASON, Holds,
 import { enrollId, enrollProof, pairLink, pairLinkQr, PIN_PATTERN, sameMac, serverPin } from "./pairing-pin.ts";
 import { accessUntil, capabilities, grantFor, grantPermissions, isAccess, lower, maxAccess, mayTerminal, overrideRows, permissionsFor, permitsLine, policy, prunePermissions, rank, type Capabilities } from "./permissions.ts";
 
+import { consentMs, endSupport, mayHelp, redeemSupport, supportAccess, supportAudit, supportDevice, supportDevices, supportPreview, supportRoutes, sweepSupport, visibleSupport, type SupportDevice } from "./support.ts";
+
 // Close codes a viewer acts on. Only "host offline" and "access changed" are worth reconnecting after.
 export const Close = {
   ended: 4001, // stopped, revoked, expired or idle
@@ -36,7 +38,7 @@ export const Close = {
 } as const;
 
 /** `access` is this session's mode: the one the viewer chose, lowered to their maximum. `pending` holds a stream waiting for the owner. */
-type Viewer = { admin: boolean; user: string; /** The viewer's permanent account id, fixed at connect so a later revocation can't change it. */ person: string; /** Whether they were the Owner when they connected: the Owner's stream has controls others' don't. */ primary: boolean; device: string; /** The server's journal key (Owner.id), not an account. */ owner: string; lastSwitch?: number; /** When this viewer last asked to switch the virtual display. */ lastVirtual?: number; /** When this viewer last asked for engine statistics. */ lastStats?: number; socket: WebSocket; token: string; deviceId: string; access: Access; id: string; prefix: Buffer; started: number; lastInput: number; until: number; client: string; ip: string;
+type Viewer = { support?: SupportDevice; consent?: { clipboard: boolean; elevated: boolean }; admin: boolean; user: string; /** The viewer's permanent account id, fixed at connect so a later revocation can't change it. */ person: string; /** Whether they were the Owner when they connected: the Owner's stream has controls others' don't. */ primary: boolean; device: string; /** The server's journal key (Owner.id), not an account. */ owner: string; lastSwitch?: number; /** When this viewer last asked to switch the virtual display. */ lastVirtual?: number; /** When this viewer last asked for engine statistics. */ lastStats?: number; socket: WebSocket; token: string; deviceId: string; access: Access; id: string; prefix: Buffer; started: number; lastInput: number; until: number; client: string; ip: string;
   /** When the account file and permissions were last checked for this stream (permitted). */
   checked?: { stamp: string; at: number };
   inputGraceUntil?: number; grantId?: string; approved?: Access; caps: Capabilities; pending?: { codec: string; options: string; displayId: unknown; expires: number };
@@ -124,7 +126,7 @@ function probeHost(socket: WebSocket) {
   timing.sent = performance.now();
   socket.ping(String(timing.sent));
 }
-type Host = { socket: WebSocket; identity?: DeviceIdentity; viewer?: Viewer; health?: Health; seen: number; credentialHash: string };
+type Host = { support?: SupportDevice; socket: WebSocket; identity?: DeviceIdentity; viewer?: Viewer; health?: Health; seen: number; credentialHash: string };
 
 function healthReport(raw: string): (Health & System) | undefined {
   let h: Health & System & { op: string; files?: { restricted?: boolean } };
@@ -338,7 +340,9 @@ function pairIssued(ip: string, name: string, type: string) {
 }
 
 /** The highest mode this browser session may stream in on the device now. A session's own mode may be lower. */
-export const accessFor = maxAccess;
+export const accessFor = (d: AuthData, token: string | undefined, id: string) => supportAccess(d, token, id) ?? maxAccess(d, token, id);
+const streamUntil = (d: AuthData, token: string, id: string, access: Access) =>
+  Math.min(d.sessions[hashToken(token)]?.expiresAt ?? 0, supportDevice(id)?.expiresAt ?? accessUntil(d, token, id, access));
 
 function localMode(mode: Access, local?: LocalAllow): Access {
   return !local ? mode : !local.input ? "view" : !local.elevated ? lower(mode, "user") : mode;
@@ -354,6 +358,13 @@ function engineMode(access: Access, caps: Capabilities): EngineMode {
 function sessionCaps(d: AuthData, token: string, id: string, mode: Access) {
   const health = hosts.get(id)?.health;
   const local = health?.localAllow;
+  const support = hosts.get(id)?.support ?? supportDevice(id);
+  if (support) {
+    const consent = hosts.get(id)?.viewer?.consent;
+    const input = mode === "user" && local?.input === true;
+    return { input, clipboard: input && consent?.clipboard === true, elevated: input && health?.level === "administrative" && local?.elevated === true && consent?.elevated === true,
+      files: false, displays: false, audio: false };
+  }
   const caps = capabilities(d, token, id, localMode(mode, local));
   if (health && !health.restrictedFiles && !administrator(d, token)) caps.files = false;
   if (local) {
@@ -393,19 +404,24 @@ function stop(host: Host, code: number = Close.ended, reason = code === Close.ho
   closeRelay(viewer);
   const now = Date.now();
   for (const [key, entry] of resumable) if (entry.until <= now) resumable.delete(key);
-  if (code === Close.hostOffline || code === Close.accessChanged || code === Close.away || code === STREAM_RESTART_CLOSE || reason === "Viewer connection lost")
+  if (!viewer.support && (code === Close.hostOffline || code === Close.accessChanged || code === Close.away || code === STREAM_RESTART_CLOSE || reason === "Viewer connection lost"))
     resumable.set(resumeKey(viewer.token, viewer.deviceId), { approved: viewer.approved, grantId: viewer.grantId, idleFor: now - viewer.lastInput,
       until: code === Close.away && viewer.holdUntil ? Math.max(viewer.holdUntil, now + RESUME_MS) : now + RESUME_MS });
   else resumable.delete(resumeKey(viewer.token, viewer.deviceId));
-  if (code === Close.away && viewer.holdUntil)
+  if (!viewer.support && code === Close.away && viewer.holdUntil)
     {
     holds.hold({ deviceId: viewer.deviceId, person: viewer.person, sessionId: viewer.id, until: viewer.holdUntil, owner: viewer.owner, user: viewer.user, device: viewer.device, ip: viewer.ip });
     heldViewers.set(viewer.id, viewer);
   }
-  finishStream(viewer.id, reason);
-  activity(viewer.owner, viewer.user, "Session", reason, viewer.device, viewer.deviceId, viewer.ip);
+  if (!viewer.support) {
+    finishStream(viewer.id, reason);
+    activity(viewer.owner, viewer.user, "Session", reason, viewer.device, viewer.deviceId, viewer.ip);
+  } else if (code !== Close.denied) code = Close.ended;
   viewer.socket.close(code, reason === "Settings are open on this computer" ? reason : code === Close.hostOffline ? "Host offline" : code === Close.accessChanged ? "Access changed" : code === Close.away ? "Paused while away" : "Session ended");
-  if (!viewer.pending && host.socket.readyState === WebSocket.OPEN) host.socket.send(JSON.stringify({ op: "stop", id: viewer.id }));
+  if (viewer.support) {
+    if (viewer.pending) supportAudit(viewer.support, "denied", viewer.ip);
+    endSupport(viewer.support, now >= viewer.support.expiresAt ? "expired" : "ended");
+  } else if (!viewer.pending && host.socket.readyState === WebSocket.OPEN) host.socket.send(JSON.stringify({ op: "stop", id: viewer.id }));
 }
 
 /** What the host should run at: the quality the viewer asked for, lowered while its tab is away. */
@@ -453,7 +469,7 @@ const sameCaps = (a: Capabilities, b: Capabilities) => (Object.keys(a) as (keyof
 /** Ends or adjusts one live stream against the account file: revocation, a lowered maximum, expiry, idle and approval time. */
 function check(d: AuthData, host: Host, v: Viewer, idle: number) {
   const now = Date.now();
-  const max = maxAccess(d, v.token, v.deviceId);
+  const max = accessFor(d, v.token, v.deviceId);
   if (d.server.native_host_enabled === false) return stop(host, Close.ended, "Hosting disabled");
   if (!max) return stop(host, Close.ended, now >= v.until ? "Access expired" : "Access deleted or signed out");
   // Ownership moved (ownership.ts): the Owner's controls belong to the Owner's seat, so a stream that had them ends.
@@ -476,11 +492,10 @@ function check(d: AuthData, host: Host, v: Viewer, idle: number) {
     if (!sameCaps(v.caps, sessionCaps(d, v.token, v.deviceId, v.access))) return stop(host, Close.ended, "Permissions changed while waiting");
     return;
   }
-  const account = d.sessions[hashToken(v.token)];
-  v.until = Math.min(account?.expiresAt ?? 0, accessUntil(d, v.token, v.deviceId, v.access));
+  v.until = streamUntil(d, v.token, v.deviceId, v.access);
   if (now >= v.until) return stop(host, Close.ended, "Access expired");
   if (idle > 0 && v.access !== "view" && now - v.lastInput >= idle) return stop(host, Close.ended, "Idle timeout");
-  if (focusCheck(d, host, v, now)) return;
+  if (!v.support && focusCheck(d, host, v, now)) return;
   // Privacy and permission edits apply to the running stream. The viewer is told, and so is the host.
   const caps = sessionCaps(d, v.token, v.deviceId, v.access);
   // An engine started below full cannot use elevated keys, so they are never advertised until a reconnect.
@@ -524,12 +539,12 @@ export function revalidate() {
   for (const h of holds.expired(Date.now())) activity(h.owner, h.user, "Session", "Released the device after being away", h.device, h.deviceId, h.ip);
   const kept = new Set(holds.sessionIds());
   for (const id of heldViewers.keys()) if (!kept.has(id)) heldViewers.delete(id);
-  if (!hosts.size) return;
   try {
     const d = load();
+    sweepSupport(d);
     const idle = Number(d.server.session_idle_timeout_minutes ?? 30) * 60000;
     for (const [deviceId, host] of hosts) {
-      const device = d.devices.find(dev => dev.id === deviceId);
+      const device = supportDevice(deviceId) ?? d.devices.find(dev => dev.id === deviceId);
       if (!device?.credentialHash || device.credentialHash !== host.credentialHash) {
         stop(host, Close.ended, "Device removed");
         // Without an owner the account file is missing or new: that says nothing about this device, so the
@@ -551,9 +566,10 @@ function enroll(socket: WebSocket, ip: string) {
   const timeout = setTimeout(() => socket.terminate(), HELLO_MS);
   socket.once("message", (data, binary) => {
     clearTimeout(timeout);
-    let hello: { op?: unknown; name?: unknown; type?: unknown; code?: unknown; pinned?: unknown };
+    let hello: { op?: unknown; name?: unknown; type?: unknown; code?: unknown; pinned?: unknown; support?: unknown };
     try { hello = JSON.parse(data.toString()); } catch { return socket.close(Close.denied); }
     if (binary || hello?.op !== "enroll") return socket.close(Close.denied);
+    if (hello.support === true) return redeemSupport(socket, ip, hello.code, hello.pinned === true, normalizeCode);
     if (hello.pinned === true) {
       if (hello.code !== undefined) return socket.close(Close.denied);
       const type = typeof hello.type === "string" && DEVICE_TYPES.includes(hello.type) ? hello.type : "desktop";
@@ -617,14 +633,14 @@ function syncIdentity(host: Host, id: string, incoming: DeviceIdentity & { synce
   } else host.identity = { name, type, changedAt };
 }
 
-function register(socket: WebSocket, deviceId: string, owner: string, name: string, credentialHash: string, ip: string) {
+function register(socket: WebSocket, deviceId: string, owner: string, name: string, credentialHash: string, ip: string, support?: SupportDevice) {
   const previous = hosts.get(deviceId);
   if (previous) {
     stop(previous, Close.hostOffline);
     previous.socket.close(Close.replaced, "Replaced by a new connection");
   }
-  const host: Host = { socket, seen: Date.now(), credentialHash };
-  activity(owner, name, "Device", "Connected", name, deviceId, ip);
+  const host: Host = { socket, seen: Date.now(), credentialHash, support };
+  if (!support) activity(owner, name, "Device", "Connected", name, deviceId, ip);
   const timing: NonNullable<ReturnType<typeof hostTiming.get>> = { sent: -1 };
   hostTiming.set(socket, timing);
   socket.on("pong", data => {
@@ -635,10 +651,16 @@ function register(socket: WebSocket, deviceId: string, owner: string, name: stri
     timing.sent = -1;
   });
   hosts.set(deviceId, host);
-  powerHost(deviceId, socket, credentialHash);
-  wakeHost(deviceId, socket, credentialHash);
-  terminalHost(deviceId, socket, credentialHash);
-  filesHost(deviceId, socket, credentialHash, () => hosts.get(deviceId)?.health?.localAllow?.input);
+  if (support) {
+    support.socket = socket;
+    support.onEnd = () => stop(host, Close.ended, "Support ended");
+    supportAudit(support, "approved", ip);
+  } else {
+    powerHost(deviceId, socket, credentialHash);
+    wakeHost(deviceId, socket, credentialHash);
+    terminalHost(deviceId, socket, credentialHash);
+    filesHost(deviceId, socket, credentialHash, () => hosts.get(deviceId)?.health?.localAllow?.input);
+  }
   // The protocol lets the host app offer only updates this dashboard can serve.
   socket.send(JSON.stringify({ op: "paired", protocol: BRIDGE_PROTOCOL }));
   probeHost(socket);
@@ -646,14 +668,15 @@ function register(socket: WebSocket, deviceId: string, owner: string, name: stri
     stop(host, Close.hostOffline);
     if (hosts.get(deviceId) === host) {
       hosts.delete(deviceId);
-      activity(owner, name, "Device", "Disconnected", name, deviceId, ip);
+      if (support) endSupport(support);
+      else activity(owner, name, "Device", "Disconnected", name, deviceId, ip);
     }
   });
   socket.on("message", (data, binary) => {
-    if (hosts.get(deviceId) !== host || socket.readyState !== WebSocket.OPEN) return;
+    if (hosts.get(deviceId) !== host || socket.readyState !== WebSocket.OPEN || support && !supportDevice(deviceId)) return;
     if (binary && Buffer.isBuffer(data)) {
       // File manager downloads (files.ts) carry their own session id and need no stream.
-      if (filesFrame(deviceId, socket, data)) return;
+      if (!support && filesFrame(deviceId, socket, data)) return;
       const viewer = host.viewer;
       // Nothing reaches a viewer still waiting for approval.
       if (!viewer || viewer.pending || data.length < 18 || data.compare(viewer.prefix, 0, 16, 0, 16) !== 0) return;
@@ -666,7 +689,7 @@ function register(socket: WebSocket, deviceId: string, owner: string, name: stri
       if (data[16] === 5) {
         // Engine statistics (type 5), asked for by the stats overlay. Like a host's encoders and load, they are the
         // owner's: other viewers never ask, and a record that reaches one anyway goes no further.
-        if (!viewer.primary || data.length > 17 + ENGINE_STATS_MAX || viewer.socket.readyState !== WebSocket.OPEN) return;
+        if (support || !viewer.primary || data.length > 17 + ENGINE_STATS_MAX || viewer.socket.readyState !== WebSocket.OPEN) return;
         let engineStats;
         try { engineStats = readEngineStats(JSON.parse(data.subarray(17).toString("utf8"))); } catch { /* malformed: dropped */ }
         if (engineStats) viewer.socket.send(JSON.stringify({ engineStats }));
@@ -689,10 +712,11 @@ function register(socket: WebSocket, deviceId: string, owner: string, name: stri
     if (!binary && host.viewer && Date.now() >= host.viewer.until) recheck(host, host.viewer);
     if (!binary && Buffer.isBuffer(data) && hostTransfer(host.viewer, host.viewer?.id, data)) return;
     // File manager messages (files.ts) have their own size limit: a folder listing can be long. Health reports go on.
-    if (!binary && Buffer.isBuffer(data) && filesMessage(deviceId, socket, data)) return;
+    if (!support && !binary && Buffer.isBuffer(data) && filesMessage(deviceId, socket, data)) return;
     if (binary || !Buffer.isBuffer(data) || data.length > 16384) return socket.close(Close.denied);
     const message = data.toString();
-    if (message === "unpair") {
+    if (support && message === "support-end") return endSupport(support);
+    if (!support && message === "unpair") {
       try {
         update(d => {
           const dev = d.devices.find(x => x.id === deviceId && x.credentialHash === host.credentialHash);
@@ -706,18 +730,22 @@ function register(socket: WebSocket, deviceId: string, owner: string, name: stri
       return;
     }
     // Power answers, and the actions a health report offers (power.ts). Terminal messages (terminal.ts).
-    if (powerMessage(deviceId, socket, message)) return;
-    if (wakeMessage(deviceId, socket, message)) return; // relay answers, and network details in health reports (wake.ts)
-    if (terminalMessage(deviceId, socket, message)) return;
+    if (!support && powerMessage(deviceId, socket, message)) return;
+    if (!support && wakeMessage(deviceId, socket, message)) return; // relay answers, and network details in health reports (wake.ts)
+    if (!support && terminalMessage(deviceId, socket, message)) return;
     const report = healthReport(message);
     if (report) {
       const identity = JSON.parse(message).identity;
-      if (identity && typeof identity === "object") {
+      if (!support && identity && typeof identity === "object") {
         try { syncIdentity(host, deviceId, identity); }
         catch { return socket.close(1011, "Could not sync device"); }
       }
       const { os, version, hardware, ...health } = report;
-      if (os || version) systems.set(deviceId, { os, version, hardware });
+      if (!support && (os || version)) systems.set(deviceId, { os, version, hardware });
+      if (support) {
+        delete health.virtualDisplay;
+        if (health.localAllow) health.localAllow.displays = false;
+      }
       host.health = health;
       host.seen = Date.now();
       if (!health.enabled) stop(host, Close.ended, "Engine stopped");
@@ -726,6 +754,20 @@ function register(socket: WebSocket, deviceId: string, owner: string, name: stri
     if (message.startsWith("{")) {
       try {
         const reply = JSON.parse(message);
+        if (support && reply?.op === "support-consent") {
+          const viewer = host.viewer;
+          if (!viewer?.pending || reply.id !== viewer.id) return;
+          const d = load();
+          check(d, host, viewer, idleLimit(d));
+          if (host.viewer !== viewer || !viewer.pending) return;
+          if (reply.allow !== true) return stop(host, Close.denied, "Approval denied");
+          viewer.consent = { clipboard: reply.clipboard === true, elevated: reply.elevated === true };
+          viewer.caps = sessionCaps(d, viewer.token, deviceId, viewer.access);
+          viewer.engine = engineMode(viewer.access, viewer.caps);
+          supportAudit(support, "stream approved", ip);
+          begin(host, viewer, viewer.pending.codec, viewer.pending.options, viewer.pending.displayId);
+          return;
+        }
         if (reply?.op === "stream-refused") {
           if (host.viewer && reply.id === host.viewer.id) stop(host, Close.ended, "Settings are open on this computer");
           return;
@@ -747,8 +789,9 @@ function attach(socket: WebSocket, token: string, deviceId: string, client: stri
     clearTimeout(timeout);
     let d: AuthData;
     try { d = load(); } catch { return socket.close(1011, "Authorization unavailable"); }
-    const device = d.devices.find(x => x.id === deviceId);
-    const max = maxAccess(d, token, deviceId);
+    const support = supportDevice(deviceId);
+    const device = support ?? d.devices.find(x => x.id === deviceId);
+    const max = accessFor(d, token, deviceId);
     if (!max || !device || binary || d.server.native_host_enabled === false) return socket.close(Close.denied);
     const host = hosts.get(deviceId);
     // Until the first health report the host's local lock and privacy limits are unknown, so nobody attaches.
@@ -761,6 +804,7 @@ function attach(socket: WebSocket, token: string, deviceId: string, client: stri
     // An administrator may take over a session they could end: the Owner anyone's, an Admin a User's.
     const mayEnd = (v: Viewer | undefined) => !!admin && (!v || mayDisconnect(roleOf(d, admin.id), sessionRole(d, v.token) ?? "User", v.person === admin.id));
     const takeover = !!previous && mayEnd(previous) && prefs.replaceSession === previous.id;
+    if (previous && support) return socket.close(Close.busy, "Support session already requested");
     if (previous && !takeover && !(previous.pending && mayEnd(previous))) return socket.close(Close.busy, "Someone else is streaming this device");
     // The mode the viewer chose for this session, lowered to what they may use now and never raised.
     // Viewers from before the choice send none and get their maximum.
@@ -784,8 +828,8 @@ function attach(socket: WebSocket, token: string, deviceId: string, client: stri
     const grantId = grantFor(d, person.id, deviceId)?.id;
     const prior = resumable.get(resumeKey(token, deviceId));
     const resumed = prior && prior.until > now && prior.grantId === grantId ? prior : undefined;
-    const until = Math.min(d.sessions[hashToken(token)]!.expiresAt, accessUntil(d, token, deviceId, access));
-    const viewer: Viewer = { admin: !!admin, grantId, prefix, user: person.name, person: person.id, primary: person.id === ownerUserId(d), device: device.name, owner: d.owner!.id, id, socket, deviceId, token, access, started: now,
+    const until = streamUntil(d, token, deviceId, access);
+    const viewer: Viewer = { support, admin: !!admin, grantId, prefix, user: person.name, person: person.id, primary: person.id === ownerUserId(d), device: device.name, owner: d.owner!.id, id, socket, deviceId, token, access, started: now,
       lastInput: now - (resumed?.idleFor ?? 0), until, client, ip, caps: sessionCaps(d, token, deviceId, access), engine: access, ceiling: { kbps: 0, fps: 0 } };
     viewer.engine = engineMode(viewer.access, viewer.caps);
     let codec: string, options: string;
@@ -852,7 +896,7 @@ function attach(socket: WebSocket, token: string, deviceId: string, client: stri
       if (line === "stats") {
         // The stats overlay polls the engine (engine README, "Stream statistics"). Owner only, at most about once a
         // second, and not activity. Hosts and engines that don't answer simply leave the overlay's host rows empty.
-        if (!viewer.primary || (viewer.lastStats !== undefined && now - viewer.lastStats < 900)) return;
+        if (support || !viewer.primary || (viewer.lastStats !== undefined && now - viewer.lastStats < 900)) return;
         viewer.lastStats = now;
         return host.socket.send(JSON.stringify({ op: "stats", id }));
       }
@@ -889,6 +933,12 @@ function attach(socket: WebSocket, token: string, deviceId: string, client: stri
       viewer.lastInput = now;
       host.socket.send(JSON.stringify({ op: "input", id, line }));
     });
+    if (support) {
+      viewer.pending = { codec, options, displayId: -1, expires: Math.min(until, now + consentMs) };
+      socket.send(JSON.stringify({ pending: "approval" }));
+      host.socket.send(JSON.stringify({ op: "support-request", id, access, viewer: person.name }));
+      return;
+    }
     const approved = resumed?.approved && rank(resumed.approved) >= rank(access);
     viewer.approved = approved ? resumed?.approved : undefined;
     if (policy(d, deviceId).requireApproval && !admin && !approved) {
@@ -910,18 +960,20 @@ function begin(host: Host, viewer: Viewer, codec: string, options: string, displ
   // Back from being away: the held slot is theirs again.
   if (holds.get(viewer.deviceId, Date.now())?.person === viewer.person) holds.release(viewer.deviceId);
   try {
-    beginStream(viewer.owner, viewer.id, viewer.person, viewer.user, viewer.device, viewer.started, viewer.client, viewer.access);
+    if (!viewer.support) beginStream(viewer.owner, viewer.id, viewer.person, viewer.user, viewer.device, viewer.started, viewer.client, viewer.access);
   } catch {
     delete host.viewer;
     return viewer.socket.close(1011, "Cannot record session");
   }
-  activity(viewer.owner, viewer.user, "Session", viewer.access === "full" ? "Session started" : `Session started with ${viewer.access} access`, viewer.device, viewer.deviceId, viewer.ip);
+  if (!viewer.support) activity(viewer.owner, viewer.user, "Session", viewer.access === "full" ? "Session started" : `Session started with ${viewer.access} access`, viewer.device, viewer.deviceId, viewer.ip);
+  if (viewer.support) supportAudit(viewer.support, "connected", viewer.ip);
   viewer.socket.send(JSON.stringify({ codec, sessionId: viewer.id, access: viewer.access, displayId, permissions: viewer.caps, liveTune: host.health?.liveTune === true }));
   host.socket.send(JSON.stringify({ op: "start", id: viewer.id, admin: viewer.admin, access: viewer.engine, options, viewer: viewer.user, permissions: viewer.caps }));
   openRelay(viewer, { id: viewer.id, viewer: viewer.socket, host: host.socket,
     // Asked for every clipboard message and file chunk: a revocation applies to the very next one, not at the next timer pass.
     allowed: () => permitted(host, viewer),
-    log: text => activity(viewer.owner, viewer.user, "Session", text, viewer.device, viewer.deviceId, viewer.ip) });
+    log: text => viewer.support ? supportAudit(viewer.support, text, viewer.ip) :
+      activity(viewer.owner, viewer.user, "Session", text, viewer.device, viewer.deviceId, viewer.ip) });
 }
 
 const idleLimit = (d: AuthData) => Number(d.server.session_idle_timeout_minutes ?? 30) * 60000;
@@ -1069,6 +1121,23 @@ export function mountEngine(server: Server) {
     };
     try {
       const url = req.url ?? "";
+      if (url === "/api/support-preview") {
+        checkSameOrigin(req);
+        if (enrolling.clients.size >= enrollLimits.total) return reject("429 Too Many Requests");
+        enrolling.handleUpgrade(req, socket, head, ws => {
+          ws.on("error", () => ws.terminate());
+          const timer = setTimeout(() => ws.terminate(), HELLO_MS).unref();
+          ws.once("close", () => clearTimeout(timer));
+          ws.once("message", (data, binary) => {
+            clearTimeout(timer);
+            try {
+              const preview = !binary && supportPreview(data.toString());
+              ws.send(JSON.stringify(preview || null), () => ws.close(1000));
+            } catch { ws.close(1011); }
+          });
+        });
+        return;
+      }
       // Host apps are not browsers: refuse anything a web page could open.
       if (url === "/api/enroll" || url === "/api/host" || url === "/api/host/revoke" || url === emergencyLockPath) {
         if (req.headers.origin || req.headers.cookie) return reject();
@@ -1119,16 +1188,24 @@ export function mountEngine(server: Server) {
         const credential = auth.startsWith("Bearer ") ? auth.slice(7) : "";
         if (typeof deviceId !== "string" || !/^[a-f0-9]{32}$/.test(deviceId) || !/^[A-Za-z0-9_-]{43}$/.test(credential)) return reject("401 Unauthorized");
         const d = load();
-        const device = d.devices.find(x => x.id === deviceId);
+        const support = url === "/api/host" ? supportDevice(deviceId) : undefined;
+        if (support && (support.socket || support.claimUntil <= Date.now() || !visibleSupport(d, support.helper, support)))
+          return reject("401 Unauthorized");
+        const device = support ?? d.devices.find(x => x.id === deviceId);
         // Only this answer makes a host app forget its credential. An account file without an owner (wrong path,
         // fresh install) says nothing about the device, so hosts keep their credential and retry.
         if (!d.owner || !device || !credentialMatches(device.credentialHash, credential))
           return reject("401 Unauthorized", d.owner ? "X-Remote-Credential: revoked\r\n" : "");
+        if (support && req.headers["x-remote-support"] === "deny") {
+          supportAudit(support, "denied", clientAddress(req));
+          endSupport(support);
+          return reject();
+        }
         (url === emergencyLockPath ? lockEvents : desktop).handleUpgrade(req, socket, head, ws => {
           ws.on("error", () => ws.terminate());
           const ip = clientAddress(req);
           if (url === emergencyLockPath) receiveEmergencyLock(ws, deviceId, d.owner!.id, device.credentialHash!, ip);
-          else register(ws, deviceId, d.owner!.id, device.name, device.credentialHash!, ip);
+          else register(ws, deviceId, d.owner!.id, device.name, device.credentialHash!, ip, support);
         });
         return;
       }
@@ -1200,7 +1277,7 @@ function people(d: AuthData, only: string | undefined, lastSignIn: Map<string, s
       ...single, accountId: userId || "link " + (list[0]!.invite ?? list[0]!.id),
       canChangeRole: !!userId && (!!account || list.some(g => g.accepted)), id: single?.id ?? (userId ? "person " + userId : "link " + (list[0]!.invite ?? list[0]!.id)), username,
       initials: initial(account?.name || username), name: account?.name || username || "Unclaimed invitation",
-      role,
+      role, helpOthers: account?.helpOthers === true,
       // When access ends, and for a person not yet approved the hours it will last from approval.
       expiresAt: end === null ? null : new Date(end).toISOString(), pendingHours: userId ? accessHours(d, userId) : list[0]!.hours,
       allDevices: list.some(g => g.allDevices) || role === "Admin",
@@ -1323,19 +1400,23 @@ function pairWaiting(req: IncomingMessage, token: string, entry: Enrollment, dig
 }
 
 export const deviceRoutes: Routes = {
+  ...supportRoutes({ newCode, setupCode, normalizeCode }),
   "GET /api/dashboard": async (req, res) => {
     const d = load();
     const token = session(req);
     const account = identity(token, d);
     if (!account || !d.owner) throw denied();
     const owner = !!administrator(d, token);
-    const { history, events, lastSeen, lastSignIn } = records(d.owner.id, owner ? undefined : account.id);
-    const devices = d.devices.flatMap(dev => {
-      const maximum = accessFor(d, token, dev.id);
+    const { history, events, lastSeen, lastSignIn } = records(d.owner.id, owner ? undefined : account.id,
+      account.id === ownerUserId(d) ? undefined : account.id);
+    const support = supportDevices(d, account.id);
+    const devices = [...d.devices, ...support].flatMap(dev => {
+      const temporary = "kind" in dev ? dev as SupportDevice : undefined;
+      const maximum = temporary?.mode ?? accessFor(d, token, dev.id);
       if (!maximum) return [];
       const access = localMode(maximum, hosts.get(dev.id)?.health?.localAllow);
       const host = hosts.get(dev.id);
-      const online = host?.socket.readyState === WebSocket.OPEN;
+      const online = host?.socket.readyState === WebSocket.OPEN && (!temporary || !!host.health);
       // Members see whether the host is on and its monitors; load, uptimes, codecs and local limits are the owner's.
       const health = !online || !host.health ? undefined : owner ? host.health : { enabled: host.health.enabled, monitors: host.health.monitors, liveTune: host.health.liveTune } as Health;
       const system = systems.get(dev.id);
@@ -1343,10 +1424,11 @@ export const deviceRoutes: Routes = {
       const details = [["CPU", hw?.processor], ["GPU", hw?.graphics], ["Memory", hw?.ramMiB ? (hw.ramMiB / 1024).toFixed(1) + " GiB" : undefined],
         ["Engine revision", hw?.engine?.slice(0, 12)], ["Connection", online ? "Dashboard relay" : undefined]].filter(([, value]) => value);
       // Fields nobody has reported stay empty, and the pages hide them. Streams always pass through this dashboard.
-      return [{ id: dev.id, type: dev.type, name: dev.name, organization: owner ? dev.organization : undefined, access,
+      return [{ id: dev.id, type: dev.type, name: dev.name,
+        support: temporary && { helper: temporary.helperName, expiresAt: temporary.expiresAt, canConnect: temporary.helper === account.id }, organization: owner ? dev.organization : undefined, access,
         permissions: sessionCaps(d, token, dev.id, access), terminal: mayTerminal(d, token, dev.id),
         // Whether this person's account includes file transfer on the device, whatever its privacy settings say now.
-        fileTransfer: permissionsFor(d, token, dev.id).files, policy: policy(d, dev.id), settings: dev.settings,
+        fileTransfer: !temporary && permissionsFor(d, token, dev.id).files, policy: policy(d, dev.id), settings: dev.settings,
         status: !online ? "offline" : host.viewer || holds.get(dev.id, Date.now()) ? "connected" : "online", needsPairing: !dev.credentialHash, health,
         // Every viewer sees what kind each display is and where it sits, so they can group and arrange them. The
         // owner-only virtual display offer is not part of it.
@@ -1368,7 +1450,7 @@ export const deviceRoutes: Routes = {
     // are for Admins and the Owner.
     const myRole = roleOf(d, account.id);
     const sessions = [...[...hosts.values()].map(h => h.viewer), ...parked].flatMap(v => {
-      if (!v) return [];
+      if (!v || v.support && !visibleSupport(d, account.id, v.support)) return [];
       const person = identity(v.token, d);
       if (!person) return [];
       const their = roleOf(d, person.id);
@@ -1381,10 +1463,11 @@ export const deviceRoutes: Routes = {
     const up = Math.floor(process.uptime());
     const services = [{ id: "dashboard", name: "Remote", status: "running", version: config.version,
       uptime: Math.floor(up / 3600) + "h " + Math.floor(up / 60) % 60 + "m " + up % 60 + "s" }];
-    const hostInfo = [["Registered devices", String(devices.length)], ["Online devices", String(devices.filter(dev => dev.status !== "offline").length)],
+    const permanent = devices.filter(dev => !dev.support);
+    const hostInfo = [["Registered devices", String(permanent.length)], ["Online devices", String(permanent.filter(dev => dev.status !== "offline").length)],
       ["Active sessions", String(sessions.length)]];
     const temporary = overrideRows(d, owner ? undefined : account.id);
-    send(res, 200, { devices, users, sessions, overrides: temporary, history, events, services, hostInfo, me: selfView(d, account, token),
+    send(res, 200, { devices, mayHelp: mayHelp(d, account.id), users, sessions, overrides: temporary, history, events, services, hostInfo, me: selfView(d, account, token),
       personal: preferences(d, account), ...(owner ? { server: d.server } : {}) });
   },
   // Before pairing, the owner sees where the waiting computer connected from. The code is not used up.
@@ -1537,6 +1620,7 @@ export const deviceRoutes: Routes = {
     const host = [...hosts.values()].find(h => h.viewer?.id === params.id);
     const v = host?.viewer;
     if (!token || !host || !v || v.pending || v.token !== token || identity(token, d)?.id !== v.person) throw denied();
+    if (v.support) throw denied();
     const max = maxAccess(d, token, v.deviceId);
     if (!max || d.server.native_host_enabled === false ||
         rank(level) > rank(localMode(max, host.health?.localAllow))) throw denied();
@@ -1578,6 +1662,7 @@ export const deviceRoutes: Routes = {
       return send(res, 204);
     }
     if (!host || !v || !you) throw denied();
+    if (v.support && !visibleSupport(d, you.id, v.support)) throw denied();
     const own = v.token === session(req) || identity(v.token, d)?.id === you.id;
     if (!mayDisconnect(myRole, sessionRole(d, v.token) ?? "User", own)) throw denied();
     if (own) stop(host, Close.ended, "Ended by viewer");
@@ -1589,7 +1674,7 @@ export const deviceRoutes: Routes = {
       for (const [key, until] of denials) if (until <= now) denials.delete(key);
       if (pending) denials.set(v.person + ":" + v.deviceId, now + DENIAL_COOLDOWN_MS);
       stop(host, pending ? Close.denied : Close.ended, pending ? "Approval denied" : "Ended by administrator");
-      activity(d.owner!.id, you.name, "User", pending ? `Denied ${label} access` : `Ended ${label}'s session`, v.device, v.deviceId, clientAddress(req));
+      if (!v.support) activity(d.owner!.id, you.name, "User", pending ? `Denied ${label} access` : `Ended ${label}'s session`, v.device, v.deviceId, clientAddress(req));
     }
     send(res, 204);
   },
@@ -1598,7 +1683,7 @@ export const deviceRoutes: Routes = {
     if (!d.owner || !administrator(d, session(req))) throw denied();
     const host = [...hosts.values()].find(h => h.viewer?.id === params.id);
     const v = host?.viewer;
-    if (!host || !v?.pending) throw new HttpError(404, "That request is no longer waiting.");
+    if (!host || !v?.pending || v.support) throw new HttpError(404, "That request is no longer waiting.");
     // Checked again now: access may have changed while the request waited.
     check(d, host, v, idleLimit(d));
     if (host.viewer !== v || !v.pending) throw new HttpError(409, "That request ended before it was approved.");
@@ -1610,4 +1695,4 @@ export const deviceRoutes: Routes = {
   },
 };
 
-export const memberDevices = new Set(["POST /api/sessions/:id/access", "GET /api/dashboard", "DELETE /api/sessions/:id", "GET /api/devices/:id/allowed"]);
+export const memberDevices = new Set(["POST /api/support", "GET /api/support/:id", "DELETE /api/support/:id", "POST /api/sessions/:id/access", "GET /api/dashboard", "DELETE /api/sessions/:id", "GET /api/devices/:id/allowed"]);

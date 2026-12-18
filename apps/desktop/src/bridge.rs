@@ -284,6 +284,11 @@ impl Bridge {
         }
     }
 
+    pub fn resume_after_support(&self, running: bool) {
+        set(&self.state, |s| s.auto_pending = running);
+        self.hold(false);
+    }
+
     pub fn held(&self) -> bool {
         *self.hold.borrow()
     }
@@ -529,6 +534,18 @@ struct Proof<'a> {
 /// Redeems Add device's code at `origin` (see Bridge::pair_with_code) and saves the credential. Returns the pin to
 /// keep. Usable without a bridge, so other flows that start from a code or link can share it.
 pub(crate) async fn enroll(origin: &str, name: &str, kind: &str, code: &str, link_pin: Option<&str>, revocations: &Queue) -> Result<Option<String>, String> {
+    let (credential, pin, _) = redeem_code(origin, name, kind, code, link_pin, false).await?;
+    if crate::settings::locked() {
+        return Err("Remote access is locked on this computer. Unlock it, then pair again.".into());
+    }
+    revocations.save_active(origin, &credential)?;
+    Ok(pin)
+}
+
+/// The shared TLS enrollment exchange. The caller chooses whether the result is ever persisted.
+pub(crate) async fn redeem_code(origin: &str, name: &str, kind: &str, code: &str, link_pin: Option<&str>, support: bool)
+    -> Result<(DeviceCredential, Option<String>, Value), String>
+{
     let url = endpoint(origin, "/api/enroll")?;
     let known = link_pin.map(str::to_owned).or_else(|| crate::tls::pin_for(origin)).filter(|_| url.scheme() == "wss");
     let seen = Arc::new(Mutex::new(None));
@@ -555,21 +572,24 @@ pub(crate) async fn enroll(origin: &str, name: &str, kind: &str, code: &str, lin
     let Some(pin_seen) = first_contact else {
         // A pinned or trusted connection: the dashboard is who it says, so the code itself may go.
         socket
-            .send(Message::text(json!({ "op": "enroll", "name": name, "type": kind, "code": code }).to_string()))
+            .send(Message::text(json!({ "op": "enroll", "name": name, "type": kind, "code": code, "support": support }).to_string()))
             .await
             .map_err(|_| "The dashboard closed the connection.")?;
-        timeout(Duration::from_secs(15), await_enrollment(&mut socket, origin, revocations, None))
+        let (credential, data) = timeout(Duration::from_secs(15), enrollment_reply(&mut socket, None))
             .await
             .unwrap_or_else(|_| Err("The dashboard did not answer. Try again.".into()))?;
-        return Ok(known);
+        return Ok((credential, known, data));
     };
     if !crate::tls::pinnable(origin) {
         let _ = socket.close(None).await;
         return Err(UNTRUSTED.into());
     }
+    if support && crate::tls::valid_pin(code) {
+        return Err("This link is missing the dashboard certificate. Ask the helper for a fresh link.".into());
+    }
     let normalized: String = code.chars().filter(|c| *c != '-').collect();
     socket
-        .send(Message::text(json!({ "op": "enroll", "pinned": true, "name": name, "type": kind }).to_string()))
+        .send(Message::text(json!({ "op": "enroll", "pinned": true, "name": name, "type": kind, "support": support }).to_string()))
         .await
         .map_err(|_| "The dashboard closed the connection.")?;
     let nonce = timeout(Duration::from_secs(10), challenge(&mut socket)).await.unwrap_or_else(|_| Err("The dashboard did not answer. Try again.".into()))?;
@@ -579,10 +599,10 @@ pub(crate) async fn enroll(origin: &str, name: &str, kind: &str, code: &str, lin
         .await
         .map_err(|_| "The dashboard closed the connection.")?;
     let proof = Proof { code: &normalized, nonce: &nonce, pin: &pin_seen };
-    timeout(Duration::from_secs(15), await_enrollment(&mut socket, origin, revocations, Some(proof)))
+    let (credential, data) = timeout(Duration::from_secs(15), enrollment_reply(&mut socket, Some(proof)))
         .await
         .unwrap_or_else(|_| Err("The dashboard did not answer. Try again.".into()))?;
-    Ok(Some(pin_seen))
+    Ok((credential, Some(pin_seen), data))
 }
 
 /// The pinned enroll's nonce: 32 random bytes as unpadded base64url, from the dashboard's first answer.
@@ -615,10 +635,21 @@ async fn await_enrollment<S>(socket: &mut S, origin: &str, revocations: &Queue, 
 where
     S: StreamExt<Item = Result<Message, tungstenite::Error>> + SinkExt<Message> + Unpin,
 {
+    let (credential, _) = enrollment_reply(socket, proof).await?;
+    if crate::settings::locked() {
+        return Err("Remote access is locked on this computer. Unlock it, then pair again.".into());
+    }
+    revocations.save_active(origin, &credential)
+}
+
+async fn enrollment_reply<S>(socket: &mut S, proof: Option<Proof<'_>>) -> Result<(DeviceCredential, Value), String>
+where
+    S: StreamExt<Item = Result<Message, tungstenite::Error>> + SinkExt<Message> + Unpin,
+{
     loop {
         match timeout(SILENCE, socket.next()).await {
             Ok(Some(Ok(Message::Text(text)))) => {
-                let data: Value = serde_json::from_str(&text).unwrap_or_default();
+                let mut data: Value = serde_json::from_str(&text).unwrap_or_default();
                 if data["op"] != "enrolled" {
                     continue;
                 }
@@ -634,10 +665,8 @@ where
                 if !credential.valid() {
                     return Err("The dashboard sent an invalid credential. Select Pair to try again.".into());
                 }
-                if crate::settings::locked() {
-                    return Err("Remote access is locked on this computer. Unlock it, then pair again.".into());
-                }
-                return revocations.save_active(origin, &credential);
+                if let Some(fields) = data.as_object_mut() { fields.remove("credential"); }
+                return Ok((credential, data));
             }
             Ok(Some(Ok(Message::Ping(_)))) => {
                 let _ = socket.flush().await;
@@ -734,14 +763,14 @@ async fn supervise(origin: String, state: Shared, wake: Arc<Notify>, mut hold: w
 /// `uptime` is the computer's. The engine's is sent only while it runs; `os` only when Windows names itself.
 /// Without Share system details, only what the dashboard needs to work is sent: capture on or off, the computer's
 /// uptime (the protocol requires it), the displays to choose from and this app's version for update checks.
-fn health(enabled: bool, state: &Shared) -> Message {
+fn health(enabled: bool, state: &Shared, support: bool) -> Message {
     let policy = state.lock().unwrap().policy;
     let share = policy.share_health;
     let stats = crate::platform::stats();
     let mut report = if share { json!(stats) } else { json!({ "uptime": stats.uptime }) };
     report["op"] = json!("health");
     use tauri::Manager;
-    if let Some(host) = crate::APP.get().and_then(|app| app.try_state::<crate::Host>()) {
+    if let Some(host) = crate::APP.get().filter(|_| !support).and_then(|app| app.try_state::<crate::Host>()) {
         let device = host.device.lock().unwrap();
         report["identity"] = json!(&*device);
     }
@@ -766,21 +795,23 @@ fn health(enabled: bool, state: &Shared) -> Message {
     if let Some(codecs) = encoder_codecs() {
         report["codecs"] = codecs.clone();
     }
-    report["liveAccess"] = json!(true);
+    report["liveAccess"] = json!(!support);
     // This app and its engine take `tune` (bridge.rs tune_line): bitrate, frame rate and picture size change on a
     // running stream. Dashboards use it, instead of reconnecting, to adapt to the connection and to a hidden tab.
     report["liveTune"] = json!(true);
     // Power actions this computer allows now (power.rs). Empty unless opted in here and outside the lock.
-    report["power"] = json!(crate::power::advertised());
-    // Whether the owner may open a terminal now (terminal.rs). False unless allowed here and outside the lock.
-    report["terminal"] = json!(crate::terminal::advertised());
-    // What the dashboard's file manager may do now (files.rs): browse and download, and add and change files.
-    report["files"] = crate::files::advertised();
-    // Network details for Wake-on-LAN and whether this computer relays (wake.rs). Absent unless Share system details
-    // or waking others is on.
-    if let Some(wake) = crate::wake::report(share) { report["wake"] = wake; }
+    if !support {
+        report["power"] = json!(crate::power::advertised());
+        // Whether the owner may open a terminal now (terminal.rs). False unless allowed here and outside the lock.
+        report["terminal"] = json!(crate::terminal::advertised());
+        // What the dashboard's file manager may do now (files.rs): browse and download, and add and change files.
+        report["files"] = crate::files::advertised();
+        // Network details for Wake-on-LAN and whether this computer relays (wake.rs). Absent unless Share system details
+        // or waking others is on.
+        if let Some(wake) = crate::wake::report(share) { report["wake"] = wake; }
+    }
     let mut monitors = crate::platform::monitors();
-    report["virtualDisplay"] = crate::virtual_display::report(&monitors);
+    if !support { report["virtualDisplay"] = crate::virtual_display::report(&monitors); }
     monitors.truncate(64); // dashboard protocol limit
     report["monitors"] = json!(monitors);
     Message::text(report.to_string())
@@ -940,9 +971,42 @@ pub(crate) fn host_request(origin: &str, path: &str, credential: &DeviceCredenti
 }
 
 async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, hold: &mut watch::Receiver<bool>, revocations: Option<&Queue>) -> Ended {
+    session_link(origin, credential, state, hold, revocations, None).await
+}
+
+pub(crate) async fn decline_support(origin: &str, credential: &DeviceCredential, pin: Option<&str>) {
+    let Ok(mut request) = host_request(origin, "/api/host", credential) else { return };
+    request.headers_mut().insert("x-remote-support", tungstenite::http::HeaderValue::from_static("deny"));
+    let config = match pin {
+        Some(pin) => crate::tls::pinned_config(pin),
+        None => crate::tls::client_config(),
+    };
+    if let Ok(config) = config {
+        let _ = timeout(Duration::from_secs(3), connect_with(request, config)).await;
+    }
+}
+
+pub(crate) async fn support_link(origin: &str, credential: &DeviceCredential, pin: Option<&str>,
+    mut hold: watch::Receiver<bool>, access: Permissions)
+{
+    let state = Arc::new(Mutex::new(LinkState { running: true, policy: Policy { allow: access, share_health: false }, ..Default::default() }));
+    session_link(origin, credential, &state, &mut hold, None, Some(pin)).await;
+}
+
+async fn session_link(origin: &str, credential: &DeviceCredential, state: &Shared, hold: &mut watch::Receiver<bool>,
+    revocations: Option<&Queue>, support_pin: Option<Option<&str>>) -> Ended
+{
+    let support = support_pin.is_some();
     if !credential.valid() { return Ended::Revoked; }
     let Ok(request) = host_request(origin, "/api/host", credential) else { return Ended::Dropped("Invalid dashboard address.") };
-    let mut socket = match timeout(Duration::from_secs(10), connect_async(request)).await {
+    let connect = async {
+        match support_pin {
+            Some(Some(pin)) => connect_with(request, crate::tls::pinned_config(pin).map_err(std::io::Error::other)?).await,
+            Some(None) => connect_with(request, crate::tls::client_config().map_err(std::io::Error::other)?).await,
+            None => connect_async(request).await,
+        }
+    };
+    let mut socket = match timeout(Duration::from_secs(10), connect).await {
         Ok(Ok((socket, _))) => socket,
         // Only the dashboard's explicit answer means the device was removed. Any other refusal (a proxy, a
         // dashboard started with the wrong account file) is retried and the credential is kept.
@@ -961,6 +1025,9 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
     let mut deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let mut privacy = crate::tray::Privacy::default();
     let mut process: Option<Engine> = None;
+    let mut consent_task = None::<tokio::sync::oneshot::Receiver<(String, Option<Permissions>)>>;
+    let mut support_prompt_until = None;
+    let mut consent = None::<(String, Permissions)>;
     let mut options = String::new();
     let mut recovering = None::<Instant>;
     // What the active stream may do. Set at each start, before the engine launches.
@@ -984,6 +1051,15 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
         }
         transfers.sync(process.as_ref().map(|p| p.id.as_str()));
         let reply = tokio::select! {
+            decision = async { consent_task.as_mut().unwrap().await }, if consent_task.is_some() => {
+                consent_task = None;
+                support_prompt_until = None;
+                let Ok((id, granted)) = decision else { return Ended::Held };
+                consent = granted.map(|granted| (id.clone(), granted));
+                Message::text(json!({ "op": "support-consent", "id": id, "allow": granted.is_some(),
+                    "clipboard": granted.is_some_and(|p| p.clipboard), "elevated": granted.is_some_and(|p| p.elevated) }).to_string())
+            }
+            _ = async { tokio::time::sleep_until(support_prompt_until.unwrap()).await }, if support_prompt_until.is_some() => return Ended::Held,
             _ = tokio::time::sleep_until(deadline) => return Ended::Dropped("Dashboard timed out. Reconnecting..."),
             // The guard from wait_for is released inside the block, so releasing a hold never waits on this task.
             true = async { hold.wait_for(|h| *h).await.is_ok() } => {
@@ -999,6 +1075,7 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                 for msg in terminals.drain() {
                     let _ = timeout(Duration::from_secs(1), socket.send(Message::text(msg))).await;
                 }
+                if support { let _ = timeout(Duration::from_secs(1), socket.send(Message::text("support-end"))).await; }
                 let _ = timeout(Duration::from_secs(1), socket.close(None)).await;
                 return Ended::Held;
             }
@@ -1015,7 +1092,7 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                                 }
                             }
                         }
-                        health(enabled, state)
+                        health(enabled, state, support)
                     }
                     Control::DisplaysChanged(id, device) => {
                         if process.as_ref().is_some_and(|p| p.id == id) && !*hold.borrow() && !crate::settings::locked() {
@@ -1035,15 +1112,15 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                                 }
                             }
                         }
-                        health(enabled, state)
+                        health(enabled, state, support)
                     }
                     Control::Refresh => {
                         if !validated { continue; }
-                        health(enabled, state)
+                        health(enabled, state, support)
                     }
                 }
             }
-            _ = heartbeat.tick(), if validated => health(enabled, state),
+            _ = heartbeat.tick(), if validated => health(enabled, state, support),
             _ = async { tokio::time::sleep_until(pending_power.as_ref().unwrap().ready).await },
                 if pending_power.is_some() => {
                 let request = pending_power.take().unwrap();
@@ -1097,8 +1174,17 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                     Message::Text(raw) => {
                         let Ok(data) = serde_json::from_str::<Value>(&raw) else { continue; };
                         let id = data["id"].as_str().unwrap_or_default();
-                        if !dashboard_may(data["op"].as_str()) { continue; }
+                        let op = data["op"].as_str();
+                        if !dashboard_may(op) || support && !matches!(op, Some("paired" | "start" | "stop" | "input" | "tune" | "permissions" | "transfer" | "support-request")) {
+                            continue;
+                        }
                         match data["op"].as_str() {
+                            Some("support-request") if support && validated && process.is_none() && consent_task.is_none() && consent.is_none() => {
+                                let local = state.lock().unwrap().policy.allow;
+                                consent_task = Some(crate::support::request(id, data["access"].as_str(), local));
+                                support_prompt_until = Some(tokio::time::Instant::now() + crate::support::WAIT);
+                                continue;
+                            }
                             Some("identity") if validated => {
                                 crate::sync_identity(&data);
                                 continue;
@@ -1126,17 +1212,24 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                                     enabled = s.running && !crate::settings::locked();
                                 });
                                 heartbeat.reset();
-                                health(enabled, state)
+                                health(enabled, state, support)
                             }
                             Some("start") => {
-                                let (running, local) = { let s = state.lock().unwrap(); (s.running, s.policy.allow) };
+                                let (running, mut local) = { let s = state.lock().unwrap(); (s.running, s.policy.allow) };
+                                if support {
+                                    let Some((approved_id, granted)) = consent.take() else { return Ended::Held };
+                                    if approved_id != id || !crate::support::live() { return Ended::Held; }
+                                    local = local.intersect(granted);
+                                }
                                 if !validated || !enabled || process.is_some() || !running || crate::settings::locked() {
                                     Message::text(format!("ended {id}"))
                                 } else {
                                     // The dashboard's grant, narrowed by this computer. Anything it can't read counts as refused.
-                                    admin = data["admin"] == true;
+                                    admin = if support { local.elevated } else { data["admin"] == true };
                                     granted_access = data["access"].as_str().unwrap_or_default().to_owned();
+                                    if support && granted_access == "full" { granted_access = "elevated".into(); }
                                     allowed = Permissions::for_account(&granted_access, &data["permissions"], admin).and(local);
+                                    if support { allowed = allowed.intersect(local); }
                                     let access = allowed.engine_access_for(&granted_access);
                                     options = data["options"].as_str().unwrap_or_default().to_owned();
                                     if privacy.apply(access).await.is_ok() {
@@ -1152,6 +1245,7 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                                         }
                                     });
                                     if process.is_some() {
+                                        if support { crate::support::streaming(); }
                                         // What the stream may do after this computer's limits, not the dashboard's raw grant.
                                         transfers.begin(id, &json!({ "admin": admin, "clipboard": allowed.clipboard, "files": allowed.files }));
                                         continue;
@@ -1160,6 +1254,7 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                                 }
                             }
                             Some("stop") => {
+                                if support { return Ended::Held; }
                                 if process.as_ref().is_some_and(|p| p.id == id) {
                                     process = None;
                                     set(state, LinkState::clear_stream);
@@ -1169,6 +1264,7 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                             Some("input") => {
                                 if let Some(p) = process.as_mut().filter(|p| p.id == id) {
                                     let Some(line) = data["line"].as_str() else { continue; };
+                                    if support && (!crate::support::live() || line.starts_with("virtual ")) { continue; }
                     // The owner switching the virtual display. Handled here, never passed to the engine.
                     if line.starts_with("virtual ") {
                         let held = *hold.borrow();
@@ -1284,7 +1380,7 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                                 continue;
                             }
                             Some("transfer") => {
-                                if validated { transfers.on_text(id, &data["msg"]); }
+                                if validated && (!support || crate::support::live()) { transfers.on_text(id, &data["msg"]); }
                                 continue;
                             }
                             Some(op @ ("files-open" | "files-close" | "files")) => {
@@ -1321,7 +1417,7 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                         }
                     }
                     Message::Binary(frame) => {
-                        if validated {
+                        if validated && !support {
                             if frame.get(16) == Some(&0x12) { files.on_binary(&frame); } else { transfers.on_binary(&frame); }
                         }
                         continue;
@@ -1341,7 +1437,7 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
 /// own window (main.rs check_update and install_update are window commands, and no remote page can reach them).
 const DASHBOARD_OPS: &[&str] = &[
     "identity", "paired", "start", "stop", "input", "stats", "tune", "access", "permissions", "transfer", "wake", "power",
-    "files-open", "files", "files-close", "terminal-open", "terminal-input", "terminal-resize", "terminal-close",
+    "files-open", "files", "files-close", "terminal-open", "terminal-input", "terminal-resize", "terminal-close", "support-request",
 ];
 
 fn dashboard_may(op: Option<&str>) -> bool {
@@ -1648,6 +1744,40 @@ mod tests {
         let error = enroll(&origin, "Linked", "desktop", "K7QM2-XPA4R", Some(RSA_PIN), &Queue::load(None)).await.unwrap_err();
         assert_eq!(error, WRONG_KEY);
         assert!(!server.join().unwrap());
+    }
+
+    #[tokio::test]
+    async fn support_redemption_never_changes_a_saved_credential_or_pin() {
+        let (origin, server) = self_signed_dashboard(|socket| {
+            let hello = read_json(socket);
+            assert_eq!(hello["support"], true);
+            assert_eq!(hello["code"], "K7QM2-XPA4R");
+            socket.send(enrolled(None)).unwrap();
+        });
+        assert!(crate::credstore::load(&origin).is_none());
+        let (credential, pin, data) = redeem_code(&origin, "Support session", "desktop", "K7QM2-XPA4R", Some(EC_PIN), true).await.unwrap();
+        assert!(credential.valid());
+        assert_eq!(pin.as_deref(), Some(EC_PIN));
+        assert!(data.get("credential").is_none());
+        assert!(crate::credstore::load(&origin).is_none());
+        assert!(crate::tls::pin_for(&origin).is_none());
+        assert!(server.join().unwrap());
+    }
+
+    /// Run with a test dashboard's fixture certificate and a code from Help someone.
+    #[tokio::test]
+    #[ignore = "needs a running dashboard"]
+    async fn pinned_support_against_a_dashboard() {
+        let origin = std::env::var("REMOTE_E2E_ORIGIN").unwrap();
+        let code = std::env::var("REMOTE_E2E_CODE").unwrap();
+        let (credential, pin, offer) = redeem_code(&origin, "Support session", "desktop", &code, None, true).await.unwrap();
+        assert_eq!(pin.as_deref(), Some(EC_PIN));
+        assert_eq!(offer["access"], "view");
+        assert!(offer["helper"].is_string());
+        assert!(crate::credstore::load(&origin).is_none());
+        assert!(crate::tls::pin_for(&origin).is_none());
+        decline_support(&origin, &credential, pin.as_deref()).await;
+        assert!(redeem_code(&origin, "Support session", "desktop", &code, None, true).await.is_err());
     }
 
     /// Against a real dashboard serving the EC fixture certificate: REMOTE_E2E_ORIGIN and REMOTE_E2E_CODE come from

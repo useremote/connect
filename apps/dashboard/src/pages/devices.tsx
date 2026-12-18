@@ -11,6 +11,7 @@ import { deviceIcon } from "../lib/icons";
 import { Card, CopyButton, DashboardRefreshButton, LocalTimestamp, PageHeader, PinToggle, SearchInput, StatusBadge, statusLabel } from "../components/common";
 import { DeviceMenu } from "../components/dialogs";
 import { AppShell } from "../components/shell";
+import { HelpSomeone, SupportRows } from "../components/support";
 import { ConnectButton } from "../components/connect-button";
 
 const statusFilter: Record<string, string> = { all: "All statuses", ...statusLabel };
@@ -24,7 +25,9 @@ function setQuery(key: string, value: string) {
 
 export function DevicesPage() {
   const owner = useStore(s => isAdmin(s.me));
-  const devices = useStore((s) => s.devices);
+  const all = useStore((s) => s.devices);
+  const devices = all.filter(d => !d.support);
+  const mayHelp = useStore(s => s.mayHelp);
   const { query } = useLocation();
   const status = query.get("status") ?? "all";
   const group = query.get("group") ?? "";
@@ -46,6 +49,7 @@ export function DevicesPage() {
         actions={
           <>
             <DashboardRefreshButton />
+            {mayHelp && <HelpSomeone />}
             {owner && (
               <Button variant="primary" icon={<PlusIcon />} onClick={() => openDialog("add-device")}>
                 Add device
@@ -54,6 +58,7 @@ export function DevicesPage() {
           </>
         }
       />
+      <SupportRows devices={all.filter(d => d.support)} />
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-3 text-base text-kumo-subtle">
           <span>

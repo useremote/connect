@@ -73,20 +73,38 @@ const CONFIRM_FOR: Duration = Duration::from_secs(120);
 
 /// The one code waiting for the owner's confirmation, by a random id. Pairing takes only the id, once, so it connects
 /// exactly where the confirmation said, whatever else the window sends.
-static PENDING: std::sync::Mutex<Option<(String, PairingCode, Instant)>> = std::sync::Mutex::new(None);
+type PendingCode = std::sync::Mutex<Option<(String, PairingCode, Instant)>>;
+static PENDING: PendingCode = std::sync::Mutex::new(None);
+static SUPPORT: PendingCode = std::sync::Mutex::new(None);
 
 /// Holds a checked code for confirmation and returns its id. A newer code replaces it.
 pub fn hold_for_confirmation(code: PairingCode) -> Result<String, String> {
+    hold(&PENDING, code)
+}
+
+pub fn hold_support(code: PairingCode) -> Result<String, String> {
+    hold(&SUPPORT, code)
+}
+
+fn hold(pending: &PendingCode, code: PairingCode) -> Result<String, String> {
     let mut bytes = [0u8; 32];
     aws_lc_rs::rand::fill(&mut bytes).map_err(|_| "Couldn't prepare the pairing.")?;
     let id: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-    *PENDING.lock().unwrap() = Some((id.clone(), code, Instant::now() + CONFIRM_FOR));
+    *pending.lock().unwrap() = Some((id.clone(), code, Instant::now() + CONFIRM_FOR));
     Ok(id)
 }
 
 /// The code a confirmation id stands for, used up whether it matches or not, or None when wrong or expired.
 pub fn confirmed(id: &str) -> Option<PairingCode> {
-    let (held, code, until) = PENDING.lock().unwrap().take()?;
+    take(&PENDING, id)
+}
+
+pub fn confirmed_support(id: &str) -> Option<PairingCode> {
+    take(&SUPPORT, id)
+}
+
+fn take(pending: &PendingCode, id: &str) -> Option<PairingCode> {
+    let (held, code, until) = pending.lock().unwrap().take()?;
     (held == id && Instant::now() < until).then_some(code)
 }
 

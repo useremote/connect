@@ -29,12 +29,12 @@ export function clientName(userAgent: unknown) {
   return browser && system ? `${browser} on ${system}` : browser ?? system ?? "";
 }
 
-type Category = "Session" | "Device" | "Pairing" | "Sign-in" | "Settings" | "Invite" | "User" | "History" | "Power" | "Terminal" | "Files";
+type Category = "Session" | "Device" | "Pairing" | "Sign-in" | "Settings" | "Invite" | "User" | "History" | "Power" | "Terminal" | "Files" | "Security";
 /** The access a stream ran with. Journals from before it was recorded list it as unknown. */
 type Mode = "full" | "user" | "view";
 const MODES: readonly string[] = ["full", "user", "view"];
 /** Events about who may sign in, reach a device or change the record. The rest is ordinary activity. */
-const SECURITY: readonly string[] = ["Sign-in", "Pairing", "Invite", "User", "History", "Power", "Settings", "Terminal", "Files"];
+const SECURITY: readonly string[] = ["Sign-in", "Pairing", "Invite", "User", "History", "Power", "Settings", "Terminal", "Files", "Security"];
 const SECURITY_SQL = SECURITY.map(t => `'${t}'`).join(",");
 /** Ordinary activity rows kept. Security rows are never pruned, so a flood of sessions cannot erase them. */
 const ORDINARY_KEEP = Number(process.env.REMOTE_TEST_ORDINARY_KEEP) || 50_000;
@@ -382,7 +382,7 @@ export function recoverStreams() {
 type EventRow = { id: string; time: string; user: string; tag: string; text: string; target: string; ip: string; deviceId: string };
 type StreamRow = { id: string; user: string; device: string; started: number; ended: number; result: string; client: string | null; access: string | null };
 
-export function records(owner: string, member?: string) {
+export function records(owner: string, member?: string, supportActor?: string) {
   return journal(db => {
     // The owner reads exact counts of attempts that were not recorded.
     if (unwritten.size) writeCounts(db);
@@ -396,10 +396,13 @@ export function records(owner: string, member?: string) {
     });
     // Refused sign-ins are listed apart, so a flood of them cannot push other events out of the list, and in
     // turn by network, so one network's flood cannot push out another's.
-    const events = member ? [] : [
+    const ownSupport = member && supportActor ? db.prepare(`SELECT id,time,user,tag,text,target,ip,deviceId FROM activity
+      WHERE owner=? AND failure=0 AND tag='Security' AND userId=? ORDER BY time DESC, rowid DESC LIMIT 1000`).all(owner, supportActor) as EventRow[] : [];
+    const events = (member ? ownSupport : [
       // Security events are listed apart from ordinary activity, so a flood of sessions cannot push them out.
       ...db.prepare(`SELECT id,time,user,tag,text,target,ip,deviceId FROM activity WHERE owner=? AND failure=0 AND tag IN (${SECURITY_SQL})
-        AND NOT ${ROUTINE_SQL} ORDER BY time DESC, rowid DESC LIMIT 1000`).all(owner) as EventRow[],
+        AND (tag<>'Security' OR ? IS NULL OR userId=?) AND NOT ${ROUTINE_SQL}
+        ORDER BY time DESC, rowid DESC LIMIT 1000`).all(owner, supportActor ?? null, supportActor ?? null) as EventRow[],
       ...db.prepare(`SELECT id,time,user,tag,text,target,ip,deviceId FROM activity WHERE owner=? AND failure=0 AND ${ROUTINE_SQL}
         ORDER BY time DESC, rowid DESC LIMIT ?`).all(owner, ROUTINE_SHOWN) as EventRow[],
       ...db.prepare(`SELECT id,time,user,tag,text,target,ip,deviceId FROM activity WHERE owner=? AND failure=0 AND tag NOT IN (${SECURITY_SQL})
@@ -407,7 +410,7 @@ export function records(owner: string, member?: string) {
       ...db.prepare(`SELECT id,time,user,tag,text,target,ip,deviceId FROM (
           SELECT id,time,user,tag,text,target,ip,deviceId, rowid AS row, ${IN_TURN} AS turn FROM activity WHERE owner=? AND failure=1)
         ORDER BY turn, time DESC, row DESC LIMIT ?`).all(owner, failureLimits.shown) as EventRow[],
-    ].sort((a, b) => b.time.localeCompare(a.time)).map(e => ({ ...e, kind: SECURITY.includes(e.tag) ? "security" : "activity" }));
+    ]).sort((a, b) => b.time.localeCompare(a.time)).map(e => ({ ...e, kind: SECURITY.includes(e.tag) ? "security" : "activity" }));
     const seen = db.prepare("SELECT deviceId, MAX(time) AS time FROM activity WHERE owner=? AND tag='Device' AND text IN ('Connected','Disconnected') GROUP BY deviceId").all(owner);
     // The most recent sign-in of each person, by the permanent id of their account.
     const signIns = db.prepare(`SELECT userId AS who, MAX(time) AS time FROM activity

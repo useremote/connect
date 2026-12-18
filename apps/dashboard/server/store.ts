@@ -122,6 +122,7 @@ export interface MemberAccount {
   /** scrypt hash (password.ts). */
   password?: { hash: string; changedAt: string };
   createdAt: string;
+  helpOthers?: boolean;
   /** Admin, or User when missing. */
   role?: MemberRole;
   passkeys?: StoredPasskey[];

@@ -16,6 +16,7 @@ mod policy;
 mod power;
 mod revocations;
 mod settings;
+mod support;
 mod terminal;
 mod files;
 mod tls;
@@ -289,7 +290,7 @@ impl Host {
 
     /// A bridge that keeps this computer's lock, disconnect and settings. Start automatically applies to it.
     fn new_bridge(&self, origin: &str) -> Result<Bridge, String> {
-        let held = settings::locked() || self.paused.load(Ordering::SeqCst);
+        let held = settings::locked() || self.paused.load(Ordering::SeqCst) || support::busy();
         Bridge::start(origin, self.policy(), held, self.settings.lock().unwrap().auto_engine, self.revocations.clone())
     }
 
@@ -303,6 +304,7 @@ impl Host {
 
     /// Ends any stream and drops the dashboard link now. It stays down until Reconnect.
     fn disconnect(&self) {
+        support::support_end();
         self.paused.store(true, Ordering::SeqCst);
         if let Some(b) = self.current() {
             let _ = b.enable(false);
@@ -311,6 +313,7 @@ impl Host {
     }
 
     fn reconnect(&self) -> Result<(), String> {
+        if support::busy() { return Err("End the support session before reconnecting.".into()); }
         if settings::locked() {
             return Err("The emergency lock is on. Unlock it first.".into());
         }
@@ -326,6 +329,7 @@ impl Host {
         let _transition = self.lock_transition.lock().unwrap();
         let changed = !settings::locked();
         let saved = settings::engage(settings::lock_path(self.dir()).as_deref());
+        support::support_end();
         if let Some(b) = self.current() {
             let _ = b.enable(false);
             b.hold(true);
@@ -341,7 +345,7 @@ impl Host {
         settings::release(settings::lock_path(self.dir()).as_deref())?;
         let reported = if changed { self.report_lock(false) } else { Ok(()) };
         self.revocations.resume();
-        if !self.paused.load(Ordering::SeqCst) {
+        if !self.paused.load(Ordering::SeqCst) && !support::busy() {
             if let Some(b) = self.current() {
                 b.hold(false);
             }
@@ -467,6 +471,7 @@ async fn start(host: State<'_, Host>) -> Result<Status, String> {
 
 #[tauri::command]
 fn stop(host: State<Host>) -> Result<Status, String> {
+    support::support_end();
     if let Some(bridge) = host.bridge.lock().unwrap().as_ref() {
         bridge.enable(false)?;
     }
@@ -523,6 +528,7 @@ fn unlock(host: State<Host>) -> Result<Status, String> {
 /// Saves all of this computer's choices at once. New limits apply to the next stream and health report.
 #[tauri::command]
 fn save_settings(app: AppHandle, host: State<Host>, settings: Settings) -> Result<Status, String> {
+    support::support_end();
     host.require_stopped()?;
     let old = shortcut(host.settings.lock().unwrap().lock_shortcut.as_deref()).unwrap_or(None);
     let next = shortcut(settings.lock_shortcut.as_deref())?;
@@ -800,6 +806,7 @@ fn may_switch(host: &Host, origin: &str) -> Result<bool, String> {
 
 /// Makes `next` the dashboard link and saves its address, with its certificate pin if it has one.
 fn switch_to(host: &Host, next: Arc<Bridge>, pin: Option<String>) -> Result<(), String> {
+    if support::busy() { return Err("End the support session before changing dashboards.".into()); }
     let origin = next.origin().to_owned();
     *host.bridge.lock().unwrap() = Some(next);
     host.save_connection(Connection { origin, pin })
@@ -820,6 +827,7 @@ fn set_dashboard(host: State<Host>, address: String) -> Result<Status, String> {
 /// wrong code leaves the previous dashboard as it was.
 #[tauri::command]
 async fn pair_with_code(host: State<'_, Host>, confirmation: String) -> Result<Status, String> {
+    if support::busy() { return Err("End the support session before pairing.".into()); }
     if settings::locked() {
         return Err("The emergency lock is on. Unlock it before pairing.".into());
     }
@@ -849,8 +857,8 @@ async fn pair_with_code(host: State<'_, Host>, confirmation: String) -> Result<S
 fn take_pair_link() -> Result<Option<serde_json::Value>, String> {
     let Some(raw) = PENDING_LINK.lock().unwrap_or_else(|e| e.into_inner()).take() else { return Ok(None) };
     let link = deeplink::parse(&raw)?;
-    if link.action != deeplink::Action::Pair {
-        return Err("This link is for remote support, which this version of Remote Host doesn't offer yet.".into());
+    if link.action == deeplink::Action::Help {
+        return support::confirmation(dashboard::PairingCode::from_link(link)).map(Some);
     }
     let pinned = link.pin.is_some();
     let origin = link.origin.clone();
@@ -876,6 +884,7 @@ async fn set_level(host: State<'_, Host>, level: String) -> Result<Status, Strin
     #[cfg(not(all(windows, not(test))))]
     let _ = level;
     level::refresh();
+    support::support_end();
     if let Some(bridge) = host.current() {
         bridge.set_policy(host.policy());
         bridge.refresh();
@@ -1444,6 +1453,8 @@ fn watch(app: AppHandle) {
                     streaming: link.streaming,
                     viewer: link.viewer.clone(),
                     terminal: terminal::active().map(|t| t.owner),
+                    support: support::busy(),
+                    support_active: support::active(),
                 };
                 if last.as_ref() != Some(&shown) {
                     if let Some(tray) = app.try_state::<tray::Tray>() {
@@ -1585,7 +1596,8 @@ fn main() {
             }
         })
         .invoke_handler(tauri::generate_handler![status, start, stop, pair, edit_device, set_dashboard, check_pairing_code, pair_with_code, discover_dashboards, open_pair_page,
-            take_pair_link, set_level, run_checks, apply_fix,
+            take_pair_link, set_level, run_checks, apply_fix, support::support_status, support::support_code, support::support_begin,
+            support::support_answer, support::support_end,
             unpair, set_startup, export_diagnostics, check_update, install_update, open_release, finish_setup,
             disconnect, reconnect, lock, unlock, save_settings, set_power_permission, set_terminal_permission, end_terminal, open_settings, take_settings_request, set_settings_tab_active,
             vdd::vdd_status, vdd::vdd_install, vdd::vdd_uninstall, vdd::vdd_restart, virtual_display_status, edit_displays, set_virtual_display, set_virtual_display_dashboard,

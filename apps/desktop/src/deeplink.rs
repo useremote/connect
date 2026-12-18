@@ -4,8 +4,7 @@
 //! - `remote-host://pair?o=<origin>&c=<code>&p=<pin>`: pair with the dashboard at `o` using Add device's code `c`.
 //!   `p`, when present, is the dashboard's certificate pin (tls.rs): the app then connects only to that key and sends
 //!   the code over that connection, with no further proof needed.
-//! - `remote-host://help?o=<origin>&c=<code>&p=<pin>`: reserved for temporary remote support. It parses the same way;
-//!   what it does is up to its own flow.
+//! - `remote-host://help?o=<origin>&c=<code>&p=<pin>`: opens temporary remote support. Its code may be a one-use link token.
 //!
 //! Anyone can make a link, and a web page can open one, so a link is only a suggestion, like a typed code: the window
 //! shows "Pair with <host>?" and pairing takes only the one-use id that confirmation gives (dashboard.rs). Nothing
@@ -76,7 +75,12 @@ pub fn parse(raw: &str) -> Result<Link, String> {
         return Err(INVALID.into());
     }
     let origin = dashboard::normalize(&origin)?;
-    let code = bridge::format_code(&code.ok_or(INVALID)?).ok_or(INVALID)?;
+    let raw_code = code.ok_or(INVALID)?;
+    let code = if action == Action::Help && tls::valid_pin(&raw_code) {
+        raw_code
+    } else {
+        bridge::format_code(&raw_code).ok_or(INVALID)?
+    };
     let pin = match pin {
         None => None,
         Some(pin) if !tls::valid_pin(&pin) => return Err(INVALID.into()),
@@ -107,6 +111,16 @@ mod tests {
         let help = parse(&format!("remote-host://help?o=https://192.168.1.20:8443&c=K7QM2-XPA4R&p={PIN}")).unwrap();
         assert_eq!(help.action, Action::Help);
         assert_eq!(parse("remote-host://pair?o=http://localhost:5173&c=K7QM2-XPA4R").unwrap().origin, "http://127.0.0.1:5173");
+    }
+
+    #[test]
+    fn a_support_link_accepts_a_separate_high_entropy_token() {
+        let token = "Ab69_2".repeat(7) + "s";
+        let query = format!("o=https://192.168.1.20:8443&c={token}&p={PIN}");
+        let link = parse(&format!("remote-host://help?{query}")).unwrap();
+        assert_eq!(link.action, Action::Help);
+        assert_eq!(link.code, token);
+        assert!(parse(&format!("remote-host://pair?{query}")).is_err());
     }
 
     #[test]

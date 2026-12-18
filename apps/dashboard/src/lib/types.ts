@@ -49,6 +49,7 @@ export interface Display {
 }
 
 export interface Device {
+  support?: { helper: string; expiresAt: number; canConnect: boolean };
   organization?: { group: string; notes: string; notify: boolean };
   access: Access;
   /** What this person may do on the device: Admins everything, Users what they were given. Absent from older servers. */
@@ -80,6 +81,7 @@ export interface Device {
 
 /** What the permissions panel saves in one call. Left out, a field stays as it is. */
 export interface UserPermissionEdit {
+  helpOthers?: boolean;
   /** Only the Owner changes a role. */
   role?: "Admin" | "User";
   /** Control is "user", View only is "view". Admins have every permission on every device. */
@@ -164,6 +166,7 @@ export interface Grant {
 }
 
 export interface User {
+  helpOthers?: boolean;
   accountId?: string;
   primaryOwner?: boolean;
   canChangeRole?: boolean;

@@ -14,6 +14,7 @@ import { AppCommandPalette } from "./components/command-palette";
 import { GlobalDialogs } from "./components/dialogs";
 import { PageCenter } from "./components/common";
 import { AppShell } from "./components/shell";
+import { PublicHelp } from "./components/support";
 import { DevicesPage } from "./pages/devices";
 import { PairRequestPage } from "./pages/pair";
 import { DeviceFilesPage, DeviceOverviewPage, DeviceSettingsPage } from "./pages/device";
@@ -76,9 +77,12 @@ function WaitingForApproval() {
 
 function Routes() {
   const { path, query } = useLocation();
+  const deviceId = /^\/devices\/([a-f0-9]{32})(?:\/|$)/.exec(path)?.[1];
+  const temporaryDevice = useStore(s => !!s.devices.find(d => d.id === deviceId)?.support);
   const authReady = useStore((s) => s.authReady);
   const me = useStore((s) => s.me);
   let m: Record<string, string> | null;
+  if ((m = match("/help/:token", path))) return <PublicHelp key={m.token} token={m.token!} />;
   // Nobody signed in: the sign-in page is the only page.
   if (!authReady) return null;
   if (me?.pendingApproval) return <WaitingForApproval />;
@@ -93,6 +97,7 @@ function Routes() {
   if (path === "/sign-in") return <Redirect to={nextPath(query)} />;
   if (path === "/") return <Redirect to="/devices" />;
   if (path === "/devices") return <DevicesPage />;
+  if (temporaryDevice) return <Redirect to="/devices" />;
   if (path === "/devices/pair") return <PairRequestPage key={query.get("request") ?? ""} request={query.get("request") ?? ""} />;
   if ((m = match("/devices/:id", path))) return <DeviceOverviewPage key={m.id} id={m.id} />;
   if ((m = match("/devices/:id/settings", path))) return <DeviceSettingsPage key={m.id} id={m.id} />;
@@ -145,4 +150,4 @@ function App() {
 connectBackend(remoteBackend);
 startListMotion();
 render(<App />, document.getElementById("root")!);
-actions.restoreSession();
+if (!match("/help/:token", window.location.pathname)) actions.restoreSession();
