@@ -2,16 +2,16 @@
 
 ## Dashboard server
 
-Read from the environment in `apps/dashboard/server/config.ts`.
+Read by `apps/dashboard/server/config.ts` from `server.json` in the data folder, then from the environment. An environment variable wins over its part of `server.json`. Without `server.json` the server behaves as with the defaults below. Remote Server's CLI and app write `server.json`; see [Remote Server](server.md).
 
 | Variable | Default | Effect |
 | --- | --- | --- |
-| `REMOTE_ORIGIN` | `http://localhost:5173` | Address people open in the browser. Passkeys are bound to its hostname, so set it before creating one. Must be https except for `localhost` |
-| `REMOTE_PORT` | `PORT`, then the origin's port, then `5173` | Port to listen on |
-| `REMOTE_HOST` | `127.0.0.1` | Interface to listen on |
+| `REMOTE_ORIGIN` | from `server.json`: `http://localhost:<port>`, `https://<lanAddress>:<port>` or `publicUrl` | Address people open in the browser. Passkeys are bound to its hostname, so set it before creating one. Must be https except for `localhost` |
+| `REMOTE_PORT` | `PORT`, then `server.json`'s `port`, then the origin's port, then `5173` | Port to listen on |
+| `REMOTE_HOST` | `127.0.0.1`, or `0.0.0.0` in `lan` mode | Interface to listen on |
 | `REMOTE_AUTH_FILE` | `%LOCALAPPDATA%\Remote\dashboard\auth.json` (Windows), `~/Library/Application Support/Remote/dashboard/auth.json` (macOS), `$XDG_DATA_HOME/remote/dashboard/auth.json` (Linux) | Stores the account, sign-in methods and sessions. The default is outside the checkout, so deleting the dashboard keeps it; delete that folder to remove the data. See [file permissions](security.md#dashboard-server) |
 | `REMOTE_SESSION_HOURS` | `24` | Lifetime of a sign-in |
-| `REMOTE_TRUST_PROXY` | off | `1` takes the client address from the last `X-Forwarded-For` entry, for pairing limits, the activity log and session details. Set it only behind a proxy that sets that header |
+| `REMOTE_TRUST_PROXY` | on in `proxy` mode, off otherwise | `1` takes the client address from the last `X-Forwarded-For` entry, for pairing limits, the activity log and session details. Set it only behind a proxy that sets that header. `0` turns it off |
 | `REMOTE_UPDATE_REPO` | `useremote/remote` | GitHub repository whose releases the update check reads |
 | `REMOTE_UPDATE_TOKEN` | `GITHUB_TOKEN`, then none | Token that can read that repository's releases |
 | `REMOTE_UPDATE_CHANNEL` | the build's channel, or `stable` | `stable` or `dev`: the release channel to follow until the Owner or an Admin picks one in Settings > Server > Updates. The saved choice is kept in `auth.json` and wins |
@@ -20,12 +20,35 @@ Read from the environment in `apps/dashboard/server/config.ts`.
 | `REMOTE_PRERELEASE_PUBLIC_KEY` | none | Separate 32-byte Ed25519 public key in base64 for Dev. Without it, pre-releases are unavailable |
 | `REMOTE_PRERELEASE_MLDSA65_PUBLIC_KEY` | none | Separate 1,952-byte ML-DSA-65 public key in base64 for Dev. When set, both signatures are required |
 | `REMOTE_ENROLL_SHARE` | `50` | The percentage (1–100) of the 500 waiting pairings that networks' second and later ones may hold together. Each network's first always fits. See [pairing limits](security.md#pairing-and-device-credentials) |
-| `REMOTE_DISCOVERY` | off | `1` answers Remote Host apps on the local network that look for a dashboard (UDP port 47652) with `REMOTE_ORIGIN`, so the owner can pick it instead of typing it. Off by default because it advertises the dashboard to everyone on the network. Only an https origin is advertised; an http one is answered only on this computer. See [LAN discovery](security.md#pairing-and-device-credentials) |
+| `REMOTE_DISCOVERY` | on in `lan` mode (`discovery` in `server.json`), off otherwise | `1` answers Remote Host apps on the local network that look for a dashboard (UDP port 47652) with `REMOTE_ORIGIN`, so the owner can pick it instead of typing it. `0` turns it off. Off by default outside `lan` mode because it advertises the dashboard to everyone on the network. Only an https origin is advertised; an http one is answered only on this computer. See [LAN discovery](security.md#pairing-and-device-credentials) |
 | `REMOTE_WAKE_DIRECT` | off | `1` lets the dashboard server send Wake-on-LAN packets itself, to the computer's subnet broadcast address on UDP ports 9 and 7, when no relay computer is on that network. Set it only when the dashboard runs on the same network as the computers: routers don't forward broadcasts. See [host controls](security.md#host-controls) |
+| `REMOTE_LOG_FILE` | none | Set by `remote-server start`: the server writes its output to this file with a time and level, rotated at 5 MB |
+| `REMOTE_SERVER_MAIN` | `apps/dashboard/server/main.ts` | For the CLI: the dashboard server entry point, for packaged builds |
+| `REMOTE_SERVER_NODE`, `REMOTE_SERVER_CLI` | Node from PATH, `apps/server/cli/main.ts` | For the Remote Server app: the Node and CLI it runs |
+
+### server.json
+
+Beside `auth.json`. Validated strictly: an unknown key or a wrong value stops the server with a message naming it, and `remote-server diagnose` offers to reset the file. Missing keys take their defaults.
+
+| Key | Default | Effect |
+| --- | --- | --- |
+| `schema` | `1` | File format |
+| `mode` | `local` | `local` (this computer, http on 127.0.0.1), `lan` (built-in HTTPS on every IPv4 interface with a self-signed certificate), `proxy` (behind your proxy or tunnel on 127.0.0.1). See [Remote Server](server.md#choosing-how-it-is-reached) |
+| `port` | `5173` | Port to listen on |
+| `publicUrl` | empty | `proxy` mode, required: the https address people open, with no path |
+| `lanAddress` | empty | `lan` mode: the IPv4 address in the dashboard address. Empty uses this computer's main LAN address at each start; setup fills it in |
+| `trustProxy` | `true` in `proxy` mode | Client addresses from `X-Forwarded-For`. Refused outside `proxy` mode |
+| `discovery` | `true` in `lan` mode | Answer Remote Host's LAN discovery |
+| `startup.atSignIn` | `false` | Start Remote Server when the user signs in |
+| `startup.minimized` | `true` | At sign-in, start the app in the notification area |
+| `startup.keepRunningWhenClosed` | `true` | Closing the app's window keeps it in the notification area |
+| `backups.daily` | `true` | One automatic backup a day while the server runs |
+| `backups.hour` | `3` | Hour (0 to 23, local time) after which the day's backup runs |
+| `backups.keepDays` | `14` | Automatic backups older than this are deleted (1 to 365) |
 
 The dashboard server caches successful checks for 30 minutes and failed checks for 5 minutes. The next request after the cache expires checks GitHub again. It compares the dashboard's version (from `dist/build-info.json`, see [release channels](development.md#release-channels)) with published releases of the configured channels. A development build, one not made from a release tag or stamped with `--channel-stamp`, is never offered updates. For a private repository, the check needs a token with read access. Without one, the dashboard displays an update warning. Set `REMOTE_UPDATE_REPO` to check another repository. There is no install route. Only the Owner and Admins can see update status, check for updates and change the server's update channel. See [update checks](security.md#update-checks).
 
-Serve a built dashboard behind a reverse proxy with `REMOTE_ORIGIN` set to the public address. The proxy must keep `/api` on the same origin as the pages. If it adds its own content security policy, that policy must still allow `script-src 'self'`, `style-src 'self'` and `connect-src 'self'`.
+Serve a built dashboard behind a reverse proxy with `proxy` mode in `server.json`, or `REMOTE_ORIGIN` set to the public address. The proxy must keep `/api` on the same origin as the pages. If it adds its own content security policy, that policy must still allow `script-src 'self'`, `style-src 'self'` and `connect-src 'self'`.
 
 ## Host app
 

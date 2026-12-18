@@ -22,11 +22,14 @@ Run from the repository root unless noted.
 
 | Command | What it does |
 | --- | --- |
-| `npm ci` | Installs the workspaces `apps/dashboard`, `apps/desktop/ui` and `packages/*` |
+| `npm ci` | Installs the workspaces `apps/dashboard`, `apps/desktop/ui`, `apps/server`, `apps/server/ui` and `packages/*` |
 | `npm run host -- --installer` | Builds the per-user Windows installer, see [Windows installer](#windows-installer) |
-| `npm run check` | `tsc` for the dashboard page, the dashboard server and the desktop UI |
+| `npm run check` | `tsc` for the dashboard page, the dashboard server, the desktop UI, the `remote-server` CLI and the Remote Server window |
 | `node --test apps/dashboard/server/*.test.ts` | The dashboard server tests, see [Tests](#tests) |
-| `npm run build` | Builds the dashboard into `apps/dashboard/dist` and the desktop UI into `apps/desktop/ui/dist` |
+| `npm run build` | Builds the dashboard into `apps/dashboard/dist` and the desktop and Remote Server windows into `apps/desktop/ui/dist` and `apps/server/ui/dist` |
+| `npm run server -- <command>` | The `remote-server` CLI, see [server.md](server.md#cli-reference) |
+| `node --test apps/server/cli/*.test.ts` | CLI tests: starts a real server on port 5394 in a temporary data folder |
+| `npm run preview -w apps/server/ui` | Builds the Remote Server window with mocked CLI answers into `apps/server/ui/preview`, for checking it in a browser |
 | `npm run dashboard` | Runs `node build.mjs --serve`: rebuilds on change and serves the page and API on `http://localhost:5173` |
 | `npm run start -w apps/dashboard` | Serves a built dashboard. Run `npm run build` first |
 | `npm run reset-passkeys -w apps/dashboard -- --yes` | Removes the owner account and every sign-in method, see [security.md](security.md#account-recovery) |
@@ -40,6 +43,8 @@ cargo build --release --locked   # target/release/remote-host.exe
 ```
 
 To build a host you can run, use `npm run host` from the repository root. It initializes the engine submodule, builds `remote-engine.exe` with CMake into `apps/desktop/target/engine`, builds the window UI and the release app, and copies the engine beside `remote-host.exe` (and beside a debug build, if one exists). Start the dashboard with `npm run dashboard`, then open the app and select Start. It finds the dashboard on port 5173. Select Pair and enter the code in Add device.
+
+Remote Server app, in `apps/server/desktop` after `npm run build -w apps/server/ui`: `cargo check`, `cargo test`, `cargo build --release`. It runs the CLI with Node from PATH.
 
 Rebuild `ui/` whenever the window contents change. A plain `cargo build` produces a debug binary at `target/debug/remote-host.exe`.
 

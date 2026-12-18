@@ -83,24 +83,32 @@ More in [docs/architecture.md](docs/architecture.md).
 
 ## Quick start
 
-The engine has nested submodules, so clone recursively. You need **Node 26**.
+Two kinds of computer:
+
+- **The server**: one computer that stays on, usually at home. It runs Remote Server, which serves the dashboard.
+- **Each computer you want to control**: runs Remote Host (Windows).
+
+On the server, with **Node 26** installed (the engine has nested submodules, so clone recursively):
 
 ```sh
 git clone --recurse-submodules https://github.com/useremote/remote.git
 cd remote
 npm ci
 npm run build
-npm run dashboard          # http://localhost:5173
+npm run server -- setup    # choose: this computer only, your home network, or your own address
+npm run server -- start    # prints the dashboard address
 ```
 
-Open `/sign-in` and create the owner account. To run a host, use **Windows** with Visual Studio Build Tools (C++ workload), CMake, the WebView2 runtime and rustup, then:
+Open the address it prints and create the owner account. "Your home network" serves HTTPS with its own certificate, so browsers warn once. The Remote Server app (`apps/server/desktop`) does the same with buttons, see [docs/server.md](docs/server.md).
+
+To build Remote Host, use **Windows** with Visual Studio Build Tools (C++ workload), CMake, the WebView2 runtime and rustup, then:
 
 ```sh
 npm run host               # builds the engine, the window UI and the host app
 npm run host -- --installer   # per-user NSIS installer
 ```
 
-In the host app choose **Pair**. Enter the code it shows in **Add device** in the dashboard, or choose **Pair on this device** to confirm in the browser, then choose **Start** if hosting is stopped. If the app hasn't found the dashboard, choose **Enter a code from the dashboard** in the pair dialog and enter the code **Add device** shows, such as `remote.example.com/K7QM2-XPA4R`. Full commands, tests and CI are in [docs/development.md](docs/development.md).
+In the dashboard choose **Add device**, and in the host app choose **Pair**. On a home network the host finds the server on its own. Otherwise choose **Enter a code from the dashboard** in the pair dialog and enter the code **Add device** shows, such as `192.168.1.20:5173/K7QM2-XPA4R`. Full commands, tests and CI are in [docs/development.md](docs/development.md).
 
 | Command | Purpose |
 | --- | --- |
@@ -108,20 +116,22 @@ In the host app choose **Pair**. Enter the code it shows in **Add device** in th
 | `npm run check` | Type-check the dashboard page and server and the desktop UI |
 | `npm run build` | Build both UIs |
 | `npm run dashboard` | Dashboard dev server with rebuild on change |
+| `npm run server -- <command>` | The `remote-server` CLI: start, stop, status, setup, diagnose, backups, logs |
 | `node --test apps/dashboard/server/*.test.ts` | Dashboard server tests |
 
 ## Configuration
 
-The dashboard reads environment variables such as `REMOTE_ORIGIN`, `REMOTE_TRUST_PROXY` and `REMOTE_RELEASE_PUBLIC_KEY`. Put it behind a TLS-terminating proxy for real use. Every variable, the host app's settings files and the deployment examples are in [docs/configuration.md](docs/configuration.md). The engine's stream settings and the invitation contract are in [docs/settings.md](docs/settings.md).
+Remote Server keeps its settings in `server.json` in the data folder (written by `remote-server setup` and `config set`); environment variables such as `REMOTE_ORIGIN`, `REMOTE_TRUST_PROXY` and `REMOTE_RELEASE_PUBLIC_KEY` still win over it. Every variable, the host app's settings files and the deployment examples are in [docs/configuration.md](docs/configuration.md). The engine's stream settings and the invitation contract are in [docs/settings.md](docs/settings.md).
 
 ## Security
 
-The dashboard binds to loopback by default, requires a server-side session on every API route outside sign-in, enforces same-origin requests and sets a strict content security policy. The host app stores its credential in Windows Credential Manager and applies its own limits to every request. Details, trust boundaries and known limitations are in [docs/security.md](docs/security.md). It describes what the code does today and is not an audit.
+The dashboard binds to loopback by default (every interface, over HTTPS, only in `lan` mode), requires a server-side session on every API route outside sign-in, enforces same-origin requests and sets a strict content security policy. The host app stores its credential in Windows Credential Manager and applies its own limits to every request. Details, trust boundaries and known limitations are in [docs/security.md](docs/security.md). It describes what the code does today and is not an audit.
 
 ## Documentation
 
 - [Architecture](docs/architecture.md)
 - [Development](docs/development.md)
+- [Remote Server](docs/server.md)
 - [Configuration](docs/configuration.md)
 - [Settings and invitations](docs/settings.md)
 - [Security](docs/security.md)

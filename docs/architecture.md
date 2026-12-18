@@ -7,6 +7,8 @@
 | Dashboard page | `apps/dashboard/src` | Browser | Preact app using `@cloudflare/kumo` through `preact/compat` |
 | Dashboard server | `apps/dashboard/server` | Node | Serves the built page and the sign-in and update API on one origin |
 | Host app | `apps/desktop` | Windows host | Tauri 2 shell. Rust in `src/` owns state and commands, `ui/` is the window |
+| Remote Server CLI | `apps/server/cli` | Server computer, Node | `remote-server`: starts and stops the dashboard server, `server.json`, diagnostics, backups, logs. See [server.md](server.md) |
+| Remote Server app | `apps/server/desktop`, `apps/server/ui` | Server computer | Tauri 2 window over the CLI: every action runs `remote-server ... --json` |
 | Shared UI | `packages/ui` | Both UIs | `theme.css` and `list-motion.ts` |
 | Shared logic | `packages/shared` | Dashboard server, dashboard page, desktop UI | `releases.ts` (version comparison and release notes), `terminal.ts`, `transfer.ts` and `wake.ts` (wire formats and limits shared by server and page) |
 | Engine client | `packages/engine-client` | Dashboard server and page | Allowed input lines per access level, stream settings, bitrate estimates and encoder and decoder reports |
@@ -14,7 +16,9 @@
 
 The apps share code only through the packages. Add code to a package when both apps use it.
 
-## Data flow behind a TLS-terminating proxy
+## Data flow
+
+How browsers and hosts reach the dashboard server depends on Remote Server's mode ([server.md](server.md#choosing-how-it-is-reached)): `local` serves http on 127.0.0.1, `lan` serves HTTPS itself on every IPv4 interface with a self-signed certificate that hosts pin when they pair, and `proxy` sits behind the user's proxy or tunnel as below.
 
 ```text
 Browser (Preact) ---- HTTPS ----> Reverse proxy ---- HTTP ----> Dashboard server (Node)
@@ -37,6 +41,10 @@ Host app window ---- Tauri IPC ----> Rust commands
                                      check_update, install_update, open_release
                                      state: device.json, connection.json, settings.json, power.json,
                                      terminal.json, transfer.json, emergency-lock, Credential Manager
+
+Remote Server app ---- Tauri IPC ----> Rust commands ---- runs ----> remote-server CLI (--json)
+remote-server CLI ---- spawns, stops ----> Dashboard server (detached; pid from dashboard.lock)
+                  ---- reads, writes ----> server.json, backups/*.rsbak, server.log, tls/, server-status.json
 
 Host app ---- WSS ----> Dashboard server  /api/enroll (pairing), /api/host (device credential)
 Host app ---- stdin/stdout ----> remote-engine.exe  capture, encode, input (one child per stream)
@@ -61,6 +69,7 @@ Dashboard server (`apps/dashboard/server`), beyond sign-in and the device relay 
 - `update.ts`, `update-trust.ts`: the signed release check.
 - `history.ts`: the Owner's removal of ended sessions and ordinary activity. `activity.ts` holds the journal and its retention.
 - `browsers.ts`: a signed-in person's own browser sessions, which they can sign out.
+- `server-config.ts`, `tls.ts`, `backup.ts`, `managed.ts`, `diagnostics.ts`, `diagnostics-routes.ts`: Remote Server's `server.json`, the `lan` mode certificate, `.rsbak` backups, what a running server does for the CLI (log file, status file, stop request, daily backup), and the checks and repairs shared with the CLI and the owner's `/api/diagnostics`.
 
 Host app (`apps/desktop/src`): `policy.rs` (viewer permissions), `power.rs` (power actions), `wake.rs` (adapter reports and magic packets), `terminal.rs` (PowerShell terminal in a pseudoconsole), `settings.rs` (`settings.json` and the emergency lock), `transfer.rs` (clipboard and files), `virtual_display.rs` (the virtual display, see [below](#virtual-display)) and `tray.rs` (notification area icon, notifications, single instance), beside `bridge.rs`, `credstore.rs`, `platform.rs` and `updates.rs`.
 
@@ -81,7 +90,7 @@ The host app can add a screen that isn't a physical monitor. Viewers stream it a
 ## Trust boundaries
 
 1. Browser to dashboard server. Every `/api` route except the public sign-in routes requires a valid server-side session cookie. State-changing requests must come from the dashboard's own origin. See [security.md](security.md).
-2. Dashboard server to disk. Account data lives in one file, `auth.json`, in a per-user data folder outside the checkout (see `REMOTE_AUTH_FILE`).
+2. Dashboard server to disk. Account data lives in one file, `auth.json`, in a per-user data folder outside the checkout (see `REMOTE_AUTH_FILE`). `server.json`, the TLS key and backups sit beside it; the CLI and the Remote Server app act with the rights of the user who owns that folder.
 3. Window to Rust in the host app. The window can call only the registered commands, and its CSP allows connections to Tauri IPC alone.
 4. Host to GitHub. Both apps read public release metadata and may send a token from the environment, see [configuration.md](configuration.md).
 5. Engine to the network. The shipped engine has no listener: it is a child process of the host app that talks over stdin and stdout, and the host app relays its records over the authenticated dashboard connection. [deploy/Caddyfile](../deploy/Caddyfile) is for a stock Moonlight Web server and is not part of this path.
