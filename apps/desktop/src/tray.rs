@@ -269,6 +269,8 @@ pub fn show_main(app: &AppHandle) {
 }
 
 pub fn show_main_window(window: &tauri::WebviewWindow) -> tauri::Result<()> {
+    #[cfg(windows)]
+    cloak(window, false)?;
     window.show()?;
     window.unminimize()?;
     #[cfg(windows)]
@@ -282,8 +284,25 @@ pub fn hide_main(window: &tauri::WebviewWindow) -> tauri::Result<()> {
     #[cfg(windows)]
     let webview = AsRef::<tauri::Webview>::as_ref(window).hide();
     window.hide()?;
+    // DWM can keep drawing a hidden WebView2 window's last surface as a white, click-through rectangle,
+    // which a stream then exposes or hides. Cloaking tells DWM to draw nothing for it until it is shown again.
+    #[cfg(windows)]
+    cloak(window, true)?;
     #[cfg(windows)]
     webview?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn cloak(window: &tauri::WebviewWindow, on: bool) -> tauri::Result<()> {
+    use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
+    let hwnd = window.hwnd()?.0;
+    let value: i32 = on.into();
+    // SAFETY: the HWND belongs to this process and value outlives the call.
+    let result = unsafe { DwmSetWindowAttribute(hwnd, DWMWA_CLOAK as u32, (&raw const value).cast(), size_of::<i32>() as u32) };
+    if result < 0 {
+        return Err(std::io::Error::from_raw_os_error(result).into());
+    }
     Ok(())
 }
 
