@@ -54,10 +54,7 @@ export function PairRequestPage({ request }: { request: string }) {
   return (
     <AppShell crumbs={crumbs}>
       <div className="mx-auto grid w-full max-w-xl gap-6 py-6">
-        <div className="grid gap-1.5">
-          <h1 className="m-0 text-xl font-semibold text-kumo-default">Pair this computer?</h1>
-          <p className="m-0 text-base text-kumo-subtle">Remote on a computer asked to join your dashboard. Check that it shows the same code.</p>
-        </div>
+        <h1 className="m-0 text-xl font-semibold text-kumo-default">Pair this computer?</h1>
         <LayerCard className="grid gap-4 p-6" aria-busy={!preview} aria-live="polite">
             <div className="grid gap-1">
               <span className="text-base text-kumo-subtle">Code on the computer</span>

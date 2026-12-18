@@ -90,7 +90,7 @@ const grantsOf = (made: Made) => load().grants.filter(g => g.invite === made.id)
 
 test("invitations are listed, copied and deleted only by their maker and the Owner", async () => {
   const mine = await invite(adminA, { label: "For Dana" });
-  const owners = await invite(owner, { label: "For Eli" });
+  const owners = await invite(owner);
   assert.deepEqual(grantsOf(mine).map(g => g.createdBy), ["admin-a"]);
 
   // The Owner sees every invitation, an Admin only their own, a User none.
@@ -99,7 +99,7 @@ test("invitations are listed, copied and deleted only by their maker and the Own
   assert.deepEqual((await list(adminB)).ids, []);
   assert.equal((await list(user)).status, 404);
   const row = (await (await api("/api/invitations", "GET", undefined, adminA)).json() as { invitations: Record<string, unknown>[] }).invitations[0]!;
-  assert.equal(row.label, "For Dana");
+  assert.ok(!("label" in row), "invitations have no label; one sent by an older dashboard is ignored");
   assert.deepEqual(row.createdBy, { id: "admin-a", name: "Alice", you: true });
   assert.equal(row.copyable, true);
   assert.ok(!JSON.stringify(row).includes(mine.token) && !JSON.stringify(row).includes(mine.pin), "the list never carries a secret");
@@ -130,7 +130,7 @@ test("invitations are listed, copied and deleted only by their maker and the Own
 });
 
 test("only an invitation's maker or the Owner can edit its permissions", async () => {
-  const mine = await invite(adminA, { label: "For Fay" });
+  const mine = await invite(adminA);
   const path = "/api/users/" + encodeURIComponent("link " + mine.id) + "/permissions";
   const edit = { permissions: { clipboard: true } };
   const before = JSON.stringify(grantsOf(mine).map(g => g.permissions));

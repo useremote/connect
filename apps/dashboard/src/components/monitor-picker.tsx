@@ -1,12 +1,12 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { Button } from "@cloudflare/kumo/components/button";
 import { Dialog } from "@cloudflare/kumo/components/dialog";
 import { DropdownMenu } from "@cloudflare/kumo/components/dropdown";
 import { Select } from "@cloudflare/kumo/components/select";
-import { CheckIcon, MonitorIcon, PencilSimpleIcon, PlusIcon, TrashIcon } from "@phosphor-icons/react";
+import { ArrowClockwiseIcon, CheckIcon, MonitorIcon, PencilSimpleIcon, PlusIcon, TrashIcon } from "@phosphor-icons/react";
 import { SelectWithCustom } from "@remote/ui/select-with-custom";
 import type { Screen, ViewDisplay } from "@remote/shared/displays";
-import { selectDisplay, editDisplays } from "../lib/stream";
+import { selectDisplay, editDisplays, restartDisplayDriver } from "../lib/stream";
 import { groupDisplays, toViewDisplays } from "../lib/monitor-displays";
 import { HZ_MAX, HZ_MIN, orientationOf, orientations, refreshReason, sizeFor, sizeReason, sizedScreen, turnedScreen, type Orientation } from "../lib/display-modes";
 import { isOwnerAccount } from "../lib/owner";
@@ -106,6 +106,9 @@ export function MonitorPicker({ id, selected, reason, offer, onAdvanced }: {
   const displays = useMemo(() => toViewDisplays(list), [list]);
   const [armed, setArmed] = useState<string>();
   const [changing, setChanging] = useState(false);
+  // A driver restart waits on the person at the host, so it is pending until the host reports the driver again.
+  const [restarting, setRestarting] = useState(false);
+  const reasonId = useId();
   const [menuOpen, setMenuOpen] = useState(false);
   // The display being edited stays set while the dialog closes, so its fields don't empty during the animation.
   const [editing, setEditing] = useState<{ stream: number; label: string }>();
@@ -174,6 +177,18 @@ export function MonitorPicker({ id, selected, reason, offer, onAdvanced }: {
     if (offer?.error) toasts.add({ title: offer.error, timeout: 6000 });
   }, [offer?.error]);
   useEffect(() => {
+    if (!restarting) return;
+    const timeout = window.setTimeout(() => setRestarting(false), 30000);
+    return () => window.clearTimeout(timeout);
+  }, [restarting]);
+  useEffect(() => { setRestarting(false); }, [offer?.driver, offer?.error]);
+  const restart = () => {
+    if (disabled || restarting) return;
+    restartDisplayDriver(id);
+    setRestarting(true);
+    toasts.add({ title: "Approve the administrator prompt on the host to restart the driver.", timeout: 8000 });
+  };
+  useEffect(() => {
     if (armed === undefined) return;
     const timeout = window.setTimeout(() => setArmed(undefined), 3000);
     return () => window.clearTimeout(timeout);
@@ -199,7 +214,13 @@ export function MonitorPicker({ id, selected, reason, offer, onAdvanced }: {
             </DropdownMenu.Group>
           </>}
           {mayManage && <DropdownMenu.Separator />}
-          {mayManage && <DropdownMenu.Item icon={<PlusIcon />} disabled={!!addReason} title={addReason || undefined} onClick={() => apply("add")}>Add virtual display</DropdownMenu.Item>}
+          {mayManage && <DropdownMenu.Item icon={<PlusIcon />} disabled={!!addReason} aria-describedby={addReason ? reasonId : undefined}
+            onClick={() => apply("add")}>Add virtual display</DropdownMenu.Item>}
+          {/* Why Add is off, in words, not only in a tooltip. */}
+          {mayManage && addReason && <p id={reasonId} data-add-reason className="m-0 pb-1.5 pl-8 pr-3 text-sm text-kumo-subtle">
+            {restarting ? "Waiting for the host to restart the driver." : addReason}</p>}
+          {mayManage && offer.restart && <DropdownMenu.Item icon={<ArrowClockwiseIcon />} disabled={!!disabled || restarting}
+            onClick={restart}>Restart driver</DropdownMenu.Item>}
           {offer?.error && <div role="alert" className="px-3 py-1 text-sm text-kumo-danger">{offer.error}</div>}
         </DropdownMenu.Content>
       </DropdownMenu>

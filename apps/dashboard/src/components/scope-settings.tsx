@@ -317,7 +317,7 @@ function FieldReset({ label, differs, disabled, onReset }: { label: string; diff
 export function NoSettingsDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (o: boolean) => void }) {
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
-      <Dialog size="sm" className="grid gap-6 p-8">
+      <Dialog size="sm" className="max-h-[calc(100dvh-2rem)] overflow-y-auto grid gap-6 p-8">
         <Dialog.Title className="text-lg font-semibold">No settings found.</Dialog.Title>
         <div className="flex justify-end">
           <Button variant="primary" onClick={() => onOpenChange(false)}>

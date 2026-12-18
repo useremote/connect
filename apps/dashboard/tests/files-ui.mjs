@@ -278,6 +278,9 @@ async function owner() {
   assert.equal(await page.evaluate(() => document.activeElement?.dataset.name), "Reports");
   await page.keyboard.press("Enter");
   await page.getByLabel("Contents of Documents\\Reports").getByText("This folder is empty").waitFor();
+  const currentFolder = page.getByRole("navigation", { name: "Folder path" }).locator('[aria-current="location"]');
+  assert.equal(await currentFolder.evaluate(el => el.clientWidth >= el.scrollWidth &&
+    el.getBoundingClientRect().right <= el.closest("nav").getBoundingClientRect().right), true, "the current folder stays visible on a narrow screen");
   await page.getByRole("button", { name: "Up one level" }).click();
   await documentsList.getByText("notes.txt").waitFor();
   // The filter is one shortcut away from the list, and its first arrow press goes back to the rows.
@@ -368,6 +371,51 @@ async function switchedOff() {
   await page.close();
 }
 
+async function recoverAfterDisconnect() {
+  const page = await pageFor(1280, ownerToken);
+  await page.goto(`${origin}/devices/${id}/files`);
+  await page.getByRole("button", { name: "Documents", exact: true }).click();
+  const list = page.getByLabel("Contents of Documents");
+  await list.getByText("notes.txt").waitFor();
+  const upload = async () => {
+    const chooser = page.waitForEvent("filechooser");
+    await page.getByRole("button", { name: "Upload", exact: true }).click();
+    await (await chooser).setFiles({ name: "notes.txt", mimeType: "text/plain", buffer: Buffer.from("existing name") });
+  };
+  await upload();
+  const conflict = page.getByRole("dialog", { name: "notes.txt is already in Documents" });
+  await conflict.waitFor();
+  host.send(JSON.stringify({ op: "health", enabled: false, uptime: 1, monitors: [], files: { read: false, write: false } }));
+  await page.getByText("Files aren't available", { exact: true }).waitFor();
+  await conflict.waitFor({ state: "hidden" });
+
+  host.send(JSON.stringify({ op: "health", enabled: false, uptime: 1, monitors: [], files: { read: true, write: true } }));
+  let tickets = 0;
+  page.on("request", r => { if (r.method() === "POST" && r.url() === `${origin}/api/devices/${id}/files`) tickets++; });
+  await page.getByRole("button", { name: "Reopen" }).click();
+  await list.getByText("notes.txt").waitFor();
+  assert.equal(tickets, 1, "reopening asks for just one ticket");
+  await upload();
+  await conflict.waitFor();
+  await conflict.getByRole("button", { name: "Skip" }).click();
+  await page.close();
+}
+
+async function writeOnly() {
+  host.send(JSON.stringify({ op: "health", enabled: false, uptime: 1, monitors: [], files: { read: false, write: true } }));
+  const page = await pageFor(1280, ownerToken);
+  await page.goto(`${origin}/devices/${id}/files`);
+  await page.getByRole("button", { name: "Documents", exact: true }).click();
+  await page.getByText("Browsing is turned off on this computer.").waitFor();
+  const chooser = page.waitForEvent("filechooser");
+  await page.getByRole("button", { name: "Upload", exact: true }).click();
+  const data = Buffer.from("write-only upload");
+  await (await chooser).setFiles({ name: "write-only.txt", mimeType: "text/plain", buffer: data });
+  await page.getByText(/^Uploaded,/).waitFor();
+  assert.deepEqual(documents.get("write-only.txt"), data);
+  await page.close();
+}
+
 try {
   await once(server, "listening");
   host = new WebSocket(origin.replace("http:", "ws:") + "/api/host", { headers: { authorization: `Bearer ${credential}`, "x-remote-device": id } });
@@ -379,6 +427,8 @@ try {
   await narrow();
   await wide();
   await member();
+  await recoverAfterDisconnect();
+  await writeOnly();
   await switchedOff();
   console.log("File manager UI verified with a mock host.");
 } finally {

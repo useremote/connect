@@ -65,10 +65,80 @@ pub struct Output {
     pub others_attached: usize,
 }
 
+/// How Windows has the driver's device now, from Configuration Manager's status and problem code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Driver {
+    /// No present display adapter has the driver bound.
+    Missing,
+    /// Started.
+    Ready,
+    /// Bound but stopped by a failure, with Configuration Manager's problem code: 43 once Windows gives up
+    /// restarting it after repeated crashes. 0 is stopped with no problem code.
+    Failed(u32),
+    /// Turned off in Device Manager.
+    Disabled,
+    /// Windows starts it after this computer restarts.
+    NeedsRestart,
+}
+
+// cfgmgr32.h, so the mapping is the same in tests on every platform.
+const DN_STARTED: u32 = 0x8;
+const DN_HAS_PROBLEM: u32 = 0x400;
+const CM_PROB_NEED_RESTART: u32 = 14;
+const CM_PROB_DISABLED: u32 = 22;
+
+impl Driver {
+    /// A bound device's CM_Get_DevNode_Status status flags and problem number.
+    pub fn from_status(status: u32, problem: u32) -> Driver {
+        if status & DN_HAS_PROBLEM != 0 {
+            return match problem {
+                CM_PROB_DISABLED => Driver::Disabled,
+                CM_PROB_NEED_RESTART => Driver::NeedsRestart,
+                code => Driver::Failed(code),
+            };
+        }
+        if status & DN_STARTED != 0 { Driver::Ready } else { Driver::Failed(0) }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Driver::Missing => "missing",
+            Driver::Ready => "ready",
+            Driver::Failed(_) => "failed",
+            Driver::Disabled => "disabled",
+            Driver::NeedsRestart => "restart",
+        }
+    }
+
+    /// With several bound devices, the one that works wins.
+    fn rank(self) -> u8 {
+        match self {
+            Driver::Ready => 4,
+            Driver::NeedsRestart => 3,
+            Driver::Failed(_) => 2,
+            Driver::Disabled => 1,
+            Driver::Missing => 0,
+        }
+    }
+
+    /// One short line for the dashboard and the window, or None when the driver is ready.
+    pub fn reason(self) -> Option<&'static str> {
+        match self {
+            Driver::Ready => None,
+            Driver::Missing => Some("Virtual display driver is missing."),
+            Driver::Failed(_) => Some("The driver stopped working."),
+            Driver::Disabled => Some("The virtual display driver is turned off in Device Manager."),
+            Driver::NeedsRestart => Some("Restart this computer to start the virtual display driver."),
+        }
+    }
+}
+
 /// What reads and changes this computer. Tests use a mock; only the app gets Windows'.
 pub trait System: Sync {
+    /// The driver's device as Windows has it now.
+    fn driver(&self) -> Driver;
     /// A present display adapter has the driver bound, even if it has not started.
-    fn installed(&self) -> bool;
+    fn installed(&self) -> bool { self.driver() != Driver::Missing }
     fn screens(&self) -> Vec<Screen> { Vec::new() }
     fn change(&self, _: Change, _: Mode) -> Result<(), String> { Err("Display controls require Windows.".into()) }
     /// The virtual monitor, once Windows has started the driver.
@@ -217,6 +287,8 @@ pub fn save(dir: Option<&Path>, choices: Choices) -> Result<(), String> {
 pub struct Status {
     /// missing, unavailable, off or on.
     pub state: &'static str,
+    /// ready, missing, failed, disabled or restart: see [`Driver`].
+    pub driver: &'static str,
     pub mode: Option<String>,
     /// The mode it turns on at.
     pub saved_mode: String,
@@ -230,6 +302,7 @@ pub fn status_with(system: &dyn System, choices: Choices) -> Status {
     let now = state(system);
     Status {
         state: now.name(),
+        driver: system.driver().name(),
         mode: match now {
             State::On(m) => m.map(Mode::name),
             _ => None,
@@ -288,12 +361,16 @@ pub enum Request {
     Change(Change),
     On(Mode),
     Off,
+    /// `virtual restart`: restart the driver's device after Windows stopped it. Elevated, so the person at this
+    /// computer approves it.
+    Restart,
 }
 
 impl Request {
     pub fn parse(line: &str) -> Option<Request> {
         match line.strip_prefix("virtual ")? {
             "off" => Some(Request::Off),
+            "restart" => Some(Request::Restart),
             command if command.starts_with("edit ") => Change::parse(&command[5..]).map(Request::Change),
             rest => Mode::parse(rest.strip_prefix("on ")?).map(Request::On),
         }
@@ -304,6 +381,7 @@ impl Request {
             Request::Change(_) => "display change requested by the dashboard",
             Request::On(_) => "virtual display turned on by the dashboard",
             Request::Off => "virtual display turned off by the dashboard",
+            Request::Restart => "virtual display driver restart requested by the dashboard",
         }
     }
 }
@@ -329,15 +407,29 @@ pub fn admit(displays: bool, held: bool, locked: bool, dashboard: bool, installe
     Ok(())
 }
 
+/// The gates a dashboard driver restart passes: the same as a display change, and only while Windows has the driver
+/// stopped by a failure.
+pub fn admit_restart(displays: bool, held: bool, locked: bool, dashboard: bool, driver: Driver, busy: bool, since_last: Option<Duration>) -> Result<(), &'static str> {
+    admit(displays, held, locked, dashboard, driver != Driver::Missing, busy, since_last)?;
+    if !matches!(driver, Driver::Failed(_)) {
+        return Err("The virtual display driver doesn't need a restart.");
+    }
+    Ok(())
+}
+
 const MIN_INTERVAL: Duration = Duration::from_secs(2);
+/// A dashboard driver restart raises a UAC prompt on this computer, so the dashboard may ask at most once a minute,
+/// whatever the person here answered.
+const RESTART_INTERVAL: Duration = Duration::from_secs(60);
 
 struct Remote {
     busy: bool,
     last: Option<Instant>,
+    last_restart: Option<Instant>,
 }
 
 fn remote_state() -> std::sync::MutexGuard<'static, Remote> {
-    static REMOTE: Mutex<Remote> = Mutex::new(Remote { busy: false, last: None });
+    static REMOTE: Mutex<Remote> = Mutex::new(Remote { busy: false, last: None, last_restart: None });
     REMOTE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -348,6 +440,19 @@ pub fn changing() -> bool {
 /// Admits a dashboard request and claims the one slot. Run [`Admitted::run`] off the async thread.
 pub fn admit_remote(request: Request, displays: bool, held: bool) -> Result<Admitted, &'static str> {
     let dashboard = choices(DIR.get().map(PathBuf::as_path)).dashboard;
+    if request == Request::Restart {
+        let mut r = remote_state();
+        let since = r.last.map(|t| t.elapsed());
+        admit_restart(displays, held, crate::settings::locked(), dashboard, system().driver(), r.busy, since)?;
+        if r.last_restart.is_some_and(|t| t.elapsed() < RESTART_INTERVAL) {
+            return Err("Wait a minute before asking to restart the driver again.");
+        }
+        // Claims the slot too, so no display change runs while the prompt waits on the person at this computer.
+        r.busy = true;
+        r.last = Some(Instant::now());
+        r.last_restart = r.last;
+        return Ok(Admitted(request));
+    }
     let real_only = matches!(&request, Request::Change(change) if change.real_only(&system().screens()));
     let mut r = remote_state();
     let since = r.last.map(|t| t.elapsed());
@@ -375,6 +480,7 @@ impl Admitted {
                 }
                 Request::On(mode) => switch(system(), true, Some(mode), saved),
                 Request::Off => switch(system(), false, None, saved),
+                Request::Restart => restart_driver(),
             }
         })();
         let mut r = remote_state();
@@ -395,12 +501,11 @@ pub fn report(monitors: &[crate::platform::Monitor]) -> Value {
     let locked = crate::settings::locked();
     let mut offer = advertised_with(system(), c, locked)
         .unwrap_or_else(|| json!({"state":"unavailable","modes":[]}));
-    let reason = if locked { "Emergency lock is on." }
-        else if !c.dashboard { "Virtual displays are off in host settings." }
-        else if !system().installed() { "Virtual display driver is missing." }
-        else if offer["state"] == "unavailable" { "Restart the host to start the driver." }
-        else { "" };
-    offer["reason"] = json!(reason);
+    let driver = system().driver();
+    offer["reason"] = json!(reason_for(locked, c.dashboard, driver, offer["state"] == "unavailable"));
+    offer["driver"] = json!(driver.name());
+    // The dashboard offers Restart driver only when this computer would admit it.
+    offer["restart"] = json!(!locked && c.dashboard && matches!(driver, Driver::Failed(_)));
     offer["error"] = json!(*LAST_ERROR.lock().unwrap_or_else(|e| e.into_inner()));
     offer["screens"] = json!(system().screens().iter().map(|screen| {
         let mut row = json!(screen);
@@ -408,6 +513,58 @@ pub fn report(monitors: &[crate::platform::Monitor]) -> Value {
         row
     }).collect::<Vec<_>>());
     offer
+}
+
+/// Why the dashboard can't add or switch a virtual display now, or "" when it can.
+fn reason_for(locked: bool, dashboard: bool, driver: Driver, unavailable: bool) -> &'static str {
+    if locked { "Emergency lock is on." }
+    else if !dashboard { "Virtual displays are off in host settings." }
+    else if let Some(reason) = driver.reason() { reason }
+    else if unavailable { "Windows hasn't started the virtual display yet." }
+    else { "" }
+}
+
+/// Restarts the driver's device after Windows stopped it: one elevated pnputil call, which the person at this computer
+/// approves. Then reads the device again. Never talks to the driver itself: its pipe commands can crash it.
+pub fn restart_driver() -> Result<State, String> {
+    #[cfg(all(windows, not(test)))]
+    let (instance, elevate) = (win::instance(), crate::vdd::restart_device);
+    #[cfg(any(not(windows), test))]
+    let (instance, elevate): (Option<String>, fn(&str) -> Result<u32, String>) =
+        (None, |_| Err("Driver controls require Windows.".into()));
+    restart_with(system(), instance, elevate, || std::thread::sleep(Duration::from_millis(500)))
+}
+
+/// A device instance id the elevated command may name: an enumerator path of plain characters, such as
+/// `ROOT\DISPLAY\0000`.
+pub fn valid_instance(id: &str) -> bool {
+    (5..=200).contains(&id.len()) && id.contains('\\') && id.as_bytes()[0].is_ascii_alphanumeric() && !id.ends_with('\\')
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"\\&_.-".contains(&b))
+}
+
+fn restart_with(system: &dyn System, instance: Option<String>, elevate: impl FnOnce(&str) -> Result<u32, String>, wait: impl Fn()) -> Result<State, String> {
+    let before = system.driver();
+    if !matches!(before, Driver::Failed(_)) {
+        return Err(before.reason().unwrap_or("The virtual display driver is working.").into());
+    }
+    let id = instance.filter(|id| valid_instance(id)).ok_or("Remote Host can't find the virtual display driver's device.")?;
+    match elevate(&id)? {
+        0 | 3010 => {}
+        1223 => return Err("Administrator approval was declined.".into()),
+        170 => return Err("The virtual display driver is already being changed.".into()),
+        code => return Err(format!("Windows couldn't restart the virtual display driver (error {code}).")),
+    }
+    // The device takes a moment to start and add its displays.
+    for _ in 0..12 {
+        if system.driver() == Driver::Ready && system.output().is_some() { break; }
+        wait();
+    }
+    match system.driver() {
+        Driver::Ready => Ok(state(system)),
+        Driver::NeedsRestart => Err(Driver::NeedsRestart.reason().unwrap_or_default().into()),
+        Driver::Failed(_) => Err("The virtual display driver failed again. Restart this computer, or reinstall the driver in Remote Host settings.".into()),
+        other => Err(other.reason().unwrap_or_default().into()),
+    }
 }
 
 fn advertised_with(system: &dyn System, choices: Choices, locked: bool) -> Option<Value> {
@@ -440,7 +597,7 @@ fn system() -> &'static dyn System {
 fn system() -> &'static dyn System {
     struct Unsupported;
     impl System for Unsupported {
-        fn installed(&self) -> bool { false }
+        fn driver(&self) -> super::Driver { super::Driver::Missing }
         fn output(&self) -> Option<Output> { None }
         fn apply(&self, _: &str, _: Option<Mode>) -> Result<(), String> { Err("Not supported.".into()) }
     }
@@ -457,12 +614,13 @@ fn bound_adapter(hardware_ids: &[u16], driver_key: Option<&[u16]>) -> bool {
 /// Never compiled into tests.
 #[cfg(all(windows, not(test)))]
 mod win {
-    use super::{Mode, Output, System, bound_adapter};
+    use super::{Driver, Mode, Output, System, bound_adapter};
     use std::ptr::null;
     use windows_sys::Win32::{
         Devices::DeviceAndDriverInstallation::{
-            DIGCF_PRESENT, GUID_DEVCLASS_DISPLAY, HDEVINFO, SP_DEVINFO_DATA, SPDRP_HARDWAREID, SPDRP_DRIVER,
-            SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo, SetupDiGetClassDevsW, SetupDiGetDeviceRegistryPropertyW,
+            CM_Get_DevNode_Status, CR_SUCCESS, DIGCF_PRESENT, GUID_DEVCLASS_DISPLAY, HDEVINFO, SP_DEVINFO_DATA,
+            SPDRP_HARDWAREID, SPDRP_DRIVER, SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo, SetupDiGetClassDevsW,
+            SetupDiGetDeviceInstanceIdW, SetupDiGetDeviceRegistryPropertyW,
         },
         Foundation::INVALID_HANDLE_VALUE,
         Graphics::Gdi::{
@@ -486,15 +644,16 @@ mod win {
         String::from_utf16_lossy(&buf[..end])
     }
 
-    /// A present display adapter with a driver binding, not just a registered device.
-    fn has_device() -> bool {
+    /// The present display adapter with the driver bound, not just a registered device: how Windows has it, and its
+    /// instance id. With several, the one that works.
+    fn device() -> Option<(Driver, String)> {
         // SAFETY: the set is destroyed below; the buffers are sized as passed.
         unsafe {
             let set = SetupDiGetClassDevsW(&GUID_DEVCLASS_DISPLAY, null(), std::ptr::null_mut(), DIGCF_PRESENT);
             if set == INVALID_HANDLE_VALUE as HDEVINFO {
-                return false;
+                return None;
             }
-            let mut found = false;
+            let mut found: Option<(Driver, String)> = None;
             for i in 0..256 {
                 let mut data = SP_DEVINFO_DATA { cbSize: size_of::<SP_DEVINFO_DATA>() as u32, ..Default::default() };
                 if SetupDiEnumDeviceInfo(set, i, &mut data) == 0 {
@@ -507,14 +666,27 @@ mod win {
                 let mut key = [0u16; 512];
                 let bound = SetupDiGetDeviceRegistryPropertyW(set, &data, SPDRP_DRIVER, std::ptr::null_mut(),
                     key.as_mut_ptr().cast(), size_of_val(&key) as u32, std::ptr::null_mut());
-                if bound_adapter(&buf, (bound != 0).then_some(&key)) {
-                    found = true;
-                    break;
+                if !bound_adapter(&buf, (bound != 0).then_some(&key)) { continue; }
+                let (mut status, mut problem) = (0u32, 0u32);
+                // A status Windows can't read keeps the old answer: bound counts as installed.
+                let driver = if CM_Get_DevNode_Status(&mut status, &mut problem, data.DevInst, 0) == CR_SUCCESS {
+                    Driver::from_status(status, problem)
+                } else { Driver::Ready };
+                let mut id = [0u16; 256];
+                let named = SetupDiGetDeviceInstanceIdW(set, &data, id.as_mut_ptr(), id.len() as u32, std::ptr::null_mut());
+                let id = if named != 0 { text(&id) } else { String::new() };
+                if found.as_ref().is_none_or(|(best, _)| driver.rank() > best.rank()) {
+                    found = Some((driver, id));
                 }
             }
             SetupDiDestroyDeviceInfoList(set);
             found
         }
+    }
+
+    /// The driver's device instance id, such as `ROOT\DISPLAY\0000`, for a restart.
+    pub fn instance() -> Option<String> {
+        device().map(|(_, id)| id).filter(|id| !id.is_empty())
     }
 
     /// The driver names its adapter "Virtual Display Driver", with the hardware id as its device id.
@@ -535,8 +707,8 @@ mod win {
     impl System for Windows {
         fn screens(&self) -> Vec<Screen> { active() }
         fn change(&self, change: Change, saved: Mode) -> Result<(), String> { change_layout(change, saved) }
-        fn installed(&self) -> bool {
-            has_device()
+        fn driver(&self) -> Driver {
+            device().map_or(Driver::Missing, |(driver, _)| driver)
         }
 
         fn output(&self) -> Option<Output> {
@@ -596,7 +768,7 @@ pub(crate) mod tests {
     /// What the module-level system is in tests: no driver.
     pub struct Uninstalled;
     impl System for Uninstalled {
-        fn installed(&self) -> bool { false }
+        fn driver(&self) -> Driver { Driver::Missing }
         fn output(&self) -> Option<Output> { None }
         fn apply(&self, _: &str, _: Option<Mode>) -> Result<(), String> { panic!("nothing is applied without a driver") }
     }
@@ -604,19 +776,22 @@ pub(crate) mod tests {
 
     /// A computer with or without the driver and other displays, recording what it was asked.
     struct Fake {
-        installed: bool,
+        driver: Mutex<Driver>,
         output: Mutex<Option<Output>>,
         applied: Mutex<Vec<Option<Mode>>>,
     }
 
     impl Fake {
         fn new(installed: bool, output: Option<Output>) -> Self {
-            Fake { installed, output: Mutex::new(output), applied: Mutex::default() }
+            Fake::with(if installed { Driver::Ready } else { Driver::Missing }, output)
+        }
+        fn with(driver: Driver, output: Option<Output>) -> Self {
+            Fake { driver: Mutex::new(driver), output: Mutex::new(output), applied: Mutex::default() }
         }
     }
 
     impl System for Fake {
-        fn installed(&self) -> bool { self.installed }
+        fn driver(&self) -> Driver { *self.driver.lock().unwrap() }
         fn output(&self) -> Option<Output> { self.output.lock().unwrap().clone() }
         fn apply(&self, device: &str, mode: Option<Mode>) -> Result<(), String> {
             assert_eq!(device, "\\\\.\\DISPLAY3");
@@ -655,6 +830,133 @@ pub(crate) mod tests {
         assert!(!bound_adapter(&ids, Some(&[0])));
         assert!(bound_adapter(&ids, Some(&[65, 0])));
         assert!(!bound_adapter(&[66, 0], Some(&[65, 0])));
+    }
+
+    /// CM_Get_DevNode_Status as Windows answered it for this driver's device, ROOT\\DISPLAY\\0000.
+    #[test]
+    fn maps_the_device_status_windows_reports() {
+        // After repeated crashes: DN_ROOT_ENUMERATED | DN_HAS_PROBLEM | DN_DISABLEABLE | DN_NT_ENUMERATOR |
+        // DN_NT_DRIVER (DevNodeStatus 25175041), problem 43, CM_PROB_FAILED_POST_START.
+        assert_eq!(Driver::from_status(25_175_041, 43), Driver::Failed(43));
+        // Working: the same with DN_DRIVER_LOADED and DN_STARTED, and no problem.
+        assert_eq!(Driver::from_status(0x0180_200B, 0), Driver::Ready);
+        assert_eq!(Driver::from_status(0x0180_2401, 22), Driver::Disabled, "turned off in Device Manager");
+        assert_eq!(Driver::from_status(0x0180_2401, 14), Driver::NeedsRestart, "waiting for a computer restart");
+        assert_eq!(Driver::from_status(0x0180_2401, 10), Driver::Failed(10), "CM_PROB_FAILED_START");
+        assert_eq!(Driver::from_status(0x0180_2003, 0), Driver::Failed(0), "loaded but not started");
+        assert_eq!(Driver::from_status(0x0180_240B, 0), Driver::Failed(0), "a problem flag wins over started");
+        for (driver, name) in [(Driver::Missing, "missing"), (Driver::Ready, "ready"), (Driver::Failed(43), "failed"),
+            (Driver::Disabled, "disabled"), (Driver::NeedsRestart, "restart")] {
+            assert_eq!(driver.name(), name);
+            assert_eq!(driver.reason().is_none(), driver == Driver::Ready);
+        }
+        assert!(Driver::Ready.rank() > Driver::Failed(43).rank() && Driver::Failed(43).rank() > Driver::Missing.rank());
+    }
+
+    #[test]
+    fn a_failed_driver_reads_as_installed_and_says_why() {
+        let failed = Fake::with(Driver::Failed(43), None);
+        assert!(failed.installed());
+        assert_eq!(state(&failed), State::Unavailable);
+        assert_eq!(status_with(&failed, Choices::default()).driver, "failed");
+        assert_eq!(reason_for(false, true, Driver::Failed(43), true), "The driver stopped working.");
+        assert_eq!(reason_for(false, true, Driver::Missing, true), "Virtual display driver is missing.");
+        assert_eq!(reason_for(false, true, Driver::Disabled, true), "The virtual display driver is turned off in Device Manager.");
+        assert_eq!(reason_for(false, true, Driver::Ready, true), "Windows hasn't started the virtual display yet.");
+        assert_eq!(reason_for(false, true, Driver::Ready, false), "", "a working driver leaves Add on");
+        assert_eq!(reason_for(true, true, Driver::Failed(43), true), "Emergency lock is on.", "the lock comes first");
+        assert_eq!(reason_for(false, false, Driver::Failed(43), true), "Virtual displays are off in host settings.");
+        // A working driver is offered as before.
+        assert_eq!(advertised_with(&Fake::new(true, output(false, None, 1)), Choices::default(), false).unwrap()["state"], "off");
+    }
+
+    #[test]
+    fn a_driver_restart_passes_the_same_gates_and_only_when_failed() {
+        let ok = |driver, busy| admit_restart(true, false, false, true, driver, busy, None);
+        assert_eq!(ok(Driver::Failed(43), false), Ok(()));
+        assert_eq!(ok(Driver::Failed(43), true), Err("The virtual display is still changing."));
+        for driver in [Driver::Ready, Driver::Disabled, Driver::NeedsRestart] {
+            assert!(ok(driver, false).is_err(), "{driver:?}");
+        }
+        assert!(ok(Driver::Missing, false).unwrap_err().contains("isn't installed"));
+        assert!(admit_restart(false, false, false, true, Driver::Failed(43), false, None).is_err(), "the displays permission");
+        assert!(admit_restart(true, true, false, true, Driver::Failed(43), false, None).is_err(), "held");
+        assert!(admit_restart(true, false, true, true, Driver::Failed(43), false, None).is_err(), "the lock");
+        assert!(admit_restart(true, false, false, false, Driver::Failed(43), false, None).is_err(), "this computer's opt-in");
+        assert!(admit_restart(true, false, false, true, Driver::Failed(43), false, Some(Duration::from_millis(500))).is_err(), "not too often");
+        assert_eq!(Request::parse("virtual restart"), Some(Request::Restart));
+        for bad in ["virtual restart ", "virtual restart now", "virtual reload", "virtual RELOAD_DRIVER"] {
+            assert_eq!(Request::parse(bad), None, "{bad}");
+        }
+        // In tests the computer has no driver, so nothing elevated ever runs.
+        assert!(admit_remote(Request::Restart, true, false).is_err());
+        assert!(restart_driver().is_err());
+    }
+
+    #[test]
+    fn restarting_elevates_once_then_reads_the_device_again() {
+        let instance = || Some(r"ROOT\DISPLAY\0000".to_owned());
+        let failed = Fake::with(Driver::Failed(43), None);
+        let calls = Mutex::new(Vec::new());
+        let result = restart_with(&failed, instance(), |id| {
+            calls.lock().unwrap().push(id.to_owned());
+            *failed.driver.lock().unwrap() = Driver::Ready;
+            *failed.output.lock().unwrap() = output(false, None, 1);
+            Ok(0)
+        }, || {});
+        assert_eq!(result, Ok(State::Off));
+        assert_eq!(*calls.lock().unwrap(), vec![r"ROOT\DISPLAY\0000".to_owned()]);
+
+        let never = |_: &str| -> Result<u32, String> { panic!("no elevation unless the driver failed") };
+        assert!(restart_with(&Fake::new(true, output(false, None, 1)), instance(), never, || {}).is_err(), "working");
+        assert!(restart_with(&Fake::new(false, None), instance(), never, || {}).is_err(), "missing");
+        assert!(restart_with(&Fake::with(Driver::Failed(43), None), Some("ROOT\\DISPLAY\\0000\" & calc".into()), never, || {}).is_err(),
+            "an id with other characters");
+        assert!(restart_with(&Fake::with(Driver::Failed(43), None), None, never, || {}).is_err(), "no id");
+
+        let declined = restart_with(&Fake::with(Driver::Failed(43), None), instance(), |_| Ok(1223), || {});
+        assert_eq!(declined.unwrap_err(), "Administrator approval was declined.");
+        let waits = Mutex::new(0);
+        let again = restart_with(&Fake::with(Driver::Failed(43), None), instance(), |_| Ok(0), || *waits.lock().unwrap() += 1);
+        assert!(again.unwrap_err().contains("failed again"));
+        assert_eq!(*waits.lock().unwrap(), 12, "waits a few seconds, then gives up");
+        assert!(restart_with(&Fake::with(Driver::Failed(43), None), instance(), |_| Ok(5), || {}).unwrap_err().contains("error 5"));
+    }
+
+    #[test]
+    fn device_instance_ids_are_plain_paths() {
+        assert!(valid_instance(r"ROOT\DISPLAY\0000"));
+        assert!(valid_instance(r"SWD\MTTVDD&1\4&2B_7.X-1"));
+        for bad in ["", "ROOT", r"\ROOT\DISPLAY", r"ROOT\DISPLAY\", r"ROOT\DISPLAY\0000 /x", "ROOT\\DISPLAY\\'0'", "ROOT\\DISPLAY\\$x",
+            "ROOT\\DISPLAY\\0;calc", "ROOT\\DISPLAY\\\"0\"", r"-ROOT\DISPLAY", r".X\Y\Z"] {
+            assert!(!valid_instance(bad), "{bad}");
+        }
+        assert!(!valid_instance(&format!(r"ROOT\{}", "A".repeat(200))));
+    }
+
+    /// The driver's pipe commands crash it (RELOAD_DRIVER: an access violation in WUDFx02000.dll), so no host code
+    /// opens its control pipe at all.
+    #[test]
+    fn nothing_talks_to_the_driver_pipe() {
+        let pipe = ["MTTVirtual", "DisplayPipe"].concat().to_ascii_lowercase();
+        let mut stack = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+        let mut read = 0;
+        while let Some(dir) = stack.pop() {
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() { stack.push(path); continue; }
+                if !matches!(path.extension().and_then(|e| e.to_str()), Some("rs" | "ps1")) { continue; }
+                let text = fs::read_to_string(&path).unwrap().to_ascii_lowercase();
+                read += 1;
+                assert!(!text.contains(&pipe), "{} opens the driver's pipe", path.display());
+                assert!(!text.contains(&[r"\\.\pipe", r"\mtt"].concat()), "{}", path.display());
+                // Named in comments only, never sent.
+                assert!(!text.contains(&["\"reload", "_driver"].concat()), "{} sends the driver's reload command", path.display());
+            }
+        }
+        let script = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("installer-vdd.ps1")).unwrap();
+        assert!(!script.to_ascii_lowercase().contains(&pipe));
+        assert!(read > 10);
     }
 
     #[test]
@@ -819,4 +1121,4 @@ pub(crate) mod tests {
     }
 }
 
-pub fn driver_installed() -> bool { system().installed() }
+pub fn driver() -> Driver { system().driver() }

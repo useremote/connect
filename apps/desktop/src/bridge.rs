@@ -1165,7 +1165,7 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                                 files.on_text(op, &data, validated && !*hold.borrow() && !crate::settings::locked());
                                 continue;
                             }
-                            Some(op) if op.starts_with("terminal-") => {
+                            Some(op @ ("terminal-open" | "terminal-input" | "terminal-resize" | "terminal-close")) => {
                                 // Checked by terminal.rs against the opt-in, the lock, replay and its limits.
                                 terminals.on_text(op, &data, validated && !*hold.borrow());
                                 continue;
@@ -1212,7 +1212,10 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
 /// What the dashboard may ask of this computer over the bridge, whoever is signed in there. Checking for and
 /// installing an update of this app is not on the list: only the person at this computer starts one, from the app's
 /// own window (main.rs check_update and install_update are window commands, and no remote page can reach them).
-const DASHBOARD_OPS: &[&str] = &["identity", "paired", "start", "stop", "input", "stats", "tune", "access", "permissions", "transfer", "wake", "power"];
+const DASHBOARD_OPS: &[&str] = &[
+    "identity", "paired", "start", "stop", "input", "stats", "tune", "access", "permissions", "transfer", "wake", "power",
+    "files-open", "files", "files-close", "terminal-open", "terminal-input", "terminal-resize", "terminal-close",
+];
 
 fn dashboard_may(op: Option<&str>) -> bool {
     op.is_some_and(|op| DASHBOARD_OPS.contains(&op))
@@ -1414,16 +1417,50 @@ mod tests {
             assert!(!dashboard_may(Some(op)), "{op}");
         }
         assert!(!dashboard_may(None));
-        // Every op the bridge answers is on the list, and nothing else is.
+        // Every op the bridge answers is on the list, and nothing else is. Every quoted op in an arm's pattern counts,
+        // including the ones in an `op @ ("a" | "b")` alternation.
         let source = include_str!("bridge.rs");
         let start = source.find("match data[\"op\"].as_str() {").unwrap();
         let end = start + source[start..].find("_ => continue,").unwrap();
-        let mut handled: Vec<&str> = source[start..end].split("Some(\"").skip(1).map(|rest| &rest[..rest.find('"').unwrap()]).collect();
+        let mut handled: Vec<&str> = Vec::new();
+        for line in source[start..end].lines().map(str::trim).filter(|l| l.starts_with("Some(") && l.contains("=>")) {
+            let pattern = &line[..line.find("=>").unwrap()];
+            let pattern = pattern.split(" if ").next().unwrap();
+            assert!(pattern.contains('"'), "an arm matches ops by something other than their names: {line}");
+            handled.extend(pattern.split('"').skip(1).step_by(2));
+        }
         handled.sort();
         handled.dedup();
         let mut listed = DASHBOARD_OPS.to_vec();
         listed.sort();
         assert_eq!(handled, listed);
+    }
+
+    #[test]
+    fn every_op_the_dashboard_sends_a_host_is_on_the_list() {
+        // The ops the dashboard server writes to a host's socket. Enrollment ("code", "enrolled") and the emergency
+        // lock record are answered on their own short-lived sockets, before or outside this loop.
+        let elsewhere = ["code", "enrolled", "emergency-lock-recorded"];
+        let server = [
+            include_str!("../../dashboard/server/devices.ts"),
+            include_str!("../../dashboard/server/files.ts"),
+            include_str!("../../dashboard/server/terminal.ts"),
+            include_str!("../../dashboard/server/transfer.ts"),
+            include_str!("../../dashboard/server/power.ts"),
+            include_str!("../../dashboard/server/wake.ts"),
+        ];
+        let mut sent = Vec::new();
+        for source in server {
+            for rest in source.split("JSON.stringify({ op: \"").skip(1) {
+                sent.push(&rest[..rest.find('"').unwrap()]);
+            }
+        }
+        for op in ["files-open", "files", "files-close", "terminal-open", "terminal-input", "terminal-resize", "terminal-close"] {
+            assert!(sent.contains(&op), "{op} is no longer sent; update this test");
+        }
+        for op in sent {
+            assert!(elsewhere.contains(&op) || dashboard_may(Some(op)), "the bridge drops {op}");
+        }
     }
 
     #[test]
@@ -1647,6 +1684,36 @@ mod tests {
             format!("{{\"version\":1,\"pad\":\"{}\"}}", "x".repeat(ENGINE_STATS_MAX))] {
             assert!(engine_stats(bad.as_bytes()).is_none(), "{bad}");
         }
+    }
+
+    #[tokio::test]
+    async fn the_host_dispatches_file_and_terminal_requests() {
+        timeout(Duration::from_secs(5), async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let (_hold, mut held) = watch::channel(false);
+            let host = tokio::spawn(async move {
+                let credential = DeviceCredential { device_id: "a".repeat(32), credential: "b".repeat(43) };
+                session(&origin, &credential, &Shared::default(), &mut held, None).await
+            });
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut server = tokio_tungstenite::accept_async(stream).await.unwrap();
+            server.send(Message::text(r#"{"op":"paired","protocol":2}"#)).await.unwrap();
+            assert!(server.next().await.unwrap().unwrap().to_text().unwrap().contains("\"op\":\"health\""));
+
+            // Invalid opens still get an explicit refusal from the feature's handler. They need neither
+            // local file access nor a shell, and a dropped message would time out instead.
+            let id = "ab".repeat(16);
+            for (request, reply) in [("files-open", "files-closed"), ("terminal-open", "terminal-closed")] {
+                server.send(Message::text(json!({ "op": request, "id": id, "ttlMs": 0 }).to_string())).await.unwrap();
+                let frame = server.next().await.unwrap().unwrap();
+                let data: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+                assert_eq!(data["op"], reply);
+                assert_eq!(data["id"], id);
+            }
+            server.close(None).await.unwrap();
+            assert!(matches!(host.await.unwrap(), Ended::Dropped(_)));
+        }).await.unwrap();
     }
 
     #[tokio::test]

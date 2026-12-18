@@ -331,7 +331,7 @@ const PERMISSION_NAMES = ["clipboard", "files", "elevated", "terminal"] as const
 
 export const inviteRoutes: Routes = {
   "POST /api/invitations": async (req, res) => {
-    const body = await jsonBody<{ deviceId: string; deviceIds: string[]; allDevices?: boolean; access: Access; permissions?: Record<string, unknown>; hours: number; delivery: string; role?: string; pin: string; label?: unknown }>(req);
+    const body = await jsonBody<{ deviceId: string; deviceIds: string[]; allDevices?: boolean; access: Access; permissions?: Record<string, unknown>; hours: number; delivery: string; role?: string; pin: string }>(req);
     const { access, hours, delivery } = body;
     const role: MemberRole = body.role === "Admin" ? "Admin" : "User";
     if (body.role !== undefined && body.role !== "Admin" && body.role !== "User") throw new HttpError(400, "Choose Admin or User.");
@@ -351,8 +351,6 @@ export const inviteRoutes: Routes = {
     if (allDevices === (named.length > 0) || named.length > 500 || named.some(id => !id))
       throw new HttpError(400, "Choose devices or select all devices.");
     if (body.pin !== undefined) throw new HttpError(400, "Remote generates the PIN.");
-    if (body.label !== undefined && (typeof body.label !== "string" || text(body.label).length > 60)) throw new HttpError(400, "Enter a label of up to 60 characters.");
-    const label = text(body.label);
     if (!administrator(load(), cookies(req)[config.sessionCookie])) throw invalid();
     const pin = randomBytes(3).toString("hex").toUpperCase();
     const token = randomBytes(32).toString("base64url");
@@ -381,7 +379,7 @@ export const inviteRoutes: Routes = {
         id: randomBytes(16).toString("hex"), deviceId, userId: "", access: role === "Admin" ? "full" : view ? "view" : "user", invite, allDevices,
         digest, inviteUntil: now + INVITE_MS, role,
         expiresAt: null, hours, pin: pinHash, pinTries: 0, pinBound: true, createdBy: who.id, createdAt: now,
-        ...(label ? { label } : {}), ...(sealed ? { sealed } : {}),
+        ...(sealed ? { sealed } : {}),
         // Explicit, so a dashboard that reads a missing value as on (before elevated keys were opt-in) agrees (A-1).
         permissions: { ...switches },
       }));
@@ -427,7 +425,7 @@ export const inviteRoutes: Routes = {
       prunePermissions(d);
       return { owner: d.owner, who, grant, username: usernameOf(d, grant.userId) };
     });
-    activity(revoked.owner.id, revoked.who.name, "User", "Invitation cancelled", revoked.grant.label || revoked.username || "Unclaimed link", revoked.grant.deviceId, clientAddress(req), revoked.grant.userId);
+    activity(revoked.owner.id, revoked.who.name, "User", "Invitation cancelled", revoked.username || "Unclaimed link", revoked.grant.deviceId, clientAddress(req), revoked.grant.userId);
     send(res, 204);
   },
   // Invitations still waiting to be used: the Owner sees every one, an Admin only their own. No token or PIN is listed.
@@ -453,7 +451,7 @@ export const inviteRoutes: Routes = {
     if (!secret) throw new HttpError(409, "This invitation can't be copied again. Delete it and create a new one.");
     res.setHeader("Cache-Control", "no-store");
     send(res, 200, what === "link" ? { url: config.origin + "/invitation#" + secret.token } : { pin: secret.pin });
-    activity(d.owner.id, who.name, "Invite", what === "link" ? "Invitation link copied" : "Invitation PIN copied", list[0].label || "Link", list[0].deviceId, clientAddress(req));
+    activity(d.owner.id, who.name, "Invite", what === "link" ? "Invitation link copied" : "Invitation PIN copied", "Link", list[0].deviceId, clientAddress(req));
   },
 };
 
@@ -481,7 +479,7 @@ function outstanding(d: AuthData, viewer: string) {
   return [...groups.entries()].map(([id, list]) => {
     const first = list[0]!;
     return {
-      id, label: first.label ?? "", role: first.role ?? "User",
+      id, role: first.role ?? "User",
       createdBy: { id: first.createdBy ?? "", name: nameOf(d, first.createdBy), you: first.createdBy === viewer },
       createdAt: first.createdAt ? new Date(first.createdAt).toISOString() : undefined,
       expiresAt: new Date(first.inviteUntil).toISOString(),

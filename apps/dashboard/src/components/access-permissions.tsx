@@ -12,11 +12,11 @@ import { AccessEnd, type EndChoice } from "./access-end";
 
 type Switches = Required<GrantPermissions>;
 const labels: Record<keyof Switches, string> = { clipboard: "Clipboard sync", files: "File transfers", elevated: "Elevated keys", terminal: "Terminal" };
-const help: Record<keyof Switches, string> = {
-  clipboard: "Copy and paste between this computer and the device.",
-  files: "Browse, download and upload files. Needs Control.",
+const help: Record<keyof Switches, string | undefined> = {
+  clipboard: undefined,
+  files: "Needs Control.",
   elevated: "Ctrl+Alt+Del and other keys that need extra rights. Needs Control.",
-  terminal: "A command line on the device. Needs Control.",
+  terminal: "Needs Control.",
 };
 const keys = Object.keys(labels) as (keyof Switches)[];
 const none: Switches = { clipboard: false, files: false, elevated: false, terminal: false };
@@ -124,7 +124,7 @@ export function UserPermissions({ user, open, onOpenChange }: { user: User; open
                     <Checkbox label={labels[key]} checked={shown(key)} data-testid={"permission-" + key}
                       disabled={saving}
                       onCheckedChange={checked => setPermissions(next => ({ ...next, [key]: checked === true }))} />
-                    <span className="pl-6 text-sm text-kumo-subtle">{help[key]}</span>
+                    {help[key] && <span className="pl-6 text-sm text-kumo-subtle">{help[key]}</span>}
                   </div>
                 ))}
               </fieldset>

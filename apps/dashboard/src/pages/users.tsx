@@ -5,7 +5,7 @@ import { Empty } from "@cloudflare/kumo/components/empty";
 import { Table } from "@cloudflare/kumo/components/table";
 import { DropdownMenu } from "@cloudflare/kumo/components/dropdown";
 import { Tooltip } from "@cloudflare/kumo/components/tooltip";
-import { ClockCountdownIcon, DotsThreeIcon, EnvelopeSimpleIcon, KeyIcon, LinkIcon, PencilSimpleIcon, SlidersHorizontalIcon, TrashIcon, UserMinusIcon, UserPlusIcon, UsersIcon } from "@phosphor-icons/react";
+import { ClockCountdownIcon, CopyIcon, DotsThreeIcon, LinkIcon, PencilSimpleIcon, SlidersHorizontalIcon, TrashIcon, UserMinusIcon, UserPlusIcon, UsersIcon } from "@phosphor-icons/react";
 import { Text } from "@cloudflare/kumo/components/text";
 import type { Access, Grant, OutgoingInvitation, User } from "../lib/types";
 import { accessLabel, isAdmin, isOwner } from "../lib/access";
@@ -98,10 +98,10 @@ function LinkCountdown({ expiresAt, now }: { expiresAt: string; now: number }) {
   );
 }
 
-const invitationName = (i: OutgoingInvitation) => i.label || (i.role === "Admin" ? "Admin invitation" : "User invitation");
+const invitationName = (i: OutgoingInvitation) => (i.role === "Admin" ? "Admin invitation" : "User invitation");
 
 /**
- * Invitations nobody has used yet, below the people. The Owner sees every one, an Admin only their own; the server
+ * Invitations nobody has used yet, below the people. Nothing shows while there are none. The Owner sees every one, an Admin only their own; the server
  * decides. The link and PIN are never shown: Copy asks the server for one, after a recent confirmation.
  */
 function OutgoingInvitations() {
@@ -135,74 +135,68 @@ function OutgoingInvitations() {
   };
 
   return (
-    <section aria-labelledby="invitations-heading" className="grid gap-3">
-      <div className="grid gap-1">
-        <Text as="h2" variant="heading" id="invitations-heading">Invitations</Text>
-        <span className="text-base text-kumo-subtle">Links nobody has used yet. Each one works once, for 10 minutes.</span>
-      </div>
-      <Card className="@container">
-        {rows === null ? (
-          <div className="px-4 py-6 text-base text-kumo-subtle">Loading invitations</div>
-        ) : live.length === 0 ? (
-          <Empty size="sm" icon={<EnvelopeSimpleIcon size={32} className="text-kumo-inactive" />} title="No pending invitations"
-            description="Invitations you create appear here until they're used or expire." className="py-10" />
-        ) : (
-          <div className="overflow-x-auto rounded-[inherit]">
-            <Table>
-              <Table.Header className="@max-2xl:hidden">
-                <Table.Row>
-                  <Table.Head>Invitation</Table.Head>
-                  <Table.Head className="whitespace-nowrap">Created by</Table.Head>
-                  <Table.Head className="whitespace-nowrap">Expires in</Table.Head>
-                  <Table.Head className="w-px"><span className="sr-only">Actions</span></Table.Head>
-                </Table.Row>
-              </Table.Header>
-              <Table.Body data-motion-list="">
-                {live.map((i) => {
-                  const name = invitationName(i);
-                  const devices = i.allDevices ? "All devices" : i.devices.join(", ") || "No devices";
-                  return (
-                    <Table.Row key={i.id} data-testid="invitation-row" className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-2 @max-2xl:px-3 @max-2xl:py-3 @2xl:table-row">
-                      <Table.Cell className="col-start-1 row-start-1 min-w-0 @max-2xl:p-0! @2xl:w-full @2xl:max-w-0 @2xl:align-middle">
-                        <div className="grid min-w-0">
-                          <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                            <span className="wrap-anywhere text-base text-kumo-default">{name}</span>
-                            {i.role === "Admin" && <Badge variant="info">Admin</Badge>}
-                          </span>
-                          <span className="truncate text-base text-kumo-subtle">
-                            {devices}{i.pinTries > 0 && `, ${i.pinTries} wrong ${i.pinTries === 1 ? "PIN" : "PINs"}`}
-                          </span>
-                        </div>
-                      </Table.Cell>
-                      <Table.Cell className="col-start-1 row-start-2 text-base @max-2xl:p-0! @max-2xl:text-kumo-subtle @2xl:align-middle @2xl:whitespace-nowrap">
-                        <span className="@2xl:hidden">By </span>{i.createdBy.name || "Unknown"}{i.createdBy.you && <span className="text-kumo-subtle"> (you)</span>}
-                      </Table.Cell>
-                      <Table.Cell className="col-start-2 row-start-1 justify-self-end @max-2xl:p-0! @2xl:align-middle">
-                        <LinkCountdown expiresAt={i.expiresAt} now={now} />
-                      </Table.Cell>
-                      <Table.Cell className="col-span-2 col-start-1 row-start-3 @max-2xl:p-0! @2xl:w-px @2xl:align-middle">
-                        <div className="flex flex-wrap items-center gap-2 @2xl:flex-nowrap @2xl:justify-end">
-                          {i.copyable ? (
-                            <>
-                              <Button size="sm" icon={<LinkIcon />} loading={copying === i.id + "link"} aria-label={`Copy link for ${name}`} onClick={() => void copy(i, "link")}>Copy link</Button>
-                              <Button size="sm" icon={<KeyIcon />} loading={copying === i.id + "pin"} aria-label={`Copy PIN for ${name}`} onClick={() => void copy(i, "pin")}>Copy PIN</Button>
-                            </>
-                          ) : (
-                            <Tooltip content="Made before invitations could be copied again. Delete it and create a new one if you need the link."
-                              render={<span tabIndex={0} className="text-base whitespace-nowrap text-kumo-subtle">Can't copy</span>} />
-                          )}
-                          <Button size="sm" variant="secondary-destructive" icon={<TrashIcon />} aria-label={`Delete ${name}`}
-                            onClick={() => { setDeleting(i); setDeleteOpen(true); }}>Delete</Button>
-                        </div>
-                      </Table.Cell>
-                    </Table.Row>
-                  );
-                })}
-              </Table.Body>
-            </Table>
-          </div>
-        )}
-      </Card>
+    <>
+      {live.length > 0 && (
+        <section aria-labelledby="invitations-heading" className="grid gap-3">
+          <Text as="h2" variant="heading" id="invitations-heading">Invitations</Text>
+          <Card className="@container">
+            <div className="overflow-x-auto rounded-[inherit]">
+              <Table>
+                <Table.Header className="@max-2xl:hidden">
+                  <Table.Row>
+                    <Table.Head>Invitation</Table.Head>
+                    <Table.Head className="whitespace-nowrap">Created by</Table.Head>
+                    <Table.Head className="whitespace-nowrap">Expires in</Table.Head>
+                    <Table.Head className="w-px"><span className="sr-only">Actions</span></Table.Head>
+                  </Table.Row>
+                </Table.Header>
+                <Table.Body data-motion-list="">
+                  {live.map((i) => {
+                    const name = invitationName(i);
+                    const devices = i.allDevices ? "All devices" : i.devices.join(", ") || "No devices";
+                    return (
+                      <Table.Row key={i.id} data-testid="invitation-row" className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-2 @max-2xl:px-3 @max-2xl:py-3 @2xl:table-row">
+                        <Table.Cell className="col-start-1 row-start-1 min-w-0 @max-2xl:p-0! @2xl:w-full @2xl:max-w-0 @2xl:align-middle">
+                          <div className="grid min-w-0">
+                            <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                              <span className="wrap-anywhere text-base text-kumo-default">{name}</span>
+                              {i.role === "Admin" && <Badge variant="info">Admin</Badge>}
+                            </span>
+                            <span className="truncate text-base text-kumo-subtle">
+                              {devices}{i.pinTries > 0 && `, ${i.pinTries} wrong ${i.pinTries === 1 ? "PIN" : "PINs"}`}
+                            </span>
+                          </div>
+                        </Table.Cell>
+                        <Table.Cell className="col-start-1 row-start-2 text-base @max-2xl:p-0! @max-2xl:text-kumo-subtle @2xl:align-middle @2xl:whitespace-nowrap">
+                          <span className="@2xl:hidden">By </span>{i.createdBy.name || "Unknown"}{i.createdBy.you && <span className="text-kumo-subtle"> (you)</span>}
+                        </Table.Cell>
+                        <Table.Cell className="col-start-2 row-start-1 justify-self-end @max-2xl:p-0! @2xl:align-middle">
+                          <LinkCountdown expiresAt={i.expiresAt} now={now} />
+                        </Table.Cell>
+                        <Table.Cell className="col-span-2 col-start-1 row-start-3 @max-2xl:p-0! @2xl:w-px @2xl:align-middle">
+                          <div className="flex flex-wrap items-center gap-2 @2xl:flex-nowrap @2xl:justify-end">
+                            {i.copyable ? (
+                              <>
+                                <Button size="sm" icon={<LinkIcon />} loading={copying === i.id + "link"} aria-label={`Copy link for ${name}`} onClick={() => void copy(i, "link")}>Copy link</Button>
+                                <Button size="sm" icon={<CopyIcon />} loading={copying === i.id + "pin"} aria-label={`Copy PIN for ${name}`} onClick={() => void copy(i, "pin")}>Copy PIN</Button>
+                              </>
+                            ) : (
+                              <Tooltip content="Made before invitations could be copied again. Delete it and create a new one if you need the link."
+                                render={<span tabIndex={0} className="text-base whitespace-nowrap text-kumo-subtle">Can't copy</span>} />
+                            )}
+                            <Button size="sm" variant="secondary-destructive" icon={<TrashIcon />} aria-label={`Delete ${name}`}
+                              onClick={() => { setDeleting(i); setDeleteOpen(true); }}>Delete</Button>
+                          </div>
+                        </Table.Cell>
+                      </Table.Row>
+                    );
+                  })}
+                </Table.Body>
+              </Table>
+            </div>
+          </Card>
+        </section>
+      )}
       <ConfirmDialog
         open={deleteOpen}
         onOpenChange={setDeleteOpen}
@@ -214,7 +208,7 @@ function OutgoingInvitations() {
           void refresh();
         }}
       />
-    </section>
+    </>
   );
 }
 
@@ -266,7 +260,6 @@ export function UsersPage() {
             size="sm"
             icon={<UsersIcon size={32} className="text-kumo-inactive" />}
             title={users.length ? "No users match" : "No users yet"}
-            description={users.length ? "Try a name, username or device." : admin ? "Invite someone to give them access." : "People the owner invites appear here."}
             contents={users.length ? <Button onClick={() => setSearch("")}>Clear search</Button> : admin ? <Button variant="primary" icon={<UserPlusIcon />} onClick={() => openDialog("invite")}>Invite user</Button> : undefined}
             className="py-12"
           />

@@ -41,8 +41,6 @@ export interface InviteRequest {
   hours?: number;
   role?: "Admin" | "User";
   delivery: "copy";
-  /** Who it is for, up to 60 characters, to tell it apart in Users. Optional. */
-  label?: string;
 }
 
 export interface Backend {

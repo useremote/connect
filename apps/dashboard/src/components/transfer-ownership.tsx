@@ -38,7 +38,7 @@ export function TransferOwnership() {
     <>
       <Button variant="destructive" icon={<CrownIcon />} onClick={() => show(true)}>Transfer ownership</Button>
       <Dialog.Root open={open} onOpenChange={show}>
-        <Dialog size="base" className="grid gap-5 p-6">
+        <Dialog size="base" className="max-h-[calc(100dvh-2rem)] overflow-y-auto grid gap-5 p-6">
           <div className="grid gap-1.5">
             <Dialog.Title className="text-lg font-semibold">Transfer ownership</Dialog.Title>
             <Dialog.Description className="text-base text-kumo-subtle">

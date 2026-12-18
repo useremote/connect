@@ -339,6 +339,42 @@ viewerChecks: try {
   await page.keyboard.press("Escape");
   await page.evaluate(() => setOwner(true));
 
+  // A host whose driver Windows stopped: Add is off with the reason in words, and Restart driver asks the host.
+  {
+    const healthy = await page.evaluate(() => getDevice());
+    // As Windows has it then: the driver's displays are gone with it.
+    const offer = (restart) => setState(s => ({ devices: s.devices.map(d => ({ ...d, displays: d.displays.filter(x => !x.virtual),
+      health: { ...d.health, virtualDisplay: { ...d.health.virtualDisplay, screens: d.health.virtualDisplay.screens.filter(x => !x.virtualized),
+        state: "unavailable", driver: "failed", restart, reason: "The driver stopped working." } } })) }));
+    await page.evaluate(offer, true);
+    await picker.click();
+    const restart = menu.getByRole("menuitem", { name: "Restart driver" });
+    await restart.waitFor();
+    // Adding a display a moment ago leaves the menu changing for a couple of seconds.
+    await page.waitForFunction(() => [...document.querySelectorAll('[role="menuitem"]')]
+      .some(el => el.textContent === "Restart driver" && el.getAttribute("aria-disabled") !== "true"));
+    assert.equal(await menu.getByRole("menuitem", { name: "Add virtual display" }).getAttribute("aria-disabled"), "true");
+    assert.equal(await menu.locator("[data-add-reason]").textContent(), "The driver stopped working.");
+    const lines = await menu.getByText(/^(Add virtual display|The driver stopped working\.|Restart driver)$/).evaluateAll(els =>
+      els.filter(el => !el.hidden).map(el => [el.textContent, el.getBoundingClientRect().top]));
+    assert.deepEqual(lines.map(x => x[0]), ["Add virtual display", "The driver stopped working.", "Restart driver"]);
+    assert.deepEqual(lines.map(x => x[1]), [...lines.map(x => x[1])].sort((a, b) => a - b), "the reason sits between Add and Restart driver");
+    if (process.env.VIEWER_CAPTURE) await page.screenshot({path: resolve(process.env.VIEWER_CAPTURE, "monitor-driver-failed.png")});
+    await restart.click();
+    assert.equal((await sent()).at(-1), "virtual restart");
+    await picker.click();
+    assert.equal(await menu.locator("[data-add-reason]").textContent(), "Waiting for the host to restart the driver.");
+    assert.equal(await menu.getByRole("menuitem", { name: "Restart driver" }).getAttribute("aria-disabled"), "true", "one request at a time");
+    await page.keyboard.press("Escape");
+    // A host that doesn't admit a restart now (its opt-in, the lock) is not offered one.
+    await page.evaluate(offer, false);
+    await picker.click();
+    await menu.locator("[data-add-reason]").waitFor();
+    assert.equal(await menu.getByRole("menuitem", { name: "Restart driver" }).count(), 0);
+    await page.keyboard.press("Escape");
+    await page.evaluate(healthy => setState(s => ({ devices: s.devices.map(d => ({ ...d, displays: healthy.displays, health: healthy.health })) })), healthy);
+  }
+
   await page.locator("canvas").press("a");
   assert.ok((await sent()).includes("down 65"));
 
@@ -353,7 +389,13 @@ viewerChecks: try {
   await picker.click();
   await page.getByRole("menu").waitFor();
   assert.equal(await page.getByText("Add virtual display", { exact:true }).getAttribute("aria-disabled"), "true");
-  assert.equal(await page.getByRole("menuitem", { name: "Add virtual display" }).getAttribute("title"), "Display changes are not allowed.");
+  {
+    // Why Add is off is a line of the menu, and the item names it.
+    const add = page.getByRole("menuitem", { name: "Add virtual display" });
+    const reason = page.locator("[data-add-reason]");
+    assert.equal(await reason.textContent(), "Display changes are not allowed.");
+    assert.equal(await add.getAttribute("aria-describedby"), await reason.getAttribute("id"));
+  }
   assert.equal(await page.getByRole("button", { name: "Delete Virtual display 1" }).isDisabled(), true);
   assert.equal(await page.getByRole("button", { name: "Edit Virtual display 1" }).isDisabled(), true);
   await page.keyboard.press("Escape");

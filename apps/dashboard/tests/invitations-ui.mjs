@@ -18,8 +18,8 @@ await once(server, "listening");
 const browser = await chromium.launch({ headless: true, executablePath: process.env.REMOTE_CHROMIUM });
 const errors = [];
 
-async function open(token, { width = 1280, scheme = "light" } = {}) {
-  const context = await browser.newContext({ reducedMotion: "reduce", viewport: { width, height: 900 }, colorScheme: scheme });
+async function open(token, { width = 1280, height = 900, scheme = "light", invitations = true } = {}) {
+  const context = await browser.newContext({ reducedMotion: "reduce", viewport: { width, height }, colorScheme: scheme });
   await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin });
   const page = await context.newPage();
   page.setDefaultTimeout(6000);
@@ -30,7 +30,8 @@ async function open(token, { width = 1280, scheme = "light" } = {}) {
   } }));
   await page.goto(`${origin}/test-cookie`);
   await page.goto(origin + "/users");
-  await page.getByRole("heading", { name: "Invitations", exact: true }).waitFor();
+  if (invitations) await page.getByRole("heading", { name: "Invitations", exact: true }).waitFor();
+  else await page.getByRole("heading", { name: "Users", exact: true }).waitFor();
   return page;
 }
 const shot = async (page, name) => {
@@ -57,25 +58,35 @@ try {
   const ownerToken = createSession(load().revision, undefined, "", "", undefined, "passkey");
   const adminToken = memberSession("admin-a", undefined, "", "", undefined, "passkey");
 
-  const owner = await open(ownerToken);
-  await owner.getByText("No pending invitations", { exact: true }).waitFor();
+  // With nothing outstanding the section is not on the page at all.
+  const owner = await open(ownerToken, { invitations: false });
+  await owner.waitForTimeout(500);
+  assert.equal(await owner.getByRole("heading", { name: "Invitations" }).count(), 0);
+  assert.equal(await owner.getByText(/No pending invitations|nobody has used yet/).count(), 0);
   await shot(owner, "invitations-empty-1280");
 
-  const dana = await invite(owner, { deviceIds: ["a".repeat(32)], label: "Dana's laptop" });
+  const dana = await invite(owner, { deviceIds: ["a".repeat(32)], label: "Ignored label" });
   await invite(owner, { allDevices: true });
-  const admin = await open(adminToken);
-  const fromAlice = await invite(admin, { deviceIds: ["b".repeat(32), "c".repeat(32)], label: "Sam from support" });
+  const admin = await open(adminToken, { invitations: false });
+  const fromAlice = await invite(admin, { deviceIds: ["b".repeat(32), "c".repeat(32)] });
   // One link from before links were kept: it can't be copied, only deleted.
-  const legacy = await invite(owner, { role: "Admin", allDevices: true, label: "Old link" });
-  update(d => { for (const g of d.grants) if (g.digest === hashToken(new URL(legacy.url).hash.slice(1))) delete g.sealed; });
+  const legacy = await invite(owner, { role: "Admin", allDevices: true });
+  const legacyDigest = hashToken(new URL(legacy.url).hash.slice(1));
+  update(d => {
+    for (const grant of d.grants.filter(g => g.digest === legacyDigest)) {
+      delete grant.sealed;
+      grant.label = "Archived label";
+    }
+  });
 
   await owner.reload();
   const rows = owner.getByTestId("invitation-row");
   await rows.nth(3).waitFor();
   assert.equal(await rows.count(), 4, "the Owner sees every invitation");
   const text = await owner.locator("section", { has: owner.getByRole("heading", { name: "Invitations" }) }).innerText();
-  for (const shown of ["Dana's laptop", "User invitation", "Sam from support", "Old link", "Alice Admin", "Olive Owner (you)", "All devices", "Living room PC, Build server"])
+  for (const shown of ["Studio desktop", "User invitation", "Admin invitation", "Alice Admin", "Olive Owner (you)", "All devices", "Living room PC, Build server"])
     assert.ok(text.includes(shown), shown);
+  assert.doesNotMatch(text, /Ignored label|Archived label|nobody has used yet/);
   // The link and PIN are never on the page.
   const page = await owner.content();
   for (const made of [dana, fromAlice]) {
@@ -96,15 +107,15 @@ try {
   await owner.mouse.move(0, 0);
 
   // Copy PIN and Copy link put exactly what was made on the clipboard.
-  const danaRow = rows.filter({ hasText: "Dana's laptop" });
-  await danaRow.getByRole("button", { name: "Copy PIN for Dana's laptop" }).click();
+  const danaRow = rows.filter({ hasText: "Studio desktop" });
+  await danaRow.getByRole("button", { name: "Copy PIN for User invitation" }).click();
   await owner.getByText("PIN copied", { exact: true }).waitFor();
   assert.equal(await owner.evaluate(() => navigator.clipboard.readText()), dana.pin);
-  await danaRow.getByRole("button", { name: "Copy link for Dana's laptop" }).click();
+  await danaRow.getByRole("button", { name: "Copy link for User invitation" }).click();
   await owner.getByText("Link copied", { exact: true }).waitFor();
   assert.equal(await owner.evaluate(() => navigator.clipboard.readText()), dana.url);
   // The old link offers no copy.
-  const oldRow = rows.filter({ hasText: "Old link" });
+  const oldRow = rows.filter({ hasText: "Admin invitation" });
   assert.equal(await oldRow.getByRole("button", { name: /^Copy/ }).count(), 0);
   await oldRow.getByText("Can't copy").waitFor();
 
@@ -112,7 +123,7 @@ try {
   await admin.reload();
   await admin.getByTestId("invitation-row").first().waitFor();
   assert.equal(await admin.getByTestId("invitation-row").count(), 1);
-  assert.ok((await admin.getByTestId("invitation-row").innerText()).includes("Sam from support"));
+  assert.ok((await admin.getByTestId("invitation-row").innerText()).includes("Living room PC, Build server"));
   await shot(admin, "invitations-admin-1280");
 
   // Narrow screens stack each invitation, with every action in reach.
@@ -124,22 +135,51 @@ try {
   await dark.getByTestId("invitation-row").nth(3).waitFor();
   await shot(dark, "invitations-owner-1280-dark");
 
-  // The invite dialog takes an optional label, which names the row.
+  // The invite dialog has no label. A new Admin invitation shows its PIN in a box with a copy button.
   await owner.getByRole("button", { name: "Invite user", exact: true }).first().click();
   const dialog = owner.getByRole("dialog", { name: "Invite user" });
-  await dialog.getByLabel("Label").fill("Front desk");
-  await shot(owner, "invite-dialog-label-1280");
+  assert.equal(await dialog.getByLabel("Label").count(), 0);
+  await dialog.getByRole("combobox", { name: "Role" }).click();
+  await owner.getByRole("option", { name: "Admin" }).click();
+  await dialog.getByRole("button", { name: "Create invite" }).click();
+  const ready = owner.getByRole("dialog", { name: "Invite link ready" });
+  const shownPin = await ready.locator("code").first().innerText();
+  assert.match(shownPin, /^[0-9A-F]{6}$/);
+  await ready.getByRole("button", { name: "Copy PIN" }).click();
+  assert.equal(await owner.evaluate(() => navigator.clipboard.readText()), shownPin);
+  await shot(owner, "invite-dialog-pin-1280");
   await owner.keyboard.press("Escape");
-  await dialog.waitFor({ state: "hidden" });
+  await ready.waitFor({ state: "hidden" });
+
+  const guest = await browser.newContext({ reducedMotion: "reduce" });
+  for (const viewport of [{ width: 1280, height: 400 }, { width: 390, height: 500 }]) {
+    const short = await guest.newPage();
+    await short.setViewportSize(viewport);
+    await short.goto(dana.url);
+    await short.getByRole("button", { name: "Use a password" }).click();
+    const formEnd = short.getByRole("button", { name: "Create account", exact: true });
+    await short.getByLabel(/^Confirm password\*?$/).fill("a long enough password");
+    await formEnd.scrollIntoViewIfNeeded();
+    assert.equal(await formEnd.evaluate(el => el.getBoundingClientRect().bottom <= innerHeight), true);
+    assert.ok(await short.locator("main").evaluate(el => el.scrollTop > 0), "the invitation scrolls in a short viewport");
+    if (process.env.REMOTE_EVIDENCE) {
+      await short.screenshot({ path: join(process.env.REMOTE_EVIDENCE, `invitation-short-${viewport.width}x${viewport.height}.png`) });
+    }
+    const heading = short.getByRole("heading", { name: "You're invited to Remote" });
+    await heading.scrollIntoViewIfNeeded();
+    assert.equal(await heading.evaluate(el => el.getBoundingClientRect().top >= 0), true);
+    await short.close();
+  }
+  await guest.close();
 
   // Delete asks first, then the link stops working.
-  await danaRow.getByRole("button", { name: "Delete Dana's laptop" }).click();
+  await danaRow.getByRole("button", { name: "Delete User invitation" }).click();
   const confirm = owner.getByRole("dialog", { name: "Delete invitation?" });
-  await confirm.getByText(/Dana's laptop stop working now/).waitFor();
+  await confirm.getByText(/User invitation stop working now/).waitFor();
   await shot(owner, "invitations-delete-1280");
   await confirm.getByRole("button", { name: "Delete invitation" }).click();
   await owner.getByText("Invitation deleted", { exact: true }).waitFor();
-  await rows.filter({ hasText: "Dana's laptop" }).waitFor({ state: "detached" });
+  await rows.filter({ hasText: "Studio desktop" }).waitFor({ state: "detached" });
   const opened = await owner.evaluate(token => fetch("/api/invitations/preview", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ token }) }).then(r => r.status),
     new URL(dana.url).hash.slice(1));
   assert.equal(opened, 403);

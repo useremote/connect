@@ -3,6 +3,7 @@ import { Button } from "@cloudflare/kumo/components/button";
 import { Dialog } from "@cloudflare/kumo/components/dialog";
 import { Input } from "@cloudflare/kumo/components/input";
 import { Text } from "@cloudflare/kumo/components/text";
+import { CopyableValue } from "./common";
 
 /** What a username can be. The server checks again, and also that nobody else has it or reserved it. */
 export const USERNAME_HELP = "Use 3 to 32 letters, digits, dots, hyphens or underscores, starting with a letter or digit.";
@@ -35,7 +36,7 @@ export function UsernameDialog({ open, onOpenChange, current, who, onSave }: {
   }
   return (
     <Dialog.Root open={open} onOpenChange={show}>
-      <Dialog size="base" className="p-8">
+      <Dialog size="base" className="max-h-[calc(100dvh-2rem)] overflow-y-auto p-8">
         <form className="grid gap-6" onSubmit={e => { e.preventDefault(); void save(); }}>
           <div className="grid gap-1.5">
             <Dialog.Title className="text-lg font-semibold">Change {who ? `${who}'s` : "your"} username</Dialog.Title>
@@ -81,15 +82,15 @@ export function DeleteAccountDialog({ open, onOpenChange, username, name, own, o
   }
   return (
     <Dialog.Root open={open} onOpenChange={show}>
-      <Dialog size="base" className="grid gap-5 p-6">
+      <Dialog size="base" className="max-h-[calc(100dvh-2rem)] overflow-y-auto grid gap-5 p-6">
         <div className="grid gap-1.5">
           <Dialog.Title className="text-lg font-semibold">{own ? "Delete your account?" : `Delete ${name}'s account?`}</Dialog.Title>
           <Dialog.Description className="text-base text-kumo-subtle">
-            {own ? "You are signed out everywhere right away and lose" : "They are signed out everywhere right away and lose"} access to every device. {own ? "Your" : "Their"} passkeys, password and authenticator app are deleted.
-            History keeps what happened and records the deletion. This can't be undone. You confirm with a passkey, or a password and authenticator code.
+            {own ? "You lose" : "They lose"} access to every device right away. This can't be undone.
           </Dialog.Description>
         </div>
-        <Input label={`Type ${username} to confirm`} autoComplete="off" autoCapitalize="none" spellCheck={false} value={typed} disabled={busy}
+        <CopyableValue value={username} label="Copy username" />
+        <Input label="Type the username to confirm" autoComplete="off" autoCapitalize="none" spellCheck={false} value={typed} disabled={busy}
           onChange={e => setTyped(e.currentTarget.value)} />
         {!matches && typed.length > 0 && <Text variant="secondary">Type the username exactly as shown.</Text>}
         <div className="flex justify-end gap-2">

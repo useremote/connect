@@ -2,9 +2,41 @@ use serde_json::{json, Value};
 
 #[tauri::command]
 pub fn vdd_status() -> &'static str {
-    if !cfg!(all(windows, target_arch = "x86_64")) { "not_supported" }
-    else if crate::virtual_display::driver_installed() { "installed" }
-    else { "not_installed" }
+    if !cfg!(all(windows, target_arch = "x86_64")) { "not_supported" } else { status_name(crate::virtual_display::driver()) }
+}
+
+/// How the window names the driver's state. Every state but missing has the driver installed, so it can be uninstalled.
+fn status_name(driver: crate::virtual_display::Driver) -> &'static str {
+    use crate::virtual_display::Driver;
+    match driver {
+        Driver::Ready => "installed",
+        Driver::Missing => "not_installed",
+        Driver::Failed(_) => "failed",
+        Driver::Disabled => "disabled",
+        Driver::NeedsRestart => "needs_restart",
+    }
+}
+
+/// Restarts the driver's device after Windows stopped it, from this computer's window. The person here approves it.
+#[tauri::command]
+pub async fn vdd_restart() -> Result<Value, String> {
+    if vdd_status() == "not_supported" { return Ok(json!({"status":"not_supported"})); }
+    tauri::async_runtime::spawn_blocking(|| match crate::virtual_display::restart_driver() {
+        Ok(_) => json!({"status":"restarted"}),
+        Err(message) => json!({"status":"failed", "message":message}),
+    }).await.map_err(|e| e.to_string())
+}
+
+/// Install, uninstall and restart wait for one another: one elevated change at a time.
+static BUSY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Restarts the device with this instance id: one elevated pnputil call, its exit code, or 170 while another change runs.
+/// The caller checks the id ([`crate::virtual_display::valid_instance`]). Never compiled into tests.
+#[cfg(all(windows, not(test)))]
+pub fn restart_device(instance: &str) -> Result<u32, String> {
+    let Ok(_guard) = BUSY.try_lock() else { return Ok(170); };
+    elevate(r"\pnputil.exe", &format!("/restart-device \"{instance}\""))
+        .or_else(|e| e.raw_os_error().map(|code| code as u32).ok_or_else(|| e.to_string()))
 }
 
 #[tauri::command]
@@ -21,7 +53,6 @@ async fn change(host: &crate::Host, install: bool) -> Result<Value, String> {
     host.require_stopped()?;
     if vdd_status() == "not_supported" { return Ok(json!({"status":"not_supported"})); }
     tauri::async_runtime::spawn_blocking(move || {
-        static BUSY: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let Ok(_guard) = BUSY.try_lock() else { return result(170, install); };
         #[cfg(windows)]
         let code = run(install).unwrap_or_else(|e| e.raw_os_error().unwrap_or(1) as u32);
@@ -60,16 +91,23 @@ fn arguments(install: bool, src: &std::path::Path) -> String {
 
 #[cfg(windows)]
 fn run(install: bool) -> std::io::Result<u32> {
+    let src = std::env::current_exe()?.with_file_name("vdd");
+    elevate(r"\WindowsPowerShell\v1.0\powershell.exe", &arguments(install, &src))
+}
+
+/// Runs a program from the system folder as administrator, hidden, after the UAC prompt, and waits for its exit code.
+/// A declined prompt is the error ERROR_CANCELLED (1223).
+#[cfg(windows)]
+fn elevate(program: &str, arguments: &str) -> std::io::Result<u32> {
     use std::{io::Error, os::windows::ffi::OsStrExt};
     use windows_sys::{core::w, Win32::{Foundation::{CloseHandle, WAIT_OBJECT_0}, System::{SystemInformation::GetSystemDirectoryW, Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE}}, UI::Shell::{ShellExecuteExW, SHELLEXECUTEINFOW, SEE_MASK_NOCLOSEPROCESS, SEE_MASK_NOASYNC}}};
-    let src = std::env::current_exe()?.with_file_name("vdd");
-    let args: Vec<_> = arguments(install, &src).encode_utf16().chain(Some(0)).collect();
+    let args: Vec<_> = arguments.encode_utf16().chain(Some(0)).collect();
     let mut dir = vec![0u16; 32768];
     // All strings live through ShellExecuteExW. Only a successful launch owns a process handle.
     unsafe {
         let n = GetSystemDirectoryW(dir.as_mut_ptr(), dir.len() as u32) as usize;
         if n == 0 || n >= dir.len() { return Err(Error::last_os_error()); }
-        let exe: Vec<_> = dir[..n].iter().copied().chain(std::ffi::OsStr::new(r"\WindowsPowerShell\v1.0\powershell.exe").encode_wide()).chain(Some(0)).collect();
+        let exe: Vec<_> = dir[..n].iter().copied().chain(std::ffi::OsStr::new(program).encode_wide()).chain(Some(0)).collect();
         if exe.len() + args.len() + 3 >= 32767 { return Ok(206); }
         let mut info = SHELLEXECUTEINFOW {
             cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
@@ -96,4 +134,15 @@ fn embedded_setup_encodes_paths_and_reports_uac() {
     assert_eq!(result(1223, true)["status"], "declined");
     assert_eq!(result(3010, false)["status"], "uninstalled");
     assert_eq!(result(5, true)["status"], "failed");
+}
+
+#[cfg(test)]
+#[test]
+fn names_every_driver_state_for_the_window() {
+    use crate::virtual_display::Driver;
+    assert_eq!(status_name(Driver::Ready), "installed");
+    assert_eq!(status_name(Driver::Missing), "not_installed");
+    assert_eq!(status_name(Driver::Failed(43)), "failed");
+    assert_eq!(status_name(Driver::Disabled), "disabled");
+    assert_eq!(status_name(Driver::NeedsRestart), "needs_restart");
 }

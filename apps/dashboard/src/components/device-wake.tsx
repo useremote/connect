@@ -111,7 +111,7 @@ export function DeviceWakeDialog() {
 
   return (
     <Dialog.Root open={t.open} onOpenChange={o => !o && !busy && close()}>
-      <Dialog size="base" className="grid gap-6 p-8">
+      <Dialog size="base" className="max-h-[calc(100dvh-2rem)] overflow-y-auto grid gap-6 p-8">
         <div className="grid gap-1.5">
           <Dialog.Title className="text-lg font-semibold">Wake {t.name}</Dialog.Title>
           <Dialog.Description className="text-sm text-kumo-subtle">

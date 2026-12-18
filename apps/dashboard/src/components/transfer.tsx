@@ -56,7 +56,7 @@ function SendTextDialog({ deviceId, open, onOpenChange }: { deviceId: string; op
   };
   return (
     <Dialog.Root open={open} onOpenChange={close}>
-      <Dialog size="base" className="grid gap-6 p-8">
+      <Dialog size="base" className="max-h-[calc(100dvh-2rem)] overflow-y-auto grid gap-6 p-8">
         <div className="grid gap-1.5">
           <Dialog.Title className="text-lg font-semibold">Send text to the computer</Dialog.Title>
           <Dialog.Description className="text-base text-kumo-subtle">
@@ -97,7 +97,7 @@ export function TransferOverlay({ deviceId, deviceName }: { deviceId: string; de
   return (
     <>
       <Dialog.Root open={view.copied !== undefined} onOpenChange={o => { if (!o) forgetCopied(deviceId); }}>
-        <Dialog size="base" className="grid gap-6 p-8">
+        <Dialog size="base" className="max-h-[calc(100dvh-2rem)] overflow-y-auto grid gap-6 p-8">
           <div className="grid gap-1.5">
             <Dialog.Title className="text-lg font-semibold">Clipboard of {deviceName}</Dialog.Title>
             <Dialog.Description className="text-base text-kumo-subtle">

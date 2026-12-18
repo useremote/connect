@@ -23,7 +23,7 @@ import type { Device, DeviceType } from "../lib/types";
 import { navigate } from "../lib/router";
 import { actions, toasts, closeDialog, deviceById, openDialog, useStore } from "../lib/store";
 import { deviceIcons } from "../lib/icons";
-import { ConfirmDialog, CopyButton, cx, req } from "./common";
+import { ConfirmDialog, CopyButton, CopyableValue, cx, req } from "./common";
 import { DevicePowerDialog, DevicePowerItems } from "./device-power";
 import { DeviceWakeDialog } from "./device-wake";
 import { StepUpDialog } from "./confirm-identity";
@@ -248,7 +248,7 @@ function AddDeviceDialog() {
   }, [d.open]);
   return (
     <Dialog.Root open={d.open} onOpenChange={d.onOpenChange}>
-      <Dialog size="lg" className="grid gap-6 p-8">
+      <Dialog size="lg" className="max-h-[calc(100dvh-2rem)] overflow-y-auto grid gap-6 p-8">
         <DialogHeader title="Add device" description="In Remote Host on the computer, select Pair, then enter this code." />
         <div className="grid gap-2">
           <div className="flex min-h-14 items-center gap-2 rounded-lg bg-kumo-recessed px-4 py-2 ring ring-kumo-line">
@@ -402,7 +402,6 @@ function InviteDialog() {
   const [deviceIds, setDeviceIds] = useState<string[]>([]);
   const [access, setAccess] = useState<"user" | "view" | null>(null);
   const [hours, setHours] = useState("");
-  const [label, setLabel] = useState("");
   const [busy, setBusy] = useState(false);
   const [invite, setInvite] = useState<{ url: string; pin: string } | null>(null);
   const [copied, setCopied] = useState(false);
@@ -413,7 +412,6 @@ function InviteDialog() {
       setDeviceIds(d.payload.deviceId ? [d.payload.deviceId] : []);
       setAccess(null);
       setHours("");
-      setLabel("");
       setInvite(null);
       setCopied(false);
     }
@@ -430,11 +428,10 @@ function InviteDialog() {
     if (!ready || busy) return;
     setBusy(true);
     // An Admin has every permission on every device, so none of that is sent for one.
-    const named = label.trim() ? { label: label.trim() } : {};
     const result = await actions.inviteUser(makingAdmin
-      ? { role: "Admin", deviceIds: [], allDevices: true, access: "user", hours: hoursValue, delivery: "copy", ...named }
+      ? { role: "Admin", deviceIds: [], allDevices: true, access: "user", hours: hoursValue, delivery: "copy" }
       : { role: "User", deviceIds, allDevices: deviceIds.length === 0, access: access!, permissions: access === "view" ? { ...switches, elevated: false, terminal: false } : switches,
-        hours: hoursValue, delivery: "copy", ...named });
+        hours: hoursValue, delivery: "copy" });
     setBusy(false);
     if (result?.url && "pin" in result && typeof result.pin === "string") setInvite({ url: result.url, pin: result.pin });
   };
@@ -444,8 +441,11 @@ function InviteDialog() {
       <Dialog size="lg" className="grid max-h-[calc(100dvh-2rem)] gap-6 overflow-y-auto p-6 sm:p-8">
         {invite ? (
           <>
-            <DialogHeader title="Invite link ready" description="Send the PIN separately. The link expires in 10 minutes. Until then, you can copy both again from Users." />
-            <Input label="PIN" value={invite.pin} readOnly onFocus={e => e.currentTarget.select()} />
+            <DialogHeader title="Invite link ready" description="Send the PIN separately. The link expires in 10 minutes." />
+            <div className="grid gap-1.5">
+              <span className="text-base font-medium text-kumo-default">PIN</span>
+              <CopyableValue value={invite.pin} label="Copy PIN" />
+            </div>
             <div className="flex items-center gap-2">
               <Input aria-label="Invite link" value={invite.url} readOnly className="min-w-0 flex-1" onFocus={(e) => e.currentTarget.select()} />
               <Button
@@ -475,8 +475,6 @@ function InviteDialog() {
                 void create();
               }}
             >
-              <Input label="Label" description="Who it's for, so you can find it in Users." maxLength={60} autoComplete="off" value={label}
-                onChange={(e) => setLabel(e.currentTarget.value)} />
               {owner && (
                 <Select className="w-full min-w-0" label="Role" value={role} onValueChange={(v) => setRole(v === "Admin" ? "Admin" : "User")}
                   items={{ User: "User", Admin: "Admin" }} />

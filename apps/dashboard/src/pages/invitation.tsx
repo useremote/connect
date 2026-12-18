@@ -7,7 +7,7 @@ import { Text } from "@cloudflare/kumo/components/text";
 import { FingerprintIcon, KeyIcon, PasswordIcon } from "@phosphor-icons/react";
 import { actions, useStore } from "../lib/store";
 import { call, register } from "../lib/remote-backend";
-import { req } from "../components/common";
+import { PageCenter, req } from "../components/common";
 
 // Fragments stay out of HTTP logs. Keep the token only for this page's lifetime.
 const token = location.pathname === "/invitation" ? location.hash.slice(1) : "";
@@ -106,18 +106,18 @@ export function InvitationPage() {
 
   if (!token && !me) {
     return (
-      <main className="grid min-h-svh place-items-center bg-kumo-canvas p-4">
+      <PageCenter>
         <LayerCard className="grid w-full max-w-sm gap-5 px-6 py-5">
           <Text as="h1" variant="heading" size="lg">This invitation link is incomplete</Text>
           <Text variant="secondary">Ask the person who invited you for a new link. Invitations work once and last ten minutes.</Text>
           <Button variant="primary" onClick={() => location.assign("/sign-in")}>Go to sign in</Button>
         </LayerCard>
-      </main>
+      </PageCenter>
     );
   }
 
   return (
-    <main className="grid min-h-svh place-items-center bg-kumo-canvas p-4">
+    <PageCenter>
       <LayerCard className="grid w-full max-w-sm gap-5 px-6 py-5">
         <header className="flex items-center gap-2 text-sm font-medium">
           Remote
@@ -126,7 +126,7 @@ export function InvitationPage() {
         <div className="grid gap-1">
           <Text as="h1" variant="heading" size="lg">{token ? "You're invited to Remote" : "Sign in to Remote"}</Text>
           {token && !me && (mode === "create" || mode === "create-password") && (
-            <Text variant="secondary">Choose a username and a way to sign in. The owner then approves your access.</Text>
+            <Text variant="secondary">The owner approves your access after you sign up.</Text>
           )}
         </div>
         <form className="grid gap-4 text-base" onSubmit={e => { e.preventDefault(); submit(); }}>
@@ -170,6 +170,6 @@ export function InvitationPage() {
           </div>
         </form>
       </LayerCard>
-    </main>
+    </PageCenter>
   );
 }

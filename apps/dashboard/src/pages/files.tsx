@@ -43,6 +43,7 @@ const same = (a: Where | null, b: Where | null) => !!a && !!b && a.root === b.ro
 const FINISHED_SHOWN = 8;
 const finished = (job: Job) => job.state === "done" || job.state === "failed" || job.state === "stopped";
 const upOf = (at: Where): Where | null => (at.path.length ? { root: at.root, path: at.path.slice(0, -1) } : null);
+const stopUpload = { state: "stopped", note: "The file manager closed" } as const;
 
 /** Bytes per second and what is left, measured from when the data began to move. */
 function useRate(t?: Transfer) {
@@ -80,6 +81,8 @@ export function FileManager({ id, name }: { id: string; name: string }) {
   const listBox = useRef<HTMLDivElement>(null);
   const connection = useRef<FileConnection | null>(null);
   const attempt = useRef(0);
+  const listing = useRef(0);
+  const conflict = useRef<((choice: Conflict | "skip") => void) | undefined>(undefined);
   const queue = useRef<{ id: number; at: Where; file: File }[]>([]);
   const uploading = useRef(false);
   const where = useRef<Where | null>(null);
@@ -140,6 +143,7 @@ export function FileManager({ id, name }: { id: string; name: string }) {
     if (attempt.current !== mine) return;
     connection.current = new FileConnection(id, ticket, {
       ready: (offered, read, write) => {
+        if (attempt.current !== mine) return;
         setRoots(offered);
         setCan({ read, write });
         setPhase("ready");
@@ -148,7 +152,11 @@ export function FileManager({ id, name }: { id: string; name: string }) {
         if (attempt.current !== mine) return;
         connection.current = null;
         queue.current = [];
-        setJobs(list => list.map(j => (j.state === "queued" ? { ...j, state: "stopped", note: "The file manager closed" } : j)));
+        conflict.current?.("skip");
+        setAsk(undefined);
+        setMenu(undefined);
+        setDragging(false);
+        setJobs(list => list.map(j => (j.state === "queued" ? { ...j, ...stopUpload } : j)));
         setClosed(reason);
         setPhase("closed");
         void check();
@@ -159,29 +167,43 @@ export function FileManager({ id, name }: { id: string; name: string }) {
 
   // Check, then open when the computer allows it. While it doesn't, keep the reason current.
   useEffect(() => {
-    void check().then(next => setPhase(next?.available ? "opening" : "unavailable"));
-  }, [check]);
+    let live = true;
+    void check().then(next => {
+      if (!live) return;
+      if (next?.available) void open();
+      else setPhase("unavailable");
+    });
+    return () => { live = false; };
+  }, [check, open]);
   useEffect(() => {
-    if (phase === "opening" && !connection.current) void open();
-  }, [phase, open]);
-  useEffect(() => {
-    if (phase !== "unavailable") return;
-    const timer = setInterval(() => void check().then(next => next?.available && setPhase("opening")), 5000);
-    return () => clearInterval(timer);
-  }, [phase, check]);
+    if (phase !== "unavailable" && phase !== "closed" && phase !== "ready") return;
+    let live = true;
+    const timer = setInterval(async () => {
+      const next = await check();
+      if (!live || !next?.available) return;
+      if (phase === "unavailable") void open();
+      if (phase === "ready") setCan(can => can.read === next.read && can.write === next.write ? can : { read: next.read, write: next.write });
+    }, 5000);
+    return () => { live = false; clearInterval(timer); };
+  }, [phase, check, open]);
   useEffect(() => () => {
     attempt.current++;
-    connection.current?.close();
+    const c = connection.current;
+    connection.current = null;
+    queue.current = [];
+    conflict.current?.("skip");
+    c?.close();
   }, []);
 
   const load = useCallback(async (target: Where | null) => {
+    const mine = ++listing.current;
     setProblem("");
-    if (!target) return setEntries(null);
+    if (!target || !can.read) return setEntries(null);
     const c = connection.current;
     if (!c) return;
     setEntries(null);
     const result = await c.list(target);
-    if (!same(where.current, target)) return;
+    if (mine !== listing.current || c !== connection.current || !same(where.current, target)) return;
     if (typeof result === "string") {
       setProblem(reasonText(result));
       setEntries([]);
@@ -189,7 +211,7 @@ export function FileManager({ id, name }: { id: string; name: string }) {
       setEntries(result.entries);
       setTruncated(result.truncated);
     }
-  }, []);
+  }, [can.read]);
 
   useEffect(() => {
     if (phase === "ready") void load(at);
@@ -229,16 +251,23 @@ export function FileManager({ id, name }: { id: string; name: string }) {
           for (const rest of queue.current.splice(0)) patchJob(rest.id, { state: "failed", note });
           break;
         }
+        if (connection.current !== c) { patchJob(item.id, stopUpload); continue; }
         patchJob(item.id, { state: "active" });
         let outcome = await c.upload(item.at, item.file);
+        if (connection.current !== c) { patchJob(item.id, stopUpload); continue; }
         if (!outcome.ok && outcome.reason === "exists") {
           const file = item.file;
           patchJob(item.id, { note: "Name already taken" });
-          const choice = await new Promise<Conflict | "skip">(answer => setAsk({ kind: "conflict", name: uploadName(file.name), answer }));
+          const choice = await new Promise<Conflict | "skip">(answer => {
+            conflict.current = answer;
+            setAsk({ kind: "conflict", name: uploadName(file.name), answer });
+          });
+          conflict.current = undefined;
           setAsk(undefined);
+          if (connection.current !== c) { patchJob(item.id, stopUpload); continue; }
           if (choice === "skip") { patchJob(item.id, { state: "stopped", note: "Skipped" }); continue; }
           patchJob(item.id, { note: undefined });
-          outcome = await (connection.current?.upload(item.at, item.file, choice) ?? Promise.resolve<Outcome>({ ok: false, reason: "unavailable" }));
+          outcome = await c.upload(item.at, item.file, choice);
         }
         settle(item.id, outcome);
         if (same(where.current, item.at)) {
@@ -372,7 +401,7 @@ export function FileManager({ id, name }: { id: string; name: string }) {
           <Nav label="Up one level" icon={<ArrowUpIcon />} disabled={!ready || !at} onClick={goUp} />
         </div>
         <Path name={name} at={at} rootName={rootName} go={go} />
-        {ready && at && (
+        {ready && at && can.read && (
           <div className="flex w-full items-center gap-2 sm:w-72 lg:w-80">
             <div className="min-w-0 flex-1">
               <Input ref={filterBox} className="w-full" aria-label="Filter this folder" placeholder="Filter this folder" value={filter} disabled={!entries?.length || !!problem}
@@ -394,10 +423,12 @@ export function FileManager({ id, name }: { id: string; name: string }) {
       )}
 
       <div {...dragProps} ref={listBox} aria-label={`Contents of ${placeName}`} className="relative">
-        {phase !== "ready" ? (
+        {phase === "closed" ? null : phase === "opening" ? (
           <Card><div className="grid place-items-center px-5 py-12"><Loader /></div></Card>
         ) : !at ? (
           <Places roots={roots} onOpen={root => go({ root: root.id, path: [] })} />
+        ) : !can.read ? (
+          <Banner variant="secondary" title="Browsing is turned off on this computer." />
         ) : entries === null ? (
           <ListSkeleton />
         ) : problem ? (
@@ -413,7 +444,7 @@ export function FileManager({ id, name }: { id: string; name: string }) {
         ) : entries.length === 0 ? (
           <Card>
             <Empty size="sm" icon={<FolderIcon size={32} className="text-kumo-inactive" />} title="This folder is empty"
-              description={can.write ? "Drop files anywhere in this list, or choose them from this device." : undefined} className="py-12"
+              className="py-12"
               contents={can.write ? <Button variant="primary" icon={<UploadSimpleIcon />} onClick={() => picker.current?.click()}>Upload files</Button> : undefined} />
           </Card>
         ) : shown.length === 0 ? (
@@ -494,11 +525,11 @@ function Path({ name, at, rootName, go }: { name: string; at: Where | null; root
   const visible = fold ? [parts[0]!, ...parts.slice(-2)] : parts;
   return (
     <nav aria-label="Folder path" className="flex h-9 min-w-0 flex-1 items-center rounded-lg bg-kumo-base px-2 ring ring-kumo-line">
-      <ol className="flex min-w-0 items-center gap-0.5 text-base">
+      <ol className="flex w-full min-w-0 items-center gap-0.5 text-base">
         {visible.map((part, i) => {
           const last = i === visible.length - 1;
           return (
-            <li key={part.label + i} className={cx("flex items-center gap-0.5", last ? "min-w-0" : "shrink-0 last:shrink")}>
+            <li key={part.label + i} className={cx("flex min-w-0 items-center gap-0.5", last && "max-w-[50%] shrink-0")}>
               {i > 0 && <CaretRightIcon size={12} className="shrink-0 text-kumo-inactive" aria-hidden />}
               {fold && i === 1 && (
                 <>
@@ -514,7 +545,7 @@ function Path({ name, at, rootName, go }: { name: string; at: Where | null; root
               {last ? (
                 <span aria-current="location" className="truncate px-1.5 font-medium text-kumo-default">{part.label}</span>
               ) : (
-                <button type="button" className="flex max-w-40 items-center gap-1.5 truncate rounded px-1.5 py-0.5 text-kumo-subtle hover:bg-kumo-tint hover:text-kumo-default"
+                <button type="button" className="flex min-w-0 max-w-40 items-center gap-1.5 truncate rounded px-1.5 py-0.5 text-kumo-subtle hover:bg-kumo-tint hover:text-kumo-default"
                   onClick={() => go(part.to)}>
                   {i === 0 && <DesktopIcon size={16} className="shrink-0" aria-hidden />}
                   <span className="truncate">{part.label}</span>

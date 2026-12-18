@@ -12,6 +12,7 @@ import { defaultConnectAccess, isAccess } from "./lib/access";
 import { actions, toasts, useStore } from "./lib/store";
 import { AppCommandPalette } from "./components/command-palette";
 import { GlobalDialogs } from "./components/dialogs";
+import { PageCenter } from "./components/common";
 import { AppShell } from "./components/shell";
 import { DevicesPage } from "./pages/devices";
 import { PairRequestPage } from "./pages/pair";
@@ -61,7 +62,7 @@ function nextPath(query: URLSearchParams) {
 
 function WaitingForApproval() {
   return (
-    <main className="grid min-h-svh place-items-center bg-kumo-canvas p-4">
+    <PageCenter>
       <LayerCard className="grid w-full max-w-sm gap-4 px-6 py-5">
         <div className="grid gap-1.5">
           <h1 className="text-lg font-semibold">Waiting for approval</h1>
@@ -69,7 +70,7 @@ function WaitingForApproval() {
         </div>
         <Button onClick={() => void actions.signOut()}>Sign out</Button>
       </LayerCard>
-    </main>
+    </PageCenter>
   );
 }
 

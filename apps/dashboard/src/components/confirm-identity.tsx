@@ -46,7 +46,7 @@ export function ConfirmIdentity({ methods, description, cancel, retry }: {
   };
   return (
     <Dialog.Root open={!!methods} onOpenChange={open => { if (!open && !busy) close(); }}>
-      <Dialog size="base" className="grid gap-5 p-6">
+      <Dialog size="base" className="max-h-[calc(100dvh-2rem)] overflow-y-auto grid gap-5 p-6">
         <div className="grid gap-1.5">
           <Dialog.Title className="text-lg font-semibold">Confirm it's you</Dialog.Title>
           <Dialog.Description className="text-sm text-kumo-subtle">{description}</Dialog.Description>

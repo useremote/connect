@@ -48,7 +48,6 @@ import {
   type Icon,
 } from "@phosphor-icons/react";
 import { startListMotion } from "@remote/ui/list-motion";
-import { Keys } from "@remote/ui/keys";
 import { CHANNELS, CHANNEL_INFO, parseNotes, type BuildChannel, type Channel, type Inline, type Release, type ReleaseCheck } from "@remote/shared/releases";
 
 /** What the Rust side reports. */
@@ -554,7 +553,7 @@ function PairDialog({ open, status, onOpenChange, onStatus }: { open: boolean; s
 
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
-      <Dialog size="lg" className="grid gap-6 p-8">
+      <Dialog size="lg" className="max-h-[calc(100dvh-2rem)] overflow-y-auto grid gap-6 p-8">
         {body}
       </Dialog>
     </Dialog.Root>
@@ -616,7 +615,7 @@ function PairingStatus({ status }: { status: Status | null }) {
 function UnpairDialog({ open, onOpenChange, busy, offline, onConfirm }: { open: boolean; onOpenChange: (open: boolean) => void; busy: boolean; offline: boolean; onConfirm: () => void }) {
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
-      <Dialog size="base" className="grid gap-6 p-8">
+      <Dialog size="base" className="max-h-[calc(100dvh-2rem)] overflow-y-auto grid gap-6 p-8">
         <div className="grid gap-1.5">
           <Dialog.Title className="text-lg font-semibold">Unpair this computer?</Dialog.Title>
           <Dialog.Description className="text-sm text-kumo-subtle">
@@ -672,7 +671,7 @@ function EditDeviceDialog({
 
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
-      <Dialog size="lg" className="grid gap-6 p-8">
+      <Dialog size="lg" className="max-h-[calc(100dvh-2rem)] overflow-y-auto grid gap-6 p-8">
         <Dialog.Title className="text-lg font-semibold">Edit device</Dialog.Title>
         <form
           id="edit-device"
@@ -958,7 +957,7 @@ function useUpdates(running: boolean, engineVersion: string | undefined, onStatu
   const dialogs = (
     <>
       <Dialog.Root open={logOpen} onOpenChange={setLogOpen}>
-        <Dialog size="lg" className="grid gap-6 p-8">
+        <Dialog size="lg" className="max-h-[calc(100dvh-2rem)] overflow-y-auto grid gap-6 p-8">
           <div className="grid gap-1.5">
             <Dialog.Title className="text-lg font-semibold">Update available</Dialog.Title>
           {latest && <Dialog.Description className="text-sm text-kumo-subtle">Remote Host {latest.version} is available.</Dialog.Description>}
@@ -988,7 +987,7 @@ function useUpdates(running: boolean, engineVersion: string | undefined, onStatu
         </Dialog>
       </Dialog.Root>
       <Dialog.Root open={downgradeOpen} onOpenChange={setDowngradeOpen}>
-        <Dialog size="base" className="grid gap-6 p-8">
+        <Dialog size="base" className="max-h-[calc(100dvh-2rem)] overflow-y-auto grid gap-6 p-8">
           <div className="grid gap-1.5">
             <Dialog.Title className="text-lg font-semibold">{`Install ${downgrade?.version ?? "the older version"}?`}</Dialog.Title>
             <Dialog.Description className="text-sm text-kumo-subtle">
@@ -1004,7 +1003,7 @@ function useUpdates(running: boolean, engineVersion: string | undefined, onStatu
         </Dialog>
       </Dialog.Root>
       <Dialog.Root open={confirmOpen} onOpenChange={setConfirmOpen}>
-        <Dialog size="base" className="grid gap-6 p-8">
+        <Dialog size="base" className="max-h-[calc(100dvh-2rem)] overflow-y-auto grid gap-6 p-8">
           <div className="grid gap-1.5">
             <Dialog.Title className="text-lg font-semibold">{`Update to ${latest?.version ?? "the latest version"}?`}</Dialog.Title>
             {running && <Dialog.Description className="text-sm text-kumo-subtle">The host will restart.</Dialog.Description>}
@@ -1103,7 +1102,7 @@ const privacyDefaults: Pick<Settings, "shareHealth" | "allow"> = {
 function ResetPrivacyDialog({ open, onOpenChange, onConfirm }: { open: boolean; onOpenChange: (open: boolean) => void; onConfirm: () => void }) {
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
-      <Dialog size="base" className="grid gap-6 p-8">
+      <Dialog size="base" className="max-h-[calc(100dvh-2rem)] overflow-y-auto grid gap-6 p-8">
         <div className="grid gap-1.5">
           <Dialog.Title className="text-lg font-semibold">Reset access settings?</Dialog.Title>
           <Dialog.Description className="text-sm text-kumo-subtle">
@@ -1124,7 +1123,7 @@ function ResetPrivacyDialog({ open, onOpenChange, onConfirm }: { open: boolean; 
 function UnlockDialog({ open, onOpenChange, busy, onConfirm }: { open: boolean; onOpenChange: (open: boolean) => void; busy: boolean; onConfirm: () => void }) {
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
-      <Dialog size="base" className="grid gap-6 p-8">
+      <Dialog size="base" className="max-h-[calc(100dvh-2rem)] overflow-y-auto grid gap-6 p-8">
         <div className="grid gap-1.5">
           <Dialog.Title className="text-lg font-semibold">Unlock remote access?</Dialog.Title>
           <Dialog.Description className="text-sm text-kumo-subtle">
@@ -1165,21 +1164,47 @@ function TransferSection({ policy, disabled, onChange }: {
 }
 
 type VirtualDisplayPolicy = { dashboard: boolean; supported: boolean };
-type DriverStatus = "installed" | "not_installed" | "not_supported";
+type DriverStatus = "installed" | "not_installed" | "not_supported" | "failed" | "disabled" | "needs_restart";
 type DriverResult = { status: DriverStatus | "uninstalled" | "declined" | "failed"; code?: number; restart?: boolean };
+type RestartResult = { status: "restarted" | "failed" | "not_supported"; message?: string };
+
+/** Installed in every state but missing: Windows has it bound, working or not. */
+const driverLabels: Record<DriverStatus, string> = {
+  installed: "Installed",
+  failed: "Stopped working",
+  disabled: "Turned off in Device Manager",
+  needs_restart: "Restart this computer to start it",
+  not_installed: "Not installed",
+  not_supported: "Unavailable on this computer",
+};
 
 function DriverRow({ disabled, onBusy }: { disabled: boolean; onBusy?: (busy: boolean) => void }) {
   const [status, setStatus] = useState<DriverStatus | "unavailable" | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusy] = useState<"change" | "restart" | null>(null);
   const [notice, setNotice] = useState("");
   const read = () => invoke<DriverStatus>("vdd_status").then(setStatus, () => setStatus("unavailable"));
-  useEffect(() => { void read(); }, []);
+  useEffect(() => {
+    void read();
+    // Windows can stop the driver at any time, so the row follows it while the window is in use.
+    const onFocus = () => void read();
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, []);
 
-  const installed = status === "installed";
-  const change = async () => {
-    setBusy(true);
+  const installed = status !== null && status !== "unavailable" && status !== "not_installed" && status !== "not_supported";
+  const run = async (kind: "change" | "restart", work: () => Promise<void>) => {
+    setBusy(kind);
     onBusy?.(true);
     setNotice("");
+    try {
+      await work();
+    } finally {
+      await read();
+      setBusy(null);
+      onBusy?.(false);
+    }
+  };
+  const change = () => run("change", async () => {
     try {
       const result = await invoke<DriverResult>(installed ? "vdd_uninstall" : "vdd_install");
       if (result.status === "failed") throw new Error(`Windows returned error ${result.code ?? "unknown"}.`);
@@ -1187,20 +1212,28 @@ function DriverRow({ disabled, onBusy }: { disabled: boolean; onBusy?: (busy: bo
       if (result.restart) setNotice("Restart Windows to finish.");
     } catch (e) {
       fail(installed ? "Couldn't uninstall the driver" : "Couldn't install the driver", e);
-    } finally {
-      await read();
-      setBusy(false);
-      onBusy?.(false);
     }
-  };
+  });
+  const restart = () => run("restart", async () => {
+    try {
+      const result = await invoke<RestartResult>("vdd_restart");
+      if (result.status === "failed") setNotice(result.message ?? "Couldn't restart the driver.");
+    } catch (e) {
+      fail("Couldn't restart the driver", e);
+    }
+  });
 
-  const label = status === null ? "Checking driver…" : installed ? "Installed"
-    : status === "not_installed" ? "Not installed"
-    : status === "not_supported" ? "Unavailable on this computer" : "Driver controls unavailable";
+  const label = status === null ? "Checking driver…" : status === "unavailable" ? "Driver controls unavailable" : driverLabels[status];
+  const hint = notice || (status === "failed" ? "Windows stopped the driver after it crashed." : "");
   return (
-    <ActionRow label={label} hint={notice}>
+    <ActionRow label={label} hint={hint}>
+      {status === "failed" && (
+        <Button type="button" variant="secondary" disabled={!!busy} loading={busy === "restart"} onClick={() => void restart()}>
+          Restart driver
+        </Button>
+      )}
       {(installed || status === "not_installed") && (
-        <Button type="button" variant={installed ? "destructive" : "secondary"} disabled={disabled || busy} loading={busy} onClick={() => void change()}>
+        <Button type="button" variant={installed ? "destructive" : "secondary"} disabled={disabled || !!busy} loading={busy === "change"} onClick={() => void change()}>
           {installed ? "Uninstall" : "Install"}
         </Button>
       )}
@@ -1400,7 +1433,6 @@ function SetupWalkthrough({ status, onStatus, onPair, onFinish, onCancel, stop }
         )}
         {step === 2 && (
           <>
-            <p className="text-sm text-kumo-subtle">Install the driver to create virtual displays from the dashboard.</p>
             <LayerCard className="p-0"><DriverRow disabled={needsStop} onBusy={setDriverBusy} /></LayerCard>
           </>
         )}
@@ -1568,7 +1600,6 @@ function App() {
   const saved = status?.settings;
   const settings = saved && { ...saved, ...draft.local, allow: { ...saved.allow, ...draft.allow } };
   const settingsBusy = !status || running || savingSettings;
-  const savedShortcut = saved?.lockShortcut ?? "";
   const startup = draft.startup ?? status?.startup ?? false;
   const minimized = draft.minimized ?? status?.startupMinimized ?? false;
   const terminal = draft.terminal ?? status?.terminal?.allowed ?? false;
@@ -1813,7 +1844,6 @@ function App() {
           <SettingRow
             id="share-health"
             label="Share system details"
-            hint="CPU, memory and uptime on the dashboard."
             checked={settings?.shareHealth ?? false}
             disabled={settingsBusy}
             onChange={shareHealth => editLocal({ shareHealth })}
@@ -1847,14 +1877,9 @@ function App() {
         <Section title="Emergency lock">
           <Row>
             <span id="lock-shortcut-label" className="min-w-0 flex-1 text-sm">Lock shortcut</span>
-            <Input aria-labelledby="lock-shortcut-label" aria-describedby="lock-shortcut-hint" className="w-44" placeholder="Ctrl+Alt+Shift+L"
+            <Input aria-labelledby="lock-shortcut-label" className="w-44" placeholder="Ctrl+Alt+Shift+L"
               value={settings?.lockShortcut ?? ""} disabled={settingsBusy}
               onChange={e => editLocal({ lockShortcut: e.currentTarget.value || null })} />
-          </Row>
-          <Row>
-            <span id="lock-shortcut-hint" className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5 text-sm text-kumo-subtle">
-              {savedShortcut ? <>Press <Keys keys={savedShortcut} /> anywhere to lock this computer.</> : "No shortcut set."}
-            </span>
           </Row>
         </Section>
         <Section title="Virtual display driver"><DriverRow disabled={settingsBusy} /></Section>

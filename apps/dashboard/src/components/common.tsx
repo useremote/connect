@@ -8,7 +8,7 @@ import { LayerCard } from "@cloudflare/kumo/components/layer-card";
 import { Text } from "@cloudflare/kumo/components/text";
 import { Tooltip } from "@cloudflare/kumo/components/tooltip";
 import { Collapsible } from "@cloudflare/kumo/components/collapsible";
-import { CaretRightIcon, CheckIcon, CopyIcon, MagnifyingGlassIcon, StarIcon } from "@phosphor-icons/react";
+import { CaretDownIcon, CaretRightIcon, CheckIcon, CopyIcon, MagnifyingGlassIcon, StarIcon } from "@phosphor-icons/react";
 import type { DeviceStatus } from "../lib/types";
 import { actions, failed } from "../lib/store";
 import { useClock } from "../lib/clock";
@@ -155,6 +155,30 @@ export function CopyButton({ text, label = "Copy address" }: { text: string; lab
   );
 }
 
+/**
+ * A page with no sidebar, such as sign in: its content sits in the middle and the page scrolls when the window is too
+ * short. Auto margins center the content only when the viewport has room.
+ */
+export function PageCenter({ children, className }: { children: ReactNode; className?: string }) {
+  return (
+    <main className="h-dvh overflow-y-auto bg-kumo-canvas">
+      <div className={cx("flex min-h-dvh flex-col items-center p-4", className)}>
+        <div className="my-auto grid w-full justify-items-center">{children}</div>
+      </div>
+    </main>
+  );
+}
+
+/** A value in a bordered monospace box with a copy button, like the name Cloudflare asks you to copy before a delete. */
+export function CopyableValue({ value, label, className }: { value: string; label: string; className?: string }) {
+  return (
+    <div className={cx("flex min-w-0 items-center justify-between gap-2 rounded-lg border border-kumo-line bg-kumo-recessed py-1.5 pr-1.5 pl-3", className)}>
+      <code className="min-w-0 flex-1 font-mono text-sm break-all text-kumo-default select-all">{value}</code>
+      <CopyButton text={value} label={label} />
+    </div>
+  );
+}
+
 export function PinToggle({ pinned, onToggle, size = "sm", name }: { pinned: boolean; onToggle: () => void; size?: "sm" | "base"; name: string }) {
   const label = pinned ? `Unpin ${name}` : `Pin ${name} to the sidebar`;
   return (
@@ -218,7 +242,7 @@ export function ConfirmDialog({
 }) {
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
-      <Dialog size="base" className="grid gap-6 p-8">
+      <Dialog size="base" className="max-h-[calc(100dvh-2rem)] overflow-y-auto grid gap-6 p-8">
         <div className="grid gap-1.5">
           <Dialog.Title className="text-lg font-semibold">{title}</Dialog.Title>
           {description && <Dialog.Description className="text-base text-kumo-subtle">{description}</Dialog.Description>}
@@ -254,17 +278,45 @@ export function useSettingsMatch(...labels: (string | undefined)[]) {
   return !q || labels.some((l) => l?.toLowerCase().includes(q));
 }
 
-/** A titled block of settings sections, such as "Your preferences" or "Server". */
-export function SettingsGroup({ title, description, id, children }: { title: string; description?: ReactNode; id?: string; children: ReactNode }) {
+const collapsedKey = (id: string) => `remote.settings-collapsed.${id}`;
+
+/** Whether a settings group is folded, kept per group in this browser. */
+function useCollapsed(id: string | undefined) {
+  const [collapsed, setCollapsed] = useState(() => {
+    try { return !!id && localStorage.getItem(collapsedKey(id)) === "1"; } catch { return false; }
+  });
+  const set = (next: boolean) => {
+    setCollapsed(next);
+    try { if (id) next ? localStorage.setItem(collapsedKey(id), "1") : localStorage.removeItem(collapsedKey(id)); } catch { /* storage is off */ }
+  };
+  return [collapsed, set] as const;
+}
+
+/**
+ * A titled block of settings sections, such as "Preferences" or "Server". The header folds it, and the choice is kept in
+ * this browser. A search opens every group so no match stays hidden. Sections inside it do not fold.
+ */
+export function SettingsGroup({ title, description, id, forceOpen = false, children }: { title: string; description?: ReactNode; id?: string; forceOpen?: boolean; children: ReactNode }) {
+  const [collapsed, setCollapsed] = useCollapsed(id);
+  const open = forceOpen || !collapsed;
+  const panel = id ? `${id}-panel` : undefined;
   return (
-    <section className="grid grid-cols-[minmax(0,1fr)] gap-5" aria-labelledby={id}>
+    <section className="grid grid-cols-[minmax(0,1fr)]" aria-labelledby={id}>
       <div className="grid gap-1">
         <Text as="h2" variant="heading" size="lg" id={id}>
-          {title}
+          <button type="button" aria-expanded={open} aria-controls={panel} aria-disabled={forceOpen} onClick={() => { if (!forceOpen) setCollapsed(open); }}
+            className="-mx-2 flex w-[calc(100%+1rem)] cursor-pointer items-center justify-between gap-3 rounded-md px-2 py-1 text-left hover:bg-kumo-tint focus-visible:ring-2 focus-visible:ring-kumo-brand focus-visible:outline-none">
+            <span>{title}</span>
+            <CaretDownIcon aria-hidden className={cx("shrink-0 text-kumo-subtle transition-transform duration-200 motion-reduce:transition-none", !open && "-rotate-90")} />
+          </button>
         </Text>
         {description && <Text variant="secondary">{description}</Text>}
       </div>
-      {children}
+      {/* The panel keeps its size while it closes, so nothing inside reflows mid-animation. */}
+      <div id={panel} aria-hidden={!open} inert={!open}
+        className={cx("grid transition-[grid-template-rows,visibility,margin] duration-200 motion-reduce:transition-none", open ? "visible mt-5 grid-rows-[1fr]" : "invisible mt-0 grid-rows-[0fr]")}>
+        <div className="-m-1 grid min-h-0 grid-cols-[minmax(0,1fr)] gap-5 overflow-hidden p-1">{children}</div>
+      </div>
     </section>
   );
 }

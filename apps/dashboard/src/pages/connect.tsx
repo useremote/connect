@@ -10,6 +10,7 @@ import { navigate } from "../lib/router";
 import { deviceById, getState, useStore } from "../lib/store";
 import { deviceIcon } from "../lib/icons";
 import { BRAND } from "../lib/brand";
+import { PageCenter } from "../components/common";
 
 export function connectUnavailable(device: Device, replacing = false) {
   if (device.status === "offline") return "This device is offline.";
@@ -156,12 +157,14 @@ export function ConnectPage({ id, requestedAccess }: { id: string; requestedAcce
 
 function Centered({ children }: { children: React.ReactNode }) {
   return (
-    <main className="flex h-svh flex-col items-center justify-center gap-5 bg-kumo-canvas px-6">
-      <header className="flex items-center gap-2 text-sm font-medium">
-        {BRAND}
-        <BuildChannelBadge />
-      </header>
-      <div className="flex w-full max-w-md flex-col items-center gap-5">{children}</div>
-    </main>
+    <PageCenter className="px-6">
+      <div className="flex w-full flex-col items-center gap-5">
+        <header className="flex items-center gap-2 text-sm font-medium">
+          {BRAND}
+          <BuildChannelBadge />
+        </header>
+        <div className="flex w-full max-w-md flex-col items-center gap-5">{children}</div>
+      </div>
+    </PageCenter>
   );
 }

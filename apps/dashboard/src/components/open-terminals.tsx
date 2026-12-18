@@ -30,12 +30,12 @@ export function OpenTerminals() {
     setEnding(t.id);
     try {
       await call("DELETE", `/api/terminals/${t.id}`);
+      setRows(old => old.filter(r => r.id !== t.id));
       toasts.add({ title: `Terminal on ${t.device} ended`, timeout: 5000 });
     } catch (e) {
       toasts.add({ title: "Couldn't end the terminal", description: e instanceof Error ? e.message : undefined, variant: "error", timeout: 0 });
     } finally {
       setEnding(null);
-      setRows(old => old.filter(r => r.id !== t.id));
     }
   };
 

@@ -153,7 +153,7 @@ function ReleaseButton({ tooltipSide }: { tooltipSide?: "top" | "right" }) {
     <>
       <Tooltip content={label} side={tooltipSide} render={<Button variant="ghost" shape="square" aria-label={label} icon={icon} onClick={openDialog} />} />
       <Dialog.Root open={open} onOpenChange={setOpen}>
-        <Dialog size="lg" className="grid gap-6 p-8">
+        <Dialog size="lg" className="max-h-[calc(100dvh-2rem)] overflow-y-auto grid gap-6 p-8">
           <div className="flex items-start gap-3">
             <div className="grid flex-1 gap-1.5">
               <Dialog.Title className="text-lg font-semibold">{latest ? "New version available" : "Updates"}</Dialog.Title>

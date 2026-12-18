@@ -21,6 +21,7 @@ import {
 import { LinkProvider } from "@cloudflare/kumo/utils";
 import { AppLink, navigate, useLocation } from "../lib/router";
 import { actions, setState, useStore } from "../lib/store";
+import { isAdmin } from "../lib/access";
 import { deviceIcon } from "../lib/icons";
 import { Avatar, cx } from "./common";
 import { AccessCountdown } from "./access-countdown";
@@ -51,11 +52,17 @@ function useCollapsed() {
 }
 
 /**
- * Content that keeps its open width while the sidebar's own width animates, so a label is clipped as it closes and
- * revealed as it opens, never squeezed or re-wrapped. 17px is the 8px of padding on both sides plus the 1px border,
- * which leaves the same width as a menu button.
+ * The sidebar animates by its width alone. Nothing inside it changes layout when it flips between open and icons only:
+ * every control keeps one structure, the sidebar's own width clips what no longer fits, and labels fade. Anything that
+ * must keep a fixed width (a label, so it is never squeezed or re-wrapped) is measured from the open width, which is
+ * --sidebar-width. The group-data-[icons]/sidebar classes (written out in full so Tailwind finds them) read the
+ * "data-icons" mark that AppSidebar puts on the sidebar, so a phone's sheet, which has no icons-only state, never
+ * plays them. EASE is the sidebar's own timing, so a control's size or place eases exactly with the sidebar's width.
+ * Both are skipped for reduced motion.
  */
-const FULL_WIDTH = "w-[calc(var(--sidebar-width)-17px)] shrink-0";
+const EASE = "duration-(--sidebar-animation-duration) ease-(--sidebar-easing) motion-reduce:transition-none";
+/** Text that fades out quickly as the sidebar closes and in once it has opened enough to show it. */
+const FADE = "transition-opacity delay-100 duration-150 ease-out group-data-[icons]/sidebar:opacity-0 group-data-[icons]/sidebar:delay-0 motion-reduce:transition-none";
 
 const nav = [
   { href: "/devices", label: "Devices", icon: DesktopIcon, match: ["/devices", "/connect", "/session"] },
@@ -72,37 +79,37 @@ export function BrandMark() {
   );
 }
 
+/**
+ * One button in both states: its width is the sidebar's, so it narrows from a row to a square with the sidebar, and its
+ * height eases from 34px to 40px. The icon keeps its 12px inset, which centres it in the 40px square.
+ */
 function SearchTrigger({ collapsed }: { collapsed: boolean }) {
-  const open = () => setState({ paletteOpen: true });
-  if (collapsed) return (
+  return (
     <Tooltip
       content="Search (Ctrl+K)"
       side="right"
+      disabled={!collapsed}
       render={
         <button
           type="button"
           data-kumo-component="SearchTrigger"
-          aria-label="Search"
+          aria-label={collapsed ? "Search" : undefined}
           aria-keyshortcuts="Control+K"
-          onClick={open}
-          className="flex aspect-square w-full items-center justify-center rounded-lg bg-kumo-control text-kumo-subtle ring ring-kumo-line hover:bg-kumo-tint focus-visible:ring-2 focus-visible:ring-kumo-brand focus-visible:outline-none"
+          onClick={() => setState({ paletteOpen: true })}
+          className={cx(
+            "flex h-[34px] w-full min-w-0 items-center gap-2.5 overflow-hidden rounded-lg bg-kumo-control pr-1.5 pl-3 text-left text-base text-kumo-subtle ring ring-kumo-line transition-[height] hover:bg-kumo-tint focus-visible:ring-2 focus-visible:ring-kumo-brand focus-visible:outline-none",
+            "group-data-[icons]/sidebar:h-10",
+            EASE,
+          )}
         >
-          <MagnifyingGlassIcon size={16} />
+          <MagnifyingGlassIcon size={16} className="shrink-0" />
+          <span className={cx("flex w-[calc(var(--sidebar-width)-61px)] shrink-0 items-center gap-2.5", FADE)}>
+            <span className="flex-1">Search</span>
+            <Keys keys="Ctrl+K" />
+          </span>
         </button>
       }
     />
-  );
-  return (
-    <button
-      type="button"
-      data-kumo-component="SearchTrigger"
-      onClick={open}
-      className={cx(FULL_WIDTH, "flex h-[34px] items-center gap-2.5 rounded-lg bg-kumo-control pr-1.5 pl-3 text-left text-base text-kumo-subtle ring ring-kumo-line hover:bg-kumo-tint focus-visible:ring-2 focus-visible:ring-kumo-brand focus-visible:outline-none")}
-    >
-      <MagnifyingGlassIcon size={16} />
-      <span className="flex-1">Search</span>
-      <Keys keys="Ctrl+K" />
-    </button>
   );
 }
 
@@ -112,18 +119,18 @@ function AccountMenu({ collapsed }: { collapsed: boolean }) {
     <button
       type="button"
       className={cx(
-        "flex h-9 items-center rounded-lg text-left text-base font-medium text-kumo-default hover:bg-kumo-tint focus-visible:ring-2 focus-visible:ring-kumo-brand focus-visible:outline-none",
-        collapsed ? "w-9 shrink-0 justify-center" : "min-w-0 flex-1 gap-2.5 px-2",
+        "flex h-9 w-full items-center overflow-hidden rounded-lg px-2 text-left text-base font-medium text-kumo-default transition-[padding] hover:bg-kumo-tint focus-visible:ring-2 focus-visible:ring-kumo-brand focus-visible:outline-none",
+        "group-data-[icons]/sidebar:px-1.5",
+        EASE,
       )}
       aria-label="Account menu"
     >
       <Avatar initials={me?.initials ?? "?"} />
-      {!collapsed && (
-        <>
-          <span className="flex-1 truncate">{me?.name ?? "Account"}</span>
-          <CaretUpIcon size={14} className="text-kumo-subtle" />
-        </>
-      )}
+      {/* 147px is the button's open inner width less the avatar and the gap after it. */}
+      <span className={cx("ml-2.5 flex w-[calc(var(--sidebar-width)-147px)] shrink-0 items-center gap-2.5", FADE)}>
+        <span className="flex-1 truncate">{me?.name ?? "Account"}</span>
+        <CaretUpIcon size={14} className="shrink-0 text-kumo-subtle" />
+      </span>
     </button>
   );
   return (
@@ -154,20 +161,21 @@ function AccountMenu({ collapsed }: { collapsed: boolean }) {
   );
 }
 
-/** A label that keeps its open width (see FULL_WIDTH) and is cut off with an ellipsis only when it is really too long. */
-const Label = ({ children }: { children: ReactNode }) => <span className="block w-[calc(var(--sidebar-width)-5rem)] shrink-0 truncate">{children}</span>;
+/** A label that keeps its open width (see EASE) and is cut off with an ellipsis only when it is really too long. */
+const Label = ({ children }: { children: ReactNode }) => <span className={cx("block w-[calc(var(--sidebar-width)-5rem)] shrink-0 truncate", FADE)}>{children}</span>;
 
 function AppSidebar() {
   const name = useStore(s => s.server.instance_name);
   const { path } = useLocation();
   const devices = useStore((s) => s.devices);
   const collapsed = useCollapsed();
+  const admin = useStore((s) => isAdmin(s.me));
   const pinned = devices.filter((d) => d.pinned);
   const onSettings = path.startsWith("/settings");
   const brand = name || BRAND;
   // The update check is the owner's. The server refuses it for members.
   return (
-    <Sidebar>
+    <Sidebar data-icons={collapsed ? "" : undefined}>
       <Sidebar.Header className="h-[58px] border-b border-kumo-line px-4">
         <Tooltip
           content={brand}
@@ -178,15 +186,14 @@ function AppSidebar() {
               href="/devices"
               aria-label={collapsed ? brand : undefined}
               onClick={(e) => (e.preventDefault(), navigate("/devices"))}
-              className={cx("flex items-center gap-2 rounded-md text-base font-semibold text-kumo-default focus-visible:ring-2 focus-visible:ring-kumo-brand focus-visible:outline-none", collapsed ? "shrink-0" : "w-[calc(var(--sidebar-width)-2rem)] min-w-0 shrink-0")}
+              className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden rounded-md text-base font-semibold text-kumo-default focus-visible:ring-2 focus-visible:ring-kumo-brand focus-visible:outline-none"
             >
               <BrandMark />
-              {!collapsed && (
-                <>
-                  <span className="truncate">{brand}</span>
-                  <BuildChannelBadge />
-                </>
-              )}
+              {/* 64px is the 16px of padding on both sides, the mark and the gap after it. */}
+              <span className={cx("flex w-[calc(var(--sidebar-width)-64px)] shrink-0 items-center gap-2", FADE)}>
+                <span className="truncate">{brand}</span>
+                <BuildChannelBadge />
+              </span>
             </a>
           }
         />
@@ -206,7 +213,11 @@ function AppSidebar() {
         </Sidebar.Group>
         {pinned.length > 0 && (
           <Sidebar.Group>
-            {collapsed ? <div className="mx-1 my-2 h-px bg-kumo-line" role="separator" /> : <div className="pt-5 pb-1.5 pl-3 text-xs font-medium text-kumo-subtle">Pinned</div>}
+            {/* The heading and the divider share one box that eases between their heights, and cross-fade. */}
+            <div className={cx("relative h-[42px] transition-[height]", "group-data-[icons]/sidebar:h-[17px]", EASE)}>
+              <div className={cx("absolute inset-x-0 bottom-1.5 pl-3 text-xs font-medium text-kumo-subtle transition-[opacity,visibility]", "group-data-[icons]/sidebar:invisible", "group-data-[icons]/sidebar:opacity-0", EASE)}>Pinned</div>
+              <div role="separator" className={cx("invisible absolute inset-x-1 top-2 h-px bg-kumo-line opacity-0 transition-[opacity,visibility]", "group-data-[icons]/sidebar:visible", "group-data-[icons]/sidebar:opacity-100", EASE)} />
+            </div>
             <Sidebar.Menu>
               {pinned.map((d) => (
                 <Sidebar.MenuButton key={d.id} href={`/devices/${d.id}`} icon={deviceIcon(d.type)} tooltip={d.name} active={path === `/devices/${d.id}` || path === `/devices/${d.id}/settings`}>
@@ -218,25 +229,36 @@ function AppSidebar() {
         )}
       </Sidebar.Content>
       {/* Open: account, settings and updates in a row. Icons only: the same three, stacked. */}
+      {/*
+        Open: account, settings and updates in a row. Icons only: the same three, stacked. Each sits in a box that
+        slides from its place in the row to its place in the stack, so they travel there instead of jumping. 80px is the
+        two 36px buttons and the 4px gaps they leave beside the account button; 76px is one button and a gap.
+      */}
       <Sidebar.Footer className="h-auto items-start border-t border-kumo-line">
-        <div className={cx("flex items-center gap-1", collapsed ? "w-9 shrink-0 flex-col" : FULL_WIDTH)}>
-          <AccountMenu collapsed={collapsed} />
-          <Tooltip
-            content="Settings"
-            side={collapsed ? "right" : undefined}
-            render={
-              <Button
-                variant="ghost"
-                shape="square"
-                aria-label="Settings"
-                aria-current={onSettings ? "page" : undefined}
-                className={cx(onSettings && "bg-kumo-tint")}
-                icon={<GearSixIcon />}
-                onClick={() => navigate("/settings")}
-              />
-            }
-          />
-          <UpdateButton tooltipSide={collapsed ? "right" : undefined} />
+        <div className={cx("relative h-9 w-[calc(var(--sidebar-width)-17px)] shrink-0 transition-[height]", admin ? "group-data-[icons]/sidebar:h-29" : "group-data-[icons]/sidebar:h-19", EASE)}>
+          <div className={cx("absolute top-0 left-0 h-9 w-[calc(100%-80px)] transition-[width]", "group-data-[icons]/sidebar:w-9", EASE)}>
+            <AccountMenu collapsed={collapsed} />
+          </div>
+          <div className={cx("absolute top-0 left-[calc(100%-76px)] size-9 transition-[left,top]", "group-data-[icons]/sidebar:top-10 group-data-[icons]/sidebar:left-0", EASE)}>
+            <Tooltip
+              content="Settings"
+              side={collapsed ? "right" : undefined}
+              render={
+                <Button
+                  variant="ghost"
+                  shape="square"
+                  aria-label="Settings"
+                  aria-current={onSettings ? "page" : undefined}
+                  className={cx(onSettings && "bg-kumo-tint")}
+                  icon={<GearSixIcon />}
+                  onClick={() => navigate("/settings")}
+                />
+              }
+            />
+          </div>
+          <div className={cx("absolute top-0 left-[calc(100%-36px)] size-9 transition-[left,top]", "group-data-[icons]/sidebar:top-20 group-data-[icons]/sidebar:left-0", EASE)}>
+            <UpdateButton tooltipSide={collapsed ? "right" : undefined} />
+          </div>
         </div>
       </Sidebar.Footer>
     </Sidebar>

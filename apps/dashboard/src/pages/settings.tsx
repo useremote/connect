@@ -23,7 +23,6 @@ export function SettingsPage() {
 const personal = [...personalFields, ...sessionFields];
 const defaults: PersonalSettings = { ...defaultSessionSettings, theme: "dark", clock: "12h", check_updates: false, fullscreen_on_start: false, connect_access: "view" };
 const serverFields = globalFields.filter(field => field.key !== "check_updates" && field.key !== "fullscreen_on_start");
-const serverDescriptions = { "Stream defaults": "New browsers and devices start with these." };
 const ownershipLabels = ["Ownership", "Transfer ownership"];
 const words = (fields: typeof personal) => fields.flatMap(f => [f.section, f.label, f.help ?? "", f.tip ?? ""]);
 const personalWords = words(personal);
@@ -32,7 +31,7 @@ const serverWords = [...words(serverFields), ...ownershipLabels, "Updates", "Upd
 // ---------- general ----------
 
 /**
- * One page, one Save. Your preferences and the server's settings are stored apart and only admins may change the
+ * One page, one Save. Preferences and the server's settings are stored apart and only admins may change the
  * server's, but the page saves whatever changed in one go so nobody has to work out which button covers which row.
  */
 function General() {
@@ -75,12 +74,12 @@ function General() {
     <div className="mx-auto grid w-full max-w-[800px] grid-cols-[minmax(0,1fr)] gap-10">
       <SearchInput label="Search settings" value={query} onChange={setQuery} className="w-full max-w-80" />
       {q && !personalMatch && !serverMatch && <NoMatches query={query} />}
-      {personalMatch && <SettingsGroup id="personal-settings" title="Your preferences">
+      {personalMatch && <SettingsGroup id="personal-settings" title="Preferences" forceOpen={!!q}>
         <ScopeSettings fields={personalForRole} values={preferences} query={query} onChange={setPreference}
           defaults={defaults} onResetMany={entries => setPreferences(p => ({ ...p, ...entries }))} showNoMatches={false} />
       </SettingsGroup>}
-      {serverMatch && <SettingsGroup id="server-settings" title="Server">
-        <ScopeSettings fields={serverFields} values={draft} query={query} onChange={setServer} descriptions={serverDescriptions}
+      {serverMatch && <SettingsGroup id="server-settings" title="Server" forceOpen={!!q}>
+        <ScopeSettings fields={serverFields} values={draft} query={query} onChange={setServer}
           defaults={defaultGlobalSettings} onResetMany={entries => setDraft(d => ({ ...d, ...entries }))} showNoMatches={false}
           extra={<UpdateChannelSection />} />
         {owner && (

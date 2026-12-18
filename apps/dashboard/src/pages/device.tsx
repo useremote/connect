@@ -300,7 +300,7 @@ export function DeviceSettingsPage({ id }: { id: string }) {
   }
 
   const deviceGroup = matches(deviceWords) && (
-    <SettingsGroup key="device" id="device-settings" title="This device" description={owner ? "For everyone who connects to this device." : "Only admins can change device settings."}>
+    <SettingsGroup key="device" id="device-settings" title="Device" forceOpen={!!q} description={owner ? undefined : "Only admins can change device settings."}>
       <SettingsSearchScope query={query}>
         <SettingsSection title="General" labels={generalLabels}>
           <SettingRow label="Device name">
@@ -328,7 +328,7 @@ export function DeviceSettingsPage({ id }: { id: string }) {
     </SettingsGroup>
   );
   const viewerGroup = matches(viewerWords) && (
-    <SettingsGroup key="viewer" id="viewer-settings" title="Your viewer preferences" description="Only for you, in this browser.">
+    <SettingsGroup key="viewer" id="viewer-settings" title="Viewer preferences" forceOpen={!!q} description="Saved in this browser.">
       <ScopeSettings fields={sessionFields} values={viewer} query={query} onChange={(key, value) => setViewer(v => changeSetting(v, key, value))}
         defaults={defaults} onResetMany={values => setViewer(v => ({ ...v, ...values }))} showNoMatches={false} />
     </SettingsGroup>

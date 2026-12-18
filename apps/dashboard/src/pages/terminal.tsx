@@ -1,5 +1,4 @@
-// The owner's terminal on a paired computer (server/terminal.ts, apps/desktop/src/terminal.rs). Owner only: the
-// server refuses anyone else, and the computer must allow it in Remote there. Leaving the page ends the terminal.
+// The terminal on a paired computer (server/terminal.ts, apps/desktop/src/terminal.rs).
 import { memo, useCallback, useEffect, useRef, useState, type ClipboardEvent, type CompositionEvent, type FormEvent, type KeyboardEvent } from "react";
 import { Banner } from "@cloudflare/kumo/components/banner";
 import { Button } from "@cloudflare/kumo/components/button";
@@ -20,7 +19,7 @@ import { DeviceHeader } from "./device";
 import { AppShell } from "../components/shell";
 
 type Active = { id: string; device: string; user: string; client: string; since: string; state: "open" | "opening"; idleEndsAt: string; endsAt: string };
-type Availability = { available: boolean; reason?: string; limits: { idleMinutes: number; hours: number }; active?: Active };
+type Availability = { available: boolean; reason?: string; active?: Active };
 type Phase = "checking" | "idle" | "opening" | "open" | "ended";
 
 // Colours are CSS variables (--term-* in app.css), so the screen follows Kumo's light and dark themes.
@@ -358,7 +357,6 @@ function TerminalView({ id, name }: { id: string; name: string }) {
   };
 
   const s = screen.current;
-  const limits = info?.limits ?? { idleMinutes: 15, hours: 4 };
   const other = info?.active && phase !== "opening" && phase !== "open" ? info.active : undefined;
   const canOpen = phase === "idle" || phase === "ended";
 
@@ -366,7 +364,6 @@ function TerminalView({ id, name }: { id: string; name: string }) {
     <>
       <SectionHeading
         title="Terminal"
-        description={`PowerShell on ${name}, as the Windows account Remote runs as there, started without administrator rights. It ends after ${limits.idleMinutes} minutes without input, after ${limits.hours} hours, and when you leave this page.`}
         actions={
           phase === "open" || phase === "opening" ? (
             <Button variant="destructive" icon={<XCircleIcon />} onClick={end}>End terminal</Button>
@@ -407,7 +404,11 @@ function TerminalView({ id, name }: { id: string; name: string }) {
           onKeyDown={onKeyDown} onInput={onInput} onCompositionEnd={onComposed} onPaste={onPaste}
           onFocus={() => setFocused(true)} onBlur={() => setFocused(false)}
         />
-        {s ? (
+        {phase === "checking" || phase === "opening" ? (
+          <div role="status" className="absolute inset-0 grid place-items-center p-6 text-center font-sans text-base text-kumo-subtle">
+            {phase === "checking" ? "Checking this computer…" : "Opening a terminal…"}
+          </div>
+        ) : s ? (
           <div ref={scroller} role="log" aria-live="off" aria-label={`Terminal on ${name}`} className="absolute inset-0 overflow-y-auto p-2 [&_*]:transition-none">
             {s.scrollback.map((cells, i) => <Line key={"h" + i} cells={cells} />)}
             <div className="relative">
@@ -423,7 +424,7 @@ function TerminalView({ id, name }: { id: string; name: string }) {
           </div>
         ) : (
           <div className="absolute inset-0 grid place-items-center p-6 text-center font-sans text-base text-kumo-subtle">
-            {phase === "checking" ? "Checking this computer…" : phase === "opening" ? "Opening a terminal…" : "Open a terminal to start PowerShell on this computer."}
+            PowerShell on {name}
           </div>
         )}
       </div>
@@ -433,10 +434,7 @@ function TerminalView({ id, name }: { id: string; name: string }) {
           <li className="flex flex-wrap items-center gap-x-2"><Keys keys="Ctrl+V" /> <span>Pastes from this browser.</span></li>
           <li className="flex flex-wrap items-center gap-x-2"><Keys keys={LEAVE_KEY} /> <span>Moves focus out of the terminal. Tab completes in the shell.</span></li>
         </ul>
-        <p>
-          What you type and see is never recorded; opening and closing are in the security history.
-          {info?.active && phase === "open" && <> Ends at the latest <LocalTimestamp timestamp={info.active.endsAt} />.</>}
-        </p>
+        {info?.active && phase === "open" && <p>Ends by <LocalTimestamp timestamp={info.active.endsAt} />.</p>}
       </div>
     </>
   );

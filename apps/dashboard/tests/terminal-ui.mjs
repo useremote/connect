@@ -149,7 +149,17 @@ async function dashboard() {
   await sessions.goto(`${origin}/sessions`);
   await sessions.getByText("Open terminals").waitFor();
   await capture(sessions, "dashboard-sessions-terminal");
-  await sessions.getByRole("button", { name: `End the terminal on ${name}` }).click();
+  const endOnSessions = sessions.getByRole("button", { name: `End the terminal on ${name}` });
+  const deleteRoute = async route => {
+    if (route.request().method() !== "DELETE") return route.fallback();
+    await route.fulfill({ status: 503, json: { error: "Try again." } });
+  };
+  await sessions.route("**/api/terminals/*", deleteRoute);
+  await endOnSessions.click();
+  await sessions.getByText("Couldn't end the terminal", { exact: true }).waitFor();
+  assert.equal(await endOnSessions.isVisible(), true, "a failed end leaves the active terminal available for retry");
+  await sessions.unroute("**/api/terminals/*", deleteRoute);
+  await endOnSessions.click();
   await sessions.getByText(`Terminal on ${name} ended`).waitFor();
   await page.getByText("Ended by the owner.").waitFor();
   assert.ok(received.some(m => m.op === "terminal-close" && m.reason === "owner"));
@@ -186,6 +196,7 @@ async function dashboard() {
   hold = true;
   await open.click();
   await until(() => held.length === 1, "the open request");
+  await page.getByRole("status").filter({ hasText: "Opening a terminal" }).waitFor();
   const asked = held[0];
   await page.setViewportSize({ width: 900, height: 640 });
   await page.waitForTimeout(400);

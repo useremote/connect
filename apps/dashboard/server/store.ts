@@ -104,8 +104,6 @@ export interface Grant {
   createdBy?: string;
   /** When the invitation was made. */
   createdAt?: number;
-  /** A name the maker gave the invitation, to tell it apart in Users. Not secret. */
-  label?: string;
   /** The link token and PIN, sealed with AES-256-GCM (invite-secrets.ts), so the maker can copy them again. Unclaimed only. */
   sealed?: string;
   /** The User's extra permissions (permissions.ts). New grants are saved with every switch set; see normalizeElevated. */

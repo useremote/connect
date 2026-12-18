@@ -205,7 +205,7 @@ try {
   assert.equal(invitationBody.allDevices, false);
   assert.equal("email" in invitationBody, false);
   assert.equal(invitationBody.pin, undefined);
-  const pin = await dialog.getByLabel("PIN", { exact: true }).inputValue();
+  const pin = await dialog.locator("code").innerText();
   assert.match(pin, /^[0-9A-F]{6}$/);
   assert.equal(new URL(link).search, "");
   assert.deepEqual([...invitationBody.deviceIds].sort(), load().devices.filter(d => ["Test desktop", "Studio desktop"].includes(d.name)).map(d => d.id).sort());
@@ -494,7 +494,7 @@ try {
   await resolution.getByText(/1280/).waitFor();
   assert.equal(await member.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
   await member.goto(origin + "/settings");
-  await member.getByRole("heading", { name: "Your preferences", exact: true }).waitFor();
+  await member.getByRole("heading", { name: "Preferences", exact: true }).waitFor();
   // Server settings are for Admins and the Owner: a User doesn't see them, and the server doesn't send them.
   assert.equal(await member.getByLabel("Server name", { exact: true }).count(), 0);
   assert.equal(await member.getByLabel("End idle sessions after", { exact: true }).count(), 0);

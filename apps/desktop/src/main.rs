@@ -1464,7 +1464,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![status, start, stop, pair, edit_device, set_dashboard, check_pairing_code, pair_with_code, discover_dashboards, open_pair_page,
             unpair, set_startup, export_diagnostics, check_update, install_update, open_release, finish_setup,
             disconnect, reconnect, lock, unlock, save_settings, set_power_permission, set_terminal_permission, end_terminal, open_settings,
-            vdd::vdd_status, vdd::vdd_install, vdd::vdd_uninstall, virtual_display_status, edit_displays, set_virtual_display, set_virtual_display_dashboard,
+            vdd::vdd_status, vdd::vdd_install, vdd::vdd_uninstall, vdd::vdd_restart, virtual_display_status, edit_displays, set_virtual_display, set_virtual_display_dashboard,
             transfer_status, set_transfer_policy, cancel_transfer, send_file])
         .run(context)
         .expect("Remote Host could not start");

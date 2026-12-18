@@ -213,6 +213,12 @@ export function editDisplays(id: string, change: unknown) {
   if (p?.permissions.displays) p.send("virtual edit " + JSON.stringify(change));
 }
 
+/** Asks the host to restart its failed virtual display driver. The person at the host approves it. */
+export function restartDisplayDriver(id: string) {
+  const p = players.get(id);
+  if (p?.permissions.displays && deviceById(id)?.health?.virtualDisplay?.restart) p.send("virtual restart");
+}
+
 /** Turns the host's virtual display on at a mode it offers, or off. The dashboard and the host check it again. */
 export function setVirtualDisplay(id: string, mode: string | null) {
   const p = players.get(id);

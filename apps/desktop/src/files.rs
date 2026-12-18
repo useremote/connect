@@ -695,6 +695,10 @@ impl Files {
                     return;
                 }
                 let job = session.job.take().unwrap();
+                if !write {
+                    drop(job);
+                    return self.reply(id, json!({ "t": "cancel", "xid": xid, "reason": "disabled" }));
+                }
                 let sha = msg["sha256"].as_str().map(str::to_owned);
                 match as_account(admin, || finish_upload(job, sha.as_deref())) {
                     Ok((saved, label, size)) => {
@@ -1385,6 +1389,24 @@ mod tests {
         assert_eq!(text(f), json!({ "op": "files-closed", "id": ID, "reason": "unavailable" }), "both off closes the file manager");
         READ.store(true, Ordering::SeqCst);
         WRITE.store(true, Ordering::SeqCst);
+    }
+
+    #[tokio::test]
+    async fn upload_cannot_finish_after_write_access_is_turned_off() {
+        let _turn = SERIAL.lock().await;
+        let (mut f, _dir, root) = setup();
+        open(&mut f, ID);
+        ask(&mut f, json!({ "t": "put", "xid": XID, "root": "documents", "path": [], "name": "upload.bin", "size": 1 }));
+        assert_eq!(text(&mut f)["msg"]["t"], "accept");
+        f.on_binary(&chunk(b"x"));
+        assert_eq!(text(&mut f)["msg"]["t"], "ack");
+
+        WRITE.store(false, Ordering::SeqCst);
+        // The last message can arrive before next() notices the switch has changed.
+        ask(&mut f, json!({ "t": "done", "xid": XID }));
+        WRITE.store(true, Ordering::SeqCst);
+        assert_eq!(text(&mut f)["msg"], json!({ "t": "cancel", "xid": XID, "reason": "disabled" }));
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
     }
 
     #[tokio::test]

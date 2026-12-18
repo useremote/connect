@@ -7,7 +7,7 @@ import { Text } from "@cloudflare/kumo/components/text";
 import { FingerprintIcon, KeyIcon, PasswordIcon } from "@phosphor-icons/react";
 import { actions, toasts, useStore } from "../lib/store";
 import { BrandMark } from "../components/shell";
-import { req } from "../components/common";
+import { PageCenter, req } from "../components/common";
 import { BRAND } from "../lib/brand";
 
 type Mode = "sign-in" | "password" | "code" | "create" | "create-password";
@@ -82,7 +82,7 @@ export function SignInPage() {
   const heading = { "sign-in": "Sign in to Remote", password: "Sign in to Remote", code: "Enter your code", create: "Set up Remote", "create-password": "Set up Remote" }[mode];
 
   return (
-    <main className="flex h-dvh items-center justify-center overflow-auto bg-kumo-canvas p-4">
+    <PageCenter>
       <LayerCard className="grid w-full max-w-sm gap-6 px-6 py-6">
         <div className="grid gap-4">
           <header className="flex items-center gap-2 text-sm font-medium">
@@ -94,7 +94,7 @@ export function SignInPage() {
             <Text as="h1" variant="heading" size="lg">
               {heading}
             </Text>
-            <Text variant="secondary">{mode === "code" ? "Enter the six-digit code from your authenticator app." : creating ? "Create the Owner account. Everyone else joins with an invitation." : window.location.hostname}</Text>
+            <Text variant="secondary">{mode === "code" ? "Enter the six-digit code from your authenticator app." : creating ? "Create the Owner account." : window.location.hostname}</Text>
           </div>
         </div>
 
@@ -212,6 +212,6 @@ export function SignInPage() {
           <Text variant="secondary" size="sm">New here? Ask the owner of this Remote for an invitation link.</Text>
         )}
       </LayerCard>
-    </main>
+    </PageCenter>
   );
 }

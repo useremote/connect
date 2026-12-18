@@ -18,8 +18,10 @@ export interface Health {
   codecs?: import("@remote/engine-client").EncoderReport;
   /** The host changes a running stream's bitrate, frame rate and picture size, so the viewer adapts without reconnecting. */
   liveTune?: boolean;
-  /** The host's virtual display, when the owner may switch it (owner only). Modes are `WIDTHxHEIGHT@HZ`. */
-  virtualDisplay?: { state: "on" | "off" | "unavailable"; mode?: string; savedMode?: string; modes: string[]; screens?: import("@remote/shared/displays").Screen[]; reason?: string; error?: string };
+  /** The host's virtual display, when the owner may switch it (owner only). Modes are `WIDTHxHEIGHT@HZ`. `driver` is how
+   * Windows has the host's driver; `restart` is whether the host restarts its failed driver if asked now. */
+  virtualDisplay?: { state: "on" | "off" | "unavailable"; mode?: string; savedMode?: string; modes: string[]; screens?: import("@remote/shared/displays").Screen[]; reason?: string; error?: string;
+    driver?: "ready" | "missing" | "failed" | "disabled" | "restart"; restart?: boolean };
 }
 
 export interface EncoderGpu {
@@ -258,8 +260,6 @@ export type { Release, ReleaseCheck } from "@remote/shared/releases";
  */
 export interface OutgoingInvitation {
   id: string;
-  /** What the maker called it. Empty when they gave no label. */
-  label: string;
   role: "Admin" | "User";
   createdBy: { id: string; name: string; you: boolean };
   createdAt?: string;

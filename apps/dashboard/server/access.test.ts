@@ -648,6 +648,34 @@ test("the owner may switch a host's virtual display, only to a mode it offers an
   host.close();
 });
 
+test("the owner may restart a host's failed virtual display driver only while the host offers it", async () => {
+  const { host, id } = await pair("Driver");
+  const failed = (restart: boolean) => JSON.stringify({ op: "health", enabled: true, uptime: 1, monitors: [{ id: 0, name: "A" }],
+    virtualDisplay: { state: "unavailable", modes: [], screens: [], reason: "The driver stopped working.", driver: "failed", restart } });
+  host.send(failed(false));
+  await new Promise(r => setTimeout(r, 25));
+  const viewer = await open(host, id, owner, "full");
+  let next = receive(host);
+  viewer.send("virtual restart"); // the host doesn't admit it now (its opt-in, the lock): dropped
+  viewer.send("virtual restart now");
+  viewer.send("virtual RELOAD_DRIVER");
+  viewer.send('virtual edit "add"'); // the driver failed: nothing to add to
+  viewer.send("display 0");
+  assert.equal((await next).line, "display 0");
+  host.send(failed(true));
+  await new Promise(r => setTimeout(r, 25));
+  next = receive(host);
+  viewer.send("virtual restart");
+  assert.equal((await next).line, "virtual restart");
+  next = receive(host);
+  viewer.send("virtual restart"); // within two seconds of the last: dropped
+  await new Promise(r => setTimeout(r, 550)); // display switches are held to two a second
+  viewer.send("display 0");
+  assert.equal((await next).line, "display 0");
+  viewer.close();
+  host.close();
+});
+
 test("users list one row per person, the owner for everyone, and real host and viewer details", async () => {
   const first = await pair("Desk"), second = await pair("Den");
   const username = "grouped";

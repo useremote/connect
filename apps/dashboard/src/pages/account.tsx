@@ -43,7 +43,7 @@ const on = (label = "On") => (
 function MethodDialog({ open, onOpenChange, children }: { open: boolean; onOpenChange: (open: boolean) => void; children: ReactNode }) {
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
-      <Dialog size="base" className="p-8">
+      <Dialog size="base" className="max-h-[calc(100dvh-2rem)] overflow-y-auto p-8">
         {children}
       </Dialog>
     </Dialog.Root>
@@ -168,7 +168,6 @@ function CredentialForm({ kind, onDone }: { kind: "passkey" | "key"; onDone: () 
       <Input
         label={key ? "Key name" : "Passkey name"}
         placeholder={key ? "YubiKey 5C" : "Work laptop"}
-        description={key ? undefined : "Helps you tell your passkeys apart later."}
         value={name}
         onChange={(e) => setName(e.currentTarget.value)}
         maxLength={64}
@@ -254,7 +253,7 @@ function ProfileForm({ onDone }: { onDone: () => void }) {
       }}
     >
       <Input label={req("Name")} autoComplete="name" value={name} onChange={(e) => setName(e.currentTarget.value)} maxLength={80} required autoFocus />
-      <Input label="Username" value={me?.username ?? ""} readOnly disabled description="Change it with the Change username button." />
+      <Input label="Username" value={me?.username ?? ""} readOnly disabled />
     </DialogForm>
   );
 }
@@ -457,7 +456,7 @@ export function AccountPage() {
       <MethodDialog {...dialogProps("totp")}>{shown === "totp" && <AuthenticatorForm onDone={close} />}</MethodDialog>
 
       <Dialog.Root open={renameOpen} onOpenChange={setRenameOpen}>
-        <Dialog size="base" className="p-8">
+        <Dialog size="base" className="max-h-[calc(100dvh-2rem)] overflow-y-auto p-8">
           <form
             className="grid gap-6"
             onSubmit={(e) => {
@@ -468,7 +467,6 @@ export function AccountPage() {
           >
             <div className="grid gap-1.5">
               <Dialog.Title className="text-lg font-semibold">Rename</Dialog.Title>
-              <Dialog.Description className="text-base text-kumo-subtle">Pick a name you'll recognise later.</Dialog.Description>
             </div>
             <Input label={req("Name")} value={draft} onChange={(e) => setDraft(e.currentTarget.value)} maxLength={64} required autoFocus />
             <div className="flex justify-end gap-2">
