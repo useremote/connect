@@ -127,23 +127,23 @@ async function checkExpiryTooltip(page, timer, hour12, keyboard = false) {
 try {
   await once(server, "listening");
   host = await connectHost();
-  browser = await chromium.launch({ executablePath: process.env.REMOTE_CHROMIUM });
+  browser = await chromium.launch({ headless: true, executablePath: process.env.REMOTE_CHROMIUM });
   const breadcrumbs = page => page.getByRole("navigation", { name: /breadcrumb/i });
   {
     const page = await openPage(ownerToken, 1280);
     const devicePath = "/devices/" + id;
     await page.goto(origin + devicePath);
-    await breadcrumbs(page).getByRole("link", { name: "Devices", exact: true }).click();
+    await breadcrumbs(page).getByRole("link", { name: "Computers", exact: true }).click();
     await page.waitForURL(origin + "/devices");
     await page.goto(origin + devicePath + "/settings");
     const viewerSettings = page.locator("#viewer-settings");
     await viewerSettings.waitFor();
-    assert.ok(await viewerSettings.evaluate(el => el.compareDocumentPosition(document.querySelector("#device-settings")) & Node.DOCUMENT_POSITION_FOLLOWING));
+    assert.ok(await viewerSettings.evaluate(el => document.querySelector("#device-settings").compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING));
     await capture(page, "device-settings-order");
     await breadcrumbs(page).getByRole("link", { name, exact: true }).click();
     await page.waitForURL(origin + devicePath);
     await page.goto(origin + devicePath + "/settings");
-    const devicesCrumb = breadcrumbs(page).getByRole("link", { name: "Devices", exact: true });
+    const devicesCrumb = breadcrumbs(page).getByRole("link", { name: "Computers", exact: true });
     await devicesCrumb.focus();
     await devicesCrumb.press("Enter");
     await page.waitForURL(origin + "/devices");
@@ -178,8 +178,8 @@ try {
           await page.keyboard.press("Escape");
         }
       }
-      const connectIcon = page.getByRole("button", { name: /^Connect to .* in .* mode$/ }).locator("svg path").first();
-      assert.equal(await connectIcon.getAttribute("d"), powerPath, `${key} ${surface}: Connect shows the power icon`);
+      const primaryConnect = page.getByRole("button", { name: `Connect to ${name} in View only mode` });
+      assert.match(await primaryConnect.innerText(), /Connect \(View only\)/);
       await trigger.focus();
       await page.keyboard.press("ArrowDown");
       const order = Object.keys(modes);
@@ -190,7 +190,7 @@ try {
         assert.equal(await item.isDisabled(), disabled, `${key} ${mode}`);
         if (disabled) {
           const description = await item.evaluate(el => document.getElementById(el.getAttribute("aria-describedby"))?.textContent);
-          assert.equal(description, `Your access to this device is ${modes[grant]}.`);
+          assert.equal(description, `Your account allows ${modes[grant]} on this computer.`);
         }
       }
       await capture(page, `${key}-${surface}`);
@@ -388,7 +388,7 @@ try {
   await activeMode(member, "user").waitFor({ state: "hidden" });
   await disconnect(owner);
   await owner.goto(origin + `/devices/${id}/settings`);
-  await owner.getByLabel("Device name").waitFor();
+  await owner.getByRole("button", { name: "Edit device" }).waitFor();
   // The save bar appears only once something changed.
   assert.equal(await owner.getByRole("button", { name: "Save changes" }).count(), 0);
   console.log("Connect access passed for the Owner, an Admin and three Users, including keyboard, touch, reconnect and owner approval.");

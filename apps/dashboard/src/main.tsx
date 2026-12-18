@@ -53,7 +53,7 @@ else setTimeout(prefetch, 1500);
 function NotFound() {
   return (
     <AppShell crumbs={[{ label: "Not found" }]}>
-      <Empty title="This page doesn't exist" contents={<Button onClick={() => navigate("/devices")}>Go to devices</Button>} />
+      <Empty title="This page doesn't exist" contents={<Button onClick={() => navigate("/devices")}>Go to computers</Button>} />
     </AppShell>
   );
 }

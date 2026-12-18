@@ -43,7 +43,7 @@ export interface InviteRequest {
   delivery: "copy";
 }
 
-export type PairingSetup = { code: string; expiresIn: number; pin?: string; fingerprint?: string; link?: string };
+export type PairingSetup = { id: string; code: string; expiresIn: number; pin?: string; fingerprint?: string; link?: string };
 
 export interface Backend {
   // devices
@@ -52,7 +52,7 @@ export interface Backend {
   /** Pairs the computer showing this code. Its name and icon come from Remote Host. */
   addDevice(pairingCode: string): Promise<void>;
   /** A code for Remote Host, with this dashboard's address in front (host[:port]/XXXXX-XXXXX). A new one replaces the last. May ask the owner to confirm it's them. */
-  /** With `link` (a remote-host:// pairing link carrying the server's certificate pin) and its QR code when the server
+  /** With `link` (a remote-host:// pairing link carrying the server's certificate pin) when the server
    * presents its own certificate. */
   createPairingCode(): Promise<PairingSetup>;
   /** Withdraws the code from createPairingCode, if it is still unused. */

@@ -4,9 +4,9 @@ import { Button } from "@cloudflare/kumo/components/button";
 import { Text } from "@cloudflare/kumo/components/text";
 import { HandIcon, WarningCircleIcon } from "@phosphor-icons/react";
 import { backend, NotConnectedError } from "../lib/backend";
-import { accessAtMost, accessLabel } from "../lib/access";
+import { accessAtMost, accessLabel, isOwner } from "../lib/access";
 import type { Access, ConnectPhase, Device } from "../lib/types";
-import { navigate } from "../lib/router";
+import { AppLink, navigate } from "../lib/router";
 import { deviceById, getState, useStore } from "../lib/store";
 import { deviceIcon } from "../lib/icons";
 import { BRAND } from "../lib/brand";
@@ -14,8 +14,8 @@ import { PageCenter } from "../components/common";
 
 export function connectUnavailable(device: Device, replacing = false) {
   if (device.support && !device.support.canConnect) return "Only the helper can connect.";
-  if (device.status === "offline") return "This device is offline.";
-  if (device.health?.enabled === false) return "Start the engine on this computer first.";
+  if (device.status === "offline") return "This computer is offline. Open Remote Host on it and check its connection.";
+  if (device.health?.enabled === false) return "Open Remote Host on this computer and start sharing.";
   if (device.status === "connected" && !replacing) return "This device already has an active session.";
   return undefined;
 }
@@ -29,8 +29,15 @@ export function hostLevelLimit(device: Device, access: Access) {
 }
 
 export function connectModeUnavailable(device: Device, access: Access, replacing = false) {
-  if (!accessAtMost(access, device.access)) return hostLevelLimit(device, access) ?? `Your access to this device is ${accessLabel[device.access]}.`;
-  return connectUnavailable(device, replacing);
+  const unavailable = connectUnavailable(device, replacing);
+  if (unavailable) return unavailable;
+  const accountAccess = device.accountAccess;
+  if (accountAccess && !accessAtMost(access, accountAccess)) return `Your account allows ${accessLabel[accountAccess]} on this computer.`;
+  if (!accessAtMost(access, device.access)) {
+    return hostLevelLimit(device, access) ?? (accountAccess
+      ? `Remote Host settings limit this computer to ${accessLabel[device.access]}.`
+      : `Your access to this computer is ${accessLabel[device.access]}.`);
+  }
 }
 
 let confirmedTakeover: { deviceId: string; access: Access; sessionId: string } | undefined;
@@ -50,6 +57,7 @@ const fmt = (s: number) => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "
 
 export function ConnectPage({ id, requestedAccess }: { id: string; requestedAccess: Access }) {
   const device = useStore((s) => s.devices.find((d) => d.id === id));
+  const owner = useStore(s => isOwner(s.me));
   const [phase, setPhase] = useState<ConnectPhase>("connecting");
   const [error, setError] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
@@ -82,7 +90,7 @@ export function ConnectPage({ id, requestedAccess }: { id: string; requestedAcce
         setError(e instanceof NotConnectedError ? "No backend is connected yet." : e instanceof Error ? e.message : String(e));
       });
     return () => ctrl.abort();
-  }, [id, requestedAccess, attempt]);
+  }, [id, requestedAccess, attempt, !!device]);
 
   useEffect(() => {
     setSeconds(0);
@@ -97,7 +105,7 @@ export function ConnectPage({ id, requestedAccess }: { id: string; requestedAcce
         <Text variant="heading" as="h1">
           This device isn't on the server any more
         </Text>
-        <Button onClick={() => navigate("/devices")}>Back to devices</Button>
+        <Button onClick={() => navigate("/devices")}>Back to computers</Button>
       </Centered>
     );
   }
@@ -129,6 +137,7 @@ export function ConnectPage({ id, requestedAccess }: { id: string; requestedAcce
             Couldn't connect to {device.name}
           </Text>
           <Text variant="secondary">{error}</Text>
+          {owner && <AppLink className="text-kumo-brand hover:underline" href="/settings/diagnostics">Troubleshoot</AppLink>}
         </div>
         <div className="flex gap-2">
           <Button onClick={() => navigate(device.support ? "/devices" : `/devices/${device.id}`)}>Back</Button>

@@ -59,11 +59,11 @@ export function TerminalPage({ id }: { id: string }) {
   const admin = useStore(s => isAdmin(s.me));
   // Admins always have it; a User only if their account includes it (the server says so on the device).
   const owner = admin || device?.terminal === true;
-  const crumbs = [{ label: "Devices", href: "/devices" }, { label: device?.name ?? "Device", href: `/devices/${id}` }, { label: "Terminal" }];
+  const crumbs = [{ label: "Computers", href: "/devices" }, { label: device?.name ?? "Device", href: `/devices/${id}` }, { label: "Terminal" }];
   if (!device)
     return (
       <AppShell crumbs={crumbs}>
-        <Empty title="This device isn't on the server" contents={<Button onClick={() => navigate("/devices")}>Back to devices</Button>} />
+        <Empty title="This device isn't on the server" contents={<Button onClick={() => navigate("/devices")}>Back to computers</Button>} />
       </AppShell>
     );
   if (!owner)

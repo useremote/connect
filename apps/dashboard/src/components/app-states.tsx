@@ -48,7 +48,9 @@ export function DialogFocusReturn() {
       // After the closing animation, when the dialog has given focus back (or lost it).
       const timer = setTimeout(() => {
         const lost = !document.activeElement || document.activeElement === document.body;
-        if (lost && target?.isConnected) target.focus();
+        if (!lost) return;
+        if (target?.isConnected) target.focus();
+        else if (was === "add-device") document.getElementById("add-computer")?.focus();
       }, 250);
       return () => clearTimeout(timer);
     }

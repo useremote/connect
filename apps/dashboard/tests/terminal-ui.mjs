@@ -79,7 +79,7 @@ async function dashboard() {
   const page = await pageFor(1280, ownerToken);
   await page.goto(`${origin}/devices/${id}`);
   await page.getByRole("button", { name: `More actions for ${name}` }).click();
-  await page.getByRole("menuitem", { name: "Open terminal" }).click();
+  await page.getByRole("menuitem", { name: "Terminal" }).click();
   await page.waitForURL(`${origin}/devices/${id}/terminal`);
   const open = page.getByRole("button", { name: "Open terminal" });
   await page.waitForFunction(() => [...document.querySelectorAll("button")].some(b => b.textContent === "Open terminal" && !b.disabled));

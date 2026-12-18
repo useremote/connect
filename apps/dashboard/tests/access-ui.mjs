@@ -50,13 +50,14 @@ try {
     // One code for Remote Host, carrying this dashboard's address.
     await add.getByTestId("setup-code").getByText(/^localhost:4711\/[0-9A-HJKMNP-TV-Z]{5}-[0-9A-HJKMNP-TV-Z]{5}$/).waitFor();
     assert.equal(await add.locator("input:not([readonly])").count(), 1, "the pairing code is the only field");
+    await add.getByText("My computer is showing a code", { exact: true }).click();
     await add.getByLabel("Pairing code", { exact: false }).fill("abcde fghjk");
     assert.equal(await add.getByLabel("Pairing code", { exact: false }).inputValue(), "ABCDE FGHJK");
     // The code is all pairing needs: no address, setup string or key to copy to the computer.
     for (const gone of ["Dashboard address", "Host key", "Dashboard setup", "Copy setup", "Download setup", "remote-setup:"])
-      assert.equal(await add.getByText(gone).count() + await add.getByRole("button", { name: gone }).count(), 0, gone);
+      assert.equal(await add.getByText(gone, { exact: true }).count() + await add.getByRole("button", { name: gone }).count(), 0, gone);
     await shot("add-device-" + width);
-    await add.getByRole("button", { name: "Continue" }).click();
+    await add.getByRole("button", { name: "Check the computer's code" }).click();
     await add.getByRole("alert").getByText("Invalid or expired pairing code.").waitFor();
     await page.keyboard.press("Escape");
   }
@@ -70,8 +71,9 @@ try {
   await page.setViewportSize({ width: 1280, height: 800 });
   await button("Add device").click();
   const pairing = page.getByRole("dialog");
+  await pairing.getByText("My computer is showing a code", { exact: true }).click();
   await pairing.getByLabel("Pairing code", { exact: false }).fill(code);
-  await pairing.getByRole("button", { name: "Continue" }).click();
+  await pairing.getByRole("button", { name: "Check the computer's code" }).click();
   await pairing.getByTestId("pairing-ip").getByText("127.0.0.1").waitFor();
   await pairing.getByText("Only pair a code from your own computer").waitFor();
   await pairing.getByText("Support laptop").waitFor();
@@ -127,18 +129,20 @@ try {
   await page.getByText("This pairing request isn't available").waitFor();
   confirming.socket.terminate();
   await page.setViewportSize({ width: 1280, height: 720 });
-  await page.goto(origin + "/devices/" + "a".repeat(32));
-  await button("Edit Test desktop").click();
+  await page.goto(origin + "/devices/" + "a".repeat(32) + "/settings");
+  await button("Edit device").click();
   await page.getByLabel("Group", { exact: true }).fill("Workshop");
   await page.getByLabel("Private notes").fill("Assembly desk");
   await page.getByRole("switch", { name: /online and offline/ }).click();
   await page.setViewportSize({ width: 390, height: 800 });
   await shot("device-organization");
   await button("Save").click();
+  await page.getByRole("dialog", { name: "Edit device" }).waitFor({ state: "hidden" });
+  await page.getByRole("tab", { name: "Overview" }).click();
   await page.getByText("Assembly desk", { exact: true }).waitFor();
   assert.equal(load().devices[0].organization.notify, true);
   await page.goto(origin + "/devices");
-  await page.getByLabel("Search devices").fill("Assembly");
+  await page.getByLabel("Search computers").fill("Assembly");
   await page.getByText("Workshop", { exact: true }).first().waitFor();
   await page.goto(origin + "/sessions");
   await page.getByText(/this browser/).waitFor();
@@ -436,16 +440,16 @@ try {
     // Features Remote lacks stay disabled and explain themselves on hover and focus.
     await page.goto(origin + "/devices/" + id);
     await button("More actions for Test desktop").click();
-    // Open terminal and Transfer files are real items. Transfer files opens the device's Files tab.
-    assert.equal(await page.getByRole("menuitem", { name: "Open terminal" }).isDisabled(), false);
-    assert.equal(await page.getByRole("menuitem", { name: "Transfer files" }).isDisabled(), false);
+    // The Terminal and Files shortcuts open the corresponding computer tabs.
+    assert.equal(await page.getByRole("menuitem", { name: "Terminal" }).isDisabled(), false);
+    assert.equal(await page.getByRole("menuitem", { name: "Files" }).isDisabled(), false);
     await shot("device-menu-" + width);
     await page.keyboard.press("Escape");
   }
   // Device-wide settings belong to the owner, including when a member can use Full Access mode.
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.goto(origin + "/devices/" + id);
-  await page.getByRole("button", { name: "Edit Test desktop" }).waitFor();
+  await page.getByRole("heading", { name: "Test desktop" }).waitFor();
   await shot("device-owner");
   // Device tabs sit between Overview and Settings. Health and details are one Details section.
   // The computer is offline, so the dashboard cannot tell whether it allows a terminal and keeps the tab.
@@ -495,7 +499,7 @@ try {
   assert.deepEqual(await member.getByRole("tab").allTextContents(), ["Overview", "Settings"]);
   assert.equal(await member.evaluate(id => fetch("/api/devices/" + id + "/files/list").then(r => r.status).catch(() => 0), id) >= 400, true);
   await member.getByRole("tab", { name: "Settings" }).tap();
-  assert.ok(await member.getByLabel("Device name").isDisabled());
+  assert.ok(await member.getByRole("button", { name: "Edit device" }).isDisabled());
   assert.ok(await member.getByRole("switch", { name: "Require session approval" }).isDisabled());
   const resolution = member.getByRole("combobox", { name: "Resolution", exact: true });
   await resolution.tap();
@@ -579,7 +583,7 @@ try {
   for (const path of ["/devices", "/devices/" + id + "/files", "/settings", "/users"]) {
     await waiting.goto(origin + path);
     await waiting.getByRole("heading", { name: "Waiting for approval" }).waitFor();
-    assert.equal(await waiting.getByRole("link", { name: "Devices" }).count() + await waiting.getByRole("navigation").count(), 0, "no dashboard around the waiting screen");
+    assert.equal(await waiting.getByRole("link", { name: "Computers" }).count() + await waiting.getByRole("navigation").count(), 0, "no dashboard around the waiting screen");
   }
   assert.equal(await waiting.evaluate(() => fetch("/api/dashboard").then(r => r.status)), 403);
   assert.equal(await waiting.evaluate(() => fetch("/api/auth/session").then(r => r.status)), 200);

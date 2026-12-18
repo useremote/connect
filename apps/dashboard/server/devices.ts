@@ -259,7 +259,9 @@ export const formatCode = (code: string) => code.slice(0, 5) + "-" + code.slice(
  * while this server presents its own certificate (serverPin): the pinned redeem keys an HMAC with it, which a digest
  * can't do. It is dropped when used, replaced, withdrawn or expired, and never written to disk or logs.
  */
-let issued: { digest: string; until: number; code?: string } | undefined;
+let issued: { id: string; digest: string; until: number; code?: string } | undefined;
+// Keep only the last result alongside the single outstanding code.
+let issuedResult: { id: string; deviceId?: string; until: number } | undefined;
 const failedRedeems = new Limiter(10);
 
 export function setupCode(origin: string, code: string) {
@@ -279,7 +281,7 @@ function redeem(socket: WebSocket, ip: string, name: string, type: string, raw: 
     return socket.close(Close.denied, "Invalid or expired pairing code");
   }
   issued = undefined;
-  const paired = pairIssued(ip, name, type);
+  const paired = pairIssued(entry, ip, name, type);
   if (!paired) return socket.close(1011, "Pairing failed");
   socket.send(JSON.stringify({ op: "enrolled", ...paired }), () => socket.close(1000));
 }
@@ -315,7 +317,7 @@ function pinnedRedeem(socket: WebSocket, ip: string, name: string, type: string)
       return socket.close(Close.denied, "Invalid or expired pairing code");
     }
     issued = undefined;
-    const paired = pairIssued(ip, name, type);
+    const paired = pairIssued(entry, ip, name, type);
     if (!paired) return socket.close(1011, "Pairing failed");
     socket.send(JSON.stringify({ op: "enrolled", ...paired, proof: enrollProof(code, nonce, pin) }), () => socket.close(1000));
   });
@@ -323,7 +325,8 @@ function pinnedRedeem(socket: WebSocket, ip: string, name: string, type: string)
 }
 
 /** Creates the device for a redeemed Add device code, as the owner who issued it. Undefined when that fails. */
-function pairIssued(ip: string, name: string, type: string) {
+function pairIssued(entry: NonNullable<typeof issued>, ip: string, name: string, type: string) {
+  issuedResult = { id: entry.id, until: Date.now() + CODE_MS };
   const credential = randomBytes(32).toString("base64url");
   const id = randomBytes(16).toString("hex");
   let owner: { id: string; name: string };
@@ -336,6 +339,7 @@ function pairIssued(ip: string, name: string, type: string) {
     });
   } catch { return undefined; }
   activity(owner.id, owner.name, "Pairing", "Device paired", name, id, ip);
+  issuedResult.deviceId = id;
   return { deviceId: id, credential };
 }
 
@@ -1426,7 +1430,7 @@ export const deviceRoutes: Routes = {
         ["Engine revision", hw?.engine?.slice(0, 12)], ["Connection", online ? "Dashboard relay" : undefined]].filter(([, value]) => value);
       // Fields nobody has reported stay empty, and the pages hide them. Streams always pass through this dashboard.
       return [{ id: dev.id, type: dev.type, name: dev.name,
-        support: temporary && { helper: temporary.helperName, expiresAt: temporary.expiresAt, canConnect: temporary.helper === account.id }, organization: owner ? dev.organization : undefined, access,
+        support: temporary && { helper: temporary.helperName, expiresAt: temporary.expiresAt, canConnect: temporary.helper === account.id }, organization: owner ? dev.organization : undefined, access, accountAccess: maximum,
         permissions: sessionCaps(d, token, dev.id, access), terminal: mayTerminal(d, token, dev.id),
         // Whether this person's account includes file transfer on the device, whatever its privacy settings say now.
         fileTransfer: !temporary && permissionsFor(d, token, dev.id).files, policy: policy(d, dev.id), settings: dev.settings,
@@ -1499,10 +1503,28 @@ export const deviceRoutes: Routes = {
     // With its own certificate, this server can pair hosts that can't verify it (pinnedRedeem), and offers a link that
     // carries the pin, and the pin's fingerprint to compare with the host's. The pin is public; the code is not, and stays in memory only (see `issued`).
     const pin = serverPin();
-    issued = { digest: hashToken(code), until: Date.now() + CODE_MS, ...(pin ? { code } : {}) };
+    const id = randomBytes(16).toString("hex");
+    issued = { id, digest: hashToken(code), until: Date.now() + CODE_MS, ...(pin ? { code } : {}) };
     const link = pin ? pairLink(config.origin, formatCode(code), pin) : undefined;
-    send(res, 201, { code: setupCode(config.origin, code), expiresIn: CODE_MS / 1000,
+    send(res, 201, { id, code: setupCode(config.origin, code), expiresIn: CODE_MS / 1000,
       ...(pin && link ? { pin, fingerprint: pinFingerprint(pin), link } : {}) });
+  },
+  "GET /api/devices/codes/:id": async (req, res, params) => {
+    requireOwner(session(req) ?? "");
+    const now = Date.now();
+    if (issued && issued.id === params.id && issued.until > now) {
+      send(res, 200, { status: "waiting" });
+    } else if (issuedResult && issuedResult.id === params.id && issuedResult.until > now) {
+      const deviceId = issuedResult.deviceId;
+      send(res, 200, deviceId ? { status: "added", deviceId } : { status: "failed" });
+    } else {
+      send(res, 200, { status: "expired" });
+    }
+  },
+  "DELETE /api/devices/codes/:id": async (req, res, params) => {
+    requireOwner(session(req) ?? "");
+    if (issued?.id === params.id) issued = undefined;
+    send(res, 204);
   },
   "DELETE /api/devices/codes": async (req, res) => {
     requireOwner(session(req) ?? "");

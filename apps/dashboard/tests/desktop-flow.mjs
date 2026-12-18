@@ -175,7 +175,7 @@ try {
   await page.goto(origin + "/devices");
 
   // Add device shows one code that carries this dashboard's address. The app confirms the address before connecting.
-  await button(page, "Add device").click();
+  await button(page, "Add your first computer").click();
   const setup = await page.getByTestId("setup-code").filter({ hasText: "/" }).textContent();
   assert.equal(setup.split("/")[0], new URL(origin).host);
   await openPairing();
@@ -207,8 +207,10 @@ try {
     if (i > 1) await openPairing();
     const code = await showCode();
     await app.keyboard.press("Escape");
-    await button(page, "Add device").click();
+    await button(page, "Add your first computer").click();
+    await page.getByText("My computer is showing a code", { exact: true }).click();
     await page.getByLabel("Pairing code", { exact: false }).first().fill(code.toLowerCase().replace("-", " "));
+    await button(page, "Check the computer's code").click();
     await button(page, "Pair device").click();
     await app.getByRole("main").getByText("Connected", { exact: true }).waitFor();
     await button(app, "Start").click();
@@ -397,8 +399,9 @@ try {
       await app.getByRole("dialog").getByRole("button", { name: "Unpair", exact: true }).click();
     } else {
       await button(page, "More actions for " + name).click();
-    await page.getByRole("menuitem", { name: "Delete device" }).click();
-      await button(page, "Delete device").click();
+      await page.getByRole("menuitem", { name: "Computer settings" }).click();
+      await button(page, "Remove computer").click();
+      await page.getByRole("dialog", { name: `Remove ${name}?` }).getByRole("button", { name: "Remove computer" }).click();
     }
     await button(page, "Choose access for " + name).waitFor({ state: "detached" });
     await app.getByRole("main").getByText("Not paired", { exact: true }).waitFor();

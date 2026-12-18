@@ -46,6 +46,7 @@ The host app connects **out** to the dashboard over an authenticated WebSocket, 
 ## Features
 
 - Set up the Owner on first run. Sign in with a username and a password, passkey or security key. Enter an authenticator code when configured.
+- Add a computer from **Computers** and follow its pairing progress. Open that computer's settings to share it. See [add and share computers](docs/settings.md#add-and-share-computers).
 - Invite people from **People** and approve them after they claim the link. Choose their computers and access; role, extra permissions, computers added later and an end time are under Advanced. See [accounts and invitations](docs/settings.md#accounts-roles-and-invitations).
 - Choose **Administrative**, **Control** or **View only** when connecting. Switch displays and adjust stream quality from the toolbar. See [streaming settings](docs/settings.md#streaming).
 - Open a device's **Files** tab to browse, upload or download files. Open **Terminal** to start a PowerShell session when permitted. Both use the host link and work without a stream. See [host controls](docs/security.md#host-controls).

@@ -52,6 +52,8 @@ export interface Device {
   support?: { helper: string; expiresAt: number; canConnect: boolean };
   organization?: { group: string; notes: string; notify: boolean };
   access: Access;
+  /** Account ceiling before Remote Host restrictions. */
+  accountAccess?: Access;
   /** What this person may do on the device: Admins everything, Users what they were given. Absent from older servers. */
   permissions?: StreamPermissions;
   /** Whether this person may open a terminal on it. */

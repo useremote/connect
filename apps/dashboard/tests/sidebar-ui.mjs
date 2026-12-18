@@ -147,7 +147,7 @@ try {
     await page.keyboard.press("Tab");
     focused.push(await page.evaluate(() => document.activeElement?.getAttribute("aria-label") || document.activeElement?.textContent?.trim().slice(0, 40)));
   }
-  assert.deepEqual(focused.slice(-3), ["Search", "Devices", "Active connections"], "the collapsed items take focus in order: " + focused.join(" | "));
+  assert.deepEqual(focused.slice(-3), ["Search", "Computers", "Active connections"], "the collapsed items take focus in order: " + focused.join(" | "));
   await page.locator(".kumo-tooltip-popup", { hasText: "Active connections" }).waitFor();
   await page.keyboard.press("Escape");
   await page.getByRole("button", { name: "Account menu" }).focus();

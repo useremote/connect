@@ -52,7 +52,7 @@ export function AppCommandPalette() {
     const all: Group[] = [
       {
         id: "devices",
-        label: "Devices",
+        label: "Computers",
         // One entry per device, at the person's default connection access, and never more than this device gives them.
         items: devices.map((d) => {
           const access = connectAccessFor(preferredAccess, d.access);

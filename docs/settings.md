@@ -11,11 +11,17 @@ Open **Settings** to edit **Your preferences** or **Server**. Click **Save** to 
 
 Account preferences and server settings are stored in `auth.json`. Device settings are stored with their device record. Per-device viewer settings are stored in the browser under `remote.sessionSettings.v2`. The dashboard can export and import selected viewer preferences as JSON. Field definitions and validation live in [dashboard settings](../apps/dashboard/src/lib/settings.ts) and [server settings](../apps/dashboard/server/settings.ts).
 
+## Add and share computers
+
+Install Remote Host on the computer you want to reach. On **Computers**, choose **Add your first computer** or **Add device**. When **Open in Remote Host** is available, use it from the computer you're adding. Otherwise enter the full pairing code in Remote Host on that computer. The dialog follows pairing as the computer is added and comes online. Choose **Get a new code** if the code expires.
+
+Open the computer's **Settings** to edit its name and icon, change its privacy settings, or remove it. Choose **Share this computer** to add it to someone's existing access or start an invitation with that computer selected.
+
 ## Temporary remote support
 
-On **Devices**, choose **Help someone**, then **View only** or **Control**. Choose 30 minutes, 1 hour, 4 hours, or 8 hours and send the invitation link or whole code. In Remote Host, the other person opens the link or chooses **Get help** and pastes the code. They review who can connect, what they can do, and when access ends.
+On **Computers**, choose **Help someone**, then **View only** or **Control**. Choose 30 minutes, 1 hour, 4 hours, or 8 hours and send the invitation link or whole code. In Remote Host, the other person opens the link or chooses **Get help** and pastes the code. They review who can connect, what they can do, and when access ends.
 
-When they accept, choose **Connect** and wait for them to allow the connection. End from **Temporary support** in Devices or disconnect the viewer. The person receiving help can choose **End support session** in the Remote Host window or its tray menu. An administrator can give a User the **Help others** permission from that person's permissions.
+When they accept, choose **Connect** and wait for them to allow the connection. End from **Temporary support** in Computers or disconnect the viewer. The person receiving help can choose **End support session** in the Remote Host window or its tray menu. An administrator can give a User the **Help others** permission from that person's permissions.
 
 ## Streaming
 
@@ -27,7 +33,7 @@ When they accept, choose **Connect** and wait for them to allow the connection. 
 | Control | `user` | Keyboard and mouse. |
 | View only | `view` | Watch the stream. Display changes depend on host policy. |
 
-The server and host limit the requested mode to what the account and computer allow. See [roles and permissions](#roles) for separate account grants.
+The Connect button shows which mode it will request. Its menu explains why any mode is unavailable. The server and host limit the requested mode to what the account and computer allow. See [roles and permissions](#roles) for separate account grants.
 
 ### Picture and connection
 

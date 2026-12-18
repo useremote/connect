@@ -9,20 +9,20 @@ import { Tooltip } from "@cloudflare/kumo/components/tooltip";
 import {
   DotsThreeIcon,
   FolderIcon,
-  ArrowSquareOutIcon,
   TerminalWindowIcon,
-  TrashIcon,
+  GearIcon,
 } from "@phosphor-icons/react";
 import { isAdmin } from "../lib/access";
 import type { Device, DeviceType } from "../lib/types";
 import { navigate } from "../lib/router";
-import { actions, closeDialog, deviceById, openDialog, useStore } from "../lib/store";
+import { actions, closeDialog, deviceById, useStore } from "../lib/store";
 import { deviceIcons } from "../lib/icons";
-import { ConfirmDialog, CopyButton, cx, req } from "./common";
+import { ConfirmDialog, cx, req } from "./common";
 import { DevicePowerDialog, DevicePowerItems } from "./device-power";
 import { DeviceWakeDialog } from "./device-wake";
 import { StepUpDialog } from "./confirm-identity";
-import { backend, type PairingPreview, type PairingSetup } from "../lib/backend";
+import { backend, type PairingPreview } from "../lib/backend";
+import { PairingSetupProgress } from "./pairing-setup";
 import { InviteDialog } from "./invite-dialog";
 
 // ---------- features Remote doesn't have yet ----------
@@ -52,16 +52,16 @@ export function DeviceMenu({ device, trigger = "ghost" }: { device: Device; trig
       <DropdownMenu.Content align="end" className="w-56">
         {/* The terminal page says whether this computer allows it now (server/terminal.ts). */}
         <DropdownMenu.Item icon={<TerminalWindowIcon />} onClick={() => navigate(`/devices/${device.id}/terminal`)}>
-          Open terminal
+          Terminal
         </DropdownMenu.Item>
         <DropdownMenu.Item icon={<FolderIcon />} disabled={device.policy?.privacy.files === false} onClick={() => navigate(`/devices/${device.id}/files`)}>
-          {device.policy?.privacy.files === false ? "Transfer files. Off for this device" : "Transfer files"}
+          {device.policy?.privacy.files === false ? "Files (turned off for this computer)" : "Files"}
         </DropdownMenu.Item>
         <DropdownMenu.Separator />
         <DevicePowerItems device={device} />
         <DropdownMenu.Separator />
-        <DropdownMenu.Item icon={<TrashIcon />} variant="danger" onClick={() => openDialog("remove", { deviceId: device.id })}>
-          Delete device
+        <DropdownMenu.Item icon={<GearIcon />} onClick={() => navigate(`/devices/${device.id}/settings`)}>
+          Computer settings
         </DropdownMenu.Item>
       </DropdownMenu.Content>
     </DropdownMenu>
@@ -98,13 +98,14 @@ function DeviceConfirms() {
     <>
       <ConfirmDialog
         {...remove}
-        title="Delete device?"
-        description="The device leaves this server and any active session ends."
-        confirm="Delete device"
+        title={xd ? `Remove ${xd.name}?` : "Remove computer?"}
+        description="Any active session ends. To use this computer again, add it from Remote Host."
+        confirm="Remove computer"
         onConfirm={() => {
           if (!xd) return;
-          if (window.location.pathname.startsWith(`/devices/${xd.id}`)) navigate("/devices");
-          actions.removeDevice(xd.id);
+          return actions.removeDevice(xd.id).then(ok => {
+            if (ok && window.location.pathname.startsWith(`/devices/${xd.id}`)) navigate("/devices");
+          });
         }}
       />
     </>
@@ -213,139 +214,92 @@ function AddDeviceDialog() {
   const [error, setError] = useState("");
   // Pairing has two steps: the code shows which computer is waiting and where it connected from, then the owner pairs it.
   const [preview, setPreview] = useState<PairingPreview | null>(null);
-  // The code for Remote Host carries this dashboard's address. Closing the dialog withdraws it; `round` drops
-  // answers that arrive after that.
-  const [setup, setSetup] = useState<PairingSetup | null>(null);
-  const [setupError, setSetupError] = useState("");
+  const fallback = useRef<HTMLDetailsElement>(null);
   const round = useRef(0);
-  const getSetup = async () => {
-    const mine = ++round.current;
-    setSetup(null);
-    setSetupError("");
-    try {
-      const next = await backend.createPairingCode();
-      if (round.current === mine) setSetup(next);
-      else void backend.cancelPairingCode().catch(() => {});
-    } catch (failure) {
-      if (round.current === mine) setSetupError(failure instanceof Error ? failure.message : "Couldn't get a code.");
-    }
-  };
   useLayoutEffect(() => {
-    if (d.open) {
-      setCode("");
-      setError("");
-      setPreview(null);
-      void getSetup();
-    } else if (round.current) {
-      round.current++;
-      setSetup(null);
-      void backend.cancelPairingCode().catch(() => {});
-    }
+    round.current++;
+    if (!d.open) return;
+    setCode("");
+    setBusy(false);
+    setError("");
+    setPreview(null);
+    if (fallback.current) fallback.current.open = false;
   }, [d.open]);
   return (
     <Dialog.Root open={d.open} onOpenChange={d.onOpenChange}>
-      <Dialog size="lg" className="max-h-[calc(100dvh-2rem)] overflow-y-auto grid gap-6 p-8">
-        <DialogHeader title="Add device" description="In Remote Host on the computer, select Pair, then enter this code." />
-        <div className="grid gap-2">
-          <div className="flex min-h-14 items-center gap-2 rounded-lg bg-kumo-recessed px-4 py-2 ring ring-kumo-line">
-            <span className="min-w-0 flex-1 font-mono text-lg font-semibold [overflow-wrap:anywhere] select-all" data-testid="setup-code">
-              {setup ? <>{setup.code.slice(0, setup.code.lastIndexOf("/") + 1)}<wbr /><span className="whitespace-nowrap">{setup.code.slice(setup.code.lastIndexOf("/") + 1)}</span></> : (setupError ? "" : <span className="font-sans text-base font-normal text-kumo-subtle">Getting a code…</span>)}
-            </span>
-            {setup && <CopyButton text={setup.code} label="Copy code" />}
-          </div>
-          {setupError ? (
-            <div className="flex items-center justify-between gap-2">
-              <p role="alert" className="text-sm text-kumo-danger">{setupError}</p>
-              <Button size="sm" onClick={() => void getSetup()}>Try again</Button>
-            </div>
-          ) : (
-            <div className="flex items-center justify-between gap-2">
-              <p className="text-sm text-kumo-subtle">Works once, for {Math.round((setup?.expiresIn ?? 300) / 60)} minutes. The app asks you to confirm this address.</p>
-              <Button size="sm" variant="ghost" disabled={!setup} onClick={() => void getSetup()}>New code</Button>
-            </div>
-          )}
-          {setup?.fingerprint && (
-            <p className="text-sm text-kumo-subtle" data-testid="setup-fingerprint">
-              Certificate fingerprint <span className="font-mono text-kumo-default select-all">{setup.fingerprint}</span>. Remote Host shows it when it pairs: they should match.
-            </p>
-          )}
-          {setup?.link && (
-            <div className="grid gap-2 pt-2" data-testid="setup-link">
-              <p className="text-sm text-kumo-subtle">Or, on the computer you're adding, open this page and choose Open in Remote Host. The app still asks before pairing.</p>
-              <Button className="justify-self-start" icon={<ArrowSquareOutIcon />} onClick={() => { window.location.href = setup.link!; }}>
-                Open in Remote Host
-              </Button>
-            </div>
-          )}
-        </div>
-        <div className="grid gap-1.5 border-t border-kumo-line pt-6">
-          <h3 className="text-base font-semibold">Computer showing a code?</h3>
-          <p className="text-base text-kumo-subtle">If the app already found this dashboard, enter the code it shows.</p>
-        </div>
-        <form
-          id="add-device"
-          className="grid gap-4"
-          onSubmit={async (e) => {
-            e.preventDefault();
-            if (busy) return;
-            setBusy(true);
-            setError("");
-            if (!preview) {
-              try {
-                setPreview(await backend.previewDevice(code.trim()));
-              } catch (failure) {
-                setError(failure instanceof Error ? failure.message : "Couldn't check that code.");
-              }
-              setBusy(false);
-              return;
-            }
-            const ok = await actions.addDevice(code.trim());
-            setBusy(false);
-            if (ok) closeDialog();
-          }}
-        >
-          <Input
-            label={req("Pairing code")}
-            placeholder="XXXXX-XXXXX"
-            value={code}
-            onChange={(e) => {
-              setCode(e.currentTarget.value.toUpperCase());
-              setPreview(null);
+      <Dialog size="lg" className="grid max-h-[calc(100dvh-2rem)] gap-5 overflow-y-auto p-5 sm:p-8">
+        <DialogHeader title="Add device" description="Install Remote Host on the computer you want to reach before pairing it." />
+        <PairingSetupProgress open={d.open} onClose={closeDialog} />
+        <details ref={fallback} className="border-t border-kumo-line pt-4">
+          <summary className="cursor-pointer text-base font-medium">My computer is showing a code</summary>
+          <p className="mt-2 text-base text-kumo-subtle">If Remote Host already found this dashboard, enter the code it shows.</p>
+          <form
+            id="add-device"
+            className="mt-3 grid gap-4"
+            onSubmit={async (e) => {
+              e.preventDefault();
+              if (busy) return;
+              setBusy(true);
               setError("");
+              const mine = round.current;
+              if (!preview) {
+                try {
+                  const result = await backend.previewDevice(code.trim());
+                  if (round.current === mine) setPreview(result);
+                } catch (failure) {
+                  if (round.current === mine) setError(failure instanceof Error ? failure.message : "Couldn't check that code.");
+                }
+                if (round.current === mine) setBusy(false);
+                return;
+              }
+              const ok = await actions.addDevice(code.trim());
+              if (round.current !== mine) return;
+              setBusy(false);
+              if (ok) closeDialog();
             }}
-            autoComplete="off"
-            autoCapitalize="characters"
-            spellCheck={false}
-            maxLength={13}
-            required
-          />
-          {error && <p role="alert" className="text-sm text-kumo-danger">{error}</p>}
-          {preview && (
-            <div className="grid gap-3" aria-live="polite">
-              <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 text-base">
-                <dt className="text-kumo-subtle">Computer</dt>
-                <dd className="truncate font-medium">{preview.name}</dd>
-                <dt className="text-kumo-subtle">Connected from</dt>
-                <dd className="font-mono break-all" data-testid="pairing-ip">
-                  {preview.ip}{preview.sameAddress ? <span className="font-sans text-kumo-subtle"> (same address as this browser)</span>
-                    : preview.sameNetwork && <span className="font-sans text-kumo-subtle"> (same network as this browser)</span>}
-                </dd>
-              </dl>
-              <Banner
-                variant="alert"
-                size="sm"
-                title="Only pair a code from your own computer"
-                description="Pairing lets this computer connect to your dashboard and receive your keystrokes when you control it. Never enter a code someone sent you or read out to you. If you don't recognize the address, cancel."
-              />
-            </div>
-          )}
-        </form>
-        <Actions>
-          <Button onClick={closeDialog}>Cancel</Button>
-          <Button variant="primary" type="submit" form="add-device" loading={busy}>
-            {preview ? "Pair device" : "Continue"}
-          </Button>
-        </Actions>
+          >
+            <Input
+              label={req("Pairing code")}
+              placeholder="XXXXX-XXXXX"
+              value={code}
+              onChange={(e) => {
+                setCode(e.currentTarget.value.toUpperCase());
+                setPreview(null);
+                setError("");
+              }}
+              autoComplete="off"
+              autoCapitalize="characters"
+              spellCheck={false}
+              maxLength={13}
+              disabled={busy}
+              required
+            />
+            {error && <p role="alert" className="text-sm text-kumo-danger">{error}</p>}
+            {preview && (
+              <div className="grid gap-3" aria-live="polite">
+                <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 text-base">
+                  <dt className="text-kumo-subtle">Computer</dt>
+                  <dd className="truncate font-medium">{preview.name}</dd>
+                  <dt className="text-kumo-subtle">Connected from</dt>
+                  <dd className="font-mono break-all" data-testid="pairing-ip">
+                    {preview.ip}{preview.sameAddress ? <span className="font-sans text-kumo-subtle"> (same address as this browser)</span>
+                      : preview.sameNetwork && <span className="font-sans text-kumo-subtle"> (same network as this browser)</span>}
+                  </dd>
+                </dl>
+                <Banner
+                  variant="alert"
+                  size="sm"
+                  title="Only pair a code from your own computer"
+                  description="Pairing lets this computer connect to your dashboard and receive your keystrokes when you control it. Never enter a code someone sent you or read out to you. If you don't recognize the address, close this dialog."
+                />
+              </div>
+            )}
+            <Button className="justify-self-start" variant="primary" type="submit" loading={busy}>
+              {preview ? "Pair device" : "Check the computer's code"}
+            </Button>
+          </form>
+        </details>
+        <Actions><Button onClick={closeDialog}>Close</Button></Actions>
       </Dialog>
     </Dialog.Root>
   );
