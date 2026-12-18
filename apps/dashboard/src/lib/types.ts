@@ -21,7 +21,7 @@ export interface Health {
   /** The host's virtual display, when the owner may switch it (owner only). Modes are `WIDTHxHEIGHT@HZ`. `driver` is how
    * Windows has the host's driver; `restart` is whether the host restarts its failed driver if asked now. */
   virtualDisplay?: { state: "on" | "off" | "unavailable"; mode?: string; savedMode?: string; modes: string[]; screens?: import("@remote/shared/displays").Screen[]; reason?: string; error?: string;
-    driver?: "ready" | "missing" | "failed" | "disabled" | "restart"; restart?: boolean };
+    driver?: "ready" | "missing" | "failed" | "disabled" | "restart" };
 }
 
 export interface EncoderGpu {

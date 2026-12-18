@@ -57,7 +57,7 @@ A username is 3 to 32 lowercase letters, digits, dots, hyphens or underscores. E
 
 ### Deleting an account
 
-The Owner can delete any other account, an Admin can delete a User, and anyone can delete their own account, except the Owner, who has to transfer ownership first. Deleting needs the account's username typed and a recent confirmation with a passkey, a security key or a password with an authenticator code. It ends the account's sessions and streams at once, removes its grants, temporary permissions and sign-in methods, and records "Account deleted" in History. `DELETE /api/account` and `DELETE /api/users/:id` take `{ confirm }`, the typed username.
+The Owner can delete any other account, an Admin can delete a User, and anyone can delete their own account, except the Owner, who has to transfer ownership first. Deleting needs the account's username typed, and the person deleting confirms again with the strongest method their own account has: a passkey or security key, else a password with an authenticator code, else a password. If their account has none of these, they can delete their own account with the typed username alone, and someone else's only within a recent sign-in. What the deleted account has set up never matters. It ends the account's sessions and streams at once, removes its grants, temporary permissions and sign-in methods, and records "Account deleted" in History. `DELETE /api/account` and `DELETE /api/users/:id` take `{ confirm }`, the typed username.
 
 ### Roles
 

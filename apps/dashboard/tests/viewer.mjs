@@ -339,38 +339,22 @@ viewerChecks: try {
   await page.keyboard.press("Escape");
   await page.evaluate(() => setOwner(true));
 
-  // A host whose driver Windows stopped: Add is off with the reason in words, and Restart driver asks the host.
+  // A failed driver disables Add and points to the local recovery action.
   {
     const healthy = await page.evaluate(() => getDevice());
-    // As Windows has it then: the driver's displays are gone with it.
-    const offer = (restart) => setState(s => ({ devices: s.devices.map(d => ({ ...d, displays: d.displays.filter(x => !x.virtual),
+    await page.evaluate(() => setState(s => ({ devices: s.devices.map(d => ({ ...d, displays: d.displays.filter(x => !x.virtual),
       health: { ...d.health, virtualDisplay: { ...d.health.virtualDisplay, screens: d.health.virtualDisplay.screens.filter(x => !x.virtualized),
-        state: "unavailable", driver: "failed", restart, reason: "The driver stopped working." } } })) }));
-    await page.evaluate(offer, true);
+        state: "unavailable", driver: "failed", restart: true, reason: "The driver stopped working." } } })) })));
     await picker.click();
-    const restart = menu.getByRole("menuitem", { name: "Restart driver" });
-    await restart.waitFor();
-    // Adding a display a moment ago leaves the menu changing for a couple of seconds.
-    await page.waitForFunction(() => [...document.querySelectorAll('[role="menuitem"]')]
-      .some(el => el.textContent === "Restart driver" && el.getAttribute("aria-disabled") !== "true"));
-    assert.equal(await menu.getByRole("menuitem", { name: "Add virtual display" }).getAttribute("aria-disabled"), "true");
-    assert.equal(await menu.locator("[data-add-reason]").textContent(), "The driver stopped working.");
-    const lines = await menu.getByText(/^(Add virtual display|The driver stopped working\.|Restart driver)$/).evaluateAll(els =>
-      els.filter(el => !el.hidden).map(el => [el.textContent, el.getBoundingClientRect().top]));
-    assert.deepEqual(lines.map(x => x[0]), ["Add virtual display", "The driver stopped working.", "Restart driver"]);
-    assert.deepEqual(lines.map(x => x[1]), [...lines.map(x => x[1])].sort((a, b) => a - b), "the reason sits between Add and Restart driver");
-    if (process.env.VIEWER_CAPTURE) await page.screenshot({path: resolve(process.env.VIEWER_CAPTURE, "monitor-driver-failed.png")});
-    await restart.click();
-    assert.equal((await sent()).at(-1), "virtual restart");
-    await picker.click();
-    assert.equal(await menu.locator("[data-add-reason]").textContent(), "Waiting for the host to restart the driver.");
-    assert.equal(await menu.getByRole("menuitem", { name: "Restart driver" }).getAttribute("aria-disabled"), "true", "one request at a time");
-    await page.keyboard.press("Escape");
-    // A host that doesn't admit a restart now (its opt-in, the lock) is not offered one.
-    await page.evaluate(offer, false);
-    await picker.click();
-    await menu.locator("[data-add-reason]").waitFor();
+    const add = menu.getByRole("menuitem", { name: "Add virtual display" });
+    await add.waitFor();
+    const reason = menu.getByText("The driver stopped. Restart it in Remote Host on this computer.", { exact: true });
+    await reason.waitFor();
+    assert.equal(await add.getAttribute("aria-disabled"), "true");
+    assert.equal(await add.getAttribute("aria-describedby"), await reason.getAttribute("id"));
+    assert.ok((await reason.boundingBox()).y > (await add.boundingBox()).y, "the reason sits below Add");
     assert.equal(await menu.getByRole("menuitem", { name: "Restart driver" }).count(), 0);
+    if (process.env.VIEWER_CAPTURE) await page.screenshot({path: resolve(process.env.VIEWER_CAPTURE, "monitor-driver-failed.png")});
     await page.keyboard.press("Escape");
     await page.evaluate(healthy => setState(s => ({ devices: s.devices.map(d => ({ ...d, displays: healthy.displays, health: healthy.health })) })), healthy);
   }

@@ -87,10 +87,9 @@ function virtualSize(r: DisplayRow, s: DisplayRow) {
   const kept = (r.width === s.width && r.height === s.height) || (r.width === s.height && r.height === s.width);
   return kept || [r.width, r.height].every(n => n >= VIRTUAL_MIN && n <= VIRTUAL_MAX);
 }
-/** `driver` is how Windows has the host's driver (virtual_display.rs Driver::name). `restart` is whether the host admits
- * a restart of its failed driver now. */
+/** `driver` is how Windows has the host's driver (virtual_display.rs Driver::name). */
 type VirtualDisplay = { screens?: DisplayRow[]; reason?: string; error?: string; state: "on" | "off" | "unavailable"; mode?: string; savedMode?: string; modes: string[];
-  driver?: VirtualDriver; restart?: boolean };
+  driver?: VirtualDriver };
 const VIRTUAL_DRIVERS = ["ready", "missing", "failed", "disabled", "restart"] as const;
 type VirtualDriver = typeof VIRTUAL_DRIVERS[number];
 const VIRTUAL_MODE = /^[1-9][0-9]{3}x[1-9][0-9]{2,3}@[1-9][0-9]{1,2}$/;
@@ -100,7 +99,7 @@ function isPortraitDisplay(health: Health, id: number | undefined) {
   return !!shape && shape.height > shape.width;
 }
 function readVirtualDisplay(raw: unknown): VirtualDisplay | undefined {
-  const v = raw as { screens?: unknown; reason?: unknown; error?: unknown; state?: unknown; mode?: unknown; savedMode?: unknown; modes?: unknown; driver?: unknown; restart?: unknown } | undefined;
+  const v = raw as { screens?: unknown; reason?: unknown; error?: unknown; state?: unknown; mode?: unknown; savedMode?: unknown; modes?: unknown; driver?: unknown } | undefined;
   if (!v || (v.state !== "on" && v.state !== "off" && v.state !== "unavailable") || !Array.isArray(v.modes) || v.modes.length > 16 ||
       !v.modes.every(m => typeof m === "string" && VIRTUAL_MODE.test(m))) return;
   const modes = v.modes as string[];
@@ -110,7 +109,7 @@ function readVirtualDisplay(raw: unknown): VirtualDisplay | undefined {
     screens: displayRows(v.screens) ? v.screens.map(({ id, virtualized, x, y, width, height, hz, rotation, stream }) =>
       ({ id, virtualized, x, y, width, height, hz, rotation, stream })) : undefined,
     reason: message(v.reason), error: message(v.error),
-    driver: VIRTUAL_DRIVERS.find(d => d === v.driver), restart: v.restart === true ? true : undefined };
+    driver: VIRTUAL_DRIVERS.find(d => d === v.driver) };
 }
 /** What the host app says about itself. Kept after it disconnects, until the dashboard restarts. */
 type System = { os?: string; version?: string; hardware?: { processor?: string; graphics?: string; ramMiB?: number; engine?: string } };
@@ -803,16 +802,12 @@ function attach(socket: WebSocket, token: string, deviceId: string, client: stri
         const virtual = /^virtual (off|on (\S+))$/.exec(line);
         const offer = host.health?.virtualDisplay;
         if (!viewer.primary || !viewer.caps.displays || !offer) return;
-        // A restart of the host's failed driver: only while the host offers it. The person at the host approves it.
-        const restart = line === "virtual restart";
-        if (restart) {
-          if (offer.restart !== true) return;
-        } else if (virtual) {
+        if (virtual) {
           if (offer.state === "unavailable" || (virtual[2] !== undefined && !offer.modes.includes(virtual[2]))) return;
         } else if (!line.startsWith("virtual edit ") || !canEdit(line.slice(13), offer)) return;
         if (viewer.lastVirtual && now - viewer.lastVirtual < 2000) return;
         viewer.lastVirtual = now;
-        activity(viewer.owner, viewer.user, "Session", restart ? "Virtual display driver restart requested" : !virtual ? "Display change requested" : virtual[2] ? `Virtual display turned on at ${virtual[2]}` : "Virtual display turned off", viewer.device, viewer.deviceId, viewer.ip);
+        activity(viewer.owner, viewer.user, "Session", !virtual ? "Display change requested" : virtual[2] ? `Virtual display turned on at ${virtual[2]}` : "Virtual display turned off", viewer.device, viewer.deviceId, viewer.ip);
         viewer.lastInput = now;
         return host.socket.send(JSON.stringify({ op: "input", id, line }));
       }

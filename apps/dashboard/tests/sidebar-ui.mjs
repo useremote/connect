@@ -10,9 +10,10 @@ const temp = mkdtempSync(join(tmpdir(), "remote-sidebar-ui-"));
 process.env.REMOTE_AUTH_FILE = join(temp, "auth.json");
 process.env.REMOTE_ORIGIN = "http://localhost:52794";
 const { createApp } = await import("../server/app.ts");
+const { update, memberSession } = await import("../server/store.ts");
 const server = createApp().listen(52794, "127.0.0.1");
 await once(server, "listening");
-const browser = await chromium.launch({ executablePath: process.env.REMOTE_CHROMIUM });
+const browser = await chromium.launch({ headless: true, executablePath: process.env.REMOTE_CHROMIUM });
 const origin = process.env.REMOTE_ORIGIN;
 const errors = [];
 
@@ -33,6 +34,13 @@ const sidebarWidth = page => page.locator("aside[data-sidebar=sidebar]").evaluat
 const screenshot = async (page, name) => {
   if (process.env.REMOTE_EVIDENCE) await page.screenshot({ path: join(process.env.REMOTE_EVIDENCE, name + ".png"), animations: "disabled" });
 };
+const footer = page => page.locator('[data-sidebar="footer"]');
+const captureFooter = async (page, role) => {
+  if (process.env.REMOTE_EVIDENCE) await footer(page).screenshot({
+    path: join(process.env.REMOTE_EVIDENCE, 'sidebar-footer-' + role + '.png'), animations: "disabled",
+  });
+};
+
 async function assertSquare(controls) {
   for (const control of await controls.all()) {
     const { width, height, label } = await control.evaluate(el => {
@@ -57,6 +65,35 @@ try {
   assert.equal(await iconActions.count(), 2);
   await assertSquare(iconActions);
   await screenshot(page, "sidebar-expanded");
+
+  const ownerAccount = await page.getByRole("button", { name: "Account menu" }).boundingBox();
+  const ownerUpdates = await page.getByRole("button", { name: "Check for updates" }).boundingBox();
+  await captureFooter(page, "owner");
+
+  update(d => {
+    (d.members ??= []).push({ id: "member", username: "member", name: "Regular User", createdAt: new Date().toISOString() });
+    d.devices.push({ id: "a".repeat(32), fingerprint: "local", type: "desktop", name: "Test desktop", settings: {} });
+    d.grants.push({ id: "g-member", userId: "member", deviceId: "a".repeat(32), access: "user", accepted: true, expiresAt: null, inviteUntil: 0 });
+  });
+  const member = await open(1280);
+  const token = memberSession("member", undefined, "", "", undefined, "passkey");
+  await member.page.route(origin + "/test-cookie", route => route.fulfill({ body: "", headers: {
+    "Set-Cookie": `__Host-remote_session=${token}; Path=/; Secure; HttpOnly; SameSite=Strict`,
+  } }));
+  await member.page.goto(origin + "/test-cookie");
+  await member.page.goto(origin + "/devices");
+  const memberAccount = footer(member.page).getByRole("button", { name: "Account menu" });
+  await memberAccount.getByText("Regular User").waitFor();
+  assert.equal(await footer(member.page).getByRole("button", { name: "Check for updates" }).count(), 0);
+  const memberSettings = footer(member.page).getByRole("button", { name: "Settings" });
+  await assertSquare(memberSettings);
+  const accountBox = await memberAccount.boundingBox();
+  const settingsBox = await memberSettings.boundingBox();
+  assert.equal(accountBox.width, ownerAccount.width + ownerUpdates.width + 4, "the account takes the missing update button's space");
+  assert.equal(accountBox.x + accountBox.width + 4, settingsBox.x, "the account sits 4px from Settings");
+  assert.equal(settingsBox.x + settingsBox.width, ownerUpdates.x + ownerUpdates.width, "Settings reaches the end of the row");
+  await captureFooter(member.page, "user");
+  await member.context.close();
 
   // Collapse: icons only, the choice is kept, the footer stacks.
   await toggle.click();

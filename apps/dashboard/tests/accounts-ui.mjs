@@ -10,7 +10,8 @@ const temp = mkdtempSync(join(tmpdir(), "remote-accounts-ui-"));
 process.env.REMOTE_AUTH_FILE = join(temp, "auth.json");
 process.env.REMOTE_ORIGIN = "http://localhost:52793";
 const { createApp } = await import("../server/app.ts");
-const { update, load, memberSession } = await import("../server/store.ts");
+const { update, load, memberSession, hashToken } = await import("../server/store.ts");
+const { hashPassword } = await import("../server/password.ts");
 const server = createApp().listen(52793, "127.0.0.1");
 await once(server, "listening");
 const browser = await chromium.launch({ executablePath: process.env.REMOTE_CHROMIUM });
@@ -186,6 +187,71 @@ try {
   assert.ok(!load().members.some(m => m.id === "account-sam"));
   assert.ok(!Object.values(load().sessions).some(s => s.member === "account-sam"));
   await member.close();
+
+  // Deleting your own account asks for what the account has, and only that. The password is "test-password-1".
+  const real = { hash: await hashPassword("test-password-1"), changedAt: new Date().toISOString() };
+  const sessionFor = async (username, name, how, extra, stale = true) => {
+    update(d => {
+      const id = "account-" + username;
+      (d.members ??= []).push({ id, username, name, createdAt: new Date().toISOString(), ...extra });
+      d.grants.push({ id: "g-" + username, userId: id, deviceId: "a".repeat(32), access: "user", accepted: true, expiresAt: null, inviteUntil: 0 });
+    });
+    const token = memberSession("account-" + username, undefined, "", "", undefined, how);
+    if (stale) update(d => { d.sessions[hashToken(token)].verifiedAt = Date.now() - 3600_000; });
+    const p = await browser.newPage({ reducedMotion: "reduce", viewport: { width: 1280, height: 900 } });
+    p.setDefaultTimeout(6000);
+    p.on("pageerror", e => errors.push(e.message));
+    await p.route("**/api/update", route => route.fulfill({ json: { current: "0.1.0", releases: [] } }));
+    await p.route(`${origin}/test-cookie`, route => route.fulfill({ body: "", headers: {
+      "Set-Cookie": `__Host-remote_session=${token}; Path=/; Secure; HttpOnly; SameSite=Strict`,
+    } }));
+    await p.goto(`${origin}/test-cookie`);
+    await p.goto(origin + "/account");
+    await p.getByRole("heading", { name: "Account settings", exact: true }).waitFor();
+    await button("Delete account", p).click();
+    const dialog = p.getByRole("dialog", { name: "Delete your account?" });
+    await dialog.getByLabel("Type the username to confirm").fill(username);
+    return { p, dialog };
+  };
+  const confirmDialog = p => p.getByRole("dialog", { name: "Confirm it's you" });
+
+  // Password only: the confirmation is the password, with no passkey button and no authenticator code.
+  {
+    const { p, dialog } = await sessionFor("lou", "Lou Ray", "password", { password: real });
+    await button("Delete account", dialog).click();
+    const ask = confirmDialog(p);
+    await ask.waitFor();
+    assert.equal(await ask.getByLabel("Password").count(), 1, "the password is asked for");
+    assert.equal(await ask.getByLabel("Six-digit code").count(), 0, "no authenticator app, no code");
+    assert.equal(await button("Continue with passkey", ask).count(), 0, "no passkey, no passkey button");
+    if (process.env.REMOTE_EVIDENCE) await p.screenshot({ path: join(process.env.REMOTE_EVIDENCE, "account-delete-password-only.png") });
+    await ask.getByLabel("Password").fill("test-password-1");
+    await button("Confirm", ask).click();
+    await p.waitForURL("**/sign-in**");
+    assert.ok(!load().members.some(m => m.id === "account-lou"));
+    await p.close();
+  }
+  // A passkey and a password but no authenticator app: only the passkey counts, so only the passkey is offered.
+  {
+    const { p, dialog } = await sessionFor("ray", "Ray Fox", "password", { password: real, passkeys: [{ id: "k1", name: "Key", kind: "manager", publicKey: "x", counter: 0, createdAt: new Date().toISOString() }] });
+    await button("Delete account", dialog).click();
+    const ask = confirmDialog(p);
+    await ask.waitFor();
+    assert.equal(await ask.getByLabel("Password").count(), 0, "a password alone is refused, so it isn't offered");
+    await button("Continue with passkey", ask).waitFor();
+    if (process.env.REMOTE_EVIDENCE) await p.screenshot({ path: join(process.env.REMOTE_EVIDENCE, "account-delete-passkey-only.png") });
+    await button("Cancel", ask).click();
+    assert.ok(load().members.some(m => m.id === "account-ray"), "cancelling keeps the account");
+    await p.close();
+  }
+  // No password, passkey or authenticator app: the typed username is all it takes after a recent sign-in.
+  {
+    const { p, dialog } = await sessionFor("nia", "Nia Orr", "password", {}, false);
+    await button("Delete account", dialog).click();
+    await p.waitForURL("**/sign-in**");
+    assert.ok(!load().members.some(m => m.id === "account-nia"));
+    await p.close();
+  }
   assert.deepEqual(errors, []);
   console.log("accounts UI: usernames, deletion, countdown and clock verified");
 } finally {

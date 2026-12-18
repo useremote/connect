@@ -361,16 +361,12 @@ pub enum Request {
     Change(Change),
     On(Mode),
     Off,
-    /// `virtual restart`: restart the driver's device after Windows stopped it. Elevated, so the person at this
-    /// computer approves it.
-    Restart,
 }
 
 impl Request {
     pub fn parse(line: &str) -> Option<Request> {
         match line.strip_prefix("virtual ")? {
             "off" => Some(Request::Off),
-            "restart" => Some(Request::Restart),
             command if command.starts_with("edit ") => Change::parse(&command[5..]).map(Request::Change),
             rest => Mode::parse(rest.strip_prefix("on ")?).map(Request::On),
         }
@@ -381,7 +377,6 @@ impl Request {
             Request::Change(_) => "display change requested by the dashboard",
             Request::On(_) => "virtual display turned on by the dashboard",
             Request::Off => "virtual display turned off by the dashboard",
-            Request::Restart => "virtual display driver restart requested by the dashboard",
         }
     }
 }
@@ -407,29 +402,15 @@ pub fn admit(displays: bool, held: bool, locked: bool, dashboard: bool, installe
     Ok(())
 }
 
-/// The gates a dashboard driver restart passes: the same as a display change, and only while Windows has the driver
-/// stopped by a failure.
-pub fn admit_restart(displays: bool, held: bool, locked: bool, dashboard: bool, driver: Driver, busy: bool, since_last: Option<Duration>) -> Result<(), &'static str> {
-    admit(displays, held, locked, dashboard, driver != Driver::Missing, busy, since_last)?;
-    if !matches!(driver, Driver::Failed(_)) {
-        return Err("The virtual display driver doesn't need a restart.");
-    }
-    Ok(())
-}
-
 const MIN_INTERVAL: Duration = Duration::from_secs(2);
-/// A dashboard driver restart raises a UAC prompt on this computer, so the dashboard may ask at most once a minute,
-/// whatever the person here answered.
-const RESTART_INTERVAL: Duration = Duration::from_secs(60);
 
 struct Remote {
     busy: bool,
     last: Option<Instant>,
-    last_restart: Option<Instant>,
 }
 
 fn remote_state() -> std::sync::MutexGuard<'static, Remote> {
-    static REMOTE: Mutex<Remote> = Mutex::new(Remote { busy: false, last: None, last_restart: None });
+    static REMOTE: Mutex<Remote> = Mutex::new(Remote { busy: false, last: None });
     REMOTE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -440,19 +421,6 @@ pub fn changing() -> bool {
 /// Admits a dashboard request and claims the one slot. Run [`Admitted::run`] off the async thread.
 pub fn admit_remote(request: Request, displays: bool, held: bool) -> Result<Admitted, &'static str> {
     let dashboard = choices(DIR.get().map(PathBuf::as_path)).dashboard;
-    if request == Request::Restart {
-        let mut r = remote_state();
-        let since = r.last.map(|t| t.elapsed());
-        admit_restart(displays, held, crate::settings::locked(), dashboard, system().driver(), r.busy, since)?;
-        if r.last_restart.is_some_and(|t| t.elapsed() < RESTART_INTERVAL) {
-            return Err("Wait a minute before asking to restart the driver again.");
-        }
-        // Claims the slot too, so no display change runs while the prompt waits on the person at this computer.
-        r.busy = true;
-        r.last = Some(Instant::now());
-        r.last_restart = r.last;
-        return Ok(Admitted(request));
-    }
     let real_only = matches!(&request, Request::Change(change) if change.real_only(&system().screens()));
     let mut r = remote_state();
     let since = r.last.map(|t| t.elapsed());
@@ -480,7 +448,6 @@ impl Admitted {
                 }
                 Request::On(mode) => switch(system(), true, Some(mode), saved),
                 Request::Off => switch(system(), false, None, saved),
-                Request::Restart => restart_driver(),
             }
         })();
         let mut r = remote_state();
@@ -504,8 +471,6 @@ pub fn report(monitors: &[crate::platform::Monitor]) -> Value {
     let driver = system().driver();
     offer["reason"] = json!(reason_for(locked, c.dashboard, driver, offer["state"] == "unavailable"));
     offer["driver"] = json!(driver.name());
-    // The dashboard offers Restart driver only when this computer would admit it.
-    offer["restart"] = json!(!locked && c.dashboard && matches!(driver, Driver::Failed(_)));
     offer["error"] = json!(*LAST_ERROR.lock().unwrap_or_else(|e| e.into_inner()));
     offer["screens"] = json!(system().screens().iter().map(|screen| {
         let mut row = json!(screen);
@@ -871,26 +836,10 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_driver_restart_passes_the_same_gates_and_only_when_failed() {
-        let ok = |driver, busy| admit_restart(true, false, false, true, driver, busy, None);
-        assert_eq!(ok(Driver::Failed(43), false), Ok(()));
-        assert_eq!(ok(Driver::Failed(43), true), Err("The virtual display is still changing."));
-        for driver in [Driver::Ready, Driver::Disabled, Driver::NeedsRestart] {
-            assert!(ok(driver, false).is_err(), "{driver:?}");
-        }
-        assert!(ok(Driver::Missing, false).unwrap_err().contains("isn't installed"));
-        assert!(admit_restart(false, false, false, true, Driver::Failed(43), false, None).is_err(), "the displays permission");
-        assert!(admit_restart(true, true, false, true, Driver::Failed(43), false, None).is_err(), "held");
-        assert!(admit_restart(true, false, true, true, Driver::Failed(43), false, None).is_err(), "the lock");
-        assert!(admit_restart(true, false, false, false, Driver::Failed(43), false, None).is_err(), "this computer's opt-in");
-        assert!(admit_restart(true, false, false, true, Driver::Failed(43), false, Some(Duration::from_millis(500))).is_err(), "not too often");
-        assert_eq!(Request::parse("virtual restart"), Some(Request::Restart));
-        for bad in ["virtual restart ", "virtual restart now", "virtual reload", "virtual RELOAD_DRIVER"] {
+    fn remote_driver_restart_is_refused() {
+        for bad in ["virtual restart", "virtual restart ", "virtual restart now", "virtual reload", "virtual RELOAD_DRIVER"] {
             assert_eq!(Request::parse(bad), None, "{bad}");
         }
-        // In tests the computer has no driver, so nothing elevated ever runs.
-        assert!(admit_remote(Request::Restart, true, false).is_err());
-        assert!(restart_driver().is_err());
     }
 
     #[test]

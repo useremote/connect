@@ -126,8 +126,8 @@ function AccountMenu({ collapsed }: { collapsed: boolean }) {
       aria-label="Account menu"
     >
       <Avatar initials={me?.initials ?? "?"} />
-      {/* 147px is the button's open inner width less the avatar and the gap after it. */}
-      <span className={cx("ml-2.5 flex w-[calc(var(--sidebar-width)-147px)] shrink-0 items-center gap-2.5", FADE)}>
+      {/* Keep the label at its expanded width while the button clips it during collapse. */}
+      <span className={cx("ml-2.5 flex w-[calc(var(--sidebar-width)-var(--footer-actions-width)-67px)] shrink-0 items-center gap-2.5", FADE)}>
         <span className="flex-1 truncate">{me?.name ?? "Account"}</span>
         <CaretUpIcon size={14} className="shrink-0 text-kumo-subtle" />
       </span>
@@ -228,18 +228,13 @@ function AppSidebar() {
           </Sidebar.Group>
         )}
       </Sidebar.Content>
-      {/* Open: account, settings and updates in a row. Icons only: the same three, stacked. */}
-      {/*
-        Open: account, settings and updates in a row. Icons only: the same three, stacked. Each sits in a box that
-        slides from its place in the row to its place in the stack, so they travel there instead of jumping. 80px is the
-        two 36px buttons and the 4px gaps they leave beside the account button; 76px is one button and a gap.
-      */}
-      <Sidebar.Footer className="h-auto items-start border-t border-kumo-line">
+      {/* Reserve 40px per action (36px plus a 4px gap) in the expanded row. */}
+      <Sidebar.Footer className={cx("h-auto items-start border-t border-kumo-line", admin ? "[--footer-actions-width:80px]" : "[--footer-actions-width:40px]")}>
         <div className={cx("relative h-9 w-[calc(var(--sidebar-width)-17px)] shrink-0 transition-[height]", admin ? "group-data-[icons]/sidebar:h-29" : "group-data-[icons]/sidebar:h-19", EASE)}>
-          <div className={cx("absolute top-0 left-0 h-9 w-[calc(100%-80px)] transition-[width]", "group-data-[icons]/sidebar:w-9", EASE)}>
+          <div className={cx("absolute top-0 left-0 h-9 w-[calc(100%-var(--footer-actions-width))] transition-[width]", "group-data-[icons]/sidebar:w-9", EASE)}>
             <AccountMenu collapsed={collapsed} />
           </div>
-          <div className={cx("absolute top-0 left-[calc(100%-76px)] size-9 transition-[left,top]", "group-data-[icons]/sidebar:top-10 group-data-[icons]/sidebar:left-0", EASE)}>
+          <div className={cx("absolute top-0 left-[calc(100%-var(--footer-actions-width)+4px)] size-9 transition-[left,top]", "group-data-[icons]/sidebar:top-10 group-data-[icons]/sidebar:left-0", EASE)}>
             <Tooltip
               content="Settings"
               side={collapsed ? "right" : undefined}
@@ -256,9 +251,9 @@ function AppSidebar() {
               }
             />
           </div>
-          <div className={cx("absolute top-0 left-[calc(100%-36px)] size-9 transition-[left,top]", "group-data-[icons]/sidebar:top-20 group-data-[icons]/sidebar:left-0", EASE)}>
+          {admin && <div className={cx("absolute top-0 left-[calc(100%-36px)] size-9 transition-[left,top]", "group-data-[icons]/sidebar:top-20 group-data-[icons]/sidebar:left-0", EASE)}>
             <UpdateButton tooltipSide={collapsed ? "right" : undefined} />
-          </div>
+          </div>}
         </div>
       </Sidebar.Footer>
     </Sidebar>

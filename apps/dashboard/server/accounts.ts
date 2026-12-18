@@ -12,8 +12,10 @@
 //
 // Deleting an account
 //   The Owner can delete any other account, an Admin a User, and anyone their own, except the Owner, who has to transfer
-//   ownership first. It needs a recent passkey or authenticator-app confirmation (requireStrongStepUp) and the account's
-//   username typed in. It ends the account's sessions at once, removes its grants and temporary permissions, and its sign-in
+//   ownership first. The account's username is typed in, and the person deleting confirms again with the strongest
+//   method their own account has (requireDeletionStepUp): a passkey or security key, else a password with an authenticator
+//   code, else a password. With none of these they can delete their own account on the typed username alone, and someone
+//   else's only within a recent sign-in. What the deleted account has set up never matters. It ends the account's sessions at once, removes its grants and temporary permissions, and its sign-in
 //   methods (passkeys, password, authenticator app) go with the account. History keeps what happened, with a record of the
 //   deletion.
 //   DELETE /api/account            { confirm }           delete your own
@@ -25,7 +27,7 @@ import { cookies, HttpError, jsonBody, send, text, type Routes } from "./http.ts
 import { prunePermissions } from "./permissions.ts";
 import { isUsername, normalizeUsername, USERNAME_HELP } from "./usernames.ts";
 import {
-  administrator, identity, memberAccount, memberLabel, ownerUserId, pendingApproval, requireStepUp, requireStrongStepUp, roleOf,
+  administrator, identity, memberAccount, memberLabel, ownerUserId, pendingApproval, requireDeletionStepUp, requireStepUp, roleOf,
   update, usernameOf, type AuthData, type OldUsername, type Role,
 } from "./store.ts";
 
@@ -134,7 +136,7 @@ function removeAccount(req: IncomingMessage, targetId: string | undefined, typed
       if (roleOf(d, id) === "Owner") throw new HttpError(409, "Transfer ownership to someone else before deleting your account.");
     } else if (!administrator(d, token) || !mayManage(d, person.id, id)) throw new HttpError(403, "You can't delete this account.");
     confirmed(d, id, typed);
-    requireStrongStepUp(d, token);
+    requireDeletionStepUp(d, token, person.id, own);
     return { journal: d.owner!.id, actor: person, own, ...deleteAccount(d, id) };
   });
   activity(done.journal, done.actor.name, "User", done.own ? "Account deleted by its owner" : "Account deleted", done.label, "", clientAddress(req), done.id);

@@ -1,7 +1,7 @@
 // Permanent account ids, username changes and account deletion. Servers here run on temporary folders; nothing real is read.
 //   - the move from schema 3 (accounts keyed by username) to schema 4 (keyed by a permanent id), on a copy, with a backup
 //   - changing a username: unique case-insensitively, old names kept and reserved for 30 days, who may change whose
-//   - deleting an account: who may, the typed confirmation, a passkey or authenticator step-up, and what goes with it
+//   - deleting an account: who may, the typed confirmation, the step-up the person deleting can pass, and what goes with it
 //   - file transfer, the terminal and elevated keys need Control, on the server
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
@@ -17,7 +17,7 @@ const file = join(dir, "auth.json");
 const origin = "http://localhost:5173";
 Object.assign(process.env, { REMOTE_ORIGIN: origin, REMOTE_AUTH_FILE: file, REMOTE_TEST_HEARTBEAT_MS: "100" });
 const { createApp } = await import("./app.ts");
-const { load, update, createSession, memberSession, roleOf, ownerUserId, accountByUsername } = await import("./store.ts");
+const { load, update, createSession, memberSession, hashToken, roleOf, ownerUserId, accountByUsername } = await import("./store.ts");
 const { hashPassword } = await import("./password.ts");
 const { prepareAuthFile, AUTH_SCHEMA, activityFile } = await import("./data-dir.ts");
 const { RESERVED_DAYS, RESERVED_MS, usernameProblem, renameAccount } = await import("./accounts.ts");
@@ -61,6 +61,7 @@ function seed(username: string, o: { role?: "Admin"; access?: "view" | "user" | 
   });
   return { id, cookie: cookie(memberSession(id, undefined, "", "", undefined, o.passkey === false ? "password" : "passkey")) };
 }
+const stubPasskey = (id: string) => ({ id, name: id, kind: "manager", publicKey: "x", counter: 0, createdAt: new Date().toISOString() }) as never;
 const events = async (like: RegExp) => ((await (await api("/api/dashboard")).json()) as { events: { text: string; tag: string }[] }).events.filter(e => like.test(e.text));
 
 test("schema 4 gives every account a permanent id and rekeys what refers to it, on a copy with a backup", () => {
@@ -242,7 +243,8 @@ test("deleting an account: who may, the typed confirmation, a passkey or authent
   assert.equal((await del(another.id, "", owner)).status, 400);
   assert.ok(load().members!.some(m => m.id === another.id));
 
-  // A passkey or an authenticator code is the step-up; a password alone, or an old confirmation, is not enough.
+  // An Owner with a passkey needs a passkey or an authenticator code; a password alone, or an old confirmation, is not enough.
+  update(d => { d.passkeys = [stubPasskey("owner-key")]; });
   confirmAll("password");
   const weak = await del(another.id, "another-user", owner);
   assert.equal(weak.status, 403);
@@ -252,6 +254,7 @@ test("deleting an account: who may, the typed confirmation, a passkey or authent
   assert.ok(load().members!.some(m => m.id === another.id), "nothing was deleted");
   confirmAll("2fa");
   assert.equal((await del(spare2.id, "SPARE-USER-TWO", owner)).status, 204, "an authenticator code is enough, in any case");
+  update(d => { d.passkeys = []; });
 
   // The Owner deletes another account: its sessions end at once, its grants go, History records it.
   assert.equal((await api("/api/dashboard", "GET", undefined, another.cookie)).status, 200);
@@ -275,8 +278,9 @@ test("deleting an account: who may, the typed confirmation, a passkey or authent
   assert.equal((await delOwn("nope", gone.cookie)).status, 400);
   assert.equal((await delOwn("owner", owner)).status, 409, "the Owner transfers ownership first");
   assert.ok(load().owner);
+  update(d => { d.members!.find(m => m.id === gone.id)!.passkeys = [stubPasskey("leaving-key")]; });
   const password = cookie(memberSession(gone.id, undefined, "", "", undefined, "password"));
-  assert.equal((await delOwn("leaving", password)).status, 403, "a password alone is not enough");
+  assert.equal((await delOwn("leaving", password)).status, 403, "with a passkey on the account, a password alone is not enough");
   const own = await delOwn("leaving", gone.cookie);
   assert.equal(own.status, 204);
   assert.ok(!load().members!.some(m => m.id === gone.id));
@@ -287,6 +291,170 @@ test("deleting an account: who may, the typed confirmation, a passkey or authent
   d = load();
   assert.equal(d.owner!.username, "owner");
   assert.equal(ownerUserId(d), "owner-acct");
+});
+
+/**
+ * Deleting an account asks the person deleting for the strongest confirmation their own account can give: a passkey, else
+ * a password with an authenticator code, else a password, else (their own account only) nothing beyond the typed username.
+ * The account being deleted never matters.
+ */
+type Kind = "passkey" | "2fa" | "password" | "nothing";
+const kinds: Kind[] = ["passkey", "2fa", "password", "nothing"];
+/** Sets the sign-in methods of an account, the Owner's or a member's. */
+function withMethods(id: string, kind: Kind) {
+  update(d => {
+    const auth = ownerUserId(d) === id ? d : d.members!.find(m => m.id === id)!;
+    auth.passkeys = kind === "passkey" ? [stubPasskey(id + "-key")] : [];
+    auth.password = kind === "nothing" ? null : { hash, changedAt: new Date().toISOString() };
+    auth.totp = kind === "2fa" ? { secret: "JBSWY3DPEHPK3PXP", enabledAt: new Date().toISOString(), lastStep: 0 } : null;
+  });
+}
+/** How recently and how the session last confirmed. */
+function confirmedAs(sessionCookie: string, how?: "passkey" | "2fa" | "password", ageMs = 0) {
+  update(d => {
+    const s = d.sessions[hashToken(sessionCookie.split("=")[1]!)]!;
+    s.verifiedAt = Date.now() - ageMs;
+    if (how) s.verifiedWith = how; else delete s.verifiedWith;
+  });
+}
+const OLD = 3600_000;
+/** What each kind of account accepts as its confirmation, from the strongest it has. */
+const accepts: Record<Kind, { yes: ("passkey" | "2fa" | "password")[]; no: ("passkey" | "2fa" | "password" | undefined)[] }> = {
+  passkey: { yes: ["passkey", "2fa"], no: ["password", undefined] },
+  "2fa": { yes: ["passkey", "2fa"], no: ["password", undefined] },
+  password: { yes: ["passkey", "2fa", "password"], no: [undefined] },
+  nothing: { yes: [], no: [] },
+};
+
+test("a password alone can't remove the passkey or authenticator app, then delete the account", async () => {
+  for (const kind of ["passkey", "2fa"] as const) {
+    const me = seed(`strip-${kind}`);
+    withMethods(me.id, kind);
+    confirmedAs(me.cookie, "password");
+    const strip = kind === "passkey"
+      ? await api(`/api/passkeys/${encodeURIComponent(me.id + "-key")}`, "DELETE", undefined, me.cookie)
+      : await api("/api/totp", "DELETE", undefined, me.cookie);
+    assert.equal(strip.status, 403, `removing the ${kind} needs a strong confirmation`);
+    assert.equal((await api("/api/account", "DELETE", { confirm: me.id.slice(3) }, me.cookie)).status, 403, "and deletion still asks for one");
+    assert.ok(load().members!.some(m => m.id === me.id), "nothing was deleted");
+    confirmedAs(me.cookie, kind);
+    const again = kind === "passkey"
+      ? await api(`/api/passkeys/${encodeURIComponent(me.id + "-key")}`, "DELETE", undefined, me.cookie)
+      : await api("/api/totp", "DELETE", undefined, me.cookie);
+    assert.ok(again.status < 300, `a ${kind} confirmation may remove it (got ${again.status})`);
+  }
+});
+
+test("deleting your own account asks for what you have set up, and nothing more", async () => {
+  for (const role of [undefined, "Admin"] as const) {
+    for (const kind of kinds) {
+      const label = `${role ?? "User"} with ${kind}`;
+      for (const how of accepts[kind].no) {
+        const me = seed(`s-${kind}-${(role ?? "user").toLowerCase()}-${how ?? "none"}`, role ? { role } : {});
+        withMethods(me.id, kind);
+        confirmedAs(me.cookie, how);
+        const refused = await api("/api/account", "DELETE", { confirm: me.id.slice(3) }, me.cookie);
+        assert.equal(refused.status, 403, `${label} confirmed with ${how ?? "nothing recorded"}`);
+        const body = (await refused.json()) as { reverify?: boolean; proof?: string };
+        assert.equal(body.reverify, true);
+        assert.equal(body.proof, kind === "password" ? "password" : "strong", "the dashboard learns which confirmation to offer");
+        assert.ok(load().members!.some(m => m.id === me.id), "nothing was deleted");
+      }
+      for (const how of accepts[kind].yes) {
+        const me = seed(`y-${kind}-${(role ?? "user").toLowerCase()}-${how}`, role ? { role } : {});
+        withMethods(me.id, kind);
+        confirmedAs(me.cookie, how);
+        const stale = seed(`x-${kind}-${(role ?? "user").toLowerCase()}-${how}`, role ? { role } : {});
+        withMethods(stale.id, kind);
+        confirmedAs(stale.cookie, how, OLD);
+        assert.equal((await api("/api/account", "DELETE", { confirm: stale.id.slice(3) }, stale.cookie)).status, 403, `${label}: an old ${how} confirmation is no confirmation`);
+        assert.equal((await api("/api/account", "DELETE", { confirm: me.id.slice(3) }, me.cookie)).status, 204, `${label} confirmed with ${how}`);
+        assert.ok(!load().members!.some(m => m.id === me.id));
+        assert.equal((await api("/api/dashboard", "GET", undefined, me.cookie)).status, 401, "the session ends");
+      }
+      if (kind === "nothing") {
+        // No password, passkey or authenticator app: the typed username and a recent sign-in are the confirmation.
+        const me = seed(`n-${(role ?? "user").toLowerCase()}`, role ? { role } : {});
+        withMethods(me.id, "nothing");
+        confirmedAs(me.cookie, undefined, OLD);
+        assert.equal((await api("/api/account", "DELETE", { confirm: me.id.slice(3) }, me.cookie)).status, 403, `${label}: an old sign-in is not enough`);
+        confirmedAs(me.cookie, undefined);
+        assert.equal((await api("/api/account", "DELETE", { confirm: "wrong" }, me.cookie)).status, 400, "the username still has to be typed");
+        assert.equal((await api("/api/account", "DELETE", { confirm: me.id.slice(3) }, me.cookie)).status, 204, label);
+        assert.ok(!load().members!.some(m => m.id === me.id));
+        assert.equal((await api("/api/dashboard", "GET", undefined, me.cookie)).status, 401);
+      }
+    }
+  }
+  assert.ok((await events(/Account deleted by its owner/)).length > 0, "History records each");
+});
+
+test("an Owner or Admin deleting someone else passes the strongest confirmation they have, whatever the other account has", async () => {
+  const owned = ownerUserId(load());
+  const original = { passkeys: load().passkeys, password: load().password, totp: load().totp };
+  try {
+    for (const actor of ["Owner", "Admin"] as const) {
+      for (const kind of kinds) {
+        // The person being deleted may have everything, or nothing: it never changes what the actor is asked for.
+        for (const targetKind of ["passkey", "nothing"] as const) {
+          const label = `${actor} with ${kind} deleting an account with ${targetKind}`;
+          let actorCookie = owner, actorId = owned;
+          if (actor === "Admin") {
+            const admin = seed(`adm-${kind}-${targetKind}`, { role: "Admin" });
+            actorCookie = admin.cookie; actorId = admin.id;
+          }
+          const setActor = () => actor === "Owner" ? update(d => { Object.assign(d, { passkeys: [], password: null, totp: null }); }) : undefined;
+          setActor();
+          withMethods(actorId, kind);
+          const target = seed(`t-${actor.toLowerCase()}-${kind}-${targetKind}`);
+          withMethods(target.id, targetKind);
+          const typed = target.id.slice(3);
+          const del = (extra: object = {}) => api("/api/users/" + target.id, "DELETE", { confirm: typed, ...extra }, actorCookie);
+
+          for (const how of accepts[kind].no) {
+            confirmedAs(actorCookie, how);
+            // Whatever the browser claims about itself changes nothing.
+            const refused = await del({ noFactors: true, proof: "none", strong: false });
+            assert.equal(refused.status, 403, `${label}, confirmed with ${how ?? "nothing recorded"}`);
+            assert.ok(load().members!.some(m => m.id === target.id));
+          }
+          if (kind !== "nothing") {
+            confirmedAs(actorCookie, accepts[kind].yes[0], OLD);
+            assert.equal((await del()).status, 403, `${label}: an old confirmation`);
+          } else {
+            confirmedAs(actorCookie, undefined, OLD);
+            const refused = await del({ noFactors: false });
+            assert.equal(refused.status, 403, `${label}: no method to confirm with, and an old sign-in`);
+            assert.equal(((await refused.json()) as { reverify?: boolean }).reverify, undefined, "there is nothing to confirm with, so no prompt");
+            confirmedAs(actorCookie, undefined, 0);
+          }
+          const how = accepts[kind].yes.at(-1);
+          if (how) confirmedAs(actorCookie, how);
+          assert.equal((await del()).status, 204, `${label}, confirmed with ${how ?? "a recent sign-in"}`);
+          assert.ok(!load().members!.some(m => m.id === target.id));
+          assert.equal((await api("/api/dashboard", "GET", undefined, target.cookie)).status, 401, "their session ends");
+          assert.ok(!load().grants.some(g => g.userId === target.id));
+        }
+      }
+    }
+    assert.ok((await events(/^Account deleted$/)).length > 0, "History records each");
+    assert.ok(records("journal-key").events.some(e => e.tag === "User" && /^Account deleted$/.test(e.text) && /^t-/.test(String(e.target))), "the record names the account");
+  } finally {
+    update(d => Object.assign(d, original));
+    confirmAll();
+  }
+});
+
+test("role rules for deleting accounts are unchanged by what anyone has set up", async () => {
+  const user = seed("rule-user"), peer = seed("rule-peer"), admin = seed("rule-admin", { role: "Admin" }), admin2 = seed("rule-admin-two", { role: "Admin" });
+  for (const id of [user.id, peer.id, admin.id, admin2.id]) withMethods(id, "nothing");
+  for (const c of [user, peer, admin, admin2]) confirmedAs(c.cookie, undefined);
+  const del = (id: string, as: string) => api("/api/users/" + id, "DELETE", { confirm: id.slice(3) }, as);
+  assert.equal((await del(peer.id, user.cookie)).status, 404, "a User can't delete anyone else");
+  assert.equal((await del(admin2.id, admin.cookie)).status, 403, "an Admin can't delete an Admin");
+  assert.equal((await del("owner-acct", admin.cookie)).status, 403, "or the Owner");
+  assert.equal((await api("/api/account", "DELETE", { confirm: "owner" }, owner)).status, 409, "the Owner can't delete their own account");
+  assert.equal((await del(peer.id, admin.cookie)).status, 204, "an Admin can delete a User");
 });
 
 test("file transfer, the terminal and elevated keys need Control, refused and ignored on the server", async () => {

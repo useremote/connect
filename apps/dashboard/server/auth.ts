@@ -45,7 +45,7 @@ import { accountFor } from "./members.ts";
 import { isUsername, normalizeUsername, USERNAME_HELP } from "./usernames.ts";
 import {
   accessEnd, accountByUsername, changeCredentials, createSession, requireRevision, endOtherSessions, endSession, load, identity, memberAccount, memberSession, newAccountId,
-  ownerUserId, pendingApproval, recentlyVerified, roleOf, sessionIsValid, update, usernameOf,
+  ownerUserId, pendingApproval, recentlyVerified, requireStrongStepUp, roleOf, sessionIsValid, update, usernameOf,
   type AuthData, type MemberAccount, type Owner, type Person, type Role, type StoredPasskey, type Verified,
 } from "./store.ts";
 
@@ -417,6 +417,15 @@ function requireRecent(req: IncomingMessage, data = load()) {
   return data;
 }
 
+/**
+ * Removing a passkey or the authenticator app weakens how the account confirms itself, and account deletion asks only
+ * for what the account has left. So an account with a passkey, or a password and authenticator app, removes either only
+ * after confirming with one of them: a password alone can't strip the second factor and then delete the account.
+ */
+function requireStrongToWeaken(req: IncomingMessage, auth: AuthData | MemberAccount, d: AuthData) {
+  if (auth.passkeys?.length || (auth.password && auth.totp)) requireStrongStepUp(d, cookies(req)[config.sessionCookie]);
+}
+
 function changeFactors(req: IncomingMessage, revision: string, change: (auth: AuthData | MemberAccount, d: AuthData) => void) {
   return changeCredentials(revision, d => {
     requireRecent(req, d);
@@ -523,6 +532,7 @@ export const protectedRoutes: Routes = {
   "DELETE /api/passkeys/:id": async (req, res, { id }) => {
     changeFactors(req, load().revision, (auth, d) => {
       if (!auth.passkeys?.some((p) => p.id === id)) throw new HttpError(404, "That passkey doesn't exist any more.");
+      requireStrongToWeaken(req, auth, d);
       auth.passkeys = auth.passkeys.filter((p) => p.id !== id);
       if (auth === d) keepsAWayIn(d);
       else if (!auth.passkeys.length && !auth.password)
@@ -571,6 +581,7 @@ export const protectedRoutes: Routes = {
 
   "DELETE /api/totp": async (req, res) => {
     const next = changeFactors(req, load().revision, (auth, d) => {
+      requireStrongToWeaken(req, auth, d);
       if (auth === d) d.totp = null;
       else delete (auth as MemberAccount).totp;
     });

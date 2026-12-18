@@ -17,9 +17,16 @@ interface ServerCredential {
 }
 type ServerSettings = AuthSettings & { passkeys: ServerCredential[] };
 
-export class ReverificationRequired extends Error {}
+/** `proof` is what the server will accept for deleting an account: "strong" (a passkey, or a password and authenticator code) or "password". */
+export class ReverificationRequired extends Error {
+  proof?: string;
+  constructor(message: string, proof?: string) {
+    super(message);
+    this.proof = proof;
+  }
+}
 
-type StepUpHandler = (reason: string) => Promise<boolean>;
+type StepUpHandler = (reason: string, proof?: string) => Promise<boolean>;
 let stepUpHandler: StepUpHandler | null = null;
 
 /** The mounted "Confirm it's you" dialog registers here. Returns the function that unregisters it. */
@@ -31,7 +38,7 @@ export function setStepUpHandler(handler: StepUpHandler) {
 }
 
 const LASTING = "This gives someone lasting access, so confirm your identity first.";
-const DELETING = "Deleting an account can't be undone. Confirm with a passkey, or a password and authenticator code.";
+const DELETING = "Deleting an account can't be undone, so confirm your identity first.";
 
 /** Runs an action that may need a recent sign-in. If the server asks for one, the owner confirms and it runs once more. */
 export async function withStepUp<T>(action: () => Promise<T>, reason = LASTING): Promise<T> {
@@ -39,7 +46,7 @@ export async function withStepUp<T>(action: () => Promise<T>, reason = LASTING):
     return await action();
   } catch (e) {
     if (!(e instanceof ReverificationRequired) || !stepUpHandler) throw e;
-    if (!(await stepUpHandler(reason))) throw new Error("You didn't confirm it's you, so nothing changed.");
+    if (!(await stepUpHandler(reason, e.proof))) throw new Error("You didn't confirm it's you, so nothing changed.");
     // Asked again straight after confirming: the server wants more (a passkey or authenticator code), so say what.
     return action().catch(again => { throw again instanceof ReverificationRequired ? new Error(again.message) : again; });
   }
@@ -54,7 +61,7 @@ export async function call<T>(method: string, path: string, body?: unknown): Pro
   });
   if (res.status === 204) return undefined as T;
   const data = await res.json().catch(() => null);
-  if (res.status === 403 && data?.reverify === true) throw new ReverificationRequired(typeof data.error === "string" ? data.error : "Confirm it's you.");
+  if (res.status === 403 && data?.reverify === true) throw new ReverificationRequired(typeof data.error === "string" ? data.error : "Confirm it's you.", typeof data.proof === "string" ? data.proof : undefined);
   if (!res.ok && Number.isInteger(data?.pinTries)) throw Object.assign(new Error(data.error), { pinTries: data.pinTries });
   if (!res.ok) throw new Error(data?.error ?? `The server answered ${res.status}.`);
   return data as T;

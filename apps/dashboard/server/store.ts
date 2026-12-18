@@ -148,7 +148,8 @@ export interface AuthData {
   /**
    * By token hash. `member` is a member's account id; an Owner's session has none. `verifiedWith` is how the person last
    * proved who they are at `verifiedAt`: a passkey or security key, a password with an authenticator code ("2fa"), or a
-   * password alone. Deleting an account needs one of the first two (requireStrongStepUp).
+   * password alone. Handing over ownership needs one of the first two (requireStrongStepUp). Deleting an account asks for
+   * what the person has set up (requireDeletionStepUp).
    */
   sessions: Record<string, { createdAt: number; verifiedAt?: number; verifiedWith?: Verified; expiresAt: number; client?: string; member?: string }>;
   /**
@@ -521,6 +522,45 @@ export function requireStrongStepUp(data: AuthData, token: string | undefined) {
   const how = data.sessions[hashToken(token!)]?.verifiedWith;
   if (how !== "passkey" && how !== "2fa")
     throw new HttpError(403, "Confirm with a passkey or your authenticator app to continue. Add one in Account settings if you have none.", { reverify: true, strong: true });
+}
+
+/** How strongly someone can prove who they are again, from the sign-in methods their own account has now. */
+export type Proof = "strong" | "password" | "none";
+
+/**
+ * What an account can do to confirm itself: a passkey or security key, or a password with an authenticator code, is
+ * "strong". A password alone is "password". A password is needed for the authenticator app to count: re-verifying with a
+ * code goes through the password. No usable method at all is "none".
+ */
+export function strongestProof(data: AuthData, accountId: string): Proof {
+  const auth = ownerUserId(data) === accountId ? data : memberAccount(data, accountId);
+  if (auth?.passkeys?.length || (auth?.password && auth.totp)) return "strong";
+  return auth?.password ? "password" : "none";
+}
+
+/**
+ * The step-up for deleting an account, set by the person doing it (`actorId`), never by the account being deleted:
+ * - a passkey or authenticator confirmation if they have either (requireStrongStepUp),
+ * - else a recent password confirmation,
+ * - else, with no usable method, a recent sign-in (plus the typed username).
+ * The server reads their account here; nothing the browser sends decides it.
+ */
+export function requireDeletionStepUp(data: AuthData, token: string | undefined, actorId: string, own: boolean) {
+  const proof = strongestProof(data, actorId);
+  // The dashboard reads `proof` to offer only the confirmation that will be accepted.
+  const asked = (e: unknown) => e instanceof HttpError
+    ? new HttpError(e.status, e.details?.strong ? "Confirm with a passkey, or a password and authenticator code, to continue." : e.message, { ...e.details, proof })
+    : e;
+  if (proof === "strong") {
+    try { requireStrongStepUp(data, token); } catch (e) { throw asked(e); }
+  } else if (proof === "password") {
+    try { requireStepUp(data, token); } catch (e) { throw asked(e); }
+    if (!data.sessions[hashToken(token!)]?.verifiedWith) throw asked(new HttpError(403, "Confirm it's you to continue.", { reverify: true }));
+  } else if (!token || !recentlyVerified(data, token)) {
+    throw new HttpError(403, own
+      ? "Your sign-in is too old to delete this account. Sign out and sign in again."
+      : "Your sign-in is too old to delete another account, and this account has no password or passkey to confirm with. Sign out and sign in again.");
+  }
 }
 
 export function endSession(token: string | undefined, ip = "") {
