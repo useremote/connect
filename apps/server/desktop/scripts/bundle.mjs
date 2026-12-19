@@ -14,7 +14,7 @@
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join, relative, sep } from "node:path";
+import { delimiter, dirname, join, relative, sep } from "node:path";
 import { stripTypeScriptTypes } from "node:module";
 import { fileURLToPath } from "node:url";
 
@@ -278,6 +278,9 @@ async function main() {
   if (!installer) return;
   const ui = spawnSync("npm run build -w apps/server/ui", { cwd: root, stdio: "inherit", shell: true });
   if (ui.status !== 0) throw new Error("The window UI didn't build.");
+  // Like build-host.mjs: rustup's cargo even when this shell's PATH lacks it.
+  const cargoBin = join(process.env.USERPROFILE ?? "", ".cargo", "bin");
+  if (!process.env.PATH?.split(delimiter).includes(cargoBin)) process.env.PATH = cargoBin + delimiter + process.env.PATH;
   const tauri = join(root, "node_modules", "@tauri-apps", "cli", "tauri.js");
   const build = spawnSync(process.execPath, [tauri, "build", "--bundles", "nsis", "--config", "tauri.installer.conf.json", "--ci", "--", "--locked"], { cwd: desktop, stdio: "inherit" });
   if (build.status !== 0) throw new Error("The installer didn't build.");
