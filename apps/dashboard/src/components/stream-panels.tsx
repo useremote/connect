@@ -246,17 +246,18 @@ export function StreamControls({ deviceId, stats, onAdvanced }: { deviceId: stri
     <>
     <Popover open={open} onOpenChange={setOpen}>
       <Tooltip content="Stream settings" side="bottom" render={<Popover.Trigger render={<Button variant="ghost" shape="square" aria-label="Stream settings" icon={<SlidersHorizontalIcon />} />} />} />
-      <Popover.Content side="bottom" align="end" className="w-[22rem] max-w-[calc(100vw-2rem)] p-0 motion-reduce:transition-none">
+      {/* The panel never runs past the window, also before the popover has measured the room it has. */}
+      <Popover.Content side="bottom" align="end" className="flex max-h-[min(var(--available-height,100dvh),calc(100dvh-3.5rem))] w-[22rem] max-w-[calc(100vw-2rem)] flex-col p-0 motion-reduce:transition-none">
         {/* The menus must stay above the scrolling controls and inside the popover's focus boundary. */}
         <div ref={selectPortal} className="relative z-10" />
-        <div className="max-h-[var(--available-height)] overflow-y-auto">
+        <div className="min-h-0 overflow-y-auto">
           <div className="grid gap-3 px-4 py-3">
             <div className="flex items-center justify-between gap-2">
               <Popover.Title className="text-base font-semibold">Stream</Popover.Title>
               <Button variant="ghost" size="sm" disabled={!anyManual} onClick={() => setMany(automatic())}>Reset to automatic</Button>
             </div>
             <Field label="Optimize for">
-              <div role="group" aria-label="Optimize for" className={segmentTrack}>
+              <div role="group" aria-label="Preset" className={segmentTrack}>
                 {PRESET_OPTIONS.map(([value, label]) => (
                   <Button key={String(value)} variant="ghost" size="sm" className={segmentButton} aria-pressed={preset === value}
                     onClick={() => set("stream_preset", String(value))}>{label}</Button>

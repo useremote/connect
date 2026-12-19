@@ -163,7 +163,8 @@ export class Adapter {
       this.upAt = undefined;
     }
     for (const pressure of ["network", "decoder"] as const) {
-      if (this.history.filter(k => k === pressure).length < this.policy.downAfter || now - this.changedAt < t.cooldownMs) continue;
+      // Never more bad seconds than the window remembers.
+      if (this.history.filter(k => k === pressure).length < Math.min(this.policy.downAfter, t.window) || now - this.changedAt < t.cooldownMs) continue;
       const knob = this.policy.order[pressure].find(k => this.room(k));
       if (!knob) continue;
       if (this.upAt !== undefined && now - this.upAt < t.probeMs) this.hold = Math.min(t.maxHoldMs, this.hold * 2);

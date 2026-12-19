@@ -394,9 +394,9 @@ viewerChecks: try {
     const simple = page.getByTestId("stats-simple");
     await simple.waitFor();
     const row = label => page.getByText(label, { exact: true }).locator("xpath=following-sibling::dd").textContent();
-    for (const label of ["Connection", "Delay", "Picture", "Smoothness"]) await simple.getByText(label, { exact: true }).waitFor();
+    for (const label of ["Connection", "Round trip", "Picture", "Smoothness"]) await simple.getByText(label, { exact: true }).waitFor();
     assert.match(await row("Connection"), /^\d+(\.\d+)? Mbps$/);
-    assert.match(await row("Delay"), /^\d+ ms$/);
+    assert.match(await row("Round trip"), /^\d+ ms$/);
     assert.match(await row("Picture"), /^640 × 360 · H\.264$/);
     assert.match(await row("Smoothness"), /^\d+ FPS$/);
     if (process.env.VIEWER_CAPTURE) await page.screenshot({path: resolve(process.env.VIEWER_CAPTURE, "viewer-stats-simple.png")});
@@ -552,9 +552,29 @@ viewerChecks: try {
     await page.getByRole("option", { name: "Custom" }).click();
     await page.getByRole("spinbutton", { name: "Frame rate, custom" }).fill("85");
     assert.equal(await page.evaluate(() => settings().stream_fps), 85);
-    await page.getByRole("combobox", { name: "Frame rate" }).click();
-    await page.getByRole("option", { name: "Match display" }).click();
+    // A manual frame rate says so and resets to Automatic on its own.
+    await page.getByRole("group", { name: "Frame rate" }).getByText("Manual", { exact: true }).waitFor();
+    await page.getByRole("button", { name: "Set Frame rate to Automatic" }).click();
     assert.equal(await page.evaluate(() => settings().stream_fps), 0);
+    await page.getByRole("group", { name: "Frame rate" }).getByText(/^Automatic/).waitFor();
+    await page.getByRole("combobox", { name: "Frame rate" }).click();
+    await page.getByRole("option", { name: "60 fps" }).click();
+    await page.getByRole("combobox", { name: "Frame rate" }).click();
+    await page.getByRole("option", { name: "Automatic" }).click();
+    assert.equal(await page.evaluate(() => settings().stream_fps), 0);
+    // Automatic says what the running stream uses.
+    await page.getByRole("group", { name: "Resolution" }).getByText("Automatic, streaming 640 × 360", { exact: true }).waitFor();
+    // Optimize for steers Automatic and leaves manual values alone. Reset to automatic leaves the preset.
+    const presets = page.getByRole("group", { name: "Preset", exact: true });
+    assert.equal(await presets.getByRole("button", { name: "Balanced" }).getAttribute("aria-pressed"), "true");
+    await page.evaluate(() => setState({ sessionSettings: { test: { ...settings(), stream_latency: "lowest" } } }));
+    await presets.getByRole("button", { name: "Quality" }).click();
+    assert.deepEqual(await page.evaluate(() => [settings().stream_preset, settings().stream_latency]), ["quality", "lowest"]);
+    await page.getByText("Keeps the picture sharp. Lowers frame rate first.").waitFor();
+    await page.getByRole("button", { name: "Reset to automatic" }).click();
+    assert.deepEqual(await page.evaluate(() => [settings().stream_preset, settings().stream_latency]), ["quality", "auto"]);
+    assert.equal(await page.getByRole("button", { name: "Reset to automatic" }).isDisabled(), true);
+    await presets.getByRole("button", { name: "Balanced" }).click();
     // Access: the current level is marked, a change asks first and Cancel changes nothing.
     assert.equal(await page.getByRole("button", { name: "Control", exact: true }).getAttribute("aria-pressed"), "true");
     await page.getByRole("button", { name: "View only" }).click();
@@ -564,9 +584,9 @@ viewerChecks: try {
     await page.evaluate(() => setState({ sessionSettings: { test: { ...settings(), stream_adaptive: false, stream_bitrate_auto: false, stream_bitrate: 19000 } } }));
     await page.getByRole("button", { name: "Stream settings" }).click();
     // Both controls use three equal segments across the full field width.
-    const groups = ["Scaling mode", "Access level"].map(name => page.getByRole("group", { name }));
-    const [scalingBox, accessBox] = await Promise.all(groups.map(group => group.boundingBox()));
-    assert.ok(Math.abs(scalingBox.width - accessBox.width) <= 1);
+    const groups = ["Scaling mode", "Access level", "Preset"].map(name => page.getByRole("group", { name, exact: true }));
+    const [scalingBox, accessBox, presetBox] = await Promise.all(groups.map(group => group.boundingBox()));
+    assert.ok(Math.abs(scalingBox.width - accessBox.width) <= 1 && Math.abs(presetBox.width - accessBox.width) <= 1);
     for (const group of groups) {
       const widths = await group.getByRole("button").evaluateAll(buttons => buttons.map(button => button.getBoundingClientRect().width));
       assert.equal(widths.length, 3);
@@ -574,6 +594,9 @@ viewerChecks: try {
       assert.equal(await group.getByRole("button", { pressed: true }).count(), 1);
     }
     assert.deepEqual(await groups[1].getByRole("button").allTextContents(), ["Administrative", "Control", "View only"]);
+    assert.deepEqual(await groups[2].getByRole("button").allTextContents(), ["Performance", "Balanced", "Quality"]);
+    // Bitrate set by hand above shows as Manual.
+    await page.getByRole("group", { name: "Bitrate" }).getByText("Manual", { exact: true }).waitFor();
     if (process.env.VIEWER_CAPTURE) {
       await page.screenshot({path: resolve(process.env.VIEWER_CAPTURE, "stream-panel.png")});
       const viewport = page.viewportSize();
@@ -591,6 +614,8 @@ viewerChecks: try {
       assert.equal(await page.getByRole("option", { name: /^Portrait$/ }).getAttribute("aria-disabled"), "true");
       assert.equal(await page.getByRole("option", { name: /^Landscape$/ }).getAttribute("aria-disabled"), null);
       await page.keyboard.press("Escape");
+      // The pointer is still on the select it opened: leave it first, so the hover is a new one.
+      await page.mouse.move(0, 0);
       await orientation.hover();
       await page.getByText("Only virtual displays can be turned.").waitFor();
       assert.equal(await page.getByTestId("orientation-reason").count(), 0, "no note under the select");
