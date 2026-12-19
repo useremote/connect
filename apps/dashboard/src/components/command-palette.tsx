@@ -32,7 +32,7 @@ interface Group {
 
 export function AppCommandPalette() {
   const open = useStore((s) => s.paletteOpen);
-  const devices = useStore((s) => s.devices).filter(d => !d.support);
+  const devices = useStore((s) => s.devices);
   const isOwner = useStore((s) => isAdmin(s.me));
   const preferredAccess = useStore((s) => defaultConnectionAccess(s.personal));
   const [search, setSearch] = useState("");

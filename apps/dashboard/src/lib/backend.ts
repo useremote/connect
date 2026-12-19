@@ -2,24 +2,6 @@
 import type { Access, ConnectPhase, Device, DeviceSettings, DeviceType, Me, PersonalSettings, ReleaseCheck, ServerSettings, SignInMethods } from "./types";
 import type { DevicePolicy, OutgoingInvitation, UserPermissionEdit } from "./types";
 
-/** A computer waiting to be paired, as the dashboard server saw it connect. Only the owner sees this. */
-export interface PairingPreview {
-  name: string;
-  type: DeviceType;
-  /** The address its pairing request came from. */
-  ip: string;
-  /** Whether that is exactly this browser's own address. */
-  sameAddress: boolean;
-  /** Whether it shares this browser's network without being the same address: the same IPv6 /64. */
-  sameNetwork: boolean;
-  expiresAt: string;
-}
-
-/** A computer that asked to be paired in this browser (Pair on device), with the code it shows, to compare. */
-export interface PairingRequestPreview extends PairingPreview {
-  code: string;
-}
-
 /** A password sign-in may need the authenticator code next; single sign-on leaves the page. */
 export type SignInResult = Me | "needs-code";
 
@@ -43,26 +25,26 @@ export interface InviteRequest {
   delivery: "copy";
 }
 
-export type PairingSetup = { id: string; code: string; expiresIn: number; pin?: string; fingerprint?: string; link?: string };
+/** "Remove automatically after" for a computer paired with a code: never, or after 1 hour, 1 day or 7 days. */
+export type RemoveAfter = "never" | "1h" | "1d" | "7d";
+export const REMOVE_AFTER: Record<RemoveAfter, string> = { never: "Never", "1h": "1 hour", "1d": "1 day", "7d": "7 days" };
+
+/** A pairing code from Add device (RMT1-...), its remote-host://pair link, and how long it works. Secret: shown in the
+ * dialog only, never stored or logged. */
+export type PairingSetup = { id: string; code: string; link: string; expiresIn: number; removeAfter: RemoveAfter; pinned: boolean };
 
 export interface Backend {
   // devices
-  /** The computer waiting with this code and the address it connected from, without pairing it or using the code up. */
-  previewDevice(pairingCode: string): Promise<PairingPreview>;
-  /** Pairs the computer showing this code. Its name and icon come from Remote Host. */
-  addDevice(pairingCode: string): Promise<void>;
-  /** A code for Remote Host, with this dashboard's address in front (host[:port]/XXXXX-XXXXX). A new one replaces the last. May ask the owner to confirm it's them. */
-  /** With `link` (a remote-host:// pairing link carrying the server's certificate pin) when the server
-   * presents its own certificate. */
-  createPairingCode(): Promise<PairingSetup>;
-  /** Withdraws the code from createPairingCode, if it is still unused. */
-  cancelPairingCode(): Promise<void>;
-  /** The computer behind a Pair on device request. Nothing is used up. */
-  previewPairingRequest(request: string): Promise<PairingRequestPreview>;
-  /** Pairs the computer behind a Pair on device request. May ask the owner to confirm it's them. */
-  confirmPairingRequest(request: string): Promise<void>;
-  /** Ends a Pair on device request without pairing. */
-  denyPairingRequest(request: string): Promise<void>;
+  /** A new pairing code for Add device, replacing this account's last one. May ask to confirm it's you first. */
+  createPairingCode(removeAfter: RemoveAfter): Promise<PairingSetup>;
+  /** Changes "Remove automatically after" while the code waits. */
+  setPairingRemoveAfter(id: string, removeAfter: RemoveAfter): Promise<void>;
+  /** Withdraws the code if it is still unused. Never fails. */
+  cancelPairingCode(id: string): Promise<void>;
+  /** Changes when a computer paired for a limited time is removed, or keeps it ("never"). May ask to confirm it's you. */
+  setDeviceExpiry(id: string, removeAfter: RemoveAfter): Promise<void>;
+  /** The Owner's server policy: whether Admins may add devices. */
+  savePolicies(policies: { adminsAddDevices: boolean }): Promise<void>;
   editDevice(id: string, name: string, type: DeviceType, organization: Device["organization"]): Promise<void>;
   saveDeviceSettings(id: string, settings: DeviceSettings, name: string): Promise<void>;
   saveDevicePolicy(id: string, policy: DevicePolicy): Promise<void>;

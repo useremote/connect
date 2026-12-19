@@ -12,7 +12,6 @@ import { deviceIcon } from "../lib/icons";
 import { Card, CopyButton, DashboardRefreshButton, LocalTimestamp, PinToggle, SearchInput, StatusBadge, statusLabel } from "../components/common";
 import { DeviceMenu } from "../components/dialogs";
 import { AppShell } from "../components/shell";
-import { HelpSomeone, SupportRows } from "../components/support";
 import { ConnectButton } from "../components/connect-button";
 
 const statusFilter: Record<string, string> = { all: "All statuses", ...statusLabel };
@@ -26,9 +25,8 @@ function setQuery(key: string, value: string) {
 
 export function DevicesPage() {
   const owner = useStore(s => isAdmin(s.me));
-  const all = useStore((s) => s.devices);
-  const devices = all.filter(d => !d.support);
-  const mayHelp = useStore(s => s.mayHelp);
+  const devices = useStore((s) => s.devices);
+  const mayAdd = useStore(s => s.mayAddDevices);
   const { query } = useLocation();
   const status = query.get("status") ?? "all";
   const group = query.get("group") ?? "";
@@ -49,15 +47,13 @@ export function DevicesPage() {
         <Text as="h1" variant="heading" size="lg" DANGEROUS_className="text-2xl leading-8">Computers</Text>
         <div className="flex flex-wrap items-center gap-2">
           <DashboardRefreshButton />
-          {mayHelp && <HelpSomeone />}
-          {owner && devices.length > 0 && (
+          {mayAdd && devices.length > 0 && (
             <Button id="add-computer" variant="primary" icon={<PlusIcon />} onClick={() => openDialog("add-device")}>
               Add device
             </Button>
           )}
         </div>
       </div>
-      <SupportRows devices={all.filter(d => d.support)} />
       {devices.length > 0 && <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-3 text-base text-kumo-subtle">
           <span>
@@ -88,9 +84,9 @@ export function DevicesPage() {
             size="sm"
             icon={<DesktopIcon size={32} className="text-kumo-inactive" />}
             title={devices.length === 0 ? "No computers yet" : "No computers match"}
-            description={devices.length === 0 && !owner ? "Ask an administrator to share a computer with you." : undefined}
+            description={devices.length === 0 && !mayAdd ? owner ? "Only the Owner can add computers." : "Ask an administrator to share a computer with you." : undefined}
             contents={
-              owner && devices.length === 0 ? (
+              mayAdd && devices.length === 0 ? (
                 <div className="grid justify-items-center gap-4 text-center text-base">
                   <p className="text-kumo-subtle">
                     Install Remote Host on the computer you want to reach.<br />Then add it here to connect from this dashboard.
@@ -148,6 +144,7 @@ function DeviceRow({ device: d, showAddress, showActivity }: { device: Device; s
               <span className="hidden shrink-0 sm:inline-flex"><PinToggle pinned={d.pinned} name={d.name} onToggle={() => actions.togglePin(d.id)} /></span>
             </div>
             {d.organization?.group && <span className="truncate text-base text-kumo-subtle">{d.organization.group}</span>}
+            {d.expiresAt && <span className="truncate text-base text-kumo-subtle" data-testid="device-expires">Removed <LocalTimestamp timestamp={d.expiresAt} /></span>}
             {d.os && <span className="hidden text-base text-kumo-subtle sm:inline">{d.os}</span>}
             <span className="pt-1 sm:hidden">
               <StatusBadge status={d.status} />

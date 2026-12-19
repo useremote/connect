@@ -13,7 +13,6 @@ import { BRAND } from "../lib/brand";
 import { PageCenter } from "../components/common";
 
 export function connectUnavailable(device: Device, replacing = false) {
-  if (device.support && !device.support.canConnect) return "Only the helper can connect.";
   if (device.status === "offline") return "This computer is offline. Open Remote Host on it and check its connection.";
   if (device.health?.enabled === false) return "Open Remote Host on this computer and start sharing.";
   if (device.status === "connected" && !replacing) return "This device already has an active session.";
@@ -116,7 +115,7 @@ export function ConnectPage({ id, requestedAccess }: { id: string; requestedAcce
     ? {
       icon: <HandIcon size={24} />,
       title: "Waiting for approval",
-      body: device.support ? "The person receiving help needs to approve this connection in Remote Host." : "The dashboard owner needs to approve this connection.",
+      body: device.askFirst ? "Someone at this computer needs to allow this connection in Remote Host." : "The dashboard owner needs to approve this connection.",
       timer: `${fmt(seconds)} so far`,
     }
     : {
@@ -140,7 +139,7 @@ export function ConnectPage({ id, requestedAccess }: { id: string; requestedAcce
           {owner && <AppLink className="text-kumo-brand hover:underline" href="/settings/diagnostics">Troubleshoot</AppLink>}
         </div>
         <div className="flex gap-2">
-          <Button onClick={() => navigate(device.support ? "/devices" : `/devices/${device.id}`)}>Back</Button>
+          <Button onClick={() => navigate(`/devices/${device.id}`)}>Back</Button>
           <Button variant="primary" disabled={!!unavailable} title={unavailable} onClick={() => setAttempt((a) => a + 1)}>
             Try again
           </Button>
@@ -168,7 +167,7 @@ export function ConnectPage({ id, requestedAccess }: { id: string; requestedAcce
       <div className="h-1.5 w-60 overflow-hidden rounded-full bg-kumo-fill" aria-hidden>
         <div className="h-full w-1/3 rounded-full bg-kumo-brand motion-safe:animate-[indeterminate_1.2s_ease-in-out_infinite]" />
       </div>
-      <Button onClick={() => navigate(device.support ? "/devices" : `/devices/${device.id}`)}>Cancel</Button>
+      <Button onClick={() => navigate(`/devices/${device.id}`)}>Cancel</Button>
     </Centered>
   );
 }

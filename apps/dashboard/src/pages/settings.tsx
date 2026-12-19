@@ -11,6 +11,9 @@ import { UpdateChannelSection } from "../components/update";
 import { TransferOwnership } from "../components/transfer-ownership";
 import { AppShell } from "../components/shell";
 import { Button } from "@cloudflare/kumo/components/button";
+import { Switch } from "@cloudflare/kumo/components/switch";
+import { backend } from "../lib/backend";
+import { run } from "../lib/store";
 import { StethoscopeIcon } from "@phosphor-icons/react";
 import { navigate } from "../lib/router";
 
@@ -27,10 +30,11 @@ const personal = [...personalFields, ...sessionFields];
 const defaults: PersonalSettings = { ...defaultSessionSettings, theme: "dark", clock: "12h", check_updates: false, fullscreen_on_start: false, connect_access: "view" };
 const serverFields = globalFields.filter(field => field.key !== "check_updates" && field.key !== "fullscreen_on_start");
 const ownershipLabels = ["Ownership", "Transfer ownership"];
+const addingLabels = ["Adding devices", "Admins can add devices"];
 const diagnosticsLabels = ["Diagnostics", "Server diagnostics", "Run tests", "Troubleshoot"];
 const words = (fields: typeof personal) => fields.flatMap(f => [f.section, f.label, f.help ?? "", f.tip ?? ""]);
 const personalWords = words(personal);
-const serverWords = [...words(serverFields), ...ownershipLabels, ...diagnosticsLabels, "Updates", "Update channel", "Installed version"];
+const serverWords = [...words(serverFields), ...ownershipLabels, ...addingLabels, ...diagnosticsLabels, "Updates", "Update channel", "Installed version"];
 
 // ---------- general ----------
 
@@ -94,6 +98,9 @@ function General() {
                 <Button icon={<StethoscopeIcon />} onClick={() => navigate("/settings/diagnostics")}>Run tests</Button>
               </SettingRow>
             </SettingsSection>
+            <SettingsSection title="Adding devices" labels={addingLabels}>
+              <AdminsAddDevices />
+            </SettingsSection>
             <SettingsSection title="Ownership" labels={ownershipLabels}>
               <SettingRow label="Transfer ownership">
                 <TransferOwnership />
@@ -105,5 +112,21 @@ function General() {
       <SaveBar dirty={preferencesChanged || serverChanged} saving={saving} problem={problem} onSave={() => void save()}
         onDiscard={() => { setPreferences(savedPreferences); setDraft(saved); }} />
     </div>
+  );
+}
+
+/** The Owner's choice, applied at once: whether Admins may create pairing codes. Turning it off withdraws theirs. */
+function AdminsAddDevices() {
+  const on = useStore(s => s.policies?.adminsAddDevices ?? true);
+  const [saving, setSaving] = useState(false);
+  return (
+    <SettingRow label="Admins can add devices" help="Admins can create pairing codes in Add device. Off, only you can.">
+      <Switch aria-label="Admins can add devices" checked={on} disabled={saving} onCheckedChange={async checked => {
+        setSaving(true);
+        await run(() => backend.savePolicies({ adminsAddDevices: checked }), "Couldn't change who can add devices",
+          checked ? "Admins can add devices" : "Only you can add devices");
+        setSaving(false);
+      }} />
+    </SettingRow>
   );
 }

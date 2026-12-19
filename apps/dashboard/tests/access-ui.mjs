@@ -47,87 +47,44 @@ try {
     await page.setViewportSize({ width, height: 800 });
     await button("Add device").click();
     const add = page.getByRole("dialog");
-    // One code for Remote Host, carrying this dashboard's address.
-    await add.getByTestId("setup-code").getByText(/^localhost:4711\/[0-9A-HJKMNP-TV-Z]{5}-[0-9A-HJKMNP-TV-Z]{5}$/).waitFor();
-    assert.equal(await add.locator("input:not([readonly])").count(), 1, "the pairing code is the only field");
-    await add.getByText("My computer is showing a code", { exact: true }).click();
-    await add.getByLabel("Pairing code", { exact: false }).fill("abcde fghjk");
-    assert.equal(await add.getByLabel("Pairing code", { exact: false }).inputValue(), "ABCDE FGHJK");
-    // The code is all pairing needs: no address, setup string or key to copy to the computer.
-    for (const gone of ["Dashboard address", "Host key", "Dashboard setup", "Copy setup", "Download setup", "remote-setup:"])
-      assert.equal(await add.getByText(gone, { exact: true }).count() + await add.getByRole("button", { name: gone }).count(), 0, gone);
+    // One self-contained code for Remote Host. Nothing to type here: the code goes to the computer, not the other way.
+    await add.getByTestId("setup-code").getByText(/^RMT1-[A-Za-z0-9_-]+$/).waitFor();
+    assert.equal(await add.getByRole("textbox").count(), 0, "no field to type a code into");
+    await add.getByRole("link", { name: "Pair on this device" }).waitFor();
+    await add.getByRole("button", { name: "Copy pairing code" }).waitFor();
+    await add.getByText("Remove automatically after").first().waitFor();
+    for (const gone of ["My computer is showing a code", "Certificate fingerprint", "Check the computer's code", "Open in Remote Host"])
+      assert.equal(await add.getByText(gone, { exact: false }).count(), 0, gone);
     await shot("add-device-" + width);
-    await add.getByRole("button", { name: "Check the computer's code" }).click();
-    await add.getByRole("alert").getByText("Invalid or expired pairing code.").waitFor();
     await page.keyboard.press("Escape");
   }
-  // A real code first shows where the waiting computer connected from, with a warning. A sign-in more than a few
-  // minutes old is confirmed in "Confirm it's you", then pairing goes ahead.
-  const enrolling = new WebSocket(origin.replace("http:", "ws:") + "/api/enroll");
-  await once(enrolling, "open");
-  const codeReply = once(enrolling, "message");
-  enrolling.send(JSON.stringify({ op: "enroll", name: "Support laptop", type: "laptop" }));
-  const { code } = JSON.parse((await codeReply)[0].toString());
+  // A sign-in more than a few minutes old is confirmed in "Confirm it's you" before a code is made. The code then pairs
+  // a computer the way Remote Host does, and the dialog follows it to the end.
+  const { redeem } = await import("../server/pair-for-tests.ts");
+  update(d => { for (const s of Object.values(d.sessions)) delete s.verifiedAt; });
   await page.setViewportSize({ width: 1280, height: 800 });
   await button("Add device").click();
-  const pairing = page.getByRole("dialog");
-  await pairing.getByText("My computer is showing a code", { exact: true }).click();
-  await pairing.getByLabel("Pairing code", { exact: false }).fill(code);
-  await pairing.getByRole("button", { name: "Check the computer's code" }).click();
-  await pairing.getByTestId("pairing-ip").getByText("127.0.0.1").waitFor();
-  await pairing.getByText("Only pair a code from your own computer").waitFor();
-  await pairing.getByText("Support laptop").waitFor();
-  await shot("add-device-preview");
-  update(d => { for (const s of Object.values(d.sessions)) delete s.verifiedAt; });
-  const enrolled = once(enrolling, "message");
-  await pairing.getByRole("button", { name: "Pair device" }).click();
   const confirm = page.getByRole("dialog", { name: "Confirm it's you" });
   await confirm.getByLabel("Password", { exact: false }).fill(password);
   await shot("add-device-confirm");
   await confirm.getByRole("button", { name: "Confirm" }).click();
-  assert.equal(JSON.parse((await enrolled)[0].toString()).op, "enrolled");
-  await page.getByText("Device paired").first().waitFor();
-  assert.ok(load().devices.some(d => d.name === "Support laptop"));
-  enrolling.terminate();
-  // Pair on device: the computer opens /devices/pair?request=<id>. The page shows the same code as the computer, where
-  // it connected from, and Confirm or Deny. Confirm sends the credential over the computer's own connection.
-  const requestPage = async name => {
-    const socket = new WebSocket(origin.replace("http:", "ws:") + "/api/enroll");
-    await once(socket, "open");
-    const reply = once(socket, "message");
-    socket.send(JSON.stringify({ op: "enroll", name, type: "desktop" }));
-    const { code, request } = JSON.parse((await reply)[0].toString());
-    await page.goto(origin + "/devices/pair?request=" + encodeURIComponent(request));
-    await page.getByTestId("pairing-request-code").getByText(code).waitFor();
-    await page.getByTestId("pairing-ip").getByText("127.0.0.1").waitFor();
-    await page.getByText(name, { exact: true }).waitFor();
-    return { socket, request };
-  };
-  for (const width of [1280, 390]) {
-    await page.setViewportSize({ width, height: 800 });
-    const { socket } = await requestPage("Denied laptop");
-    await shot("pair-request-" + width);
-    const closed = once(socket, "close");
-    await button("Deny").click();
-    assert.equal((await closed)[0], 4403);
-    await page.getByText("Pairing denied").first().waitFor();
-    assert.ok(!load().devices.some(d => d.name === "Denied laptop"));
-  }
-  await page.setViewportSize({ width: 1280, height: 800 });
-  const confirming = await requestPage("Studio desktop");
-  update(d => { for (const s of Object.values(d.sessions)) delete s.verifiedAt; });
-  const requestEnrolled = once(confirming.socket, "message");
-  await button("Confirm").click();
-  const stepUp = page.getByRole("dialog", { name: "Confirm it's you" });
-  await stepUp.getByLabel("Password", { exact: false }).fill(password);
-  await stepUp.getByRole("button", { name: "Confirm" }).click();
-  assert.equal(JSON.parse((await requestEnrolled)[0].toString()).op, "enrolled");
-  await page.getByText("Device paired").first().waitFor();
-  assert.ok(load().devices.some(d => d.name === "Studio desktop"));
-  // Used up: opening the same link again says so.
-  await page.goto(origin + "/devices/pair?request=" + encodeURIComponent(confirming.request));
-  await page.getByText("This pairing request isn't available").waitFor();
-  confirming.socket.terminate();
+  const pairing = page.getByRole("dialog", { name: "Add device" });
+  const code = await pairing.getByTestId("setup-code").innerText();
+  assert.match(code, /^RMT1-/);
+  // Remove automatically after 1 day: applies to the code that waits.
+  await pairing.getByRole("combobox", { name: "Remove automatically after" }).click();
+  await page.getByRole("option", { name: "1 day" }).click();
+  await pairing.getByText("Remote Host asks its user before each connection.", { exact: false }).waitFor();
+  const enrolled = await redeem(origin.replace("http:", "ws:"), code, { name: "Studio laptop", type: "laptop" });
+  assert.ok(enrolled.expiresAt && enrolled.expiresAt > Date.now() + 23 * 3_600_000);
+  await pairing.getByText("Computer added").waitFor();
+  await pairing.getByText("Studio laptop").waitFor();
+  await shot("add-device-added");
+  const added = load().devices.find(d => d.name === "Studio laptop");
+  assert.equal(added?.ownerId, load().owner.userId ?? load().owner.id, "owned by the account that made the code");
+  await assert.rejects(redeem(origin.replace("http:", "ws:"), code), { code: 4003 }, "used once");
+  await page.keyboard.press("Escape");
+  await page.getByTestId("device-expires").first().waitFor();
   await page.setViewportSize({ width: 1280, height: 720 });
   await page.goto(origin + "/devices/" + "a".repeat(32) + "/settings");
   await button("Edit device").click();
@@ -184,9 +141,9 @@ try {
   await devicesButton.click();
   const deviceItems = page.getByRole("menuitemcheckbox");
   await deviceItems.first().waitFor();
-  assert.deepEqual((await deviceItems.allInnerTexts()).sort(), ["Studio desktop", "Support laptop", "Test desktop"]);
+  assert.deepEqual((await deviceItems.allInnerTexts()).sort(), ["Studio laptop", "Test desktop"]);
   await page.getByRole("menuitemcheckbox", { name: "Test desktop" }).click();
-  await page.getByRole("menuitemcheckbox", { name: "Studio desktop" }).click();
+  await page.getByRole("menuitemcheckbox", { name: "Studio laptop" }).click();
   await shot("invite-devices-open");
   await page.keyboard.press("Escape");
   assert.match(await devicesButton.innerText(), /2 computers/);
@@ -220,7 +177,7 @@ try {
   const pin = await dialog.locator("code").innerText();
   assert.match(pin, /^[0-9A-F]{6}$/);
   assert.equal(new URL(link).search, "");
-  assert.deepEqual([...invitationBody.deviceIds].sort(), load().devices.filter(d => ["Test desktop", "Studio desktop"].includes(d.name)).map(d => d.id).sort());
+  assert.deepEqual([...invitationBody.deviceIds].sort(), load().devices.filter(d => ["Test desktop", "Studio laptop"].includes(d.name)).map(d => d.id).sort());
   assert.equal(invitationBody.role, "User");
   assert.equal(await button("Send email").count(), 0, "no email delivery");
   await page.keyboard.press("Escape");

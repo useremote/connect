@@ -1,5 +1,4 @@
 import { Switch } from "@cloudflare/kumo/components/switch";
-import { Banner } from "@cloudflare/kumo/components/banner";
 import { useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
 import { Button } from "@cloudflare/kumo/components/button";
 import { Dialog } from "@cloudflare/kumo/components/dialog";
@@ -21,7 +20,6 @@ import { ConfirmDialog, cx, req } from "./common";
 import { DevicePowerDialog, DevicePowerItems } from "./device-power";
 import { DeviceWakeDialog } from "./device-wake";
 import { StepUpDialog } from "./confirm-identity";
-import { backend, type PairingPreview } from "../lib/backend";
 import { PairingSetupProgress } from "./pairing-setup";
 import { InviteDialog } from "./invite-dialog";
 
@@ -209,96 +207,11 @@ function EditDeviceDialog() {
 
 function AddDeviceDialog() {
   const d = useDialog("add-device");
-  const [code, setCode] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  // Pairing has two steps: the code shows which computer is waiting and where it connected from, then the owner pairs it.
-  const [preview, setPreview] = useState<PairingPreview | null>(null);
-  const fallback = useRef<HTMLDetailsElement>(null);
-  const round = useRef(0);
-  useLayoutEffect(() => {
-    round.current++;
-    if (!d.open) return;
-    setCode("");
-    setBusy(false);
-    setError("");
-    setPreview(null);
-    if (fallback.current) fallback.current.open = false;
-  }, [d.open]);
   return (
     <Dialog.Root open={d.open} onOpenChange={d.onOpenChange}>
       <Dialog size="lg" className="grid max-h-[calc(100dvh-2rem)] gap-5 overflow-y-auto p-5 sm:p-8">
-        <DialogHeader title="Add device" description="Install Remote Host on the computer you want to reach before pairing it." />
+        <DialogHeader title="Add device" description="Pair a computer that has Remote Host installed. The pairing code works once, for 10 minutes." />
         <PairingSetupProgress open={d.open} onClose={closeDialog} />
-        <details ref={fallback} className="border-t border-kumo-line pt-4">
-          <summary className="cursor-pointer text-base font-medium">My computer is showing a code</summary>
-          <p className="mt-2 text-base text-kumo-subtle">If Remote Host already found this dashboard, enter the code it shows.</p>
-          <form
-            id="add-device"
-            className="mt-3 grid gap-4"
-            onSubmit={async (e) => {
-              e.preventDefault();
-              if (busy) return;
-              setBusy(true);
-              setError("");
-              const mine = round.current;
-              if (!preview) {
-                try {
-                  const result = await backend.previewDevice(code.trim());
-                  if (round.current === mine) setPreview(result);
-                } catch (failure) {
-                  if (round.current === mine) setError(failure instanceof Error ? failure.message : "Couldn't check that code.");
-                }
-                if (round.current === mine) setBusy(false);
-                return;
-              }
-              const ok = await actions.addDevice(code.trim());
-              if (round.current !== mine) return;
-              setBusy(false);
-              if (ok) closeDialog();
-            }}
-          >
-            <Input
-              label={req("Pairing code")}
-              placeholder="XXXXX-XXXXX"
-              value={code}
-              onChange={(e) => {
-                setCode(e.currentTarget.value.toUpperCase());
-                setPreview(null);
-                setError("");
-              }}
-              autoComplete="off"
-              autoCapitalize="characters"
-              spellCheck={false}
-              maxLength={13}
-              disabled={busy}
-              required
-            />
-            {error && <p role="alert" className="text-sm text-kumo-danger">{error}</p>}
-            {preview && (
-              <div className="grid gap-3" aria-live="polite">
-                <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 text-base">
-                  <dt className="text-kumo-subtle">Computer</dt>
-                  <dd className="truncate font-medium">{preview.name}</dd>
-                  <dt className="text-kumo-subtle">Connected from</dt>
-                  <dd className="font-mono break-all" data-testid="pairing-ip">
-                    {preview.ip}{preview.sameAddress ? <span className="font-sans text-kumo-subtle"> (same address as this browser)</span>
-                      : preview.sameNetwork && <span className="font-sans text-kumo-subtle"> (same network as this browser)</span>}
-                  </dd>
-                </dl>
-                <Banner
-                  variant="alert"
-                  size="sm"
-                  title="Only pair a code from your own computer"
-                  description="Pairing lets this computer connect to your dashboard and receive your keystrokes when you control it. Never enter a code someone sent you or read out to you. If you don't recognize the address, close this dialog."
-                />
-              </div>
-            )}
-            <Button className="justify-self-start" variant="primary" type="submit" loading={busy}>
-              {preview ? "Pair device" : "Check the computer's code"}
-            </Button>
-          </form>
-        </details>
         <Actions><Button onClick={closeDialog}>Close</Button></Actions>
       </Dialog>
     </Dialog.Root>

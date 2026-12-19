@@ -17,7 +17,7 @@ export function ShareComputer({ device }: { device: Device }) {
   const person = people.find(user => user.accountId === id);
   async function share() {
     if (!person?.accountId || saving) return;
-    const existing = person.grants?.map(grant => grant.deviceId).filter(id => devices.some(device => device.id === id && !device.support)) ?? [];
+    const existing = person.grants?.map(grant => grant.deviceId).filter(id => devices.some(device => device.id === id)) ?? [];
     setSaving(true);
     if (await actions.saveUserPermissions(person.accountId, { devices: [...new Set([...existing, device.id])] })) setOpen(false);
     setSaving(false);

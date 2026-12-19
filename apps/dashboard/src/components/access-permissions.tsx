@@ -38,8 +38,7 @@ function current(user: User) {
 /** The permissions dialog for one person. The Users page opens it from the row's menu, so it has no button of its own. */
 export function UserPermissions({ user, open, onOpenChange }: { user: User; open: boolean; onOpenChange: (open: boolean) => void }) {
   const owner = useStore(s => isOwner(s.me));
-  const devices = useStore(s => s.devices).filter(d => !d.support);
-  const [helpOthers, setHelpOthers] = useState(false);
+  const devices = useStore(s => s.devices);
   const [saving, setSaving] = useState(false);
   const [role, setRole] = useState<"Admin" | "User">(user.role === "Admin" ? "Admin" : "User");
   const [access, setAccess] = useState<"user" | "view">("user");
@@ -58,7 +57,6 @@ export function UserPermissions({ user, open, onOpenChange }: { user: User; open
     if (!open) return;
     setRole(user.role === "Admin" ? "Admin" : "User");
     setAccess(now.access);
-    setHelpOthers(user.helpOthers === true);
     setPermissions(now.permissions);
     setReach(user.allDevices ? "all" : "chosen");
     setChosen(now.devices.filter(Boolean));
@@ -80,14 +78,12 @@ export function UserPermissions({ user, open, onOpenChange }: { user: User; open
   const changedKeys = keys.filter(key => visible(key) && shown(key) !== now.permissions[key]);
   const devicesChanged = reach === "all" ? !user.allDevices : user.allDevices || !sameDevices(chosen, now.devices.filter(Boolean));
   const endChanged = end.touched;
-  const helpChanged = active && !admin && !roleChanged && helpOthers !== (user.helpOthers === true);
-  const dirty = helpChanged || roleChanged || endChanged || (!admin && (accessChanged || changedKeys.length > 0 || devicesChanged));
+  const dirty = roleChanged || endChanged || (!admin && (accessChanged || changedKeys.length > 0 || devicesChanged));
 
   async function save() {
     if (!user.accountId || !dirty) return;
     const edit: UserPermissionEdit = {};
     if (roleChanged) edit.role = role;
-    if (helpChanged) edit.helpOthers = helpOthers;
     // An Admin has every permission on every device, so there is nothing else to set for one.
     if (!admin && !roleChanged) {
       if (accessChanged) edit.access = access;
@@ -133,8 +129,6 @@ export function UserPermissions({ user, open, onOpenChange }: { user: User; open
                 ))}
               </fieldset>
 
-              {active && !roleChanged && <Checkbox label="Help others" checked={helpOthers} disabled={saving}
-                onCheckedChange={value => setHelpOthers(value === true)} />}
               <Radio.Group legend="Devices" value={reach} disabled={saving} onValueChange={value => setReach(value === "all" ? "all" : "chosen")}>
                 <Radio.Item value="all" label="All devices, including ones paired later" />
                 <Radio.Item value="chosen" label="Only the devices I choose" />

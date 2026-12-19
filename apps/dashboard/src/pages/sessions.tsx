@@ -151,7 +151,7 @@ export function SessionsPage() {
                       </Table.Cell>
                       <Table.Cell>
                         <div className="flex flex-col items-end justify-end gap-2 2xl:flex-row">
-                          {s.pending ? !d?.support && admin && s.canDisconnect !== false && (
+                          {s.pending ? s.waitingForComputer ? <span className="text-base text-kumo-subtle">Waiting for the computer</span> : admin && s.canDisconnect !== false && (
                             <>
                               <Button variant="primary" disabled={approving !== null} loading={approving === s.id} onClick={() => void approve(s.id)}>Approve</Button>
                               <Button variant="secondary-destructive" disabled={approving === s.id} onClick={() => openDialog("disconnect", { sessionId: s.id })}>Deny</Button>

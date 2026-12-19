@@ -11,7 +11,7 @@ const temp = mkdtempSync(join(tmpdir(), "remote-devices-ui-"));
 const origin = "http://localhost:52839";
 Object.assign(process.env, { REMOTE_ORIGIN: origin, REMOTE_AUTH_FILE: join(temp, "auth.json") });
 const { createApp } = await import("../server/app.ts");
-const { setServerPin } = await import("../server/pairing-pin.ts");
+const { redeem } = await import("../server/pair-for-tests.ts");
 const { createSession, load, update } = await import("../server/store.ts");
 update(d => { d.owner = { id: "journal", name: "Jordan", username: "jordan" }; });
 const token = createSession(load().revision);
@@ -38,12 +38,17 @@ try {
         path: join(process.env.REMOTE_EVIDENCE, `${name}-${width}.png`), animations: "disabled",
       });
     };
+    // Never hand a remote-host: link to the system: the test notes the click and stops there.
+    await page.addInitScript(() => addEventListener("click", event => {
+      const link = event.target instanceof Element && event.target.closest("a[href^='remote-host:']");
+      if (link) { event.preventDefault(); window.remoteHostLink = link.getAttribute("href"); }
+    }, true));
     await page.goto(origin + "/test-cookie");
     await page.goto(origin + "/devices");
     const add = page.getByRole("button", { name: "Add your first computer" });
     await add.waitFor();
     assert.equal(await page.getByRole("button", { name: "Add device", exact: true }).count(), 0);
-    assert.equal(await page.getByRole("button", { name: "Help someone" }).count(), 1);
+    assert.equal(await page.getByRole("button", { name: "Help someone" }).count(), 0, "temporary support is gone");
     await capture("first-computer");
 
     await page.route("**/api/devices/codes", route => route.fulfill({
@@ -55,22 +60,23 @@ try {
     const code = dialog.getByTestId("setup-code");
     await dialog.getByRole("alert").getByText("Couldn't get a code.").waitFor();
     await capture("code-failure");
-    setServerPin("A".repeat(43));
     await dialog.getByRole("button", { name: "Get a new code" }).click();
-    await dialog.getByRole("button", { name: "Open in Remote Host" }).waitFor();
-    await dialog.getByTestId("setup-fingerprint").waitFor();
-    assert.equal(await code.isVisible(), false);
-    await capture("open-in-remote-host");
-    await dialog.getByText("Enter a code instead", { exact: true }).click();
     await code.waitFor();
+    // Pair on this device opens Remote Host with the code in a link. When nothing answers, the other ways show.
+    const pairHere = dialog.getByRole("link", { name: "Pair on this device" });
+    assert.equal(await pairHere.getAttribute("href"), "remote-host://pair?k=" + await code.innerText());
+    await pairHere.click();
+    assert.equal(await page.evaluate(() => window.remoteHostLink), "remote-host://pair?k=" + await code.innerText());
+    await dialog.getByTestId("setup-fallback").getByRole("link", { name: "Download Remote Host" }).waitFor();
+    await capture("remote-host-did-not-open");
     await page.keyboard.press("Escape");
-    setServerPin(null);
     await dialog.waitFor({ state: "hidden" });
     await page.waitForFunction(() => document.activeElement?.id === "add-computer");
     await page.keyboard.press("Enter");
     await code.waitFor();
     // Issue a second code outside the dialog so its first code is no longer valid.
-    const second = await page.evaluate(() => fetch("/api/devices/codes", { method: "POST" }).then(r => r.json()));
+    const second = await page.evaluate(() => fetch("/api/devices/codes", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" }).then(r => r.json()));
+    assert.ok(second.id, JSON.stringify(second));
     await dialog.getByText("Code expired or replaced", { exact: true }).waitFor();
     await dialog.getByRole("link", { name: "Troubleshoot" }).waitFor();
     await capture("code-expired");
@@ -83,12 +89,7 @@ try {
     await capture("waiting-for-host");
 
     const name = "Office workstation";
-    enroll = new WebSocket(origin.replace("http:", "ws:") + "/api/enroll");
-    await once(enroll, "open");
-    const redemption = receive(enroll);
-    enroll.send(JSON.stringify({ op: "enroll", code: issued.code.split("/").at(-1), name }));
-    const paired = await redemption;
-    assert.equal(paired.op, "enrolled");
+    const paired = await redeem(origin.replace("http:", "ws:"), issued.code, { name });
     await dialog.getByText("Computer added", { exact: true }).waitFor();
     await capture("computer-added");
     host = new WebSocket(origin.replace("http:", "ws:") + "/api/host", { headers: {

@@ -52,7 +52,10 @@ export interface State {
   /** Password, authenticator app and single sign-on, for Account > Authentication. */
   authSettings: AuthSettings | null;
   devices: Device[];
-  mayHelp: boolean;
+  /** Whether this account may add devices: the Owner, or an Admin while the Owner allows it. */
+  mayAddDevices: boolean;
+  /** The Owner's server policies, sent to administrators only. */
+  policies?: { adminsAddDevices: boolean };
   sessions: Session[];
   users: User[];
   overrides: TemporaryPermission[];
@@ -106,7 +109,7 @@ let state: State = {
   signInMethods: { passkey: false, key: false, password: false },
   authSettings: null,
   devices: [],
-  mayHelp: false,
+  mayAddDevices: false,
   sessions: [],
   users: [],
   overrides: [],
@@ -139,9 +142,7 @@ export function setState(patch: Partial<State> | ((s: State) => Partial<State>))
   if (previousUser?.id !== state.me?.id || previousUser?.pendingApproval !== state.me?.pendingApproval)
     state.sessionSettings = readStreamPreferences(state.me);
   if ("sessionSettings" in next && state.me) {
-    const temporary = new Set(state.devices.filter(d => d.support).map(d => d.id));
-    const saved = Object.fromEntries(Object.entries(state.sessionSettings).filter(([id]) => !temporary.has(id)));
-    localStorage.setItem(STREAM_PREFS + "." + state.me.id, JSON.stringify(saved));
+    localStorage.setItem(STREAM_PREFS + "." + state.me.id, JSON.stringify(state.sessionSettings));
   }
   listeners.forEach((l) => l());
 }
@@ -176,9 +177,10 @@ function observeAvailability(devices: Device[]) {
 
 export function hydrate(data: Partial<ServerData>) {
   if (data.devices) {
-    observeAvailability(data.devices.filter(d => !d.support));
+    observeAvailability(data.devices);
+    // A removed device (a temporary one that expired, too) takes its stream preferences with it.
     const active = new Set(data.devices.map(d => d.id));
-    const ended = state.devices.filter(d => d.support && !active.has(d.id));
+    const ended = state.devices.filter(d => !active.has(d.id));
     if (ended.length) {
       const preferences = { ...state.sessionSettings };
       for (const device of ended) delete preferences[device.id];
@@ -362,8 +364,6 @@ export const actions = {
     localStorage.setItem(PINS, JSON.stringify([...pins]));
     updateDevice(id, { pinned: !d.pinned });
   },
-
-  addDevice: (code: string) => run(() => backend.addDevice(code), "Couldn't pair the device", "Device paired"),
 
   async editDevice(id: string, name: string, type: DeviceType, organization: Device["organization"]) {
     const d = deviceById(id);

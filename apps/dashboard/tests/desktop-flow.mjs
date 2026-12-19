@@ -137,9 +137,7 @@ const launchHost = () => spawn(binary, ["--minimized"], {
 });
 let host = launchHost(), browser, webview, app, page, member;
 const button = (p, name) => p.getByRole("button", { name, exact: true }).first();
-const CODE = /^[0-9A-Z]{5}-[0-9A-Z]{5}$/;
-const openPairing = () => app.getByRole("main").getByRole("button", { name: /^(Pair|Show code)$/ }).click();
-const showCode = async () => (await app.getByRole("dialog").getByText(CODE).innerText()).trim();
+const openPairing = () => app.getByRole("main").getByRole("button", { name: "Pair", exact: true }).click();
 async function attachHost() {
   app = undefined;
   for (let i = 0; i < 80; i++) {
@@ -174,45 +172,43 @@ try {
   assert.equal(status, 200);
   await page.goto(origin + "/devices");
 
-  // Add device shows one code that carries this dashboard's address. The app confirms the address before connecting.
-  await button(page, "Add your first computer").click();
-  const setup = await page.getByTestId("setup-code").filter({ hasText: "/" }).textContent();
-  assert.equal(setup.split("/")[0], new URL(origin).host);
+  // Add device makes one code that carries this dashboard's address and a one-time secret. The app reads it and asks
+  // "Pair with <host>?" before connecting; a damaged code is refused there and nothing is sent.
+  const pairFromDashboard = async () => {
+    await button(page, "Add your first computer").click();
+    const code = (await page.getByTestId("setup-code").innerText()).trim();
+    assert.match(code, /^RMT1-[A-Za-z0-9_-]+$/);
+    await openPairing();
+    await app.getByLabel("Pairing code", { exact: false }).fill(code);
+    await button(app, "Continue").click();
+    await app.getByText(hostOrigin, { exact: true }).waitFor();
+    await app.getByRole("dialog").getByRole("button", { name: "Pair", exact: true }).click();
+    await app.getByRole("main").getByText("Connected", { exact: true }).waitFor();
+    await page.getByRole("dialog", { name: "Add device" }).getByText("Computer added").waitFor();
+    await page.keyboard.press("Escape");
+    return code;
+  };
   await openPairing();
-  await button(app, "Enter a code from the dashboard").click();
-  await app.getByLabel("Pairing code", { exact: false }).fill("remote.example.com/path/" + setup.split("/")[1]);
+  await app.getByLabel("Pairing code", { exact: false }).fill("RMT1-AAAA");
   await button(app, "Continue").click();
-  await app.getByText("Enter the code from the dashboard", { exact: false }).last().waitFor();
-  await app.getByLabel("Pairing code", { exact: false }).fill(setup);
-  await button(app, "Continue").click();
-  await app.getByText(hostOrigin, { exact: true }).waitFor();
-  await app.getByRole("dialog").getByRole("button", { name: "Pair", exact: true }).click();
-  await app.getByRole("main").getByText("Connected", { exact: true }).waitFor();
-  await page.keyboard.press("Escape");
+  await app.getByText("isn't a whole pairing code", { exact: false }).waitFor();
+  await app.keyboard.press("Escape");
+  const used = await pairFromDashboard();
   const paired = await page.evaluate(async () => (await (await fetch("/api/dashboard")).json()).devices[0]);
   assert.equal((await page.evaluate(async id => (await fetch("/api/devices/" + id, { method: "DELETE" })).status, paired.id)), 204);
   console.log("Paired with the code from Add device");
   await app.getByRole("main").getByText("Not paired", { exact: false }).first().waitFor();
+  // A used code is refused by the dashboard, after the app asked.
   await openPairing();
-  const first = await showCode();
-  assert.ok(await button(app, "Pair on this device").isEnabled(), "the dashboard offers Pair on device");
-  await button(app, "New code").click();
-  await app.getByText(first, { exact: true }).first().waitFor({ state: "detached" });
-  const stale = await page.evaluate(async code => (await fetch("/api/devices", { method: "POST",
-    headers: { "Content-Type": "application/json" }, body: JSON.stringify({ pairingCode: code }) })).status, first);
-  assert.equal(stale, 400);
-  console.log("Replaced pairing code refused");
+  await app.getByLabel("Pairing code", { exact: false }).fill(used);
+  await button(app, "Continue").click();
+  await app.getByRole("dialog").getByRole("button", { name: "Pair", exact: true }).click();
+  await app.getByText("wrong, used, withdrawn or expired", { exact: false }).waitFor();
+  await app.keyboard.press("Escape");
+  console.log("Used pairing code refused");
 
   for (let i = 1; i <= ROUNDS; i++) {
-    if (i > 1) await openPairing();
-    const code = await showCode();
-    await app.keyboard.press("Escape");
-    await button(page, "Add your first computer").click();
-    await page.getByText("My computer is showing a code", { exact: true }).click();
-    await page.getByLabel("Pairing code", { exact: false }).first().fill(code.toLowerCase().replace("-", " "));
-    await button(page, "Check the computer's code").click();
-    await button(page, "Pair device").click();
-    await app.getByRole("main").getByText("Connected", { exact: true }).waitFor();
+    await pairFromDashboard();
     await button(app, "Start").click();
     await button(app, "Stop").waitFor();
     if (process.env.REMOTE_EVIDENCE) await app.screenshot({ path: join(process.env.REMOTE_EVIDENCE, "host.png") });

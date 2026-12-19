@@ -23,6 +23,7 @@ import { AppShell } from "../components/shell";
 import { ConnectButton } from "../components/connect-button";
 import { DevicePolicySettings, policyFrom, policyLabels, policyValues, type PolicyKey, type PolicyValues } from "../components/device-policy";
 import { ShareComputer } from "../components/share-computer";
+import { DeviceExpiry } from "../components/device-expiry";
 import { connectUnavailable } from "./connect";
 import { FileManager } from "./files";
 
@@ -223,7 +224,7 @@ export function DeviceFilesPage({ id }: { id: string }) {
   );
 }
 
-const generalLabels = ["General", "Name", "Icon", "Type", "Group", "Private notes", "Alerts", "Sharing"];
+const generalLabels = ["General", "Name", "Icon", "Type", "Group", "Private notes", "Alerts", "Sharing", "Remove automatically"];
 const removeLabels = ["Remove computer", "Remove from this server"];
 
 export function DeviceSettingsPage({ id }: { id: string }) {
@@ -294,9 +295,10 @@ export function DeviceSettingsPage({ id }: { id: string }) {
           <SettingRow label="Name and icon" help="Edit the name, icon, group, private notes and online alerts.">
             <Button disabled={!owner} onClick={() => openDialog("edit-device", { deviceId: device.id })}>Edit device</Button>
           </SettingRow>
-          {owner && !device.support && <SettingRow label="Sharing" help="Give someone access to this computer.">
+          {owner && <SettingRow label="Sharing" help="Give someone access to this computer.">
             <ShareComputer device={device} />
           </SettingRow>}
+          <DeviceExpiry device={device} />
         </SettingsSection>
       </SettingsSearchScope>
       <ScopeSettings locked={!owner} fields={deviceFields} gpus={device.health?.codecs?.gpus} displays={device.displays} disabledReasons={colorReasons} values={draft} query={query}

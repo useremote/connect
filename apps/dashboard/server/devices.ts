@@ -1122,7 +1122,7 @@ export const deviceRoutes: Routes = {
       const mine = person.id === account.id;
       return [{ username: person.username, id: v.id, userId: person.id, deviceId: v.deviceId, user: person.name, initials: person.name[0],
         role: their, client: owner || mine ? v.client : "", ip: owner || mine ? v.ip : "", minutes: Math.floor((Date.now() - v.started) / 60000),
-        since: new Date(v.started).toISOString(), access: v.access, permissions: v.caps, pending: !!v.pending, held: parked.includes(v) || undefined,
+        since: new Date(v.started).toISOString(), access: v.access, permissions: v.caps, pending: !!v.pending, waitingForComputer: v.pending?.local, held: parked.includes(v) || undefined,
         canDisconnect: mayDisconnect(myRole, their, mine) }];
     });
     const up = Math.floor(process.uptime());

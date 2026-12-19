@@ -51,7 +51,12 @@ export interface Display {
 }
 
 export interface Device {
-  support?: { helper: string; expiresAt: number; canConnect: boolean };
+  /** The account that issued its pairing code. */
+  ownerId?: string;
+  /** When a computer paired for a limited time is removed (ISO), or null. */
+  expiresAt?: string | null;
+  /** Remote Host asks the person there before each connection. */
+  askFirst?: boolean;
   organization?: { group: string; notes: string; notify: boolean };
   access: Access;
   /** Account ceiling before Remote Host restrictions. */
@@ -85,7 +90,6 @@ export interface Device {
 
 /** What the permissions panel saves in one call. Left out, a field stays as it is. */
 export interface UserPermissionEdit {
-  helpOthers?: boolean;
   /** Only the Owner changes a role. */
   role?: "Admin" | "User";
   /** Control is "user", View only is "view". Admins have every permission on every device. */
@@ -152,6 +156,8 @@ export interface Session {
   since: string;
   access: Access;
   pending?: boolean;
+  /** Waiting for the person at the computer to allow it (Ask me before each connection), not an administrator. */
+  waitingForComputer?: boolean;
   /** The stream ended because the tab stayed away. The device is held for this person until it is released. */
   held?: boolean;
 }
@@ -170,7 +176,6 @@ export interface Grant {
 }
 
 export interface User {
-  helpOthers?: boolean;
   accountId?: string;
   primaryOwner?: boolean;
   canChangeRole?: boolean;
