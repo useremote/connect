@@ -10,7 +10,7 @@
 // another program after a crash is never ended.
 import { execFileSync, spawn } from "node:child_process";
 import { closeSync, existsSync, openSync, readFileSync, rmSync, statSync } from "node:fs";
-import { hostname } from "node:os";
+import { hostname, uptime } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { LOCK_FILE, LOCK_STALE_MS } from "../../dashboard/server/data-dir.ts";
@@ -136,13 +136,25 @@ export type State = {
   crashed?: boolean;
 };
 
+/** When this computer last started, so records from before a restart or sign-out aren't taken for crashes. */
+export const bootedAt = () => Date.now() - uptime() * 1000;
+
+export type Crash = { pid: number; at: string; code: number | null; kind: "exited" | "ended" };
+
 /**
- * Whether a stopped server ended without being asked, from its exit record and a status file it couldn't remove.
- * Exported for tests.
+ * How a stopped server ended without being asked, or null: its exit record says nobody asked (whatever the code), or a
+ * status file outlived a process that died since the computer started. A stop someone asked for is never a crash, and
+ * neither is anything from before the last restart. Exported for tests.
  */
-export function crashed(exit: Partial<Exit> | null, leftover: { pid?: number } | null, isAlive = alive): boolean {
-  if (leftover && typeof leftover.pid === "number" && !isAlive(leftover.pid) && exit?.pid !== leftover.pid) return true;
-  return !!exit && exit.requested !== true;
+export function crashOf(exit: Partial<Exit> | null, leftover: Partial<Status> | null, booted = bootedAt(), isAlive = alive): Crash | null {
+  const since = (at: unknown) => typeof at === "string" && Date.parse(at) >= booted;
+  if (leftover && typeof leftover.pid === "number" && exit?.pid !== leftover.pid && !isAlive(leftover.pid) && since(leftover.updatedAt)) {
+    return { pid: leftover.pid, at: leftover.updatedAt!, code: null, kind: "ended" };
+  }
+  if (exit && typeof exit.pid === "number" && exit.requested !== true && since(exit.at)) {
+    return { pid: exit.pid, at: exit.at!, code: typeof exit.code === "number" ? exit.code : null, kind: "exited" };
+  }
+  return null;
 }
 
 function readJson<T>(file: string): T | null {
@@ -152,6 +164,18 @@ function readJson<T>(file: string): T | null {
     return null;
   }
 }
+
+/** The crash the files in `dataDir` show now, for a stopped server. */
+export function currentCrash(dataDir: string): Crash | null {
+  return crashOf(readJson<Exit>(join(dataDir, EXIT_FILE)), readJson<Status>(join(dataDir, STATUS_FILE)));
+}
+
+/** The last crash: the current one, or the one kept by the start that answered it. */
+export function lastCrash(dataDir: string): Crash | null {
+  return currentCrash(dataDir) ?? readJson<Crash>(join(dataDir, LAST_CRASH_FILE));
+}
+
+export const LAST_CRASH_FILE = "server-last-crash.json";
 
 /** Records that the CLI ended process `pid`, so it isn't taken for a crash. */
 export function recordRequestedExit(dataDir: string, pid: number) {
@@ -163,8 +187,7 @@ export function recordRequestedExit(dataDir: string, pid: number) {
 export function serverState(dataDir: string): State {
   const holder = lockHolder(dataDir);
   if (!holder) {
-    const unexpected = crashed(readJson<Exit>(join(dataDir, EXIT_FILE)), readJson<{ pid?: number }>(join(dataDir, STATUS_FILE)));
-    return { state: "stopped", pid: null, startedAt: null, status: null, crashed: unexpected };
+    return { state: "stopped", pid: null, startedAt: null, status: null, crashed: !!currentCrash(dataDir) };
   }
   const status = readStatus(dataDir, holder.pid);
   return { state: status ? "running" : "starting", pid: holder.pid, startedAt: status?.startedAt ?? holder.startedAt, status };
@@ -202,9 +225,10 @@ export async function startServer(paths: Paths, env: NodeJS.ProcessEnv = process
     throw new CliError(`Port ${net.port} is in use by ${who || "another program"}. Stop it, or run "remote-server config set port <number>".`);
   }
   rmSync(join(paths.dataDir, STOP_FILE), { force: true });
-  // A new start answers any earlier crash.
-  rmSync(join(paths.dataDir, EXIT_FILE), { force: true });
-  rmSync(join(paths.dataDir, STATUS_FILE), { force: true });
+  // A new start answers an earlier crash but keeps what it was, for status and diagnose. The new server's own records
+  // replace the old ones as it runs and stops.
+  const crash = currentCrash(paths.dataDir);
+  if (crash) try { writePrivateFile(join(paths.dataDir, LAST_CRASH_FILE), JSON.stringify(crash)); } catch {}
   const { mkdirSync } = await import("node:fs");
   mkdirSync(paths.dataDir, { recursive: true });
   const startLog = join(paths.dataDir, START_LOG);

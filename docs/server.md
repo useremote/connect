@@ -30,7 +30,7 @@ npm run build -w apps/server/ui
 cd apps/server/desktop && cargo build --release   # target/release/Remote Server.exe
 ```
 
-A checkout build runs the CLI with Node from PATH, or `REMOTE_SERVER_NODE` and `REMOTE_SERVER_CLI`.
+A debug build from a checkout runs the CLI with Node from PATH, or with `REMOTE_SERVER_NODE` and `REMOTE_SERVER_CLI`. A release build runs only the Node and CLI bundled beside it and says to reinstall when they are missing; it ignores both variables. Explorer, rundll32, where and PowerShell are always started by their full Windows paths.
 
 ### Installer
 
@@ -50,7 +50,7 @@ node apps/server/desktop/scripts/bundle.mjs --installer   # target/release/bundl
 
 Before building, the script runs the bundled CLI (`version`) and loads the server's modules with the bundled Node, so a missing file or package fails the build rather than the installed app. The app finds `node\node.exe` and `server\apps\server\cli\main.ts` beside itself; the CLI starts the server with the Node that runs it, so the bundled one throughout.
 
-The app runs as one copy per Windows user. Opening it again shows the running copy's window; a launch at sign-in while it runs does nothing.
+The app runs as one copy per Windows user. Opening it again shows the running copy's window; a launch at sign-in while it runs does nothing. If the running copy doesn't answer within 5 seconds, the new one says so and suggests ending it in Task Manager.
 
 ## Choosing how it is reached
 
@@ -98,6 +98,7 @@ Everything is in the data folder, beside `auth.json` (see `REMOTE_AUTH_FILE` in 
 | `server-start.log` | Errors from the last start, before logging began |
 | `server-status.json` | Written by the running server every 5 seconds for `status` |
 | `server-exit.json` | How the last server process ended: its exit code and whether it was asked to stop |
+| `server-last-crash.json` | The last crash, kept by the start that answered it, for `status` (`lastCrash`) |
 | `dashboard.lock` | Held by the running server, private to this account: its process id, when that process started, its entry file and a random nonce |
 | `maintenance.lock` | Held by `backup restore` while it replaces files; nothing starts the server meanwhile |
 | `maintenance.json` | When the database was last checked and compacted |
@@ -174,7 +175,7 @@ The dashboard's own `auth.json.backup-*` copies, made before a data migration, a
 
 ## Recovery
 
-- The server crashed: `remote-server status` says it stopped unexpectedly when it exited without being asked (an error, or ended from outside, which leaves `server-status.json` behind). While the app runs it starts the server again on its own, at most three times in ten minutes, and its Overview says so. Without the app, run `remote-server start`; `remote-server logs` shows why it stopped.
+- The server crashed: `remote-server status` and `diagnose` say it stopped unexpectedly when it exited without being asked, whatever the exit code, or was ended from outside, which leaves `server-status.json` behind. A stop someone asked for is never a crash, and nothing from before the computer last started counts, so a restart or sign-out isn't one. While the app runs, it starts the server again only when it saw it running in this session, at most three times in ten minutes; after that it stops trying and its Overview says so. Without the app, run `remote-server start`; `remote-server logs` shows why it stopped, and `status` keeps the last crash as `lastCrash`.
 - The server won't start: `remote-server start` prints why. `remote-server diagnose` names port conflicts, a bad `server.json` and stale locks, and `remote-server diagnose --fix --yes` repairs what it can. `server-start.log` has errors from before logging began.
 - It won't stop: `stop` ends it by force after 10 seconds. A server ended by force leaves its lock; the next start takes it over once the process is gone. If `stop` says it can't confirm the process is still Remote Server, check Task Manager; the lock is released a minute after it was last active.
 - The setup code is lost or the page says it isn't right: open the dashboard from the app, or run `remote-server status` for the current code. Deleting `setup-secret` while there is no Owner makes a new one.

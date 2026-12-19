@@ -45,6 +45,8 @@ export type Context = {
   /** Called from the dashboard: skips checks only the CLI can do (whether the server runs, the firewall prompt). */
   inServer: boolean;
   version: string;
+  /** How a stopped server ended without being asked (apps/server/cli/lifecycle.ts crashOf), from the CLI only. */
+  crash?: { pid: number; at: string; code: number | null; kind: "exited" | "ended" } | null;
 };
 
 /** Runs a program with a hidden window. Never throws: a missing program reads as code -1. */
@@ -82,6 +84,11 @@ function checkProcess(ctx: Context): Check {
   if (ctx.running) {
     const since = ctx.running.startedAt ? `, running since ${new Date(ctx.running.startedAt).toLocaleString()}` : "";
     return { ...base, status: "pass", detail: `Process ${ctx.running.pid}${since}` };
+  }
+  const crash = ctx.crash;
+  if (crash) {
+    const how = crash.kind === "ended" ? "was ended from outside or crashed" : `exited with code ${crash.code ?? "unknown"} without being asked`;
+    return { ...base, status: "fail", detail: `Remote Server stopped unexpectedly: process ${crash.pid} ${how} (${new Date(crash.at).toLocaleString()}). See the logs`, fix: FIXES["start-server"] };
   }
   return { ...base, status: "fail", detail: "Remote Server isn't running", fix: FIXES["start-server"] };
 }

@@ -16,7 +16,7 @@ import { holdMaintenance, MaintenanceError } from "../../dashboard/server/mainte
 import { PrivateFileError, writePrivateFile } from "../../dashboard/server/private-files.ts";
 import { applyFix, FIXES, FixError, redact, redactText, runDiagnostics, type Check, type Context } from "../../dashboard/server/diagnostics.ts";
 import { LOG_FILE } from "../../dashboard/server/managed.ts";
-import { CliError, serverState, startServer, stopServer, type Paths } from "./lifecycle.ts";
+import { CliError, currentCrash, lastCrash, serverState, startServer, stopServer, type Paths } from "./lifecycle.ts";
 import { applyAutostart, launch, openFolderCommand, resources, revealCommand, signInCommand } from "./system.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -110,6 +110,7 @@ function context(paths: Paths): Context {
   return {
     authFile: paths.authFile, dataDir: paths.dataDir, env: process.env, inServer: false, version: versionInfo().version,
     running: s.pid ? { pid: s.pid, startedAt: s.startedAt ?? undefined, origin: s.status?.origin, listen: s.status?.listen } : null,
+    crash: s.pid ? null : currentCrash(paths.dataDir),
   };
 }
 
@@ -143,6 +144,7 @@ function statusData(paths: Paths) {
     name: hostname(),
     state: s.state,
     stoppedUnexpectedly: s.state === "stopped" && !!s.crashed,
+    lastCrash: lastCrash(paths.dataDir),
     pid: s.pid,
     startedAt: s.startedAt,
     uptimeSeconds: s.startedAt && s.state !== "stopped" ? Math.floor((Date.now() - Date.parse(s.startedAt)) / 1000) : null,

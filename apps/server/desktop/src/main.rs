@@ -36,31 +36,59 @@ fn exe_dir() -> Option<PathBuf> {
     std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf))
 }
 
-fn node_path() -> PathBuf {
+/// Node: the copy bundled beside the app. A debug build also takes REMOTE_SERVER_NODE, then `node` from PATH; a
+/// release build runs only the bundled one, so nothing on PATH or in the environment picks the program it starts.
+fn node_path() -> Result<PathBuf, String> {
+    #[cfg(debug_assertions)]
     if let Some(p) = std::env::var_os("REMOTE_SERVER_NODE") {
-        return PathBuf::from(p);
+        return Ok(PathBuf::from(p));
     }
     let bundled = exe_dir().map(|d| d.join("node").join(if cfg!(windows) { "node.exe" } else { "node" }));
     match bundled {
-        Some(p) if p.is_file() => p,
-        _ => PathBuf::from("node"),
+        Some(p) if p.is_file() => Ok(p),
+        _ if cfg!(debug_assertions) => Ok(PathBuf::from("node")),
+        _ => Err("Remote Server's bundled Node is missing. Reinstall Remote Server.".into()),
     }
 }
 
-fn cli_path() -> PathBuf {
+/// The CLI: the bundled server beside the app. A debug build also takes REMOTE_SERVER_CLI, then the checkout's.
+fn cli_path() -> Result<PathBuf, String> {
+    #[cfg(debug_assertions)]
     if let Some(p) = std::env::var_os("REMOTE_SERVER_CLI") {
-        return PathBuf::from(p);
+        return Ok(PathBuf::from(p));
     }
     match exe_dir().map(|d| d.join("server").join("apps").join("server").join("cli").join("main.ts")) {
-        Some(p) if p.is_file() => p,
-        _ => PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../cli/main.ts")),
+        Some(p) if p.is_file() => Ok(p),
+        _ if cfg!(debug_assertions) => Ok(PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../cli/main.ts"))),
+        _ => Err("Remote Server's bundled server files are missing. Reinstall Remote Server.".into()),
     }
+}
+
+/// A Windows program by its full path: explorer.exe from the Windows folder, the others from System32, so a program of
+/// the same name earlier on PATH or in the working folder is never started. Elsewhere, the name.
+fn system_program(name: &str) -> String {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::SystemInformation::{GetSystemDirectoryW, GetWindowsDirectoryW};
+        let mut buf = vec![0u16; 1024];
+        // SAFETY: the buffer is as long as stated; the call writes at most that many characters.
+        let n = unsafe {
+            if name.eq_ignore_ascii_case("explorer.exe") { GetWindowsDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } else { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) }
+        } as usize;
+        if n > 0 && n < buf.len() {
+            return Path::new(&String::from_utf16_lossy(&buf[..n])).join(name).to_string_lossy().into_owned();
+        }
+        // Never fall back to a bare name that PATH could answer.
+        return format!(r"C:\Windows\{}{name}", if name.eq_ignore_ascii_case("explorer.exe") { "" } else { r"System32\" });
+    }
+    #[cfg(not(windows))]
+    name.to_string()
 }
 
 /// The command line for the CLI, with a hidden console on Windows.
-fn cli_command(args: &[String]) -> Command {
-    let mut cmd = Command::new(node_path());
-    cmd.arg(cli_path()).args(args);
+fn cli_command(args: &[String]) -> Result<Command, String> {
+    let mut cmd = Command::new(node_path()?);
+    cmd.arg(cli_path()?).args(args);
     if let Ok(exe) = std::env::current_exe() {
         // The CLI writes this into the sign-in entry, so start at sign-in opens the app rather than a console.
         cmd.env("REMOTE_SERVER_APP", exe);
@@ -70,7 +98,7 @@ fn cli_command(args: &[String]) -> Command {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    cmd
+    Ok(cmd)
 }
 
 fn run_cli(args: Vec<String>) -> Result<Value, String> {
@@ -79,7 +107,7 @@ fn run_cli(args: Vec<String>) -> Result<Value, String> {
 
 /// Runs the CLI with arguments Rust built itself (paths from a native dialog), past the window's checks.
 fn run_cli_unchecked(args: Vec<String>) -> Result<Value, String> {
-    let out = cli_command(&args).output().map_err(|e| format!("Couldn't run the remote-server CLI with Node ({e}). Install Node 26, or reinstall Remote Server."))?;
+    let out = cli_command(&args)?.output().map_err(|e| format!("Couldn't run the remote-server CLI with Node ({e}). Install Node 26, or reinstall Remote Server."))?;
     let text = String::from_utf8_lossy(&out.stdout);
     let last = text.lines().rev().find(|l| l.trim_start().starts_with('{')).unwrap_or("");
     let value: Value = serde_json::from_str(last).map_err(|_| {
@@ -151,7 +179,7 @@ fn cli_string(args: &[&str], key: &str) -> Result<String, String> {
 /// The program and arguments that show a file selected in its folder.
 fn reveal_command(path: &str) -> (String, Vec<String>) {
     if cfg!(windows) {
-        ("explorer.exe".into(), vec![format!("/select,{path}")])
+        (system_program("explorer.exe"), vec![format!("/select,{path}")])
     } else if cfg!(target_os = "macos") {
         ("open".into(), vec!["-R".into(), path.into()])
     } else {
@@ -162,7 +190,7 @@ fn reveal_command(path: &str) -> (String, Vec<String>) {
 
 fn folder_command(path: &str) -> (String, Vec<String>) {
     if cfg!(windows) {
-        ("explorer.exe".into(), vec![path.into()])
+        (system_program("explorer.exe"), vec![path.into()])
     } else if cfg!(target_os = "macos") {
         ("open".into(), vec![path.into()])
     } else {
@@ -191,9 +219,9 @@ fn has_association(path: &str) -> bool {
 fn open_file_plan(path: &str, associated: bool) -> Result<(String, Vec<String>), String> {
     if cfg!(windows) {
         if associated {
-            Ok(("explorer.exe".into(), vec![path.into()]))
+            Ok((system_program("explorer.exe"), vec![path.into()]))
         } else {
-            Ok(("rundll32.exe".into(), vec!["shell32.dll,OpenAs_RunDLL".into(), path.into()]))
+            Ok((system_program("rundll32.exe"), vec!["shell32.dll,OpenAs_RunDLL".into(), path.into()]))
         }
     } else if cfg!(target_os = "macos") {
         Ok(("open".into(), vec![path.into()]))
@@ -361,7 +389,7 @@ fn open_url(url: String) -> Result<(), String> {
     }
     if cfg!(windows) {
         // rundll32 hands the URL to the default browser without a console or cmd's quoting rules.
-        spawn_detached(("rundll32.exe".into(), vec!["url.dll,FileProtocolHandler".into(), url]))
+        spawn_detached((system_program("rundll32.exe"), vec!["url.dll,FileProtocolHandler".into(), url]))
     } else if cfg!(target_os = "macos") {
         spawn_detached(("open".into(), vec![url]))
     } else {
@@ -372,12 +400,12 @@ fn open_url(url: String) -> Result<(), String> {
 /// The terminal that runs `remote-server logs --follow`: Windows Terminal, then PowerShell; Terminal.app; $TERMINAL
 /// or x-terminal-emulator. Paths are passed as arguments, never pasted into a script: AppleScript gets them as `argv`
 /// and quotes them itself (`quoted form of`), and PowerShell gets them single-quoted with quotes doubled.
-fn console_command(node: &str, cli: &str, has_wt: bool) -> (String, Vec<String>) {
+fn console_command(node: &str, cli: &str, wt: Option<&str>) -> (String, Vec<String>) {
     if cfg!(windows) {
-        if has_wt {
-            ("wt.exe".into(), vec!["--title".into(), "Remote Server".into(), node.into(), cli.into(), "logs".into(), "--follow".into()])
+        if let Some(wt) = wt {
+            (wt.into(), vec!["--title".into(), "Remote Server".into(), node.into(), cli.into(), "logs".into(), "--follow".into()])
         } else {
-            ("powershell.exe".into(), vec!["-NoExit".into(), "-Command".into(), format!("& '{}' '{}' logs --follow", node.replace('\'', "''"), cli.replace('\'', "''"))])
+            (system_program(r"WindowsPowerShell\v1.0\powershell.exe"), vec!["-NoExit".into(), "-Command".into(), format!("& '{}' '{}' logs --follow", node.replace('\'', "''"), cli.replace('\'', "''"))])
         }
     } else if cfg!(target_os = "macos") {
         let script = [
@@ -397,10 +425,14 @@ fn console_command(node: &str, cli: &str, has_wt: bool) -> (String, Vec<String>)
 
 #[tauri::command]
 fn open_console() -> Result<(), String> {
-    let node = node_path().to_string_lossy().into_owned();
-    let cli = cli_path().to_string_lossy().into_owned();
-    let has_wt = cfg!(windows) && Command::new("where.exe").arg("wt.exe").output().is_ok_and(|o| o.status.success());
-    spawn_detached(console_command(&node, &cli, has_wt))
+    let node = node_path()?.to_string_lossy().into_owned();
+    let cli = cli_path()?.to_string_lossy().into_owned();
+    // Windows Terminal is an app alias in this user's folder: where.exe (from System32) gives its full path.
+    let wt = if cfg!(windows) {
+        Command::new(system_program("where.exe")).arg("wt.exe").output().ok().filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8_lossy(&o.stdout).lines().next().map(|l| l.trim().to_string())).filter(|p| Path::new(p).is_absolute())
+    } else { None };
+    spawn_detached(console_command(&node, &cli, wt.as_deref()))
 }
 
 #[tauri::command]
@@ -416,14 +448,31 @@ fn quit(app: AppHandle) {
 
 // ---------- crash recovery ----------
 //
-// While the app runs it checks the server every CHECK_EVERY and starts it again when `status` says it stopped without
-// being asked (a crash, or ended from outside: lifecycle.ts crashed). At most RESTARTS_PER_WINDOW starts in
-// RESTART_WINDOW, so a server that can't start (a port taken, a damaged file) isn't restarted in a loop; the window
-// then shows it stopped unexpectedly and Diagnostics says why. A stop the person asked for is never undone.
+// While the app runs it checks the server every CHECK_EVERY. It starts the server again only when this app saw it
+// running and `status` now says it stopped without being asked (a crash, or ended from outside: lifecycle.ts
+// crashed). A stop someone asked for, a server that was already down when the app started (after a restart or sign-out)
+// and one that never ran are left alone. At most RESTARTS_PER_WINDOW starts in RESTART_WINDOW: after that it gives up,
+// and the window says so until the server runs again.
 
 const CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
 const RESTART_WINDOW: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 const RESTARTS_PER_WINDOW: usize = 3;
+
+/// What the window shows about crashes in this app session.
+#[derive(Clone, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Recovery {
+    crashes: u32,
+    last_crash: Option<String>,
+    gave_up: bool,
+}
+
+static RECOVERY: std::sync::Mutex<Recovery> = std::sync::Mutex::new(Recovery { crashes: 0, last_crash: None, gave_up: false });
+
+#[tauri::command]
+fn recovery_status() -> Recovery {
+    RECOVERY.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
 
 /// Whether another automatic start fits in the window, recording it when it does.
 fn may_restart(starts: &mut std::collections::VecDeque<std::time::Instant>, now: std::time::Instant) -> bool {
@@ -437,15 +486,56 @@ fn may_restart(starts: &mut std::collections::VecDeque<std::time::Instant>, now:
     true
 }
 
+#[derive(Debug, PartialEq)]
+enum Step {
+    Nothing,
+    Restart,
+    GiveUp,
+}
+
+/// One check: the server's state and whether it stopped unexpectedly, against what this session has seen.
+fn step(state: &str, unexpected: bool, seen_running: &mut bool, starts: &mut std::collections::VecDeque<std::time::Instant>, now: std::time::Instant) -> Step {
+    match state {
+        "running" => {
+            *seen_running = true;
+            Step::Nothing
+        }
+        "stopped" if unexpected && *seen_running => {
+            *seen_running = false;
+            if may_restart(starts, now) { Step::Restart } else { Step::GiveUp }
+        }
+        "stopped" => {
+            *seen_running = false;
+            Step::Nothing
+        }
+        _ => Step::Nothing,
+    }
+}
+
 fn supervise() {
     let mut starts = std::collections::VecDeque::new();
+    let mut seen_running = false;
     loop {
         std::thread::sleep(CHECK_EVERY);
         if QUITTING.load(Ordering::SeqCst) {
             return;
         }
         let Ok(status) = run_cli(vec!["status".into()]) else { continue };
-        if status.get("stoppedUnexpectedly").and_then(Value::as_bool) == Some(true) && may_restart(&mut starts, std::time::Instant::now()) {
+        let state = status.get("state").and_then(Value::as_str).unwrap_or("");
+        let unexpected = status.get("stoppedUnexpectedly").and_then(Value::as_bool) == Some(true);
+        let action = step(state, unexpected, &mut seen_running, &mut starts, std::time::Instant::now());
+        {
+            let mut r = RECOVERY.lock().unwrap_or_else(|e| e.into_inner());
+            if state == "running" {
+                r.gave_up = false;
+            }
+            if action != Step::Nothing {
+                r.crashes += 1;
+                r.last_crash = status.pointer("/lastCrash/at").and_then(Value::as_str).map(str::to_string);
+                r.gave_up = action == Step::GiveUp;
+            }
+        }
+        if action == Step::Restart {
             let _ = run_cli(vec!["start".into()]);
         }
     }
@@ -491,41 +581,67 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
 }
 
 /// One running copy per Windows user. A second launch asks the first to show its window, unless it was started
-/// minimized (at sign-in), and exits: two copies would each start the server and draw two icons. Returns false when
-/// another copy runs. `Local\` names are this session's.
+/// minimized (at sign-in), and exits: two copies would each start the server and draw two icons. `Local\\` names are
+/// this session's. The first copy answers on a second event once its window has been brought forward, so a copy that
+/// hangs, or an event some other program made, is told apart from one that answered.
+#[derive(Debug, PartialEq)]
+enum Claim {
+    First,
+    Answered,
+    NoAnswer,
+}
+
 #[cfg(windows)]
-fn claim_instance(show_first: bool, on_show: impl Fn() + Send + 'static) -> bool {
+fn claim_instance(show_first: bool, wait: std::time::Duration, on_show: impl Fn(Box<dyn FnOnce() + Send>) + Send + 'static) -> Claim {
     use windows_sys::Win32::{
-        Foundation::{ERROR_ALREADY_EXISTS, GetLastError},
+        Foundation::{ERROR_ALREADY_EXISTS, GetLastError, WAIT_OBJECT_0},
         System::Threading::{CreateEventW, INFINITE, SetEvent, WaitForSingleObject},
     };
-    let wide: Vec<u16> = instance_name().encode_utf16().chain([0]).collect();
-    // SAFETY: a NUL-terminated name and default security. The handle stays open for the life of the process.
-    let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, wide.as_ptr()) };
-    if event.is_null() {
-        return true; // Can't tell: run rather than refuse to start.
-    }
-    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-        if show_first {
-            // SAFETY: a valid event handle from CreateEventW.
-            unsafe { SetEvent(event) };
+    let name = instance_name();
+    let wide = |n: &str| n.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    // SAFETY: NUL-terminated names and default security. The handles stay open for the life of the process.
+    let (event, answer) = unsafe {
+        let event = CreateEventW(std::ptr::null(), 0, 0, wide(&name).as_ptr());
+        let exists = GetLastError() == ERROR_ALREADY_EXISTS;
+        let answer = CreateEventW(std::ptr::null(), 0, 0, wide(&format!("{name}.shown")).as_ptr());
+        if event.is_null() || answer.is_null() {
+            return Claim::First; // Can't tell: run rather than refuse to start.
         }
-        return false;
-    }
-    let handle = event as usize;
+        if exists {
+            if !show_first {
+                return Claim::Answered;
+            }
+            SetEvent(event);
+            return if WaitForSingleObject(answer, wait.as_millis() as u32) == WAIT_OBJECT_0 { Claim::Answered } else { Claim::NoAnswer };
+        }
+        (event as usize, answer as usize)
+    };
     std::thread::spawn(move || {
-        // SAFETY: the handle is never closed while the process runs.
-        while unsafe { WaitForSingleObject(handle as _, INFINITE) } == 0 {
-            on_show();
+        // SAFETY: the handles are never closed while the process runs.
+        while unsafe { WaitForSingleObject(event as _, INFINITE) } == 0 {
+            on_show(Box::new(move || unsafe { SetEvent(answer as _); }));
         }
     });
-    true
+    Claim::First
 }
 
 #[cfg(not(windows))]
-fn claim_instance(_: bool, _: impl Fn() + Send + 'static) -> bool {
-    true
+fn claim_instance(_: bool, _: std::time::Duration, _: impl Fn(Box<dyn FnOnce() + Send>) + Send + 'static) -> Claim {
+    Claim::First
 }
+
+/// Says that another copy runs but didn't answer. Only from main(), never from tests.
+#[cfg(windows)]
+fn tell_no_answer() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONWARNING, MB_OK, MessageBoxW};
+    let text: Vec<u16> = "Remote Server is already running but didn't respond. End it in Task Manager, then open Remote Server again.".encode_utf16().chain([0]).collect();
+    let title: Vec<u16> = "Remote Server".encode_utf16().chain([0]).collect();
+    // SAFETY: NUL-terminated strings that live through the call.
+    unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONWARNING) };
+}
+
+#[cfg(not(windows))]
+fn tell_no_answer() {}
 
 /// The instance event's name. Test runs (REMOTE_SERVER_INSTANCE) use their own.
 fn instance_name() -> String {
@@ -541,14 +657,24 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let minimized = args.iter().any(|a| a == "--minimized");
     let autostart = args.iter().any(|a| a == "--autostart");
-    let first = claim_instance(!minimized, || {
-        if let Some(app) = APP.get() {
-            let handle = app.clone();
-            let _ = app.run_on_main_thread(move || show_main(&handle));
+    let claim = claim_instance(!minimized, std::time::Duration::from_secs(5), |answer| {
+        match APP.get() {
+            Some(app) => {
+                let handle = app.clone();
+                // Answers once the window is in front: a copy whose main thread hangs never does.
+                let _ = app.run_on_main_thread(move || {
+                    show_main(&handle);
+                    answer();
+                });
+            }
+            // Still starting: its window shows by itself.
+            None => answer(),
         }
     });
-    if !first {
-        return;
+    match claim {
+        Claim::First => {}
+        Claim::Answered => return,
+        Claim::NoAnswer => return tell_no_answer(),
     }
     tauri::Builder::default()
         // The window only ever shows its own page.
@@ -584,7 +710,7 @@ fn main() {
             }
         })
         .invoke_handler(tauri::generate_handler![cli, open_database, show_database, open_data_folder, open_backups_folder, export_backup,
-            export_diagnostics, save_logs, restore_backup_file, open_url, open_console, set_keep_running, quit])
+            export_diagnostics, save_logs, restore_backup_file, open_url, open_console, set_keep_running, quit, recovery_status])
         .run(tauri::generate_context!())
         .expect("Remote Server could not start");
 }
@@ -621,7 +747,7 @@ mod tests {
     #[test]
     fn macos_console_passes_paths_as_arguments() {
         if cfg!(target_os = "macos") {
-            let (program, args) = console_command("/n\"ode", "/a b/it's\"; do shell script \"x", false);
+            let (program, args) = console_command("/n\"ode", "/a b/it's\"; do shell script \"x", None);
             assert_eq!(program, "osascript");
             assert!(args.iter().filter(|a| a.as_str() != "-e").take(3).all(|a| !a.contains("it's")), "no path inside the script");
             assert_eq!(&args[args.len() - 2..], &["/n\"ode".to_string(), "/a b/it's\"; do shell script \"x".to_string()]);
@@ -649,14 +775,15 @@ mod tests {
     fn file_commands() {
         let db = r"C:\Data\auth.json.activity.sqlite";
         if cfg!(windows) {
-            assert_eq!(reveal_command(db), ("explorer.exe".to_string(), vec![format!("/select,{db}")]));
-            assert_eq!(open_file_plan(db, true).unwrap(), ("explorer.exe".to_string(), vec![db.to_string()]));
-            assert_eq!(open_file_plan(db, false).unwrap(), ("rundll32.exe".to_string(), vec!["shell32.dll,OpenAs_RunDLL".to_string(), db.to_string()]));
-            assert_eq!(folder_command(r"C:\Data").0, "explorer.exe");
-            let (program, args) = console_command(r"C:\node\node.exe", r"C:\it's\main.ts", false);
-            assert_eq!(program, "powershell.exe");
+            assert_eq!(reveal_command(db), (system_program("explorer.exe"), vec![format!("/select,{db}")]));
+            assert!(Path::new(&system_program("explorer.exe")).is_absolute() && Path::new(&system_program("rundll32.exe")).is_file());
+            assert_eq!(open_file_plan(db, true).unwrap(), (system_program("explorer.exe"), vec![db.to_string()]));
+            assert_eq!(open_file_plan(db, false).unwrap(), (system_program("rundll32.exe"), vec!["shell32.dll,OpenAs_RunDLL".to_string(), db.to_string()]));
+            assert_eq!(folder_command(r"C:\Data").0, system_program("explorer.exe"));
+            let (program, args) = console_command(r"C:\node\node.exe", r"C:\it's\main.ts", None);
+            assert!(program.to_lowercase().ends_with(r"system32\windowspowershell\v1.0\powershell.exe") && Path::new(&program).is_file(), "{program}");
             assert!(args[2].contains("'C:\\it''s\\main.ts' logs --follow"));
-            assert_eq!(console_command("node", "cli", true).0, "wt.exe");
+            assert_eq!(console_command("node", "cli", Some(r"C:\Users\x\wt.exe")).0, r"C:\Users\x\wt.exe");
         }
     }
 
@@ -692,8 +819,8 @@ mod tests {
             // No app for the type: Windows' Open with chooser, never an error or a guess.
             let (command, answer) = open_database_plan(&path, false).unwrap();
             assert_eq!(answer, "open-with");
-            assert_eq!(command, ("rundll32.exe".to_string(), vec!["shell32.dll,OpenAs_RunDLL".to_string(), path.clone()]));
-            assert_eq!(reveal_command(existing_database(&path).unwrap()), ("explorer.exe".to_string(), vec![format!("/select,{path}")]));
+            assert_eq!(command, (system_program("rundll32.exe"), vec!["shell32.dll,OpenAs_RunDLL".to_string(), path.clone()]));
+            assert_eq!(reveal_command(existing_database(&path).unwrap()), (system_program("explorer.exe"), vec![format!("/select,{path}")]));
         } else if !cfg!(target_os = "macos") {
             assert!(open_database_plan(&path, false).unwrap_err().contains("SQLite viewer"));
         }
@@ -711,20 +838,42 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn a_second_copy_hands_over_to_the_first() {
-        use std::sync::{Arc, atomic::AtomicUsize};
+    fn a_second_copy_hands_over_to_the_first_and_notices_no_answer() {
+        use std::{sync::{Arc, atomic::AtomicUsize}, time::Duration};
         // SAFETY of the environment change: this test is the only one that reads REMOTE_SERVER_INSTANCE.
         unsafe { std::env::set_var("REMOTE_SERVER_INSTANCE", format!("test.{}", std::process::id())) };
         let shown = Arc::new(AtomicUsize::new(0));
-        let counter = shown.clone();
-        assert!(claim_instance(true, move || { counter.fetch_add(1, Ordering::SeqCst); }), "the first copy runs");
-        assert!(!claim_instance(false, || {}), "a minimized second copy exits without showing the first");
-        assert!(!claim_instance(true, || {}), "a second copy exits");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while shown.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(10));
+        let answering = Arc::new(AtomicBool::new(true));
+        let (counter, answers) = (shown.clone(), answering.clone());
+        let first = claim_instance(true, Duration::from_secs(5), move |answer| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            if answers.load(Ordering::SeqCst) { answer(); }
+        });
+        assert_eq!(first, Claim::First);
+        assert_eq!(claim_instance(false, Duration::from_secs(5), |_| {}), Claim::Answered, "a minimized second copy exits without asking");
+        assert_eq!(claim_instance(true, Duration::from_secs(5), |_| {}), Claim::Answered, "the first copy answered");
+        answering.store(false, Ordering::SeqCst);
+        assert_eq!(claim_instance(true, Duration::from_millis(300), |_| {}), Claim::NoAnswer, "a first copy that doesn't answer is noticed");
+        assert_eq!(shown.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn crash_restarts_need_a_server_seen_running_and_stop_after_repeated_failures() {
+        use std::time::{Duration, Instant};
+        let mut starts = std::collections::VecDeque::new();
+        let mut seen = false;
+        let t = Instant::now();
+        assert_eq!(step("stopped", true, &mut seen, &mut starts, t), Step::Nothing, "down when the app started: after a restart or sign-out");
+        assert_eq!(step("running", false, &mut seen, &mut starts, t), Step::Nothing);
+        assert_eq!(step("stopped", false, &mut seen, &mut starts, t), Step::Nothing, "a stop someone asked for");
+        assert_eq!(step("stopped", true, &mut seen, &mut starts, t), Step::Nothing, "not seen running since");
+        for i in 0..3 {
+            step("running", false, &mut seen, &mut starts, t + Duration::from_secs(i * 60));
+            assert_eq!(step("stopped", true, &mut seen, &mut starts, t + Duration::from_secs(i * 60 + 30)), Step::Restart);
         }
-        assert_eq!(shown.load(Ordering::SeqCst), 1, "only the shown launch brings the first window forward");
+        step("running", false, &mut seen, &mut starts, t + Duration::from_secs(200));
+        assert_eq!(step("stopped", true, &mut seen, &mut starts, t + Duration::from_secs(230)), Step::GiveUp, "a fourth crash in ten minutes");
+        assert_eq!(step("stopped", true, &mut seen, &mut starts, t + Duration::from_secs(260)), Step::Nothing, "and it stays given up");
     }
 
     #[test]

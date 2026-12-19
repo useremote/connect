@@ -8,8 +8,8 @@
 //   can catch, so this is how `remote-server stop` asks first before it ends the process by force.
 // - It runs the daily backup (backup.ts) and keeps the lan certificate current (tls.ts), reading server.json each time.
 // - When it exits it writes server-exit.json: its pid, exit code and whether it was asked to stop (dashboard.stop,
-//   Ctrl+C or a service stop). An exit nobody asked for, or a server-status.json left by a process that is gone, is a
-//   crash: `remote-server status` says so and the Remote Server app starts it again.
+//   Ctrl+C or a service stop), whatever the code. An exit nobody asked for, or a server-status.json left by a process
+//   that died since the computer started, is a crash (apps/server/cli/lifecycle.ts crashed).
 import { appendFileSync, existsSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Server } from "node:http";
@@ -203,7 +203,7 @@ export function startManaged(o: ManagedOptions): () => void {
   };
   process.once("exit", (code) => {
     stop();
-    const exit: Exit = { pid: process.pid, at: new Date().toISOString(), code, requested: requested && code === 0 };
+    const exit: Exit = { pid: process.pid, at: new Date().toISOString(), code, requested };
     try {
       writeFileSync(join(o.dataDir, EXIT_FILE), JSON.stringify(exit), { mode: 0o600 });
     } catch {}

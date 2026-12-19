@@ -284,7 +284,11 @@ function App() {
   const [restartNeeded, setRestartNeeded] = useState(false);
   const [dialog, setDialog] = useState<null | "stop">(null);
 
-  const refreshStatus = () => api.status().then(setStatus, (e) => setLoadError(String(e instanceof Error ? e.message : e)));
+  const [gaveUp, setGaveUp] = useState(false);
+  const refreshStatus = () => {
+    void app.recovery().then((r) => setGaveUp(r.gaveUp), () => {});
+    return api.status().then(setStatus, (e) => setLoadError(String(e instanceof Error ? e.message : e)));
+  };
   const refreshConfig = () => api.config().then((c) => { setConfig(c); void app.setKeepRunning(c.settings.startup.keepRunningWhenClosed).catch(() => {}); }, (e) => setLoadError(String(e instanceof Error ? e.message : e)));
   const refreshBackups = () => api.backups().then((b) => setBackups(b.backups), () => {});
   const refreshLogs = () => api.logs(500).then((l) => setLogs(l.entries), () => {});
@@ -378,8 +382,10 @@ function App() {
       {settingsBanner}
       {restartBanner}
       {status.stoppedUnexpectedly && (
-        <Banner variant="error" icon={<WarningCircleIcon />} title="The server stopped unexpectedly"
-          description="Remote Server starts it again on its own, up to three times in ten minutes. The logs say why it stopped."
+        <Banner variant="error" icon={<WarningCircleIcon />}
+          title={gaveUp ? "The server keeps stopping, so Remote Server stopped restarting it" : "The server stopped unexpectedly"}
+          description={gaveUp ? "It stopped three times in ten minutes. Check the logs and Diagnostics, then start it again."
+            : "Remote Server starts it again when it stops like this while the app runs, up to three times in ten minutes. The logs say why."}
           action={<Banner.Action variant="secondary" onClick={() => go("logs")}>Open logs</Banner.Action>} />
       )}
       <Section title="Dashboard">

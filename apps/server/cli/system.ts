@@ -3,21 +3,26 @@
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, rmSync, statfsSync, writeFileSync } from "node:fs";
 import { availableParallelism, homedir, totalmem } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, win32 } from "node:path";
 import { run } from "../../dashboard/server/diagnostics.ts";
 
 export type Command = { cmd: string; args: string[] };
 
+/** Windows programs by full path, so one of the same name on PATH or in the working folder is never started. */
+const windowsDir = () => process.env.SystemRoot || process.env.windir || "C:\\Windows";
+export const EXPLORER = () => win32.join(windowsDir(), "explorer.exe");
+export const RUNDLL32 = () => win32.join(windowsDir(), "System32", "rundll32.exe");
+
 /** Opens a folder in the file manager. */
 export function openFolderCommand(path: string, platform = process.platform): Command {
-  if (platform === "win32") return { cmd: "explorer.exe", args: [path] };
+  if (platform === "win32") return { cmd: EXPLORER(), args: [path] };
   if (platform === "darwin") return { cmd: "open", args: [path] };
   return { cmd: "xdg-open", args: [path] };
 }
 
 /** Shows a file selected in its folder. Linux file managers have no common way to select, so the folder opens. */
 export function revealCommand(path: string, platform = process.platform): Command {
-  if (platform === "win32") return { cmd: "explorer.exe", args: [`/select,${path}`] };
+  if (platform === "win32") return { cmd: EXPLORER(), args: [`/select,${path}`] };
   if (platform === "darwin") return { cmd: "open", args: ["-R", path] };
   return { cmd: "xdg-open", args: [dirname(path)] };
 }
@@ -25,16 +30,16 @@ export function revealCommand(path: string, platform = process.platform): Comman
 /** Opens a file with the app associated with its type. */
 export function openFileCommand(path: string, platform = process.platform): Command {
   // Explorer opens a file with its associated app, like a double-click, without cmd's quoting rules.
-  if (platform === "win32") return { cmd: "explorer.exe", args: [path] };
+  if (platform === "win32") return { cmd: EXPLORER(), args: [path] };
   if (platform === "darwin") return { cmd: "open", args: [path] };
   return { cmd: "xdg-open", args: [path] };
 }
 
 /** Windows' "Open with" chooser, for a file type with no app. */
-export const openWithCommand = (path: string): Command => ({ cmd: "rundll32.exe", args: ["shell32.dll,OpenAs_RunDLL", path] });
+export const openWithCommand = (path: string): Command => ({ cmd: RUNDLL32(), args: ["shell32.dll,OpenAs_RunDLL", path] });
 
 export function launch(c: Command) {
-  const child = spawn(c.cmd, c.args, { detached: true, stdio: "ignore", windowsHide: c.cmd !== "explorer.exe" });
+  const child = spawn(c.cmd, c.args, { detached: true, stdio: "ignore", windowsHide: c.cmd !== EXPLORER() });
   child.on("error", () => {});
   child.unref();
 }

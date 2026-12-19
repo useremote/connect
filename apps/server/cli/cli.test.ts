@@ -8,9 +8,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs, parseLog, setSetting } from "./main.ts";
-import { autostartPlan, openFileCommand, openFolderCommand, openWithCommand, resourcePercents, revealCommand, signInCommand, RUN_KEY } from "./system.ts";
+import { autostartPlan, EXPLORER, RUNDLL32, openFileCommand, openFolderCommand, openWithCommand, resourcePercents, revealCommand, signInCommand, RUN_KEY } from "./system.ts";
 import { defaultSettings } from "../../dashboard/server/server-config.ts";
-import { crashed, lockHolder, parseElapsed, processInfo, sameServer, stopServer, CliError } from "./lifecycle.ts";
+import { crashOf, lockHolder, parseElapsed, processInfo, sameServer, stopServer, CliError } from "./lifecycle.ts";
 import { holdMaintenance } from "../../dashboard/server/maintenance.ts";
 import { stopRequested } from "../../dashboard/server/managed.ts";
 
@@ -119,9 +119,13 @@ test("a server that ends without being asked is reported, and a new start clears
   }
   assert.equal(status.state, "stopped");
   assert.equal(status.stoppedUnexpectedly, true);
+  assert.equal(status.lastCrash.kind, "ended");
+  assert.equal((await rs(dir, "diagnose")).checks.find((c: { id: string }) => c.id === "process").detail.includes("stopped unexpectedly"), true);
   const again = await rs(dir, "start");
   assert.equal(again.ok, true, again.error);
-  assert.equal((await rs(dir, "status")).stoppedUnexpectedly, false);
+  const running = await rs(dir, "status");
+  assert.equal(running.stoppedUnexpectedly, false);
+  assert.equal(running.lastCrash.pid, started.status.pid, "a new start keeps what the crash was");
   assert.equal((await rs(dir, "stop")).ok, true);
   const stopped = await rs(dir, "status");
   assert.equal(stopped.state, "stopped");
@@ -131,14 +135,18 @@ test("a server that ends without being asked is reported, and a new start clears
   assert.equal(exit.code, 0);
 });
 
-test("crash rules: an exit nobody asked for, or a status file whose process is gone", () => {
+test("crash rules: an exit nobody asked for, or a status file whose process died since the computer started", () => {
   const dead = () => false, living = () => true;
-  assert.equal(crashed(null, null), false, "nothing recorded: never started");
-  assert.equal(crashed({ pid: 5, requested: true, code: 0 }, null), false);
-  assert.equal(crashed({ pid: 5, requested: false, code: 1 }, null), true, "an uncaught error");
-  assert.equal(crashed(null, { pid: 7 }, dead), true, "ended by force from outside");
-  assert.equal(crashed(null, { pid: 7 }, living), false, "still being written");
-  assert.equal(crashed({ pid: 7, requested: true, code: -1 }, { pid: 7 }, dead), false, "the CLI ended it and said so");
+  const booted = Date.parse("2026-12-19T08:00:00Z"), after = "2026-12-19T09:00:00.000Z", before = "2026-12-19T07:00:00.000Z";
+  assert.equal(crashOf(null, null, booted, dead), null, "nothing recorded: never started");
+  assert.equal(crashOf({ pid: 5, requested: true, code: 0, at: after }, null, booted, dead), null);
+  assert.equal(crashOf({ pid: 5, requested: true, code: 1, at: after }, null, booted, dead), null, "asked to stop, whatever the code");
+  assert.deepEqual(crashOf({ pid: 5, requested: false, code: 1, at: after }, null, booted, dead), { pid: 5, at: after, code: 1, kind: "exited" });
+  assert.deepEqual(crashOf(null, { pid: 7, updatedAt: after }, booted, dead), { pid: 7, at: after, code: null, kind: "ended" }, "ended from outside");
+  assert.equal(crashOf(null, { pid: 7, updatedAt: before }, booted, dead), null, "left by a restart or sign-out");
+  assert.equal(crashOf({ pid: 5, requested: false, code: 1, at: before }, null, booted, dead), null, "an exit from before the restart");
+  assert.equal(crashOf(null, { pid: 7, updatedAt: after }, booted, living), null, "still being written");
+  assert.equal(crashOf({ pid: 7, requested: true, code: -1, at: after }, { pid: 7, updatedAt: after }, booted, dead), null, "the CLI ended it and said so");
 });
 
 test("errors come back as JSON with ok false", async () => {
@@ -181,13 +189,14 @@ test("arguments and log lines", () => {
 // These build the commands without running them: nothing opens on the machine running the tests.
 test("show in folder, open and open with commands per platform", () => {
   const db = "C:\\Data\\auth.json.activity.sqlite";
-  assert.deepEqual(revealCommand(db, "win32"), { cmd: "explorer.exe", args: [`/select,${db}`] });
+  assert.deepEqual(revealCommand(db, "win32"), { cmd: EXPLORER(), args: [`/select,${db}`] });
   assert.deepEqual(revealCommand("/home/a/db.sqlite", "darwin"), { cmd: "open", args: ["-R", "/home/a/db.sqlite"] });
   assert.deepEqual(revealCommand("/home/a/db.sqlite", "linux"), { cmd: "xdg-open", args: ["/home/a"] });
-  assert.deepEqual(openFolderCommand("C:\\Data", "win32"), { cmd: "explorer.exe", args: ["C:\\Data"] });
-  assert.deepEqual(openFileCommand(db, "win32"), { cmd: "explorer.exe", args: [db] });
+  assert.deepEqual(openFolderCommand("C:\\Data", "win32"), { cmd: EXPLORER(), args: ["C:\\Data"] });
+  assert.deepEqual(openFileCommand(db, "win32"), { cmd: EXPLORER(), args: [db] });
   assert.deepEqual(openFileCommand("/a/b", "linux"), { cmd: "xdg-open", args: ["/a/b"] });
-  assert.deepEqual(openWithCommand(db), { cmd: "rundll32.exe", args: ["shell32.dll,OpenAs_RunDLL", db] });
+  assert.ok(/^[A-Za-z]:\\/.test(EXPLORER()) && RUNDLL32().toLowerCase().endsWith("\\system32\\rundll32.exe"));
+  assert.deepEqual(openWithCommand(db), { cmd: RUNDLL32(), args: ["shell32.dll,OpenAs_RunDLL", db] });
 });
 
 test("start at sign-in: the app when it called, the CLI otherwise", () => {

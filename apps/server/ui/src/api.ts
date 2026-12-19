@@ -10,7 +10,8 @@ export type Settings = {
 export type Backup = { id: string; file: string; createdAt: string; kind: "manual" | "automatic" | "before-restore"; size: number };
 export type Status = {
   name: string; state: "running" | "starting" | "stopped"; pid: number | null; startedAt: string | null; uptimeSeconds: number | null;
-  mode: Mode; origin: string; listen: string | null; pin: string | null; connected: number; stoppedUnexpectedly: boolean; cpuPercent: number | null;
+  mode: Mode; origin: string; listen: string | null; pin: string | null; connected: number; stoppedUnexpectedly: boolean;
+  lastCrash: { pid: number; at: string; code: number | null; kind: "exited" | "ended" } | null; cpuPercent: number | null;
   memoryPercent: number | null; diskPercent: number | null; version: string; dataDir: string; database: { path: string; bytes: number };
   lastBackup: Backup | null; settingsError: string | null;
   /** While there is no Owner: the one-time code that creating it needs, and the dashboard address that carries it. */
@@ -49,6 +50,8 @@ export const api = {
  * gets the path from the CLI or from a native dialog the person answers. Those with a dialog answer null when cancelled.
  */
 export const app = {
+  /** Crashes the app has seen this session, and whether it stopped restarting the server. */
+  recovery: () => invoke<{ crashes: number; lastCrash: string | null; gaveUp: boolean }>("recovery_status"),
   openDatabase: () => invoke<"opened" | "open-with">("open_database"),
   showDatabase: () => invoke<void>("show_database"),
   openDataFolder: () => invoke<void>("open_data_folder"),
