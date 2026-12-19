@@ -210,7 +210,8 @@ pub fn local(f: &Facts, reach: Reach) -> Vec<Check> {
     out.push(match f.driver {
         "installed" => check("virtual-display", "Sharing", "Virtual display driver", Outcome::Pass, "Installed."),
         "not_supported" => check("virtual-display", "Sharing", "Virtual display driver", Outcome::Skip, "Not available on this computer."),
-        "not_installed" => check("virtual-display", "Sharing", "Virtual display driver", Outcome::Warn, "Not installed. Install it in Settings to stream without a monitor."),
+        // Optional: installed from Settings when someone needs to stream without a monitor.
+        "not_installed" => check("virtual-display", "Sharing", "Virtual display driver", Outcome::Skip, "Not installed. Install it in Settings to stream without a monitor."),
         "needs_restart" => check("virtual-display", "Sharing", "Virtual display driver", Outcome::Warn, "Installed. Restart this computer to finish."),
         _ => check("virtual-display", "Sharing", "Virtual display driver", Outcome::Warn, "Windows stopped the driver. Restart it in Settings."),
     });

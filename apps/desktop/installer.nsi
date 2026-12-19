@@ -297,7 +297,10 @@ FunctionEnd
 !define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
 !insertmacro MUI_PAGE_DIRECTORY
 
-; 5a. What people may do on this computer (src/level.rs, installer-hooks.nsh). Shown until an administrator has chosen.
+;
+; 5a. What people may do on this computer (src/level.rs, installer-hooks.nsh). Shown until an administrator has chosen
+; for the whole computer. View only and Control are this user's and need no administrator; Administrative is saved for
+; the whole computer after a UAC prompt. The current choice is preselected, so reinstalling changes nothing unasked.
 !include nsDialogs.nsh
 Var RemoteLevel
 Var RemoteLevelView
@@ -313,7 +316,7 @@ Function PageRemoteLevel
   ${AndIf} ${FileExists} "$0\Remote\host-policy.json"
     Abort
   ${EndIf}
-  !insertmacro MUI_HEADER_TEXT "What may people do on this computer?" "This applies to everyone who connects. An administrator can change it later in Remote Host settings."
+  !insertmacro MUI_HEADER_TEXT "What may people do on this computer?" "This applies to everyone who connects. You can lower it later in Remote Host settings at any time."
   nsDialogs::Create 1018
   Pop $0
   ${IfThen} $0 == error ${|} Abort ${|}
@@ -329,18 +332,35 @@ Function PageRemoteLevel
   Pop $RemoteLevelAdmin
   ${NSD_CreateLabel} 12u 81u -12u 18u "Also administrator windows, Ctrl+Alt+Del and the remote terminal."
   Pop $0
-  ${NSD_CreateLabel} 0 108u 100% 18u "View only and Administrative are saved for the whole computer, so Windows asks for an administrator's permission."
+  ${NSD_CreateLabel} 0 104u 100% 26u "View only and Control are saved for your Windows account. Administrative is saved for the whole computer, so Windows asks for an administrator's permission. Raising the level later asks again."
   Pop $0
-  ${NSD_Check} $RemoteLevelControl
+  ; A View only choice from an earlier install stays selected.
+  StrCpy $1 ""
+  ClearErrors
+  FileOpen $2 "$APPDATA\${BUNDLEID}\host-level.json" r
+  ${IfNot} ${Errors}
+    FileRead $2 $1
+    FileClose $2
+  ${EndIf}
+  ${StrLoc} $1 $1 '"view"' ">"
+  ${If} $1 != ""
+    ${NSD_Check} $RemoteLevelView
+  ${Else}
+    ${NSD_Check} $RemoteLevelControl
+  ${EndIf}
   nsDialogs::Show
 FunctionEnd
 
 Function PageLeaveRemoteLevel
-  StrCpy $RemoteLevel ""
+  StrCpy $RemoteLevel "control"
   ${NSD_GetState} $RemoteLevelView $0
   ${IfThen} $0 == ${BST_CHECKED} ${|} StrCpy $RemoteLevel "view" ${|}
   ${NSD_GetState} $RemoteLevelAdmin $0
-  ${IfThen} $0 == ${BST_CHECKED} ${|} StrCpy $RemoteLevel "administrative" ${|}
+  ${If} $0 == ${BST_CHECKED}
+    MessageBox MB_OKCANCEL|MB_ICONINFORMATION "People who connect will be able to use administrator windows, Ctrl+Alt+Del and the remote terminal, when Remote Host settings allow them.$\n$\nWindows asks for an administrator's permission to save this for the whole computer. Without it, people get Control." IDOK +2
+    Abort
+    StrCpy $RemoteLevel "administrative"
+  ${EndIf}
 FunctionEnd
 
 ; 6. Start menu shortcut page

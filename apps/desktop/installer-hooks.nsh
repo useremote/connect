@@ -5,14 +5,16 @@
 ; Ticking "Delete the application data" (or passing /DELETEAPPDATA) removes the folders, which Tauri does, and the
 ; credential, which POSTUNINSTALL does. An update never deletes anything.
 ;
-; Virtual Display Driver (MIT, signed) is installed with Remote Host, unless the installer gets /NOVDD. Only this step
-; is elevated: one UAC prompt for Windows PowerShell from System32, which runs installer-vdd.ps1 inline as an
-; -EncodedCommand built in memory, so no script file is read from a folder the user can write. The script copies
-; the bundled files into an admin-only folder, checks their SHA-256 there against hashes fixed at build time and
-; installs them with pnputil, or stops at the first mismatch. Declining the prompt still installs Remote; Settings
-; then shows the driver missing, and running the installer again offers it again. Silent installs (/S) prompt
-; too. Uninstalling removes the driver the same way, once Remote put it there. Remote settings uses the same
-; embedded script and prompts separately when the user chooses Install or Remove.
+; Nothing here asks for an administrator unless the level page chose Administrative: View only and Control are this
+; user's (host-level.json beside the settings, src/level.rs), Administrative is the machine file, written by
+; installer-level.ps1 after one UAC prompt.
+;
+; Virtual Display Driver (MIT, signed) is bundled but not installed here. Remote Host settings install it on demand
+; with its own UAC prompt: Windows PowerShell from System32 runs installer-vdd.ps1 inline as an -EncodedCommand built
+; in memory, so no script file is read from a folder the user can write. The script copies the bundled files into an
+; admin-only folder, checks their SHA-256 there against hashes fixed at build time and installs them with pnputil, or
+; stops at the first mismatch. Uninstalling removes the driver the same way, once Remote put it there. /NOVDD is still
+; accepted and does nothing.
 
 !include "${TAURIDIR}\installer-vdd.nsh"
 !include "${TAURIDIR}\installer-level.nsh"
@@ -127,57 +129,34 @@
   WriteRegStr HKCU "Software\Classes\remote-host" "URL Protocol" ""
   WriteRegStr HKCU "Software\Classes\remote-host\DefaultIcon" "" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\",0"
   WriteRegStr HKCU "Software\Classes\remote-host\shell\open\command" "" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\" $\"%1$\""
-  ; What people may do on this computer, when the level page chose something other than Control (the default without
-  ; a policy). Its own UAC prompt; declining leaves Control.
-  ${If} $RemoteLevel != ""
-    DetailPrint "Saving what people may do on this computer (Windows asks for permission)..."
+  ; What people may do on this computer, as the level page chose (nothing when it was skipped: updates, passive and
+  ; silent installs, or a machine file already there).
+  ${If} $RemoteLevel == "administrative"
+    DetailPrint "Saving Administrative for this computer (Windows asks for permission)..."
     !insertmacro RemoteLevelRun "$RemoteLevel"
     ${If} $R0 == 0
-      DetailPrint "Saved: $RemoteLevel."
+      DetailPrint "Saved: Administrative."
+      Delete "$APPDATA\${BUNDLEID}\host-level.json"
     ${ElseIf} $R0 == "cancelled"
-      DetailPrint "Not saved, so people get Control. An administrator can change it in Remote Host settings."
+      DetailPrint "Not saved, so people get Control. You can raise it later in Remote Host settings."
+      Delete "$APPDATA\${BUNDLEID}\host-level.json"
     ${Else}
       DetailPrint "Could not save the level (code $R0). People get Control."
+      Delete "$APPDATA\${BUNDLEID}\host-level.json"
     ${EndIf}
-  ${EndIf}
-  ClearErrors
-  ${GetOptions} $InstallerArgs "/NOVDD" $R0
-  ${If} ${Errors}
-  ${AndIf} ${IsNativeAMD64}
-    ; An existing driver can still be missing its configuration.
-    StrCpy $R1 0
-    StrCpy $R2 ""
-    ${Do}
-      EnumRegKey $R0 HKLM "SYSTEM\CurrentControlSet\Enum\ROOT\DISPLAY" $R1
-      ${IfThen} $R0 == "" ${|} ${ExitDo} ${|}
-      ReadRegStr $R2 HKLM "SYSTEM\CurrentControlSet\Enum\ROOT\DISPLAY\$R0" "DeviceDesc"
-      ${StrLoc} $R2 $R2 "Virtual Display Driver" ">"
-      ${If} $R2 != ""
-        ReadRegStr $R2 HKLM "SYSTEM\CurrentControlSet\Enum\ROOT\DISPLAY\$R0" "Driver"
-        ${IfThen} $R2 != "" ${|} ${ExitDo} ${|}
-      ${EndIf}
-      IntOp $R1 $R1 + 1
-    ${Loop}
-    ${If} $R2 != ""
-      DetailPrint "Virtual Display Driver is already installed."
-      ${IfNot} ${FileExists} "C:\VirtualDisplayDriver\vdd_settings.xml"
-        !insertmacro RemoteVddRun settings ""
-        ${If} $R0 != 0
-          DetailPrint "Could not create virtual display settings ($R0)."
-        ${EndIf}
-      ${EndIf}
+  ${ElseIf} $RemoteLevel == "view"
+    CreateDirectory "$APPDATA\${BUNDLEID}"
+    ClearErrors
+    FileOpen $R0 "$APPDATA\${BUNDLEID}\host-level.json" w
+    ${If} ${Errors}
+      DetailPrint "Could not save View only. Choose it in Remote Host settings."
     ${Else}
-      DetailPrint "Installing Virtual Display Driver (Windows asks for permission)..."
-      !insertmacro RemoteVddRun install "$INSTDIR\vdd"
-      ${If} $R0 == 0
-      ${OrIf} $R0 == 3010
-        DetailPrint "Installed Virtual Display Driver. It stays off until you turn it on in Remote Host."
-      ${ElseIf} $R0 == "cancelled"
-        DetailPrint "Skipped Virtual Display Driver. Run this installer again to add it."
-      ${Else}
-        DetailPrint "Virtual Display Driver was not installed (code $R0)."
-      ${EndIf}
+      FileWrite $R0 '{"level":"view"}'
+      FileClose $R0
+      DetailPrint "Saved: View only, for this Windows account."
     ${EndIf}
+  ${ElseIf} $RemoteLevel == "control"
+    Delete "$APPDATA\${BUNDLEID}\host-level.json"
   ${EndIf}
   Pop $R2
   Pop $R1

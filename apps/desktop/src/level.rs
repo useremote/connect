@@ -1,21 +1,28 @@
 //! What people may do on this computer at most: View only, Control or Administrative.
 //!
-//! A machine-wide ceiling in `%ProgramData%\Remote\host-policy.json` (`{"level":"control"}`), which only SYSTEM and
-//! Administrators can change and users can read. The installer asks for it ("What may people do on this computer?")
-//! and the window can change it through the elevated helper (installer-vdd.ps1, verb `level`), each after a UAC
-//! prompt. Everything this user can change (the allow list in settings.json, terminal.json, power.json,
-//! transfer.json) only narrows it.
+//! Two files set it, and the lower wins:
+//! - A machine-wide ceiling in `%ProgramData%\Remote\host-policy.json` (`{"level":"administrative"}`), which only SYSTEM
+//!   and Administrators can change and users can read. The installer writes it only for Administrative, and the window
+//!   writes it whenever the level goes up, each through the elevated helper (installer-level.ps1) after a UAC prompt.
+//! - This user's own narrowing in `host-level.json` beside settings.json, the same shape. The installer writes it for
+//!   View only, and the window writes it whenever the level goes down, with no UAC prompt: it can only lower the level.
+//!   Raising removes it once the machine file says the new level.
+//!
+//! Everything else this user can change (the allow list in settings.json, terminal.json, power.json, transfer.json)
+//! only narrows it further.
 //!
 //! - View only: watching. No input, no clipboard or file changes, no terminal, no power actions.
 //! - Control: input, clipboard and files as allowed, power as allowed. No administrator windows or Ctrl+Alt+Del
 //!   (elevated input) and no terminal.
 //! - Administrative: everything the other switches allow.
 //!
-//! A missing file is Control, the default for installs that never chose. A file that exists but can't count is View
+//! A missing machine file is Control, the default for installs that never chose, and a missing user file narrows
+//! nothing, so installs from before the user file keep their level. A machine file that exists but can't count is View
 //! only (fail closed): unreadable or malformed, a link, or a file or folder that someone other than SYSTEM or
-//! Administrators owns, since anyone can create a folder under ProgramData. The level is read at launch and pinned
-//! like power.json. It is read again at most every few seconds while in use (stream starts, health reports,
-//! requests): a change takes effect then when it narrows, and at the next launch when it widens.
+//! Administrators owns, since anyone can create a folder under ProgramData. A user file that exists but can't be read
+//! is View only too. The level is read at launch and pinned like power.json. It is read again at most every few seconds
+//! while in use (stream starts, health reports, requests): a change takes effect then when it narrows, and at the next
+//! launch when it widens.
 use crate::policy::Permissions;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -199,15 +206,87 @@ pub fn current() -> Level {
     if !due {
         return running;
     }
-    match path().and_then(|p| read(&p)) {
-        Some(on_disk) => lower_to(on_disk),
-        None => running,
+    // A missing machine file lowers nothing here (Administrative is the identity for the minimum).
+    match (path().and_then(|p| read(&p)), user()) {
+        (None, None) => running,
+        (machine, user) => lower_to(combined(machine.unwrap_or(Level::Administrative), user)),
     }
 }
 
-/// What the policy file says now. Higher than current() after an administrator raised it, until the next launch.
-pub fn saved() -> Level {
+/// What the machine file says now: DEFAULT without one.
+fn machine() -> Level {
     path().and_then(|p| read(&p)).unwrap_or(DEFAULT)
+}
+
+/// This user's narrowing, beside settings.json.
+pub const USER_FILE: &str = "host-level.json";
+static USER_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// The level this user's file in `dir` narrows to: None without one, View only when it can't be read (fail closed).
+pub fn read_user(dir: &Path) -> Option<Level> {
+    read_checked(&dir.join(USER_FILE), false)
+}
+
+/// Where this user's settings live, once known (at window setup), and lowers the level in force to the user file's.
+pub fn use_user_dir(dir: &Path) {
+    *USER_DIR.lock().unwrap_or_else(|e| e.into_inner()) = Some(dir.to_path_buf());
+    refresh();
+}
+
+fn user() -> Option<Level> {
+    let dir = USER_DIR.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
+    read_user(&dir)
+}
+
+/// What both files say now, the lower of the two. Higher than current() after an administrator raised it, until the
+/// next launch.
+pub fn saved() -> Level {
+    combined(machine(), user())
+}
+
+/// The machine level narrowed by this user's, if any.
+fn combined(machine: Level, user: Option<Level>) -> Level {
+    user.map_or(machine, |u| machine.min(u))
+}
+
+/// What a change from `saved` to `target` needs: nothing, this user's file alone (lower), or the elevated helper
+/// writing the machine file first (higher).
+#[derive(Debug, PartialEq, Eq)]
+pub enum Change {
+    None,
+    Lower,
+    Raise,
+}
+
+pub fn change(saved: Level, target: Level) -> Change {
+    match target.cmp(&saved) {
+        std::cmp::Ordering::Equal => Change::None,
+        std::cmp::Ordering::Less => Change::Lower,
+        std::cmp::Ordering::Greater => Change::Raise,
+    }
+}
+
+/// Saves this user's narrowing to `level`, at once and without an administrator: it can only lower the level.
+pub fn lower_for_user(dir: &Path, level: Level) -> Result<(), String> {
+    let file = dir.join(USER_FILE);
+    let tmp = dir.join(format!("{USER_FILE}.tmp"));
+    fs::create_dir_all(dir).and_then(|()| fs::write(&tmp, format!("{{\"level\":\"{}\"}}", level.name())))
+        .and_then(|()| fs::rename(&tmp, &file))
+        .map_err(|e| format!("Couldn't save the level: {e}"))
+}
+
+/// After the machine file was raised to `level`: drops this user's narrowing, or keeps it at `level` if the machine
+/// file somehow says less (an administrator changed it meanwhile), so raising never lands above the machine file.
+pub fn raised_for_user(dir: &Path, level: Level) -> Result<(), String> {
+    let file = dir.join(USER_FILE);
+    if machine() >= level {
+        match fs::remove_file(&file) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(format!("Couldn't save the level: {e}")),
+            _ => Ok(()),
+        }
+    } else {
+        lower_for_user(dir, machine())
+    }
 }
 
 /// Reads the file again and lowers the level in force if it now says less. Returns the level in force.
@@ -378,6 +457,44 @@ mod tests {
         assert!(!first_launch_notice(dir.path(), true, true), "notified once");
         dismiss_notice(dir.path()).unwrap();
         assert!(!notice_pending(dir.path()));
+    }
+
+    #[test]
+    fn this_users_file_only_lowers_the_machine_level() {
+        assert_eq!(combined(Level::Control, None), Level::Control, "no user file: the machine level, as before");
+        assert_eq!(combined(Level::Administrative, Some(Level::View)), Level::View);
+        assert_eq!(combined(Level::Control, Some(Level::Administrative)), Level::Control, "a user file never raises");
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(read_user(dir.path()), None);
+        lower_for_user(dir.path(), Level::View).unwrap();
+        assert_eq!(read_user(dir.path()), Some(Level::View));
+        assert!(!dir.path().join(format!("{USER_FILE}.tmp")).exists());
+        fs::write(dir.path().join(USER_FILE), "{").unwrap();
+        assert_eq!(read_user(dir.path()), Some(Level::View), "unreadable fails closed");
+        fs::write(dir.path().join(USER_FILE), r#"{"level":"control"}"#).unwrap();
+        assert_eq!(read_user(dir.path()), Some(Level::Control));
+    }
+
+    #[test]
+    fn lowering_needs_no_administrator_and_raising_does() {
+        assert_eq!(change(Level::Control, Level::View), Change::Lower);
+        assert_eq!(change(Level::Administrative, Level::Control), Change::Lower);
+        assert_eq!(change(Level::View, Level::Control), Change::Raise);
+        assert_eq!(change(Level::Control, Level::Administrative), Change::Raise);
+        assert_eq!(change(Level::Control, Level::Control), Change::None);
+        // After a raise the user file goes when the machine file allows the new level (the default, Control, here
+        // without a machine file on test machines), and stays at the machine level when it doesn't.
+        if machine() == Level::Control {
+            let dir = tempfile::tempdir().unwrap();
+            lower_for_user(dir.path(), Level::View).unwrap();
+            raised_for_user(dir.path(), Level::Control).unwrap();
+            assert_eq!(read_user(dir.path()), None);
+            raised_for_user(dir.path(), Level::Control).unwrap();
+            raised_for_user(dir.path(), Level::Administrative).unwrap();
+            assert_eq!(read_user(dir.path()), Some(Level::Control), "never above the machine file");
+        } else {
+            println!("note: this machine has a policy file; raising is checked against the default only");
+        }
     }
 
     #[test]

@@ -22,8 +22,8 @@ pub const DATA_SCHEMA: u32 = 1;
 pub const BACKUPS: usize = 5;
 const MARKER: &str = "data-version.json";
 /// Everything that holds this computer's choices. The device credential is in Credential Manager, never in a file.
-const FILES: [&str; 7] =
-    ["settings.json", "device.json", "connection.json", "emergency-lock", "power.json", "terminal.json", "transfer.json"];
+const FILES: [&str; 8] =
+    ["settings.json", "device.json", "connection.json", "emergency-lock", "power.json", "terminal.json", "transfer.json", "host-level.json"];
 
 #[derive(Debug, PartialEq)]
 pub enum DataError {

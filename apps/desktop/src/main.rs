@@ -897,23 +897,30 @@ fn dismiss_level_notice(host: State<Host>) -> Result<Status, String> {
     Ok(host.status())
 }
 
-/// Changes what people may do on this computer at most, after Windows asks an administrator (level.rs). Lowering
-/// applies at once; raising at the next launch.
+/// Changes what people may do on this computer at most (level.rs). Lowering saves this user's narrowing and applies
+/// at once, ending what the new level no longer allows; raising asks Windows for an administrator to write the machine
+/// file and applies at the next launch.
 #[tauri::command]
 async fn set_level(host: State<'_, Host>, level: String) -> Result<Status, String> {
     let level = level::Level::parse(&level).ok_or("Choose View only, Control or Administrative.")?;
-    #[cfg(all(windows, not(test)))]
-    {
-        let code = tauri::async_runtime::spawn_blocking(move || vdd::set_level(level)).await.map_err(|e| e.to_string())??;
-        match code {
-            0 => {}
-            1223 => return Err("Windows didn't get an administrator's permission, so nothing changed.".into()),
-            170 => return Err("Another change is running. Try again in a moment.".into()),
-            code => return Err(format!("Couldn't save the level (code {code}).")),
+    let dir = host.dir().ok_or("Cannot locate host settings.")?.to_path_buf();
+    match level::change(level::saved(), level) {
+        level::Change::None => {}
+        level::Change::Lower => level::lower_for_user(&dir, level)?,
+        level::Change::Raise => {
+            #[cfg(all(windows, not(test)))]
+            {
+                let code = tauri::async_runtime::spawn_blocking(move || vdd::set_level(level)).await.map_err(|e| e.to_string())??;
+                match code {
+                    0 => {}
+                    1223 => return Err("Windows didn't get an administrator's permission, so nothing changed.".into()),
+                    170 => return Err("Another change is running. Try again in a moment.".into()),
+                    code => return Err(format!("Couldn't save the level (code {code}).")),
+                }
+            }
+            level::raised_for_user(&dir, level)?;
         }
     }
-    #[cfg(not(all(windows, not(test))))]
-    let _ = level;
     level::refresh();
     support::support_end();
     if let Some(bridge) = host.current() {
@@ -1577,6 +1584,8 @@ fn main() {
                 if let Err(error) = datadir::prepare(dir) {
                     datadir::refuse(dir, &error);
                 }
+                // This user's own narrowing of the level, before anything is offered (level.rs).
+                level::use_user_dir(dir);
             }
             // Shown whatever the notification setting, like an open terminal: what these allow is this account.
             if let Some((title, body)) = dir.as_deref().and_then(|d| launch_notice(terminal::opted_in(Some(d)), &power::opted_in(Some(d)))) {

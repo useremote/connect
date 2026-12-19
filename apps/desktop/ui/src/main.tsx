@@ -1521,7 +1521,6 @@ type SettingsDraft = {
   minimized?: boolean;
 };
 
-/** What people may do here at most. Changing it asks Windows for an administrator (src/level.rs). */
 /** Once, after an update: what the level turned off that this user had on (src/level.rs). */
 function LevelNotice({ status, onStatus }: { status: Status; onStatus: (s: Status) => void }) {
   const [busy, setBusy] = useState<"allow" | "dismiss" | null>(null);
@@ -1564,19 +1563,42 @@ function LevelSection({ status, onStatus }: { status: Status | null; onStatus: (
   const [open, setOpen] = useState(false);
   const [choice, setChoice] = useState<Level>("control");
   const [busy, setBusy] = useState(false);
+  const [offerRemoval, setOfferRemoval] = useState(false);
+  const [removing, setRemoving] = useState(false);
   const current = status?.level ?? "control";
   const waiting = status && status.levelSaved !== status.level ? status.levelSaved : null;
+  const rank = (l: Level) => levels.findIndex(x => x.value === l);
+  const raising = rank(choice) > rank(waiting ?? current);
   const change = async () => {
     setBusy(true);
     try {
       onStatus(await invoke<Status>("set_level", { level: choice }));
       setOpen(false);
-      tell("Saved", choice === current ? undefined : levels.findIndex(l => l.value === choice) > levels.findIndex(l => l.value === current)
-        ? "Restart Remote Host to apply it." : undefined);
+      if (raising) tell("Saved", "Restart Remote Host to apply it.");
+      else {
+        tell("Saved", "Sessions that need more than this have ended.");
+        // A lower level is a good moment to take the driver away again, when one is installed.
+        const driver = await invoke<DriverStatus>("vdd_status").catch(() => "not_supported" as const);
+        setOfferRemoval(driver !== "not_installed" && driver !== "not_supported");
+      }
     } catch (e) {
       fail("Couldn't change what people may do", e);
     } finally {
       setBusy(false);
+    }
+  };
+  const removeDriver = async () => {
+    setRemoving(true);
+    try {
+      const result = await invoke<DriverResult>("vdd_uninstall");
+      if (result.status === "failed") throw new Error(`Windows returned error ${result.code ?? "unknown"}.`);
+      if (result.status === "declined") tell("The driver is still installed", "Administrator approval was declined.");
+      else tell("Driver removed", result.restart ? "Restart Windows to finish." : undefined);
+      setOfferRemoval(false);
+    } catch (e) {
+      fail("Couldn't remove the driver", e);
+    } finally {
+      setRemoving(false);
     }
   };
   return (
@@ -1588,14 +1610,14 @@ function LevelSection({ status, onStatus }: { status: Status | null; onStatus: (
             {waiting ? `${levelLabel(waiting)} after Remote Host restarts.` : levels.find(l => l.value === current)?.hint}
           </span>
         </span>
-        <Button disabled={!status} onClick={() => { setChoice(current); setOpen(true); }}>Change</Button>
+        <Button disabled={!status} onClick={() => { setChoice(waiting ?? current); setOpen(true); }}>Change</Button>
       </Row>
       <Dialog.Root open={open} onOpenChange={setOpen}>
         <Dialog size="lg" className="grid gap-6 p-8">
           <div className="grid gap-1.5">
             <Dialog.Title className="text-lg font-semibold">What may people do on this computer?</Dialog.Title>
             <Dialog.Description className="text-sm text-kumo-subtle">
-              This applies to everyone who connects. Windows asks for an administrator's permission. A lower level applies at once, a higher one after Remote Host restarts.
+              This applies to everyone who connects. A lower level applies at once and ends sessions that need more. A higher one needs an administrator's permission from Windows and applies after Remote Host restarts.
             </Dialog.Description>
           </div>
           <Radio<Level> aria-label="Level" value={choice} onValueChange={setChoice}>
@@ -1603,7 +1625,23 @@ function LevelSection({ status, onStatus }: { status: Status | null; onStatus: (
           </Radio>
           <div className="flex justify-end gap-2">
             <Button onClick={() => setOpen(false)}>Cancel</Button>
-            <Button variant="primary" loading={busy} disabled={choice === (waiting ?? current)} onClick={() => void change()}>Change</Button>
+            <Button variant="primary" loading={busy} disabled={choice === (waiting ?? current)} onClick={() => void change()}>
+              {raising ? "Ask for permission" : "Change"}
+            </Button>
+          </div>
+        </Dialog>
+      </Dialog.Root>
+      <Dialog.Root open={offerRemoval} onOpenChange={setOfferRemoval}>
+        <Dialog size="base" className="grid gap-6 p-8">
+          <div className="grid gap-1.5">
+            <Dialog.Title className="text-lg font-semibold">Remove the virtual display driver?</Dialog.Title>
+            <Dialog.Description className="text-sm text-kumo-subtle">
+              It lets people stream from this computer without a monitor. Remove it if nobody needs that. Windows asks for an administrator's permission, and you can install it again in Settings.
+            </Dialog.Description>
+          </div>
+          <div className="flex justify-end gap-2">
+            <Button disabled={removing} onClick={() => setOfferRemoval(false)}>Keep it</Button>
+            <Button variant="destructive" loading={removing} onClick={() => void removeDriver()}>Remove driver</Button>
           </div>
         </Dialog>
       </Dialog.Root>

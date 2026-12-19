@@ -8,7 +8,7 @@ For build commands see [development](../../docs/development.md), for settings [c
 
 ## Current behavior
 
-Dev builds are named **Remote Host (Dev)**. The main window and Settings each have a minimum size of 560 by 420. First launch opens a setup walkthrough for permissions, the virtual display driver and pairing. To run it again, open **Settings > Setup walkthrough > Open setup**.
+Dev builds are named **Remote Host (Dev)**. The main window and Settings each have a minimum size of 560 by 420. First launch opens a setup walkthrough for permissions, the optional virtual display driver and pairing. To run it again, open **Settings > Setup walkthrough > Open setup**.
 
 The main window shows **Health**, **Pair**, **Access** and **Updates**. Use **Start** or **Stop** under **Access**. The gear and the tray's Settings item open the Settings tab. Streams and Files work while Settings is visible. Return to Home or hide the window to accept new terminal or power requests.
 
@@ -17,7 +17,7 @@ The main window shows **Health**, **Pair**, **Access** and **Updates**. Use **St
 
 - Pair needs only a code. With a dashboard saved from before or found on the local network, the app shows its code to enter in Add device. Otherwise "Enter a code from the dashboard" takes the code Add device shows, such as `remote.example.com/K7QM2-XPA4R`, and asks you to confirm the address it carries (src/dashboard.rs). It can change only while unpaired, and `REMOTE_ORIGIN` fixes the address for a session. A dropped connection comes back on its own.
 - A dashboard on this network with its own certificate pairs by code without sending it, and the app then pins the certificate's key (`src/tls.rs`, `bridge::enroll`). A `remote-host://pair` link from Add device's **Open in Remote Host** or QR code opens the running app (`src/deeplink.rs`, forwarded by `src/tray.rs`) with the address, code and pin filled in, and still asks first. A link naming another key for a dashboard this computer has pinned is refused. Pairing shows the certificate's fingerprint, to compare with the one under the code in Add device. Unpairing, or removal in the dashboard, forgets the pin.
-- **What people may do here** shows the computer's level, View only, Control or Administrative, from `%ProgramData%\Remote\host-policy.json` (`src/level.rs`). It caps viewer permissions, the terminal, power actions and file writes. A missing file is Control; one that exists but can't count is View only. Change asks for a Windows administrator through the elevated `installer-level.ps1` step; the installer sets it too. After updating from a version without levels, a one-time notice says what the level turned off and offers Allow administrative control.
+- **What people may do here** shows the computer's level, View only, Control or Administrative: the lower of `%ProgramData%\Remote\host-policy.json` and this user's `host-level.json` (`src/level.rs`). It caps viewer permissions, the terminal, power actions and file writes. Lowering applies at once without a prompt, ends sessions that need more and offers to remove the virtual display driver. Raising asks for a Windows administrator through the elevated `installer-level.ps1` step and applies after a restart. The installer asks too: View only and Control need no administrator, Administrative does. After updating from a version without levels, a one-time notice says what the level turned off and offers Allow administrative control.
 - **Tests** runs checks on the dashboard connection, pairing, engine, display driver, lock and updates, and Fix issues applies the safe repairs (`src/checks.rs`). Clearing a stale pairing and unlocking ask first, and Fix issues never undoes Disconnect.
 - Pair shows a one-time code that lasts five minutes. Enter it in Add device or choose **Pair on this device** to confirm it in the browser. Pairing stores a device credential in Windows Credential Manager (`src/credstore.rs`). Unpair removes local access immediately and queues a notice for the dashboard that issued the pairing. The queue survives restarts and keeps a revocation-only key in Credential Manager until the dashboard confirms.
 - Start accepts viewers. Stop ends streaming and keeps the dashboard link. The engine, `remote-engine.exe` beside the app, runs only while someone is streaming. `src/bridge.rs` relays its frames and the viewer's allowed input.
@@ -41,7 +41,7 @@ src/main.rs         commands, device storage, dashboard setup, update check, tes
 src/bridge.rs       dashboard connection, pairing, engine relay
 src/tls.rs          TLS: platform verifier, certificate pins and the pinned enroll MACs
 src/deeplink.rs     remote-host:// links: strict parsing
-src/level.rs        capability level from %ProgramData%\Remote\host-policy.json
+src/level.rs        capability level: the machine file and this user's narrowing
 src/checks.rs       Run tests and Fix issues
 src/credstore.rs    device credential storage
 src/platform.rs     uptime, load, displays and Windows startup
@@ -56,7 +56,7 @@ src/settings.rs     settings.json and the fail-closed emergency lock
 src/tray.rs         notification area icon, Windows notifications, single instance
 src/updates.rs      signed release verification and installer download
 src/virtual_display.rs  display layout, virtual outputs, modes and host permission
-installer-hooks.nsh NSIS hooks: uninstall cleanup, the elevated Virtual Display Driver step
+installer-hooks.nsh NSIS hooks: the level page's result, uninstall cleanup and driver removal
 installer-vdd.ps1   the driver step's script (installer-vdd.nsh is generated from it)
 installer-level.ps1 the elevated level step's script (installer-level.nsh is generated from it)
 ui/                 window UI: build.mjs, src/
