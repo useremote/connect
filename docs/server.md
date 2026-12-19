@@ -68,7 +68,6 @@ The app runs as one copy per Windows user. Opening it again shows the running co
 - Remote Server makes a self-signed certificate (ECDSA P-256) in `<data>/tls` the first time. It names the computer's hostname, `hostname.local`, `localhost`, every LAN IPv4 address and `127.0.0.1`, and the address's host (a DNS name if `REMOTE_ORIGIN` gives one), for two years. It is reissued with the same key when it expires within 30 days or stops naming one of the computer's addresses, at start and every 10 minutes while running. Hosts pin that key when they pair, so reissuing never breaks a paired computer. Deleting `tls/server.key` does: every computer then has to pair again.
 - The address uses the LAN address chosen at setup (`lanAddress`). If the router gives the computer another address, the Dashboard address check says so and offers the new one; paired computers then need pairing again. Reserve the address in your router to avoid this.
 - Browsers show a certificate warning once per device. Passkeys need a trusted certificate, so in `lan` mode people sign in with a password and an authenticator app.
-- LAN discovery is on, so Remote Host finds the server without typing an address. It answers only computers on the listening address's own subnet, and only with the https address (see [security](security.md#pairing-and-device-credentials)).
 - On Windows the Windows Firewall check offers to allow the port on private networks, from the local subnet only (one UAC prompt). It also flags an older rule that lets in any address. A network Windows treats as public stays blocked; set it to private in Windows settings.
 
 `proxy` mode: point the proxy or tunnel at `http://127.0.0.1:<port>`, keep `/api` on the same origin as the pages, and pass WebSocket upgrades. The server trusts the last `X-Forwarded-For` hop for client addresses; it refuses to start with `REMOTE_TRUST_PROXY` on and a listener other than loopback, since anyone reaching it directly could then fake their address.
@@ -147,7 +146,7 @@ Each check is `{ id, area, title, status: pass|warn|fail|skip, detail, fix?: { i
 | `disk`: free space (warn under 1 GB, fail under 200 MB) | |
 | `port`: free, in use and by which program, or answering | `restart-server` when the server runs but doesn't answer (confirm) |
 | `origin`: the address matches the mode and this computer's addresses; the running server uses the current settings | `use-current-address` (confirm), `restart-server` |
-| `firewall`: Windows Firewall allows the port in `lan` mode from the local subnet only, and the network isn't public | `allow-firewall`: inbound rules "Remote Server" (TCP port) and "Remote Server discovery" (UDP 47652), private profile and `RemoteAddress LocalSubnet` only (confirm, administrator) |
+| `firewall`: Windows Firewall allows the port in `lan` mode from the local subnet only, and the network isn't public | `allow-firewall`: inbound rules "Remote Server" (TCP port), private profile and `RemoteAddress LocalSubnet` only, and removes the old "Remote Server discovery" rule (confirm, administrator) |
 | `public-url`: `proxy` mode address reaches this server | |
 | `certificate`: present, not expiring, names every current address | `reissue-certificate`: same key, served without a restart |
 | `data-folder`: writable | |

@@ -13,15 +13,11 @@ Account preferences and server settings are stored in `auth.json`. Device settin
 
 ## Add and share computers
 
-Install Remote Host on the computer you want to reach. On **Computers**, choose **Add your first computer** or **Add device**. When **Open in Remote Host** is available, use it from the computer you're adding. Otherwise enter the full pairing code in Remote Host on that computer. The dialog follows pairing as the computer is added and comes online. Choose **Get a new code** if the code expires.
+Install Remote Host on the computer you want to reach. On **Computers**, choose **Add your first computer** or **Add device**. From the computer you're adding, choose **Pair on this device**. From anywhere else, choose **Copy pairing code** and paste it under **Pair** in Remote Host on that computer. If Remote Host doesn't open, the dialog offers the download and the code. Remote Host asks you to confirm the dashboard address. The dialog follows pairing as the computer is added and comes online. Choose **Get a new code** if the code expires. The Owner can always add devices; Admins can while **Admins can add devices** is on in Settings.
+
+To pair a computer for a limited time, choose **Remove automatically after** (1 hour, 1 day or 7 days) before the code is used. The computer is removed when the time is up, and Remote Host asks its user before every connection until then. Whoever paired it, or the Owner, can change the time or keep the computer under **Remove automatically** in its settings.
 
 Open the computer's **Settings** to edit its name and icon, change its privacy settings, or remove it. Choose **Share this computer** to add it to someone's existing access or start an invitation with that computer selected.
-
-## Temporary remote support
-
-On **Computers**, choose **Help someone**, then **View only** or **Control**. Choose 30 minutes, 1 hour, 4 hours, or 8 hours and send the invitation link or whole code. In Remote Host, the other person opens the link or chooses **Get help** and pastes the code. They review who can connect, what they can do, and when access ends.
-
-When they accept, choose **Connect** and wait for them to allow the connection. End from **Temporary support** in Computers or disconnect the viewer. The person receiving help can choose **End support session** in the Remote Host window or its tray menu. An administrator can give a User the **Help others** permission from that person's permissions.
 
 ## Streaming
 
@@ -143,7 +139,7 @@ interface InviteRequest {
 }
 ```
 
-- Copy the invitation link and send it privately. It works once and expires after 10 minutes (`INVITE_MS` in `server/invites.ts`). Pairing codes for devices still last 5 minutes.
+- Copy the invitation link and send it privately. It works once and expires after 10 minutes (`INVITE_MS` in `server/invites.ts`). Pairing codes for devices last 10 minutes.
 - The link carries its token in the URL fragment. The recipient chooses a name and a username, then a way to sign in: passkey, security key or password. They enter the PIN when there is one. An existing account can sign in and take the invitation instead.
 - Someone who has signed up but is not approved sees only a "Waiting for approval" screen with Sign out. The server refuses every call from them except session info and sign-out. An Admin or the Owner approves them in People (`POST /api/invitations/:id/approve` takes `{ userId }`). After approval the person has the access and permissions the invitation chose.
 - Only the Owner changes roles. The server never lets anyone change the Owner, raise their own role or change another Admin.

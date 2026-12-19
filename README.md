@@ -110,7 +110,7 @@ npm run host               # builds the engine, the window UI and the host app
 npm run host -- --installer   # per-user NSIS installer
 ```
 
-In the dashboard choose **Add device**, and in the host app choose **Pair**. On a home network the host finds the server on its own. Otherwise choose **Enter a code from the dashboard** in the pair dialog and enter the code **Add device** shows, such as `192.168.1.20:5173/K7QM2-XPA4R`. Full commands, tests and CI are in [docs/development.md](docs/development.md).
+In the dashboard choose **Add device**, then **Pair on this device** on the computer you're adding, or copy the pairing code and paste it under **Pair** in the host app. Full commands, tests and CI are in [docs/development.md](docs/development.md).
 
 | Command | Purpose |
 | --- | --- |

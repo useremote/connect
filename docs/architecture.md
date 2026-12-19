@@ -33,8 +33,8 @@ Browser (Preact) ---- HTTPS ----> Reverse proxy ---- HTTP ----> Dashboard server
                                                               state: auth.json in a per-user data folder, activity journal beside it
 
 Host app window ---- Tauri IPC ----> Rust commands
-                                     status, start, stop, pair, unpair, forget_pairing, edit_device,
-                                     set_dashboard, set_startup, export_diagnostics, disconnect, reconnect,
+                                     status, start, stop, check_pairing_code, pair_with_code, take_pair_link,
+                                     consent_status, consent_answer, unpair, forget_pairing, edit_device, set_startup, export_diagnostics, disconnect, reconnect,
                                      lock, unlock, save_settings, set_power_permission,
                                      set_terminal_permission, end_terminal, transfer_status,
                                      set_transfer_policy, cancel_transfer, send_file, quit_app,
@@ -58,6 +58,7 @@ The host app connects out to the dashboard over WebSocket: `/api/enroll` while p
 
 Dashboard server (`apps/dashboard/server`), beyond sign-in and the device relay in `devices.ts`:
 
+- `pairing.ts`, `pairing-code.ts`, `pairing-pin.ts`: Add device's one-time codes, the `/api/enroll` exchange, temporary devices and the policy on who may add devices. See [pairing](security.md#pairing-and-device-credentials).
 - `permissions.ts`: access modes, per-device privacy policy, per-person permissions, roles and temporary overrides.
 - `power.ts`: owner-only restart, sleep and shut down requests relayed to a host.
 - `transfer.ts`: clipboard and file transfer relayed between viewer and host.
@@ -71,7 +72,7 @@ Dashboard server (`apps/dashboard/server`), beyond sign-in and the device relay 
 - `browsers.ts`: a signed-in person's own browser sessions, which they can sign out.
 - `server-config.ts`, `tls.ts`, `backup.ts`, `managed.ts`, `diagnostics.ts`, `diagnostics-routes.ts`: Remote Server's `server.json`, the `lan` mode certificate, `.rsbak` backups, what a running server does for the CLI (log file, status file, stop request, daily backup), and the checks and repairs shared with the CLI and the owner's `/api/diagnostics`.
 
-Host app (`apps/desktop/src`): `policy.rs` (viewer permissions), `power.rs` (power actions), `wake.rs` (adapter reports and magic packets), `terminal.rs` (PowerShell terminal in a pseudoconsole), `settings.rs` (`settings.json` and the emergency lock), `transfer.rs` (clipboard and files), `virtual_display.rs` (the virtual display, see [below](#virtual-display)) and `tray.rs` (notification area icon, notifications, single instance), beside `bridge.rs`, `credstore.rs`, `platform.rs` and `updates.rs`.
+Host app (`apps/desktop/src`): `policy.rs` (viewer permissions), `power.rs` (power actions), `wake.rs` (adapter reports and magic packets), `terminal.rs` (PowerShell terminal in a pseudoconsole), `settings.rs` (`settings.json` and the emergency lock), `transfer.rs` (clipboard and files), `virtual_display.rs` (the virtual display, see [below](#virtual-display)) and `tray.rs` (notification area icon, notifications, single instance), `pairing_code.rs` and `deeplink.rs` (pairing codes and links), `consent.rs` (ask before each connection), beside `bridge.rs`, `credstore.rs`, `platform.rs` and `updates.rs`.
 
 Dashboard page (`apps/dashboard/src`): `pages/` for devices, sessions, the connect and session pages, history, files, terminal, users, settings and account; `lib/stream.ts` and `lib/stream-adapt.ts` for the viewer and its adaptation; `lib/shortcuts.ts` (custom shortcuts), `lib/native-touch.ts`, `lib/preferences.ts` (viewer settings backup) and `lib/vt.ts` (the terminal's small VT emulator).
 

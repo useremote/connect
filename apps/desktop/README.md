@@ -39,8 +39,11 @@ The main window shows **Health**, **Pair**, **Access** and **Updates**. Use **St
 ```text
 src/main.rs         commands, device storage, dashboard setup, update check, tests
 src/bridge.rs       dashboard connection, pairing, engine relay
-src/tls.rs          TLS: platform verifier, certificate pins and the pinned enroll MACs
-src/deeplink.rs     remote-host:// links: strict parsing
+src/tls.rs          TLS: platform verifier, certificate pins and the enroll MACs
+src/pairing_code.rs pairing codes from Add device: strict parsing
+src/deeplink.rs     remote-host://pair links: strict parsing
+src/dashboard.rs    dashboard address and the "Pair with <host>?" confirmation
+src/consent.rs      Ask me before each connection
 src/level.rs        capability level: the machine file and this user's narrowing
 src/checks.rs       Run tests and Fix issues
 src/credstore.rs    device credential storage
