@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs, parseLog, setSetting } from "./main.ts";
-import { autostartPlan, openFileCommand, openFolderCommand, openWithCommand, revealCommand, signInCommand, RUN_KEY } from "./system.ts";
+import { autostartPlan, openFileCommand, openFolderCommand, openWithCommand, resourcePercents, revealCommand, signInCommand, RUN_KEY } from "./system.ts";
 import { defaultSettings } from "../../dashboard/server/server-config.ts";
 import { lockHolder, parseElapsed, processInfo, sameServer, stopServer, CliError } from "./lifecycle.ts";
 import { holdMaintenance } from "../../dashboard/server/maintenance.ts";
@@ -30,7 +30,11 @@ test("start, status, backup and restore while running, stop", { timeout: 120_000
   const setup = await rs(dir, "setup", "--mode", "local", "--port", String(PORT));
   assert.equal(setup.ok, true);
   assert.equal(setup.origin, `http://localhost:${PORT}`);
-  assert.equal((await rs(dir, "status")).state, "stopped");
+  const stopped = await rs(dir, "status");
+  assert.equal(stopped.state, "stopped");
+  assert.equal(stopped.cpuPercent, null);
+  assert.equal(stopped.memoryPercent, null);
+  assert.ok(stopped.diskPercent > 0 && stopped.diskPercent <= 100, "the data drive's use is known while stopped");
 
   const started = await rs(dir, "start");
   assert.equal(started.ok, true, started.error);
@@ -41,6 +45,9 @@ test("start, status, backup and restore while running, stop", { timeout: 120_000
     const status = await rs(dir, "status");
     assert.equal(status.state, "running");
     assert.equal(status.pid, started.status.pid);
+    // Resources are three percentages of this computer and nothing more.
+    for (const key of ["cpuPercent", "memoryPercent", "diskPercent"]) assert.ok(status[key] >= 0 && status[key] <= 100, key);
+    assert.ok(!("memoryBytes" in status) && !("systemMemoryBytes" in status));
     // No Owner yet: status shows the setup code and the address that carries it in the fragment.
     assert.match(status.setupCode, /^([0-9A-Z]{4}-){7}[0-9A-Z]{4}$/);
     assert.equal(status.setupUrl, `http://localhost:${PORT}/#setup=${status.setupCode}`);
@@ -115,6 +122,15 @@ test("config set applies a mode switch's follow-on settings", () => {
   assert.equal(setSetting(defaultSettings(), "startup.atSignIn", "on").startup.atSignIn, true);
   assert.throws(() => setSetting(defaultSettings(), "mode", "proxy"), /publicUrl/);
   assert.throws(() => setSetting(defaultSettings(), "colour", "red"), /Unknown setting/);
+});
+
+test("resources are percentages of the whole computer", () => {
+  // 150% of one core on 8 cores; 1 GiB of 16 GiB; 600 of 1000 blocks used.
+  assert.deepEqual(resourcePercents({ cpu: 150, rss: 1024 ** 3 }, 8, 16 * 1024 ** 3, { blocks: 1000, bfree: 400 }),
+    { cpuPercent: 18.8, memoryPercent: 6.3, diskPercent: 60 });
+  assert.deepEqual(resourcePercents(null, 8, 1, null), { cpuPercent: null, memoryPercent: null, diskPercent: null });
+  assert.equal(resourcePercents({ cpu: 900, rss: 1 }, 4, 1, null).cpuPercent, 100, "never over 100");
+  assert.equal(resourcePercents({ cpu: 1, rss: 1 }, 0, 0, { blocks: 0, bfree: 0 }).memoryPercent, null, "nothing to divide by");
 });
 
 test("arguments and log lines", () => {

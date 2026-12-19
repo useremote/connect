@@ -3,7 +3,7 @@
 // with --json and reads one JSON object back ({ ok: true, ... } or { ok: false, error }). See docs/server.md.
 import { createInterface } from "node:readline/promises";
 import { existsSync, readFileSync, statSync, writeFileSync, openSync, readSync, closeSync } from "node:fs";
-import { hostname, totalmem } from "node:os";
+import { hostname } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
@@ -17,7 +17,7 @@ import { PrivateFileError, writePrivateFile } from "../../dashboard/server/priva
 import { applyFix, FIXES, FixError, redact, redactText, runDiagnostics, type Check, type Context } from "../../dashboard/server/diagnostics.ts";
 import { LOG_FILE } from "../../dashboard/server/managed.ts";
 import { CliError, serverState, startServer, stopServer, type Paths } from "./lifecycle.ts";
-import { applyAutostart, launch, openFolderCommand, revealCommand, signInCommand } from "./system.ts";
+import { applyAutostart, launch, openFolderCommand, resources, revealCommand, signInCommand } from "./system.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const dashboardRoot = join(here, "..", "..", "dashboard");
@@ -150,9 +150,7 @@ function statusData(paths: Paths) {
     listen: s.status?.listen ?? null,
     pin: s.status?.pin ?? cert?.pin ?? null,
     connected: s.status?.connected ?? 0,
-    memoryBytes: s.status?.rss ?? null,
-    systemMemoryBytes: totalmem(),
-    cpuPercent: s.status?.cpu ?? null,
+    ...resources(s.status && s.state !== "stopped" ? { cpu: s.status.cpu, rss: s.status.rss } : null, paths.dataDir),
     version: s.status?.version ?? versionInfo().version,
     dataDir: paths.dataDir,
     database: { path: activityFile(paths.authFile), bytes: existsSync(activityFile(paths.authFile)) ? statSync(activityFile(paths.authFile)).size : 0 },
@@ -429,7 +427,9 @@ async function main(argv: string[]) {
         ["Mode", s.mode],
         ["Listening on", s.listen ?? "-"],
         ["Connected", String(s.connected)],
-        ["CPU / memory", s.memoryBytes ? `${s.cpuPercent}% / ${size(s.memoryBytes)}` : "-"],
+        ["CPU", s.cpuPercent === null ? "-" : `${s.cpuPercent}%`],
+        ["Memory", s.memoryPercent === null ? "-" : `${s.memoryPercent}%`],
+        ["Disk", s.diskPercent === null ? "-" : `${s.diskPercent}% used`],
         ["Certificate pin", s.pin ?? "-"],
         ...(s.setupCode ? [["Setup code", s.setupCode] as [string, string], ["Set up at", s.setupUrl ?? "-"] as [string, string]] : []),
         ["Version", s.version],

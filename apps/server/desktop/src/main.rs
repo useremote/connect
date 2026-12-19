@@ -6,8 +6,9 @@
 //! file manager, the notification area icon, and staying open when its window closes. The window never passes a file
 //! path: file actions are typed operations whose paths come from the CLI or a native dialog.
 //!
-//! Node: REMOTE_SERVER_NODE, then `node/node.exe` beside the app (the release sidecar, see docs/server.md), then `node`
-//! from PATH. The CLI: REMOTE_SERVER_CLI, then `cli/main.ts` beside the app, then the checkout's apps/server/cli.
+//! Node: REMOTE_SERVER_NODE, then `node/node.exe` beside the app (bundled by the installer, see docs/server.md), then
+//! `node` from PATH. The CLI: REMOTE_SERVER_CLI, then `server/apps/server/cli/main.ts` beside the app (bundled), then
+//! the checkout's apps/server/cli. One copy runs per Windows user: a second launch shows the first one's window.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::path::{Path, PathBuf};
@@ -50,7 +51,7 @@ fn cli_path() -> PathBuf {
     if let Some(p) = std::env::var_os("REMOTE_SERVER_CLI") {
         return PathBuf::from(p);
     }
-    match exe_dir().map(|d| d.join("cli").join("main.ts")) {
+    match exe_dir().map(|d| d.join("server").join("apps").join("server").join("cli").join("main.ts")) {
         Some(p) if p.is_file() => p,
         _ => PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../cli/main.ts")),
     }
@@ -207,6 +208,22 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Sen
     tauri::async_runtime::spawn_blocking(f).await.map_err(|e| e.to_string())?
 }
 
+/// The database must exist before anything opens or shows it: Explorer would otherwise open a default folder and
+/// the Open with chooser would offer to open nothing.
+fn existing_database(path: &str) -> Result<&str, String> {
+    if Path::new(path).is_file() {
+        Ok(path)
+    } else {
+        Err("There is no database yet. It is created when the server first records activity.".into())
+    }
+}
+
+/// What "Open file" runs for the database and what it answers: "opened" (its app), or "open-with" (Windows asks).
+fn open_database_plan(path: &str, associated: bool) -> Result<((String, Vec<String>), &'static str), String> {
+    let path = existing_database(path)?;
+    Ok((open_file_plan(path, associated)?, if associated { "opened" } else { "open-with" }))
+}
+
 /// Opens the activity database with its app. Answers "opened" or "open-with" (Windows asked which app to use).
 #[tauri::command]
 async fn open_database() -> Result<String, String> {
@@ -216,8 +233,9 @@ async fn open_database() -> Result<String, String> {
         let associated = has_association(&path);
         #[cfg(not(windows))]
         let associated = true;
-        spawn_detached(open_file_plan(&path, associated)?)?;
-        Ok(if associated { "opened".into() } else { "open-with".into() })
+        let (command, answer) = open_database_plan(&path, associated)?;
+        spawn_detached(command)?;
+        Ok(answer.into())
     })
     .await
 }
@@ -225,7 +243,11 @@ async fn open_database() -> Result<String, String> {
 /// Shows the activity database selected in its folder.
 #[tauri::command]
 async fn show_database() -> Result<(), String> {
-    blocking(|| spawn_detached(reveal_command(&cli_string(&["db", "path"], "path")?))).await
+    blocking(|| {
+        let path = cli_string(&["db", "path"], "path")?;
+        spawn_detached(reveal_command(existing_database(&path)?))
+    })
+    .await
 }
 
 #[tauri::command]
@@ -431,10 +453,66 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
+/// One running copy per Windows user. A second launch asks the first to show its window, unless it was started
+/// minimized (at sign-in), and exits: two copies would each start the server and draw two icons. Returns false when
+/// another copy runs. `Local\` names are this session's.
+#[cfg(windows)]
+fn claim_instance(show_first: bool, on_show: impl Fn() + Send + 'static) -> bool {
+    use windows_sys::Win32::{
+        Foundation::{ERROR_ALREADY_EXISTS, GetLastError},
+        System::Threading::{CreateEventW, INFINITE, SetEvent, WaitForSingleObject},
+    };
+    let wide: Vec<u16> = instance_name().encode_utf16().chain([0]).collect();
+    // SAFETY: a NUL-terminated name and default security. The handle stays open for the life of the process.
+    let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, wide.as_ptr()) };
+    if event.is_null() {
+        return true; // Can't tell: run rather than refuse to start.
+    }
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        if show_first {
+            // SAFETY: a valid event handle from CreateEventW.
+            unsafe { SetEvent(event) };
+        }
+        return false;
+    }
+    let handle = event as usize;
+    std::thread::spawn(move || {
+        // SAFETY: the handle is never closed while the process runs.
+        while unsafe { WaitForSingleObject(handle as _, INFINITE) } == 0 {
+            on_show();
+        }
+    });
+    true
+}
+
+#[cfg(not(windows))]
+fn claim_instance(_: bool, _: impl Fn() + Send + 'static) -> bool {
+    true
+}
+
+/// The instance event's name. Test runs (REMOTE_SERVER_INSTANCE) use their own.
+fn instance_name() -> String {
+    match std::env::var("REMOTE_SERVER_INSTANCE") {
+        Ok(suffix) if cfg!(debug_assertions) && !suffix.is_empty() => format!("Local\\dev.remote.server.open.{suffix}"),
+        _ => "Local\\dev.remote.server.open".into(),
+    }
+}
+
+static APP: std::sync::OnceLock<AppHandle> = std::sync::OnceLock::new();
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let minimized = args.iter().any(|a| a == "--minimized");
     let autostart = args.iter().any(|a| a == "--autostart");
+    let first = claim_instance(!minimized, || {
+        if let Some(app) = APP.get() {
+            let handle = app.clone();
+            let _ = app.run_on_main_thread(move || show_main(&handle));
+        }
+    });
+    if !first {
+        return;
+    }
     tauri::Builder::default()
         // The window only ever shows its own page.
         .plugin(tauri::plugin::Builder::<tauri::Wry>::new("local-navigation")
@@ -444,6 +522,7 @@ fn main() {
             }).build())
         .plugin(tauri_plugin_dialog::init())
         .setup(move |app| {
+            let _ = APP.set(app.handle().clone());
             let tray = build_tray(app.handle()).is_ok();
             if autostart {
                 // Started at sign-in: bring the server up whether or not the window shows.
@@ -541,6 +620,59 @@ mod tests {
             assert!(args[2].contains("'C:\\it''s\\main.ts' logs --follow"));
             assert_eq!(console_command("node", "cli", true).0, "wt.exe");
         }
+    }
+
+    #[test]
+    fn the_database_opens_only_once_it_exists() {
+        let dir = std::env::temp_dir().join(format!("remote-server-db-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("auth.json.activity.sqlite");
+        let path = db.to_string_lossy().into_owned();
+        let _ = std::fs::remove_file(&db);
+        assert!(open_database_plan(&path, true).unwrap_err().contains("no database yet"));
+        assert!(existing_database(&path).is_err(), "show in folder waits for the file too");
+        assert!(existing_database(&dir.to_string_lossy()).is_err(), "a folder isn't the database");
+        std::fs::write(&db, b"SQLite format 3\0").unwrap();
+        let (command, answer) = open_database_plan(&path, true).unwrap();
+        assert_eq!(answer, "opened");
+        assert_eq!(command, open_file_plan(&path, true).unwrap());
+        if cfg!(windows) {
+            // No app for the type: Windows' Open with chooser, never an error or a guess.
+            let (command, answer) = open_database_plan(&path, false).unwrap();
+            assert_eq!(answer, "open-with");
+            assert_eq!(command, ("rundll32.exe".to_string(), vec!["shell32.dll,OpenAs_RunDLL".to_string(), path.clone()]));
+            assert_eq!(reveal_command(existing_database(&path).unwrap()), ("explorer.exe".to_string(), vec![format!("/select,{path}")]));
+        } else if !cfg!(target_os = "macos") {
+            assert!(open_database_plan(&path, false).unwrap_err().contains("SQLite viewer"));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn association_lookup_tells_known_from_unknown_types() {
+        assert!(!has_association(r"C:\x\file.remote-no-such-type-7f3a"), "an unregistered type has no app");
+        assert!(!has_association(r"C:\x\no-extension"), "no extension, no app");
+        // Every Windows install opens .txt files.
+        assert!(has_association(r"C:\x\notes.txt"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_second_copy_hands_over_to_the_first() {
+        use std::sync::{Arc, atomic::AtomicUsize};
+        // SAFETY of the environment change: this test is the only one that reads REMOTE_SERVER_INSTANCE.
+        unsafe { std::env::set_var("REMOTE_SERVER_INSTANCE", format!("test.{}", std::process::id())) };
+        let shown = Arc::new(AtomicUsize::new(0));
+        let counter = shown.clone();
+        assert!(claim_instance(true, move || { counter.fetch_add(1, Ordering::SeqCst); }), "the first copy runs");
+        assert!(!claim_instance(false, || {}), "a minimized second copy exits without showing the first");
+        assert!(!claim_instance(true, || {}), "a second copy exits");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while shown.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(shown.load(Ordering::SeqCst), 1, "only the shown launch brings the first window forward");
     }
 
     #[test]

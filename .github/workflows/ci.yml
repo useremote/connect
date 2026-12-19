@@ -29,6 +29,8 @@ jobs:
       - run: npm ci
       - run: npm run check
       - run: node --test apps/dashboard/server/*.test.ts
+      # The Remote Server installer bundle's checksum, import and package closure rules.
+      - run: node --test apps/server/desktop/scripts/*.test.mjs
       - run: npm run build
 
   desktop:

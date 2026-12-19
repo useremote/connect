@@ -1,8 +1,8 @@
 // Operating system integration for the CLI: showing files, and starting Remote Server when the user signs in.
 // The commands are built by pure functions so tests check them without opening anything.
 import { spawn } from "node:child_process";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { existsSync, mkdirSync, rmSync, statfsSync, writeFileSync } from "node:fs";
+import { availableParallelism, homedir, totalmem } from "node:os";
 import { dirname, join } from "node:path";
 import { run } from "../../dashboard/server/diagnostics.ts";
 
@@ -95,4 +95,31 @@ export async function applyAutostart(on: boolean, command: string[]) {
     mkdirSync(dirname(plan.path), { recursive: true });
     writeFileSync(plan.path, plan.body);
   }
+}
+
+// ---------- resources ----------
+
+const percent = (part: number, whole: number) => (whole > 0 ? Math.min(100, Math.round((part / whole) * 1000) / 10) : null);
+
+/**
+ * The three numbers the app and `status` show, as percentages of this computer: the server's CPU across every core,
+ * its memory, and how full the data folder's drive is. CPU and memory are null while it isn't running.
+ */
+export function resourcePercents(server: { cpu: number; rss: number } | null, cores: number, memory: number,
+  disk: { blocks: number; bfree: number } | null) {
+  return {
+    cpuPercent: server ? percent(server.cpu, 100 * Math.max(1, cores)) : null,
+    memoryPercent: server ? percent(server.rss, memory) : null,
+    diskPercent: disk ? percent(disk.blocks - disk.bfree, disk.blocks) : null,
+  };
+}
+
+/** resourcePercents for the running server's report and the drive that holds `dataDir`. */
+export function resources(server: { cpu: number; rss: number } | null, dataDir: string) {
+  let disk: { blocks: number; bfree: number } | null = null;
+  try {
+    const s = statfsSync(existsSync(dataDir) ? dataDir : dirname(dataDir));
+    disk = { blocks: Number(s.blocks), bfree: Number(s.bfree) };
+  } catch {}
+  return resourcePercents(server, availableParallelism(), totalmem(), disk);
 }

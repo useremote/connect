@@ -40,3 +40,4 @@ test-results/
 apps/server/desktop/target/
 apps/server/desktop/gen/
 apps/server/ui/preview/
+apps/server/desktop/bundle/

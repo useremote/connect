@@ -30,17 +30,27 @@ npm run build -w apps/server/ui
 cd apps/server/desktop && cargo build --release   # target/release/Remote Server.exe
 ```
 
-The app runs the CLI with Node from PATH. Until the installer bundles Node and the server (below), install Node 26 on the server computer, or set `REMOTE_SERVER_NODE` and `REMOTE_SERVER_CLI`.
+A checkout build runs the CLI with Node from PATH, or `REMOTE_SERVER_NODE` and `REMOTE_SERVER_CLI`.
 
-### Not done yet: a self-contained installer
+### Installer
 
-`cargo build --release` / `tauri build` makes an installer with the app alone: no Node, CLI or dashboard. What is still to do, in this order:
+The installer carries everything the server needs, so a fresh computer needs nothing else installed:
 
-1. A build script (`apps/server/desktop/scripts/bundle.mjs`, run before `tauri build`) that downloads a pinned Node 26 release for each target (`node-v26.x.y-win-x64.zip` first) into `apps/server/desktop/bundle/node/`, checking it against a SHA-256 written in the script (and nodejs.org's signed `SHASUMS256.txt`). It is never committed; add `apps/server/desktop/bundle/` to `.gitignore`.
-2. The same script stages the server: `apps/dashboard/server`, `apps/dashboard/dist`, `apps/dashboard/package.json`, `apps/server/cli`, `packages/shared`, and the production `node_modules` they import (`npm ci --omit=dev --workspace apps/dashboard --workspace apps/server` into a staging folder, with `@remote/shared` copied in, not linked). Test files (`*.test.ts`) are left out.
-3. `tauri.conf.json`: `bundle.resources` maps the staged folder to `server/` and the Node folder to `node/`.
-4. `main.rs` `node_path()` and `cli_path()` look in the app's resource folder (`app.path().resource_dir()`) before the checks they make today, so the bundled copies win; `REMOTE_SERVER_NODE` and `REMOTE_SERVER_CLI` still override them.
-5. The CLI's `serverMain()` finds `server/apps/dashboard/server/main.ts` beside itself, as it does in a checkout, so no change is needed there; check that `dist` is found relative to it.
+```sh
+npm ci
+npm run build -w apps/dashboard
+node apps/server/desktop/scripts/bundle.mjs --installer   # target/release/bundle/nsis/Remote Server_<version>_x64-setup.exe
+```
+
+`bundle.mjs` stages `apps/server/desktop/bundle/` (never committed) and `--installer` then runs `tauri build` with `tauri.installer.conf.json`, which adds the staged folders as resources. Without `--installer` it only stages.
+
+- `node/`: `node.exe` and its license from a pinned Node 26 release (`NODE` in the script). The zip is downloaded from nodejs.org once into `bundle/cache`. A download must match both the SHA-256 pinned in the script and the release's `SHASUMS256.txt`, and a cached zip is checked against the pin on every run. To move to a newer Node 26, change the version and hash together from that release's `SHASUMS256.txt`.
+- `server/`: in the repository's layout, the dashboard server and the CLI (no tests), every repository file they load by a relative path, `apps/dashboard/dist`, and in `node_modules` only the packages the server code imports and their dependencies, copied from this checkout's `npm ci` install. The workspace packages `@remote/shared` and `@remote/engine-client` are copied with their types stripped, since Node doesn't strip types inside `node_modules`, and the engine's JavaScript they import comes along with the engine's GPL notices.
+- `remote-server.cmd`: runs the bundled CLI with the bundled Node, for the same commands from a console: `"%LOCALAPPDATA%\Programs\Remote Server\remote-server.cmd" status`.
+
+Before building, the script runs the bundled CLI (`version`) and loads the server's modules with the bundled Node, so a missing file or package fails the build rather than the installed app. The app finds `node\node.exe` and `server\apps\server\cli\main.ts` beside itself; the CLI starts the server with the Node that runs it, so the bundled one throughout.
+
+The app runs as one copy per Windows user. Opening it again shows the running copy's window; a launch at sign-in while it runs does nothing.
 
 ## Choosing how it is reached
 
@@ -100,7 +110,7 @@ Every command takes `--json` (one JSON object, `{ "ok": true, ... }` or `{ "ok":
 | `start` | Starts the server in the background and waits until it serves. Refuses a bad `server.json`, a port in use (naming the program using it) or an unbuilt dashboard |
 | `stop` | Asks the server to stop, then ends it by force after 10 seconds, but only if that process is still the server (see below) |
 | `restart` | `stop`, then `start` |
-| `status` | State, address, mode, uptime, connected computers, CPU and memory, certificate pin, version, data folder, and the setup code while there is no Owner |
+| `status` | State, address, mode, uptime, connected computers, resources (the server's CPU and memory and the data drive's use, each a percentage of this computer), certificate pin, version, data folder, and the setup code while there is no Owner |
 | `setup [--mode local\|lan\|proxy] [--port n] [--public-url url] [--lan-address ip] [--start]` | Writes `server.json` for a mode; asks when run in a terminal without `--mode` |
 | `diagnose [--fix] [--yes]` | Runs the checks below. `--fix` applies fixes that need no confirmation; with `--yes`, all of them |
 | `diagnose export [file]` | Saves a JSON report with checks, settings, status and the last 300 log lines, secrets removed |

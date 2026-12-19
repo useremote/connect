@@ -367,7 +367,7 @@ function App() {
     <Banner variant="error" icon={<WarningCircleIcon />} title="The settings file has a problem" description={status.settingsError}
       action={<Banner.Action variant="secondary" onClick={() => go("diagnostics")}>Open diagnostics</Banner.Action>} />
   );
-  const memoryShare = status.memoryBytes ? (status.memoryBytes / status.systemMemoryBytes) * 100 : 0;
+  const meter = (value: number | null, stopped = "Not running") => ({ value: value ?? 0, customValue: value === null ? stopped : `${value}%` });
 
   const overview = (
     <>
@@ -395,18 +395,17 @@ function App() {
       </Section>
       <Section title="Resources">
         <Row>
-          <div className="grid flex-1 grid-cols-2 gap-6 py-1">
-            <Meter label="CPU" value={running ? Math.min(100, status.cpuPercent ?? 0) : 0} customValue={running ? `${status.cpuPercent ?? 0}%` : "Not running"} />
-            <Meter label="Memory" value={running ? memoryShare : 0} customValue={running && status.memoryBytes ? `${size(status.memoryBytes)} of ${size(status.systemMemoryBytes)}` : "Not running"} />
+          <div className="grid flex-1 grid-cols-3 gap-6 py-1">
+            <Meter label="CPU" {...meter(running ? status.cpuPercent : null)} />
+            <Meter label="Memory" {...meter(running ? status.memoryPercent : null)} />
+            <Meter label="Disk" {...meter(status.diskPercent, "Unknown")} />
           </div>
         </Row>
-        <Fact label="Database" action={<Button size="sm" onClick={() => go("database")}>Manage</Button>}>
-          <span className="tabular-nums">{status.database.bytes ? size(status.database.bytes) : "Not created yet"}</span>
-        </Fact>
       </Section>
       <Section title="Maintenance">
         <NavRow label="Diagnostics" value={checks === null ? "Checking…" : problems.length ? `${problems.length} ${problems.length === 1 ? "issue" : "issues"}` : "All checks passed"}
           tone={checks === null ? undefined : problems.length ? "warn" : "ok"} onClick={() => go("diagnostics")} />
+        <NavRow label="Database" value={status.database.bytes ? size(status.database.bytes) : "Not created yet"} onClick={() => go("database")} />
         <NavRow label="Logs" value={logs.at(-1)?.text.split("\n")[0] ?? "No entries"} onClick={() => go("logs")} />
         <NavRow label="Backups" value={backups[0] ? `Last backup ${lowerFirst(day(backups[0].createdAt))}` : "No backups yet"} onClick={() => go("backups")} />
       </Section>
