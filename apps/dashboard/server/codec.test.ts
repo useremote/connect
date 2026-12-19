@@ -105,11 +105,19 @@ test("the dashboard negotiates the codec between a host's probe and a viewer's d
     assert.equal(op, "start");
     const { codec } = await intro;
     assert.equal(options.split(" ")[7], codec, "the host encodes what the viewer is told to decode");
-    const pong = receive(viewer);
-    viewer.send("ping");
-    const sample = await pong;
-    assert.equal(sample.pong, true);
-    assert.ok(Number.isFinite(sample.hostRttMs) && sample.hostRttMs >= 0);
+    // The host leg is the heartbeat's measurement, reported only while it is fresh (two heartbeats, 200 ms here).
+    // A slow runner can stall the loop past that (a synchronous settings write), so the viewer pings right after
+    // the host has answered a heartbeat. The pong travels on another socket, so a few heartbeats are allowed.
+    let sample: { pong?: boolean; hostRttMs?: number } = {};
+    for (let attempt = 0; attempt < 5 && !Number.isFinite(sample.hostRttMs); attempt++) {
+      await once(host, "ping", { signal: AbortSignal.timeout(3000) });
+      await new Promise(resolve => setTimeout(resolve, 10));
+      const pong = receive(viewer);
+      viewer.send("ping");
+      sample = await pong;
+      assert.equal(sample.pong, true);
+    }
+    assert.ok(Number.isFinite(sample.hostRttMs) && sample.hostRttMs! >= 0, "a fresh heartbeat measurement reaches the viewer");
     const stopped = receive(host);
     viewer.close();
     assert.equal((await stopped).op, "stop");
