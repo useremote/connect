@@ -128,6 +128,8 @@ struct Connection {
 
 /// A pairing link that arrived (at launch or from a second launch, tray.rs) and waits for the window to show it.
 static PENDING_LINK: Mutex<Option<String>> = Mutex::new(None);
+/// The installer's higher level, waiting for this user (level::installer_choice).
+static LEVEL_OFFER: Mutex<Option<level::Level>> = Mutex::new(None);
 
 /// Keeps a `remote-host://` link for the window, which asks before anything happens. A newer link replaces it.
 pub fn receive_link(link: String) {
@@ -190,6 +192,10 @@ struct Status {
     /// What people may do here at most (level.rs), and what an administrator saved, which may wait for a restart.
     level: level::Level,
     level_saved: level::Level,
+    /// Lowered for this user but not locked for the computer (level::unlocked): the window says so until it is.
+    level_unlocked: bool,
+    /// A higher level the installer chose, until this user applies or declines it (level::installer_choice).
+    level_offer: Option<level::Level>,
     /// A pairing link waits for take_pair_link.
     pending_link: bool,
     /// This computer asks before each connection: the setting, or always for a temporary pairing (consent.rs).
@@ -410,6 +416,8 @@ impl Host {
             build_channel: channel::build_id(),
             level: level::current(),
             level_saved: level::saved(),
+            level_unlocked: level::unlocked(),
+            level_offer: *LEVEL_OFFER.lock().unwrap_or_else(|e| e.into_inner()),
             pending_link: PENDING_LINK.lock().unwrap_or_else(|e| e.into_inner()).is_some(),
             level_notice: self.dir().filter(|d| level::notice_pending(d)).map_or_else(Vec::new, |d| {
                 level::lost(level::current(), terminal::switched_on(d), self.settings.lock().unwrap().allow.elevated)
@@ -866,36 +874,88 @@ fn dismiss_level_notice(host: State<Host>) -> Result<Status, String> {
     Ok(host.status())
 }
 
-/// Changes what people may do on this computer at most (level.rs). Lowering saves this user's narrowing and applies
-/// at once, ending what the new level no longer allows; raising asks Windows for an administrator to write the machine
-/// file and applies at the next launch.
+/// Changes what people may do on this computer at most (level.rs, plan). Lowering saves this user's narrowing and
+/// applies at once, ending what the new level no longer allows, then asks Windows for an administrator to lock it when
+/// the machine file says more; without one it stays lowered but unlocked, which the status shows. Raising asks for an
+/// administrator only when the machine file doesn't allow the new level, and applies at the next launch.
 #[tauri::command]
 async fn set_level(host: State<'_, Host>, level: String) -> Result<Status, String> {
     let level = level::Level::parse(&level).ok_or("Choose View only, Control or Administrative.")?;
+    change_level(&host, level).await?;
+    Ok(host.status())
+}
+
+async fn change_level(host: &Host, target: level::Level) -> Result<(), String> {
     let dir = host.dir().ok_or("Cannot locate host settings.")?.to_path_buf();
-    match level::change(level::saved(), level) {
-        level::Change::None => {}
-        level::Change::Lower => level::lower_for_user(&dir, level)?,
-        level::Change::Raise => {
-            #[cfg(all(windows, not(test)))]
-            {
-                let code = tauri::async_runtime::spawn_blocking(move || vdd::set_level(level)).await.map_err(|e| e.to_string())??;
-                match code {
-                    0 => {}
-                    1223 => return Err("Windows didn't get an administrator's permission, so nothing changed.".into()),
-                    170 => return Err("Another change is running. Try again in a moment.".into()),
-                    code => return Err(format!("Couldn't save the level (code {code}).")),
-                }
-            }
-            level::raised_for_user(&dir, level)?;
+    let lowering = target < level::saved();
+    let plan = level::plan(level::machine_file(), level::user(), target);
+    level::apply_user(&dir, plan.user)?;
+    apply_level(host);
+    if let Some(machine) = plan.machine {
+        match write_machine_level(machine).await {
+            Ok(()) => level::settle(&dir, level::machine(), target)?,
+            // Lowered already: the status says it isn't locked, and the window offers to try again.
+            Err(_) if lowering => {}
+            Err(e) => return Err(e),
         }
+        apply_level(host);
     }
+    Ok(())
+}
+
+/// Locks a lower level this user saved by writing the machine file at it (level::unlocked).
+#[tauri::command]
+async fn lock_level(host: State<'_, Host>) -> Result<Status, String> {
+    if level::unlocked() {
+        let dir = host.dir().ok_or("Cannot locate host settings.")?.to_path_buf();
+        let target = level::saved();
+        write_machine_level(target).await?;
+        level::settle(&dir, level::machine(), target)?;
+        apply_level(&host);
+    }
+    Ok(host.status())
+}
+
+/// Applies or declines the higher level the installer chose (level::installer_choice), then forgets it.
+#[tauri::command]
+async fn answer_level_offer(host: State<'_, Host>, apply: bool) -> Result<Status, String> {
+    let offer = *LEVEL_OFFER.lock().unwrap_or_else(|e| e.into_inner());
+    if let (true, Some(target)) = (apply, offer) {
+        change_level(&host, target).await?;
+    }
+    *LEVEL_OFFER.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = fs::remove_file(exe.with_file_name(level::PENDING_FILE));
+    }
+    Ok(host.status())
+}
+
+/// Re-reads the level and hands the result to the stream now running, if any.
+fn apply_level(host: &Host) {
     level::refresh();
     if let Some(bridge) = host.current() {
         bridge.set_policy(host.policy());
         bridge.refresh();
     }
-    Ok(host.status())
+}
+
+/// The machine file at `level` through the elevated helper, after a UAC prompt (installer-level.ps1).
+async fn write_machine_level(level: level::Level) -> Result<(), String> {
+    #[cfg(all(windows, not(test)))]
+    {
+        let code = tauri::async_runtime::spawn_blocking(move || vdd::set_level(level)).await.map_err(|e| e.to_string())??;
+        match code {
+            0 => Ok(()),
+            1223 => Err("Windows didn't get an administrator's permission, so nothing changed for the computer.".into()),
+            170 => Err("Another change is running. Try again in a moment.".into()),
+            code => Err(format!("Couldn't save the level for the computer (code {code}).")),
+        }
+    }
+    #[cfg(not(all(windows, not(test))))]
+    {
+        let _ = level;
+        Err("Saving the level for the computer needs Windows.".into())
+    }
 }
 
 /// Run tests: the dashboard checks (network, off the main thread) and this computer's own.
@@ -1490,8 +1550,7 @@ fn main() {
     if let Some(link) = link {
         receive_link(link);
     }
-    // Before anything reads the terminal, power or file switches, which it caps.
-    level::init();
+    // The level is View only until setup reads it, once this user's settings folder is known (level::init).
     platform::mark_started();
     let test_run = cfg!(debug_assertions) && std::env::var_os("REMOTE_TEST_DIR").is_some();
     if !test_run {
@@ -1525,8 +1584,14 @@ fn main() {
                 if let Err(error) = datadir::prepare(dir) {
                     datadir::refuse(dir, &error);
                 }
-                // This user's own narrowing of the level, before anything is offered (level.rs).
-                level::use_user_dir(dir);
+            }
+            // What people may do here, before anything reads the terminal, power or file switches, which it caps:
+            // View only without this user's settings folder (level.rs). Then the installer's choice, as this user.
+            level::init(dir.as_deref());
+            if let (Some(d), Ok(exe)) = (dir.as_deref(), std::env::current_exe()) {
+                let offer = level::installer_choice(&exe.with_file_name(level::PENDING_FILE), d, level::machine_file());
+                *LEVEL_OFFER.lock().unwrap_or_else(|e| e.into_inner()) = offer;
+                level::refresh();
             }
             // Shown whatever the notification setting, like an open terminal: what these allow is this account.
             if let Some((title, body)) = dir.as_deref().and_then(|d| launch_notice(terminal::opted_in(Some(d)), &power::opted_in(Some(d)))) {
@@ -1593,7 +1658,7 @@ fn main() {
             }
         })
         .invoke_handler(tauri::generate_handler![status, start, stop, edit_device, check_pairing_code, pair_with_code,
-            take_pair_link, set_level, dismiss_level_notice, run_checks, apply_fix, consent::consent_status, consent::consent_answer,
+            take_pair_link, set_level, lock_level, answer_level_offer, dismiss_level_notice, run_checks, apply_fix, consent::consent_status, consent::consent_answer,
             unpair, set_startup, export_diagnostics, check_update, install_update, open_release, finish_setup,
             disconnect, reconnect, lock, unlock, save_settings, set_power_permission, set_terminal_permission, end_terminal, open_settings, take_settings_request, set_settings_tab_active,
             vdd::vdd_status, vdd::vdd_install, vdd::vdd_uninstall, vdd::vdd_restart, virtual_display_status, edit_displays, set_virtual_display, set_virtual_display_dashboard,
@@ -1651,7 +1716,7 @@ mod tests {
             terminal: terminal::local_settings(None),
             wake: wake::local_status(),
             build_channel: "development",
-            level: level::Level::Control, level_saved: level::Level::Administrative, pending_link: false,
+            level: level::Level::Control, level_saved: level::Level::Administrative, level_unlocked: false, level_offer: None, pending_link: false,
             ask_first: false, temporary: false, level_notice: vec![],
         };
         let report = diagnostics(&status);

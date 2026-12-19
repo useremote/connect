@@ -299,8 +299,9 @@ FunctionEnd
 
 ;
 ; 5a. What people may do on this computer (src/level.rs, installer-hooks.nsh). Shown until an administrator has chosen
-; for the whole computer. View only and Control are this user's and need no administrator; Administrative is saved for
-; the whole computer after a UAC prompt. The current choice is preselected, so reinstalling changes nothing unasked.
+; for the whole computer. View only and Control need no administrator; Administrative is saved for the whole computer
+; after a UAC prompt. Remote Host applies the choice as the signed-in user and asks before raising a level, so a View
+; only choice from an earlier install is preselected and reinstalling changes nothing unasked.
 !include nsDialogs.nsh
 Var RemoteLevel
 Var RemoteLevelView
@@ -332,7 +333,7 @@ Function PageRemoteLevel
   Pop $RemoteLevelAdmin
   ${NSD_CreateLabel} 12u 81u -12u 18u "Also administrator windows, Ctrl+Alt+Del and the remote terminal."
   Pop $0
-  ${NSD_CreateLabel} 0 104u 100% 26u "View only and Control are saved for your Windows account. Administrative is saved for the whole computer, so Windows asks for an administrator's permission. Raising the level later asks again."
+  ${NSD_CreateLabel} 0 104u 100% 26u "Remote Host applies this when it opens, and asks you first if it is higher than before. Administrative is saved for the whole computer, so Windows asks for an administrator's permission."
   Pop $0
   ; A View only choice from an earlier install stays selected.
   StrCpy $1 ""
@@ -357,7 +358,7 @@ Function PageLeaveRemoteLevel
   ${IfThen} $0 == ${BST_CHECKED} ${|} StrCpy $RemoteLevel "view" ${|}
   ${NSD_GetState} $RemoteLevelAdmin $0
   ${If} $0 == ${BST_CHECKED}
-    MessageBox MB_OKCANCEL|MB_ICONINFORMATION "People who connect will be able to use administrator windows, Ctrl+Alt+Del and the remote terminal, when Remote Host settings allow them.$\n$\nWindows asks for an administrator's permission to save this for the whole computer. Without it, people get Control." IDOK +2
+    MessageBox MB_OKCANCEL|MB_ICONINFORMATION "People who connect will be able to use administrator windows, Ctrl+Alt+Del and the remote terminal, when Remote Host settings allow them.$\n$\nWindows asks for an administrator's permission to save this for the whole computer. Without it, nothing changes." IDOK +2
     Abort
     StrCpy $RemoteLevel "administrative"
   ${EndIf}

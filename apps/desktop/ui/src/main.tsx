@@ -96,6 +96,10 @@ type Status = {
   /** What people may do here at most (src/level.rs), and what an administrator saved, applied at the next launch. */
   level: Level;
   levelSaved: Level;
+  /** Lowered for this user but not locked for the computer, so someone could undo it (src/level.rs). */
+  levelUnlocked?: boolean;
+  /** A higher level the installer chose, until this user applies or keeps the current one. */
+  levelOffer?: Level | null;
   /** A remote-host:// pairing link waits for take_pair_link. */
   pendingLink: boolean;
   /** Asks before each connection (src/consent.rs): the setting, or always for a temporary pairing. */
@@ -1344,12 +1348,52 @@ function LevelNotice({ status, onStatus }: { status: Status; onStatus: (s: Statu
   );
 }
 
+/** The installer chose more than this user has now: applied only once they confirm (src/level.rs). */
+function LevelOffer({ status, onStatus }: { status: Status; onStatus: (s: Status) => void }) {
+  const [busy, setBusy] = useState<"apply" | "keep" | null>(null);
+  const [error, setError] = useState("");
+  const offer = status.levelOffer ?? "control";
+  const current = status.levelSaved;
+  const run = async (which: "apply" | "keep") => {
+    setBusy(which);
+    setError("");
+    try {
+      onStatus(await invoke<Status>("answer_level_offer", { apply: which === "apply" }));
+      if (which === "apply") tell("Saved", "Restart Remote Host to apply it.");
+    } catch (e) {
+      setError(message(e));
+    } finally {
+      setBusy(null);
+    }
+  };
+  return (
+    <Banner
+      variant="alert"
+      icon={<ShieldWarningIcon />}
+      title={`The installer chose ${levelLabel(offer)} for this computer`}
+      description={
+        <>
+          You have {levelLabel(current)} now. {levels.find(l => l.value === offer)?.hint}
+          {error && <span role="alert" className="block text-kumo-danger">{error}</span>}
+        </>
+      }
+      action={
+        <>
+          <Banner.Action variant="secondary" loading={busy === "keep"} disabled={busy !== null} onClick={() => void run("keep")}>Keep {levelLabel(current)}</Banner.Action>
+          <Banner.Action variant="primary" loading={busy === "apply"} disabled={busy !== null} onClick={() => void run("apply")}>Allow {levelLabel(offer)}</Banner.Action>
+        </>
+      }
+    />
+  );
+}
+
 function LevelSection({ status, onStatus }: { status: Status | null; onStatus: (s: Status) => void }) {
   const [open, setOpen] = useState(false);
   const [choice, setChoice] = useState<Level>("control");
   const [busy, setBusy] = useState(false);
   const [offerRemoval, setOfferRemoval] = useState(false);
   const [removing, setRemoving] = useState(false);
+  const [locking, setLocking] = useState(false);
   const current = status?.level ?? "control";
   const waiting = status && status.levelSaved !== status.level ? status.levelSaved : null;
   const rank = (l: Level) => levels.findIndex(x => x.value === l);
@@ -1370,6 +1414,16 @@ function LevelSection({ status, onStatus }: { status: Status | null; onStatus: (
       fail("Couldn't change what people may do", e);
     } finally {
       setBusy(false);
+    }
+  };
+  const lock = async () => {
+    setLocking(true);
+    try {
+      onStatus(await invoke<Status>("lock_level"));
+    } catch (e) {
+      fail("Couldn't lock the level", e);
+    } finally {
+      setLocking(false);
     }
   };
   const removeDriver = async () => {
@@ -1397,12 +1451,21 @@ function LevelSection({ status, onStatus }: { status: Status | null; onStatus: (
         </span>
         <Button disabled={!status} onClick={() => { setChoice(waiting ?? current); setOpen(true); }}>Change</Button>
       </Row>
+      {status?.levelUnlocked && (
+        <Banner
+          variant="alert"
+          icon={<ShieldWarningIcon />}
+          title="Lowered, but not locked"
+          description="Someone with control of this computer could undo it. Lock it for the whole computer with an administrator's permission from Windows."
+          action={<Banner.Action variant="secondary" loading={locking} onClick={() => void lock()}>Lock</Banner.Action>}
+        />
+      )}
       <Dialog.Root open={open} onOpenChange={setOpen}>
         <Dialog size="lg" className="grid gap-6 p-8">
           <div className="grid gap-1.5">
             <Dialog.Title className="text-lg font-semibold">What may people do on this computer?</Dialog.Title>
             <Dialog.Description className="text-sm text-kumo-subtle">
-              This applies to everyone who connects. A lower level applies at once and ends sessions that need more. A higher one needs an administrator's permission from Windows and applies after Remote Host restarts.
+              This applies to everyone who connects. A lower level applies at once and ends sessions that need more. A higher one applies after Remote Host restarts. Windows asks for an administrator's permission when the level is saved for the whole computer.
             </Dialog.Description>
           </div>
           <Radio<Level> aria-label="Level" value={choice} onValueChange={setChoice}>
@@ -1411,7 +1474,7 @@ function LevelSection({ status, onStatus }: { status: Status | null; onStatus: (
           <div className="flex justify-end gap-2">
             <Button onClick={() => setOpen(false)}>Cancel</Button>
             <Button variant="primary" loading={busy} disabled={choice === (waiting ?? current)} onClick={() => void change()}>
-              {raising ? "Ask for permission" : "Change"}
+              Change
             </Button>
           </div>
         </Dialog>
@@ -1808,6 +1871,7 @@ function App() {
           />
         )}
         {!!status?.levelNotice?.length && <LevelNotice status={status} onStatus={setStatus} />}
+        {status?.levelOffer && <LevelOffer status={status} onStatus={setStatus} />}
         {status?.terminal?.active && (
           <Banner
             variant="alert"

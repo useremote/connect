@@ -5,9 +5,11 @@
 ; Ticking "Delete the application data" (or passing /DELETEAPPDATA) removes the folders, which Tauri does, and the
 ; credential, which POSTUNINSTALL does. An update never deletes anything.
 ;
-; Nothing here asks for an administrator unless the level page chose Administrative: View only and Control are this
-; user's (host-level.json beside the settings, src/level.rs), Administrative is the machine file, written by
-; installer-level.ps1 after one UAC prompt.
+; Nothing here asks for an administrator unless the level page chose Administrative, which installer-level.ps1 saves
+; in the machine file after one UAC prompt. Nothing is written into a profile either, since the installer may run as
+; another account: the choice waits in host-level.pending beside the program, and Remote Host applies it as the
+; signed-in user (src/level.rs), a lower level at once and a higher one after that user confirms, as in Settings.
+; Administrative is left there only once the machine file says it; declined or failed, nothing changes.
 ;
 ; Virtual Display Driver (MIT, signed) is bundled but not installed here. Remote Host settings install it on demand
 ; with its own UAC prompt: Windows PowerShell from System32 runs installer-vdd.ps1 inline as an -EncodedCommand built
@@ -130,33 +132,34 @@
   WriteRegStr HKCU "Software\Classes\remote-host\DefaultIcon" "" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\",0"
   WriteRegStr HKCU "Software\Classes\remote-host\shell\open\command" "" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\" $\"%1$\""
   ; What people may do on this computer, as the level page chose (nothing when it was skipped: updates, passive and
-  ; silent installs, or a machine file already there).
-  ${If} $RemoteLevel == "administrative"
-    DetailPrint "Saving Administrative for this computer (Windows asks for permission)..."
-    !insertmacro RemoteLevelRun "$RemoteLevel"
-    ${If} $R0 == 0
-      DetailPrint "Saved: Administrative."
-      Delete "$APPDATA\${BUNDLEID}\host-level.json"
-    ${ElseIf} $R0 == "cancelled"
-      DetailPrint "Not saved, so people get Control. You can raise it later in Remote Host settings."
-      Delete "$APPDATA\${BUNDLEID}\host-level.json"
-    ${Else}
-      DetailPrint "Could not save the level (code $R0). People get Control."
-      Delete "$APPDATA\${BUNDLEID}\host-level.json"
+  ; silent installs, or a machine file already there). An earlier unanswered choice goes: going never raises anything.
+  ${If} $RemoteLevel != ""
+    Delete "$INSTDIR\host-level.pending"
+    StrCpy $R1 "$RemoteLevel"
+    ${If} $RemoteLevel == "administrative"
+      DetailPrint "Saving Administrative for this computer (Windows asks for permission)..."
+      !insertmacro RemoteLevelRun "$RemoteLevel"
+      ${If} $R0 == 0
+        DetailPrint "Saved: Administrative for this computer."
+      ${ElseIf} $R0 == "cancelled"
+        StrCpy $R1 ""
+        DetailPrint "Not saved, so nothing changed. You can raise the level later in Remote Host settings."
+      ${Else}
+        StrCpy $R1 ""
+        DetailPrint "Could not save the level (code $R0), so nothing changed."
+      ${EndIf}
     ${EndIf}
-  ${ElseIf} $RemoteLevel == "view"
-    CreateDirectory "$APPDATA\${BUNDLEID}"
-    ClearErrors
-    FileOpen $R0 "$APPDATA\${BUNDLEID}\host-level.json" w
-    ${If} ${Errors}
-      DetailPrint "Could not save View only. Choose it in Remote Host settings."
-    ${Else}
-      FileWrite $R0 '{"level":"view"}'
-      FileClose $R0
-      DetailPrint "Saved: View only, for this Windows account."
+    ${If} $R1 != ""
+      ClearErrors
+      FileOpen $R0 "$INSTDIR\host-level.pending" w
+      ${If} ${Errors}
+        DetailPrint "Could not save the level. Choose it in Remote Host settings."
+      ${Else}
+        FileWrite $R0 "$R1"
+        FileClose $R0
+        DetailPrint "Remote Host applies the level when it opens."
+      ${EndIf}
     ${EndIf}
-  ${ElseIf} $RemoteLevel == "control"
-    Delete "$APPDATA\${BUNDLEID}\host-level.json"
   ${EndIf}
   Pop $R2
   Pop $R1
@@ -174,6 +177,7 @@
       Pop $R0
     ${EndIf}
     DeleteRegKey HKCU "Software\Classes\remote-host"
+    Delete "$INSTDIR\host-level.pending"
     ; Forget the remembered install folder, so a later install does not default to a folder that is gone.
     DeleteRegKey HKCU "${MANUPRODUCTKEY}"
     DeleteRegKey /ifempty HKCU "${MANUKEY}"

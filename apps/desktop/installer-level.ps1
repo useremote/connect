@@ -1,4 +1,5 @@
-# Writes what people may do on this computer at most (src/level.rs): %ProgramData%\Remote\host-policy.json.
+# Writes what people may do on this computer at most (src/level.rs): %ProgramData%\Remote\host-policy.json, or
+# removes it for Control, the level without one.
 # Runs from Remote or its installer, elevated, as an inline -EncodedCommand of Windows PowerShell from System32, like
 # installer-vdd.ps1. Never saved to disk. A line in front sets $verb ('level') and $src (view, control or
 # administrative, as base64 of UTF-16 like a path). Only built-in language and .NET calls.
@@ -36,6 +37,8 @@ function Set-Level($l) {
   if (-not (Test-AdminOwned $dir)) { exit 3 }
   $file = [IO.Path]::Combine($dir, 'host-policy.json')
   Remove-Tree $file
+  # Control is the default without a file, so a later lower level needs no administrator again (src/level.rs).
+  if ($l -eq 'control') { return }
   $fsec = [Security.AccessControl.FileSecurity]::new()
   $fsec.SetSecurityDescriptorSddlForm('O:BAG:SYD:PAI(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;BU)')
   $stream = [IO.FileStream]::new($file,[IO.FileMode]::CreateNew,[Security.AccessControl.FileSystemRights]::Write,[IO.FileShare]::None,4096,[IO.FileOptions]::None,$fsec)
