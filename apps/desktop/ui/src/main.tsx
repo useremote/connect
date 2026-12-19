@@ -1,4 +1,4 @@
-import { GetHelp, type SupportLink } from "./support";
+import { ConsentPrompt } from "./consent";
 import { render } from "preact";
 import { Fragment, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { getVersion } from "@tauri-apps/api/app";
@@ -22,8 +22,6 @@ import {
   ArrowCounterClockwiseIcon,
   ArrowClockwiseIcon,
   CheckCircleIcon,
-  CheckIcon,
-  CopyIcon,
   LinkBreakIcon,
   LockIcon,
   LockOpenIcon,
@@ -60,7 +58,7 @@ type Device = { name: string; type: DeviceType; synced: boolean };
 /** What a viewer may do. The dashboard grants it per stream; this computer's allow list narrows it. */
 type Permissions = { input: boolean; elevated: boolean; displays: boolean; clipboard: boolean; files: boolean; audio: boolean };
 /** This computer's own choices (src/settings.rs). */
-type Settings = { lockShortcut?: string | null; autoEngine: boolean; keepInTray: boolean; notifyViewers: boolean; shareHealth: boolean; wakeOthers: boolean; allow: Permissions; updateChannel: Channel };
+type Settings = { lockShortcut?: string | null; autoEngine: boolean; keepInTray: boolean; notifyViewers: boolean; askBeforeConnect: boolean; shareHealth: boolean; wakeOthers: boolean; allow: Permissions; updateChannel: Channel };
 /** This computer's network adapters and Windows' wake settings, as last read (src/wake.rs). Adapters are null until read. */
 type WakeStatus = { adapters: { mac: string; media: "wired" | "wifi" | "other"; ipv4: string; prefix: number; magic: "enabled" | "disabled" | "unsupported" | "unknown"; armed: boolean | null }[] | null; fastStartup: boolean | null };
 const powerActions = [["restart", "Allow restart"], ["sleep", "Allow sleep"], ["shutdown", "Allow shut down"]] as const;
@@ -92,10 +90,6 @@ type Status = {
   terminal?: TerminalSettings;
   wake?: WakeStatus;
   engineVersion?: string;
-  code: string | null;
-  codeExpiresIn: number | null;
-  /** The dashboard can confirm this code in the browser (Pair on this device). */
-  pairInBrowser?: boolean;
   problem: string | null;
   dashboard: string | null;
   dashboardFixed: boolean;
@@ -104,8 +98,10 @@ type Status = {
   levelSaved: Level;
   /** A remote-host:// pairing link waits for take_pair_link. */
   pendingLink: boolean;
-  /** A short form of the dashboard's certificate pin, to compare with Add device's (src/tls.rs). */
-  dashboardFingerprint?: string | null;
+  /** Asks before each connection (src/consent.rs): the setting, or always for a temporary pairing. */
+  askFirst?: boolean;
+  /** Paired with "Remove automatically after" in the dashboard, so asking first stays on until paired again. */
+  temporary?: boolean;
   /** What the level turned off that this user had on, until dismissed (src/level.rs). */
   levelNotice?: string[];
 };
@@ -116,13 +112,11 @@ const levels: { value: Level; label: string; hint: string }[] = [
   { value: "administrative", label: "Administrative", hint: "Also administrator windows, Ctrl+Alt+Del and the remote terminal, when allowed in Settings." },
 ];
 const levelLabel = (level: Level | undefined) => levels.find(l => l.value === level)?.label ?? "Control";
-/** A pairing link checked by Rust and waiting for "Pair with <host>?" (src/deeplink.rs). */
-type PairLink = { origin: string; confirmation: string; pinned: boolean; fingerprint?: string | null };
+/** A pairing code or link checked by Rust and held for "Pair with <host>?" (src/pairing_code.rs, src/dashboard.rs). */
+type PairLink = { origin: string; host: string; confirmation: string; pinned: boolean };
 /** One result of Run tests (src/checks.rs). */
 type TestResult = { id: string; area: string; title: string; status: "pass" | "warn" | "fail" | "skip"; detail: string;
   fix?: { id: string; label: string; needsConfirmation: boolean; needsAdmin: boolean } };
-/** The start of src/bridge.rs UNTRUSTED: this dashboard on this network needs the code from its Add device. */
-const UNTRUSTED = "Windows doesn't trust this dashboard's certificate. If it runs on this network";
 
 const appWindow = getCurrentWindow();
 for (const event of ["contextmenu", "dragstart", "dragover", "drop", "auxclick"]) {
@@ -327,286 +321,113 @@ function req(label: string) {
 }
 
 // ---------- pairing ----------
-// Pairing needs only a code. A dashboard saved from before or found on the local network shows this computer's code
-// (src/dashboard.rs). Otherwise the owner enters the code from the dashboard's Add device, which carries its address
-// (host[:port]/XXXXX-XXXXX). Every new address is confirmed before the app connects to it. Pair on this device opens
-// the dashboard's confirmation page in the browser; the request id behind it stays in Rust.
-
-type PairView = "code" | "find" | "enter" | "trust";
-const PAIR_ATTEMPTS = 3;
-
-/** host[:port] of an origin, as the confirmation names it. */
-const hostOf = (origin: string) => { try { return new URL(origin).host; } catch { return origin; } };
+// Pairing takes the code from the dashboard's Add device, pasted here or opened from its Pair on this device link
+// (remote-host://pair). Rust reads it and holds it until the person confirms "Pair with <host>?"; pair_with_code then
+// takes only that confirmation, so nothing here can pair with a code the person didn't see.
 
 function PairDialog({ open, status, link, onOpenChange, onStatus }: { open: boolean; status: Status | null; link: PairLink | null; onOpenChange: (open: boolean) => void; onStatus: (s: Status) => void }) {
-  const [view, setView] = useState<PairView>("code");
-  const [found, setFound] = useState<string[] | null>(null);
   const [text, setText] = useState("");
   const [error, setError] = useState("");
-  const [wrongCodes, setWrongCodes] = useState(0);
-  const [origin, setOrigin] = useState<string | null>(null);
-  // The confirmation id of the Add device code waiting for its address to be confirmed (src/dashboard.rs). Null when
-  // the address came from discovery.
-  const [pending, setPending] = useState<string | null>(null);
-  const [busy, setBusy] = useState<"pair" | "browser" | "trust" | "check" | null>(null);
-  // The confirmation came from a link that carries the dashboard's certificate pin.
-  const [pinned, setPinned] = useState(false);
-  // This dashboard uses its own certificate: only the code from its Add device pairs.
-  const [ownCertificate, setOwnCertificate] = useState(false);
+  const [checked, setChecked] = useState<PairLink | null>(null);
+  // The confirmation came from a link, which any web page can open.
+  const [fromLink, setFromLink] = useState(false);
+  const [busy, setBusy] = useState(false);
   const dashboard = status?.dashboard ?? null;
-  const exhausted = wrongCodes >= PAIR_ATTEMPTS;
-  const pairingError = (error: unknown) => {
-    const detail = message(error);
-    // This is the rejection reported by the dashboard through bridge.rs.
-    if (detail.startsWith("That code is wrong, used or expired.")) setWrongCodes(n => n + 1);
-    setError(detail);
-  };
 
-  const pair = async () => {
-    setBusy("pair");
-    try {
-      onStatus(await atLeast(invoke<Status>("pair")));
-    } catch (e) {
-      // A dashboard with its own certificate can't show this computer a code: its Add device code pairs instead.
-      if (message(e).startsWith(UNTRUSTED)) {
-        setOwnCertificate(true);
-        setError("");
-        setView("enter");
-      } else fail("Couldn't get a pairing code", e);
-    } finally {
-      setBusy(null);
-    }
-  };
-
-  const find = async () => {
-    setView("find");
-    setFound(null);
-    try {
-      setFound(await invoke<string[]>("discover_dashboards"));
-    } catch {
-      setFound([]);
-    }
-  };
-
-  // Opening shows the code at once when the dashboard is known, and looks for one when it isn't.
   useEffect(() => {
     if (!open) return;
     setText("");
     setError("");
-    setWrongCodes(0);
-    setOrigin(null);
-    setPending(null);
-    setPinned(false);
-    setOwnCertificate(false);
-    if (link) {
-      setOrigin(link.origin);
-      setPending(link.confirmation);
-      setPinned(link.pinned);
-      setView("trust");
-    } else if (dashboard) {
-      setView("code");
-      if (!status?.code && !status?.held) void pair();
-    } else void find();
-  }, [open]);
+    setChecked(link);
+    setFromLink(!!link);
+  }, [open, link]);
 
-  // Paired, by code or in the browser: nothing left to do here.
   useEffect(() => {
     if (open && status?.paired) onOpenChange(false);
   }, [open, status?.paired]);
 
-  const trust = async () => {
-    if (!origin) return;
-    setBusy("trust");
-    if (pending) {
-      try {
-        onStatus(await invoke<Status>("pair_with_code", { confirmation: pending }));
-      } catch (e) {
-        pairingError(e);
-        setView("enter");
-      } finally {
-        setBusy(null);
-      }
-      return;
-    }
+  const check = async () => {
+    if (busy) return;
+    setBusy(true);
     try {
-      onStatus(await invoke<Status>("set_dashboard", { address: origin }));
-      setView("code");
-      setBusy(null);
-      await pair();
+      setChecked(await invoke<PairLink>("check_pairing_code", { code: text }));
+      setFromLink(false);
+      setError("");
     } catch (e) {
-      fail("Couldn't use that dashboard", e);
-      setView("find");
-      setBusy(null);
+      setError(message(e));
+    } finally {
+      setBusy(false);
     }
   };
 
-  const enter = !status?.paired && (
-    <Button variant="ghost" size="sm" className="justify-self-start" onClick={() => { setError(""); setView("enter"); }}>
-      Enter a code from the dashboard
-    </Button>
-  );
+  const pair = async () => {
+    if (!checked || busy) return;
+    setBusy(true);
+    try {
+      onStatus(await invoke<Status>("pair_with_code", { confirmation: checked.confirmation }));
+    } catch (e) {
+      setError(message(e));
+      setChecked(null);
+    } finally {
+      setBusy(false);
+    }
+  };
 
   let body: ReactNode;
-  if (view === "trust" && origin) {
+  if (checked) {
     body = (
       <>
         <div className="grid gap-1.5">
-          <Dialog.Title className="text-lg font-semibold">Pair with {hostOf(origin)}?</Dialog.Title>
+          <Dialog.Title className="text-lg font-semibold">Pair with {checked.host}?</Dialog.Title>
           <Dialog.Description className="text-sm text-kumo-subtle">
             Pair only with a dashboard you trust. It can control this computer when Remote Host starts.
           </Dialog.Description>
         </div>
         <div className="selectable rounded-lg bg-kumo-recessed px-4 py-3 ring ring-kumo-line">
-          <span className="font-mono text-base break-all text-kumo-default">{origin}</span>
+          <span className="font-mono text-base break-all text-kumo-default">{checked.origin}</span>
         </div>
-        {pinned && (
-          <div className="grid gap-1.5 text-sm text-kumo-subtle">
-            <p className="m-0">Only continue if you just chose Open in Remote Host in Add device. Any web page can open a pairing link.</p>
-            {link?.fingerprint && (
-              <p className="m-0">
-                Certificate fingerprint <span className="selectable font-mono text-kumo-default">{link.fingerprint}</span>. It should match the one under the code in Add device.
-              </p>
-            )}
-          </div>
+        {fromLink && (
+          <p className="m-0 text-sm text-kumo-subtle">Only continue if you just chose Pair on this device in your dashboard. Any web page can open a pairing link.</p>
         )}
-        {dashboard && dashboard !== origin && <p className="m-0 text-sm text-kumo-subtle">It replaces {dashboard}.</p>}
+        {dashboard && dashboard !== checked.origin && <p className="m-0 text-sm text-kumo-subtle">It replaces {dashboard}.</p>}
         <div className="flex justify-end gap-2">
-          <Button onClick={() => setView(pending ? "enter" : "find")}>Back</Button>
-          <Button variant="primary" loading={busy === "trust"} onClick={() => void trust()}>Pair</Button>
-        </div>
-      </>
-    );
-  } else if (view === "find") {
-    body = (
-      <>
-        <div className="grid gap-1.5">
-          <Dialog.Title className="text-lg font-semibold">Pair with your dashboard</Dialog.Title>
-          <Dialog.Description className="text-sm text-kumo-subtle">
-            {found === null ? "Looking for your dashboard on this network…" : found.length ? "Choose your dashboard." : "No dashboard answered on this network."}
-          </Dialog.Description>
-        </div>
-        {found && found.length > 0 && (
-          <div className="grid gap-2">
-            {found.map(o => (
-              <Button key={o} className="justify-start font-mono" onClick={() => { setOrigin(o); setPending(null); setView("trust"); }}>{o}</Button>
-            ))}
-          </div>
-        )}
-        {enter}
-        <div className="flex justify-end gap-2">
-          <Button onClick={() => onOpenChange(false)}>Cancel</Button>
-          <Button loading={found === null} onClick={() => void find()}>Search again</Button>
-        </div>
-      </>
-    );
-  } else if (view === "enter") {
-    body = (
-      <>
-        <div className="grid gap-1.5">
-          <Dialog.Title className="text-lg font-semibold">Enter a code from the dashboard</Dialog.Title>
-          <Dialog.Description className="text-sm text-kumo-subtle">
-            {ownCertificate ? "This dashboard uses its own certificate. Open Add device in the dashboard and enter its code here, or use Open in Remote Host there." : "Copy the code from Add device in your dashboard."}
-          </Dialog.Description>
-        </div>
-        <form
-          id="pairing-code"
-          onSubmit={async (e) => {
-            e.preventDefault();
-            if (exhausted || busy) return;
-            setBusy("check");
-            try {
-              const checked = await invoke<{ origin: string | null; confirmation: string }>("check_pairing_code", { code: text });
-              setError("");
-              if (checked.origin) {
-                // A code can name any dashboard: confirm its address before connecting.
-                setOrigin(checked.origin);
-                setPending(checked.confirmation);
-                setView("trust");
-              } else {
-                setBusy("trust");
-                onStatus(await invoke<Status>("pair_with_code", { confirmation: checked.confirmation }));
-              }
-            } catch (err) {
-              pairingError(err);
-            } finally {
-              setBusy(null);
-            }
-          }}
-        >
-          <Input
-            label="Pairing code"
-            placeholder="remote.example.com/XXXXX-XXXXX"
-            value={text}
-            onChange={(e) => { setText(e.currentTarget.value); setError(""); }}
-            required
-            disabled={exhausted}
-            autoComplete="off"
-            spellCheck={false}
-            error={exhausted ? "No attempts left. Get a new code and reopen pairing." : error || undefined}
-          />
-        </form>
-        <div role="status" className="flex gap-1.5">
-          <span className="sr-only">{Math.max(0, PAIR_ATTEMPTS - wrongCodes)} of {PAIR_ATTEMPTS} attempts left</span>
-          {Array.from({ length: PAIR_ATTEMPTS }, (_, i) => (
-            <span key={i} aria-hidden className={`size-1.5 rounded-full ${i < wrongCodes ? "bg-kumo-danger" : "bg-kumo-line"}`} />
-          ))}
-        </div>
-        <div className="flex justify-end gap-2">
-          <Button onClick={() => (dashboard && !ownCertificate ? setView("code") : void find())}>Back</Button>
-          <Button variant="primary" type="submit" form="pairing-code" disabled={exhausted} loading={busy === "check" || busy === "trust"}>Continue</Button>
+          <Button onClick={() => { setChecked(null); setFromLink(false); }}>Back</Button>
+          <Button variant="primary" loading={busy} onClick={() => void pair()}>Pair</Button>
         </div>
       </>
     );
   } else {
-    const code = status?.code;
     body = (
       <>
         <div className="grid gap-1.5">
           <Dialog.Title className="text-lg font-semibold">Pair this computer</Dialog.Title>
           <Dialog.Description className="text-sm text-kumo-subtle">
-            Enter this code under Add device in the dashboard.
+            In your dashboard, open Add device and choose Copy pairing code. Paste it here. The code works once, for 10 minutes.
           </Dialog.Description>
         </div>
-        <div className="grid justify-items-center gap-1 rounded-lg bg-kumo-recessed px-4 py-5 ring ring-kumo-line">
-          <span className="selectable font-mono text-3xl font-semibold text-kumo-default" aria-label={code ? `Pairing code ${code.split("").join(" ")}` : undefined}>
-            {code ?? "     -     "}
-          </span>
-          <span role="timer" className="text-sm text-kumo-subtle">
-            {code ? `Expires in ${clock(status?.codeExpiresIn ?? 0)}` : busy === "pair" ? "Getting a code…" : status?.held ? "Reconnect to pair." : "No code yet."}
-          </span>
-        </div>
-        {dashboard && <p className="m-0 truncate text-sm text-kumo-subtle">{dashboard}</p>}
-        {enter}
-        <div className="flex flex-wrap justify-end gap-2">
-          <Button icon={<ArrowClockwiseIcon />} disabled={status?.held} loading={busy === "pair"} onClick={() => void pair()}>
-            New code
-          </Button>
-          <Button
-            variant="primary"
-            icon={<LinkIcon />}
-            disabled={!code || !status?.pairInBrowser}
-            title={code && !status?.pairInBrowser ? "This dashboard only takes the code" : undefined}
-            loading={busy === "browser"}
-            onClick={async () => {
-              setBusy("browser");
-              try {
-                await invoke("open_pair_page");
-              } catch (e) {
-                fail("Couldn't open the dashboard", e);
-              } finally {
-                setBusy(null);
-              }
-            }}
-          >
-            Pair on this device
-          </Button>
+        <form id="pairing-code" onSubmit={e => { e.preventDefault(); void check(); }}>
+          <Input
+            label="Pairing code"
+            placeholder="RMT1-"
+            value={text}
+            onChange={e => { setText(e.currentTarget.value); setError(""); }}
+            required
+            autoComplete="off"
+            spellCheck={false}
+            className="font-mono"
+            error={error || undefined}
+          />
+        </form>
+        <div className="flex justify-end gap-2">
+          <Button onClick={() => onOpenChange(false)}>Cancel</Button>
+          <Button variant="primary" type="submit" form="pairing-code" loading={busy}>Continue</Button>
         </div>
       </>
     );
   }
 
   return (
-    <Dialog.Root open={open} onOpenChange={onOpenChange}>
+    <Dialog.Root open={open} onOpenChange={next => { if (!busy) onOpenChange(next); }}>
       <Dialog size="lg" className="max-h-[calc(100dvh-2rem)] overflow-y-auto grid gap-6 p-8">
         {body}
       </Dialog>
@@ -614,49 +435,13 @@ function PairDialog({ open, status, link, onOpenChange, onStatus }: { open: bool
   );
 }
 
-/** Copies text and says so. The icon turns into a check for a moment. */
-function CopyButton({ text, label, onFail }: { text: string; label: string; onFail: (title: string, error: unknown) => void }) {
-  const [copied, setCopied] = useState(false);
-  useEffect(() => {
-    if (!copied) return;
-    const timer = setTimeout(() => setCopied(false), 2000);
-    return () => clearTimeout(timer);
-  }, [copied]);
-  return (
-    <Button
-      variant="secondary"
-      icon={copied ? <CheckIcon className="text-kumo-success" /> : <CopyIcon />}
-      onClick={() =>
-        navigator.clipboard.writeText(text).then(
-          () => setCopied(true),
-          (e) => onFail("Couldn't copy", e),
-        )
-      }
-    >
-      {copied ? "Copied" : label}
-    </Button>
-  );
-}
-
-const clock = (seconds: number) => `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
-
-/** Paired and connected, paired and reconnecting, a code to enter with its countdown, or not paired. */
+/** Paired (and whether it asks first) or not paired. */
 function PairingStatus({ status }: { status: Status | null }) {
   if (status?.paired)
     return (
-      <span className="flex min-w-0 flex-1 items-center gap-2 text-sm font-medium text-kumo-default" aria-live="polite">
-        <span>Paired</span>
-      </span>
-    );
-  if (status?.code)
-    return (
-      <span className="grid min-w-0 flex-1 gap-0.5">
-        <span className="font-mono text-2xl font-semibold text-kumo-default" aria-label={`Pairing code ${status.code.split("").join(" ")}`}>
-          {status.code}
-        </span>
-        <span role="timer" className="text-sm text-kumo-subtle">
-          Enter it in Add device. Expires in {clock(status.codeExpiresIn ?? 0)}
-        </span>
+      <span className="grid min-w-0 flex-1 gap-0.5" aria-live="polite">
+        <span className="text-sm font-medium text-kumo-default">{status.temporary ? "Paired for a limited time" : "Paired"}</span>
+        {status.askFirst && <span className="text-sm text-kumo-subtle">Asks before each connection</span>}
       </span>
     );
   return (
@@ -1789,14 +1574,12 @@ function App() {
   const [setupOpen, setSetupOpen] = useState(false);
   const [unpairOpen, setUnpairOpen] = useState(false);
   const [exported, setExported] = useState<string | null>(null);
-  const [supportLink, setSupportLink] = useState<SupportLink | null>(null);
   const [pairLink, setPairLink] = useState<PairLink | null>(null);
   // A remote-host:// link arrived (src/main.rs receive_link): check it in Rust and ask "Pair with <host>?".
   useEffect(() => {
     if (!status?.pendingLink) return;
-    invoke<(PairLink & { support?: boolean }) | null>("take_pair_link").then(next => {
+    invoke<PairLink | null>("take_pair_link").then(next => {
       if (!next) return;
-      if (next.support) { setSupportLink(next); return; }
       setPairLink(next);
       setDashboardOpen(true);
     }, e => fail("Couldn't use that link", e));
@@ -2011,7 +1794,7 @@ function App() {
       )}
       <main key={settingsOpen ? "settings" : "home"} aria-labelledby={settingsOpen ? "settings-heading" : undefined}
         className={`grid min-h-0 flex-1 content-start gap-6 overflow-y-auto px-8 pb-8 ${settingsOpen ? "settings-width pt-4" : "grid-cols-1 pt-6"}`}>
-        <GetHelp link={supportLink} clearLink={() => setSupportLink(null)} locked={!!status?.locked} />
+        <ConsentPrompt />
         {status?.locked && (
           <Banner
             variant="error"
@@ -2052,13 +1835,6 @@ function App() {
           <Row>
             <span className="min-w-0 flex-1 truncate text-sm text-kumo-default">{status?.dashboard ?? <span className="text-kumo-subtle">Not set</span>}</span>
           </Row>
-          {status?.dashboardFingerprint && (
-            <Row>
-              <span className="min-w-0 flex-1 text-sm text-kumo-subtle">
-                Certificate fingerprint <span className="selectable font-mono text-kumo-default">{status.dashboardFingerprint}</span>. It should match the one under the code in Add device.
-              </span>
-            </Row>
-          )}
           <Row>
             <PairingStatus status={status} />
             {status?.paired ? (
@@ -2066,12 +1842,9 @@ function App() {
                 Unpair
               </Button>
             ) : status ? (
-              <>
-                {status.code && <CopyButton text={status.code} label="Copy" onFail={fail} />}
-                <Button variant={status.code ? "secondary" : "primary"} disabled={status.held} title={status.locked ? "Unlock first" : status.held ? "Reconnect first" : undefined} icon={<LinkIcon />} onClick={() => setDashboardOpen(true)}>
-                  {status.code ? "Show code" : "Pair"}
-                </Button>
-              </>
+              <Button variant="primary" disabled={status.held} title={status.locked ? "Unlock first" : status.held ? "Reconnect first" : undefined} icon={<LinkIcon />} onClick={() => setDashboardOpen(true)}>
+                Pair
+              </Button>
             ) : null}
           </Row>
           {status?.problem && (
@@ -2161,6 +1934,14 @@ function App() {
               </span>
             </Row>
           )}
+          <SettingRow
+            id="ask-first"
+            label="Ask me before each connection"
+            hint={status?.temporary ? "Always on while this computer is paired for a limited time." : "Someone at this computer allows or refuses each connection. The dashboard can't change this."}
+            checked={(settings?.askBeforeConnect ?? false) || !!status?.temporary}
+            disabled={settingsBusy || !!status?.temporary}
+            onChange={askBeforeConnect => editLocal({ askBeforeConnect })}
+          />
           <SettingRow
             id="allow-input"
             label="Allow keyboard and mouse"
