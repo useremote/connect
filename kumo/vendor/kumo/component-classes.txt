@@ -1,0 +1,1346 @@
+## autocomplete autocomplete-js38uvcr351kdvq4.js
+w-full
+flex flex-col
+max-h-[min(var(--available-height),24rem)] max-w-(--available-width) min-w-(--anchor-width) py-1.5
+bg-kumo-control text-kumo-default
+rounded-lg shadow-lg ring ring-kumo-line
+min-h-0 flex-1 scroll-pt-2 scroll-pb-2 overflow-y-auto overscroll-contain
+data-kumo-component
+data-kumo-part
+group mx-1.5 grid cursor-pointer grid-cols-[1fr_16px] gap-2 rounded px-2 py-1.5 text-base
+data-highlighted:bg-kumo-tint data-selected:font-medium
+col-start-2 hidden items-center group-data-selected:flex
+mx-1.5 px-2 py-1.5 text-sm text-kumo-strong
+mt-2 border-t border-kumo-line pt-2 first:mt-0 first:border-t-0 first:pt-0
+mx-0 my-1 h-px bg-kumo-line
+## badge badge-gca8xfu79ne55d5k.js
+inline-flex w-fit flex-none shrink-0 items-center justify-self-start gap-1 rounded-full px-2 py-0.5 text-xs/4 font-medium whitespace-nowrap [a:hover_&]:ring [a:hover_&]:ring-current
+bg-kumo-badge-inverted text-kumo-badge-inverted
+bg-kumo-badge-secondary text-kumo-badge-neutral-subtle
+bg-kumo-danger-tint text-kumo-danger
+bg-kumo-warning-tint text-kumo-warning
+bg-kumo-success-tint text-kumo-success
+bg-kumo-badge-red text-white
+bg-kumo-info-tint text-kumo-info
+border border-dashed border-kumo-brand bg-transparent text-kumo-link
+border border-kumo-fill bg-kumo-base text-kumo-default
+bg-kumo-badge-green text-white
+bg-kumo-badge-neutral text-white
+bg-kumo-badge-orange text-black
+bg-kumo-badge-purple text-white
+bg-kumo-badge-teal text-white
+bg-kumo-badge-teal-subtle text-kumo-badge-teal-subtle
+bg-kumo-badge-blue text-white
+gap-1.5 bg-transparent text-kumo-default ring ring-kumo-hairline
+bg-kumo-success
+bg-kumo-badge-orange
+bg-kumo-badge-red
+bg-kumo-badge-neutral
+filled
+flex h-lh w-3 shrink-0 items-center justify-center [&>svg]:size-3
+data-kumo-component
+pl-1.5
+aria-hidden
+size-1.75 shrink-0 rounded-full
+## banner banner-iw7mf73f44d1qml4.js
+text-inherit ring-kumo-info/50 fill-kumo-info hover:!text-inherit hover:!ring-kumo-info/50 hover:bg-kumo-info/10
+text-inherit fill-kumo-info hover:bg-kumo-info/10
+text-inherit ring-kumo-warning/50 fill-kumo-warning hover:!text-inherit hover:!ring-kumo-warning/50 hover:bg-kumo-warning/10
+text-inherit fill-kumo-warning hover:bg-kumo-warning/10
+text-inherit ring-kumo-danger/50 fill-kumo-danger hover:!text-inherit hover:!ring-kumo-danger/50 hover:bg-kumo-danger/10
+text-inherit fill-kumo-danger hover:bg-kumo-danger/10
+text-inherit ring-kumo-focus/20 fill-kumo-subtle hover:!text-inherit hover:!ring-kumo-focus/20 hover:bg-kumo-contrast/10
+text-inherit fill-kumo-subtle hover:bg-kumo-contrast/10
+flex w-full
+bg-kumo-info-tint text-kumo-info
+fill-kumo-info
+bg-kumo-warning-tint text-kumo-warning
+fill-kumo-warning
+bg-kumo-danger-tint text-kumo-danger
+fill-kumo-danger
+bg-kumo-contrast/5 text-kumo-default/70
+fill-kumo-interact
+items-start gap-3 rounded-lg px-4 py-3 text-base
+items-center gap-2 rounded-md px-3 py-2 text-sm
+gap-3
+h-[1.375em]
+text-sm
+gap-2
+h-[1.25em]
+flex shrink-0 items-center
+flex min-w-0 flex-1 items-center justify-between
+pt-px
+flex min-w-0 flex-wrap items-baseline gap-x-1.5
+leading-snug font-medium
+ml-1.5 [&_[data-kumo-component=Link]]:inline
+leading-snug
+flex flex-col gap-0.5
+flex shrink-0 items-center gap-2
+## breadcrumbs breadcrumbs-muoo2vqfa4ympllm.js
+text-sm h-10 gap-0.5
+text-base h-12 gap-1
+group me-4 flex min-w-0 grow items-center overflow-hidden whitespace-nowrap
+data-kumo-component
+data-kumo-part
+flex shrink-0 items-center gap-1 whitespace-nowrap text-kumo-subtle no-underline
+flex shrink-0 items-center
+flex w-[125px] min-w-0 items-center gap-1
+flex max-w-full min-w-0 items-center gap-1 font-medium
+aria-current
+truncate
+flex shrink-0 items-center text-kumo-inactive rtl:[&_svg]:rotate-180
+aria-hidden
+flex shrink-0 items-center text-kumo-subtle
+opacity-0 transition-[opacity] group-hover:opacity-100
+aria-label
+text-kumo-success
+## button button-cw3xljl9d9jprpr0.js
+items-center justify-center p-0
+items-center justify-center p-0 rounded-full
+h-5 gap-1 rounded-sm px-1.5 text-xs
+h-6.5 gap-1 rounded-md px-2 text-xs
+h-9 gap-1.5 rounded-lg px-3 text-base leading-5
+h-10 gap-2 rounded-lg px-4 text-base leading-5
+size-3.5
+size-6.5
+size-9
+size-10
+relative overflow-hidden bg-(--kumo-button-emphasis-bg) !text-white ring ring-(--kumo-button-emphasis-ring) focus:ring-(--kumo-button-emphasis-ring) focus-visible:ring-(--kumo-button-emphasis-ring) active:ring-(--kumo-button-emphasis-ring) disabled:opacity-50
+bg-kumo-base !text-kumo-default ring not-disabled:hover:bg-kumo-tint disabled:bg-kumo-base/50 disabled:!text-kumo-default/70 ring-kumo-line data-[state=open]:bg-kumo-base
+text-kumo-default hover:bg-kumo-tint shadow-none
+bg-kumo-base !text-kumo-danger ring not-disabled:hover:!text-kumo-danger not-disabled:hover:ring-kumo-danger/30 disabled:bg-kumo-base/50 disabled:!text-kumo-danger/70 ring-kumo-line data-[state=open]:bg-kumo-base
+bg-transparent text-kumo-default ring ring-kumo-line transition-colors not-disabled:hover:text-kumo-strong not-disabled:hover:ring-kumo-focus/25
+group flex w-max shrink-0 items-center font-medium select-none
+border-0 shadow-xs
+pl-1
+pl-1.5
+pl-2.5
+pl-3.5
+aria-hidden
+absolute inset-0 rounded-[inherit] bg-linear-to-b from-(--kumo-button-emphasis-gradient-start) to-(--kumo-button-emphasis-gradient-end) shadow-[inset_0_1px_0_0_var(--kumo-button-emphasis-bg)] group-hover:from-(--kumo-button-emphasis-bg)
+relative flex items-center gap-1.5
+aria-disabled
+opacity-50
+bg-kumo-base/50 !text-kumo-default/70 not-disabled:hover:bg-kumo-base/50
+bg-kumo-base/50 !text-kumo-danger/70 not-disabled:hover:!text-kumo-danger/70 not-disabled:hover:ring-kumo-line
+aria-label
+aria-labelledby
+aria-busy
+aria-describedby
+data-kumo-component
+cursor-not-allowed opacity-50
+cursor-not-allowed text-kumo-subtle
+size-4.5
+size-4
+size-5
+flex items-center no-underline! select-text
+## button-group button-group-ozujwv14d8r67s83.js
+relative isolate inline-flex w-max flex-row
+aria-label
+group
+data-kumo-component
+## chart chart-jdp4dmg0au8iftkq.js
+w-full
+mb-1 text-xs font-semibold text-kumo-default
+mt-1
+flex items-center gap-2 text-xs text-kumo-default
+h-3 w-3 shrink-0 rounded-full
+font-medium
+text-kumo-subtle
+mt-0.5 ml-5 text-xs text-kumo-default
+mt-2 border-t border-kumo-line pt-2
+flex items-center justify-between gap-4 py-0.5
+flex min-w-0 items-center gap-2
+truncate text-xs font-medium text-kumo-default
+shrink-0 text-xs font-semibold text-kumo-default
+mt-1 text-xs text-kumo-subtle
+shadow
+grid
+relative w-full
+aria-busy
+data-mode
+max-w-xs min-w-[150px] rounded-lg bg-kumo-base p-2 shadow-md outline-1 outline-kumo-line
+aria-label
+absolute inset-0 overflow-hidden
+aria-hidden
+block w-full
+inline-flex min-w-42 flex-col gap-2 py-2
+flex items-center gap-2
+inline-block size-2 rounded-full bg-kumo-fill
+h-3 w-[8ch]
+h-5 w-[5ch]
+inline-block size-2 rounded-full
+opacity-50
+text-xs
+flex items-baseline gap-0.5
+text-lg leading-none font-medium
+text-xs leading-none text-kumo-subtle
+inline-flex h-4 items-center gap-2
+h-3 w-[5ch]
+h-3 w-[3ch]
+text-xs font-medium
+inline
+border-radius: 0.5rem;
+relative w-full overflow-hidden
+group
+aria-describedby
+block size-full touch-none select-none
+stroke-kumo-line
+data-land-style
+data-globe-outline
+pointer-events-none stroke-kumo-line
+stroke-kumo-base transition-opacity outline-none
+data-globe-marker
+data-globe-marker-interactive
+pointer-events-none absolute z-10 flex -translate-x-1/2 -translate-y-full flex-col gap-0.5 rounded-lg border border-kumo-line bg-kumo-base px-2 py-1.5 text-xs text-kumo-default shadow-lg
+## checkbox checkbox-lqaws2od6uqay2v8.js
+Standard inline checkbox item
+rounded-lg border border-kumo-hairline bg-kumo-base p-3 hover:not-has-[[data-checked]]:bg-kumo-elevated has-[[data-checked]]:border-kumo-interact has-[[data-checked]]:bg-kumo-tint
+Choice card appearance with border, padding, and highlighted selection state
+aria-label
+aria-labelledby
+[Kumo Checkbox]: Checkbox must have an accessible name. Provide either:\n  - label prop: <Checkbox label='Accept terms' />\n  - aria-label: <Checkbox aria-label='Select item' />\n  - aria-labelledby for custom label association\n  Note: When used inside Checkbox.Group, label is optional
+data-kumo-component
+relative flex h-4 w-4 shrink-0 items-center justify-center rounded-sm border-0 bg-kumo-base ring after:absolute after:-inset-x-3 after:-inset-y-2 focus:outline-hidden
+mt-0.5
+ring-kumo-danger
+ring-kumo-hairline
+data-[checked]:bg-kumo-contrast data-[checked]:ring-kumo-contrast data-[indeterminate]:bg-kumo-contrast data-[indeterminate]:ring-kumo-contrast
+cursor-not-allowed opacity-50
+flex items-center justify-center text-kumo-inverse data-[unchecked]:invisible
+inline-flex
+!m-0 inline-flex !min-h-0 items-start gap-2 !text-base
+flex-row
+flex-row-reverse justify-end
+data-kumo-part
+group relative m-0 flex items-start gap-3 bg-kumo-base p-3 has-[[data-checked]]:bg-kumo-tint
+border-b border-kumo-line bg-clip-padding last:border-b-0
+rounded-lg border border-kumo-hairline has-[[data-checked]]:border-kumo-interact
+flex-row-reverse
+has-[[data-checked]]:bg-kumo-base
+border-kumo-danger has-[[data-checked]]:border-kumo-danger
+cursor-pointer has-[[data-disabled]]:cursor-not-allowed has-[[data-disabled]]:opacity-50
+flex min-w-0 flex-1 flex-col gap-0.5
+text-base font-medium text-kumo-default
+text-sm leading-snug text-pretty text-kumo-subtle
+relative mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-sm border-0 bg-kumo-base ring focus:ring-kumo-focus focus:outline-hidden focus-visible:ring-2 focus-visible:ring-kumo-brand
+ring-kumo-line
+group-hover:ring-kumo-hairline
+relative m-0 inline-flex items-start gap-2
+peer relative mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-sm border-0 bg-kumo-base ring after:absolute after:-inset-x-3 after:-inset-y-2
+group-hover:ring-kumo-hairline hover:ring-kumo-hairline focus:ring-2 focus:ring-kumo-focus focus-visible:ring-2 focus-visible:ring-kumo-brand
+text-base text-kumo-default
+flex flex-col p-0
+gap-2
+gap-4
+flex flex-col overflow-hidden rounded-lg ring ring-kumo-line
+flex flex-col gap-2
+grid grid-cols-2 overflow-hidden rounded-lg bg-kumo-base ring ring-kumo-line
+flex flex-row flex-wrap gap-2
+text-sm text-kumo-danger
+## clipboard-text clipboard-text-oelz03p35upbdr5r.js
+text-xs
+text-sm
+pointer-events-none absolute inset-0 flex items-center justify-center opacity-0 translate-y-full
+translate-y-0 opacity-100
+pointer-events-none absolute inset-0 flex items-center justify-center opacity-0 -translate-y-full
+flex items-center gap-0 overflow-hidden bg-kumo-base px-0 font-mono
+pointer-events-none fixed inset-0 isolate
+absolute
+flex origin-[var(--transform-origin)] flex-col rounded-md bg-kumo-base px-3 py-1.5 font-sans text-xs text-kumo-default
+shadow-lg outline outline-kumo-line
+relative isolate overflow-hidden rounded-l-none rounded-r-[inherit] border-l! border-kumo-line! px-3 transition-all duration-200
+aria-label
+flex items-center gap-1 transition-all duration-200
+flex items-center justify-center transition-all duration-200
+rounded-none border-l! border-kumo-line! px-3
+aria-pressed
+grow truncate ps-4 pe-2
+flex origin-[var(--transform-origin)] flex-col rounded-md bg-kumo-base px-3 py-1.5 text-xs text-kumo-default
+shadow-md outline outline-kumo-line
+aria-live
+## cloudflare-logo cloudflare-logo-d8mid9xr190h78cu.js
+w-12
+w-40
+w-32
+aria-label
+text-white
+text-black
+text-kumo-default
+inline-flex items-center gap-2 rounded-lg py-2 pr-3 pl-2.5 text-sm font-medium
+ring-1 transition-all ring-inset hover:shadow-sm
+bg-kumo-base text-kumo-default ring-kumo-hairline
+bg-white text-black ring-black/20
+bg-black text-white ring-white/20
+h-4 w-auto
+font-semibold
+  <path d="${d}" fill="${fillText}"/>
+## code code-jiw603w5o21g6i4y.js
+m-0 w-auto rounded-none border-none bg-transparent p-0 font-mono text-sm leading-[20px] text-kumo-subtle
+font-mono text-sm leading-[20px]
+text-kumo-subtle
+bg-transparent
+min-w-0 rounded-md border border-kumo-fill bg-kumo-base
+p-2.5
+bg-kumo-base
+border-kumo-fill
+min-w-0 rounded-md border border-kumo-fill bg-kumo-base [&>pre]:p-2.5!
+## collapsible collapsible-beywrgk794gqbdug.js
+data-kumo-component
+data-kumo-part
+mt-2 space-y-4
+m-0 border-none bg-transparent p-0 shadow-none
+flex cursor-pointer items-center gap-1 text-base font-medium text-kumo-default select-none
+inline-grid w-4 shrink-0 place-items-center
+aria-hidden
+block size-3 origin-center transition-transform duration-100 ease-out [[data-panel-open]_&]:rotate-180
+h-[var(--collapsible-panel-height)] overflow-hidden transition-[height,opacity] duration-100 ease-out data-ending-style:h-0 data-ending-style:opacity-0 data-starting-style:h-0 data-starting-style:opacity-0 [&[hidden]:not([hidden='until-found'])]:hidden
+my-2 space-y-4 border-l-2 border-kumo-fill py-1 pr-1 pl-4
+mt-2
+## combobox combobox-g5sbgeh5pt25x5h4.js
+flex flex-col
+max-h-[min(var(--available-height),24rem)] max-w-(--available-width) min-w-(--anchor-width) py-1.5
+bg-kumo-base text-kumo-default
+rounded-lg shadow-lg ring ring-kumo-line
+pr-5
+right-1
+pr-6
+right-1.5
+pr-8
+right-2
+pr-10
+right-3
+aria-labelledby={undefined}
+data-kumo-component
+data-kumo-part
+relative flex items-center
+data-[disabled]:cursor-not-allowed data-[disabled]:opacity-50
+data-[placeholder]:text-kumo-placeholder
+absolute top-1/2 flex -translate-y-1/2 items-center text-kumo-subtle
+fill-current
+pr-7
+right-5
+pr-9
+right-6
+pr-12
+right-8
+pr-14
+right-9
+relative inline-block w-full
+has-[:disabled]:cursor-not-allowed has-[:disabled]:opacity-50
+w-full
+aria-label
+absolute top-1/2 flex -translate-y-1/2 cursor-pointer bg-transparent p-0
+data-[disabled]:pointer-events-none data-[disabled]:opacity-0
+absolute top-1/2 flex -translate-y-1/2 cursor-pointer items-center justify-center text-kumo-subtle
+m-0 bg-transparent p-0
+flex items-center
+group mx-1.5 grid grid-cols-[1fr_16px] gap-2 rounded px-2 py-1.5 text-base
+cursor-pointer data-highlighted:bg-kumo-tint
+data-[disabled]:cursor-not-allowed data-[disabled]:text-kumo-subtle data-[disabled]:opacity-60 data-[disabled]:data-highlighted:bg-transparent
+col-start-2 flex items-center
+mx-1.5 shrink-0 px-4 py-2 text-[0.925rem] leading-4 text-kumo-subtle empty:m-0 empty:p-0
+mx-0 -mt-1.5 w-full shrink-0 rounded-b-none first:mb-2
+min-h-0 flex-1 scroll-pt-2 scroll-pb-2 overflow-y-auto overscroll-contain
+mx-1.5 px-2 py-1.5 text-sm text-kumo-subtle
+mt-2 border-t border-kumo-hairline pt-2 first:mt-0 first:border-t-0 first:pt-0
+flex items-center gap-2.5
+h-6 pr-[3px] pl-2
+rounded-sm ring-1 ring-kumo-hairline
+bg-kumo-overlay
+text-sm
+cursor-pointer rounded-md p-1 hover:bg-kumo-fill-hover
+flex bg-transparent
+min-h-5
+min-h-6.5
+min-h-9
+min-h-10
+flex cursor-text flex-col
+px-1.5 py-1
+h-auto
+flex flex-1 flex-col gap-1
+w-full border-0 bg-transparent px-2 py-1 outline-none
+flex flex-1 flex-wrap items-center gap-1.5
+min-w-[100px] flex-1 border-0 bg-transparent px-2 py-1 outline-none
+## command-palette command-palette-f6zyy2xizvg0k6wi.js
+fixed inset-0 bg-kumo-overlay opacity-80 transition-all duration-150 data-[ending-style]:opacity-0 data-[starting-style]:opacity-0
+fixed top-[10vh] left-1/2 w-full max-w-2xl -translate-x-1/2
+overflow-hidden rounded-lg
+duration-150 data-[ending-style]:scale-90 data-[ending-style]:opacity-0 data-[starting-style]:scale-90 data-[starting-style]:opacity-0
+scale, opacity
+flex items-center gap-3 bg-kumo-base px-4 py-3 focus-within:ring-2 focus-within:ring-kumo-brand
+h-4 w-4 text-kumo-subtle
+relative min-h-0 flex-1 scroll-py-2 overflow-y-auto rounded-b-lg bg-kumo-base px-2 py-2 ring-1 ring-kumo-hairline
+mb-2 px-2 pt-1 text-xs font-semibold text-kumo-subtle
+group flex w-full items-center gap-3 px-2 py-1.5 text-left text-base transition-colors
+cursor-pointer data-[highlighted]:bg-kumo-fill
+rounded-lg
+cursor-default opacity-50
+p-8 text-center
+text-kumo-subtle
+flex items-center justify-center p-8
+flex items-center justify-between rounded-b-lg bg-kumo-elevated px-4 py-3 text-xs text-kumo-subtle
+text-${i}
+rounded-sm bg-kumo-warning/50 text-kumo-default
+text-end
+group flex w-full items-center gap-3 rounded-lg px-2 py-1.5 text-left transition-colors
+flex flex-shrink-0 items-center text-kumo-subtle
+min-w-0 flex-1
+flex items-center gap-2 truncate
+flex items-center gap-2
+text-base text-kumo-default
+h-3 w-3 flex-shrink-0 text-kumo-subtle
+h-3.5 w-3.5 flex-shrink-0 text-kumo-subtle
+truncate text-sm text-kumo-subtle
+h-4 w-4 flex-shrink-0 text-kumo-subtle opacity-0 transition-opacity group-data-[highlighted]:opacity-100
+flex max-h-[60vh] flex-col overflow-hidden rounded-lg bg-kumo-elevated
+kumo-input-placeholder flex-1 border-none bg-transparent text-base
+## date-picker date-picker-jy4xile48edcdwsj.js
+data-disabled
+aria-hidden
+aria-disabled
+aria-label
+data-
+data-mode
+data-required
+data-multiple-months
+data-week-numbers
+data-broadcast-calendar
+data-nav-layout
+relative
+absolute
+aria-labelledby
+data-animated-nav
+data-animated-month
+data-animated-button
+data-animated-caption
+aria-live
+grid
+aria-multiselectable
+data-animated-weekdays
+data-animated-weeks
+gridcell
+aria-selected
+data-day
+data-month
+data-selected
+data-hidden
+data-outside
+data-focused
+data-today
+data-range-start
+data-range-middle
+data-range-end
+size-(--cell-size) rounded-md aria-disabled:cursor-not-allowed aria-disabled:opacity-50
+m-0 border-0 bg-transparent p-0
+flex size-(--cell-size) items-center justify-center rounded-md text-base text-kumo-default tabular-nums transition-colors outline-none focus-visible:outline-hidden
+relative isolate flex flex-col gap-4 sm:flex-row
+flex flex-col gap-3
+absolute end-0.5 top-0 z-1 flex items-center gap-1 rtl:[&_svg]:rotate-180
+absolute start-0.5 top-0 z-1
+absolute end-0.5 top-0 z-1
+flex h-(--cell-size) items-center px-0.5
+justify-center px-(--cell-size)
+text-base font-medium text-kumo-default
+flex h-7 items-center gap-1 rounded-md ps-2 pe-1 [&>svg]:text-kumo-subtle
+flex items-center gap-1.5
+relative rounded-md ring ring-kumo-line has-focus-visible:ring-2 has-focus-visible:ring-kumo-brand
+absolute inset-0 cursor-pointer opacity-0
+border-collapse [&_thead]:bg-transparent
+flex
+flex h-5 w-(--cell-width) items-center justify-center text-xs font-normal text-kumo-subtle
+mt-2 flex
+w-(--cell-width)
+flex h-(--cell-size) w-(--cell-width) items-center justify-center text-xs text-kumo-subtle
+relative flex h-(--cell-size) w-(--cell-width) justify-center p-0 text-center
+data-selected:first-of-type:rounded-s-md data-selected:last-of-type:rounded-e-md
+data-range-start:data-range-end:bg-none
+bg-linear-to-r from-transparent from-50% to-kumo-fill to-50% last-of-type:bg-none rtl:bg-linear-to-l
+bg-kumo-fill
+bg-linear-to-l from-transparent from-50% to-kumo-fill to-50% first-of-type:bg-none rtl:bg-linear-to-r
+w-0 min-w-full pt-3
+w-fit rounded-xl bg-kumo-base text-sm select-none [--cell-size:--spacing(8)] [--cell-width:--spacing(9)]
+## date-range-picker date-range-picker-oivlshld01jbel29.js
+p-3 gap-2
+h-[22px]
+w-6
+w-[168px]
+text-xs
+p-4 gap-2.5
+h-[26px]
+w-7
+w-[196px]
+text-sm
+p-5 gap-3
+h-[32px]
+w-9
+w-[252px]
+text-base
+bg-kumo-overlay
+bg-kumo-base
+flex w-fit flex-col rounded-xl select-none
+flex gap-4
+relative
+aria-label
+absolute top-0 left-0 cursor-pointer rounded bg-kumo-interact/85 p-1.5 hover:bg-kumo-interact
+grid grid-cols-7 gap-0 gap-y-0.5
+absolute top-0 right-0 cursor-pointer rounded bg-kumo-interact/85 p-1.5 hover:bg-kumo-interact
+bg-transparent
+!bg-kumo-contrast rounded-tl-[5px] rounded-bl-[5px]
+!bg-kumo-contrast rounded-tr-[5px] rounded-br-[5px]
+bg-kumo-interact
+bg-kumo-fill
+text-kumo-default
+cursor-pointer text-center text-kumo-default transition-all duration-[50]
+leading-[${sizeConfig.cellHeight.replace("h-[", "").replace("]", "")}]
+mb-3 text-center
+w-full rounded-md border-none bg-transparent py-1.5 text-center font-semibold text-kumo-default transition-all duration-200 focus:ring-[1.5px] focus:ring-kumo-focus/50 focus:outline-hidden
+mt-2 grid grid-cols-7 gap-1
+h-[22px] text-center text-kumo-subtle
+flex items-center gap-2 text-kumo-subtle
+flex-1
+cursor-pointer font-semibold text-kumo-default underline underline-offset-2
+## dialog dialog-lyvkmmr2nghbfetc.js
+shadow-m ring ring-kumo-line fixed top-8 left-1/2 sm:top-16 w-full max-w-[calc(100vw-2rem)] max-h-[calc(100dvh-4rem)] sm:max-h-[calc(100dvh-6rem)] -translate-x-1/2 overflow-x-hidden overflow-y-auto overscroll-contain rounded-xl bg-kumo-base text-kumo-default duration-150 data-ending-style:scale-90 data-ending-style:opacity-0 data-starting-style:scale-90 data-starting-style:opacity-0
+p-8
+fixed inset-0 bg-kumo-recessed opacity-80 transition-all duration-150 data-ending-style:opacity-0 data-starting-style:opacity-0
+scale, opacity
+data-kumo-component
+data-kumo-part
+text-pretty
+## dropdown dropdown-l0kqhk3ukxou67r1.js
+text-kumo-danger data-highlighted:bg-kumo-danger/5 data-highlighted:text-kumo-danger
+gap-2
+h-4 w-4
+data-kumo-part
+inline-flex shrink-0 items-center
+inset
+group-has-[[data-kumo-part=icon]]/menu:not-has-[[data-kumo-part=icon]]:pl-8
+relative flex cursor-default items-center gap-2 rounded-md px-2 py-1.5 text-base outline-hidden select-none
+data-highlighted:bg-kumo-tint
+data-disabled:pointer-events-none data-disabled:opacity-50
+data-kumo-component
+data-popup-open:bg-kumo-tint
+pl-8
+ml-auto h-4 w-4
+data-starting-style
+data-ending-style
+group/menu overflow-hidden bg-kumo-control text-kumo-default outline-hidden
+max-h-[var(--available-height)] overflow-y-auto
+rounded-lg shadow-lg ring ring-kumo-line
+min-w-36 p-1.5
+data-starting-style:scale-95 data-starting-style:opacity-0
+data-ending-style:scale-95 data-ending-style:opacity-0
+data-instant:duration-0
+inline-flex
+flex items-center gap-2
+w-full text-inherit! no-underline!
+text-inherit no-underline
+pl-8 transition-colors
+absolute left-2 flex h-3.5 w-3.5 items-center justify-center text-inherit
+px-2 py-1.5 text-base font-semibold
+-mx-1 my-1 h-px bg-kumo-hairline
+ml-auto text-xs tracking-widest opacity-60
+ml-auto
+## empty empty-bcr6f11frwiqbecn.js
+px-6 py-8 gap-4
+px-10 py-16 gap-6
+px-12 py-20 gap-8
+flex w-full flex-col items-center rounded-xl border border-kumo-fill bg-kumo-control text-kumo-default
+flex flex-col items-center gap-2.5
+max-w-140 text-center text-balance leading-normal
+relative inline-flex h-10 max-w-8/10 transform-gpu items-center gap-2 rounded-lg border border-white bg-kumo-overlay pr-2 pl-3 font-mono shadow-xs ring ring-kumo-line
+inline-flex min-w-0 items-baseline gap-2
+text-kumo-subtle select-none
+no-scrollbar overflow-scroll text-base whitespace-nowrap
+text-kumo-subtle
+aria-label
+animate-bounce-in text-kumo-success
+## field field-gl7cry1b994xtzw0.js
+grid gap-2
+has-[input[type=checkbox]]:grid-cols-[auto_1fr] has-[input[type=checkbox]]:items-center
+has-[[role=switch]]:grid-cols-[auto_1fr] has-[[role=switch]]:items-center
+has-[input[type=checkbox]]:flex has-[input[type=checkbox]]:flex-row-reverse has-[input[type=checkbox]]:flex-wrap has-[input[type=checkbox]]:items-center has-[input[type=checkbox]]:justify-end
+has-[[role=switch]]:flex has-[[role=switch]]:flex-row-reverse has-[[role=switch]]:flex-wrap has-[[role=switch]]:items-center has-[[role=switch]]:justify-end
+m-0 text-base font-medium text-kumo-default select-none
+text-sm leading-snug text-kumo-danger
+text-sm leading-snug text-kumo-subtle
+## flow flow-fak0fyldoaozd32s.js
+translateX
+translateY
+translateZ
+opacity
+max-css-var-depth
+data-
+inline
+borderTopLeftRadius
+borderTopRightRadius
+borderBottomLeftRadius
+borderBottomRightRadius
+stroke-dashoffset
+stroke-dasharray
+strokeDashoffset
+strokeDasharray
+fill-box
+translate3d(${xTranslate}px, ${yTranslate}px, ${zTranslate}px) 
+border${borders[i]}Radius
+data-projection-id
+data-framer-portal-id
+aria-hidden
+overflow-visible text-kumo-placeholder
+opacity-40
+data-index
+data-testid
+group isolate grow overflow-hidden
+relative mx-auto
+pointer-events-none absolute inset-0
+absolute top-1 right-1 bottom-1 w-1.5 rounded-full bg-kumo-hairline/50 opacity-0 group-hover:opacity-100
+absolute w-full rounded-full bg-kumo-fill
+absolute right-1 bottom-1 left-1 h-1.5 rounded-full bg-kumo-hairline/50 opacity-0 group-hover:opacity-100
+absolute h-full rounded-full bg-kumo-fill
+ml-0 list-none
+flex flex-col
+absolute
+data-node-index
+data-node-id
+absolute cursor-default rounded-md bg-kumo-base px-3 py-2 shadow ring ring-kumo-line
+## grid grid-nwiczrab3r4w0zr2.js
+grid-cols-1 md:grid-cols-2
+grid-cols-2
+grid-cols-1 md:grid-cols-[2fr_1fr]
+grid-cols-1 md:grid-cols-[1fr_2fr]
+grid-cols-1 lg:grid-cols-3
+grid-cols-1 md:grid-cols-2 lg:grid-cols-3
+grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4
+grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-6
+grid-cols-1 md:grid-cols-2 lg:grid-cols-4
+gap-0
+No gap between grid items
+gap-3
+Small gap between grid items
+gap-2 md:gap-6 lg:gap-8
+Default responsive gap between grid items
+gap-8
+Large gap between grid items
+grid
+border-b border-kumo-hairline pb-8 md:border-b-0 md:pb-0
+## inline-copy-text inline-copy-text-ov4bvqcoag09fw0z.js
+group/inline-copy flex min-w-0 max-w-full cursor-pointer items-center gap-1 rounded-xs border-0 bg-transparent p-0 focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-kumo-brand
+group
+group-hover/inline-copy:text-kumo-default group-focus-visible/inline-copy:text-kumo-default
+data-kumo-component
+aria-label
+aria-hidden
+shrink-0 opacity-0 transition-opacity motion-reduce:transition-none
+group-hover/inline-copy:opacity-100 group-focus-visible/inline-copy:opacity-100
+group-focus-within:opacity-100 group-hover:opacity-100
+aria-live
+## input input-md8wk99yv9bygnc7.js
+h-5 gap-1 rounded-sm px-1.5 text-xs
+h-6.5 gap-1 rounded-md px-2 text-xs
+h-9 gap-1.5 rounded-lg px-3 text-base
+h-10 gap-2 rounded-lg px-4 text-base
+border-0 bg-kumo-control text-kumo-default ring ring-kumo-line outline-none focus:outline-hidden
+has-focus-visible:outline-hidden
+aria-label
+aria-labelledby
+[Kumo Input]: Input must have an accessible name. Provide either:\n  - label prop: <Input label='Email' />\n  - aria-label: <Input aria-label='Email address' />\n  - aria-labelledby for custom label association
+data-1p-ignore
+data-bwignore
+data-form-type
+data-lpignore
+## input input-o2l2kv8cex6s21v2.js
+border-box
+h-auto py-2
+field-sizing-content w-full resize-none scroll-pb-2 [scrollbar-width:thin] [scrollbar-color:var(--color-kumo-line)_transparent] [&::-webkit-scrollbar]:w-2 [&::-webkit-scrollbar]:bg-transparent [&::-webkit-scrollbar-corner]:bg-transparent [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-thumb]:bg-kumo-line [&::-webkit-scrollbar-track]:my-2
+## input-group input-group-m3tmpuza741nftvj.js
+px-1.5
+pl-1.5
+pr-1.5
+pl-1
+pr-1
+text-xs
+px-2
+pr-2
+px-3
+pl-2
+pr-3
+text-base
+px-4
+pl-2.5
+pr-2.5
+pr-0.5
+pr-4
+has-[[data-slot=input-group-addon-start]]:[&_input]:pl-1
+has-[[data-slot=input-group-addon-end]]:[&_input]:pr-1
+has-[[data-slot=input-group-addon-start]]:[&_input]:pl-1.5
+has-[[data-slot=input-group-addon-end]]:[&_input]:pr-1.5
+has-[[data-slot=input-group-addon-start]]:[&_input]:pl-2
+has-[[data-slot=input-group-addon-end]]:[&_input]:pr-2
+has-[[data-slot=input-group-addon-start]]:[&_input]:pl-2.5
+has-[[data-slot=input-group-addon-end]]:[&_input]:pr-2.5
+aria-invalid
+flex h-full min-w-0 grow items-center rounded-none border-0 bg-transparent font-sans
+text-ellipsis
+relative ring-0 focus:ring-0 border border-kumo-line
+relative z-1 shadow-none ring-0! outline-none focus:ring-0! focus:outline-none
+aria-label
+shadow-none
+relative h-full! rounded-none border border-kumo-line ring-0 focus-visible:ring-0
+data-slot
+pointer-events-none relative z-[1] flex shrink-0 items-center gap-1.5
+text-kumo-subtle
+pr-0
+pl-0
+pointer-events-none flex min-w-0 grow items-center text-kumo-subtle select-none
+truncate
+h-6 text-xs
+h-7 text-xs
+h-9 text-base
+h-11 text-base
+my-worker
+relative w-full cursor-text
+data-[disabled]:pointer-events-none data-[disabled]:opacity-50
+overflow-hidden
+focus-within:ring-[1.5px] focus-within:ring-kumo-focus/50 has-focus-visible:outline-hidden
+isolate overflow-visible shadow-none ring-0
+has-[input[aria-invalid=true]]:ring-kumo-danger
+px-0
+flex items-center gap-0
+has-[[data-slot=input-group-suffix]]:[&_input]:[field-sizing:content]
+has-[[data-slot=input-group-suffix]]:[&_input]:max-w-full
+has-[[data-slot=input-group-suffix]]:[&_input]:grow-0
+has-[[data-slot=input-group-suffix]]:[&_input]:pr-0
+data-focus-mode
+data-disabled
+flex min-w-0 flex-1 items-center gap-0
+shadow-none ring-0
+border border-kumo-line
+focus-within:border-kumo-focus/50 has-focus-visible:outline-hidden
+rounded-none first:rounded-l-[inherit] last:rounded-r-[inherit]
+has-data-[slot=input-group-suffix]:[&_input]:field-sizing-content
+has-data-[slot=input-group-suffix]:[&_input]:max-w-full
+has-data-[slot=input-group-suffix]:[&_input]:grow-0
+has-data-[slot=input-group-suffix]:[&_input]:pr-0
+absolute inset-0 z-0 mb-0! cursor-text
+aria-hidden
+absolute inset-0 z-0 mb-0!
+mb-0!
+## label label-lzbqq2ztcngchjtx.js
+m-0 text-base font-medium text-kumo-default
+inline-flex items-center gap-1
+font-normal text-kumo-subtle
+aria-label
+size-4
+## layer-card layer-card-lsmeuqic9i1isv2b.js
+overflow-hidden rounded-lg bg-kumo-base shadow-xs ring ring-kumo-line
+flex w-full flex-col overflow-hidden rounded-lg bg-kumo-elevated text-base ring ring-kumo-hairline
+-my-2 flex shrink-0 items-center gap-2 bg-kumo-elevated p-4 text-base font-medium text-kumo-subtle
+relative flex shrink-0 flex-col gap-2 overflow-hidden rounded-lg bg-kumo-base p-4 pr-3 text-inherit no-underline ring ring-kumo-fill
+rounded-lg p-4
+## layer-dialog layer-dialog-m18vtlzqqtguof5j.js
+data-layer-dialog-backdrop
+fixed inset-0 bg-kumo-recessed opacity-80 transition-opacity duration-[450ms] ease-[cubic-bezier(0.32,0.72,0,1)] data-[ending-style]:opacity-0 data-[ending-style]:duration-[calc(var(--drawer-swipe-strength)*400ms)] data-[starting-style]:opacity-0 data-[swiping]:duration-0 motion-reduce:transition-none sm:duration-200 sm:data-[ending-style]:duration-200
+fixed inset-0 flex items-end justify-center sm:px-4
+data-base-ui-swipe-ignore
+fixed inset-x-0 bottom-0 flex max-h-[85dvh] min-h-0 w-full max-w-none [transform:translate3d(0,var(--drawer-swipe-movement-y,0px),0)] transform-gpu overflow-visible transition-[transform,opacity] duration-[450ms] ease-[cubic-bezier(0.32,0.72,0,1)] will-change-transform outline-none data-[ending-style]:[transform:translate3d(0,100%,0)] data-[ending-style]:duration-[calc(var(--drawer-swipe-strength)*400ms)] data-[starting-style]:[transform:translate3d(0,100%,0)] data-[swiping]:duration-0 data-[swiping]:select-none motion-reduce:transition-none sm:static sm:max-h-full sm:[transform:translate3d(0,0,0)] sm:duration-200 sm:data-[ending-style]:[transform:translate3d(0,8px,0)] sm:data-[ending-style]:opacity-0 sm:data-[ending-style]:duration-200 sm:data-[starting-style]:[transform:translate3d(0,8px,0)] sm:data-[starting-style]:opacity-0
+flex max-h-[85dvh] min-h-0 w-full flex-col overflow-hidden rounded-none bg-kumo-elevated p-1.5 shadow-[0_20px_25px_-5px_rgb(0_0_0/0.03),0_8px_10px_-6px_rgb(0_0_0/0.03)] max-sm:border-t max-sm:border-kumo-hairline max-sm:pb-[calc(0.375rem+env(safe-area-inset-bottom,0px))] max-sm:shadow-xs max-sm:ring-0 sm:max-h-full sm:rounded-xl
+aria-hidden
+flex shrink-0 justify-center pt-1.5 pb-3
+h-1 w-10 rounded-full bg-kumo-fill
+flex min-h-0 flex-col overflow-visible
+font-medium text-pretty
+min-h-0 flex-1 gap-0 p-0
+z-10 flex shrink-0 items-start justify-between gap-4 rounded-t-lg bg-kumo-base px-4 py-4 sm:px-4.5
+flex min-w-0 flex-col
+grid transition-[grid-template-rows,opacity] duration-200 ease-out motion-reduce:transition-none
+grid-rows-[0fr] opacity-0
+grid-rows-[1fr] opacity-100
+data-condensed
+min-h-0 overflow-hidden
+pt-1
+relative flex min-h-0 flex-1 flex-col
+no-scrollbar min-h-0 flex-1 overscroll-none
+px-4.5 pt-0.5 pb-4.5
+px-4 pt-0.5 pb-4
+my-1.5 mr-0.5 hidden w-2 p-px opacity-0 transition-opacity data-[has-overflow-y]:block data-[hovering]:opacity-100 data-[scrolling]:opacity-100
+w-full rounded-full bg-kumo-contrast opacity-10 transition-opacity hover:opacity-20 active:opacity-30
+shrink-0 border-t border-kumo-hairline p-4
+-mx-4 my-4 h-px border-0 bg-kumo-hairline sm:-mx-4.5
+aria-label
+-mt-1.5 -mr-1.5 rounded-lg
+flex w-full items-center justify-between gap-2
+shrink-0 pt-1.75
+## link link-h84bkh8eem39p529.js
+aria-hidden
+text-kumo-link underline underline-offset-[0.15em] decoration-[0.0625em] link-current transition-colors
+text-current underline underline-offset-[0.15em] decoration-[0.0625em] link-current transition-colors
+text-kumo-link hover:text-kumo-link/70 transition-colors
+inline
+data-kumo-component
+group/link inline-flex items-center gap-[0.1875em] has-[>[data-kumo-component=Badge]]:rounded-full
+## loader loader-kv5nk8j8tsuesxqo.js
+Small loader for inline use
+aria-label
+stroke-dasharray
+stroke-dashoffset
+## menubar menubar-dpqmhvj8654j6w91.js
+data-kumo-component
+data-kumo-part
+aria-label
+relative -ml-px flex h-full w-11 cursor-pointer items-center justify-center rounded-md border-none bg-kumo-recessed transition-colors first:rounded-l-lg last:rounded-r-lg focus:z-3 focus:ring-kumo-focus/50 focus:outline-hidden focus-visible:z-3 focus-visible:ring-2 focus-visible:ring-kumo-brand
+z-2 bg-kumo-base shadow-xs transition-colors
+isolate flex rounded-lg bg-kumo-recessed pl-px shadow-xs ring ring-kumo-line transition-colors
+## meter meter-poh8jpe0qtq6mvee.js
+flex w-full flex-col gap-2
+flex items-center justify-between gap-4
+text-xs text-kumo-subtle
+text-sm font-medium text-kumo-default tabular-nums
+relative h-2 w-full overflow-hidden rounded-full bg-kumo-fill
+absolute inset-y-0 left-0 rounded-full bg-linear-to-r from-kumo-brand via-kumo-brand to-kumo-brand transition-[width] duration-300 ease-out
+## pagination pagination-b4ppdi1tu0pj4n71.js
+data-slot
+text-sm text-kumo-subtle
+flex items-center gap-2
+aria-label
+flex grow flex-col items-end
+rounded-none ring-kumo-hairline
+text-center
+data-1p-ignore
+data-lpignore
+data-form-type
+mx-2 h-6 border-l border-kumo-hairline
+flex w-full items-center gap-2
+aria-live
+aria-atomic
+grow text-sm text-kumo-subtle
+## popover popover-kdwdngb7uc9y6ktb.js
+data-kumo-component
+data-kumo-part
+flex flex-col rounded-lg bg-kumo-base px-4 py-3 text-sm text-kumo-default shadow-md outline outline-kumo-line kumo-popover-popup
+data-starting-style:scale-90 data-starting-style:opacity-0
+data-ending-style:scale-90 data-ending-style:opacity-0
+data-instant:duration-0
+flex
+data-[side=bottom]:-top-2
+data-[side=left]:right-[-13px] data-[side=left]:rotate-90
+data-[side=right]:left-[-13px] data-[side=right]:-rotate-90
+data-[side=top]:-bottom-2 data-[side=top]:rotate-180
+absolute
+data-starting-style:opacity-0
+data-ending-style:opacity-0
+m-0 text-base leading-6 font-medium
+m-0 text-base leading-6 text-kumo-subtle
+fill-kumo-base
+fill-kumo-arrow-edge
+fill-kumo-arrow-stroke
+## radio radio-d6fo04koydkrjrzp.js
+ring-kumo-hairline
+ring-kumo-danger
+Standard inline radio item
+rounded-lg border border-kumo-hairline bg-kumo-base p-3 hover:not-has-data-checked:bg-kumo-elevated has-data-checked:border-kumo-interact has-data-checked:bg-kumo-tint
+Choice card appearance with border, padding, and highlighted selection state
+group relative z-0 my-0 mr-0 -ml-px first:ml-0 inline-flex h-8.5 shrink-0 cursor-pointer items-center border-r last:border-r-0 border-kumo-line/60 bg-transparent px-3 first:pl-2.75 last:pr-2.75 first:rounded-l-lg last:rounded-r-lg text-sm font-medium whitespace-nowrap text-kumo-default select-none has-data-checked:text-kumo-inverse has-data-disabled:cursor-not-allowed has-data-disabled:opacity-50 has-focus-visible:outline-2 has-focus-visible:outline-offset-2 has-focus-visible:outline-kumo-brand before:absolute before:-z-10 before:left-0 first:before:-left-px before:-right-px before:-inset-y-px first:before:rounded-l-[9px] last:before:rounded-r-[9px] hover:not-has-data-disabled:not-has-data-checked:before:bg-kumo-contrast/7 has-data-checked:before:bg-kumo-contrast
+Compact grouped-button appearance for short, mutually exclusive options
+data-kumo-component
+data-kumo-part
+group relative z-0 my-0 mr-0 -ml-px inline-flex h-8.5 shrink-0 cursor-pointer items-center border-r border-kumo-line/60 bg-transparent first:ml-0 last:border-r-0
+px-3 text-sm font-medium whitespace-nowrap text-kumo-default select-none first:rounded-l-lg first:pl-2.75 last:rounded-r-lg last:pr-2.75 has-data-checked:text-kumo-inverse has-data-disabled:cursor-not-allowed has-data-disabled:opacity-50
+has-focus-visible:outline-2 has-focus-visible:outline-offset-2 has-focus-visible:outline-kumo-brand
+before:absolute before:-inset-y-px before:-right-px before:left-0 before:-z-10 first:before:-left-px first:before:rounded-l-[9px] last:before:rounded-r-[9px] hover:not-has-data-disabled:not-has-data-checked:before:bg-kumo-contrast/7 has-data-checked:before:bg-kumo-contrast
+ring ring-kumo-danger hover:not-has-data-disabled:ring-kumo-danger has-data-checked:ring-kumo-danger
+group relative m-0 flex items-start gap-3 bg-kumo-base p-3 has-data-checked:bg-kumo-tint
+border-b border-kumo-line bg-clip-padding last:border-b-0
+rounded-lg border border-kumo-hairline has-data-checked:border-kumo-interact
+flex-row-reverse
+has-data-checked:bg-kumo-base
+border-kumo-danger has-data-checked:border-kumo-danger
+cursor-not-allowed opacity-50
+cursor-pointer has-data-disabled:cursor-not-allowed has-data-disabled:opacity-50
+flex min-w-0 flex-1 flex-col gap-0.5
+text-base font-medium text-kumo-default
+text-sm leading-snug text-pretty text-kumo-subtle
+relative mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full border-0 bg-kumo-base ring focus:ring-kumo-focus focus:outline-hidden focus-visible:ring-2 focus-visible:ring-kumo-brand
+ring-kumo-line
+group-hover:ring-kumo-hairline focus-visible:outline-offset-3
+data-checked:bg-kumo-contrast
+flex items-center justify-center
+h-2 w-2 rounded-full bg-kumo-base
+group relative m-0 inline-flex items-start gap-2
+flex-row-reverse justify-end
+relative mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full border-0 bg-kumo-base ring after:absolute after:-inset-x-3 after:-inset-y-2 focus:outline-hidden
+group-hover:ring-kumo-hairline focus:ring-2 focus:ring-kumo-focus focus-visible:ring-2 focus-visible:ring-kumo-brand focus-visible:outline-offset-3
+text-base text-kumo-default
+flex flex-col p-0
+gap-2
+gap-4
+inline-flex w-max flex-row flex-nowrap items-center self-start rounded-lg bg-kumo-control shadow-xs ring ring-kumo-line
+flex flex-col overflow-hidden rounded-lg ring ring-kumo-line
+flex flex-col gap-2
+grid grid-cols-2 overflow-hidden rounded-lg bg-kumo-base ring ring-kumo-line
+flex flex-row flex-wrap gap-2
+text-sm text-kumo-danger
+## select select-icgf91d0xpus0n7a.js
+bg-kumo-control disabled:bg-kumo-control/50 data-[state=open]:bg-kumo-control
+justify-between font-normal
+text-kumo-subtle
+aria-label
+aria-labelledby
+[Kumo Select]: `hideLabel` is deprecated. For hidden labels, use `aria-label` instead of `label` + `hideLabel={true}`.\n  Migration:\n  - For visible labels: <Select label=\"Country\" /> (hideLabel no longer needed)\n  - For hidden labels: <Select aria-label=\"Select a country\" /> (remove label and hideLabel)
+text-kumo-placeholder
+m-0 text-base font-medium text-kumo-default select-none
+data-kumo-component
+data-kumo-part
+cursor-not-allowed opacity-50
+w-32
+min-w-0 truncate data-[placeholder]:text-kumo-placeholder
+flex shrink-0 items-center
+fill-current
+flex flex-col
+max-h-[var(--available-height)] bg-kumo-base text-kumo-default
+rounded-lg shadow-lg ring ring-kumo-line
+max-w-(--available-width) min-w-(--anchor-width) py-1.5
+min-h-0 flex-1 scroll-pt-2 scroll-pb-2 overflow-y-auto overscroll-none
+grid gap-2
+text-sm text-kumo-danger
+text-sm leading-snug text-kumo-subtle
+group mx-1.5 flex cursor-pointer items-center justify-between gap-2 rounded px-2 py-1.5 text-base outline-none focus-visible:outline-hidden
+data-highlighted:bg-kumo-tint
+data-[disabled]:pointer-events-none data-[disabled]:cursor-not-allowed data-[disabled]:opacity-50
+px-3.5 py-1.5 text-sm font-semibold text-kumo-subtle
+my-1 h-px bg-kumo-hairline
+## sensitive-input sensitive-input-hlp9d1wux5pv1ed1.js
+absolute
+size-3
+size-4
+group/container relative flex w-full items-center
+kumo-input-placeholder w-full border-0 bg-transparent p-0 text-kumo-default ring-0 outline-none disabled:cursor-not-allowed disabled:text-kumo-subtle
+pr-5
+pr-6
+pr-8
+pr-10
+pointer-events-none text-transparent
+aria-hidden
+pointer-events-none absolute inset-y-0 left-0 flex items-center overflow-hidden select-none
+right-5
+right-6
+right-8
+right-10
+px-1.5
+px-2
+px-3
+px-4
+text-kumo-default
+group/mask
+relative
+group-focus-within/container:invisible group-hover/mask:invisible
+invisible absolute top-0 left-0 whitespace-nowrap text-kumo-subtle group-focus-within/container:visible group-hover/mask:visible
+data-kumo-component
+data-kumo-part
+aria-label
+absolute top-1/2 right-0 -translate-y-1/2 cursor-pointer text-kumo-subtle hover:text-kumo-default focus:text-kumo-default focus:ring-kumo-focus/50 focus-visible:rounded-sm focus-visible:ring-2 focus-visible:ring-kumo-brand
+m-0 inline-flex h-auto min-h-0 items-center justify-center border-none bg-transparent p-0 shadow-none
+right-1.5
+right-2
+right-3
+right-4
+pointer-events-none opacity-0
+size-full
+absolute -top-px right-2 -translate-y-full cursor-pointer rounded-t-md bg-kumo-brand px-2 py-0.5 text-xs text-white opacity-0 transition-opacity group-focus-within/container:opacity-100 group-hover/container:opacity-100 hover:brightness-120 focus:ring-kumo-focus/50 focus:outline-hidden focus-visible:ring-2 focus-visible:ring-kumo-brand
+m-0 h-auto min-h-0 border-none shadow-none
+aria-describedby
+aria-disabled
+aria-live
+## sidebar sidebar-d6a1c02hob9qcgjz.js
+Standard sidebar with border separator
+Floating sidebar with shadow and rounded corners
+overflow-hidden
+flex-1
+data-sidebar-wrapper
+data-state
+data-side
+group/sidebar-wrapper relative isolate flex w-full [--sidebar-active-bg:var(--color-kumo-tint)] [--sidebar-bg:var(--color-kumo-base)]
+min-h-svh
+has-data-[variant=inset]:bg-kumo-recessed
+data-variant
+data-sidebar
+relative flex h-full shrink-0 grow-0 flex-col overflow-hidden bg-(--sidebar-bg) text-kumo-default
+border-r border-kumo-line
+border-l border-kumo-line
+m-2 rounded-lg border border-kumo-line shadow-lg
+data-sidebar-backdrop
+absolute inset-0 z-40 bg-kumo-recessed
+fixed inset-0 z-40 bg-kumo-recessed
+opacity-80
+pointer-events-none opacity-0
+aria-hidden
+aria-label
+data-collapsible
+data-mobile
+group/sidebar inset-y-0 z-50 flex flex-col overflow-hidden
+absolute
+w-full
+w-(--sidebar-width)
+bg-(--sidebar-bg) text-kumo-default
+left-0
+right-0
+translate-x-0
+translate-x-full
+border border-kumo-line
+group/sidebar relative h-full shrink-0 grow-0
+overflow-visible
+m-2 rounded-lg shadow-lg
+flex h-full flex-col
+min-w-0 overflow-hidden whitespace-nowrap
+inset-y-0 z-40
+relative
+flex min-h-0 flex-1 flex-col
+flex h-[58px] shrink-0 items-center gap-1 border-b border-kumo-line
+overflow-hidden px-3
+relative min-w-0 flex-1 overflow-hidden
+h-full px-[11px] py-3 group-not-data-[state=collapsed]/sidebar:px-3.5
+overflow-x-hidden!
+flex min-w-0! flex-col
+flex w-1.5 touch-none p-px select-none
+opacity-0 transition-opacity duration-150
+data-[hovering]:opacity-100 data-[scrolling]:opacity-100
+group-data-[state=collapsed]/sidebar:hidden
+flex-1 rounded-full bg-kumo-line
+flex h-12 shrink-0 items-center gap-4 overflow-hidden border-t border-kumo-line whitespace-nowrap
+px-[11px] group-not-data-[state=collapsed]/sidebar:px-4
+bg-(--sidebar-bg)
+sticky bottom-0
+bg-clip-padding group-data-[state=collapsed]/sidebar:w-(--sidebar-width-icon)
+group-data-[state=collapsed]/sidebar:border-r group-data-[state=collapsed]/sidebar:border-kumo-line
+w-28
+w-40
+w-24
+w-36
+w-32
+flex min-h-0 w-full flex-1 flex-col gap-4 px-2 py-3
+flex flex-col gap-0.5
+mb-1 ml-2 h-2 w-16 rounded-full group-data-[state=collapsed]/sidebar:hidden
+flex min-h-8.5 items-center gap-3 rounded-lg px-3 group-data-[state=collapsed]/sidebar:justify-center group-data-[state=collapsed]/sidebar:px-0
+size-4.5 shrink-0 rounded-md
+h-2.5 rounded-full group-data-[state=collapsed]/sidebar:hidden
+group
+flex min-w-0 flex-col gap-y-px
+group-label
+grid overflow-hidden
+group-data-[mobile=true]/sidebar:transition-none
+my-3 grid-rows-[0fr] border-b border-kumo-line
+group-not-data-[state=collapsed]/sidebar:my-0 group-not-data-[state=collapsed]/sidebar:grid-rows-[1fr] group-not-data-[state=collapsed]/sidebar:border-transparent
+group-data-[mobile=true]/sidebar:my-0 group-data-[mobile=true]/sidebar:grid-rows-[1fr] group-data-[mobile=true]/sidebar:border-transparent
+min-h-0 min-w-0
+mt-4 mb-2 truncate px-3 text-sm font-medium text-kumo-subtle
+m-0 flex min-w-0 list-none flex-col items-stretch gap-y-px p-0
+data-sidebar-item-id
+relative group-data-[state=collapsed]/sidebar:overflow-hidden
+shrink-0 opacity-40
+size-4
+size-3.5
+flex min-w-0 flex-1 items-center gap-3
+translate-x-[-3px] group-not-data-[state=collapsed]/sidebar:translate-x-0
+flex min-w-0 flex-1 items-center gap-2 overflow-hidden text-left
+truncate
+group/menu-button relative flex w-full min-w-0 cursor-pointer items-center gap-2.5 rounded-lg outline-none
+min-h-8.5 px-3 py-0 text-sm font-medium
+min-h-7 px-2 py-0 text-sm
+text-kumo-default
+bg-(--sidebar-active-bg)
+has-[[data-active]]:bg-transparent has-[[data-active]]:hover:bg-(--sidebar-active-bg)
+data-active
+data-kumo-component
+data-kumo-part
+data-size
+inline-flex shrink-0 items-center rounded-full border border-dashed border-kumo-line
+px-1.5 py-0.5 text-[11px]/none font-medium text-kumo-strong select-none
+relative m-0 flex min-w-0 list-none flex-col gap-y-px overflow-hidden p-0 pr-0 pl-7
+pointer-events-none absolute inset-y-px left-[19px] z-10 block w-px bg-kumo-line
+group/menu-button relative flex min-h-8.5 w-full min-w-0 cursor-pointer items-center gap-2 rounded-lg px-3 py-0 text-sm font-medium outline-none
+text-kumo-default transition-[color] duration-150
+my-3 px-2
+border-b border-kumo-line
+translate-x-px
+translate-x-[10.5px]
+aria-expanded
+flex size-8.5 shrink-0 cursor-pointer items-center justify-center rounded-lg
+text-kumo-subtle hover:bg-(--sidebar-active-bg) hover:text-kumo-default
+absolute inset-y-0 z-1 hidden w-4 -translate-x-1/2 cursor-pointer transition-all
+group-data-[side=left]/sidebar-wrapper:right-0
+group-data-[side=right]/sidebar-wrapper:left-0
+absolute inset-y-0 z-2 hidden w-3 cursor-col-resize sm:block
+right-0 after:right-0
+left-0 after:left-0
+data-open
+min-w-0
+aria-controls
+grid-template-rows
+grid
+grid-rows-[1fr]
+grid-rows-[0fr]
+ml-auto shrink-0 opacity-40 transition-[transform,rotate,opacity] duration-200 group-hover/menu-button:opacity-100
+flex min-h-0 max-w-(--sidebar-width) flex-1 overflow-hidden
+flex min-h-0 w-full shrink-0
+translateX(${translateX})
+data-value
+flex min-h-0 w-full shrink-0 flex-col
+## slider slider-k53hxi5rjgjrfq4g.js
+h-6 rounded-md
+h-8 rounded-lg
+bg-kumo-recessed p-[3px] ring ring-kumo-line
+text-xs
+text-sm
+rounded
+rounded-md
+flex w-full flex-col gap-2 data-disabled:opacity-50
+font-medium text-kumo-default
+h-full
+relative h-full
+box-content! bg-kumo-overlay pr-2 shadow-sm ring ring-kumo-line
+-ml-2 pl-2
+group h-full w-4 cursor-grab outline-none has-focus-visible:ring-2 has-focus-visible:ring-kumo-focus has-focus-visible:outline-hidden data-disabled:cursor-not-allowed data-dragging:cursor-grabbing
+aria-hidden
+absolute top-1/2 left-1/2 h-1/2 w-0.5 -translate-1/2 rounded-full bg-kumo-contrast/25
+absolute top-full left-1/2 mt-[11px] -translate-x-1/2 rounded bg-kumo-contrast px-1.5 font-medium whitespace-nowrap text-kumo-inverse tabular-nums group-data-disabled:bg-kumo-fill group-data-disabled:text-kumo-default
+flex justify-between text-kumo-subtle tabular-nums
+## surface surface-jr8x5hy0gucjk5ig.js
+rounded-lg p-4
+overflow-visible rounded-none
+data-surface-color
+data-deprecated
+## switch switch-fnjoa042pqh6ecjb.js
+h-5.5 w-8.5
+h-6.5 w-10.5
+h-7.5 w-12.5
+aria-checked
+aria-pressed
+rounded-[5px] supports-[corner-shape:squircle]:rounded-[10px] [corner-shape:squircle]
+h-4 w-8
+w-4
+left-4
+h-4.5 w-9
+w-4.5
+left-4.5
+h-5 w-10
+w-5
+left-5
+bg-neutral-500 dark:bg-kumo-base ring-neutral-600 dark:ring-neutral-700
+bg-neutral-150 dark:bg-kumo-base ring-kumo-hairline
+bg-blue-500 dark:bg-blue-600 ring-blue-600 dark:ring-blue-500
+bg-neutral-200 dark:bg-neutral-700 ring-neutral-300 dark:ring-neutral-600
+bg-kumo-base dark:bg-neutral-400
+bg-kumo-base dark:bg-neutral-850
+bg-kumo-base dark:bg-blue-300
+relative inline-flex cursor-pointer items-center border-none p-0 ring
+absolute top-0 bottom-0 shadow-[0_0_1px_0.5px_var(--color-kumo-shadow-edge),0_1px_2px_var(--color-kumo-shadow-drop)]
+left-0
+data-kumo-component
+aria-busy
+aria-label
+data-kumo-part
+relative m-0 inline-flex items-center gap-2
+flex-row-reverse justify-end
+cursor-not-allowed opacity-50
+text-base font-medium text-kumo-default
+flex flex-col gap-4
+flex flex-col gap-2
+text-sm text-kumo-danger
+text-sm leading-snug text-pretty text-kumo-subtle
+## table table-fj1pel279msxbhko.js
+bg-kumo-tint [--kumo-table-row-bg:var(--color-kumo-tint)]
+sticky left-0
+sticky right-0
+z-0
+z-1
+z-2
+bg-kumo-elevated
+bg-(--kumo-table-row-bg)
+bg-kumo-base group-data-[compact]/header:bg-kumo-elevated
+before:bg-gradient-to-r before:from-transparent before:to-kumo-base group-data-[compact]/header:before:to-kumo-elevated
+before:bg-gradient-to-l before:from-transparent before:to-kumo-base group-data-[compact]/header:before:to-kumo-elevated
+isolate w-full
+text-left text-base text-kumo-default
+group/header
+text-xs text-kumo-strong [&_th]:bg-kumo-elevated [&_th]:py-2
+data-compact
+group relative
+aria-label
+invisible h-full group-hover:visible
+w-[10px]
+flex items-center justify-center
+absolute top-0 right-0
+m-0 bg-kumo-base p-0
+h-5 w-[2px] rounded bg-kumo-hairline
+w-10 leading-none
+relative before:absolute before:-inset-3 before:content-['']
+## table-of-contents table-of-contents-gkjv9ck8etbz64ej.js
+text-kumo-subtle hover:border-kumo-line hover:text-kumo-default hover:font-medium
+border-kumo-brand font-medium text-kumo-default
+block w-full truncate border-l-2 border-transparent py-0.5 pl-4 text-sm text-left no-underline
+aria-label
+mb-3 text-xs font-semibold tracking-wide text-kumo-subtle uppercase
+flex flex-col gap-2 border-l-2 border-kumo-hairline
+aria-current
+data-kumo-component
+data-kumo-part
+block min-w-0 leading-5
+flex flex-col gap-2 border-l-2 border-kumo-hairline [&>li>a]:pl-7 [&>li>button]:pl-7
+-ml-0.5 flex flex-col gap-2
+group-link
+py-0.5 pl-4 text-sm leading-5 font-medium text-kumo-subtle
+## tabs tabs-d8htxohyeug753wz.js
+aria-label
+aria-labelledby
+relative isolate min-w-0 font-medium
+h-5.5 rounded
+h-8 rounded-md
+ ring ring-kumo-hairline/70
+aria-hidden
+data-kumo-component
+data-kumo-part
+pointer-events-none absolute inset-x-0 top-1/2 z-0 -translate-y-1/2 bg-kumo-recessed
+data-overflowing
+data-overflow-start
+data-overflow-end
+kumo-tabs-list relative flex min-w-0 shrink scroll-px-(--scroll-fade-width) items-stretch [--scroll-fade-width:3rem]
+overflow-visible
+overflow-x-auto overflow-y-hidden
+-top-1 -mx-0.5 h-7.5 rounded px-0.5 py-1
+-top-1 -mx-0.5 h-10 rounded-md px-0.5 py-1
+gap-4 border-b border-kumo-hairline pb-2
+h-6.5
+h-7.5
+relative z-2 flex items-center rounded bg-transparent whitespace-nowrap focus:ring-kumo-focus/50 focus:outline-hidden focus-visible:ring-2 focus-visible:ring-kumo-brand
+data-disabled:cursor-not-allowed data-disabled:opacity-50
+text-xs
+text-base
+text-kumo-subtle hover:not-data-disabled:text-kumo-default focus-visible:ring-inset aria-selected:text-kumo-default
+rounded px-2
+rounded-md px-2.5
+text-kumo-subtle hover:not-data-disabled:bg-kumo-tint hover:not-data-disabled:text-kumo-default aria-selected:font-medium aria-selected:text-kumo-default aria-selected:hover:not-data-disabled:bg-kumo-tint
+px-1.5 py-2.5
+px-2 py-3
+absolute left-0 z-1
+w-(--active-tab-width) translate-x-(--active-tab-left) transition-all duration-200
+top-(--active-tab-top) h-(--active-tab-height) bg-kumo-base shadow-sm ring ring-kumo-line
+rounded
+rounded-md
+bottom-0 h-0.5 bg-kumo-brand
+overflow-control
+data-side
+absolute inset-y-0 z-3 flex items-center border-0 bg-transparent p-0 transition-opacity duration-150 focus:outline-hidden focus-visible:[&>span]:ring-2 focus-visible:[&>span]:ring-kumo-brand
+left-0 justify-start bg-linear-to-r
+right-0 justify-end bg-linear-to-l
+pointer-events-auto opacity-100
+pointer-events-none opacity-0
+w-8 rounded
+w-10 rounded-md
+w-8
+flex items-center justify-center text-kumo-subtle transition-colors hover:text-kumo-default
+size-5
+size-6
+rounded-sm
+ml-1
+mr-1
+size-3.5
+## tag-input tag-input-fkwtx1t3dz6r7c3y.js
+flex w-fit max-w-full shrink-0 items-center gap-2.5 rounded-sm bg-kumo-overlay ring-1 ring-kumo-hairline
+h-6 py-0 pr-[3px] pl-2 text-sm
+aria-invalid
+aria-label
+min-w-32 flex-1 border-0 bg-transparent outline-none
+px-1 py-0.5
+flex h-auto min-h-9 flex-wrap items-center gap-x-2 gap-y-1.5 px-2 py-1.5
+text-kumo-default
+truncate
+## text text-cp7q0ocvxb3ieihw.js
+text-lg font-semibold
+text-3xl font-semibold
+text-2xl font-semibold
+text-kumo-default
+text-kumo-subtle
+text-kumo-link
+text-kumo-danger
+font-mono
+font-mono text-kumo-subtle
+text-xs
+text-sm
+text-base
+text-lg
+text-xl
+font-medium
+min-w-0 truncate
+## toast toast-z56cqg00j4flsoo9.js
+fill
+rounded-lg border border-kumo-fill bg-kumo-control px-4 py-3 shadow-lg text-kumo-default
+Toast container with background, border, and shadow
+text-kumo-default text-lg font-semibold
+text-kumo-subtle text-base
+absolute top-2 end-2 size-5 rounded text-kumo-subtle hover:bg-current/15
+border-kumo-fill bg-kumo-base
+ring-[0.3px] ring-kumo-success bg-kumo-base [&_[data-toast-icon]]:text-kumo-success [&_[data-toast-title]]:text-kumo-success [&_[data-toast-description]]:text-kumo-success
+ring-[0.3px] ring-kumo-danger bg-kumo-base [&_[data-toast-icon]]:text-kumo-danger [&_[data-toast-title]]:text-kumo-danger [&_[data-toast-description]]:text-kumo-danger
+ring-[0.3px] ring-kumo-warning bg-kumo-base [&_[data-toast-icon]]:text-kumo-warning [&_[data-toast-title]]:text-kumo-warning [&_[data-toast-description]]:text-kumo-warning
+ring-[0.3px] ring-kumo-info bg-kumo-control [&_[data-toast-icon]]:text-kumo-info [&_[data-toast-title]]:text-kumo-info [&_[data-toast-description]]:text-kumo-info
+rounded-xl ring ring-kumo-line bg-clip-padding px-4 py-3 shadow-lg
+fixed top-auto end-4 bottom-4 z-1 mx-auto flex w-[calc(100%-2rem)] sm:end-8 sm:bottom-8 sm:w-[340px]
+data-kumo-swipe-direction
+absolute end-0 bottom-0 start-auto z-[calc(1000-var(--toast-index))] me-0 h-[var(--height)] w-full origin-bottom rounded-xl select-none motion-reduce:[transition-property:opacity]
+data-[ending-style]:opacity-0 data-[expanded]:h-[var(--toast-height)] data-[expanded]:[transform:translateX(var(--toast-swipe-movement-x))_translateY(calc(var(--offset-y)))] data-[limited]:opacity-0 data-[starting-style]:[transform:translateY(150%)]
+data-[ending-style]:data-[swipe-direction=down]:[transform:translateY(calc(var(--toast-swipe-movement-y)+150%))] data-[expanded]:data-[ending-style]:data-[swipe-direction=down]:[transform:translateY(calc(var(--toast-swipe-movement-y)+150%))]
+data-[ending-style]:data-[swipe-direction=left]:[transform:translateX(calc(var(--toast-swipe-movement-x)-150%))_translateY(var(--offset-y))] data-[expanded]:data-[ending-style]:data-[swipe-direction=left]:[transform:translateX(calc(var(--toast-swipe-movement-x)-150%))_translateY(var(--offset-y))]
+data-[ending-style]:data-[swipe-direction=right]:[transform:translateX(calc(var(--toast-swipe-movement-x)+150%))_translateY(var(--offset-y))] data-[expanded]:data-[ending-style]:data-[swipe-direction=right]:[transform:translateX(calc(var(--toast-swipe-movement-x)+150%))_translateY(var(--offset-y))]
+data-[ending-style]:data-[swipe-direction=up]:[transform:translateY(calc(var(--toast-swipe-movement-y)-150%))] data-[expanded]:data-[ending-style]:data-[swipe-direction=up]:[transform:translateY(calc(var(--toast-swipe-movement-y)-150%))]
+data-kumo-part
+relative h-full w-full
+isolate flex flex-col gap-1 pe-6 transition-opacity [transition-duration:250ms] data-[behind]:pointer-events-none data-[behind]:opacity-0 data-[expanded]:pointer-events-auto data-[expanded]:opacity-100
+flex items-start gap-2
+flex flex-col gap-1 overflow-hidden
+data-toast-title
+data-toast-description
+mt-2 mb-1 flex min-w-0 flex-nowrap gap-2 overflow-x-auto p-px
+aria-label
+h-3 w-3
+text-kumo-default
+text-kumo-success
+text-kumo-danger
+text-kumo-warning
+text-kumo-info
+text-kumo-info ring-kumo-info/50 fill-kumo-info hover:!text-kumo-info hover:!ring-kumo-info/50 hover:bg-kumo-info/10
+text-kumo-danger ring-kumo-danger/50 fill-kumo-danger hover:!text-kumo-danger hover:!ring-kumo-danger/50 hover:bg-kumo-danger/10
+text-kumo-warning ring-kumo-warning/50 fill-kumo-warning hover:!text-kumo-warning hover:!ring-kumo-warning/50 hover:bg-kumo-warning/10
+text-kumo-success ring-kumo-success/50 fill-kumo-success hover:!text-kumo-success hover:!ring-kumo-success/50 hover:bg-kumo-success/10
+bg-kumo-success-tint/20
+bg-kumo-danger-tint/50
+bg-kumo-warning-tint/50
+bg-kumo-info-tint/50
+absolute inset-0 rounded-xl bg-kumo-base/90
+data-toast-icon
+-ms-0.5 mt-1 h-4 w-4 shrink-0
+## toolbar toolbar-ojv2jbh1uares2za.js
+text-xs
+text-base
+relative min-w-0 rounded-none border-0 bg-transparent shadow-none ring-0
+focus-within:z-2 focus:z-2 focus-visible:z-2 has-[:focus-visible]:z-2
+data-kumo-component
+inline-flex w-fit items-stretch rounded-lg bg-kumo-control shadow-xs ring ring-kumo-line
+aria-label
+data-kumo-toolbar-input
+aria-labelledby
+## tooltip tooltip-kc0s3rtwa1pbok5v.js
+m-0 inline-flex h-auto min-h-0 items-center border-none bg-transparent p-0 shadow-none
+max-w-[var(--available-width)]
+flex origin-[var(--transform-origin)] flex-col rounded-md bg-kumo-base px-2.5 py-1.5 text-sm text-kumo-default
+shadow-md outline outline-kumo-line
+data-[starting-style]:scale-90 data-[starting-style]:opacity-0
+data-[ending-style]:scale-90 data-[ending-style]:opacity-0
+data-[instant]:duration-0
+flex
+data-[side=bottom]:top-[-8px]
+data-[side=left]:right-[-13px] data-[side=left]:rotate-90
+data-[side=right]:left-[-13px] data-[side=right]:-rotate-90
+data-[side=top]:bottom-[-8px] data-[side=top]:rotate-180
+fill-kumo-base
+fill-kumo-arrow-edge
+fill-kumo-arrow-stroke

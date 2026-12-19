@@ -1,0 +1,1597 @@
+//! The interactive part: an [`App`] draws its window as a Kumo tree and names the elements people can use with a
+//! `data-key`. [`Ui`] keeps hover, press and focus, edits text fields, scrolls, shows tooltips and turns input
+//! into the app's messages. It knows nothing about windows: [`crate::window`] feeds it input and shows its frames,
+//! and tests drive it directly.
+
+use crate::paint::{self, Cache, Painter};
+use kumo::color::Color;
+use kumo::layout::{Kind, Laid, Rect};
+use kumo::node::{El, Node, States};
+use kumo::text::{self, TextStyle};
+use kumo::{Mode, Opts};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+use tiny_skia::{Pixmap, Transform};
+
+/// A window's contents and behavior.
+pub trait App: 'static {
+    type Msg: Clone + 'static;
+    /// The whole window for the current state. Register what each keyed element does on `cx`.
+    fn view(&self, cx: &mut Cx<Self::Msg>) -> Node;
+    /// Apply a message. Ask for window changes, focus, timers or the clipboard on `ctl`.
+    fn update(&mut self, msg: Self::Msg, ctl: &mut Ctl<Self::Msg>);
+    /// The close button or Alt+F4. Return true to let the window close.
+    fn close_requested(&mut self, _ctl: &mut Ctl<Self::Msg>) -> bool {
+        true
+    }
+    /// The window was activated or deactivated.
+    fn focus_changed(&mut self, _focused: bool, _ctl: &mut Ctl<Self::Msg>) {}
+}
+
+/// A key press, with the modifiers held.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyPress {
+    pub key: Key,
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Key {
+    Tab,
+    Enter,
+    Escape,
+    Space,
+    Backspace,
+    Delete,
+    Left,
+    Right,
+    Up,
+    Down,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    /// A printable key, lowercase for letters (shortcuts); typed text arrives as [`Input::Text`].
+    Char(String),
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Button {
+    Left,
+    Right,
+    Middle,
+}
+
+/// Input in layout pixels.
+#[derive(Clone, Debug)]
+pub enum Input {
+    Move(f32, f32),
+    Leave,
+    Down(Button, f32, f32),
+    Up(Button, f32, f32),
+    /// Wheel movement in pixels, positive down and right.
+    Wheel(f32, f32),
+    Key(KeyPress),
+    Text(String),
+    Focus(bool),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Cursor {
+    #[default]
+    Default,
+    Pointer,
+    Text,
+    NotAllowed,
+    Resize(ResizeEdge),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResizeEdge {
+    N,
+    S,
+    E,
+    W,
+    NE,
+    NW,
+    SE,
+    SW,
+}
+
+/// What the window should do, collected from the app and the runtime.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Effect {
+    DragWindow,
+    Resize(ResizeEdge),
+    Minimize,
+    ToggleMaximize,
+    /// Ask to close: runs [`App::close_requested`] first.
+    Close,
+    Hide,
+    /// Show, restore and bring to the front.
+    Show,
+    Exit,
+    /// Flash the taskbar button; `true` keeps flashing until the window is used.
+    Attention(bool),
+    Title(String),
+    Copy(String),
+}
+
+/// What an app may ask for while handling a message.
+pub struct Ctl<M> {
+    pub(crate) effects: Vec<Effect>,
+    pub(crate) timers: Vec<(Duration, M)>,
+    pub(crate) focus: Option<Option<String>>,
+    pub(crate) maximized: bool,
+    pub(crate) visible: bool,
+}
+
+impl<M> Ctl<M> {
+    fn new(maximized: bool, visible: bool) -> Self {
+        Ctl { effects: vec![], timers: vec![], focus: None, maximized, visible }
+    }
+    pub fn effect(&mut self, e: Effect) {
+        self.effects.push(e);
+    }
+    /// Send `msg` after `delay`.
+    pub fn after(&mut self, delay: Duration, msg: M) {
+        self.timers.push((delay, msg));
+    }
+    /// Move keyboard focus to a keyed element (shown with a focus ring), or clear it.
+    pub fn focus(&mut self, key: Option<&str>) {
+        self.focus = Some(key.map(String::from));
+    }
+    pub fn copy(&mut self, text: impl Into<String>) {
+        self.effects.push(Effect::Copy(text.into()));
+    }
+    pub fn is_maximized(&self) -> bool {
+        self.maximized
+    }
+    pub fn is_visible(&self) -> bool {
+        self.visible
+    }
+}
+
+type KeyFn<M> = Rc<dyn Fn(&KeyPress) -> Option<M>>;
+type InputFn<M> = Rc<dyn Fn(String) -> M>;
+
+/// What one keyed element does.
+pub struct Handlers<M> {
+    click: Option<M>,
+    double_click: Option<M>,
+    input: Option<(String, InputFn<M>)>,
+    submit: Option<M>,
+    key: Option<KeyFn<M>>,
+    tooltip: Option<String>,
+    drag: bool,
+    scroll: bool,
+    focusable: bool,
+    modal: Option<Option<M>>,
+    selectable: bool,
+}
+
+impl<M> Default for Handlers<M> {
+    fn default() -> Self {
+        Handlers { click: None, double_click: None, input: None, submit: None, key: None, tooltip: None, drag: false, scroll: false, focusable: false, modal: None, selectable: false }
+    }
+}
+
+/// Collects handlers while an app builds its view, and answers what is hovered, pressed or focused.
+pub struct Cx<M> {
+    handlers: HashMap<String, Handlers<M>>,
+    escape: Option<M>,
+    hovered: Option<String>,
+    pressed: Option<String>,
+    focused: Option<String>,
+    time: f32,
+}
+
+impl<M: Clone> Cx<M> {
+    fn h(&mut self, key: &str) -> &mut Handlers<M> {
+        self.handlers.entry(key.to_string()).or_default()
+    }
+    /// A click, or Enter and Space while focused.
+    pub fn on_click(&mut self, key: &str, msg: M) {
+        let h = self.h(key);
+        h.click = Some(msg);
+        h.focusable = true;
+    }
+    /// A second click within the double-click time (title bars).
+    pub fn on_double_click(&mut self, key: &str, msg: M) {
+        self.h(key).double_click = Some(msg);
+    }
+    /// A text field (an `input` element with this key) showing `value`. Edits send `change(new value)`.
+    pub fn on_input(&mut self, key: &str, value: &str, change: impl Fn(String) -> M + 'static) {
+        let h = self.h(key);
+        h.input = Some((value.to_string(), Rc::new(change)));
+        h.focusable = true;
+    }
+    /// Enter in the text field `key`.
+    pub fn on_submit(&mut self, key: &str, msg: M) {
+        self.h(key).submit = Some(msg);
+    }
+    /// Keys pressed while `key` or something inside it has focus. Return a message to take the key.
+    pub fn on_key(&mut self, key: &str, f: impl Fn(&KeyPress) -> Option<M> + 'static) {
+        self.h(key).key = Some(Rc::new(f));
+    }
+    /// Escape when nothing focused takes it, and no dialog is open.
+    pub fn on_escape(&mut self, msg: M) {
+        self.escape = Some(msg);
+    }
+    pub fn tooltip(&mut self, key: &str, text: impl Into<String>) {
+        self.h(key).tooltip = Some(text.into());
+    }
+    /// Pressing here moves the window (a title bar).
+    pub fn drag_region(&mut self, key: &str) {
+        self.h(key).drag = true;
+    }
+    /// This element scrolls vertically when its content overflows.
+    pub fn scroll(&mut self, key: &str) {
+        self.h(key).scroll = true;
+    }
+    /// A modal dialog: focus stays inside it, and a press outside it or Escape sends `dismiss`.
+    pub fn modal(&mut self, key: &str, dismiss: Option<M>) {
+        self.h(key).modal = Some(dismiss);
+    }
+    /// Text inside this element can be selected and copied.
+    pub fn selectable(&mut self, key: &str) {
+        self.h(key).selectable = true;
+    }
+    /// Focusable without a click handler (radio groups that take arrow keys).
+    pub fn focusable(&mut self, key: &str) {
+        self.h(key).focusable = true;
+    }
+    pub fn is_hovered(&self, key: &str) -> bool {
+        self.hovered.as_deref() == Some(key)
+    }
+    pub fn is_pressed(&self, key: &str) -> bool {
+        self.pressed.as_deref() == Some(key)
+    }
+    pub fn is_focused(&self, key: &str) -> bool {
+        self.focused.as_deref() == Some(key)
+    }
+    /// Seconds since the window opened.
+    pub fn time(&self) -> f32 {
+        self.time
+    }
+}
+
+/// Put `key` on the root element of `node`, so handlers registered under that key apply to it.
+pub fn keyed(key: &str, node: impl Into<Node>) -> Node {
+    match node.into() {
+        Node::El(e) => Node::El(e.attr("data-key", key)),
+        other => Node::El(kumo::node::div().class("contents").attr("data-key", key).child(other)),
+    }
+}
+
+/// What the runtime learned about a keyed element from the tree.
+#[derive(Clone, Debug, Default)]
+struct KeyInfo {
+    disabled: bool,
+    tag: String,
+    /// Keys of keyed ancestors, nearest first.
+    ancestors: Vec<String>,
+}
+
+struct Frame<M> {
+    laid: Laid,
+    handlers: HashMap<String, Handlers<M>>,
+    infos: HashMap<String, KeyInfo>,
+    /// Keyed elements in tree order.
+    order: Vec<String>,
+    escape: Option<M>,
+    animating: bool,
+}
+
+#[derive(Clone, Debug)]
+struct Edit {
+    key: String,
+    caret: usize,
+    anchor: usize,
+    scroll: f32,
+    /// When the caret last moved, for the blink.
+    moved: Instant,
+}
+
+#[derive(Clone, Debug)]
+struct Smooth {
+    from: f32,
+    to: f32,
+    start: Instant,
+}
+
+/// Window chrome the runtime draws and handles itself.
+#[derive(Clone, Copy, Debug)]
+pub struct Chrome {
+    /// Width of the resize band along the window edges, 0 for none.
+    pub resize_border: f32,
+}
+
+impl Default for Chrome {
+    fn default() -> Self {
+        Chrome { resize_border: 6.0 }
+    }
+}
+
+const SCROLLBAR: f32 = 10.0;
+const SCROLL_TIME: f32 = 0.15;
+const TOOLTIP_DELAY: Duration = Duration::from_millis(600);
+const DOUBLE_CLICK: Duration = Duration::from_millis(500);
+
+/// The runtime for one window.
+pub struct Ui<A: App> {
+    pub app: A,
+    pub mode: Mode,
+    pub chrome: Chrome,
+    size: (f32, f32),
+    scale: f32,
+    maximized: bool,
+    visible: bool,
+    reduced_motion: bool,
+    pointer: Option<(f32, f32)>,
+    hovered: Option<String>,
+    pressed: Option<String>,
+    focused: Option<String>,
+    focus_visible: bool,
+    /// The keyboard was used last (or nothing yet): focus moved by the app shows its ring.
+    keyboard_mode: bool,
+    /// Focus before the open dialog took it, to give back when it closes.
+    focus_before_modal: Option<Option<String>>,
+    edit: Option<Edit>,
+    selecting: bool,
+    scroll: HashMap<String, f32>,
+    smooth: HashMap<String, Smooth>,
+    overflowing: HashSet<String>,
+    thumb_drag: Option<(String, f32, f32)>,
+    hover_since: Option<(String, Instant)>,
+    tooltip_suppressed: Option<String>,
+    last_click: Option<(String, Instant)>,
+    frame: Option<Frame<A::Msg>>,
+    timers: Vec<(Instant, A::Msg)>,
+    queue: VecDeque<A::Msg>,
+    effects: Vec<Effect>,
+    cursor: Cursor,
+    dirty: bool,
+    start: Instant,
+    cache: Cache,
+    last_modal: Option<String>,
+    window_focused: bool,
+}
+
+impl<A: App> Ui<A> {
+    pub fn new(app: A, mode: Mode, size: (f32, f32), scale: f32) -> Self {
+        Ui {
+            app,
+            mode,
+            chrome: Chrome::default(),
+            size,
+            scale,
+            maximized: false,
+            visible: true,
+            reduced_motion: false,
+            pointer: None,
+            hovered: None,
+            pressed: None,
+            focused: None,
+            focus_visible: false,
+            keyboard_mode: true,
+            focus_before_modal: None,
+            edit: None,
+            selecting: false,
+            scroll: HashMap::new(),
+            smooth: HashMap::new(),
+            overflowing: HashSet::new(),
+            thumb_drag: None,
+            hover_since: None,
+            tooltip_suppressed: None,
+            last_click: None,
+            frame: None,
+            timers: vec![],
+            queue: VecDeque::new(),
+            effects: vec![],
+            cursor: Cursor::Default,
+            dirty: true,
+            start: Instant::now(),
+            cache: Cache::default(),
+            last_modal: None,
+            window_focused: true,
+        }
+    }
+
+    pub fn resize(&mut self, size: (f32, f32), scale: f32) {
+        if size != self.size || scale != self.scale {
+            self.size = size;
+            self.scale = scale;
+            self.dirty = true;
+        }
+    }
+    pub fn size(&self) -> (f32, f32) {
+        self.size
+    }
+    pub fn scale(&self) -> f32 {
+        self.scale
+    }
+    pub fn set_maximized(&mut self, m: bool) {
+        if m != self.maximized {
+            self.maximized = m;
+            self.dirty = true;
+        }
+    }
+    pub fn set_visible(&mut self, v: bool) {
+        self.visible = v;
+    }
+    /// Skip smooth scrolling and other motion (Windows' "Animation effects" off).
+    pub fn set_reduced_motion(&mut self, r: bool) {
+        self.reduced_motion = r;
+    }
+    pub fn cursor(&self) -> Cursor {
+        self.cursor
+    }
+    /// Window changes the app or runtime asked for since the last call.
+    pub fn take_effects(&mut self) -> Vec<Effect> {
+        std::mem::take(&mut self.effects)
+    }
+    /// Queue a window change from outside the app (a tray menu, another thread).
+    pub fn push_effect(&mut self, e: Effect) {
+        self.effects.push(e);
+    }
+    pub fn needs_redraw(&self) -> bool {
+        self.dirty
+    }
+    pub fn invalidate(&mut self) {
+        self.dirty = true;
+    }
+
+    /// As if the pointer (false) or the keyboard (true) was used last: tests that stand in for clicks.
+    pub fn set_keyboard_mode(&mut self, keyboard: bool) {
+        self.keyboard_mode = keyboard;
+    }
+
+    /// The last frame's layout, for tests and tools.
+    pub fn laid(&mut self) -> Option<&Laid> {
+        if self.frame.is_none() || self.dirty {
+            self.build();
+        }
+        self.frame.as_ref().map(|f| &f.laid)
+    }
+
+    /// Scroll a keyed scroll container to `y` at once (clamped to its range at the next layout).
+    pub fn scroll_to(&mut self, key: &str, y: f32) {
+        self.smooth.remove(key);
+        self.scroll.insert(key.to_string(), y.max(0.0));
+        self.dirty = true;
+    }
+
+    /// Deliver a message from outside (a background task, a tray menu).
+    pub fn send(&mut self, msg: A::Msg) {
+        self.queue.push_back(msg);
+        self.pump();
+    }
+
+    fn ctl(&self) -> Ctl<A::Msg> {
+        Ctl::new(self.maximized, self.visible)
+    }
+
+    fn apply_ctl(&mut self, ctl: Ctl<A::Msg>) {
+        let now = Instant::now();
+        for (d, m) in ctl.timers {
+            self.timers.push((now + d, m));
+        }
+        if let Some(f) = ctl.focus {
+            // As a browser's focus(): a ring only after keyboard use, and the caret at the end of a field.
+            self.set_focus(f, self.keyboard_mode);
+            if let Some(e) = &mut self.edit {
+                e.anchor = e.caret;
+            }
+        }
+        for e in ctl.effects {
+            if e == Effect::Close {
+                let mut c = self.ctl();
+                if self.app.close_requested(&mut c) {
+                    self.effects.push(Effect::Exit);
+                }
+                for e in c.effects.drain(..) {
+                    self.effects.push(e);
+                }
+                self.apply_timers(c.timers);
+            } else {
+                self.effects.push(e);
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn apply_timers(&mut self, timers: Vec<(Duration, A::Msg)>) {
+        let now = Instant::now();
+        for (d, m) in timers {
+            self.timers.push((now + d, m));
+        }
+    }
+
+    /// Run queued messages through the app.
+    fn pump(&mut self) {
+        while let Some(msg) = self.queue.pop_front() {
+            let mut ctl = self.ctl();
+            self.app.update(msg, &mut ctl);
+            self.apply_ctl(ctl);
+        }
+    }
+
+    /// The close button or Alt+F4 from the window.
+    pub fn close_requested(&mut self) -> bool {
+        let mut ctl = self.ctl();
+        let close = self.app.close_requested(&mut ctl);
+        // Its effects (hide, a notice) apply either way; an Exit from it is the same as closing.
+        let exit = ctl.effects.iter().any(|e| *e == Effect::Exit);
+        ctl.effects.retain(|e| *e != Effect::Exit);
+        self.apply_ctl(ctl);
+        close || exit
+    }
+
+    /// When the runtime next needs to run without input: a timer, the caret blink, an animation.
+    pub fn next_wake(&self) -> Option<Instant> {
+        let mut next = self.timers.iter().map(|t| t.0).min();
+        let mut at = |i: Instant| next = Some(next.map_or(i, |n| n.min(i)));
+        if self.frame.as_ref().is_some_and(|f| f.animating) || !self.smooth.is_empty() {
+            at(Instant::now() + Duration::from_millis(16));
+        }
+        if let Some(e) = &self.edit {
+            if self.window_focused {
+                let ms = 530u128;
+                let since = e.moved.elapsed().as_millis();
+                at(Instant::now() + Duration::from_millis((ms - since % ms) as u64));
+            }
+        }
+        if let Some((k, since)) = &self.hover_since {
+            if self.tooltip_for(k).is_some() && since.elapsed() < TOOLTIP_DELAY {
+                at(*since + TOOLTIP_DELAY);
+            }
+        }
+        next
+    }
+
+    /// Fire due timers and advance animations. Call when [`Ui::next_wake`] passes.
+    pub fn tick(&mut self) {
+        let now = Instant::now();
+        let (due, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.timers).into_iter().partition(|t| t.0 <= now);
+        self.timers = later;
+        for (_, m) in due {
+            self.queue.push_back(m);
+        }
+        self.pump();
+        if self.frame.as_ref().is_some_and(|f| f.animating) || !self.smooth.is_empty() || self.edit.is_some() || self.hover_since.is_some() {
+            self.dirty = true;
+        }
+    }
+
+    fn tooltip_for(&self, key: &str) -> Option<&str> {
+        self.frame.as_ref()?.handlers.get(key)?.tooltip.as_deref()
+    }
+
+    // ------------------------------------------------------------------ frame
+
+    fn post_process(&self, node: &mut Node, infos: &mut HashMap<String, KeyInfo>, order: &mut Vec<String>, ancestors: &mut Vec<String>, disabled: bool) {
+        let Node::El(e) = node else { return };
+        let key = e.get_attr("data-key").map(String::from);
+        let self_disabled = disabled || e.states.contains(States::DISABLED) || e.get_attr("disabled").is_some() || e.get_attr("aria-disabled") == Some("true");
+        if let Some(k) = &key {
+            infos.insert(k.clone(), KeyInfo { disabled: self_disabled, tag: e.tag.clone(), ancestors: ancestors.iter().rev().cloned().collect() });
+            order.push(k.clone());
+            let k = k.as_str();
+            if !self_disabled {
+                if self.hovered.as_deref() == Some(k) && self.thumb_drag.is_none() {
+                    e.states |= States::HOVER;
+                }
+                if self.pressed.as_deref() == Some(k) && self.hovered.as_deref() == Some(k) {
+                    e.states |= States::ACTIVE;
+                }
+            }
+            if self.focused.as_deref() == Some(k) {
+                e.states |= States::FOCUS;
+                if self.focus_visible || e.tag == "input" || e.tag == "textarea" {
+                    e.states |= States::FOCUS_VISIBLE;
+                }
+                if e.tag == "input" || e.tag == "textarea" {
+                    set_attr(e, "data-kumo-editing", "");
+                }
+            }
+            if self.overflowing.contains(k) && e.get_attr("data-kumo-scrollbar") != Some("stable-both") {
+                let (l, r) = gutter(e);
+                set_attr(e, "data-kumo-gutter", &format!("{l} {r}"));
+            }
+            ancestors.push(k.to_string());
+        }
+        let n = e.children.len();
+        for i in 0..n {
+            self.post_process(&mut e.children[i], infos, order, ancestors, self_disabled && e.tag == "fieldset" || disabled);
+        }
+        if key.is_some() {
+            ancestors.pop();
+        }
+    }
+
+    fn build(&mut self) {
+        let mut cx = Cx { handlers: HashMap::new(), escape: None, hovered: self.hovered.clone(), pressed: self.pressed.clone(), focused: self.focused.clone(), time: self.start.elapsed().as_secs_f32() };
+        let node = self.app.view(&mut cx);
+        let Cx { handlers, escape, .. } = cx;
+        // Lay out; when a scroll container starts or stops overflowing, its scrollbar takes or gives back room.
+        let mut laid;
+        let mut infos;
+        let mut order;
+        let mut pass = 0;
+        loop {
+            let mut n = node.clone();
+            infos = HashMap::new();
+            order = Vec::new();
+            self.post_process(&mut n, &mut infos, &mut order, &mut vec![], false);
+            let opts = Opts { mode: self.mode, width: Some(self.size.0), height: Some(self.size.1), viewport: self.size.0, viewport_h: self.size.1, ..Default::default() };
+            laid = kumo::layout(&n, &opts);
+            let mut over = HashSet::new();
+            find_overflow(&laid, &handlers, &mut over, &self.overflowing);
+            pass += 1;
+            if over == self.overflowing || pass > 2 {
+                self.overflowing = over;
+                break;
+            }
+            self.overflowing = over;
+        }
+        // Scroll offsets, clamped to what each container can scroll now.
+        let now = Instant::now();
+        let mut done = vec![];
+        for (k, s) in &self.smooth {
+            let t = ((now - s.start).as_secs_f32() / SCROLL_TIME).min(1.0);
+            let e = 1.0 - (1.0 - t).powi(3);
+            self.scroll.insert(k.clone(), s.from + (s.to - s.from) * e);
+            if t >= 1.0 {
+                done.push(k.clone());
+            }
+        }
+        for k in done {
+            self.smooth.remove(&k);
+        }
+        apply_scroll(&mut laid, &mut self.scroll);
+        // The focused text field scrolls sideways to keep its caret in view.
+        if let Some(edit) = &mut self.edit {
+            if let Some((value, _)) = handlers.get(&edit.key).and_then(|h| h.input.as_ref()) {
+                let len = value.chars().count();
+                edit.caret = edit.caret.min(len);
+                edit.anchor = edit.anchor.min(len);
+                if let Some(field) = find_key_mut(&mut laid, &edit.key) {
+                    scroll_field(field, value, edit);
+                }
+            }
+        }
+        let animating = has_animation(&laid);
+        // A dialog that just opened takes focus; one that closed gives it back.
+        let modal = topmost_modal(&order, &handlers);
+        if modal != self.last_modal {
+            if let Some(m) = &modal {
+                if self.last_modal.is_none() {
+                    self.focus_before_modal = Some(self.focused.clone());
+                }
+                let first = order.iter().find(|k| {
+                    k.as_str() != m.as_str()
+                        && infos.get(*k).is_some_and(|i| i.ancestors.iter().any(|a| a == m) && !i.disabled)
+                        && handlers.get(*k).is_some_and(|h| h.input.is_some())
+                });
+                self.focused = first.cloned();
+                self.focus_visible = false;
+                self.edit = first.map(|k| {
+                    let len = handlers[k].input.as_ref().map_or(0, |i| i.0.chars().count());
+                    Edit { key: k.clone(), caret: len, anchor: 0, scroll: 0.0, moved: Instant::now() }
+                });
+            } else if let Some(before) = self.focus_before_modal.take() {
+                self.focused = before.filter(|k| infos.contains_key(k));
+                self.edit = None;
+            }
+            self.last_modal = modal;
+            self.frame = Some(Frame { laid, handlers, infos, order, escape, animating });
+            // Focus moved: draw again so the new focus shows.
+            self.build();
+            return;
+        }
+        // Focus on something that went away is dropped.
+        if let Some(f) = &self.focused {
+            if !infos.contains_key(f) {
+                self.focused = None;
+                self.edit = None;
+            }
+        }
+        self.frame = Some(Frame { laid, handlers, infos, order, escape, animating });
+    }
+
+    /// Lay out and paint the current state into `pixmap` (window size times scale).
+    pub fn render(&mut self, pixmap: &mut Pixmap) {
+        self.build();
+        self.dirty = false;
+        let theme = kumo::Theme::get(self.mode);
+        pixmap.fill(paint::color(theme.utility_color("bg", "kumo-canvas").unwrap_or(Color::BLACK)));
+        let time = self.start.elapsed().as_secs_f32();
+        let Some(frame) = &self.frame else { return };
+        {
+            let mut p = Painter { pixmap, scale: self.scale, mode: self.mode, cache: &mut self.cache, time };
+            p.paint(&frame.laid);
+        }
+        self.paint_scrollbars(pixmap);
+        self.paint_caret(pixmap);
+        self.paint_tooltip(pixmap);
+    }
+
+    fn paint_scrollbars(&mut self, pixmap: &mut Pixmap) {
+        let Some(frame) = &self.frame else { return };
+        let theme = kumo::Theme::get(self.mode);
+        let line = theme.utility_color("bg", "kumo-line").unwrap_or(Color::BLACK);
+        let hot = Color { r: 0x52 as f32 / 255.0, g: 0x52 as f32 / 255.0, b: 0x52 as f32 / 255.0, a: 1.0 };
+        for k in &self.overflowing {
+            let Some(b) = find_key(&frame.laid, k) else { continue };
+            let Some(thumb) = thumb_rect(b, *self.scroll.get(k).unwrap_or(&0.0)) else { continue };
+            let lit = self.thumb_drag.as_ref().is_some_and(|t| &t.0 == k)
+                || self.pointer.is_some_and(|(x, y)| x >= thumb.x - 3.0 && x <= thumb.x + thumb.w + 3.0 && y >= thumb.y && y <= thumb.y + thumb.h);
+            if let Some(path) = paint::rrect(thumb, [thumb.w / 2.0; 4]) {
+                pixmap.fill_path(&path, &paint::solid(if lit { hot } else { line }), tiny_skia::FillRule::Winding, Transform::from_scale(self.scale, self.scale), None);
+            }
+        }
+    }
+
+    fn paint_caret(&mut self, pixmap: &mut Pixmap) {
+        let (Some(edit), Some(frame)) = (&self.edit, &self.frame) else { return };
+        let Some(field) = find_key(&frame.laid, &edit.key) else { return };
+        let Some((value, _)) = frame.handlers.get(&edit.key).and_then(|h| h.input.as_ref()) else { return };
+        let Some((ts, x0, top, h, color)) = field_text(field, value) else { return };
+        let clip = content_rect(field);
+        let ts_px = Transform::from_scale(self.scale, self.scale);
+        let mask = clip_mask(pixmap, clip, self.scale);
+        let x_at = |i: usize| x0 + text::measure(&value.chars().take(i).collect::<String>(), &ts);
+        if edit.anchor != edit.caret {
+            let (a, b) = (edit.anchor.min(edit.caret), edit.anchor.max(edit.caret));
+            let theme = kumo::Theme::get(self.mode);
+            let mut sel = theme.utility_color("bg", "kumo-brand").unwrap_or(Color::BLACK);
+            sel.a = 0.4;
+            if let Some(r) = tiny_skia::Rect::from_xywh(x_at(a), top, x_at(b) - x_at(a), h) {
+                pixmap.fill_rect(r, &paint::solid(sel), ts_px, mask.as_ref());
+            }
+        }
+        let blink_on = !self.window_focused || (edit.moved.elapsed().as_millis() / 530) % 2 == 0;
+        if blink_on && self.window_focused {
+            if let Some(r) = tiny_skia::Rect::from_xywh(x_at(edit.caret).round(), top, 1.0, h) {
+                pixmap.fill_rect(r, &paint::solid(color), ts_px, mask.as_ref());
+            }
+        }
+    }
+
+    fn paint_tooltip(&mut self, pixmap: &mut Pixmap) {
+        let Some((key, since)) = &self.hover_since else { return };
+        if since.elapsed() < TOOLTIP_DELAY || self.pressed.is_some() || self.tooltip_suppressed.as_deref() == Some(key) {
+            return;
+        }
+        let Some(frame) = &self.frame else { return };
+        let Some(text) = frame.handlers.get(key).and_then(|h| h.tooltip.clone()) else { return };
+        let Some(anchor) = find_key(&frame.laid, key).map(|l| l.rect) else { return };
+        // Kumo's tooltip: Base UI's default side (top), 10px from the trigger, flipped below when there is no room,
+        // kept 5px inside the window. The arrow overlaps the popup by 2px and points at the trigger's center.
+        let opts = Opts { mode: self.mode, viewport: self.size.0, viewport_h: self.size.1, ..Default::default() };
+        let popup = kumo::layout(&tooltip_popup(&text), &opts);
+        let (w, h) = (popup.rect.w, popup.rect.h);
+        let above = anchor.y - 10.0 - h >= 5.0 || anchor.y + anchor.h + 10.0 + h > self.size.1 - 5.0;
+        let y = if above { anchor.y - 10.0 - h } else { anchor.y + anchor.h + 10.0 };
+        let x = (anchor.x + anchor.w / 2.0 - w / 2.0).clamp(5.0, (self.size.0 - w - 5.0).max(5.0));
+        let arrow = kumo::layout(&tooltip_arrow(above), &opts);
+        let ax = (anchor.x + anchor.w / 2.0 - 10.0).clamp(x + 4.0, x + w - 24.0);
+        let ay = if above { y + h - 2.0 } else { y - 8.0 };
+        let mut p = Painter { pixmap, scale: self.scale, mode: self.mode, cache: &mut self.cache, time: 0.0 };
+        p.paint_at(&popup, x, y, None);
+        p.paint_at(&arrow, ax, ay, None);
+    }
+
+    // ------------------------------------------------------------------ input
+
+    fn handlers(&self, key: &str) -> Option<&Handlers<A::Msg>> {
+        self.frame.as_ref()?.handlers.get(key)
+    }
+
+    fn info(&self, key: &str) -> Option<&KeyInfo> {
+        self.frame.as_ref()?.infos.get(key)
+    }
+
+    fn enabled(&self, key: &str) -> bool {
+        self.info(key).is_some_and(|i| !i.disabled)
+    }
+
+    fn modal(&self) -> Option<String> {
+        let f = self.frame.as_ref()?;
+        topmost_modal(&f.order, &f.handlers)
+    }
+
+    fn inside(&self, key: &str, root: &str) -> bool {
+        key == root || self.info(key).is_some_and(|i| i.ancestors.iter().any(|a| a == root))
+    }
+
+    /// Keyed elements under a point, topmost first, limited to the open dialog.
+    fn hits(&self, x: f32, y: f32) -> Vec<String> {
+        let Some(f) = &self.frame else { return vec![] };
+        let mut out = Vec::new();
+        hit(&f.laid, x, y, &mut out);
+        out.reverse();
+        if let Some(m) = self.modal() {
+            out.retain(|k| self.inside(k, &m));
+        }
+        out
+    }
+
+    /// The element a pointer interacts with: the topmost one that does something.
+    fn target(&self, hits: &[String]) -> Option<String> {
+        hits.iter()
+            .find(|k| {
+                self.handlers(k).is_some_and(|h| h.click.is_some() || h.input.is_some() || h.drag || h.tooltip.is_some() || h.double_click.is_some() || h.selectable)
+            })
+            .cloned()
+    }
+
+    fn edge(&self, x: f32, y: f32) -> Option<ResizeEdge> {
+        let b = self.chrome.resize_border;
+        if b <= 0.0 || self.maximized {
+            return None;
+        }
+        let (w, h) = self.size;
+        let (l, r, t, bo) = (x < b, x > w - b, y < b, y > h - b);
+        Some(match (l, r, t, bo) {
+            (true, _, true, _) => ResizeEdge::NW,
+            (_, true, true, _) => ResizeEdge::NE,
+            (true, _, _, true) => ResizeEdge::SW,
+            (_, true, _, true) => ResizeEdge::SE,
+            (true, ..) => ResizeEdge::W,
+            (_, true, ..) => ResizeEdge::E,
+            (_, _, true, _) => ResizeEdge::N,
+            (.., true) => ResizeEdge::S,
+            _ => return None,
+        })
+    }
+
+    fn set_focus(&mut self, key: Option<String>, visible: bool) {
+        if key == self.focused {
+            return;
+        }
+        self.focused = key.clone();
+        self.focus_visible = visible;
+        self.edit = key.and_then(|k| {
+            let len = self.handlers(&k)?.input.as_ref()?.0.chars().count();
+            Some(Edit { key: k, caret: len, anchor: if visible { 0 } else { len }, scroll: 0.0, moved: Instant::now() })
+        });
+        self.dirty = true;
+    }
+
+    fn emit(&mut self, msg: A::Msg) {
+        self.queue.push_back(msg);
+    }
+
+    /// Handle one input event.
+    pub fn input(&mut self, ev: Input) {
+        if self.frame.is_none() || self.dirty {
+            self.build();
+        }
+        match ev {
+            Input::Move(x, y) => self.moved(x, y),
+            Input::Leave => {
+                self.pointer = None;
+                if self.hovered.take().is_some() {
+                    self.dirty = true;
+                }
+                self.hover_since = None;
+                self.cursor = Cursor::Default;
+            }
+            Input::Down(Button::Left, x, y) => {
+                self.keyboard_mode = false;
+                self.down(x, y)
+            }
+            Input::Up(Button::Left, x, y) => self.up(x, y),
+            Input::Down(..) | Input::Up(..) => {}
+            Input::Wheel(_, dy) => self.wheel(dy),
+            Input::Key(k) => {
+                self.keyboard_mode = true;
+                self.key(k)
+            }
+            Input::Text(t) => self.text(&t),
+            Input::Focus(f) => {
+                self.window_focused = f;
+                let mut ctl = self.ctl();
+                self.app.focus_changed(f, &mut ctl);
+                self.apply_ctl(ctl);
+                if !f {
+                    self.pressed = None;
+                }
+                self.dirty = true;
+            }
+        }
+        self.pump();
+    }
+
+    fn moved(&mut self, x: f32, y: f32) {
+        let before_pointer = self.pointer;
+        self.pointer = Some((x, y));
+        if let Some((k, grab, start)) = self.thumb_drag.clone() {
+            if let Some(b) = self.frame.as_ref().and_then(|f| find_key(&f.laid, &k)).map(|l| (l.rect, l.scroll.1)) {
+                let (r, range) = b;
+                let track = r.h - thumb_len(r.h, range);
+                if track > 0.0 {
+                    let v = (start + (y - grab) / track * range).clamp(0.0, range);
+                    self.scroll.insert(k, v);
+                    self.smooth.clear();
+                    self.dirty = true;
+                }
+            }
+            return;
+        }
+        if self.selecting {
+            if let Some(i) = self.caret_at(x) {
+                if let Some(e) = &mut self.edit {
+                    if e.caret != i {
+                        e.caret = i;
+                        e.moved = Instant::now();
+                        self.dirty = true;
+                    }
+                }
+            }
+            return;
+        }
+        let hits = self.hits(x, y);
+        let target = self.target(&hits);
+        if target != self.hovered {
+            self.hovered = target.clone();
+            self.hover_since = target.clone().map(|k| (k, Instant::now()));
+            if self.tooltip_suppressed != target {
+                self.tooltip_suppressed = None;
+            }
+            self.dirty = true;
+        }
+        // Scrollbar thumbs light up under the pointer.
+        if !self.overflowing.is_empty() && before_pointer != self.pointer {
+            self.dirty = true;
+        }
+        self.cursor = match self.edge(x, y) {
+            Some(e) => Cursor::Resize(e),
+            None => match &target {
+                Some(k) => {
+                    let h = self.handlers(k);
+                    let disabled = !self.enabled(k);
+                    if h.is_some_and(|h| h.input.is_some()) {
+                        if disabled { Cursor::NotAllowed } else { Cursor::Text }
+                    } else if h.is_some_and(|h| h.click.is_some()) {
+                        if disabled {
+                            if self.info(k).is_some_and(|i| i.tag == "button") { Cursor::NotAllowed } else { Cursor::Default }
+                        } else {
+                            Cursor::Pointer
+                        }
+                    } else {
+                        Cursor::Default
+                    }
+                }
+                None => Cursor::Default,
+            },
+        };
+    }
+
+    fn caret_at(&self, x: f32) -> Option<usize> {
+        let e = self.edit.as_ref()?;
+        let f = self.frame.as_ref()?;
+        let field = find_key(&f.laid, &e.key)?;
+        let (value, _) = f.handlers.get(&e.key)?.input.as_ref()?;
+        let (ts, x0, ..) = field_text(field, value)?;
+        let mut best = (0usize, f32::MAX);
+        let mut acc = String::new();
+        for (i, c) in std::iter::once(None).chain(value.chars().map(Some)).enumerate() {
+            if let Some(c) = c {
+                acc.push(c);
+            }
+            let d = (x0 + text::measure(&acc, &ts) - x).abs();
+            if d < best.1 {
+                best = (i, d);
+            }
+        }
+        Some(best.0)
+    }
+
+    fn down(&mut self, x: f32, y: f32) {
+        if let Some(e) = self.edge(x, y) {
+            self.effects.push(Effect::Resize(e));
+            return;
+        }
+        // A scrollbar thumb.
+        for k in self.overflowing.clone() {
+            let Some(l) = self.frame.as_ref().and_then(|f| find_key(&f.laid, &k)) else { continue };
+            let off = *self.scroll.get(&k).unwrap_or(&0.0);
+            if let Some(t) = thumb_rect(l, off) {
+                if x >= l.rect.x + l.rect.w - SCROLLBAR && x <= l.rect.x + l.rect.w && y >= l.rect.y && y <= l.rect.y + l.rect.h {
+                    if y < t.y || y > t.y + t.h {
+                        // Track press: jump a page toward the pointer.
+                        let page = l.rect.h * 0.875 * if y < t.y { -1.0 } else { 1.0 };
+                        self.scroll_by(&k, page);
+                        return;
+                    }
+                    self.thumb_drag = Some((k, y, off));
+                    self.dirty = true;
+                    return;
+                }
+            }
+        }
+        let hits = self.hits(x, y);
+        let modal = self.modal();
+        if let Some(m) = modal.as_ref().filter(|m| hits.iter().all(|k| k == *m)) {
+            // Pressed outside the dialog panel (on its backdrop).
+            let outside = self.frame.as_ref().and_then(|f| find_key(&f.laid, m)).is_none_or(|l| !contains(l.rect, x, y));
+            if outside {
+                if let Some(Some(dismiss)) = self.handlers(m).and_then(|h| h.modal.clone()) {
+                    self.emit(dismiss);
+                }
+                return;
+            }
+        }
+        let target = self.target(&hits);
+        self.tooltip_suppressed = target.clone();
+        let Some(k) = target else {
+            self.set_focus(None, false);
+            return;
+        };
+        if !self.enabled(&k) {
+            return;
+        }
+        let h = self.handlers(&k).unwrap();
+        if h.drag {
+            let dbl = self.last_click.as_ref().is_some_and(|(lk, t)| lk == &k && t.elapsed() < DOUBLE_CLICK);
+            if dbl {
+                if let Some(m) = h.double_click.clone() {
+                    self.last_click = None;
+                    self.emit(m);
+                    return;
+                }
+            }
+            self.last_click = Some((k.clone(), Instant::now()));
+            self.effects.push(Effect::DragWindow);
+            return;
+        }
+        let is_input = h.input.is_some();
+        let focusable = h.focusable;
+        self.pressed = Some(k.clone());
+        if focusable {
+            self.set_focus(Some(k.clone()), false);
+        }
+        if is_input {
+            if let Some(i) = self.caret_at(x) {
+                if let Some(e) = &mut self.edit {
+                    e.caret = i;
+                    e.anchor = i;
+                    e.moved = Instant::now();
+                }
+            }
+            self.selecting = true;
+        }
+        self.dirty = true;
+    }
+
+    fn up(&mut self, x: f32, y: f32) {
+        self.selecting = false;
+        if self.thumb_drag.take().is_some() {
+            self.dirty = true;
+            return;
+        }
+        let Some(p) = self.pressed.take() else { return };
+        self.dirty = true;
+        let hits = self.hits(x, y);
+        if self.target(&hits).as_deref() == Some(p.as_str()) && self.enabled(&p) {
+            if let Some(m) = self.handlers(&p).and_then(|h| h.click.clone()) {
+                self.emit(m);
+            }
+        }
+    }
+
+    fn wheel(&mut self, dy: f32) {
+        let Some((x, y)) = self.pointer else { return };
+        let hits = self.hits(x, y);
+        let mut all = hits.clone();
+        for k in &hits {
+            if let Some(i) = self.info(k) {
+                all.extend(i.ancestors.iter().cloned());
+            }
+        }
+        if let Some(k) = all.into_iter().find(|k| self.overflowing.contains(k)) {
+            self.scroll_by(&k, dy);
+        }
+    }
+
+    fn scroll_by(&mut self, key: &str, d: f32) {
+        let Some(range) = self.frame.as_ref().and_then(|f| find_key(&f.laid, key)).map(|l| l.scroll.1) else { return };
+        let target = self.smooth.get(key).map(|s| s.to).unwrap_or(*self.scroll.get(key).unwrap_or(&0.0));
+        let to = (target + d).clamp(0.0, range);
+        let from = *self.scroll.get(key).unwrap_or(&0.0);
+        if self.reduced_motion {
+            self.scroll.insert(key.to_string(), to);
+        } else {
+            self.smooth.insert(key.to_string(), Smooth { from, to, start: Instant::now() });
+        }
+        self.dirty = true;
+    }
+
+    /// Bring the focused element into view in its scroll container.
+    fn reveal(&mut self, key: &str) {
+        let Some(f) = &self.frame else { return };
+        let Some(info) = f.infos.get(key) else { return };
+        let Some(container) = info.ancestors.iter().find(|a| self.overflowing.contains(*a)).cloned() else { return };
+        let (Some(c), Some(e)) = (find_key(&f.laid, &container), find_key(&f.laid, key)) else { return };
+        let (cr, er) = (c.rect, e.rect);
+        let d = if er.y < cr.y { er.y - cr.y - 8.0 } else if er.y + er.h > cr.y + cr.h { er.y + er.h - (cr.y + cr.h) + 8.0 } else { 0.0 };
+        if d != 0.0 {
+            self.scroll_by(&container, d);
+        }
+    }
+
+    fn focus_order(&self) -> Vec<String> {
+        let Some(f) = &self.frame else { return vec![] };
+        let modal = self.modal();
+        f.order
+            .iter()
+            .filter(|k| f.handlers.get(*k).is_some_and(|h| h.focusable) && !f.infos.get(*k).is_some_and(|i| i.disabled))
+            .filter(|k| modal.as_ref().is_none_or(|m| self.inside(k, m)))
+            .cloned()
+            .collect()
+    }
+
+    fn key(&mut self, k: KeyPress) {
+        // The focused text field takes editing keys first.
+        if self.edit.is_some() && self.edit_key(&k) {
+            return;
+        }
+        // Then keyed handlers from the focused element outward.
+        if let Some(f) = self.focused.clone() {
+            let mut chain = vec![f.clone()];
+            if let Some(i) = self.info(&f) {
+                chain.extend(i.ancestors.iter().cloned());
+            }
+            for c in chain {
+                if let Some(m) = self.handlers(&c).and_then(|h| h.key.as_ref()).and_then(|f| f(&k)) {
+                    self.emit(m);
+                    return;
+                }
+            }
+        }
+        match k.key {
+            Key::Tab => {
+                let order = self.focus_order();
+                if order.is_empty() {
+                    return;
+                }
+                let at = self.focused.as_ref().and_then(|f| order.iter().position(|o| o == f));
+                let next = match (at, k.shift) {
+                    (None, false) => 0,
+                    (None, true) => order.len() - 1,
+                    (Some(i), false) => (i + 1) % order.len(),
+                    (Some(i), true) => (i + order.len() - 1) % order.len(),
+                };
+                let key = order[next].clone();
+                self.set_focus(Some(key.clone()), true);
+                self.reveal(&key);
+            }
+            Key::Enter | Key::Space => {
+                if let Some(f) = self.focused.clone() {
+                    let is_input = self.handlers(&f).is_some_and(|h| h.input.is_some());
+                    if is_input {
+                        if k.key == Key::Enter {
+                            if let Some(m) = self.handlers(&f).and_then(|h| h.submit.clone()) {
+                                self.emit(m);
+                            }
+                        }
+                        return;
+                    }
+                    if self.enabled(&f) {
+                        if let Some(m) = self.handlers(&f).and_then(|h| h.click.clone()) {
+                            self.focus_visible = true;
+                            self.emit(m);
+                        }
+                    }
+                }
+            }
+            Key::Escape => {
+                if let Some(m) = self.modal() {
+                    if let Some(Some(d)) = self.handlers(&m).and_then(|h| h.modal.clone()) {
+                        self.emit(d);
+                    }
+                    return;
+                }
+                if let Some(m) = self.frame.as_ref().and_then(|f| f.escape.clone()) {
+                    self.emit(m);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Editing keys in the focused text field. Returns false for keys it leaves alone.
+    fn edit_key(&mut self, k: &KeyPress) -> bool {
+        let Some(e) = self.edit.clone() else { return false };
+        let Some((value, change)) = self.handlers(&e.key).and_then(|h| h.input.clone()) else { return false };
+        let chars: Vec<char> = value.chars().collect();
+        let len = chars.len();
+        let (a, b) = (e.anchor.min(e.caret), e.anchor.max(e.caret));
+        let selected: String = chars[a..b].iter().collect();
+        let word_left = |i: usize| {
+            let mut j = i;
+            while j > 0 && chars[j - 1] == ' ' {
+                j -= 1;
+            }
+            while j > 0 && chars[j - 1] != ' ' {
+                j -= 1;
+            }
+            j
+        };
+        let word_right = |i: usize| {
+            let mut j = i;
+            while j < len && chars[j] != ' ' {
+                j += 1;
+            }
+            while j < len && chars[j] == ' ' {
+                j += 1;
+            }
+            j
+        };
+        let mut caret = e.caret;
+        let mut anchor = e.anchor;
+        let mut new_value: Option<String> = None;
+        let replace = |with: &str| -> (String, usize) {
+            let mut s: String = chars[..a].iter().collect();
+            s.push_str(with);
+            let c = s.chars().count();
+            s.extend(chars[b..].iter());
+            (s, c)
+        };
+        match (&k.key, k.ctrl) {
+            (Key::Left, ctrl) => {
+                caret = if a != b && !k.shift { a } else if ctrl { word_left(caret) } else { caret.saturating_sub(1) };
+                if !k.shift {
+                    anchor = caret;
+                }
+            }
+            (Key::Right, ctrl) => {
+                caret = if a != b && !k.shift { b } else if ctrl { word_right(caret) } else { (caret + 1).min(len) };
+                if !k.shift {
+                    anchor = caret;
+                }
+            }
+            (Key::Home, _) => {
+                caret = 0;
+                if !k.shift {
+                    anchor = 0;
+                }
+            }
+            (Key::End, _) => {
+                caret = len;
+                if !k.shift {
+                    anchor = len;
+                }
+            }
+            (Key::Backspace, ctrl) => {
+                if a != b {
+                    let (s, c) = replace("");
+                    new_value = Some(s);
+                    caret = c;
+                } else if caret > 0 {
+                    let from = if ctrl { word_left(caret) } else { caret - 1 };
+                    let mut s: String = chars[..from].iter().collect();
+                    s.extend(chars[caret..].iter());
+                    new_value = Some(s);
+                    caret = from;
+                }
+                anchor = caret;
+            }
+            (Key::Delete, ctrl) => {
+                if a != b {
+                    let (s, c) = replace("");
+                    new_value = Some(s);
+                    caret = c;
+                } else if caret < len {
+                    let to = if ctrl { word_right(caret) } else { caret + 1 };
+                    let mut s: String = chars[..caret].iter().collect();
+                    s.extend(chars[to..].iter());
+                    new_value = Some(s);
+                }
+                anchor = caret;
+            }
+            (Key::Char(c), true) if c == "a" => {
+                anchor = 0;
+                caret = len;
+            }
+            (Key::Char(c), true) if c == "c" || c == "x" => {
+                if a != b {
+                    self.effects.push(Effect::Copy(selected));
+                    if c == "x" {
+                        let (s, cc) = replace("");
+                        new_value = Some(s);
+                        caret = cc;
+                        anchor = cc;
+                    }
+                }
+            }
+            (Key::Char(c), true) if c == "v" => {
+                if let Some(t) = clipboard_text() {
+                    let t: String = t.chars().filter(|c| *c != '\r' && *c != '\n').collect();
+                    let (s, cc) = replace(&t);
+                    new_value = Some(s);
+                    caret = cc;
+                    anchor = cc;
+                }
+            }
+            (Key::Char(c), true) if c == "z" => return true,
+            _ => return false,
+        }
+        if let Some(v) = new_value {
+            if v != value {
+                self.emit(change(v));
+            }
+        }
+        if let Some(ed) = &mut self.edit {
+            ed.caret = caret;
+            ed.anchor = anchor;
+            ed.moved = Instant::now();
+        }
+        self.dirty = true;
+        true
+    }
+
+    fn text(&mut self, t: &str) {
+        let t: String = t.chars().filter(|c| !c.is_control()).collect();
+        if t.is_empty() {
+            return;
+        }
+        let Some(e) = self.edit.clone() else { return };
+        if !self.enabled(&e.key) {
+            return;
+        }
+        let Some((value, change)) = self.handlers(&e.key).and_then(|h| h.input.clone()) else { return };
+        let chars: Vec<char> = value.chars().collect();
+        let (a, b) = (e.anchor.min(e.caret).min(chars.len()), e.anchor.max(e.caret).min(chars.len()));
+        let mut s: String = chars[..a].iter().collect();
+        s.push_str(&t);
+        let c = s.chars().count();
+        s.extend(chars[b..].iter());
+        self.emit(change(s));
+        if let Some(ed) = &mut self.edit {
+            ed.caret = c;
+            ed.anchor = c;
+            ed.moved = Instant::now();
+        }
+        self.dirty = true;
+    }
+}
+
+fn set_attr(e: &mut El, k: &str, v: &str) {
+    if let Some(a) = e.attrs.iter_mut().find(|a| a.0 == k) {
+        a.1 = v.to_string();
+    } else {
+        e.attrs.push((k.to_string(), v.to_string()));
+    }
+}
+
+/// Where a scroll container's scrollbar goes: `data-kumo-scrollbar="both"` reserves room on both sides.
+fn gutter(e: &El) -> (f32, f32) {
+    match e.get_attr("data-kumo-scrollbar") {
+        Some("both" | "stable-both") => (SCROLLBAR, SCROLLBAR),
+        Some("none") => (0.0, 0.0),
+        _ => (0.0, SCROLLBAR),
+    }
+}
+
+fn contains(r: Rect, x: f32, y: f32) -> bool {
+    x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h
+}
+
+fn key_of(l: &Laid) -> Option<&str> {
+    match &l.kind {
+        Kind::Box(b) => b.key.as_deref(),
+        _ => None,
+    }
+}
+
+pub(crate) fn find_key<'a>(l: &'a Laid, key: &str) -> Option<&'a Laid> {
+    if key_of(l) == Some(key) {
+        return Some(l);
+    }
+    l.children.iter().find_map(|c| find_key(c, key))
+}
+
+fn find_key_mut<'a>(l: &'a mut Laid, key: &str) -> Option<&'a mut Laid> {
+    if key_of(l) == Some(key) {
+        return Some(l);
+    }
+    l.children.iter_mut().find_map(|c| find_key_mut(c, key))
+}
+
+/// Keyed boxes under a point in paint order (later is on top), skipping what clipping hides.
+fn hit(l: &Laid, x: f32, y: f32, out: &mut Vec<String>) {
+    let inside = contains(l.rect, x, y);
+    if let Kind::Box(b) = &l.kind {
+        if b.clip && !inside {
+            return;
+        }
+        if inside {
+            if let Some(k) = &b.key {
+                out.push(k.clone());
+            }
+        }
+    }
+    let mut order: Vec<&Laid> = l.children.iter().collect();
+    order.sort_by_key(|c| match &c.kind {
+        Kind::Box(cb) if cb.positioned => (1, cb.z),
+        _ => (0, 0),
+    });
+    for c in order {
+        hit(c, x, y, out);
+    }
+}
+
+fn find_overflow<M>(l: &Laid, handlers: &HashMap<String, Handlers<M>>, out: &mut HashSet<String>, before: &HashSet<String>) {
+    if let Some(k) = key_of(l) {
+        if handlers.get(k).is_some_and(|h| h.scroll) {
+            // With its scrollbar's room taken, content may just fit: keep the bar until it clearly does.
+            let range = l.scroll.1;
+            if range > 0.5 || (before.contains(k) && range > 0.0) {
+                out.insert(k.to_string());
+            }
+        }
+    }
+    for c in &l.children {
+        find_overflow(c, handlers, out, before);
+    }
+}
+
+fn shift(l: &mut Laid, dx: f32, dy: f32) {
+    l.rect.x += dx;
+    l.rect.y += dy;
+    if let Kind::Para(p) = &mut l.kind {
+        for piece in &mut p.pieces {
+            piece.x += dx;
+            piece.baseline += dy;
+        }
+    }
+    for c in &mut l.children {
+        shift(c, dx, dy);
+    }
+}
+
+fn apply_scroll(l: &mut Laid, offsets: &mut HashMap<String, f32>) {
+    if let Some(k) = key_of(l).map(String::from) {
+        if let Some(off) = offsets.get_mut(&k) {
+            *off = off.clamp(0.0, l.scroll.1.max(0.0));
+            let d = *off;
+            if d != 0.0 {
+                for c in &mut l.children {
+                    shift(c, 0.0, -d);
+                }
+            }
+        }
+    }
+    for c in &mut l.children {
+        apply_scroll(c, offsets);
+    }
+}
+
+fn thumb_len(h: f32, range: f32) -> f32 {
+    (h * h / (h + range)).max(18.0).min(h)
+}
+
+/// The scrollbar thumb: 10px track inside the right edge, 3px transparent border, fully rounded.
+fn thumb_rect(l: &Laid, offset: f32) -> Option<Rect> {
+    let (r, range) = (l.rect, l.scroll.1);
+    if range <= 0.0 {
+        return None;
+    }
+    let len = thumb_len(r.h, range);
+    let y = r.y + (r.h - len) * (offset / range).clamp(0.0, 1.0);
+    Some(Rect { x: r.x + r.w - SCROLLBAR + 3.0, y: y + 3.0, w: SCROLLBAR - 6.0, h: (len - 6.0).max(4.0) })
+}
+
+fn content_rect(field: &Laid) -> Rect {
+    // The text sits in the field's padding box; Kumo inputs pad 12px or less, borders are rings.
+    let first = first_para(field).map(|p| p.rect);
+    match first {
+        Some(t) => Rect { x: field.rect.x.max(t.x.min(field.rect.x + 12.0)), y: field.rect.y, w: field.rect.w - 2.0 * (t.x - field.rect.x).clamp(0.0, 12.0), h: field.rect.h },
+        None => field.rect,
+    }
+}
+
+fn first_para(l: &Laid) -> Option<&Laid> {
+    if matches!(l.kind, Kind::Para(_)) {
+        return Some(l);
+    }
+    l.children.iter().find_map(first_para)
+}
+
+fn first_para_mut(l: &mut Laid) -> Option<&mut Laid> {
+    if matches!(l.kind, Kind::Para(_)) {
+        return Some(l);
+    }
+    l.children.iter_mut().find_map(first_para_mut)
+}
+
+/// The text style, start x, line top, line height and color of a text field's value.
+fn field_text(field: &Laid, value: &str) -> Option<(TextStyle, f32, f32, f32, Color)> {
+    let para = first_para(field)?;
+    let Kind::Para(p) = &para.kind else { return None };
+    let run = p.runs.first()?;
+    let mut ts = run.ts;
+    ts.line_height = p.line_height;
+    let x0 = p.pieces.first().map(|pc| pc.x).unwrap_or(para.rect.x);
+    let top = para.rect.y + (para.rect.h - p.line_height).max(0.0) / 2.0;
+    let theme_text = run.color;
+    // Placeholder text shows in the placeholder color: the caret uses the field's own text color.
+    let color = if value.is_empty() { Color { a: 1.0, ..theme_text } } else { theme_text };
+    Some((ts, x0, top, p.line_height, color))
+}
+
+/// Shift a focused field's text so the caret stays inside it.
+fn scroll_field(field: &mut Laid, value: &str, edit: &mut Edit) {
+    let inner = content_rect(field);
+    let Some(para) = first_para_mut(field) else { return };
+    let Kind::Para(p) = &para.kind else { return };
+    let Some(run) = p.runs.first() else { return };
+    let mut ts = run.ts;
+    ts.line_height = p.line_height;
+    let x0 = p.pieces.first().map(|pc| pc.x).unwrap_or(para.rect.x);
+    let caret_x = text::measure(&value.chars().take(edit.caret).collect::<String>(), &ts);
+    let full = text::measure(value, &ts);
+    let room = (inner.x + inner.w - x0 - 1.0).max(1.0);
+    if caret_x - edit.scroll > room {
+        edit.scroll = caret_x - room;
+    }
+    if caret_x < edit.scroll {
+        edit.scroll = caret_x;
+    }
+    edit.scroll = edit.scroll.clamp(0.0, (full - room).max(0.0));
+    if edit.scroll > 0.0 {
+        shift(para, -edit.scroll, 0.0);
+    }
+}
+
+fn has_animation(l: &Laid) -> bool {
+    if let Kind::Vector { body, .. } = &l.kind {
+        if body.contains("animateTransform") {
+            return true;
+        }
+    }
+    l.children.iter().any(has_animation)
+}
+
+fn topmost_modal<M>(order: &[String], handlers: &HashMap<String, Handlers<M>>) -> Option<String> {
+    order.iter().rev().find(|k| handlers.get(*k).is_some_and(|h| h.modal.is_some())).cloned()
+}
+
+fn clip_mask(pixmap: &Pixmap, r: Rect, scale: f32) -> Option<tiny_skia::Mask> {
+    let mut m = tiny_skia::Mask::new(pixmap.width(), pixmap.height())?;
+    let rr = tiny_skia::Rect::from_xywh(r.x, r.y, r.w, r.h)?;
+    m.fill_path(&tiny_skia::PathBuilder::from_rect(rr), tiny_skia::FillRule::Winding, false, Transform::from_scale(scale, scale));
+    Some(m)
+}
+
+/// Kumo's tooltip popup (`kumo-tooltip-popup`).
+pub fn tooltip_popup(text: &str) -> Node {
+    kumo::node::div()
+        .class("flex flex-col rounded-md bg-kumo-base px-2.5 py-1.5 text-sm text-kumo-default shadow-md outline outline-kumo-line")
+        .text(text.to_string())
+        .into()
+}
+
+/// Kumo's tooltip arrow, pointing down at the trigger when the popup is `above` it.
+pub fn tooltip_arrow(above: bool) -> Node {
+    kumo::components::arrow().class("m-0").class_if(above, "rotate-180").into()
+}
+
+fn clipboard_text() -> Option<String> {
+    arboard::Clipboard::new().ok()?.get_text().ok()
+}
+
+/// Put text on the clipboard.
+pub fn set_clipboard(text: &str) {
+    if let Ok(mut c) = arboard::Clipboard::new() {
+        let _ = c.set_text(text.to_string());
+    }
+}

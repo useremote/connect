@@ -1,0 +1,9 @@
+[package]
+name = "remote-ui"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Remote's look for its native windows: the shared theme over Kumo and the pieces both apps draw."
+
+[dependencies]
+kumo-native = { path = "../../kumo/crates/kumo-native" }

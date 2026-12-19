@@ -1,0 +1,17 @@
+[package]
+name = "kumo"
+description = "Kumo UI components in Rust, rendered to vector SVG or semantic HTML"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde_json = { version = "1", features = ["preserve_order"] }
+taffy = { version = "0.17", default-features = false, features = ["std", "flexbox", "grid", "block_layout", "content_size", "taffy_tree"] }
+ttf-parser = "0.25"
+
+[features]
+default = ["all-icons"]
+# All 1,512 Phosphor icons in regular, fill and bold (~1.8 MB of path data).
+# Without it, the 77 icons Kumo itself uses are available.
+all-icons = []
