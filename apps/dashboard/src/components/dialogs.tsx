@@ -209,7 +209,7 @@ function AddDeviceDialog() {
   const d = useDialog("add-device");
   return (
     <Dialog.Root open={d.open} onOpenChange={d.onOpenChange}>
-      <Dialog size="lg" className="grid max-h-[calc(100dvh-2rem)] gap-5 overflow-y-auto p-5 sm:p-8">
+      <Dialog size="lg" className="grid max-h-[calc(100dvh-2rem)] grid-cols-[minmax(0,1fr)] gap-5 overflow-y-auto p-5 sm:p-8">
         <DialogHeader title="Add device" description="Pair a computer that has Remote Host installed. The pairing code works once, for 10 minutes." />
         <PairingSetupProgress open={d.open} onClose={closeDialog} />
         <Actions><Button onClick={closeDialog}>Close</Button></Actions>

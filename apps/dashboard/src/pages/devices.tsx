@@ -144,7 +144,7 @@ function DeviceRow({ device: d, showAddress, showActivity }: { device: Device; s
               <span className="hidden shrink-0 sm:inline-flex"><PinToggle pinned={d.pinned} name={d.name} onToggle={() => actions.togglePin(d.id)} /></span>
             </div>
             {d.organization?.group && <span className="truncate text-base text-kumo-subtle">{d.organization.group}</span>}
-            {d.expiresAt && <span className="truncate text-base text-kumo-subtle" data-testid="device-expires">Removed <LocalTimestamp timestamp={d.expiresAt} /></span>}
+            {d.expiresAt && <span className="truncate text-base text-kumo-subtle" data-testid="device-expires">Paired until <LocalTimestamp timestamp={d.expiresAt} /></span>}
             {d.os && <span className="hidden text-base text-kumo-subtle sm:inline">{d.os}</span>}
             <span className="pt-1 sm:hidden">
               <StatusBadge status={d.status} />

@@ -120,7 +120,7 @@ export function PairingSetupProgress({ open, onClose }: { open: boolean; onClose
     : status.status === "expired" ? "Code expired or replaced" : "Pairing failed";
 
   return (
-    <div className="grid gap-5">
+    <div className="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-5">
       {waiting && setup && (
         <div className="grid gap-2">
           {/* A link, so the browser hands it to Remote Host. Nothing about it is sent anywhere else. */}
@@ -141,7 +141,7 @@ export function PairingSetupProgress({ open, onClose }: { open: boolean; onClose
         </div>
       )}
       {waiting && setup && (
-        <div className="grid gap-2">
+        <div className="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-2">
           <p className="text-base font-medium">Pairing code</p>
           <p className="text-base text-kumo-subtle">For another computer: in Remote Host, select Pair and paste this code. It works once.</p>
           {/^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname) && <p className="text-base text-kumo-subtle">This dashboard address only works on the computer running Remote Server.</p>}
