@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { bareImports, importsOf, NODE, packageOf, renameTsSpecifiers, runtimeClosure, shasumFor } from "./bundle.mjs";
+import { bareImports, checkLock, excluded, importsOf, NODE, packageOf, renameTsSpecifiers, runtimeClosure, shasumFor } from "./bundle.mjs";
 
 test("the pinned Node is a Node 26 release with a full SHA-256", () => {
   assert.match(NODE.version, /^26\.\d+\.\d+$/);
@@ -66,6 +66,32 @@ test("the closure follows dependencies the way Node resolves them, skipping miss
     const found = [...runtimeClosure(new Set(["a"]), app, root).keys()].map((d) => d.slice(root.length + 1).replace(/\\/g, "/"));
     assert.deepEqual(found.sort(), ["node_modules/a", "node_modules/b", "node_modules/b/node_modules/c"], "b's own nested c, never the unused package");
     assert.throws(() => runtimeClosure(new Set(["missing"]), app, root), /isn't installed/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("tests, test helpers, end-to-end and demo scripts never ship", () => {
+  for (const name of ["apps/dashboard/server/codec.test.ts", "apps/dashboard/server/pair-for-tests.ts", "apps/dashboard/server/pairing-e2e.ts",
+    "apps/dashboard/server/demo-user.ts", "apps/server/cli/tsconfig.json", "apps/dashboard/tests/viewer.mjs", "x\\y-tests.ts"]) assert.ok(excluded(name), name);
+  for (const name of ["apps/dashboard/server/main.ts", "apps/dashboard/server/pairing.ts", "apps/dashboard/server/reset.ts", "apps/dashboard/src/lib/settings.ts"])
+    assert.ok(!excluded(name), name);
+});
+
+test("staged packages must match package-lock.json", () => {
+  const root = mkdtempSync(join(tmpdir(), "remote-lock-"));
+  try {
+    const at = (rel, version) => {
+      mkdirSync(join(root, ...rel.split("/")), { recursive: true });
+      writeFileSync(join(root, ...rel.split("/"), "package.json"), JSON.stringify({ version }));
+      return join(root, ...rel.split("/"));
+    };
+    const ws = at("node_modules/ws", "8.0.0"), nested = at("node_modules/a/node_modules/b", "2.0.0");
+    const lock = { packages: { "node_modules/ws": { version: "8.0.0" }, "node_modules/a/node_modules/b": { version: "2.0.0" } } };
+    checkLock([ws, nested], lock, root);
+    assert.throws(() => checkLock([ws], { packages: { "node_modules/ws": { version: "8.0.1" } } }, root), /package-lock.json says 8.0.1/);
+    assert.throws(() => checkLock([ws], { packages: {} }, root), /isn't in package-lock.json/);
+    assert.throws(() => checkLock([ws], { packages: { "node_modules/ws": { version: "8.0.0", dev: true } } }, root), /development dependency/);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

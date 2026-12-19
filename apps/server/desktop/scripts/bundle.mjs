@@ -113,6 +113,41 @@ function walk(dir, keep, files = []) {
 
 const isTest = (path) => /\.test\.[cm]?[jt]s$/.test(path) || path.split(sep).includes("tests");
 
+/**
+ * Files the installer never carries though git tracks them: tests, test helpers, end-to-end and demo scripts, and
+ * TypeScript project files. `rel` is relative to the repository, either separator.
+ */
+export function excluded(rel) {
+  const parts = rel.split(/[\\/]/);
+  const name = parts.at(-1) ?? "";
+  return parts.includes("tests") || parts.includes("test") || name === "tsconfig.json" || name === "demo-user.ts"
+    || /(\.test|-tests?|-for-tests|-e2e|\.e2e)\.[cm]?[jt]s$/.test(name);
+}
+
+/** The files git tracks under `dirs`, as absolute paths. Untracked work in the checkout never ships. */
+export function trackedFiles(dirs, cwd = root) {
+  const out = spawnSync("git", ["ls-files", "-z", "--", ...dirs], { cwd, encoding: "utf8" });
+  if (out.status !== 0) throw new Error(`git ls-files failed: ${out.stderr || out.error?.message}`);
+  return new Set(out.stdout.split("\0").filter(Boolean).map((f) => join(cwd, ...f.split("/"))));
+}
+
+/**
+ * Checks each staged package against package-lock.json: listed at that path, the same version, and not a
+ * development-only package. `dirs` are absolute package folders under `root`.
+ */
+export function checkLock(dirs, lock, base = root) {
+  const wrong = [];
+  for (const dir of dirs) {
+    const key = relative(base, dir).split(sep).join("/");
+    const entry = lock.packages?.[key];
+    const version = JSON.parse(readFileSync(join(dir, "package.json"), "utf8")).version;
+    if (!entry) wrong.push(`${key} isn't in package-lock.json`);
+    else if (entry.version !== version) wrong.push(`${key} is ${version}, package-lock.json says ${entry.version}`);
+    else if (entry.dev) wrong.push(`${key} is a development dependency`);
+  }
+  if (wrong.length) throw new Error(`node_modules doesn't match package-lock.json (run npm ci): ${wrong.join("; ")}.`);
+}
+
 function copyTree(from, to, keep = (p) => !isTest(p)) {
   for (const file of walk(from, keep)) {
     const target = join(to, relative(from, file));
@@ -122,8 +157,8 @@ function copyTree(from, to, keep = (p) => !isTest(p)) {
 }
 
 /** A workspace package as plain JavaScript: types stripped, `./x.ts` imports and exports renamed to `.js`. */
-export function stagePackage(from, to) {
-  for (const file of walk(from, (p) => !isTest(p))) {
+export function stagePackage(from, to, tracked = trackedFiles([relative(root, from).split(sep).join("/")])) {
+  for (const file of [...tracked].filter((p) => !excluded(relative(root, p)))) {
     const rel = relative(from, file);
     let target = join(to, rel);
     mkdirSync(dirname(target), { recursive: true });
@@ -183,8 +218,8 @@ function stageServer() {
   if (!existsSync(join(dist, "index.html"))) throw new Error("The dashboard page isn't built. Run npm run build -w apps/dashboard first.");
   // The server and CLI files, and every file of this repository they load by a relative path (page modules they
   // share, such as apps/dashboard/src/lib/settings.ts). Packages and the engine are staged below.
-  const sources = new Set([join("apps", "dashboard", "server"), join("apps", "server", "cli")]
-    .flatMap((d) => walk(join(root, d), (p) => !isTest(p) && !p.endsWith("tsconfig.json"))));
+  const tracked = trackedFiles(["apps"]);
+  const sources = new Set([...trackedFiles(["apps/dashboard/server", "apps/server/cli"])].filter((p) => !excluded(relative(root, p))));
   const queue = [...sources];
   while (queue.length) {
     const file = queue.pop();
@@ -194,6 +229,8 @@ function stageServer() {
       const rel = relative(root, target);
       if (rel.startsWith("..") || /^(node_modules|engine|packages)[\\/]/.test(rel)) throw new Error(`${relative(root, file)} loads ${spec}, outside what the installer carries.`);
       if (!existsSync(target)) throw new Error(`${relative(root, file)} loads ${spec}, which doesn't exist.`);
+      if (!tracked.has(target)) throw new Error(`${relative(root, file)} loads ${spec}, which git doesn't track.`);
+      if (excluded(rel)) throw new Error(`${relative(root, file)} loads ${spec}, a test or demo file.`);
       if (!sources.has(target)) {
         sources.add(target);
         queue.push(target);
@@ -232,6 +269,7 @@ function stageServer() {
   }
   for (const name of [...direct]) if (name.startsWith("@remote/")) direct.delete(name);
   const closure = runtimeClosure(direct, join(root, "apps", "dashboard", "server"), root);
+  checkLock([...closure.keys()], JSON.parse(readFileSync(join(root, "package-lock.json"), "utf8")));
   // In the repository's layout, so each package finds the same versions it does here.
   for (const [dir] of closure) {
     const real = realpathSync(dir);
