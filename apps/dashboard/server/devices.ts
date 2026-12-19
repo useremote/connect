@@ -720,7 +720,8 @@ function proceed(host: Host, viewer: Viewer, codec: string, options: string, dis
   if (!host.health?.askFirst || viewer.consent) return begin(host, viewer, codec, options, displayId);
   viewer.pending = { codec, options, displayId, expires: Math.min(viewer.until, Date.now() + CONSENT_MS), local: true };
   viewer.socket.send(JSON.stringify({ pending: "approval", by: "computer" }));
-  host.socket.send(JSON.stringify({ op: "consent-request", id: viewer.id, access: viewer.access, viewer: viewer.user, elevated: viewer.caps.elevated, clipboard: viewer.caps.clipboard }));
+  // Remote Host binds the answer to this request: the same id, viewer and settings, and no more access than asked.
+  host.socket.send(JSON.stringify({ op: "consent-request", id: viewer.id, access: viewer.access, viewer: viewer.user, options, elevated: viewer.caps.elevated, clipboard: viewer.caps.clipboard }));
 }
 
 /** Starts a stream the viewer may run now: records it, tells the viewer its mode and permissions, and starts the host. */

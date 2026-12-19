@@ -389,7 +389,9 @@ impl Bridge {
         if let Some(pin) = &code.pin {
             crate::tls::set_pin(&self.origin, Some(pin))?;
         }
-        set(&self.state, |s| { s.paired = true; s.problem = None; });
+        // A temporary pairing asks before each connection from the very first one, before anything saved says so.
+        let temporary = enrolled.temporary;
+        set(&self.state, |s| { s.paired = true; s.problem = None; if temporary { s.policy.ask_first = true; } });
         self.revocations.dashboard_contact(&self.origin);
         self.wake.notify_one();
         Ok(enrolled)
@@ -835,8 +837,8 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
     // "Ask me before each connection" (consent.rs): the request waiting for the person here, and what they allowed.
     let mut consent_task = None::<tokio::sync::oneshot::Receiver<crate::consent::Decision>>;
     let mut consent_until = None;
-    let mut consent_request = None::<String>;
-    let mut consent = None::<(String, Permissions)>;
+    let mut consent_request = None::<Asked>;
+    let mut consent = None::<Allowed>;
     // What the person here allowed for the active stream: a later access change from the dashboard stays within it.
     let mut stream_consent = None::<Permissions>;
     let mut options = String::new();
@@ -865,17 +867,19 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
             decision = async { consent_task.as_mut().unwrap().await }, if consent_task.is_some() => {
                 consent_task = None;
                 consent_until = None;
-                let Some(id) = consent_request.take() else { continue };
+                let Some(asked) = consent_request.take() else { continue };
                 let granted = decision.ok().flatten();
-                consent = granted.map(|granted| (id.clone(), granted));
+                let id = asked.id.clone();
+                // An answer holds for a short while, and only for the stream it was asked about.
+                consent = granted.map(|granted| Allowed { asked, granted, until: Instant::now() + CONSENT_HOLD });
                 Message::text(consent_reply(&id, granted))
             }
             _ = async { tokio::time::sleep_until(consent_until.unwrap()).await }, if consent_until.is_some() => {
                 consent_until = None;
                 consent_task = None;
-                let Some(id) = consent_request.take() else { continue };
-                crate::consent::withdraw(&id);
-                Message::text(consent_reply(&id, None))
+                let Some(asked) = consent_request.take() else { continue };
+                crate::consent::withdraw(&asked.id);
+                Message::text(consent_reply(&asked.id, None))
             }
             _ = tokio::time::sleep_until(deadline) => return Ended::Dropped("Dashboard timed out. Reconnecting..."),
             // The guard from wait_for is released inside the block, so releasing a hold never waits on this task.
@@ -1000,10 +1004,13 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                                 if !policy.ask_first {
                                     // Not asking here: the dashboard's grant stands, narrowed by this computer as always.
                                     Message::text(consent_reply(id, Some(Permissions { clipboard: true, elevated: true, ..policy.allow })))
-                                } else if process.is_some() || consent_request.is_some() || id.is_empty() {
+                                } else if consent_request.is_some() || id.is_empty()
+                                    // A stream starts only when none runs. Joining a running stream as a viewer (join) needs one.
+                                    || process.is_some() != (data["join"] == true)
+                                    || process.as_ref().is_some_and(|p| p.id == id) {
                                     Message::text(consent_reply(id, None))
                                 } else {
-                                    consent_request = Some(id.to_owned());
+                                    consent_request = Some(Asked::from(id, &data));
                                     consent = None;
                                     consent_task = Some(crate::consent::request(id, &data, policy.allow));
                                     consent_until = Some(tokio::time::Instant::now() + crate::consent::WAIT);
@@ -1041,16 +1048,17 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                             }
                             Some("start") => {
                                 let (running, mut local, ask_first) = { let s = state.lock().unwrap(); (s.running, s.policy.allow, s.policy.ask_first) };
+                                // A start while a stream runs, or one this computer can't run now, is refused before
+                                // anything about the running stream (its consent, its limits) is touched.
                                 // Asking first, a stream starts only for the request the person here allowed, with no
-                                // more than they chose. Anything else is refused, whatever the dashboard sent.
-                                let asked = matches!(&consent, Some((approved, _)) if approved == id);
-                                let granted = consent.take().filter(|_| asked).map(|(_, granted)| granted);
-                                if let Some(granted) = granted { local = local.intersect(granted); }
-                                stream_consent = None;
-                                let approved = asked || !ask_first;
-                                if !approved || !validated || !enabled || process.is_some() || !running || crate::settings::locked() {
+                                // more than they chose, within moments of the answer. Anything else is refused.
+                                let asked = consent.as_ref().is_some_and(|c| c.matches(id, &data));
+                                if process.is_some() || !validated || !enabled || !running || crate::settings::locked() || (ask_first && !asked) {
                                     Message::text(format!("ended {id}"))
                                 } else {
+                                    let granted = consent.take().filter(|_| asked).map(|c| c.granted);
+                                    if let Some(granted) = granted { local = local.intersect(granted); }
+                                    stream_consent = None;
                                     // The dashboard's grant, narrowed by this computer. Anything it can't read counts as refused.
                                     admin = data["admin"] == true && (!asked || local.elevated);
                                     granted_access = data["access"].as_str().unwrap_or_default().to_owned();
@@ -1080,13 +1088,13 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                                 }
                             }
                             Some("stop") => {
-                                if consent_request.as_deref() == Some(id) {
+                                if consent_request.as_ref().is_some_and(|a| a.id == id) {
                                     consent_request = None;
                                     consent_until = None;
                                     consent_task = None;
                                     crate::consent::withdraw(id);
                                 }
-                                if consent.as_ref().is_some_and(|(approved, _)| approved == id) { consent = None; }
+                                if consent.as_ref().is_some_and(|c| c.asked.id == id) { consent = None; }
                                 if process.as_ref().is_some_and(|p| p.id == id) {
                                     process = None;
                                     set(state, LinkState::clear_stream);
@@ -1218,25 +1226,25 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                             }
                             Some(op @ ("files-open" | "files-close" | "files")) => {
                                 // Checked by files.rs against this computer's switches, the lock and its folder rules.
-                                files.on_text(op, &data, validated && !*hold.borrow() && !crate::settings::locked());
+                                files.on_text(op, &data, validated && !*hold.borrow() && !crate::settings::locked() && !asks_first(state));
                                 continue;
                             }
                             Some(op @ ("terminal-open" | "terminal-input" | "terminal-resize" | "terminal-close")) => {
                                 // Checked by terminal.rs against the opt-in, the lock, replay and its limits.
-                                terminals.on_text(op, &data, validated && !*hold.borrow());
+                                terminals.on_text(op, &data, validated && !*hold.borrow() && !asks_first(state));
                                 continue;
                             }
                             Some("wake") => {
                                 // A magic packet for another computer on this network, checked by wake.rs against the
                                 // opt-in, the lock, replay, its rate limit and this computer's own networks.
-                                let (answer, event) = crate::wake::handle(&data, validated && !*hold.borrow());
+                                let (answer, event) = crate::wake::handle(&data, validated && !*hold.borrow() && !asks_first(state));
                                 if let Some(event) = event { set(state, |s| s.record(event)); }
                                 Message::text(answer)
                             }
                             Some("power") => {
                                 // One of three fixed actions, checked by power.rs against the opt-in, the lock and replay.
                                 // Schedule only after sending the answer. This connection owns the grace period.
-                                let (answer, action) = crate::power::handle(&data, validated && !*hold.borrow(), pending_power.is_some());
+                                let (answer, action) = crate::power::handle(&data, validated && !*hold.borrow() && !asks_first(state), pending_power.is_some());
                                 if !matches!(timeout(Duration::from_secs(5), socket.send(Message::text(answer))).await, Ok(Ok(()))) {
                                     return Ended::Dropped("Lost the connection to the dashboard. Reconnecting…");
                                 }
@@ -1272,6 +1280,44 @@ const DASHBOARD_OPS: &[&str] = &[
     "identity", "paired", "start", "stop", "input", "stats", "tune", "access", "permissions", "transfer", "wake", "power",
     "files-open", "files", "files-close", "terminal-open", "terminal-input", "terminal-resize", "terminal-close", "consent-request",
 ];
+
+/// How long an answer to "Ask me before each connection" holds for the stream it was about.
+const CONSENT_HOLD: Duration = Duration::from_secs(15);
+
+/// A consent request shown to the person here: the stream id, who asked, for what access and settings.
+#[derive(Clone, Debug)]
+struct Asked { id: String, viewer: String, access: String, options: String }
+
+impl Asked {
+    fn from(id: &str, data: &Value) -> Self {
+        let text = |key: &str| data[key].as_str().unwrap_or_default().to_owned();
+        Self { id: id.to_owned(), viewer: text("viewer"), access: text("access"), options: text("options") }
+    }
+}
+
+/// What the person here allowed, bound to the request they saw and only for a short while.
+#[derive(Clone, Debug)]
+struct Allowed { asked: Asked, granted: Permissions, until: Instant }
+
+impl Allowed {
+    /// Whether a `start` is the stream the person allowed: same id, viewer and settings, no more access than they saw
+    /// asked for, before the answer lapses.
+    fn matches(&self, id: &str, start: &Value) -> bool {
+        // The request names the session's access (view, user, full); the start names the engine's, where Control with
+        // elevated keys runs "elevated". Elevated keys themselves stay within what the person allowed (granted).
+        let level = |access: Option<&str>| match access { Some("view") => Some(0), Some("user" | "elevated") => Some(1), Some("full") => Some(2), _ => None };
+        let within = matches!((level(start["access"].as_str()), level(Some(self.asked.access.as_str()))), (Some(a), Some(b)) if a <= b);
+        Instant::now() < self.until && self.asked.id == id && within
+            && start["viewer"].as_str() == Some(self.asked.viewer.as_str())
+            && start["options"].as_str() == Some(self.asked.options.as_str())
+    }
+}
+
+/// While this computer asks before each connection, the terminal, the file manager, power actions and wake requests
+/// are off: they open without a stream, so there is no connection for the person here to allow.
+fn asks_first(state: &Shared) -> bool {
+    state.lock().unwrap().policy.ask_first
+}
 
 /// The answer to a consent request: what the person here allowed, or a refusal.
 fn consent_reply(id: &str, granted: Option<Permissions>) -> String {
@@ -1716,6 +1762,32 @@ mod tests {
         for op in sent {
             assert!(elsewhere.contains(&op) || dashboard_may(Some(op)), "the bridge drops {op}");
         }
+    }
+
+    #[test]
+    fn a_consent_answer_holds_only_for_the_request_it_was_about() {
+        let request = json!({ "viewer": "Ada", "access": "user", "options": "1920 1080 60 20000" });
+        let allowed = |until: Instant| Allowed { asked: Asked::from("s1", &request), granted: Permissions::NONE, until };
+        let fresh = allowed(Instant::now() + CONSENT_HOLD);
+        let start = |id: &str, viewer: &str, access: &str, options: &str| json!({ "id": id, "viewer": viewer, "access": access, "options": options });
+        assert!(fresh.matches("s1", &start("s1", "Ada", "user", "1920 1080 60 20000")));
+        assert!(fresh.matches("s1", &start("s1", "Ada", "elevated", "1920 1080 60 20000")), "Control with elevated keys runs elevated");
+        assert!(fresh.matches("s1", &start("s1", "Ada", "view", "1920 1080 60 20000")), "less than asked is fine");
+        assert!(!fresh.matches("s1", &start("s1", "Ada", "full", "1920 1080 60 20000")), "more access than the person saw");
+        assert!(!fresh.matches("s2", &start("s2", "Ada", "user", "1920 1080 60 20000")), "another stream");
+        assert!(!fresh.matches("s1", &start("s1", "Bob", "user", "1920 1080 60 20000")), "another viewer");
+        assert!(!fresh.matches("s1", &start("s1", "Ada", "user", "3840 2160 60 20000")), "other settings");
+        assert!(!fresh.matches("s1", &start("s1", "Ada", "bogus", "1920 1080 60 20000")));
+        assert!(!allowed(Instant::now()).matches("s1", &start("s1", "Ada", "user", "1920 1080 60 20000")), "the answer lapsed");
+    }
+
+    #[tokio::test]
+    async fn asking_first_turns_off_power_and_wake() {
+        // Shared::default() asks first, like a fresh install: power and wake refuse without looking at the request.
+        let state = Shared::default();
+        assert!(asks_first(&state));
+        state.lock().unwrap().policy.ask_first = false;
+        assert!(!asks_first(&state));
     }
 
     #[test]

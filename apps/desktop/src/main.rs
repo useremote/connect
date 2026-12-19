@@ -245,7 +245,10 @@ impl Host {
         if let Some(dir) = file.as_ref().and_then(|f| f.parent()) {
             let _ = fs::remove_file(dir.join("host.key"));
         }
-        let connection = fixed_origin().map(|origin| Connection { origin, pin: None, temporary: false }).or_else(|| {
+        // A fixed origin (REMOTE_ORIGIN) keeps the saved pairing's temporary flag: a temporary pairing always asks first.
+        let saved_temporary = || file.as_ref().and_then(|f| fs::read_to_string(f.with_file_name("connection.json")).ok())
+            .and_then(|raw| serde_json::from_str::<Connection>(&raw).ok()).is_some_and(|c| c.temporary);
+        let connection = fixed_origin().map(|origin| Connection { origin, pin: None, temporary: saved_temporary() }).or_else(|| {
             let path = file.as_ref()?.with_file_name("connection.json");
             let raw = fs::read_to_string(&path).ok()?;
             let mut saved = serde_json::from_str::<Connection>(&raw).ok()?;
@@ -841,11 +844,18 @@ async fn pair_with_code(host: State<'_, Host>, confirmation: String) -> Result<S
     if may_switch(&host, &code.origin)? {
         let next = Arc::new(host.new_bridge(&code.origin)?);
         let enrolled = next.pair_with_code(&device.name, &device.kind, &code).await?;
-        switch_to(&host, next, code.pin.clone(), enrolled.temporary)?;
+        if let Err(error) = switch_to(&host, next.clone(), code.pin.clone(), enrolled.temporary) {
+            // Unsaved, a temporary pairing would stop asking first at the next launch: undo it instead.
+            let _ = next.unpair();
+            return Err(format!("Paired, but could not save it, so the pairing was removed: {error}"));
+        }
     } else {
         let bridge = host.current().ok_or("Choose a dashboard first.")?;
         let enrolled = bridge.pair_with_code(&device.name, &device.kind, &code).await?;
-        host.save_connection(Connection { origin: bridge.origin().to_owned(), pin: code.pin.clone(), temporary: enrolled.temporary })?;
+        if let Err(error) = host.save_connection(Connection { origin: bridge.origin().to_owned(), pin: code.pin.clone(), temporary: enrolled.temporary }) {
+            let _ = bridge.unpair();
+            return Err(format!("Paired, but could not save it, so the pairing was removed: {error}"));
+        }
         bridge.set_policy(host.policy());
     }
     Ok(host.status())
