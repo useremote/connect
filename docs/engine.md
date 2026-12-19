@@ -73,7 +73,11 @@ git -C engine checkout <sha>
 git add engine && git commit -m "chore: update engine"
 ```
 
-The pin check in `ci.yml` fails when the pinned commit is not in the history of `remote-engine` `main`.
+Engine work lands on `remote-engine` `dev` first. `remote` `dev` pins the `remote-engine` `dev` head so Dev builds run the newest engine; move it by hand with the commands above after pushing to `remote-engine` `dev`. `main` pins only commits that `remote-engine` `main` contains, so an engine change reaches Stable after a person merges `remote-engine` `dev` into its `main`, and `update-engine.yml` or a manual pin then proposes it for `remote` `main`.
+
+The pin check in `ci.yml` (`.github/scripts/engine-pin.sh`) judges a pull request by the branch it merges into and a push by the branch pushed. For `main` the pinned commit must be in the history of `remote-engine` `main`. For `dev` and any other target it may also come from `remote-engine` `dev`.
+
+`npm run host` refuses to build when the `engine/` checkout is not exactly the pinned commit or has local changes, and checks again after the engine build, so `ENGINE_COMMIT.txt` always names the engine that was built.
 
 ## Licensing
 

@@ -86,6 +86,19 @@ if (!process.env.PATH?.split(delimiter).includes(cargoBin)) process.env.PATH = c
 run("git", ["submodule", "update", "--init", "engine"]);
 run("git", ["-C", "engine", "submodule", "update", "--init", "backend/native-host/third_party/openh264", "backend/native-host/third_party/opus"]);
 
+// The engine built must be exactly the pinned commit: ENGINE_COMMIT.txt and the release manifest say so.
+const pinnedEngine = execFileSync("git", ["rev-parse", "HEAD:engine"], { cwd: root, encoding: "utf8" }).trim();
+function verifyEngineCheckout(when) {
+  const head = execFileSync("git", ["-C", "engine", "rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim();
+  const dirty = execFileSync("git", ["-C", "engine", "status", "--porcelain"], { cwd: root, encoding: "utf8" }).trim();
+  if (head !== pinnedEngine || dirty) {
+    console.error(`The engine checkout ${when} is not the pinned commit ${pinnedEngine}: it is at ${head}${dirty ? " with local changes:\n" + dirty : ""}.`);
+    console.error("Run git submodule update --init --recursive engine, or commit a new pin (docs/engine.md).");
+    process.exit(1);
+  }
+}
+verifyEngineCheckout("before the build");
+
 const cm = cmake();
 run(cm, ["-S", join(root, "engine", "backend"), "-B", engineBuild, "-A", "x64"]);
 run(cm, ["--build", engineBuild, "--config", "Release", "--target", "remote-engine", "--parallel"]);
@@ -95,11 +108,14 @@ if (!existsSync(engine)) {
   process.exit(1);
 }
 
+verifyEngineCheckout("after the build");
+console.log(`Engine ${pinnedEngine} built.`);
+
 run("npm", ["run", "build", "-w", "apps/desktop/ui"]);
 
 if (installer) {
   // Tauri bundles the engine and this commit file through tauri.installer.conf.json.
-  const commit = execFileSync("git", ["rev-parse", "HEAD:engine"], { cwd: root, encoding: "utf8" }).trim();
+  const commit = pinnedEngine;
   mkdirSync(join(desktop, "target", "installer"), { recursive: true });
   writeFileSync(join(desktop, "target", "installer", "ENGINE_COMMIT.txt"), commit + "\n");
   const tauri = join(root, "node_modules", "@tauri-apps", "cli", "tauri.js");

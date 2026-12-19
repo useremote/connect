@@ -50,7 +50,7 @@ Rebuild `ui/` whenever the window contents change. A plain `cargo build` produce
 
 ### Windows installer
 
-`npm run host -- --installer` builds the engine the same way, writes the pinned engine commit to `apps/desktop/target/installer/ENGINE_COMMIT.txt`, and runs the Tauri CLI (`@tauri-apps/cli`, a root dev dependency) to produce a per-user NSIS installer:
+`npm run host -- --installer` builds the engine the same way (refusing an `engine/` checkout that differs from the pin, see [engine.md](engine.md#updating-the-engine)), writes the pinned engine commit to `apps/desktop/target/installer/ENGINE_COMMIT.txt`, and runs the Tauri CLI (`@tauri-apps/cli`, a root dev dependency) to produce a per-user NSIS installer:
 
 ```text
 apps/desktop/target/release/bundle/nsis/Remote_<version>_x64-setup.exe
