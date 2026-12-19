@@ -148,6 +148,9 @@ pub struct LinkState {
     pub access: Option<String>,
     /// What the active viewer may do: the dashboard's grant narrowed by this computer's allow list.
     pub permissions: Option<Permissions>,
+    /// Who is in the session: the person in control and those watching (the dashboard's participants list). The person
+    /// here can disconnect any of them.
+    pub participants: Vec<Participant>,
     pub running: bool,
     /// Seconds since the engine was started here. None while it is stopped.
     pub engine_uptime: Option<u64>,
@@ -203,14 +206,34 @@ impl LinkState {
 
     fn clear_stream(&mut self) {
         self.streaming = false;
+        self.participants.clear();
         self.viewer = None;
         self.access = None;
         self.permissions = None;
     }
 }
 
+/// One person in the session, as the dashboard lists them. `seat` is "control" or "view".
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct Participant { pub id: String, pub name: String, pub seat: &'static str }
+
+/// The dashboard's participants list, or None when it isn't well formed: at most 64 entries, 32-hex ids, short
+/// printable names, a known seat and at most one in control.
+fn read_participants(list: &Value) -> Option<Vec<Participant>> {
+    let rows = list.as_array().filter(|rows| rows.len() <= 64)?;
+    let read = rows.iter().map(|row| {
+        let id = row["id"].as_str().filter(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))?;
+        let name = row["name"].as_str().filter(|n| !n.is_empty() && n.chars().count() <= 80 && !n.chars().any(char::is_control))?;
+        let seat = match row["seat"].as_str()? { "control" => "control", "view" => "view", _ => return None };
+        Some(Participant { id: id.to_owned(), name: name.to_owned(), seat })
+    }).collect::<Option<Vec<_>>>()?;
+    (read.iter().filter(|p| p.seat == "control").count() <= 1).then_some(read)
+}
+
 enum Control {
     Enabled(bool),
+    /// The person here disconnects a participant (participant-end).
+    EndParticipant(String),
     /// Send a health report now: the displays changed (virtual_display.rs).
     Refresh,
     DisplaysChanged(String, Option<String>),
@@ -344,6 +367,13 @@ impl Bridge {
         s.set_running(enabled);
         if !enabled { s.clear_stream(); }
         Ok(())
+    }
+
+    /// Disconnects one participant of the session, as the person here chose in the window.
+    pub fn end_participant(&self, id: &str) -> Result<(), String> {
+        let s = self.state.lock().unwrap();
+        if !s.participants.iter().any(|p| p.id == id) { return Err("That person has already left.".into()); }
+        s.control.as_ref().ok_or("Not connected to the dashboard.")?.send(Control::EndParticipant(id.to_owned())).map_err(|_| "Not connected to the dashboard.".to_owned())
     }
 
     /// Saves a revocation before bringing down the current host link.
@@ -938,6 +968,11 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                         if !validated { continue; }
                         health(enabled, state)
                     }
+                    Control::EndParticipant(id) => {
+                        // Only someone the dashboard listed: the dashboard ends their connection, whatever their role.
+                        if !validated || !state.lock().unwrap().participants.iter().any(|p| p.id == id) { continue; }
+                        Message::text(json!({ "op": "participant-end", "id": id }).to_string())
+                    }
                 }
             }
             _ = heartbeat.tick(), if validated => health(enabled, state),
@@ -1150,6 +1185,22 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                                     } else { continue; }
                                 } else { continue; }
                             }
+                            Some("participants") if validated => {
+                                // Shown in the window and the tray. A malformed list shows nobody rather than a guess.
+                                let list = read_participants(&data["list"]).unwrap_or_default();
+                                set(state, |s| s.participants = if s.streaming { list } else { Vec::new() });
+                                continue;
+                            }
+                            Some("keyframe") => {
+                                // Someone joined the stream as a viewer: ask the engine for a fresh keyframe, at most once
+                                // a second. Today's engine ignores the line; the dashboard replays its cached keyframe.
+                                if let Some(p) = process.as_mut().filter(|p| p.id == id) {
+                                    if p.asked_keyframe.is_some_and(|at| at.elapsed() < Duration::from_secs(1)) { continue; }
+                                    p.asked_keyframe = Some(Instant::now());
+                                    let _ = timeout(Duration::from_secs(1), p.input.write_all(b"keyframe\n")).await;
+                                }
+                                continue;
+                            }
                             Some("stats") => {
                                 // The owner's stats overlay asks about once a second (devices.ts limits who and how
                                 // often). Asked of the engine only with Share system details on, at most twice a second.
@@ -1279,6 +1330,7 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
 const DASHBOARD_OPS: &[&str] = &[
     "identity", "paired", "start", "stop", "input", "stats", "tune", "access", "permissions", "transfer", "wake", "power",
     "files-open", "files", "files-close", "terminal-open", "terminal-input", "terminal-resize", "terminal-close", "consent-request",
+    "participants", "keyframe",
 ];
 
 /// How long an answer to "Ask me before each connection" holds for the stream it was about.
@@ -1337,6 +1389,8 @@ struct Engine {
     input: tokio::process::ChildStdin,
     /// When the engine was last asked for statistics.
     asked_stats: Option<Instant>,
+    /// When the engine was last asked for a keyframe for a joining viewer.
+    asked_keyframe: Option<Instant>,
     /// The viewer's last runtime quality line (`adapt <kbps> <fps> <scale>`), written again to an engine that replaces this one.
     tune: Option<String>,
     /// When the engine was last given one, so a viewer cannot flood it.
@@ -1505,6 +1559,7 @@ impl Engine {
             input,
             child: Some(child),
             asked_stats: None,
+            asked_keyframe: None,
             tune: None,
             asked_tune: None,
         })
@@ -1762,6 +1817,26 @@ mod tests {
         for op in sent {
             assert!(elsewhere.contains(&op) || dashboard_may(Some(op)), "the bridge drops {op}");
         }
+    }
+
+    #[test]
+    fn participants_lists_are_checked_before_they_are_shown() {
+        let id = |c: char| c.to_string().repeat(32);
+        let ok = json!([{ "id": id('a'), "name": "Ada", "seat": "control" }, { "id": id('b'), "name": "Bo", "seat": "view" }]);
+        let read = read_participants(&ok).unwrap();
+        assert_eq!(read.iter().map(|p| (p.name.as_str(), p.seat)).collect::<Vec<_>>(), [("Ada", "control"), ("Bo", "view")]);
+        assert!(read_participants(&json!([])).unwrap().is_empty());
+        for bad in [
+            json!([{ "id": id('a'), "name": "Ada", "seat": "control" }, { "id": id('b'), "name": "Bo", "seat": "control" }]),
+            json!([{ "id": "short", "name": "Ada", "seat": "view" }]),
+            json!([{ "id": id('g'), "name": "Ada", "seat": "view" }]),
+            json!([{ "id": id('a'), "name": "Ada\u{7}", "seat": "view" }]),
+            json!([{ "id": id('a'), "name": "", "seat": "view" }]),
+            json!([{ "id": id('a'), "name": "x".repeat(81), "seat": "view" }]),
+            json!([{ "id": id('a'), "name": "Ada", "seat": "owner" }]),
+            json!({ "id": id('a') }),
+            json!((0..65).map(|_| json!({ "id": id('a'), "name": "A", "seat": "view" })).collect::<Vec<_>>()),
+        ] { assert!(read_participants(&bad).is_none(), "{bad}"); }
     }
 
     #[test]

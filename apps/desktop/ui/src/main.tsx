@@ -75,6 +75,8 @@ type Status = {
   streaming: boolean;
   /** Who is streaming, and what they may do. */
   viewer?: string;
+  /** Who is in the session: the person in control and those watching. The person here can disconnect any of them. */
+  participants?: { id: string; name: string; seat: "control" | "view" }[];
   /** Whether Remote Host starts with Windows, and whether it then starts in the notification area. */
   startup: boolean;
   startupMinimized: boolean;
@@ -1728,6 +1730,9 @@ function App() {
 
   const editLocal = (change: SettingsDraft["local"]) => setDraft(d => ({ ...d, local: { ...d.local, ...change } }));
   const allow = (change: Partial<Permissions>) => setDraft(d => ({ ...d, allow: { ...d.allow, ...change } }));
+  const endParticipant = (id: string, name: string) => {
+    void invoke<Status>("end_participant", { id }).then(next => { setStatus(next); tell(`Disconnected ${name}`); }, e => fail(`Couldn't disconnect ${name}`, e));
+  };
   const endTerminal = () => {
     void invoke<Status>("end_terminal").then(next => { setStatus(next); tell("Terminal ended"); }, e => fail("Couldn't end the terminal", e));
   };
@@ -1872,6 +1877,24 @@ function App() {
         )}
         {!!status?.levelNotice?.length && <LevelNotice status={status} onStatus={setStatus} />}
         {status?.levelOffer && <LevelOffer status={status} onStatus={setStatus} />}
+        {!!status?.participants?.length && (
+          <LayerCard>
+            <LayerCard.Secondary>In this session</LayerCard.Secondary>
+            <LayerCard.Primary>
+              <ul className="flex flex-col gap-2" aria-label="People in this session">
+                {status.participants.map(p => (
+                  <li key={p.id} className="flex items-center justify-between gap-3">
+                    <span className="min-w-0 truncate"><Text>{p.name}</Text></span>
+                    <span className="flex items-center gap-2">
+                      <Badge variant={p.seat === "control" ? "primary" : "secondary"}>{p.seat === "control" ? "In control" : "Watching"}</Badge>
+                      <Button size="sm" variant="secondary" aria-label={`Disconnect ${p.name}`} onClick={() => endParticipant(p.id, p.name)}>Disconnect</Button>
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </LayerCard.Primary>
+          </LayerCard>
+        )}
         {status?.terminal?.active && (
           <Banner
             variant="alert"

@@ -12,11 +12,13 @@ import { ConfirmDialog } from "./common";
 
 export function ConnectButton({ device, allowTakeover = false }: { device: Device; allowTakeover?: boolean }) {
   const hintId = useId();
-  const session = useStore(s => allowTakeover && isAdmin(s.me) && s.sessions.find(v => v.deviceId === device.id) || undefined);
+  // The session in control of the device: an administrator who asks for more than View only may take it over. Anyone
+  // else, or View only, joins the running stream as a viewer.
+  const session = useStore(s => allowTakeover && isAdmin(s.me) && s.sessions.find(v => v.deviceId === device.id && v.seat === "control") || undefined);
   const [takeover, setTakeover] = useState<{ sessionId: string; access: Access }>();
   const unavailable = connectUnavailable(device, !!session);
   const connect = (access: Access) => {
-    if (device.status === "connected" && session) setTakeover({ sessionId: session.id, access });
+    if (device.status === "connected" && session && access !== "view") setTakeover({ sessionId: session.id, access });
     else startConnect(device.id, access);
   };
   const preferred = useStore(s => defaultConnectionAccess(s.personal));

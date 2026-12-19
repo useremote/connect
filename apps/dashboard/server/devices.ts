@@ -17,6 +17,7 @@ import { revalidateTerminals, terminalHost, terminalMessage, terminalServer, ter
 import { filesDenied, filesFrame, filesHost, filesMessage, filesServer, filesUpgrade, revalidateFiles } from "./files.ts";
 import { backgroundTune, focusStage, focusTimings, fullTune, HELD_REASON, Holds, readTune, sameTune, type Tune, type TuneCeiling } from "../src/lib/stream-focus.ts";
 import { adminsAddDevices, enrollUpgrade, mayAddDevices, pairingRoutes, removeAfterLabel, REMOVE_AFTER, type RemoveAfter } from "./pairing.ts";
+import { blocks, cacheMedia, mayTakeIdleSeat, mediaReady, newMedia, type Media, type Seat } from "./sessions.ts";
 import { accessUntil, capabilities, grantFor, grantPermissions, isAccess, lower, maxAccess, mayTerminal, overrideRows, permissionsFor, permitsLine, policy, prunePermissions, rank, type Capabilities } from "./permissions.ts";
 
 // Close codes a viewer acts on. Only "host offline" and "access changed" are worth reconnecting after.
@@ -28,6 +29,8 @@ export const Close = {
   hostOffline: 4012,
   /** The live stream ended because the tab stayed in the background. The session is held for that person. */
   away: 4013,
+  /** The shared stream this viewer watched or controlled restarted (its controller left or was taken over): connect again, as a viewer or the new controller. */
+  rejoin: 4014,
   // To the host app.
   replaced: 4000,
   removed: 4401, // credential revoked: forget it
@@ -47,7 +50,11 @@ type Viewer = { /** What the person at the computer allowed when it asks before 
   /** When the tab left the front, and whether the stream is lowered for it now. */
   away?: number; throttled?: boolean;
   /** When a stream ended for the tab being away is no longer held. */
-  holdUntil?: number };
+  holdUntil?: number;
+  /** A View only participant of someone else's stream (sessions.ts): it gets the stream's records and sends no input. */
+  watcher?: true;
+  /** The codec the host stream runs, set when it starts: joiners decode the same stream. */
+  codec?: string };
 /** `uptime` is the host computer's. Engine and app uptimes come from hosts that report them. */
 /** `codecs` is what the host's engine encodes, from hosts that report it. */
 type LocalAllow = Pick<Capabilities, "input" | "elevated" | "displays" | "audio">;
@@ -122,7 +129,25 @@ function probeHost(socket: WebSocket) {
   timing.sent = performance.now();
   socket.ping(String(timing.sent));
 }
-type Host = { socket: WebSocket; identity?: DeviceIdentity; viewer?: Viewer; health?: Health; seen: number; credentialHash: string };
+/**
+ * `viewer` holds the host stream: its id and prefix name the engine's stream, and it controls unless its mode is View.
+ * `watchers` are View only participants sharing that stream. `media` is what a joiner needs to start decoding, and
+ * `restrict` is set while the controller keeps more viewers out (sessions.ts blocks).
+ */
+type Host = { socket: WebSocket; identity?: DeviceIdentity; viewer?: Viewer; watchers: Viewer[]; media?: Media; restrict?: { role: Role; person: string };
+  health?: Health; seen: number; credentialHash: string };
+const participantsOf = (host: Host) => host.viewer ? [host.viewer, ...host.watchers] : [...host.watchers];
+/** Whether `v` is still one of the host's participants (the holder or a watcher). */
+const live = (host: Host, v: Viewer) => host.viewer === v || host.watchers.includes(v);
+function findSession(id: string | undefined) {
+  for (const host of hosts.values()) for (const v of participantsOf(host)) if (v.id === id) return { host, v };
+  return undefined;
+}
+const seatOf = (host: Host, v: Viewer): Seat => v === host.viewer && v.access !== "view" ? "control" : "view";
+/** A watcher never gets input, display changes, clipboard or files: those belong to the controller. */
+function watcherCaps(caps: Capabilities): Capabilities {
+  return { ...caps, input: false, elevated: false, displays: false, clipboard: false, files: false };
+}
 
 function healthReport(raw: string): (Health & System) | undefined {
   let h: Health & System & { op: string; files?: { restricted?: boolean } };
@@ -177,7 +202,7 @@ function engineMode(access: Access, caps: Capabilities): EngineMode {
   return access === "full" ? "full" : "elevated";
 }
 
-function sessionCaps(d: AuthData, token: string, id: string, mode: Access) {
+function sessionCaps(d: AuthData, token: string, id: string, mode: Access, participant?: Viewer) {
   const health = hosts.get(id)?.health;
   const local = health?.localAllow;
   const caps = capabilities(d, token, id, localMode(mode, local));
@@ -191,11 +216,11 @@ function sessionCaps(d: AuthData, token: string, id: string, mode: Access) {
   }
   // A computer that asks first: clipboard and elevated keys only as its person allowed for this connection.
   if (health?.askFirst) {
-    const consent = hosts.get(id)?.viewer?.consent;
+    const consent = participant ? participant.consent : hosts.get(id)?.viewer?.consent;
     caps.clipboard &&= consent?.clipboard === true;
     caps.elevated &&= consent?.elevated === true;
   }
-  return caps;
+  return participant?.watcher ? watcherCaps(caps) : caps;
 }
 
 const APPROVAL_MS = Number(process.env.REMOTE_TEST_APPROVAL_MS) || 120_000;
@@ -218,17 +243,32 @@ export const holds = new Holds();
 /** The stream each hold kept, for the sessions list. Dropped once the hold ends. */
 const heldViewers = new Map<string, Viewer>();
 
-function stop(host: Host, code: number = Close.ended, reason = code === Close.hostOffline ? "Host disconnected" : "Viewer disconnected") {
-  const viewer = host.viewer;
-  if (!viewer) return;
-  delete host.viewer;
-  closeRelay(viewer);
-  const now = Date.now();
+const closeText = (code: number, reason: string) => reason === "Settings are open on this computer" ? reason : code === Close.hostOffline ? "Host offline"
+  : code === Close.accessChanged ? "Access changed" : code === Close.away ? "Paused while away" : code === Close.rejoin ? reason : "Session ended";
+
+/** Keeps a resumable entry for a participant whose stream was interrupted, not ended (see resumable). */
+function keepResumable(viewer: Viewer, code: number, reason: string, now: number) {
   for (const [key, entry] of resumable) if (entry.until <= now) resumable.delete(key);
-  if ((code === Close.hostOffline || code === Close.accessChanged || code === Close.away || code === STREAM_RESTART_CLOSE || reason === "Viewer connection lost"))
+  if ((code === Close.hostOffline || code === Close.accessChanged || code === Close.away || code === Close.rejoin || code === STREAM_RESTART_CLOSE || reason === "Viewer connection lost"))
     resumable.set(resumeKey(viewer.token, viewer.deviceId), { approved: viewer.approved, grantId: viewer.grantId, idleFor: now - viewer.lastInput,
       until: code === Close.away && viewer.holdUntil ? Math.max(viewer.holdUntil, now + RESUME_MS) : now + RESUME_MS });
   else resumable.delete(resumeKey(viewer.token, viewer.deviceId));
+}
+
+/** Ends one participant: the holder's whole stream (stop), or one watcher, which leaves the stream running for the rest. */
+function stop(host: Host, code: number = Close.ended, reason = code === Close.hostOffline ? "Host disconnected" : "Viewer disconnected", which = host.viewer) {
+  if (!which) return;
+  if (which !== host.viewer) return leave(host, which, code, reason);
+  const viewer = which;
+  delete host.viewer;
+  delete host.media;
+  delete host.restrict;
+  closeRelay(viewer);
+  const now = Date.now();
+  // Everyone watching this stream connects again: a viewer of a host that went offline, anyone else to the next stream.
+  const watcherCode = code === Close.hostOffline ? Close.hostOffline : reason === "Settings are open on this computer" ? Close.ended : Close.rejoin;
+  for (const w of [...host.watchers]) leave(host, w, watcherCode, watcherCode === Close.rejoin ? `${viewer.user} left the session` : reason, true);
+  keepResumable(viewer, code, reason, now);
   if (code === Close.away && viewer.holdUntil)
     {
     holds.hold({ deviceId: viewer.deviceId, person: viewer.person, sessionId: viewer.id, until: viewer.holdUntil, owner: viewer.owner, user: viewer.user, device: viewer.device, ip: viewer.ip });
@@ -240,10 +280,43 @@ function stop(host: Host, code: number = Close.ended, reason = code === Close.ho
   } else if (viewer.pending.local) {
     activity(viewer.owner, viewer.user, "Session", code === Close.denied ? "Refused on the computer" : reason, viewer.device, viewer.deviceId, viewer.ip);
   }
-  viewer.socket.close(code, reason === "Settings are open on this computer" ? reason : code === Close.hostOffline ? "Host offline" : code === Close.accessChanged ? "Access changed" : code === Close.away ? "Paused while away" : "Session ended");
+  viewer.socket.close(code, closeText(code, reason));
   // A request the computer is asking about is withdrawn there too.
   if ((!viewer.pending || viewer.pending.local) && host.socket.readyState === WebSocket.OPEN)
     host.socket.send(JSON.stringify({ op: "stop", id: viewer.id }));
+  if (!viewer.pending) announce(host, `${viewer.user} ${code === Close.rejoin ? "handed over control" : "left"}`);
+}
+
+/** One watcher leaves; the stream goes on for the others. `quiet` when the whole stream ends, which announces once. */
+function leave(host: Host, viewer: Viewer, code: number, reason: string, quiet = false) {
+  if (!host.watchers.includes(viewer)) return;
+  host.watchers = host.watchers.filter(w => w !== viewer);
+  const now = Date.now();
+  keepResumable(viewer, code, reason, now);
+  if (!viewer.pending) {
+    finishStream(viewer.id, reason);
+    activity(viewer.owner, viewer.user, "Session", reason, viewer.device, viewer.deviceId, viewer.ip);
+  } else if (viewer.pending.local) {
+    activity(viewer.owner, viewer.user, "Session", code === Close.denied ? "Refused on the computer" : reason, viewer.device, viewer.deviceId, viewer.ip);
+  }
+  viewer.socket.close(code, closeText(code, reason));
+  // A consent prompt still showing for them is withdrawn. Remote Host learns of the rest from the participants list.
+  if (viewer.pending?.local && host.socket.readyState === WebSocket.OPEN) host.socket.send(JSON.stringify({ op: "stop", id: viewer.id }));
+  if (!quiet && !viewer.pending) announce(host, `${viewer.user} left`);
+}
+
+/**
+ * Tells every participant and the host who is in the session now: who controls and who watches, whether the
+ * controller keeps more viewers out, and what just changed. Remote Host shows the list in its window and tray.
+ */
+function announce(host: Host, event?: string) {
+  const list = participantsOf(host).filter(v => !v.pending).map(v => ({ id: v.id, name: v.user, seat: seatOf(host, v) }));
+  const restricted = !!host.restrict;
+  for (const v of participantsOf(host)) {
+    if (v.pending || v.socket.readyState !== WebSocket.OPEN) continue;
+    v.socket.send(JSON.stringify({ participants: list.map(p => ({ ...p, you: p.id === v.id || undefined })), restricted, event }));
+  }
+  if (host.socket.readyState === WebSocket.OPEN) host.socket.send(JSON.stringify({ op: "participants", list, event }));
 }
 
 /** What the host should run at: the quality the viewer asked for, lowered while its tab is away. */
@@ -291,43 +364,46 @@ const sameCaps = (a: Capabilities, b: Capabilities) => (Object.keys(a) as (keyof
 /** Ends or adjusts one live stream against the account file: revocation, a lowered maximum, expiry, idle and approval time. */
 function check(d: AuthData, host: Host, v: Viewer, idle: number) {
   const now = Date.now();
+  const end = (code: number, reason: string) => stop(host, code, reason, v);
   const max = accessFor(d, v.token, v.deviceId);
-  if (d.server.native_host_enabled === false) return stop(host, Close.ended, "Hosting disabled");
-  if (!max) return stop(host, Close.ended, now >= v.until ? "Access expired" : "Access deleted or signed out");
+  if (d.server.native_host_enabled === false) return end(Close.ended, "Hosting disabled");
+  if (!max) return end(Close.ended, now >= v.until ? "Access expired" : "Access deleted or signed out");
   // Ownership moved (ownership.ts): the Owner's controls belong to the Owner's seat, so a stream that had them ends.
-  if (v.primary !== (v.person === ownerUserId(d))) return stop(host, Close.accessChanged, "Role changed");
+  if (v.primary !== (v.person === ownerUserId(d))) return end(Close.accessChanged, "Role changed");
+  if (v.admin && !administrator(d, v.token) && v.watcher) v.admin = false;
   if (v.admin && !administrator(d, v.token)) {
     if (v.pending || !host.health?.liveAccess || policy(d, v.deviceId).requireApproval)
-      return stop(host, Close.accessChanged, "Role changed");
+      return end(Close.accessChanged, "Role changed");
     const access = lower(v.access, localMode(max, host.health.localAllow));
-    const caps = sessionCaps(d, v.token, v.deviceId, access);
+    const caps = sessionCaps(d, v.token, v.deviceId, access, v);
     const engine = engineMode(access, caps);
     Object.assign(v, { admin: false, access, caps, engine, inputGraceUntil: now + 1500 });
     host.socket.send(JSON.stringify({ op: "access", id: v.id, admin: false, access: engine, permissions: caps }));
     v.socket.send(JSON.stringify({ access, permissions: caps }));
   }
   // Policy changes still revoke the old mode immediately.
-  if (rank(v.access) > rank(localMode(max, host.health?.localAllow))) return stop(host, Close.accessChanged, "Access level lowered");
+  if (rank(v.access) > rank(localMode(max, host.health?.localAllow))) return end(Close.accessChanged, "Access level lowered");
   if (v.pending) {
-    if (now >= v.pending.expires) return stop(host, v.pending.local ? Close.denied : Close.ended, "Approval timed out");
+    if (now >= v.pending.expires) return end(v.pending.local ? Close.denied : Close.ended, "Approval timed out");
     // Do not start with a permission snapshot that changed while the owner was deciding.
-    if (!sameCaps(v.caps, sessionCaps(d, v.token, v.deviceId, v.access))) return stop(host, Close.ended, "Permissions changed while waiting");
+    if (!sameCaps(v.caps, sessionCaps(d, v.token, v.deviceId, v.access, v))) return end(Close.ended, "Permissions changed while waiting");
     return;
   }
   v.until = streamUntil(d, v.token, v.deviceId, v.access);
-  if (now >= v.until) return stop(host, Close.ended, "Access expired");
-  if (idle > 0 && v.access !== "view" && now - v.lastInput >= idle) return stop(host, Close.ended, "Idle timeout");
-  if (focusCheck(d, host, v, now)) return;
+  if (now >= v.until) return end(Close.ended, "Access expired");
+  if (idle > 0 && v.access !== "view" && now - v.lastInput >= idle) return end(Close.ended, "Idle timeout");
+  // A watcher's tab being away costs nothing extra: the stream runs for the controller.
+  if (!v.watcher && focusCheck(d, host, v, now)) return;
   // Privacy and permission edits apply to the running stream. The viewer is told, and so is the host.
-  const caps = sessionCaps(d, v.token, v.deviceId, v.access);
+  const caps = sessionCaps(d, v.token, v.deviceId, v.access, v);
   // An engine started below full cannot use elevated keys, so they are never advertised until a reconnect.
   if (v.engine !== "full" && v.engine !== "elevated") caps.elevated = false;
   // The engine was started in full mode: losing elevated keys needs a restart in a lower one.
-  if ((v.engine === "full" || v.engine === "elevated") && !caps.elevated) return stop(host, Close.accessChanged, "Elevated controls withdrawn");
+  if ((v.engine === "full" || v.engine === "elevated") && !caps.elevated) return end(Close.accessChanged, "Elevated controls withdrawn");
   if (!sameCaps(caps, v.caps)) {
     v.caps = caps;
     if (v.socket.readyState === WebSocket.OPEN) v.socket.send(JSON.stringify({ permissions: caps }));
-    if (host.socket.readyState === WebSocket.OPEN) host.socket.send(JSON.stringify({ op: "permissions", id: v.id, permissions: caps }));
+    if (!v.watcher && host.socket.readyState === WebSocket.OPEN) host.socket.send(JSON.stringify({ op: "permissions", id: v.id, permissions: caps }));
   }
 }
 
@@ -376,7 +452,8 @@ export function revalidate() {
         else host.socket.close(1012, "Dashboard has no account");
         continue;
       }
-      if (host.viewer) check(d, host, host.viewer, idle);
+      // Every participant is checked: the controller and each viewer keep only the access they still have.
+      for (const v of participantsOf(host)) if (live(host, v)) check(d, host, v, idle);
     }
   } catch {
     for (const host of hosts.values()) stop(host, Close.ended, "Authorization unavailable");
@@ -419,7 +496,7 @@ function register(socket: WebSocket, deviceId: string, owner: string, name: stri
     stop(previous, Close.hostOffline);
     previous.socket.close(Close.replaced, "Replaced by a new connection");
   }
-  const host: Host = { socket, seen: Date.now(), credentialHash };
+  const host: Host = { socket, watchers: [], seen: Date.now(), credentialHash };
   activity(owner, name, "Device", "Connected", name, deviceId, ip);
   const timing: NonNullable<ReturnType<typeof hostTiming.get>> = { sent: -1 };
   hostTiming.set(socket, timing);
@@ -454,9 +531,13 @@ function register(socket: WebSocket, deviceId: string, owner: string, name: stri
       // Nothing reaches a viewer still waiting for approval.
       if (!viewer || viewer.pending || data.length < 18 || data.compare(viewer.prefix, 0, 16, 0, 16) !== 0) return;
       if (Date.now() >= viewer.until && !recheck(host, viewer)) return;
+      // Records of the shared stream go to the controller and to every viewer whose access still stands.
+      const audience = () => [viewer, ...host.watchers.filter(w => !w.pending && (Date.now() < w.until || recheck(host, w)))];
+      const record = data.subarray(16);
       if (data[16] === 4) {
-        if (data.length === 21 && viewer.socket.readyState === WebSocket.OPEN)
-          viewer.socket.send(JSON.stringify({ displayId: data.readInt32BE(17) }));
+        if (data.length !== 21) return;
+        cacheMedia(host.media ??= newMedia(), record);
+        for (const v of audience()) if (v.socket.readyState === WebSocket.OPEN) v.socket.send(JSON.stringify({ displayId: data.readInt32BE(17) }));
         return;
       }
       if (data[16] === 5) {
@@ -469,15 +550,21 @@ function register(socket: WebSocket, deviceId: string, owner: string, name: stri
         return;
       }
       if (data[16] === 6) {
-        if (data.length === 18 && data[17] <= 2 && viewer.socket.readyState === WebSocket.OPEN)
-          viewer.socket.send(JSON.stringify({ colorFormat: data[17] === 1 ? "hdr" : data[17] === 2 ? "444" : "sdr" }));
+        if (data.length !== 18 || data[17] > 2) return;
+        cacheMedia(host.media ??= newMedia(), record);
+        for (const v of audience()) if (v.socket.readyState === WebSocket.OPEN)
+          v.socket.send(JSON.stringify({ colorFormat: data[17] === 1 ? "hdr" : data[17] === 2 ? "444" : "sdr" }));
         return;
       }
-      if (hostTransferFrame(viewer, data.subarray(16))) return;
-      // Audio frames are dropped here when privacy blocks sound, so hosts that ignore permissions still send none on.
-      if (data[16] === 3 && !viewer.caps.audio) return;
-      if (viewer.socket.bufferedAmount > 8_388_608) return stop(host, Close.ended, "Viewer too slow");
-      if (viewer.socket.readyState === WebSocket.OPEN) viewer.socket.send(data.subarray(16));
+      // Clipboard and file transfer are the controller's alone.
+      if (hostTransferFrame(viewer, record)) return;
+      if (data[16] === 1 || data[16] === 2) cacheMedia(host.media ??= newMedia(), record);
+      for (const v of audience()) {
+        // Audio frames are dropped here when privacy blocks sound, so hosts that ignore permissions still send none on.
+        if (data[16] === 3 && !v.caps.audio) continue;
+        if (v.socket.bufferedAmount > 8_388_608) { stop(host, Close.ended, "Viewer too slow", v); continue; }
+        if (v.socket.readyState === WebSocket.OPEN) v.socket.send(record);
+      }
       return;
     }
     // Clipboard and file messages have their own size limit and checks (transfer.ts).
@@ -524,17 +611,26 @@ function register(socket: WebSocket, deviceId: string, owner: string, name: stri
         const reply = JSON.parse(message);
         // The person at the computer answered "Ask me before each connection" (attach, askLocally).
         if (reply?.op === "consent") {
-          const viewer = host.viewer;
-          if (!viewer?.pending?.local || reply.id !== viewer.id) return;
-          if (reply.allow !== true) return stop(host, Close.denied, "Refused on the computer");
+          // Each participant's connection is asked about on its own: the controller's stream, or a viewer joining it.
+          const viewer = participantsOf(host).find(v => v.id === reply.id);
+          if (!viewer?.pending?.local) return;
+          if (reply.allow !== true) return stop(host, Close.denied, "Refused on the computer", viewer);
           const d = load();
           viewer.consent = { clipboard: reply.clipboard === true, elevated: reply.elevated === true };
           check(d, host, viewer, idleLimit(d));
-          if (host.viewer !== viewer || !viewer.pending) return;
-          viewer.caps = sessionCaps(d, viewer.token, deviceId, viewer.access);
+          if (!live(host, viewer) || !viewer.pending) return;
+          viewer.caps = sessionCaps(d, viewer.token, deviceId, viewer.access, viewer);
           viewer.engine = engineMode(viewer.access, viewer.caps);
           activity(viewer.owner, viewer.user, "Session", "Allowed on the computer", viewer.device, viewer.deviceId, viewer.ip);
-          begin(host, viewer, viewer.pending.codec, viewer.pending.options, viewer.pending.displayId);
+          if (viewer.watcher) watch(host, viewer);
+          else begin(host, viewer, viewer.pending.codec, viewer.pending.options, viewer.pending.displayId);
+          return;
+        }
+        // The person at the computer disconnected a participant from Remote Host, whatever their role: their
+        // connection, and the consent it had, end now.
+        if (reply?.op === "participant-end" && typeof reply.id === "string") {
+          const viewer = participantsOf(host).find(v => v.id === reply.id);
+          if (viewer) stop(host, Close.ended, "Disconnected on the computer", viewer);
           return;
         }
         if (reply?.op === "stream-refused") {
@@ -549,6 +645,14 @@ function register(socket: WebSocket, deviceId: string, owner: string, name: stri
     }
     socket.close(Close.denied);
   });
+}
+
+/** Why a viewer could not join: the controller keeps more viewers out (sessions.ts blocks). */
+export const NO_MORE_VIEWERS = "The person in control isn't allowing more viewers";
+/** The host leg's last round trip, while it is fresh. */
+function hostRtt(host: Host) {
+  const timing = hostTiming.get(host.socket);
+  return timing?.measured !== undefined && performance.now() - timing.measured < 2 * HEARTBEAT_MS ? timing.rtt : undefined;
 }
 
 function attach(socket: WebSocket, token: string, deviceId: string, client: string, ip: string) {
@@ -572,14 +676,25 @@ function attach(socket: WebSocket, token: string, deviceId: string, client: stri
     // An administrator may take over a session they could end: the Owner anyone's, an Admin a User's.
     const mayEnd = (v: Viewer | undefined) => !!admin && (!v || mayDisconnect(roleOf(d, admin.id), sessionRole(d, v.token) ?? "User", v.person === admin.id));
     const takeover = !!previous && mayEnd(previous) && prefs.replaceSession === previous.id;
-    if (previous && !takeover && !(previous.pending && mayEnd(previous))) return socket.close(Close.busy, "Someone else is streaming this device");
+    if (previous?.pending && !takeover && !mayEnd(previous)) return socket.close(Close.busy, "Someone else is streaming this device");
     // The mode the viewer chose for this session, lowered to what they may use now and never raised.
     // Viewers from before the choice send none and get their maximum.
     if (prefs.access !== undefined && !isAccess(prefs.access)) return socket.close(Close.denied);
-    const access = localMode(prefs.access === undefined ? max : lower(prefs.access, max), host.health?.localAllow);
+    const chosen = localMode(prefs.access === undefined ? max : lower(prefs.access, max), host.health?.localAllow);
+    const person = identity(token, d)!;
+    const myRole = roleOf(d, person.id);
+    // A holder who only watches leaves the control seat free for someone of the same rank or higher who wants it and
+    // has no approval to wait for. The holder connects again as a viewer.
+    const idleSeat = !!previous && !previous.pending && !takeover && previous.access === "view" && chosen !== "view" &&
+      mayTakeIdleSeat(sessionRole(d, previous.token) ?? "User", myRole) && (!!admin || !policy(d, deviceId).requireApproval);
+    // Anyone else who may stream this device joins the running stream, View only (sessions.ts).
+    const join = !!previous && !previous.pending && !takeover && !idleSeat;
+    // The controller may keep more viewers out, by rank. It never lets in anyone otherwise refused.
+    if (join && host.restrict && host.restrict.person !== person.id && blocks(host.restrict.role, myRole))
+      return socket.close(Close.busy, NO_MORE_VIEWERS);
+    const access: Access = join ? "view" : chosen;
     const prefix = randomBytes(16);
     const id = prefix.toString("hex");
-    const person = identity(token, d)!;
     const now = Date.now();
     // After a denial the same person waits before asking again, so requests cannot flood the owner or hold the device.
     if (policy(d, deviceId).requireApproval && !admin && (denials.get(person.id + ":" + deviceId) ?? 0) > now)
@@ -597,10 +712,15 @@ function attach(socket: WebSocket, token: string, deviceId: string, client: stri
     const resumed = prior && prior.until > now && prior.grantId === grantId ? prior : undefined;
     const until = streamUntil(d, token, deviceId, access);
     const viewer: Viewer = { admin: !!admin, grantId, prefix, user: person.name, person: person.id, primary: person.id === ownerUserId(d), device: device.name, owner: d.owner!.id, id, socket, deviceId, token, access, started: now,
-      lastInput: now - (resumed?.idleFor ?? 0), until, client, ip, caps: sessionCaps(d, token, deviceId, access), engine: access, ceiling: { kbps: 0, fps: 0 } };
+      lastInput: now - (resumed?.idleFor ?? 0), until, client, ip, caps: sessionCaps(d, token, deviceId, access), engine: access, ceiling: { kbps: 0, fps: 0 },
+      watcher: join ? true : undefined };
+    // Consent is this participant's own (none yet), never the previous holder's.
+    viewer.caps = sessionCaps(d, token, deviceId, access, viewer);
     viewer.engine = engineMode(viewer.access, viewer.caps);
-    let codec: string, options: string;
-    try {
+    let codec = previous?.codec ?? "", options = "";
+    // A viewer gets the stream as the controller's settings made it: scaling is theirs, on the page.
+    if (join) viewer.ceiling = previous!.ceiling;
+    else try {
       const displays = host.health.monitors;
       const display = device.settings.displayId === -1 || device.settings.displayId === undefined
         ? displays.find(m => m.primary) ?? displays[0] : displays.find(m => m.id === device.settings.displayId);
@@ -611,32 +731,39 @@ function attach(socket: WebSocket, token: string, deviceId: string, client: stri
       return socket.close(Close.denied);
     }
     // The settings line starts with width, height, frame rate and bitrate: what a runtime `tune` may not exceed.
-    { const [, , fps, kbps] = options.split(" ").map(Number); viewer.ceiling = { fps: fps || 0, kbps: kbps || 0 }; }
-    if (previous) {
-      stop(host, Close.ended, takeover ? "Ended by administrator takeover" : "Administrator connected");
+    if (!join) { const [, , fps, kbps] = options.split(" ").map(Number); viewer.ceiling = { fps: fps || 0, kbps: kbps || 0 }; }
+    if (previous && !join) {
+      // Taken over, or its idle control seat taken: the previous holder and its viewers connect again, as viewers of
+      // the new stream. A request still waiting for approval simply ends.
+      const handOver = takeover || idleSeat;
+      stop(host, handOver ? Close.rejoin : Close.ended, takeover ? "Ended by administrator takeover" : idleSeat ? `${person.name} took control` : "Administrator connected");
       if (takeover) activity(d.owner!.id, person.name, "Session", `Took over ${previous.user}'s session`, device.name, deviceId, ip);
     }
-    host.viewer = viewer;
+    if (join) host.watchers.push(viewer);
+    else host.viewer = viewer;
     socket.on("close", code => {
-      if (host.viewer !== viewer) return;
-      if (code === STREAM_RESTART_CLOSE && !viewer.pending) stop(host, STREAM_RESTART_CLOSE, "Viewer restarted the stream");
-      else stop(host, Close.ended, code === 1006 ? "Viewer connection lost" : "Viewer disconnected");
+      if (!live(host, viewer)) return;
+      if (code === STREAM_RESTART_CLOSE && !viewer.pending && !viewer.watcher) stop(host, STREAM_RESTART_CLOSE, "Viewer restarted the stream");
+      else stop(host, Close.ended, code === 1006 ? "Viewer connection lost" : "Viewer disconnected", viewer);
     });
     socket.on("message", (input, isBinary) => {
       // revalidate() removes the viewer the moment access changes, so input needs no file read.
-      if (host.viewer !== viewer) return;
+      if (!live(host, viewer)) return;
       const now = Date.now();
       if (now >= viewer.until && !recheck(host, viewer)) return;
+      // A viewer sends nothing on to the host: input, display changes, quality and statistics are the controller's.
+      // Only its round-trip ping is answered. The host also takes input only for its own stream id.
+      if (viewer.watcher) {
+        if (isBinary || input.toString().length > 64) return stop(host, Close.ended, "Invalid or excessive input", viewer);
+        if (input.toString() === "ping") socket.send(JSON.stringify({ pong: true, hostRttMs: viewer.pending ? undefined : hostRtt(host) }));
+        return;
+      }
       // Clipboard and file frames have their own checks and limits (transfer.ts). Their paced bytes don't count as an input backlog.
       const transfer = viewerTransfer(viewer, input, isBinary);
       if (transfer) return transfer === "invalid" ? stop(host, Close.ended, "Invalid transfer") : undefined;
       const line = isBinary ? "" : input.toString();
       if (isBinary || line.length > (line.startsWith("virtual edit ") ? 12301 : 64) || host.socket.bufferedAmount - transferBacklog(viewer) > 65536) return stop(host, Close.ended, "Invalid or excessive input");
-      if (line === "ping") {
-        const timing = hostTiming.get(host.socket);
-        const hostRttMs = !viewer.pending && timing?.measured !== undefined && performance.now() - timing.measured < 2 * HEARTBEAT_MS ? timing.rtt : undefined;
-        return socket.send(JSON.stringify({ pong: true, hostRttMs }));
-      }
+      if (line === "ping") return socket.send(JSON.stringify({ pong: true, hostRttMs: viewer.pending ? undefined : hostRtt(host) }));
       // Nothing reaches the host before the owner approves, and waiting is not activity.
       if (viewer.pending) return;
       // Whether the tab is in front. Not input: it neither counts as activity nor needs input permission.
@@ -717,11 +844,43 @@ function attach(socket: WebSocket, token: string, deviceId: string, client: stri
  * stream starts only on their answer (the "consent" reply in register). Remote Host refuses a start it didn't allow.
  */
 function proceed(host: Host, viewer: Viewer, codec: string, options: string, displayId: unknown) {
-  if (!host.health?.askFirst || viewer.consent) return begin(host, viewer, codec, options, displayId);
+  if (!host.health?.askFirst || viewer.consent) return viewer.watcher ? watch(host, viewer) : begin(host, viewer, codec, options, displayId);
   viewer.pending = { codec, options, displayId, expires: Math.min(viewer.until, Date.now() + CONSENT_MS), local: true };
   viewer.socket.send(JSON.stringify({ pending: "approval", by: "computer" }));
   // Remote Host binds the answer to this request: the same id, viewer and settings, and no more access than asked.
-  host.socket.send(JSON.stringify({ op: "consent-request", id: viewer.id, access: viewer.access, viewer: viewer.user, options, elevated: viewer.caps.elevated, clipboard: viewer.caps.clipboard }));
+  // A viewer joining a running stream is asked about too (join): each connection is the person's to allow.
+  host.socket.send(JSON.stringify({ op: "consent-request", id: viewer.id, access: viewer.access, viewer: viewer.user, options, elevated: viewer.caps.elevated, clipboard: viewer.caps.clipboard,
+    join: viewer.watcher }));
+}
+
+/**
+ * Joins a viewer to the running stream: records the session, sends the stream's codec and what a decoder needs to
+ * start (the last keyframe and the deltas after it), and asks the host for a fresh keyframe. No engine starts.
+ */
+function watch(host: Host, viewer: Viewer) {
+  const holder = host.viewer;
+  if (!holder || holder.pending || !holder.codec) return stop(host, Close.rejoin, "The shared stream ended", viewer);
+  if (viewer.pending) viewer.started = viewer.lastInput = Date.now();
+  delete viewer.pending;
+  resumable.delete(resumeKey(viewer.token, viewer.deviceId));
+  try {
+    beginStream(viewer.owner, viewer.id, viewer.person, viewer.user, viewer.device, viewer.started, viewer.client, viewer.access);
+  } catch {
+    host.watchers = host.watchers.filter(w => w !== viewer);
+    return viewer.socket.close(1011, "Cannot record session");
+  }
+  activity(viewer.owner, viewer.user, "Session", `Joined ${holder.user}'s session as a viewer`, viewer.device, viewer.deviceId, viewer.ip);
+  const media = host.media;
+  const display = media?.display?.length === 5 ? media.display.readInt32BE(1) : undefined;
+  // liveTune: true keeps the page from reconnecting to change quality; its tune lines go nowhere (the controller's settings apply).
+  viewer.socket.send(JSON.stringify({ codec: holder.codec, sessionId: viewer.id, access: viewer.access, displayId: display ?? -1,
+    permissions: viewer.caps, liveTune: true, shared: true }));
+  if (media?.color) viewer.socket.send(JSON.stringify({ colorFormat: media.color[1] === 1 ? "hdr" : media.color[1] === 2 ? "444" : "sdr" }));
+  if (mediaReady(media)) for (const frame of media!.frames) viewer.socket.send(frame);
+  // Remote Host passes this to the engine as a `keyframe` line. Today's engine ignores it, so the cache above is what
+  // lets a viewer start, and past its cap a viewer waits for the next keyframe.
+  if (host.socket.readyState === WebSocket.OPEN) host.socket.send(JSON.stringify({ op: "keyframe", id: holder.id }));
+  announce(host, `${viewer.user} joined as a viewer`);
 }
 
 /** Starts a stream the viewer may run now: records it, tells the viewer its mode and permissions, and starts the host. */
@@ -739,12 +898,15 @@ function begin(host: Host, viewer: Viewer, codec: string, options: string, displ
     return viewer.socket.close(1011, "Cannot record session");
   }
   activity(viewer.owner, viewer.user, "Session", viewer.access === "full" ? "Session started" : `Session started with ${viewer.access} access`, viewer.device, viewer.deviceId, viewer.ip);
+  viewer.codec = codec;
+  host.media = newMedia();
   viewer.socket.send(JSON.stringify({ codec, sessionId: viewer.id, access: viewer.access, displayId, permissions: viewer.caps, liveTune: host.health?.liveTune === true }));
   host.socket.send(JSON.stringify({ op: "start", id: viewer.id, admin: viewer.admin, access: viewer.engine, options, viewer: viewer.user, permissions: viewer.caps }));
   openRelay(viewer, { id: viewer.id, viewer: viewer.socket, host: host.socket,
     // Asked for every clipboard message and file chunk: a revocation applies to the very next one, not at the next timer pass.
     allowed: () => permitted(host, viewer),
     log: text => activity(viewer.owner, viewer.user, "Session", text, viewer.device, viewer.deviceId, viewer.ip) });
+  announce(host, `${viewer.user} ${viewer.access === "view" ? "is watching" : "is in control"}`);
 }
 
 const idleLimit = (d: AuthData) => Number(d.server.session_idle_timeout_minutes ?? 30) * 60000;
@@ -755,9 +917,9 @@ function recheck(host: Host, viewer: Viewer) {
     const d = load();
     check(d, host, viewer, idleLimit(d));
   } catch {
-    stop(host, Close.ended, "Authorization unavailable");
+    stop(host, Close.ended, "Authorization unavailable", viewer);
   }
-  return host.viewer === viewer;
+  return live(host, viewer);
 }
 
 /**
@@ -767,14 +929,14 @@ function recheck(host: Host, viewer: Viewer) {
  * again only when it changed or a quarter of a second has passed (grants and temporary permissions also end by the clock).
  */
 function permitted(host: Host, viewer: Viewer): Capabilities | undefined {
-  if (host.viewer !== viewer || viewer.pending || Date.now() >= viewer.until) return undefined;
+  if (!live(host, viewer) || viewer.pending || Date.now() >= viewer.until) return undefined;
   const stamp = authStamp(), now = Date.now();
   if (!stamp || viewer.checked?.stamp !== stamp || now - viewer.checked.at >= 250) {
     try { const d = load(); check(d, host, viewer, idleLimit(d)); }
-    catch { stop(host, Close.ended, "Authorization unavailable"); }
+    catch { stop(host, Close.ended, "Authorization unavailable", viewer); }
     viewer.checked = { stamp, at: now };
   }
-  return host.viewer === viewer && !viewer.pending ? viewer.caps : undefined;
+  return live(host, viewer) && !viewer.pending ? viewer.caps : undefined;
 }
 
 /** Ping every socket so dead connections close and both ends can reconnect. */
@@ -1115,7 +1277,9 @@ export const deviceRoutes: Routes = {
     // session is decided here, and again when they try (DELETE /api/sessions/:id). Another person's address and client
     // are for Admins and the Owner.
     const myRole = roleOf(d, account.id);
-    const sessions = [...[...hosts.values()].map(h => h.viewer), ...parked].flatMap(v => {
+    const seats = new Map<Viewer, Seat>();
+    for (const h of hosts.values()) for (const v of participantsOf(h)) seats.set(v, seatOf(h, v));
+    const sessions = [...seats.keys(), ...parked].flatMap(v => {
       if (!v) return [];
       const person = identity(v.token, d);
       if (!person) return [];
@@ -1124,7 +1288,7 @@ export const deviceRoutes: Routes = {
       return [{ username: person.username, id: v.id, userId: person.id, deviceId: v.deviceId, user: person.name, initials: person.name[0],
         role: their, client: owner || mine ? v.client : "", ip: owner || mine ? v.ip : "", minutes: Math.floor((Date.now() - v.started) / 60000),
         since: new Date(v.started).toISOString(), access: v.access, permissions: v.caps, pending: !!v.pending, waitingForComputer: v.pending?.local, held: parked.includes(v) || undefined,
-        canDisconnect: mayDisconnect(myRole, their, mine) }];
+        seat: seats.get(v), canDisconnect: mayDisconnect(myRole, their, mine) }];
     });
     const up = Math.floor(process.uptime());
     const services = [{ id: "dashboard", name: "Remote", status: "running", version: config.version,
@@ -1233,9 +1397,10 @@ export const deviceRoutes: Routes = {
     if (!isAccess(level)) throw new HttpError(400, "Choose an access level.");
     const d = load();
     const token = session(req);
-    const host = [...hosts.values()].find(h => h.viewer?.id === params.id);
-    const v = host?.viewer;
+    const { host, v } = findSession(params.id) ?? {};
     if (!token || !host || !v || v.pending || v.token !== token || identity(token, d)?.id !== v.person) throw denied();
+    // A viewer of someone else's stream has no mode of its own to change.
+    if (v.watcher) throw new HttpError(409, "Someone else controls this session. Ask them to leave, or connect again when they do.");
     const max = maxAccess(d, token, v.deviceId);
     if (!max || d.server.native_host_enabled === false ||
         rank(level) > rank(localMode(max, host.health?.localAllow))) throw denied();
@@ -1264,8 +1429,7 @@ export const deviceRoutes: Routes = {
     const d = load();
     const you = identity(session(req), d);
     const myRole = you ? roleOf(d, you.id) : "User";
-    const host = [...hosts.values()].find(h => h.viewer?.id === params.id);
-    const v = host?.viewer;
+    const { host, v } = findSession(params.id) ?? {};
     // A held session (its tab was away) has no stream to stop: ending it frees the device.
     const heldOn = !v && you ? d.devices.find(x => holds.get(x.id, Date.now())?.sessionId === params.id) : undefined;
     if (heldOn) {
@@ -1279,7 +1443,7 @@ export const deviceRoutes: Routes = {
     if (!host || !v || !you) throw denied();
     const own = v.token === session(req) || identity(v.token, d)?.id === you.id;
     if (!mayDisconnect(myRole, sessionRole(d, v.token) ?? "User", own)) throw denied();
-    if (own) stop(host, Close.ended, "Ended by viewer");
+    if (own) stop(host, Close.ended, "Ended by viewer", v);
     else {
       const pending = !!v.pending;
       const person = identity(v.token, d);
@@ -1287,20 +1451,35 @@ export const deviceRoutes: Routes = {
       const now = Date.now();
       for (const [key, until] of denials) if (until <= now) denials.delete(key);
       if (pending) denials.set(v.person + ":" + v.deviceId, now + DENIAL_COOLDOWN_MS);
-      stop(host, pending ? Close.denied : Close.ended, pending ? "Approval denied" : "Ended by administrator");
+      stop(host, pending ? Close.denied : Close.ended, pending ? "Approval denied" : "Ended by administrator", v);
       activity(d.owner!.id, you.name, "User", pending ? `Denied ${label} access` : `Ended ${label}'s session`, v.device, v.deviceId, clientAddress(req));
     }
+    send(res, 204);
+  },
+  // The controller lets more viewers join, or keeps them out by rank (sessions.ts blocks): a User keeps out Users, an
+  // Admin Users and Admins, the Owner everyone. Viewers already watching stay. It never admits anyone otherwise refused.
+  "POST /api/sessions/:id/viewers": async (req, res, params) => {
+    const body = await jsonBody<{ allow?: unknown }>(req);
+    if (typeof body?.allow !== "boolean") throw new HttpError(400, "Say whether more viewers may join.");
+    const d = load();
+    const token = session(req);
+    const { host, v } = findSession(params.id) ?? {};
+    const person = identity(token, d);
+    if (!token || !host || !v || !person || v.token !== token || person.id !== v.person) throw denied();
+    if (v.pending || seatOf(host, v) !== "control") throw new HttpError(409, "Only the person in control can choose who else may watch.");
+    host.restrict = body.allow ? undefined : { role: roleOf(d, person.id), person: person.id };
+    activity(v.owner, v.user, "Session", body.allow ? "Allowed more viewers" : "Stopped more viewers from joining", v.device, v.deviceId, clientAddress(req));
+    announce(host, body.allow ? `${v.user} allowed more viewers` : `${v.user} stopped more viewers from joining`);
     send(res, 204);
   },
   "POST /api/sessions/:id/approve": async (req, res, params) => {
     const d = load();
     if (!d.owner || !administrator(d, session(req))) throw denied();
-    const host = [...hosts.values()].find(h => h.viewer?.id === params.id);
-    const v = host?.viewer;
+    const { host, v } = findSession(params.id) ?? {};
     if (!host || !v?.pending || v.pending.local) throw new HttpError(404, "That request is no longer waiting.");
     // Checked again now: access may have changed while the request waited.
     check(d, host, v, idleLimit(d));
-    if (host.viewer !== v || !v.pending) throw new HttpError(409, "That request ended before it was approved.");
+    if (!live(host, v) || !v.pending) throw new HttpError(409, "That request ended before it was approved.");
     v.approved = v.access;
     const label = memberLabel(d, identity(v.token, d)!.id);
     activity(d.owner.id, identity(session(req), d)?.name ?? d.owner.name, "User", `Approved ${label} with ${v.access} access`, v.device, v.deviceId, clientAddress(req));
@@ -1309,4 +1488,4 @@ export const deviceRoutes: Routes = {
   },
 };
 
-export const memberDevices = new Set(["POST /api/sessions/:id/access", "GET /api/dashboard", "DELETE /api/sessions/:id", "GET /api/devices/:id/allowed"]);
+export const memberDevices = new Set(["POST /api/sessions/:id/access", "POST /api/sessions/:id/viewers", "GET /api/dashboard", "DELETE /api/sessions/:id", "GET /api/devices/:id/allowed"]);

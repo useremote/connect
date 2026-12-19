@@ -1,4 +1,4 @@
-import { deviceById, getState, sessionSettingsFor, setState } from "./store";
+import { deviceById, getState, sessionSettingsFor, setState, toasts } from "./store";
 import type { Access, SessionSettings, StreamPermissions, StreamStats } from "./types";
 import { accessAtMost, isAccess } from "./access";
 import { bindingFor, bindingsOf, comboLines, type Binding } from "./shortcuts";
@@ -50,6 +50,12 @@ export interface ViewerStats extends StreamStats {
   liveTune?: boolean;
   /** The server lowered this stream because the tab has been in the background. */
   throttled?: boolean;
+  /** This browser watches someone else's stream, View only (the server's shared sessions). */
+  shared?: boolean;
+  /** Who is in the session: the person in control and those watching. `you` marks this browser. */
+  participants?: Participant[];
+  /** The person in control keeps more viewers out. */
+  restricted?: boolean;
   /** The stream ended after its retries ran out for a reason that can pass, such as the host going offline. */
   retryable?: boolean;
   adapt?: {
@@ -80,6 +86,13 @@ export function hasPendingStreamSettings(stats: ViewerStats | undefined, setting
   return stats?.phase === "Connected" && (stats.applied !== videoKey(settings) || (!settings.stream_adaptive && !!stats.adapt?.held));
 }
 
+export type Participant = { id: string; name: string; seat: "control" | "view"; you?: boolean };
+function readParticipants(raw: unknown): Participant[] | undefined {
+  if (!Array.isArray(raw) || raw.length > 64) return undefined;
+  const rows = raw.filter((p): p is Participant => !!p && typeof p.id === "string" && typeof p.name === "string" && (p.seat === "control" || p.seat === "view"));
+  return rows.length === raw.length ? rows.map(({ id, name, seat, you }) => ({ id, name, seat, you: you === true || undefined })) : undefined;
+}
+
 function publish(id: string, stats: ViewerStats) {
   setState(s => ({ streamStats: { ...s.streamStats, [id]: stats } }));
 }
@@ -108,14 +121,17 @@ interface Player {
 }
 
 // Server close codes (apps/dashboard/server/devices.ts). Host offline, network drops and a lowered
-// maximum (4005, after which the server picks the mode again) are retried.
-const retryable = (code: number) => code === 4012 || code === 1006 || code === 1001 || code === 4005;
+// maximum (4005, after which the server picks the mode again) are retried, and so is a shared stream that changed
+// hands (4014: its controller left or was taken over), which this browser joins again.
+const retryable = (code: number) => code === 4012 || code === 1006 || code === 1001 || code === 4005 || code === 4014;
 function closeReason(code: number, pending = false, reason = "") {
   switch (code) {
     case 4001: return pending ? "The owner did not answer in time." : "The session ended or access is no longer available.";
     case 4003: return pending ? "The owner declined this session." : "You don't have access to this device.";
     case 4005: return "Your access changed. Reconnecting with what you may use now.";
-    case 4009: return reason === HELD_REASON ? "This device is held for someone who stepped away from it." : "Someone else is streaming this device.";
+    case 4014: return reason ? `${reason}. Reconnecting.` : "The session changed hands. Reconnecting.";
+    case 4009: return reason === HELD_REASON ? "This device is held for someone who stepped away from it."
+      : reason ? reason + "." : "Someone else is streaming this device.";
     case 4013: return "Paused while this tab was in the background.";
     case 4012: return "The device is offline.";
     case 1006: case 1001: return "The connection to the dashboard was lost.";
@@ -444,6 +460,7 @@ async function openStream(id: string, requestedAccess: Access, signal?: AbortSig
     // The server lowers and then pauses a tab that stays away, by the time it was last in front, so it is told when
     // the tab goes and comes back. Only changes are sent: a new stream starts as in front.
     let throttled = false, reportedFront = true;
+    let shared = false, restricted = false, participants: Participant[] | undefined;
     function syncFocus() {
       const front = tabInFront();
       if (front === reportedFront || !codec || closed) return;
@@ -463,7 +480,7 @@ async function openStream(id: string, requestedAccess: Access, signal?: AbortSig
         fps: t?.shownFps, bitrate: t ? (t.receivedKbps / 1000).toFixed(2) + " Mbps" : undefined,
         droppedFrames: t ? String(t.droppedTotal) : undefined, latencyMs: t?.rttMs,
         displayId, sessionId, access: player.access, permissions: player.permissions, audioAvailable: !!audio && player.permissions.audio,
-        telemetry: t, startupMs, hardwareDecode, network: networkHint(), applied: settingsKey, liveTune: player.liveTune, throttled,
+        telemetry: t, startupMs, hardwareDecode, network: networkHint(), applied: settingsKey, liveTune: player.liveTune, throttled, shared, restricted, participants,
         // A report older than a few polls is stale: the overlay closed, the host stopped answering or the display changed.
         engine: engineStats && performance.now() - engineStats.at < 5000 ? engineStats.stats : undefined,
         adapt: adapter && {
@@ -782,6 +799,13 @@ async function openStream(id: string, requestedAccess: Access, signal?: AbortSig
           if ((intro.colorFormat === "sdr" || intro.colorFormat === "hdr" || intro.colorFormat === "444")
               && intro.colorFormat !== colorFormat) configureDecoder(intro.colorFormat);
           if (typeof intro.throttled === "boolean") throttled = intro.throttled;
+          if ("participants" in intro) {
+            participants = readParticipants(intro.participants);
+            restricted = intro.restricted === true;
+            const event = typeof intro.event === "string" ? intro.event.slice(0, 120) : "";
+            // Joins, leaves and hand-overs are said once, as they happen.
+            if (event) toasts.add({ title: event, timeout: 4000 });
+          }
           if ("permissions" in intro) {
             if (isAccess(intro.access)) {
               player.access = intro.access;
@@ -806,6 +830,7 @@ async function openStream(id: string, requestedAccess: Access, signal?: AbortSig
         player.access = intro.access;
         if (typeof intro.sessionId === "string") sessionId = intro.sessionId;
         player.liveTune = intro.liveTune === true;
+        shared = intro.shared === true;
         onGranted?.(intro.access);
         codec = intro.codec;
         setPermissions(permissions);

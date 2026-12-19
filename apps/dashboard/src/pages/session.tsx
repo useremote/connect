@@ -24,6 +24,7 @@ import {
 import type { Access, SessionSettings } from "../lib/types";
 import { defaultConnectAccess } from "../lib/access";
 import { MonitorPicker } from "../components/monitor-picker";
+import { Participants } from "../components/participants";
 import { applyViewerSettings, hasPendingStreamSettings, restartStream, type ViewerPhase, type ViewerStats } from "../lib/stream";
 import { backend } from "../lib/backend";
 import { Redirect, navigate } from "../lib/router";
@@ -374,6 +375,7 @@ export function SessionPage({ id, requestedAccess = defaultConnectAccess }: { id
           <MonitorPicker id={id} selected={selected} offer={virtualDisplay} onAdvanced={() => setSettingsOpen(true)} reason={!connected ? "Connect to change displays." :
             stats.permissions?.displays !== true ? "Display changes are not allowed." : ""} />
           <TransferMenu deviceId={device.id} permissions={stats?.permissions} connected={connected} />
+          <Participants stats={stats} />
           {/* Compact screens group secondary tools in one menu. */}
           <DropdownMenu>
             <DropdownMenu.Trigger render={<Button variant="ghost" shape="square" aria-label="Session tools" icon={<DotsThreeIcon />} className="lg:hidden" />} />

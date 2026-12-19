@@ -26,6 +26,8 @@ pub struct Shown {
     pub running: bool,
     pub streaming: bool,
     pub viewer: Option<String>,
+    /// Who else is watching the session (View only participants).
+    pub watching: Vec<String>,
     /// Who has a terminal open here, if anyone.
     pub terminal: Option<String>,
     /// Asks before each connection (consent.rs).
@@ -45,9 +47,11 @@ impl Shown {
             return format!("{who} has a terminal open here");
         }
         if self.streaming {
-            return match &self.viewer {
-                Some(v) => format!("{v} is viewing this computer"),
-                None => "Someone is viewing this computer".into(),
+            let who = self.viewer.clone().unwrap_or_else(|| "Someone".into());
+            return match self.watching.len() {
+                0 => format!("{who} is viewing this computer"),
+                1 => format!("{who} and 1 other are viewing this computer"),
+                n => format!("{who} and {n} others are viewing this computer"),
             };
         }
         if self.held {
@@ -509,6 +513,10 @@ mod tests {
         s.streaming = true;
         s.viewer = Some("Sam".into());
         assert_eq!(s.line(), "Sam is viewing this computer");
+        s.watching = vec!["Ada".into()];
+        assert_eq!(s.line(), "Sam and 1 other are viewing this computer");
+        s.watching.push("Bo".into());
+        assert_eq!(s.line(), "Sam and 2 others are viewing this computer");
         s.locked = true;
         assert_eq!(s.line(), "Emergency lock is on");
         let held = Shown { held: true, paired: true, ..Default::default() };

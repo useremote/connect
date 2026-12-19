@@ -304,11 +304,17 @@ test("several devices stream at once and input reaches only its own device", { t
   const a = await pair("Desk A"), b = await pair("Desk B");
   const va = await open(a.host, a.id, owner, "full");
   const vb = await open(b.host, b.id, owner, "full");
-  const busy = new WebSocket(ws + "/api/stream/" + a.id, { headers: { origin, cookie: owner } });
-  await once(busy, "open");
-  const busyClosed = once(busy, "close");
-  busy.send("{}");
-  assert.equal((await busyClosed)[0], 4009, "one viewer per device");
+  // A second connection joins the running stream as a viewer (sessions.ts): it gets the shared stream, View only.
+  const joiner = new WebSocket(ws + "/api/stream/" + a.id, { headers: { origin, cookie: owner } });
+  await once(joiner, "open");
+  const joined = receive(joiner);
+  joiner.send(JSON.stringify({ access: "full" }));
+  const intro = await joined;
+  assert.equal(intro.shared, true, "joins, not refused");
+  assert.equal(intro.access, "view", "the control seat is taken");
+  assert.equal(intro.permissions.input, false);
+  // Its input never reaches the host: only the controller's does.
+  joiner.send("move 1 1");
   const toB = receive(b.host);
   vb.send("move 10 20");
   assert.equal((await toB).line, "move 10 20");
@@ -316,9 +322,10 @@ test("several devices stream at once and input reaches only its own device", { t
   va.send("move 30 40");
   assert.equal((await toA).line, "move 30 40");
   // The host dropping ends its viewer with a code the browser reconnects after.
-  const offline = once(va, "close");
+  const offline = once(va, "close"), viewerOffline = once(joiner, "close");
   a.host.terminate();
   assert.equal((await offline)[0], 4012);
+  assert.equal((await viewerOffline)[0], 4012, "the viewer too");
   for (const s of [vb, b.host]) s.terminate();
   for (const id of [a.id, b.id]) await api("/api/devices/" + id, "DELETE");
 });

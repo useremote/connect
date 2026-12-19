@@ -497,13 +497,19 @@ test("a busy-device takeover requires an admin and confirmation of the live sess
   try {
     const prior = await connect(id, member, "user");
     const start = await take("start");
-    assert.equal((await connect(id, member, "view", String(start.id))).code, 4009);
-    assert.equal((await connect(id, admin, "view")).code, 4009);
-    assert.equal((await connect(id, admin, "view", "stale-session-id")).code, 4009);
+    // Without a confirmed takeover by someone who may end the session, a second connection only joins as a viewer.
+    for (const [as, replace] of [[member, String(start.id)], [admin, undefined], [admin, "stale-session-id"]] as const) {
+      const joined = await connect(id, as, "user", replace);
+      assert.equal(joined.code, undefined);
+      assert.equal(joined.first.shared, true);
+      assert.equal(joined.first.access, "view");
+      joined.viewer.terminate();
+    }
     assert.equal(prior.viewer.readyState, WebSocket.OPEN);
     const ended = closeCode(prior.viewer);
     const winner = await connect(id, admin, "view", String(start.id));
-    assert.equal(await ended, 4001);
+    // The previous controller is told to connect again: it comes back as a viewer of the new stream.
+    assert.equal(await ended, 4014);
     assert.equal((await take("stop")).id, start.id);
     assert.equal((await take("start")).access, "view");
     assert.equal(winner.first.access, "view");

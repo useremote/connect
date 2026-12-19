@@ -160,6 +160,8 @@ export interface Session {
   waitingForComputer?: boolean;
   /** The stream ended because the tab stayed away. The device is held for this person until it is released. */
   held?: boolean;
+  /** Whether this participant controls the shared stream or watches it. */
+  seat?: "control" | "view";
 }
 
 export interface Grant {

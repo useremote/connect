@@ -538,6 +538,14 @@ fn set_startup(host: State<Host>, enabled: bool, minimized: Option<bool>) -> Res
     Ok(host.status())
 }
 
+/// Disconnects one person from the session, whatever their role on the dashboard. Their connection, and the consent
+/// it had, end; the others stay.
+#[tauri::command]
+fn end_participant(host: State<Host>, id: String) -> Result<Status, String> {
+    host.current().ok_or("Not connected to the dashboard.")?.end_participant(&id)?;
+    Ok(host.status())
+}
+
 /// Disconnect now: ends any stream and drops the dashboard link until Reconnect.
 #[tauri::command]
 fn disconnect(host: State<Host>) -> Status {
@@ -1505,6 +1513,7 @@ fn watch(app: AppHandle) {
                     running: link.running,
                     streaming: link.streaming,
                     viewer: link.viewer.clone(),
+                    watching: link.participants.iter().filter(|p| p.seat == "view").map(|p| p.name.clone()).collect(),
                     terminal: terminal::active().map(|t| t.owner),
                     ask_first: host.policy().ask_first,
                     asking: consent::consent_status().is_some(),
@@ -1523,6 +1532,14 @@ fn watch(app: AppHandle) {
                         }
                     } else if notify && was && !shown.streaming {
                         tray::notify(&app, "Viewing ended".into(), "No one is viewing this computer now.".into());
+                    }
+                    // Someone joined a running session as a viewer.
+                    if notify && was && shown.streaming {
+                        let before = last.as_ref().map(|l| l.watching.clone()).unwrap_or_default();
+                        let joined: Vec<_> = shown.watching.iter().filter(|n| !before.contains(n)).cloned().collect();
+                        if !joined.is_empty() {
+                            tray::notify(&app, "Someone else is watching".into(), format!("{} joined as a viewer. You can disconnect anyone from Remote Host.", joined.join(", ")));
+                        }
                     }
                     // Always said, whatever the notification setting: a terminal can do anything this Windows user can.
                     let had_terminal = last.as_ref().is_some_and(|l| l.terminal.is_some());
@@ -1670,7 +1687,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![status, start, stop, edit_device, check_pairing_code, pair_with_code,
             take_pair_link, set_level, lock_level, answer_level_offer, dismiss_level_notice, run_checks, apply_fix, consent::consent_status, consent::consent_answer,
             unpair, set_startup, export_diagnostics, check_update, install_update, open_release, finish_setup,
-            disconnect, reconnect, lock, unlock, save_settings, set_power_permission, set_terminal_permission, end_terminal, open_settings, take_settings_request, set_settings_tab_active,
+            disconnect, end_participant, reconnect, lock, unlock, save_settings, set_power_permission, set_terminal_permission, end_terminal, open_settings, take_settings_request, set_settings_tab_active,
             vdd::vdd_status, vdd::vdd_install, vdd::vdd_uninstall, vdd::vdd_restart, virtual_display_status, edit_displays, set_virtual_display, set_virtual_display_dashboard,
             transfer_status, set_transfer_policy, cancel_transfer, send_file])
         .run(context)
