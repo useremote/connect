@@ -12,7 +12,8 @@ use tauri::{
 
 pub struct Tray {
     icon: TrayIcon<Wry>,
-    end_support: MenuItem<Wry>,
+    /// Shows whether this computer asks before each connection. Read only: the setting is in the window.
+    ask_first: MenuItem<Wry>,
 }
 
 /// The facts the icon shows. Compared each second; the icon changes only when they do.
@@ -27,8 +28,10 @@ pub struct Shown {
     pub viewer: Option<String>,
     /// Who has a terminal open here, if anyone.
     pub terminal: Option<String>,
-    pub support: bool,
-    pub support_active: bool,
+    /// Asks before each connection (consent.rs).
+    pub ask_first: bool,
+    /// Someone waits for an answer to connect.
+    pub asking: bool,
 }
 
 impl Shown {
@@ -37,8 +40,7 @@ impl Shown {
         if self.locked {
             return "Emergency lock is on".into();
         }
-        if self.support_active { return "Support session active".into(); }
-        if self.support { return "Waiting for support".into(); }
+        if self.asking { return "Someone is asking to connect".into(); }
         if let Some(who) = &self.terminal {
             return format!("{who} has a terminal open here");
         }
@@ -57,7 +59,11 @@ impl Shown {
         if !self.connected {
             return "Reconnecting to the dashboard".into();
         }
-        if self.running { "Ready for viewers".into() } else { "Connected, not accepting viewers".into() }
+        match (self.running, self.ask_first) {
+            (true, true) => "Ready, asks before each connection".into(),
+            (true, false) => "Ready for viewers".into(),
+            (false, _) => "Connected, not accepting viewers".into(),
+        }
     }
 
     /// Windows cuts tooltips at 127 characters.
@@ -67,13 +73,16 @@ impl Shown {
     }
 }
 
+const ASK_ON: &str = "Asks before each connection";
+const ASK_OFF: &str = "Connects without asking";
+
 pub fn build(app: &AppHandle) -> tauri::Result<Tray> {
     let open = MenuItem::with_id(app, "open", "Open", true, None::<&str>)?;
     let settings = MenuItem::with_id(app, "settings", "Settings", true, None::<&str>)?;
     let lock = MenuItem::with_id(app, "lock", "Emergency lock", true, None::<&str>)?;
     let force_quit = MenuItem::with_id(app, "force-quit", format!("Force quit {}", crate::channel::display_name()), true, None::<&str>)?;
-    let end_support = MenuItem::with_id(app, "support-end", "End support session", false, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&open, &settings, &end_support, &lock, &force_quit])?;
+    let ask_first = MenuItem::with_id(app, "ask-first", ASK_OFF, false, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&open, &settings, &ask_first, &lock, &force_quit])?;
     let mut builder = TrayIconBuilder::with_id("main")
         .tooltip(crate::channel::display_name())
         .menu(&menu)
@@ -82,7 +91,6 @@ pub fn build(app: &AppHandle) -> tauri::Result<Tray> {
             // Force quit is never gated: a stream with limited access hides and protects the window, and that is
             // exactly when the person at this computer most needs a way out.
             "force-quit" => force_quit_now(),
-            "support-end" => crate::support::support_end(),
             _ if restricted() => {}
             "open" => show_main(app),
             "settings" => { let _ = show_settings(app); }
@@ -98,12 +106,12 @@ pub fn build(app: &AppHandle) -> tauri::Result<Tray> {
         builder = builder.icon(icon.clone());
     }
     let icon = builder.build(app)?;
-    Ok(Tray { icon, end_support })
+    Ok(Tray { icon, ask_first })
 }
 
 impl Tray {
     pub fn show(&self, shown: &Shown) {
-        let _ = self.end_support.set_enabled(shown.support);
+        let _ = self.ask_first.set_text(if shown.ask_first { ASK_ON } else { ASK_OFF });
         let _ = self.icon.set_tooltip(Some(shown.tooltip()));
     }
 }

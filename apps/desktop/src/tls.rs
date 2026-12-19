@@ -4,7 +4,7 @@
 //! server or proxy doesn't support it. Certificates are checked by Windows' own verifier, so enterprise
 //! roots and revocation work as they did with Windows' TLS. See docs/post-quantum.md.
 //!
-//! Pinned dashboards (docs/security.md#pinned-pairing): a dashboard on this network may present its own self-signed
+//! Pinned dashboards (docs/security.md#pairing-and-device-credentials): a dashboard on this network may present its own self-signed
 //! certificate, such as Remote Server in its home network mode. Such an origin is paired with a pin, the unpadded
 //! base64url SHA-256 of its certificate's SubjectPublicKeyInfo, and from then on its connections accept only a leaf
 //! certificate with exactly that public key ([`PinnedVerifier`]): the chain, names and dates are not checked, but the
@@ -85,19 +85,6 @@ pub fn valid_pin(pin: &str) -> bool {
 pub fn pin_of(certificate: &CertificateDer<'_>) -> Option<String> {
     let parsed = webpki::EndEntityCert::try_from(certificate).ok()?;
     Some(URL_SAFE_NO_PAD.encode(Sha256::digest(parsed.subject_public_key_info().as_ref())))
-}
-
-/// A short form of a pin for people to compare: the first 80 bits of its hash in Crockford base32, `XXXX-XXXX-XXXX-XXXX`.
-/// Add device shows the dashboard's (apps/dashboard/server/pairing-pin.ts); the host shows the one it saw or was given.
-pub fn fingerprint(pin: &str) -> Option<String> {
-    const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
-    if !valid_pin(pin) {
-        return None;
-    }
-    let hash = URL_SAFE_NO_PAD.decode(pin).ok()?;
-    let bits = hash[..10].iter().fold(0u128, |acc, b| acc << 8 | u128::from(*b));
-    let chars: Vec<char> = (0..16).map(|i| ALPHABET[(bits >> (75 - 5 * i) & 31) as usize] as char).collect();
-    Some(chars.chunks(4).map(|c| c.iter().collect::<String>()).collect::<Vec<_>>().join("-"))
 }
 
 /// Whether two pins (or MACs) are equal, in constant time.
@@ -250,29 +237,29 @@ impl ServerCertVerifier for CapturingVerifier {
     }
 }
 
-// ---------- the pinned enroll's MACs (apps/dashboard/server/pairing-pin.ts) ----------
+// ---------- the enrollment's MACs (apps/dashboard/server/pairing-code.ts) ----------
 
-fn mac(code: &str, label: &str, nonce: &str, pin: &str) -> String {
+fn mac(secret: &[u8], label: &str, nonce: &str, origin: &str, pin: Option<&str>) -> String {
     use aws_lc_rs::hmac;
-    let key = hmac::Key::new(hmac::HMAC_SHA256, code.as_bytes());
-    URL_SAFE_NO_PAD.encode(hmac::sign(&key, format!("{label}|{nonce}|{pin}").as_bytes()).as_ref())
+    let key = hmac::Key::new(hmac::HMAC_SHA256, secret);
+    URL_SAFE_NO_PAD.encode(hmac::sign(&key, format!("{label}|{nonce}|{origin}|{}", pin.unwrap_or_default()).as_bytes()).as_ref())
 }
 
-/// What the host sends instead of the code: proves it knows the code, bound to this nonce and the key it saw.
-/// `code` is the normalized code (10 characters, no dash).
-pub fn enroll_id(code: &str, nonce: &str, pin_seen: &str) -> String {
-    mac(code, "remote-enroll-id-v1", nonce, pin_seen)
+/// What the host sends instead of the code's secret: proves it holds it, bound to this nonce, the origin the code names
+/// and the pin it connected with (none for a certificate Windows trusts).
+pub fn enroll_id(secret: &[u8], nonce: &str, origin: &str, pin: Option<&str>) -> String {
+    mac(secret, "remote-enroll-id-v2", nonce, origin, pin)
 }
 
 /// The dashboard's proof, for tests that play the dashboard.
 #[cfg(test)]
-pub fn enroll_proof(code: &str, nonce: &str, pin: &str) -> String {
-    mac(code, "remote-enroll-proof-v1", nonce, pin)
+pub fn enroll_proof(secret: &[u8], nonce: &str, origin: &str, pin: Option<&str>) -> String {
+    mac(secret, "remote-enroll-proof-v2", nonce, origin, pin)
 }
 
-/// Whether the dashboard's proof shows it knows the code and holds the key this host saw.
-pub fn proof_matches(code: &str, nonce: &str, pin_seen: &str, proof: &str) -> bool {
-    same(&mac(code, "remote-enroll-proof-v1", nonce, pin_seen), proof)
+/// Whether the dashboard's proof shows it holds the secret too, for this nonce, origin and pin.
+pub fn proof_matches(secret: &[u8], nonce: &str, origin: &str, pin: Option<&str>, proof: &str) -> bool {
+    same(&mac(secret, "remote-enroll-proof-v2", nonce, origin, pin), proof)
 }
 
 #[cfg(test)]
@@ -341,14 +328,6 @@ mod tests {
     }
 
     #[test]
-    fn fingerprints_are_short_and_match_the_dashboard() {
-        // pairing-pin.test.ts checks the same value.
-        assert_eq!(fingerprint(EC_PIN).as_deref(), Some("CY2M-85AD-4T0M-78Q9"));
-        assert_ne!(fingerprint(EC_PIN), fingerprint(RSA_PIN));
-        assert_eq!(fingerprint("short"), None);
-    }
-
-    #[test]
     fn only_origins_on_this_network_take_a_pin() {
         for ok in ["https://192.168.1.20:8443", "https://10.0.0.2", "https://172.16.5.1:1", "https://172.31.255.255", "https://169.254.1.1",
             "https://100.100.1.2:8443", "https://127.0.0.1:8443", "https://desktop-7q2:8443", "https://nas.local", "https://box.home.arpa",
@@ -370,14 +349,19 @@ mod tests {
 
     #[test]
     fn enroll_macs_match_the_dashboard() {
-        // The same values as apps/dashboard/server/pairing-pin.ts gives:
-        // enrollId("K7QM2XPA4R", "bm9uY2U", "Z4VE...") and enrollProof(...).
-        let id = enroll_id("K7QM2XPA4R", "bm9uY2U", EC_PIN);
-        assert_eq!(id, "hET6fqYOVzpkIUL0fQvavQCoYy63JpJyb4nVewJStNw");
-        assert!(proof_matches("K7QM2XPA4R", "bm9uY2U", EC_PIN, "_dpn6IuXm053sFBTzb0PBtP9U9F0T9k6-gtvtcKdwJ8"));
-        assert!(!proof_matches("K7QM2XPA4R", "bm9uY2U", RSA_PIN, "_dpn6IuXm053sFBTzb0PBtP9U9F0T9k6-gtvtcKdwJ8"), "another key");
-        assert!(!proof_matches("K7QM2XPA4S", "bm9uY2U", EC_PIN, "_dpn6IuXm053sFBTzb0PBtP9U9F0T9k6-gtvtcKdwJ8"), "another code");
-        assert!(!proof_matches("K7QM2XPA4R", "bm9uY2U", EC_PIN, &id), "the id isn't the proof");
+        // The same values as apps/dashboard/server/pairing-code.ts gives for the secret 0..15 and the nonce "bm9uY2U".
+        let secret: [u8; 16] = core::array::from_fn(|i| i as u8);
+        let origin = "https://192.168.1.20:8443";
+        let id = enroll_id(&secret, "bm9uY2U", origin, Some(EC_PIN));
+        assert_eq!(id, "Fb_PSvm24Rvwa2zsLKZOWxPXqnRmV7J1W3VC2C1_QSo");
+        assert_eq!(enroll_id(&secret, "bm9uY2U", "http://localhost:5173", None), "DqVpxXfRIF6AJaxEANkTSe75EXa_YZmQWNpLdcCCXQw");
+        let proof = "PHBf6uv2NWghdHWokt_nwtGMZMG-Njpl3a5fyXNMLpc";
+        assert!(proof_matches(&secret, "bm9uY2U", origin, Some(EC_PIN), proof));
+        assert!(!proof_matches(&secret, "bm9uY2U", origin, Some(RSA_PIN), proof), "another key");
+        assert!(!proof_matches(&secret, "bm9uY2U", origin, None, proof), "no key");
+        assert!(!proof_matches(&secret, "bm9uY2U", "https://192.168.1.21:8443", Some(EC_PIN), proof), "another origin");
+        assert!(!proof_matches(&[0u8; 16], "bm9uY2U", origin, Some(EC_PIN), proof), "another secret");
+        assert!(!proof_matches(&secret, "bm9uY2U", origin, Some(EC_PIN), &id), "the id isn't the proof");
     }
 
     /// Needs the network: `cargo test -- --ignored negotiates_hybrid`.

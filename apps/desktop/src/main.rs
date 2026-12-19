@@ -16,7 +16,8 @@ mod policy;
 mod power;
 mod revocations;
 mod settings;
-mod support;
+mod consent;
+mod pairing_code;
 mod terminal;
 mod files;
 mod tls;
@@ -119,6 +120,10 @@ struct Connection {
     origin: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pin: Option<String>,
+    /// Paired from a code with "Remove automatically after": every connection asks first (consent.rs) until this
+    /// computer is paired again, whatever the dashboard later changes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    temporary: bool,
 }
 
 /// A pairing link that arrived (at launch or from a second launch, tray.rs) and waits for the window to show it.
@@ -187,8 +192,10 @@ struct Status {
     level_saved: level::Level,
     /// A pairing link waits for take_pair_link.
     pending_link: bool,
-    /// A short form of the dashboard's certificate pin, to compare with Add device's (tls.rs).
-    dashboard_fingerprint: Option<String>,
+    /// This computer asks before each connection: the setting, or always for a temporary pairing (consent.rs).
+    ask_first: bool,
+    /// Paired with "Remove automatically after", so asking first can't be turned off until paired again.
+    temporary: bool,
     /// What the level turned off that this user had on, until they dismiss it (level.rs). Empty otherwise.
     level_notice: Vec<&'static str>,
 }
@@ -232,7 +239,7 @@ impl Host {
         if let Some(dir) = file.as_ref().and_then(|f| f.parent()) {
             let _ = fs::remove_file(dir.join("host.key"));
         }
-        let connection = fixed_origin().map(|origin| Connection { origin, pin: None }).or_else(|| {
+        let connection = fixed_origin().map(|origin| Connection { origin, pin: None, temporary: false }).or_else(|| {
             let path = file.as_ref()?.with_file_name("connection.json");
             let raw = fs::read_to_string(&path).ok()?;
             let mut saved = serde_json::from_str::<Connection>(&raw).ok()?;
@@ -247,7 +254,7 @@ impl Host {
         // needs a certificate Windows trusts, and fails closed until paired again.
         // The pin goes with the pairing: without a credential (removed in the dashboard, or unpaired) it is ignored, so
         // a reinstalled dashboard can be paired again with a typed code.
-        if let Some(Connection { origin, pin: Some(pin) }) = &connection {
+        if let Some(Connection { origin, pin: Some(pin), .. }) = &connection {
             if credstore::load(origin).is_some() {
                 let _ = tls::set_pin(origin, Some(pin));
             }
@@ -290,15 +297,21 @@ impl Host {
         check_local_edit(self.current().map(|bridge| bridge.state()))
     }
 
-    /// This computer's allow list, narrowed to the machine-wide level (level.rs).
+    /// This computer's allow list, narrowed to the machine-wide level (level.rs), and whether it asks first.
     fn policy(&self) -> Policy {
+        let temporary = self.temporary();
         let s = self.settings.lock().unwrap();
-        Policy { allow: level::current().clamp(s.allow), share_health: s.share_health }
+        Policy { allow: level::current().clamp(s.allow), share_health: s.share_health, ask_first: s.ask_before_connect || temporary }
+    }
+
+    /// A temporary pairing (Connection::temporary), which always asks before each connection.
+    fn temporary(&self) -> bool {
+        self.connection.lock().unwrap().as_ref().is_some_and(|c| c.temporary)
     }
 
     /// A bridge that keeps this computer's lock, disconnect and settings. Start automatically applies to it.
     fn new_bridge(&self, origin: &str) -> Result<Bridge, String> {
-        let held = settings::locked() || self.paused.load(Ordering::SeqCst) || support::busy();
+        let held = settings::locked() || self.paused.load(Ordering::SeqCst);
         Bridge::start(origin, self.policy(), held, self.settings.lock().unwrap().auto_engine, self.revocations.clone())
     }
 
@@ -312,7 +325,6 @@ impl Host {
 
     /// Ends any stream and drops the dashboard link now. It stays down until Reconnect.
     fn disconnect(&self) {
-        support::support_end();
         self.paused.store(true, Ordering::SeqCst);
         if let Some(b) = self.current() {
             let _ = b.enable(false);
@@ -321,7 +333,6 @@ impl Host {
     }
 
     fn reconnect(&self) -> Result<(), String> {
-        if support::busy() { return Err("End the support session before reconnecting.".into()); }
         if settings::locked() {
             return Err("The emergency lock is on. Unlock it first.".into());
         }
@@ -337,7 +348,6 @@ impl Host {
         let _transition = self.lock_transition.lock().unwrap();
         let changed = !settings::locked();
         let saved = settings::engage(settings::lock_path(self.dir()).as_deref());
-        support::support_end();
         if let Some(b) = self.current() {
             let _ = b.enable(false);
             b.hold(true);
@@ -353,7 +363,7 @@ impl Host {
         settings::release(settings::lock_path(self.dir()).as_deref())?;
         let reported = if changed { self.report_lock(false) } else { Ok(()) };
         self.revocations.resume();
-        if !self.paused.load(Ordering::SeqCst) && !support::busy() {
+        if !self.paused.load(Ordering::SeqCst) {
             if let Some(b) = self.current() {
                 b.hold(false);
             }
@@ -371,6 +381,7 @@ impl Host {
     fn status(&self) -> Status {
         let host = self.bridge.lock().unwrap();
         let dashboard = self.connection.lock().unwrap().as_ref().map(|c| c.origin.clone());
+        let ask_first = self.policy().ask_first;
         let link = host.as_ref().map(|b| b.state()).unwrap_or_default();
         let held = host.as_ref().is_some_and(|b| b.held()) || self.paused.load(Ordering::SeqCst) || settings::locked();
         drop(host);
@@ -383,7 +394,8 @@ impl Host {
             startup: startup.is_some(),
             engine_version: engine_version(),
             link,
-            dashboard_fingerprint: dashboard.as_deref().and_then(tls::pin_for).as_deref().and_then(tls::fingerprint),
+            ask_first,
+            temporary: self.temporary(),
             dashboard,
             dashboard_fixed: fixed_origin().is_some(),
             locked: settings::locked(),
@@ -483,7 +495,6 @@ async fn start(host: State<'_, Host>) -> Result<Status, String> {
 
 #[tauri::command]
 fn stop(host: State<Host>) -> Result<Status, String> {
-    support::stop_hosting();
     if let Some(bridge) = host.bridge.lock().unwrap().as_ref() {
         bridge.enable(false)?;
     }
@@ -502,7 +513,7 @@ fn unpair(host: State<Host>) -> Result<Status, String> {
         *slot = Some(Arc::new(host.new_bridge(&origin)?));
         origin
     };
-    host.save_connection(Connection { origin, pin: None })?;
+    host.save_connection(Connection { origin, pin: None, temporary: false })?;
     Ok(host.status())
 }
 
@@ -545,7 +556,6 @@ fn unlock(host: State<Host>) -> Result<Status, String> {
 /// Saves all of this computer's choices at once. New limits apply to the next stream and health report.
 #[tauri::command]
 fn save_settings(app: AppHandle, host: State<Host>, settings: Settings) -> Result<Status, String> {
-    support::stop_hosting();
     host.require_stopped()?;
     let old = shortcut(host.settings.lock().unwrap().lock_shortcut.as_deref()).unwrap_or(None);
     let next = shortcut(settings.lock_shortcut.as_deref())?;
@@ -722,18 +732,6 @@ fn export_diagnostics(host: State<Host>) -> Result<String, String> {
     Ok(path.display().to_string())
 }
 
-/// Shows a new one-time code. Entering it in the dashboard's Add device pairs this computer.
-#[tauri::command]
-async fn pair(host: State<'_, Host>) -> Result<Status, String> {
-    if settings::locked() {
-        return Err("The emergency lock is on. Unlock it before pairing.".into());
-    }
-    let bridge = host.bridge.lock().unwrap().clone().ok_or("Choose a dashboard first.")?;
-    let device = host.device.lock().unwrap().clone();
-    bridge.pair(&device.name, &device.kind).await?;
-    Ok(host.status())
-}
-
 #[tauri::command]
 fn edit_device(host: State<Host>, name: String, kind: String) -> Result<Status, String> {
     host.require_stopped()?;
@@ -784,28 +782,6 @@ fn sync_identity(data: &serde_json::Value) {
     }
 }
 
-/// Dashboards on the local network that answer discovery (dashboard.rs). The window lists them to pick from.
-#[tauri::command]
-async fn discover_dashboards(host: State<'_, Host>) -> Result<Vec<String>, String> {
-    if fixed_origin().is_some() {
-        return Ok(vec![]);
-    }
-    let dashboards = tauri::async_runtime::spawn_blocking(dashboard::discover).await.map_err(|e| e.to_string())?;
-    for origin in &dashboards {
-        host.revocations.dashboard_contact(origin);
-    }
-    Ok(dashboards)
-}
-
-/// Checks a pairing code from Add device and holds it for confirmation. Returns the dashboard it points at (None for a
-/// bare code, which goes to the dashboard already chosen) and the id pair_with_code needs.
-#[tauri::command]
-fn check_pairing_code(code: String) -> Result<serde_json::Value, String> {
-    let parsed = dashboard::parse_code(&code)?;
-    let origin = parsed.origin.clone();
-    Ok(serde_json::json!({ "origin": origin, "confirmation": dashboard::hold_for_confirmation(parsed)? }))
-}
-
 /// Whether this unpaired computer may move to `origin`: false when it is already there.
 fn may_switch(host: &Host, origin: &str) -> Result<bool, String> {
     if fixed_origin().is_some_and(|fixed| fixed != origin) {
@@ -822,72 +798,65 @@ fn may_switch(host: &Host, origin: &str) -> Result<bool, String> {
 }
 
 /// Makes `next` the dashboard link and saves its address, with its certificate pin if it has one.
-fn switch_to(host: &Host, next: Arc<Bridge>, pin: Option<String>) -> Result<(), String> {
-    if support::busy() { return Err("End the support session before changing dashboards.".into()); }
+fn switch_to(host: &Host, next: Arc<Bridge>, pin: Option<String>, temporary: bool) -> Result<(), String> {
     let origin = next.origin().to_owned();
-    *host.bridge.lock().unwrap() = Some(next);
-    host.save_connection(Connection { origin, pin })
+    *host.bridge.lock().unwrap() = Some(next.clone());
+    host.save_connection(Connection { origin, pin, temporary })?;
+    // A temporary pairing asks first from its very first connection.
+    next.set_policy(host.policy());
+    Ok(())
 }
 
-/// The dashboard to pair with, once the owner has picked one found on the local network and confirmed its address.
+/// What the window shows to confirm a code ("Pair with <host>?"), with the one-use id pair_with_code needs.
+fn confirmation(code: pairing_code::PairingCode) -> Result<serde_json::Value, String> {
+    let (origin, host, pinned) = (code.origin.clone(), code.host(), code.pin.is_some());
+    Ok(serde_json::json!({ "origin": origin, "host": host, "pinned": pinned, "confirmation": dashboard::hold_for_confirmation(code)? }))
+}
+
+/// Checks a pairing code pasted from Add device and holds it for confirmation. Nothing is sent before the person
+/// confirms the dashboard it names.
 #[tauri::command]
-fn set_dashboard(host: State<Host>, address: String) -> Result<Status, String> {
-    let origin = dashboard::normalize(&address)?;
-    if may_switch(&host, &origin)? {
-        switch_to(&host, Arc::new(host.new_bridge(&origin)?), None)?;
-    }
-    Ok(host.status())
+fn check_pairing_code(code: String) -> Result<serde_json::Value, String> {
+    confirmation(pairing_code::parse(&code)?)
 }
 
-/// Pairs with the code the owner confirmed ("Pair with <host>?"), by the id check_pairing_code gave. A code naming
-/// another dashboard pairs on a new link first: the app moves to it and saves it only once pairing succeeded, so a
-/// wrong code leaves the previous dashboard as it was.
+/// Pairs with the code the person confirmed, by the id check_pairing_code or take_pair_link gave: an unconfirmed code
+/// can't pair, whatever the window sends. A code naming another dashboard pairs on a new link first: the app moves to
+/// it and saves it only once pairing succeeded, so a wrong code leaves the previous dashboard as it was.
 #[tauri::command]
 async fn pair_with_code(host: State<'_, Host>, confirmation: String) -> Result<Status, String> {
-    if support::busy() { return Err("End the support session before pairing.".into()); }
     if settings::locked() {
         return Err("The emergency lock is on. Unlock it before pairing.".into());
     }
-    let code = dashboard::confirmed(&confirmation).ok_or("This confirmation has expired. Enter the code again.")?;
+    let code = dashboard::confirmed(&confirmation).ok_or("This confirmation has expired. Paste the code again.")?;
     let device = host.device.lock().unwrap().clone();
-    match code.origin {
-        Some(origin) if may_switch(&host, &origin)? => {
-            let next = Arc::new(host.new_bridge(&origin)?);
-            let pin = next.pair_with_code(&device.name, &device.kind, &code.code, code.pin.as_deref()).await?;
-            switch_to(&host, next, pin)?;
-        }
-        _ => {
-            let bridge = host.current().ok_or("This code has no dashboard address. Copy the whole code from Add device.")?;
-            let pin = bridge.pair_with_code(&device.name, &device.kind, &code.code, code.pin.as_deref()).await?;
-            // The same dashboard: keep its address, and its pin when pairing set or changed one.
-            if pin.is_some() {
-                host.save_connection(Connection { origin: bridge.origin().to_owned(), pin })?;
-            }
-        }
+    if may_switch(&host, &code.origin)? {
+        let next = Arc::new(host.new_bridge(&code.origin)?);
+        let enrolled = next.pair_with_code(&device.name, &device.kind, &code).await?;
+        switch_to(&host, next, code.pin.clone(), enrolled.temporary)?;
+    } else {
+        let bridge = host.current().ok_or("Choose a dashboard first.")?;
+        let enrolled = bridge.pair_with_code(&device.name, &device.kind, &code).await?;
+        host.save_connection(Connection { origin: bridge.origin().to_owned(), pin: code.pin.clone(), temporary: enrolled.temporary })?;
+        bridge.set_policy(host.policy());
     }
     Ok(host.status())
 }
 
-/// The pairing link waiting for the window, checked and held for confirmation like a typed code: its dashboard and the
-/// one-use id pair_with_code needs. None when no link waits. A link is used up whether or not it was valid.
+/// The pairing link waiting for the window, checked and held for confirmation like a pasted code. None when no link
+/// waits. A link is used up whether or not it was valid.
 #[tauri::command]
 fn take_pair_link() -> Result<Option<serde_json::Value>, String> {
     let Some(raw) = PENDING_LINK.lock().unwrap_or_else(|e| e.into_inner()).take() else { return Ok(None) };
-    let link = deeplink::parse(&raw)?;
-    if link.action == deeplink::Action::Help {
-        return support::confirmation(dashboard::PairingCode::from_link(link)).map(Some);
-    }
-    let origin = link.origin.clone();
+    let code = deeplink::parse(&raw)?;
     // Any web page can open a link naming any key. Once this computer has pinned a dashboard's key, a link naming
     // another key for that address could only come from someone else.
-    if let (Some(saved), Some(given)) = (tls::pin_for(&origin), link.pin.as_deref()) {
+    if let (Some(saved), Some(given)) = (tls::pin_for(&code.origin), code.pin.as_deref()) {
         if !tls::same(&saved, given) {
             return Err("This link names a different certificate than the dashboard this computer is paired with, so it was refused. Only use links from Add device in your own dashboard.".into());
         }
     }
-    let fingerprint = link.pin.as_deref().and_then(tls::fingerprint);
-    let confirmation = dashboard::hold_for_confirmation(dashboard::PairingCode::from_link(link))?;
-    Ok(Some(serde_json::json!({ "origin": origin, "confirmation": confirmation, "pinned": fingerprint.is_some(), "fingerprint": fingerprint })))
+    confirmation(code).map(Some)
 }
 
 /// Hides the notice about what the level turned off (level.rs).
@@ -922,7 +891,6 @@ async fn set_level(host: State<'_, Host>, level: String) -> Result<Status, Strin
         }
     }
     level::refresh();
-    support::support_end();
     if let Some(bridge) = host.current() {
         bridge.set_policy(host.policy());
         bridge.refresh();
@@ -979,39 +947,12 @@ async fn apply_fix(host: State<'_, Host>, id: String) -> Result<Status, String> 
             tls::set_pin(&origin, None)?;
             *slot = Some(Arc::new(host.new_bridge(&origin)?));
             drop(slot);
-            host.save_connection(Connection { origin, pin: None })?;
+            host.save_connection(Connection { origin, pin: None, temporary: false })?;
         }
         "unlock" => host.unlock()?,
         _ => return Err("Unknown repair.".into()),
     }
     Ok(host.status())
-}
-
-/// Pair on device: opens the dashboard's confirmation page for the code shown, in the default browser. A dashboard
-/// tab that is already open may be reused. The request id never reaches the window.
-#[tauri::command]
-fn open_pair_page(host: State<Host>) -> Result<(), String> {
-    let url = host.current().ok_or("Choose a dashboard first.")?.pair_page()?;
-    if !matches!(url.scheme(), "http" | "https") {
-        return Err("Use an HTTP or HTTPS dashboard address.".into());
-    }
-    #[cfg(windows)]
-    {
-        use std::ptr::null;
-        use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
-        let wide: Vec<u16> = url.as_str().encode_utf16().chain(std::iter::once(0)).collect();
-        // The shell's open verb uses the registered HTTP(S) handler. The UTF-16 URL lives through the call.
-        let result = unsafe {
-            ShellExecuteW(std::ptr::null_mut(), windows_sys::w!("open"), wide.as_ptr(), null(), null(), SW_SHOWNORMAL)
-        };
-        if result as isize <= 32 {
-            return Err(format!("Couldn't open the browser (Windows error {}).", result as isize));
-        }
-    }
-    #[cfg(not(windows))]
-    std::process::Command::new(if cfg!(target_os = "macos") { "open" } else { "xdg-open" })
-        .arg(url.as_str()).spawn().map_err(|e| format!("Couldn't open the browser: {e}"))?;
-    Ok(())
 }
 
 // ---------- updates ----------
@@ -1495,8 +1436,8 @@ fn watch(app: AppHandle) {
                     streaming: link.streaming,
                     viewer: link.viewer.clone(),
                     terminal: terminal::active().map(|t| t.owner),
-                    support: support::busy(),
-                    support_active: support::active(),
+                    ask_first: host.policy().ask_first,
+                    asking: consent::consent_status().is_some(),
                 };
                 if last.as_ref() != Some(&shown) {
                     if let Some(tray) = app.try_state::<tray::Tray>() {
@@ -1651,9 +1592,8 @@ fn main() {
                 }
             }
         })
-        .invoke_handler(tauri::generate_handler![status, start, stop, pair, edit_device, set_dashboard, check_pairing_code, pair_with_code, discover_dashboards, open_pair_page,
-            take_pair_link, set_level, dismiss_level_notice, run_checks, apply_fix, support::support_status, support::support_code, support::support_begin,
-            support::support_answer, support::support_end,
+        .invoke_handler(tauri::generate_handler![status, start, stop, edit_device, check_pairing_code, pair_with_code,
+            take_pair_link, set_level, dismiss_level_notice, run_checks, apply_fix, consent::consent_status, consent::consent_answer,
             unpair, set_startup, export_diagnostics, check_update, install_update, open_release, finish_setup,
             disconnect, reconnect, lock, unlock, save_settings, set_power_permission, set_terminal_permission, end_terminal, open_settings, take_settings_request, set_settings_tab_active,
             vdd::vdd_status, vdd::vdd_install, vdd::vdd_uninstall, vdd::vdd_restart, virtual_display_status, edit_displays, set_virtual_display, set_virtual_display_dashboard,
@@ -1698,7 +1638,6 @@ mod tests {
     #[test]
     fn diagnostics_exclude_private_fields() {
         let mut link = bridge::LinkState::default();
-        link.code = Some("private-code".into());
         link.viewer = Some("private-viewer".into());
         link.problem = Some("private-problem".into());
         let status = Status {
@@ -1713,7 +1652,7 @@ mod tests {
             wake: wake::local_status(),
             build_channel: "development",
             level: level::Level::Control, level_saved: level::Level::Administrative, pending_link: false,
-            dashboard_fingerprint: None, level_notice: vec![],
+            ask_first: false, temporary: false, level_notice: vec![],
         };
         let report = diagnostics(&status);
         assert!(!report.to_string().contains("private"));

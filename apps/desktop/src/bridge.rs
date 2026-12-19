@@ -1,13 +1,14 @@
 //! The host's link to its dashboard.
 //!
-//! Pair opens /api/enroll and shows the one-time code the dashboard issues. When the owner enters
-//! it, or this computer enters the code from the dashboard's Add device, the dashboard sends this computer its own credential over that same connection, and
-//! Windows Credential Manager keeps it (see credstore.rs). The host then connects to /api/host
+//! Pairing takes the code from the dashboard's Add device (pairing_code.rs): this app opens /api/enroll at the
+//! code's origin, proves it holds the code's secret without sending it, checks the dashboard's proof, and receives its
+//! own credential over that same connection. Windows Credential Manager keeps it (see credstore.rs). The host then connects to /api/host
 //! with it and reconnects by itself after any drop. Removing the device in the dashboard revokes
 //! the credential, and the host forgets it. No shared key exists, and nothing secret reaches the
 //! webview.
 use crate::{credstore::DeviceCredential, revocations::Queue};
 use crate::policy::Permissions;
+use crate::pairing_code::PairingCode;
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -59,21 +60,21 @@ fn certificate_refused(error: &tungstenite::Error) -> bool {
     matches!(io.get_ref().and_then(|e| e.downcast_ref::<rustls::Error>()), Some(rustls::Error::InvalidCertificate(_)))
 }
 
-const UNTRUSTED: &str = "Windows doesn't trust this dashboard's certificate. If it runs on this network with its own certificate, enter the code from its Add device instead.";
+const UNTRUSTED: &str = "Windows doesn't trust this dashboard's certificate. Get a new pairing code from its Add device, which names the certificate.";
 const WRONG_KEY: &str = "This dashboard's certificate isn't the one this computer paired with. If the dashboard was reinstalled, open Settings, choose Run tests, then Forget this pairing, and pair again with a new code from Add device.";
-const LINK_KEY: &str = "This dashboard's certificate doesn't match the link, so nothing was sent. Get a new link from Add device, or enter its code instead.";
+const LINK_KEY: &str = "This dashboard's certificate doesn't match the pairing code, so nothing was sent. Someone may be in the way, or the dashboard has a new certificate: get a new code from Add device.";
 const BAD_CERTIFICATE: &str = "The dashboard's certificate couldn't be read. Check that the address is the dashboard's.";
 const UNTRUSTED_PUBLIC: &str = "Windows doesn't trust this dashboard's certificate. Give the dashboard a certificate Windows trusts, or pair using its address on this network, such as 192.168.1.20:8443.";
 
 /// What to tell someone about a refused certificate: a key other than the pinned one, one that couldn't be read, or
-/// one Windows doesn't trust (tls.rs). `from_link`: the pin came from a pairing link, not from pairing earlier.
-fn certificate_message(error: &tungstenite::Error, origin: &str, from_link: bool) -> String {
+/// one Windows doesn't trust (tls.rs). `from_code`: the pin came from a pairing code, not from pairing earlier.
+fn certificate_message(error: &tungstenite::Error, origin: &str, from_code: bool) -> String {
     let why = match error {
         tungstenite::Error::Io(io) => io.get_ref().and_then(|e| e.downcast_ref::<rustls::Error>()),
         _ => None,
     };
     match why {
-        Some(rustls::Error::InvalidCertificate(why)) if crate::tls::pin_mismatch(why) => if from_link { LINK_KEY } else { WRONG_KEY },
+        Some(rustls::Error::InvalidCertificate(why)) if crate::tls::pin_mismatch(why) => if from_code { LINK_KEY } else { WRONG_KEY },
         Some(rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding)) => BAD_CERTIFICATE,
         _ if crate::tls::pinnable(origin) => UNTRUSTED,
         _ => UNTRUSTED_PUBLIC,
@@ -84,10 +85,10 @@ fn certificate_message(error: &tungstenite::Error, origin: &str, from_link: bool
 // Close codes from apps/dashboard/server/devices.ts.
 const REPLACED: u16 = 4000;
 const REMOVED: u16 = 4401;
-const CODE_EXPIRED: u16 = 4408;
-const PAIRING_DENIED: u16 = 4403;
-/// Close.denied: the dashboard refused an Add device code.
+/// EnrollClose.refused: a wrong, used, expired or withdrawn code (apps/dashboard/server/pairing.ts).
 const CODE_REFUSED: u16 = 4003;
+/// EnrollClose.update: a dashboard from before pairing codes, or this app is older than the dashboard expects.
+const UPDATE_NEEDED: u16 = 4426;
 /// The version of the /api/host protocol this app speaks. Keep it equal to BRIDGE_PROTOCOL in
 /// packages/shared/releases.ts; a test checks.
 pub const BRIDGE_PROTOCOL: u32 = 1;
@@ -159,16 +160,7 @@ pub struct LinkState {
     pub events: std::collections::VecDeque<(u64, &'static str)>,
     #[serde(skip)]
     control: Option<mpsc::UnboundedSender<Control>>,
-    pub code: Option<String>,
-    pub code_expires_in: Option<u64>,
-    /// The dashboard offered Pair on device for the code shown: the window may offer to open it in the browser.
-    pub pair_in_browser: bool,
     pub problem: Option<String>,
-    #[serde(skip)]
-    code_until: Option<Instant>,
-    /// The Pair on device request id for the code shown. It stays in Rust: the window only asks to open the page.
-    #[serde(skip)]
-    request: Option<String>,
     /// Start the engine when the dashboard next confirms this computer. Set at launch when Start
     /// automatically is on; cleared by Stop, the lock and that first start.
     #[serde(skip)]
@@ -183,11 +175,13 @@ pub struct LinkState {
 pub struct Policy {
     pub allow: Permissions,
     pub share_health: bool,
+    /// Ask the person here before each stream (consent.rs): their setting, or always for a temporary pairing.
+    pub ask_first: bool,
 }
 
 impl Default for Policy {
     fn default() -> Self {
-        Self { allow: Permissions::NONE, share_health: false }
+        Self { allow: Permissions::NONE, share_health: false, ask_first: true }
     }
 }
 
@@ -205,12 +199,6 @@ impl LinkState {
 
     fn engine_seconds(&self) -> Option<u64> {
         self.running_since.filter(|_| self.running).map(|t| t.elapsed().as_secs())
-    }
-
-    fn clear_code(&mut self) {
-        self.code = None;
-        self.code_until = None;
-        self.request = None;
     }
 
     fn clear_stream(&mut self) {
@@ -292,7 +280,6 @@ impl Bridge {
                 s.auto_pending = false;
                 s.set_running(false);
                 s.clear_stream();
-                s.clear_code();
             });
         }
         if self.hold.send_replace(on) != on {
@@ -301,11 +288,6 @@ impl Bridge {
         if !on {
             self.wake.notify_one();
         }
-    }
-
-    pub fn resume_after_support(&self, running: bool) {
-        set(&self.state, |s| s.auto_pending = running);
-        self.hold(false);
     }
 
     pub fn held(&self) -> bool {
@@ -332,14 +314,9 @@ impl Bridge {
     }
 
     pub fn state(&self) -> LinkState {
-        let mut s = self.state.lock().unwrap();
-        if s.code_until.is_some_and(|until| until <= Instant::now()) {
-            s.clear_code();
-        }
+        let s = self.state.lock().unwrap();
         let mut view = s.clone();
-        view.pair_in_browser = s.code.is_some() && s.request.is_some();
         view.engine_uptime = s.engine_seconds();
-        view.code_expires_in = s.code_until.map(|u| u.saturating_duration_since(Instant::now()).as_millis().div_ceil(1000) as u64);
         view
     }
 
@@ -384,102 +361,15 @@ impl Bridge {
         Ok(())
     }
 
-    /// Asks the dashboard for a new one-time code. A previous code stops working.
-    pub async fn pair(&self, name: &str, kind: &str) -> Result<String, String> {
-        // Serialize regeneration and wait for the old socket to close before
-        // opening its replacement. A completed enrollment may have won the race.
-        let mut enrollment = self.enrollment.lock().await;
-        if let Some(task) = enrollment.take() {
-            task.abort();
-            let _ = task.await;
-        }
-        // The window holds the bridge while the emergency lock is on, so this covers the lock too.
-        if *self.hold.borrow() {
-            return Err("Reconnect to the dashboard before pairing.".into());
-        }
-        if self.revocations.active(&self.origin).is_some() {
-            return Err("This computer is already paired. Remove it in the dashboard to pair again.".into());
-        }
-        set(&self.state, |s| { s.clear_code(); s.problem = None; });
-        let url = endpoint(&self.origin, "/api/enroll")?;
-        let (mut socket, _) = timeout(Duration::from_secs(10), connect_async(url.as_str()))
-            .await
-            .map_err(|_| "The dashboard timed out.")?
-            .map_err(|e| match e {
-                tungstenite::Error::Http(r) if r.status() == 429 => "Too many pairing codes were requested from this network. Try again in a few minutes.".to_string(),
-                // The host-shows-code flow is only for a dashboard Windows trusts, or one this app already pinned.
-                e if certificate_refused(&e) => certificate_message(&e, &self.origin, false),
-                _ => "Cannot reach the dashboard. Check its address and that it is running.".to_string(),
-            })?;
-        socket
-            .send(Message::text(json!({ "op": "enroll", "name": name, "type": kind }).to_string()))
-            .await
-            .map_err(|_| "The dashboard closed the connection.")?;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        let reply = loop {
-            match tokio::time::timeout_at(deadline, socket.next()).await {
-                Ok(Some(Ok(Message::Text(text)))) => break serde_json::from_str::<Value>(&text).unwrap_or_default(),
-                Ok(Some(Ok(Message::Ping(_)))) => continue,
-                Ok(Some(Ok(Message::Close(_)))) => return Err("Too many pairing codes were requested. Try again in a few minutes.".into()),
-                _ => return Err("The dashboard did not send a code.".into()),
-            }
-        };
-        let (Some(code), Some(seconds)) = (reply["code"].as_str().and_then(format_code), reply["expiresIn"].as_u64()) else {
-            return Err("The dashboard did not send a code.".into());
-        };
-        if seconds == 0 || Instant::now().checked_add(Duration::from_secs(seconds)).is_none() {
-            return Err("Invalid pairing code lifetime.".into());
-        }
-        // Older dashboards send no request: then only the code pairs.
-        let request = reply["request"].as_str().filter(|r| valid_request(r)).map(str::to_owned);
-        set(&self.state, |s| {
-            s.code = Some(code.clone());
-            s.code_until = Some(Instant::now() + Duration::from_secs(seconds));
-            s.request = request;
-        });
-        self.revocations.dashboard_contact(&self.origin);
-        let revocations = self.revocations.clone();
-        let (origin, state, wake) = (self.origin.clone(), self.state.clone(), self.wake.clone());
-        let mut held = self.hold.subscribe();
-        let task = tauri::async_runtime::spawn(async move {
-            // Disconnect or the emergency lock abandons a pairing still waiting for its code: nothing is saved.
-            let outcome = tokio::select! {
-                biased;
-                _ = held.wait_for(|on| *on) => Err("Pairing was cancelled on this computer.".to_string()),
-                done = timeout(Duration::from_secs(seconds), await_enrollment(&mut socket, &origin, &revocations, None)) =>
-                    done.unwrap_or_else(|_| Err("The code expired. Select Pair for a new one.".into())),
-            };
-            set(&state, |s| {
-                s.clear_code();
-                match &outcome {
-                    Ok(()) => { s.paired = true; s.problem = None; }
-                    Err(problem) => s.problem = Some(problem.clone()),
-                }
-            });
-            if outcome.is_ok() {
-                wake.notify_one();
-            }
-        });
-        *enrollment = Some(task);
-        Ok(code)
-    }
-
     /// The dashboard this bridge links to.
     pub fn origin(&self) -> &str {
         &self.origin
     }
 
-    /// Pairs with a code from the dashboard's Add device: the dashboard checks it and sends the credential at once.
-    /// Any code this computer was showing stops working. `link_pin` is the certificate pin a pairing link carried.
-    ///
-    /// Which way the code travels depends on what this app knows about the dashboard's certificate (tls.rs):
-    /// - a pin, from the link or from an earlier pairing: only that key is accepted, and the code is sent over it;
-    /// - no pin, and Windows trusts the certificate (or loopback http): the code is sent as it always was;
-    /// - no pin, and an untrusted certificate on this network: the code is never sent. The pinned enroll proves both
-    ///   sides know it, bound to the key this app saw, and that key becomes the pin once the dashboard's proof checks out.
-    ///
-    /// Returns the pin to keep for this dashboard, if any. It is also in force for this app's connections at once.
-    pub async fn pair_with_code(&self, name: &str, kind: &str, code: &str, link_pin: Option<&str>) -> Result<Option<String>, String> {
+    /// Pairs with a code from the dashboard's Add device, which the person confirmed. Returns what the dashboard sent
+    /// with the credential (its `expiresAt` for a temporary pairing) and the pin to keep, which is in force for this
+    /// app's connections at once.
+    pub async fn pair_with_code(&self, name: &str, kind: &str, code: &PairingCode) -> Result<Enrolled, String> {
         let mut enrollment = self.enrollment.lock().await;
         if let Some(task) = enrollment.take() {
             task.abort();
@@ -491,140 +381,83 @@ impl Bridge {
         if self.revocations.active(&self.origin).is_some() {
             return Err("This computer is already paired. Remove it in the dashboard to pair again.".into());
         }
-        set(&self.state, |s| { s.clear_code(); s.problem = None; });
-        let pin = enroll(&self.origin, name, kind, code, link_pin, &self.revocations).await?;
-        if let Some(pin) = &pin {
+        if code.origin != self.origin {
+            return Err("This code is for another dashboard.".into());
+        }
+        set(&self.state, |s| s.problem = None);
+        let enrolled = enroll(code, name, kind, &self.revocations).await?;
+        if let Some(pin) = &code.pin {
             crate::tls::set_pin(&self.origin, Some(pin))?;
         }
         set(&self.state, |s| { s.paired = true; s.problem = None; });
         self.revocations.dashboard_contact(&self.origin);
         self.wake.notify_one();
-        Ok(pin)
-    }
-
-    /// The dashboard page where the owner confirms the code shown now (Pair on device).
-    pub fn pair_page(&self) -> Result<reqwest::Url, String> {
-        let request = self.state.lock().unwrap().request.clone()
-            .ok_or("Select Pair first. This dashboard may be too old to confirm in the browser: enter the code in Add device.")?;
-        pair_page(&self.origin, &request)
+        Ok(enrolled)
     }
 }
 
-/// https://dashboard/devices/pair?request=<id>, on the dashboard's own origin.
-pub fn pair_page(origin: &str, request: &str) -> Result<reqwest::Url, String> {
-    if !valid_request(request) {
-        return Err("Invalid pairing request.".into());
-    }
-    endpoint(origin, "/")?;
-    let mut url = reqwest::Url::parse(origin.trim()).map_err(|_| "Invalid dashboard address.")?;
-    // The app reaches a local dashboard at 127.0.0.1, but the browser must open the address the dashboard was set up
-    // with: plain http is only allowed for `localhost` (REMOTE_ORIGIN), and the dashboard refuses a sign-in or other
-    // change whose Origin is any other spelling, such as http://127.0.0.1:5173.
-    if url.scheme() == "http" && url.host_str() == Some("127.0.0.1") {
-        url.set_host(Some("localhost")).map_err(|_| "Invalid dashboard address.")?;
-    }
-    url.set_path("/devices/pair");
-    url.query_pairs_mut().append_pair("request", request);
-    Ok(url)
+/// The dashboard's challenge: 32 random bytes in unpadded base64url.
+fn valid_nonce(nonce: &str) -> bool {
+    nonce.len() == 43 && nonce.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-/// A Pair on device request id: 32 random bytes in unpadded base64url.
-fn valid_request(request: &str) -> bool {
-    request.len() == 43 && request.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+/// What a pairing gave this computer besides its credential.
+#[derive(Debug)]
+pub struct Enrolled {
+    /// When the dashboard removes this device by itself: a temporary pairing, which always asks before each connection.
+    pub temporary: bool,
 }
 
-/// Crockford base32, as the dashboard draws codes: no I, L, O or U.
-const CODE_ALPHABET: &str = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
-
-/// A pairing code as the window shows it, XXXXX-XXXXX, or None unless it is exactly 10 Crockford base32 characters.
-/// Spaces and dashes are ignored, and lower case is read as upper case.
-pub fn format_code(raw: &str) -> Option<String> {
-    let code: String = raw.chars().filter(|c| *c != '-' && !c.is_whitespace()).map(|c| c.to_ascii_uppercase()).collect();
-    (code.len() == 10 && code.chars().all(|c| CODE_ALPHABET.contains(c))).then(|| format!("{}-{}", &code[..5], &code[5..]))
-}
-
-/// What the pinned enroll checks before anything is saved: the dashboard's proof for this code, nonce and key.
+/// What the enroll checks before anything is saved: the dashboard's proof for this secret, nonce, origin and pin.
 struct Proof<'a> {
-    code: &'a str,
+    code: &'a PairingCode,
     nonce: &'a str,
-    pin: &'a str,
 }
 
-/// Redeems Add device's code at `origin` (see Bridge::pair_with_code) and saves the credential. Returns the pin to
-/// keep. Usable without a bridge, so other flows that start from a code or link can share it.
-pub(crate) async fn enroll(origin: &str, name: &str, kind: &str, code: &str, link_pin: Option<&str>, revocations: &Queue) -> Result<Option<String>, String> {
-    let (credential, pin, _) = redeem_code(origin, name, kind, code, link_pin, false).await?;
+/// Redeems a confirmed pairing code (see Bridge::pair_with_code) and saves the credential. Usable without a bridge.
+pub(crate) async fn enroll(code: &PairingCode, name: &str, kind: &str, revocations: &Queue) -> Result<Enrolled, String> {
+    let (credential, data) = redeem(code, name, kind).await?;
     if crate::settings::locked() {
         return Err("Remote access is locked on this computer. Unlock it, then pair again.".into());
     }
-    revocations.save_active(origin, &credential)?;
-    Ok(pin)
+    revocations.save_active(&code.origin, &credential)?;
+    Ok(Enrolled { temporary: data["expiresAt"].as_u64().is_some() })
 }
 
-/// The shared TLS enrollment exchange. The caller chooses whether the result is ever persisted.
-pub(crate) async fn redeem_code(origin: &str, name: &str, kind: &str, code: &str, link_pin: Option<&str>, support: bool)
-    -> Result<(DeviceCredential, Option<String>, Value), String>
-{
-    let url = endpoint(origin, "/api/enroll")?;
-    let known = link_pin.map(str::to_owned).or_else(|| crate::tls::pin_for(origin)).filter(|_| url.scheme() == "wss");
-    let seen = Arc::new(Mutex::new(None));
-    let config = match &known {
-        Some(_) if !crate::tls::pinnable(origin) => return Err("Only a dashboard on this network can use its own certificate.".into()),
-        Some(pin) => crate::tls::pinned_config(pin),
-        None if url.scheme() == "wss" => crate::tls::capturing_config(seen.clone()),
-        None => crate::tls::client_config(),
+/// The enrollment exchange. With a pin, only that key is accepted; without one, the certificate must be one Windows
+/// trusts (or loopback http). Either way the secret stays here: the dashboard gets an HMAC bound to its own nonce, the
+/// code's origin and the pin, and must answer with its own HMAC before anything is kept.
+pub(crate) async fn redeem(code: &PairingCode, name: &str, kind: &str) -> Result<(DeviceCredential, Value), String> {
+    let url = endpoint(&code.origin, "/api/enroll")?;
+    let config = match (&code.pin, url.scheme()) {
+        (Some(_), _) if !crate::tls::pinnable(&code.origin) => return Err("Only a dashboard on this network can use its own certificate.".into()),
+        (Some(pin), "wss") => crate::tls::pinned_config(pin),
+        _ => crate::tls::client_config(),
     }?;
     let (mut socket, _) = timeout(Duration::from_secs(10), connect_with(url.as_str(), config))
         .await
         .map_err(|_| "The dashboard timed out.")?
         .map_err(|e| match e {
             tungstenite::Error::Http(r) if r.status() == 429 => "Too many attempts from this network. Try again in a few minutes.".to_string(),
-            e if certificate_refused(&e) => certificate_message(&e, origin, link_pin.is_some()),
+            e if certificate_refused(&e) => certificate_message(&e, &code.origin, code.pin.is_some()),
             _ => "Cannot reach the dashboard. Check that it is running.".to_string(),
         })?;
-    let seen = seen.lock().unwrap().take();
-    let first_contact = match (&known, seen) {
-        (Some(_), _) | (None, None) => None,
-        (None, Some(seen)) if seen.trusted => None,
-        (None, Some(seen)) => Some(seen.pin),
-    };
-    let Some(pin_seen) = first_contact else {
-        // A pinned or trusted connection: the dashboard is who it says, so the code itself may go.
-        socket
-            .send(Message::text(json!({ "op": "enroll", "name": name, "type": kind, "code": code, "support": support }).to_string()))
-            .await
-            .map_err(|_| "The dashboard closed the connection.")?;
-        let (credential, data) = timeout(Duration::from_secs(15), enrollment_reply(&mut socket, None))
-            .await
-            .unwrap_or_else(|_| Err("The dashboard did not answer. Try again.".into()))?;
-        return Ok((credential, known, data));
-    };
-    if !crate::tls::pinnable(origin) {
-        let _ = socket.close(None).await;
-        return Err(UNTRUSTED_PUBLIC.into());
-    }
-    if support && crate::tls::valid_pin(code) {
-        return Err("This link is missing the dashboard certificate. Ask the helper for a fresh link.".into());
-    }
-    let normalized: String = code.chars().filter(|c| *c != '-').collect();
     socket
-        .send(Message::text(json!({ "op": "enroll", "pinned": true, "name": name, "type": kind, "support": support }).to_string()))
+        .send(Message::text(json!({ "op": "enroll", "v": 2, "name": name, "type": kind }).to_string()))
         .await
         .map_err(|_| "The dashboard closed the connection.")?;
     let nonce = timeout(Duration::from_secs(10), challenge(&mut socket)).await.unwrap_or_else(|_| Err("The dashboard did not answer. Try again.".into()))?;
-    let id = crate::tls::enroll_id(&normalized, &nonce, &pin_seen);
+    let id = crate::tls::enroll_id(&code.secret, &nonce, &code.named, code.pin.as_deref());
     socket
         .send(Message::text(json!({ "op": "redeem", "id": id }).to_string()))
         .await
         .map_err(|_| "The dashboard closed the connection.")?;
-    let proof = Proof { code: &normalized, nonce: &nonce, pin: &pin_seen };
-    let (credential, data) = timeout(Duration::from_secs(15), enrollment_reply(&mut socket, Some(proof)))
+    timeout(Duration::from_secs(15), enrollment_reply(&mut socket, Proof { code, nonce: &nonce }))
         .await
-        .unwrap_or_else(|_| Err("The dashboard did not answer. Try again.".into()))?;
-    Ok((credential, Some(pin_seen), data))
+        .unwrap_or_else(|_| Err("The dashboard did not answer. Try again.".into()))
 }
 
-/// The pinned enroll's nonce: 32 random bytes as unpadded base64url, from the dashboard's first answer.
+/// The enroll's nonce: 32 random bytes as unpadded base64url, from the dashboard's first answer.
 async fn challenge<S>(socket: &mut S) -> Result<String, String>
 where
     S: StreamExt<Item = Result<Message, tungstenite::Error>> + Unpin,
@@ -634,34 +467,28 @@ where
             Some(Ok(Message::Text(text))) => {
                 let data: Value = serde_json::from_str(&text).unwrap_or_default();
                 return match (data["op"].as_str(), data["nonce"].as_str()) {
-                    (Some("challenge"), Some(nonce)) if valid_request(nonce) => Ok(nonce.to_owned()),
+                    (Some("challenge"), Some(nonce)) if valid_nonce(nonce) => Ok(nonce.to_owned()),
                     _ => Err("The dashboard answered in a way this app doesn't know. Update the dashboard.".into()),
                 };
             }
-            Some(Ok(Message::Close(Some(frame)))) if u16::from(frame.code) == CODE_REFUSED =>
-                return Err("This dashboard can't pair over its own certificate. Update Remote Server, or give it a certificate Windows trusts.".into()),
-            Some(Ok(Message::Close(Some(frame)))) if u16::from(frame.code) == 1013 =>
-                return Err("Too many attempts from this network. Wait ten minutes, then try again.".into()),
+            Some(Ok(Message::Close(Some(frame)))) => return Err(closed_enrollment(u16::from(frame.code))),
             Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
             _ => return Err("Pairing was interrupted. Try again.".into()),
         }
     }
 }
 
-/// Waits for the owner to enter the code. Pings are answered while waiting. With `proof`, the dashboard must prove
-/// it holds the key this app saw before anything is saved.
-async fn await_enrollment<S>(socket: &mut S, origin: &str, revocations: &Queue, proof: Option<Proof<'_>>) -> Result<(), String>
-where
-    S: StreamExt<Item = Result<Message, tungstenite::Error>> + SinkExt<Message> + Unpin,
-{
-    let (credential, _) = enrollment_reply(socket, proof).await?;
-    if crate::settings::locked() {
-        return Err("Remote access is locked on this computer. Unlock it, then pair again.".into());
-    }
-    revocations.save_active(origin, &credential)
+/// Why the dashboard closed the enrollment.
+fn closed_enrollment(code: u16) -> String {
+    match code {
+        CODE_REFUSED => "That code is wrong, used, withdrawn or expired. Get a new one from Add device in the dashboard.",
+        UPDATE_NEEDED => "This dashboard and Remote Host don't pair the same way. Update both to the latest version.",
+        1013 => "Too many attempts from this network. Wait ten minutes, then try again.",
+        _ => "Pairing was interrupted. Try again.",
+    }.into()
 }
 
-async fn enrollment_reply<S>(socket: &mut S, proof: Option<Proof<'_>>) -> Result<(DeviceCredential, Value), String>
+async fn enrollment_reply<S>(socket: &mut S, proof: Proof<'_>) -> Result<(DeviceCredential, Value), String>
 where
     S: StreamExt<Item = Result<Message, tungstenite::Error>> + SinkExt<Message> + Unpin,
 {
@@ -672,17 +499,16 @@ where
                 if data["op"] != "enrolled" {
                     continue;
                 }
-                if let Some(p) = &proof {
-                    if !data["proof"].as_str().is_some_and(|sent| crate::tls::proof_matches(p.code, p.nonce, p.pin, sent)) {
-                        return Err("The dashboard couldn't prove it holds the certificate this computer saw, so nothing was saved. Someone on this network may be in the way.".into());
-                    }
+                let p = &proof;
+                if !data["proof"].as_str().is_some_and(|sent| crate::tls::proof_matches(&p.code.secret, p.nonce, &p.code.named, p.code.pin.as_deref(), sent)) {
+                    return Err("The dashboard couldn't prove it issued this code, so nothing was saved. Someone may be in the way: get a new code from Add device.".into());
                 }
                 let credential = DeviceCredential {
                     device_id: data["deviceId"].as_str().unwrap_or_default().to_owned(),
                     credential: data["credential"].as_str().unwrap_or_default().to_owned(),
                 };
                 if !credential.valid() {
-                    return Err("The dashboard sent an invalid credential. Select Pair to try again.".into());
+                    return Err("The dashboard sent an invalid credential. Get a new code and try again.".into());
                 }
                 if let Some(fields) = data.as_object_mut() { fields.remove("credential"); }
                 return Ok((credential, data));
@@ -690,20 +516,9 @@ where
             Ok(Some(Ok(Message::Ping(_)))) => {
                 let _ = socket.flush().await;
             }
-            Ok(Some(Ok(Message::Close(Some(frame))))) if u16::from(frame.code) == CODE_EXPIRED => {
-                return Err("The code expired. Select Pair for a new one.".into());
-            }
-            Ok(Some(Ok(Message::Close(Some(frame))))) if u16::from(frame.code) == 1013 => {
-                return Err("Too many attempts from this network. Wait ten minutes, then try again.".into());
-            }
-            Ok(Some(Ok(Message::Close(Some(frame))))) if u16::from(frame.code) == CODE_REFUSED => {
-                return Err("That code is wrong, used or expired. Get a new one in the dashboard's Add device.".into());
-            }
-            Ok(Some(Ok(Message::Close(Some(frame))))) if u16::from(frame.code) == PAIRING_DENIED => {
-                return Err("Pairing was denied in the dashboard.".into());
-            }
+            Ok(Some(Ok(Message::Close(Some(frame))))) => return Err(closed_enrollment(u16::from(frame.code))),
             Ok(Some(Ok(_))) => {}
-            _ => return Err("Pairing was interrupted. Select Pair for a new code.".into()),
+            _ => return Err("Pairing was interrupted. Try again.".into()),
         }
     }
 }
@@ -751,7 +566,7 @@ async fn supervise(origin: String, state: Shared, wake: Arc<Notify>, mut hold: w
                 set(&state, |s| {
                     s.paired = false;
                     s.set_running(false);
-                    s.problem = Some("This computer was removed from the dashboard. Select Pair to add it again.".into());
+                    s.problem = Some("This computer was removed from the dashboard. Pair it again with a new code from Add device.".into());
                 });
                 if !deleted {
                     set(&state, |s| s.problem = Some("Deleted from the dashboard. Could not clear the saved credential. Retrying...".into()));
@@ -784,14 +599,14 @@ async fn supervise(origin: String, state: Shared, wake: Arc<Notify>, mut hold: w
 /// `uptime` is the computer's. The engine's is sent only while it runs; `os` only when Windows names itself.
 /// Without Share system details, only what the dashboard needs to work is sent: capture on or off, the computer's
 /// uptime (the protocol requires it), the displays to choose from and this app's version for update checks.
-fn health(enabled: bool, state: &Shared, support: bool) -> Message {
+fn health(enabled: bool, state: &Shared) -> Message {
     let policy = state.lock().unwrap().policy;
     let share = policy.share_health;
     let stats = crate::platform::stats();
     let mut report = if share { json!(stats) } else { json!({ "uptime": stats.uptime }) };
     report["op"] = json!("health");
     use tauri::Manager;
-    if let Some(host) = crate::APP.get().filter(|_| !support).and_then(|app| app.try_state::<crate::Host>()) {
+    if let Some(host) = crate::APP.get().and_then(|app| app.try_state::<crate::Host>()) {
         let device = host.device.lock().unwrap();
         report["identity"] = json!(&*device);
     }
@@ -816,12 +631,14 @@ fn health(enabled: bool, state: &Shared, support: bool) -> Message {
     if let Some(codecs) = encoder_codecs() {
         report["codecs"] = codecs.clone();
     }
-    report["liveAccess"] = json!(!support);
+    report["liveAccess"] = json!(true);
+    // The dashboard asks this computer before each stream (consent.rs), and can't start one without its answer.
+    report["askFirst"] = json!(policy.ask_first);
     // This app and its engine take `tune` (bridge.rs tune_line): bitrate, frame rate and picture size change on a
     // running stream. Dashboards use it, instead of reconnecting, to adapt to the connection and to a hidden tab.
     report["liveTune"] = json!(true);
     // Power actions this computer allows now (power.rs). Empty unless opted in here and outside the lock.
-    if !support {
+    {
         report["power"] = json!(crate::power::advertised());
         // Whether the owner may open a terminal now (terminal.rs). False unless allowed here and outside the lock.
         report["terminal"] = json!(crate::terminal::advertised());
@@ -832,7 +649,7 @@ fn health(enabled: bool, state: &Shared, support: bool) -> Message {
         if let Some(wake) = crate::wake::report(share) { report["wake"] = wake; }
     }
     let mut monitors = crate::platform::monitors();
-    if !support { report["virtualDisplay"] = crate::virtual_display::report(&monitors); }
+    report["virtualDisplay"] = crate::virtual_display::report(&monitors);
     monitors.truncate(64); // dashboard protocol limit
     report["monitors"] = json!(monitors);
     Message::text(report.to_string())
@@ -991,43 +808,12 @@ pub(crate) fn host_request(origin: &str, path: &str, credential: &DeviceCredenti
     Ok(request)
 }
 
-async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, hold: &mut watch::Receiver<bool>, revocations: Option<&Queue>) -> Ended {
-    session_link(origin, credential, state, hold, revocations, None).await
-}
-
-pub(crate) async fn decline_support(origin: &str, credential: &DeviceCredential, pin: Option<&str>) {
-    let Ok(mut request) = host_request(origin, "/api/host", credential) else { return };
-    request.headers_mut().insert("x-remote-support", tungstenite::http::HeaderValue::from_static("deny"));
-    let config = match pin {
-        Some(pin) => crate::tls::pinned_config(pin),
-        None => crate::tls::client_config(),
-    };
-    if let Ok(config) = config {
-        let _ = timeout(Duration::from_secs(3), connect_with(request, config)).await;
-    }
-}
-
-pub(crate) async fn support_link(origin: &str, credential: &DeviceCredential, pin: Option<&str>,
-    mut hold: watch::Receiver<bool>, access: Permissions)
+async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, hold: &mut watch::Receiver<bool>,
+    revocations: Option<&Queue>) -> Ended
 {
-    let state = Arc::new(Mutex::new(LinkState { running: true, policy: Policy { allow: access, share_health: false }, ..Default::default() }));
-    session_link(origin, credential, &state, &mut hold, None, Some(pin)).await;
-}
-
-async fn session_link(origin: &str, credential: &DeviceCredential, state: &Shared, hold: &mut watch::Receiver<bool>,
-    revocations: Option<&Queue>, support_pin: Option<Option<&str>>) -> Ended
-{
-    let support = support_pin.is_some();
     if !credential.valid() { return Ended::Revoked; }
     let Ok(request) = host_request(origin, "/api/host", credential) else { return Ended::Dropped("Invalid dashboard address.") };
-    let connect = async {
-        match support_pin {
-            Some(Some(pin)) => connect_with(request, crate::tls::pinned_config(pin).map_err(std::io::Error::other)?).await,
-            Some(None) => connect_with(request, crate::tls::client_config().map_err(std::io::Error::other)?).await,
-            None => connect_async(request).await,
-        }
-    };
-    let mut socket = match timeout(Duration::from_secs(10), connect).await {
+    let mut socket = match timeout(Duration::from_secs(10), connect_async(request)).await {
         Ok(Ok((socket, _))) => socket,
         // Only the dashboard's explicit answer means the device was removed. Any other refusal (a proxy, a
         // dashboard started with the wrong account file) is retried and the credential is kept.
@@ -1046,10 +832,13 @@ async fn session_link(origin: &str, credential: &DeviceCredential, state: &Share
     let mut deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let mut privacy = crate::tray::Privacy::default();
     let mut process: Option<Engine> = None;
-    let mut consent_task = None::<tokio::sync::oneshot::Receiver<(String, Option<Permissions>)>>;
-    let mut support_prompt_until = None;
-    let mut support_request = None::<String>;
+    // "Ask me before each connection" (consent.rs): the request waiting for the person here, and what they allowed.
+    let mut consent_task = None::<tokio::sync::oneshot::Receiver<crate::consent::Decision>>;
+    let mut consent_until = None;
+    let mut consent_request = None::<String>;
     let mut consent = None::<(String, Permissions)>;
+    // What the person here allowed for the active stream: a later access change from the dashboard stays within it.
+    let mut stream_consent = None::<Permissions>;
     let mut options = String::new();
     let mut recovering = None::<Instant>;
     // What the active stream may do. Set at each start, before the engine launches.
@@ -1075,18 +864,18 @@ async fn session_link(origin: &str, credential: &DeviceCredential, state: &Share
         let reply = tokio::select! {
             decision = async { consent_task.as_mut().unwrap().await }, if consent_task.is_some() => {
                 consent_task = None;
-                support_prompt_until = None;
-                let Ok((id, granted)) = decision else { return Ended::Held };
+                consent_until = None;
+                let Some(id) = consent_request.take() else { continue };
+                let granted = decision.ok().flatten();
                 consent = granted.map(|granted| (id.clone(), granted));
-                Message::text(json!({ "op": "support-consent", "id": id, "allow": granted.is_some(),
-                    "clipboard": granted.is_some_and(|p| p.clipboard), "elevated": granted.is_some_and(|p| p.elevated) }).to_string())
+                Message::text(consent_reply(&id, granted))
             }
-            _ = async { tokio::time::sleep_until(support_prompt_until.unwrap()).await }, if support_prompt_until.is_some() => {
-                support_prompt_until = None;
+            _ = async { tokio::time::sleep_until(consent_until.unwrap()).await }, if consent_until.is_some() => {
+                consent_until = None;
                 consent_task = None;
-                let id = support_request.as_deref().unwrap();
-                crate::support::stream_stopped(id);
-                Message::text(json!({ "op": "support-consent", "id": id, "allow": false }).to_string())
+                let Some(id) = consent_request.take() else { continue };
+                crate::consent::withdraw(&id);
+                Message::text(consent_reply(&id, None))
             }
             _ = tokio::time::sleep_until(deadline) => return Ended::Dropped("Dashboard timed out. Reconnecting..."),
             // The guard from wait_for is released inside the block, so releasing a hold never waits on this task.
@@ -1103,7 +892,6 @@ async fn session_link(origin: &str, credential: &DeviceCredential, state: &Share
                 for msg in terminals.drain() {
                     let _ = timeout(Duration::from_secs(1), socket.send(Message::text(msg))).await;
                 }
-                if support { let _ = timeout(Duration::from_secs(1), socket.send(Message::text("support-end"))).await; }
                 let _ = timeout(Duration::from_secs(1), socket.close(None)).await;
                 return Ended::Held;
             }
@@ -1120,7 +908,7 @@ async fn session_link(origin: &str, credential: &DeviceCredential, state: &Share
                                 }
                             }
                         }
-                        health(enabled, state, support)
+                        health(enabled, state)
                     }
                     Control::DisplaysChanged(id, device) => {
                         if process.as_ref().is_some_and(|p| p.id == id) && !*hold.borrow() && !crate::settings::locked() {
@@ -1140,15 +928,15 @@ async fn session_link(origin: &str, credential: &DeviceCredential, state: &Share
                                 }
                             }
                         }
-                        health(enabled, state, support)
+                        health(enabled, state)
                     }
                     Control::Refresh => {
                         if !validated { continue; }
-                        health(enabled, state, support)
+                        health(enabled, state)
                     }
                 }
             }
-            _ = heartbeat.tick(), if validated => health(enabled, state, support),
+            _ = heartbeat.tick(), if validated => health(enabled, state),
             _ = async { tokio::time::sleep_until(pending_power.as_ref().unwrap().ready).await },
                 if pending_power.is_some() => {
                 let request = pending_power.take().unwrap();
@@ -1203,16 +991,24 @@ async fn session_link(origin: &str, credential: &DeviceCredential, state: &Share
                         let Ok(data) = serde_json::from_str::<Value>(&raw) else { continue; };
                         let id = data["id"].as_str().unwrap_or_default();
                         let op = data["op"].as_str();
-                        if !dashboard_may(op) || support && !matches!(op, Some("paired" | "start" | "stop" | "input" | "tune" | "permissions" | "transfer" | "support-request")) {
+                        if !dashboard_may(op) {
                             continue;
                         }
                         match data["op"].as_str() {
-                            Some("support-request") if support && validated && process.is_none() && support_request.is_none() => {
-                                support_request = Some(id.to_owned());
-                                let local = state.lock().unwrap().policy.allow;
-                                consent_task = Some(crate::support::request(id, data["access"].as_str(), local));
-                                support_prompt_until = Some(tokio::time::Instant::now() + crate::support::WAIT);
-                                continue;
+                            Some("consent-request") if validated => {
+                                let policy = state.lock().unwrap().policy;
+                                if !policy.ask_first {
+                                    // Not asking here: the dashboard's grant stands, narrowed by this computer as always.
+                                    Message::text(consent_reply(id, Some(Permissions { clipboard: true, elevated: true, ..policy.allow })))
+                                } else if process.is_some() || consent_request.is_some() || id.is_empty() {
+                                    Message::text(consent_reply(id, None))
+                                } else {
+                                    consent_request = Some(id.to_owned());
+                                    consent = None;
+                                    consent_task = Some(crate::consent::request(id, &data, policy.allow));
+                                    consent_until = Some(tokio::time::Instant::now() + crate::consent::WAIT);
+                                    continue;
+                                }
                             }
                             Some("identity") if validated => {
                                 crate::sync_identity(&data);
@@ -1241,24 +1037,25 @@ async fn session_link(origin: &str, credential: &DeviceCredential, state: &Share
                                     enabled = s.running && !crate::settings::locked();
                                 });
                                 heartbeat.reset();
-                                health(enabled, state, support)
+                                health(enabled, state)
                             }
                             Some("start") => {
-                                let (running, mut local) = { let s = state.lock().unwrap(); (s.running, s.policy.allow) };
-                                if support {
-                                    let Some((approved_id, granted)) = consent.take() else { return Ended::Held };
-                                    if approved_id != id || !crate::support::live() { return Ended::Held; }
-                                    local = local.intersect(granted);
-                                }
-                                if !validated || !enabled || process.is_some() || !running || crate::settings::locked() {
+                                let (running, mut local, ask_first) = { let s = state.lock().unwrap(); (s.running, s.policy.allow, s.policy.ask_first) };
+                                // Asking first, a stream starts only for the request the person here allowed, with no
+                                // more than they chose. Anything else is refused, whatever the dashboard sent.
+                                let asked = matches!(&consent, Some((approved, _)) if approved == id);
+                                let granted = consent.take().filter(|_| asked).map(|(_, granted)| granted);
+                                if let Some(granted) = granted { local = local.intersect(granted); }
+                                stream_consent = None;
+                                let approved = asked || !ask_first;
+                                if !approved || !validated || !enabled || process.is_some() || !running || crate::settings::locked() {
                                     Message::text(format!("ended {id}"))
                                 } else {
                                     // The dashboard's grant, narrowed by this computer. Anything it can't read counts as refused.
-                                    admin = if support { local.elevated } else { data["admin"] == true };
+                                    admin = data["admin"] == true && (!asked || local.elevated);
                                     granted_access = data["access"].as_str().unwrap_or_default().to_owned();
-                                    if support && granted_access == "full" { granted_access = "elevated".into(); }
                                     allowed = Permissions::for_account(&granted_access, &data["permissions"], admin).and(local);
-                                    if support { allowed = allowed.intersect(local); }
+                                    if asked { allowed = allowed.intersect(local); }
                                     let access = allowed.engine_access_for(&granted_access);
                                     options = data["options"].as_str().unwrap_or_default().to_owned();
                                     if privacy.apply(access).await.is_ok() {
@@ -1274,7 +1071,7 @@ async fn session_link(origin: &str, credential: &DeviceCredential, state: &Share
                                         }
                                     });
                                     if process.is_some() {
-                                        if support { crate::support::streaming(); }
+                                        stream_consent = granted;
                                         // What the stream may do after this computer's limits, not the dashboard's raw grant.
                                         transfers.begin(id, &json!({ "admin": admin, "clipboard": allowed.clipboard, "files": allowed.files }));
                                         continue;
@@ -1283,13 +1080,13 @@ async fn session_link(origin: &str, credential: &DeviceCredential, state: &Share
                                 }
                             }
                             Some("stop") => {
-                                if support && support_request.as_deref() == Some(id) {
-                                    support_request = None;
-                                    support_prompt_until = None;
+                                if consent_request.as_deref() == Some(id) {
+                                    consent_request = None;
+                                    consent_until = None;
                                     consent_task = None;
-                                    consent = None;
-                                    crate::support::stream_stopped(id);
+                                    crate::consent::withdraw(id);
                                 }
+                                if consent.as_ref().is_some_and(|(approved, _)| approved == id) { consent = None; }
                                 if process.as_ref().is_some_and(|p| p.id == id) {
                                     process = None;
                                     set(state, LinkState::clear_stream);
@@ -1299,7 +1096,6 @@ async fn session_link(origin: &str, credential: &DeviceCredential, state: &Share
                             Some("input") => {
                                 if let Some(p) = process.as_mut().filter(|p| p.id == id) {
                                     let Some(line) = data["line"].as_str() else { continue; };
-                                    if support && (!crate::support::live() || line.starts_with("virtual ")) { continue; }
                     // The owner switching the virtual display. Handled here, never passed to the engine.
                     if line.starts_with("virtual ") {
                         let held = *hold.borrow();
@@ -1383,10 +1179,12 @@ async fn session_link(origin: &str, credential: &DeviceCredential, state: &Share
                             Some("access") => {
                                 if !validated || *hold.borrow() || crate::settings::locked()
                                     || !process.as_ref().is_some_and(|p| p.id == id) { continue; }
-                                let local = state.lock().unwrap().policy.allow;
-                                admin = data["admin"] == true;
+                                let mut local = state.lock().unwrap().policy.allow;
+                                if let Some(granted) = stream_consent { local = local.intersect(granted); }
+                                admin = data["admin"] == true && stream_consent.is_none_or(|g| g.elevated);
                                 granted_access = data["access"].as_str().unwrap_or_default().to_owned();
                                 allowed = Permissions::for_account(&granted_access, &data["permissions"], admin).and(local);
+                                if stream_consent.is_some() { allowed = allowed.intersect(local); }
                                 let access = allowed.engine_access_for(&granted_access);
                                 transfers.permissions(id, &json!({ "admin": admin, "clipboard": allowed.clipboard, "files": allowed.files }));
                                 process = if privacy.apply(access).await.is_ok() {
@@ -1415,7 +1213,7 @@ async fn session_link(origin: &str, credential: &DeviceCredential, state: &Share
                                 continue;
                             }
                             Some("transfer") => {
-                                if validated && (!support || crate::support::live()) { transfers.on_text(id, &data["msg"]); }
+                                if validated { transfers.on_text(id, &data["msg"]); }
                                 continue;
                             }
                             Some(op @ ("files-open" | "files-close" | "files")) => {
@@ -1452,7 +1250,7 @@ async fn session_link(origin: &str, credential: &DeviceCredential, state: &Share
                         }
                     }
                     Message::Binary(frame) => {
-                        if validated && !support {
+                        if validated {
                             if frame.get(16) == Some(&0x12) { files.on_binary(&frame); } else { transfers.on_binary(&frame); }
                         }
                         continue;
@@ -1472,8 +1270,14 @@ async fn session_link(origin: &str, credential: &DeviceCredential, state: &Share
 /// own window (main.rs check_update and install_update are window commands, and no remote page can reach them).
 const DASHBOARD_OPS: &[&str] = &[
     "identity", "paired", "start", "stop", "input", "stats", "tune", "access", "permissions", "transfer", "wake", "power",
-    "files-open", "files", "files-close", "terminal-open", "terminal-input", "terminal-resize", "terminal-close", "support-request",
+    "files-open", "files", "files-close", "terminal-open", "terminal-input", "terminal-resize", "terminal-close", "consent-request",
 ];
+
+/// The answer to a consent request: what the person here allowed, or a refusal.
+fn consent_reply(id: &str, granted: Option<Permissions>) -> String {
+    json!({ "op": "consent", "id": id, "allow": granted.is_some(),
+        "clipboard": granted.is_some_and(|p| p.clipboard), "elevated": granted.is_some_and(|p| p.elevated) }).to_string()
+}
 
 fn dashboard_may(op: Option<&str>) -> bool {
     op.is_some_and(|op| DASHBOARD_OPS.contains(&op))
@@ -1667,7 +1471,7 @@ mod tests {
 
     // ---------- pinned pairing against a dashboard with its own certificate (tests/fixtures) ----------
 
-    const EC_PIN: &str = "Z4VEFU0mgUOi6Zg4g2Izym0BnD_JrfVlIxQ3j9kU4DE";
+    use crate::pairing_code::tests::EC_PIN;
     const RSA_PIN: &str = "aFnvTDhS2ZHC3JKqCyGlTRfxhYLVopHL3I0eKFxlAts";
     type TlsSocket = tungstenite::WebSocket<rustls::StreamOwned<rustls::ServerConnection, std::net::TcpStream>>;
 
@@ -1706,47 +1510,57 @@ mod tests {
         }
     }
 
-    fn enrolled(proof: Option<String>) -> Message {
+    fn enrolled(proof: Option<String>, expires: Option<u64>) -> Message {
         let mut reply = json!({ "op": "enrolled", "deviceId": "a".repeat(32), "credential": "b".repeat(43) });
         if let Some(proof) = proof { reply["proof"] = json!(proof); }
+        if let Some(expires) = expires { reply["expiresAt"] = json!(expires); }
         Message::text(reply.to_string())
     }
 
+    const SECRET: [u8; 16] = [7; 16];
+
+    /// A code for this test dashboard, as Add device would write it.
+    fn code_for(origin: &str, pin: Option<&str>) -> PairingCode {
+        crate::pairing_code::parse(&crate::pairing_code::tests::encode(origin, SECRET, pin)).unwrap()
+    }
+
     #[tokio::test]
-    async fn a_typed_code_pairs_over_an_untrusted_certificate_without_sending_the_code() {
+    async fn a_pinned_code_pairs_without_sending_its_secret() {
         let nonce = "N".repeat(43);
         let (origin, server) = self_signed_dashboard({
             let nonce = nonce.clone();
             move |socket| {
                 let hello = read_json(socket);
-                assert_eq!((hello["op"].as_str(), hello["pinned"].as_bool()), (Some("enroll"), Some(true)));
-                assert!(hello.get("code").is_none(), "the code never travels");
+                assert_eq!((hello["op"].as_str(), hello["v"].as_u64()), (Some("enroll"), Some(2)));
+                assert!(hello.get("code").is_none() && hello.get("secret").is_none(), "the secret never travels");
                 socket.send(Message::text(json!({ "op": "challenge", "nonce": nonce }).to_string())).unwrap();
                 let redeem = read_json(socket);
                 assert_eq!(redeem["op"], "redeem");
-                // The host saw this server's own key: the id matches what the server computes with its pin.
-                assert_eq!(redeem["id"], crate::tls::enroll_id("K7QM2XPA4R", &nonce, EC_PIN));
-                socket.send(enrolled(Some(crate::tls::enroll_proof("K7QM2XPA4R", &nonce, EC_PIN)))).unwrap();
+                let origin = format!("https://{}", socket.get_ref().sock.local_addr().unwrap());
+                assert_eq!(redeem["id"], crate::tls::enroll_id(&SECRET, &nonce, &origin, Some(EC_PIN)));
+                socket.send(enrolled(Some(crate::tls::enroll_proof(&SECRET, &nonce, &origin, Some(EC_PIN))), Some(1))).unwrap();
             }
         });
         let queue = Queue::load(None);
-        let pin = crate::settings::unlocked_for_test(enroll(&origin, "Pinned", "desktop", "K7QM2-XPA4R", None, &queue)).await.unwrap();
+        let code = code_for(&origin, Some(EC_PIN));
+        let enrolled = crate::settings::unlocked_for_test(enroll(&code, "Pinned", "desktop", &queue)).await.unwrap();
         assert!(server.join().unwrap());
-        assert_eq!(pin.as_deref(), Some(EC_PIN), "the key seen becomes the pin");
+        assert!(enrolled.temporary, "expiresAt marks a temporary pairing");
         assert_eq!(crate::credstore::load(&origin).map(|c| c.device_id), Some("a".repeat(32)));
         crate::credstore::delete(&origin);
     }
 
     #[tokio::test]
-    async fn nothing_is_saved_when_the_dashboard_cannot_prove_the_key() {
-        // A man in the middle relays with its own key: it can't make the proof for the key this host saw.
+    async fn nothing_is_saved_when_the_dashboard_cannot_prove_it_issued_the_code() {
+        // Someone who saw the id but not the secret: any proof they make is wrong.
         let (origin, server) = self_signed_dashboard(|socket| {
             read_json(socket);
             socket.send(Message::text(json!({ "op": "challenge", "nonce": "N".repeat(43) }).to_string())).unwrap();
-            read_json(socket);
-            socket.send(enrolled(Some(crate::tls::enroll_proof("K7QM2XPA4R", &"N".repeat(43), RSA_PIN)))).unwrap();
+            let redeem = read_json(socket);
+            socket.send(enrolled(redeem["id"].as_str().map(str::to_owned), None)).unwrap();
         });
-        let error = crate::settings::unlocked_for_test(enroll(&origin, "Pinned", "desktop", "K7QM2-XPA4R", None, &Queue::load(None))).await.unwrap_err();
+        let code = code_for(&origin, Some(EC_PIN));
+        let error = crate::settings::unlocked_for_test(enroll(&code, "Pinned", "desktop", &Queue::load(None))).await.unwrap_err();
         assert!(server.join().unwrap());
         assert!(error.contains("couldn't prove"), "{error}");
         assert!(crate::credstore::load(&origin).is_none());
@@ -1755,90 +1569,82 @@ mod tests {
             read_json(socket);
             socket.send(Message::text(json!({ "op": "challenge", "nonce": "N".repeat(43) }).to_string())).unwrap();
             read_json(socket);
-            socket.send(enrolled(None)).unwrap();
+            socket.send(enrolled(None, None)).unwrap();
         });
-        assert!(crate::settings::unlocked_for_test(enroll(&origin, "Pinned", "desktop", "K7QM2-XPA4R", None, &Queue::load(None))).await.is_err());
+        let code = code_for(&origin, Some(EC_PIN));
+        assert!(crate::settings::unlocked_for_test(enroll(&code, "Pinned", "desktop", &Queue::load(None))).await.is_err());
         assert!(server.join().unwrap());
         assert!(crate::credstore::load(&origin).is_none());
     }
 
     #[tokio::test]
-    async fn a_link_pin_connects_only_to_that_key_and_then_sends_the_code() {
+    async fn a_bad_challenge_or_a_refusal_ends_pairing() {
         let (origin, server) = self_signed_dashboard(|socket| {
-            let hello = read_json(socket);
-            assert_eq!(hello["code"], "K7QM2-XPA4R", "the pin was checked in the handshake, so the code may go");
-            assert!(hello.get("pinned").is_none());
-            socket.send(enrolled(None)).unwrap();
+            read_json(socket);
+            socket.send(Message::text(json!({ "op": "challenge", "nonce": "short" }).to_string())).unwrap();
         });
-        let pin = crate::settings::unlocked_for_test(enroll(&origin, "Linked", "desktop", "K7QM2-XPA4R", Some(EC_PIN), &Queue::load(None))).await.unwrap();
+        let error = redeem(&code_for(&origin, Some(EC_PIN)), "Pinned", "desktop").await.map(|_| ()).unwrap_err();
+        assert!(error.contains("Update the dashboard"), "{error}");
         assert!(server.join().unwrap());
-        assert_eq!(pin.as_deref(), Some(EC_PIN));
-        crate::credstore::delete(&origin);
-        // Another key than the link names: the handshake fails and nothing reaches the server.
+        let (origin, server) = self_signed_dashboard(|socket| {
+            read_json(socket);
+            let _ = socket.close(Some(CloseFrame { code: CODE_REFUSED.into(), reason: "".into() }));
+            let _ = socket.flush();
+        });
+        let error = redeem(&code_for(&origin, Some(EC_PIN)), "Pinned", "desktop").await.map(|_| ()).unwrap_err();
+        assert!(error.contains("wrong, used, withdrawn or expired"), "{error}");
+        assert!(server.join().unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_code_pin_connects_only_to_that_key() {
+        // Another key than the code names: the handshake fails and nothing reaches the server.
         let (origin, server) = self_signed_dashboard(|_| panic!("no WebSocket without the pinned key"));
-        let error = enroll(&origin, "Linked", "desktop", "K7QM2-XPA4R", Some(RSA_PIN), &Queue::load(None)).await.unwrap_err();
+        let error = redeem(&code_for(&origin, Some(RSA_PIN)), "Pinned", "desktop").await.map(|_| ()).unwrap_err();
         assert_eq!(error, LINK_KEY);
+        assert!(!server.join().unwrap());
+        // Without a pin, a certificate Windows doesn't trust is refused before anything is sent.
+        let (origin, server) = self_signed_dashboard(|_| panic!("no WebSocket over an untrusted certificate"));
+        assert!(redeem(&code_for(&origin, None), "Plain", "desktop").await.is_err());
         assert!(!server.join().unwrap());
     }
 
     #[tokio::test]
-    async fn support_redemption_never_changes_a_saved_credential_or_pin() {
-        let (origin, server) = self_signed_dashboard(|socket| {
-            let hello = read_json(socket);
-            assert_eq!(hello["support"], true);
-            assert_eq!(hello["code"], "K7QM2-XPA4R");
-            socket.send(enrolled(None)).unwrap();
-        });
-        assert!(crate::credstore::load(&origin).is_none());
-        let (credential, pin, data) = redeem_code(&origin, "Support session", "desktop", "K7QM2-XPA4R", Some(EC_PIN), true).await.unwrap();
-        assert!(credential.valid());
-        assert_eq!(pin.as_deref(), Some(EC_PIN));
-        assert!(data.get("credential").is_none());
-        assert!(crate::credstore::load(&origin).is_none());
-        assert!(crate::tls::pin_for(&origin).is_none());
-        assert!(server.join().unwrap());
+    async fn pairing_refuses_a_code_for_another_dashboard() {
+        let bridge = Bridge::start("https://remote.example.com", Policy::default(), false, true, Queue::load(None)).unwrap();
+        let code = crate::pairing_code::parse(crate::pairing_code::tests::LOCAL).unwrap();
+        let error = bridge.pair_with_code("Test", "desktop", &code).await.unwrap_err();
+        assert!(error.contains("another dashboard"), "{error}");
     }
 
-    /// Run with a test dashboard's fixture certificate and a code from Help someone.
-    #[tokio::test]
-    #[ignore = "needs a running dashboard"]
-    async fn pinned_support_against_a_dashboard() {
-        let origin = std::env::var("REMOTE_E2E_ORIGIN").unwrap();
-        let code = std::env::var("REMOTE_E2E_CODE").unwrap();
-        let (credential, pin, offer) = redeem_code(&origin, "Support session", "desktop", &code, None, true).await.unwrap();
-        assert_eq!(pin.as_deref(), Some(EC_PIN));
-        assert_eq!(offer["access"], "view");
-        assert!(offer["helper"].is_string());
-        assert!(crate::credstore::load(&origin).is_none());
-        assert!(crate::tls::pin_for(&origin).is_none());
-        decline_support(&origin, &credential, pin.as_deref()).await;
-        assert!(redeem_code(&origin, "Support session", "desktop", &code, None, true).await.is_err());
-    }
-
-    /// Against a real dashboard serving the EC fixture certificate: REMOTE_E2E_ORIGIN and REMOTE_E2E_CODE come from
-    /// Add device. Run with `cargo test --locked pinned_enroll_against_a_dashboard -- --ignored`.
+    /// Against a real dashboard serving the EC fixture certificate: REMOTE_E2E_CODE is a code from Add device (or
+    /// POST /api/devices/codes), REMOTE_E2E_ORIGIN its origin. Run with
+    /// `cargo test --locked pinned_enroll_against_a_dashboard -- --ignored`, or scripts/pairing-e2e.mjs.
     #[tokio::test]
     #[ignore = "needs a running dashboard"]
     async fn pinned_enroll_against_a_dashboard() {
         let origin = std::env::var("REMOTE_E2E_ORIGIN").unwrap();
-        let code = std::env::var("REMOTE_E2E_CODE").unwrap();
-        // A wrong code first: the dashboard refuses it without learning anything it could replay.
-        let wrong = crate::settings::unlocked_for_test(enroll(&origin, "E2E", "desktop", "AAAAA-AAAAA", None, &Queue::load(None))).await;
-        assert!(wrong.is_err(), "{wrong:?}");
-        let pin = crate::settings::unlocked_for_test(enroll(&origin, "E2E", "desktop", &code, None, &Queue::load(None))).await.unwrap();
-        assert_eq!(pin.as_deref(), Some(EC_PIN));
-        let credential = crate::credstore::load(&origin).expect("saved after the proof");
-        println!("E2E deviceId={}", credential.device_id);
+        let code = crate::pairing_code::parse(&std::env::var("REMOTE_E2E_CODE").unwrap()).unwrap();
+        assert_eq!(code.origin, crate::dashboard::normalize(&origin).unwrap());
+        assert_eq!(code.pin.as_deref(), Some(EC_PIN), "the dashboard puts its own key in the code");
+        // A code with the right origin and pin but another secret: refused, and nothing it could replay is learned.
+        let wrong = PairingCode { secret: [0; 16], ..code.clone() };
+        let refused = crate::settings::unlocked_for_test(enroll(&wrong, "E2E", "desktop", &Queue::load(None))).await;
+        assert!(refused.as_ref().is_err_and(|e| e.contains("wrong, used")), "{refused:?}");
+        let enrolled = crate::settings::unlocked_for_test(enroll(&code, "E2E", "desktop", &Queue::load(None))).await.unwrap();
+        let credential = crate::credstore::load(&code.origin).expect("saved after the proof");
+        println!("E2E deviceId={} temporary={}", credential.device_id, enrolled.temporary);
         // The pinned origin now connects only to that key.
-        crate::tls::set_pin(&origin, pin.as_deref()).unwrap();
+        crate::tls::set_pin(&code.origin, code.pin.as_deref()).unwrap();
         // Past TLS: without the credential's headers, the dashboard answers with an HTTP refusal.
-        let pinned = connect_async(endpoint(&origin, "/api/host").unwrap().as_str()).await;
+        let pinned = connect_async(endpoint(&code.origin, "/api/host").unwrap().as_str()).await;
         assert!(matches!(pinned, Ok(_) | Err(tungstenite::Error::Http(_))), "{:?}", pinned.err());
-        crate::tls::set_pin(&origin, None).unwrap();
-        assert!(connect_async(endpoint(&origin, "/api/host").unwrap().as_str()).await.is_err_and(|e| certificate_refused(&e)));
+        crate::tls::set_pin(&code.origin, None).unwrap();
+        assert!(connect_async(endpoint(&code.origin, "/api/host").unwrap().as_str()).await.is_err_and(|e| certificate_refused(&e)));
         // A used code is refused.
-        assert!(crate::settings::unlocked_for_test(enroll(&origin, "E2E", "desktop", &code, None, &Queue::load(None))).await.is_err());
-        crate::credstore::delete(&origin);
+        let again = crate::settings::unlocked_for_test(enroll(&code, "E2E", "desktop", &Queue::load(None))).await;
+        assert!(again.is_err(), "{again:?}");
+        crate::credstore::delete(&code.origin);
     }
 
     #[tokio::test]
@@ -1891,6 +1697,7 @@ mod tests {
         let elsewhere = ["code", "enrolled", "challenge", "emergency-lock-recorded"];
         let server = [
             include_str!("../../dashboard/server/devices.ts"),
+            include_str!("../../dashboard/server/pairing.ts"),
             include_str!("../../dashboard/server/files.ts"),
             include_str!("../../dashboard/server/terminal.ts"),
             include_str!("../../dashboard/server/transfer.ts"),
@@ -1928,110 +1735,6 @@ mod tests {
         assert_eq!(s.engine_seconds(), Some(90), "starting again keeps the clock");
         s.set_running(false);
         assert_eq!(s.engine_seconds(), None);
-    }
-
-    #[tokio::test]
-    async fn regenerating_closes_previous_enrollment_and_counts_down() {
-        timeout(Duration::from_secs(8), async {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let origin = format!("http://{}", listener.local_addr().unwrap());
-            let bridge = Bridge::start(&origin, Policy::default(), false, false, Queue::load(None)).unwrap();
-            assert!(bridge.enable(true).is_err());
-            assert!(bridge.unpair().is_err());
-            let listener = &listener;
-            let serve_code = |code: &'static str| async move {
-                let (stream, _) = listener.accept().await.unwrap();
-                let mut server = tokio_tungstenite::accept_async(stream).await.unwrap();
-                let hello = server.next().await.unwrap().unwrap();
-                let request: Value = serde_json::from_str(hello.to_text().unwrap()).unwrap();
-                assert_eq!(request["op"], "enroll");
-                server
-                    .send(Message::text(
-                        json!({"op":"code", "code":code,"expiresIn":2}).to_string(),
-                    ))
-                    .await
-                    .unwrap();
-                server
-            };
-            let (one, mut first) =
-                tokio::join!(bridge.pair("Test", "desktop"), serve_code("AAAAA-AAAAA"));
-            assert_eq!(one.unwrap(), "AAAAA-AAAAA");
-            assert_eq!(bridge.state().code_expires_in, Some(2));
-            let (two, _second) =
-                tokio::join!(bridge.pair("Test", "desktop"), serve_code("BBBBB-BBBBB"));
-            assert_eq!(two.unwrap(), "BBBBB-BBBBB");
-            assert!(!matches!(first.next().await, Some(Ok(Message::Text(_)))));
-            assert_eq!(bridge.state().code.as_deref(), Some("BBBBB-BBBBB"));
-            sleep(Duration::from_millis(2100)).await;
-            assert!(bridge.state().code.is_none());
-            assert!(bridge.state().code_expires_in.is_none());
-        })
-        .await
-        .unwrap();
-    }
-
-    #[test]
-    fn pairing_codes_show_as_two_groups_of_five() {
-        assert_eq!(format_code("ABCDE-FGHJK").as_deref(), Some("ABCDE-FGHJK"));
-        assert_eq!(format_code("abcde fghjk").as_deref(), Some("ABCDE-FGHJK"));
-        assert_eq!(format_code("0123456789").as_deref(), Some("01234-56789"));
-        // Exactly 10 Crockford base32 characters: 50 bits. Never I, L, O or U, nothing longer or shorter.
-        for bad in ["", "ABCDE-FGHJ", "ABCDE-FGHJKM", "ABCDE-FGHIK", "ABCDE-FGHLK", "ABCDO-FGHJK", "ABCDU-FGHJK", "ABCDE_FGHJK", "ÄBCDE-FGHJK"] {
-            assert_eq!(format_code(bad), None, "{bad}");
-        }
-    }
-
-    #[test]
-    fn the_pair_page_is_on_the_dashboard_with_the_request() {
-        let request = "a".repeat(40) + "-_Z";
-        assert_eq!(pair_page("https://remote.example.com", &request).unwrap().as_str(),
-            format!("https://remote.example.com/devices/pair?request={request}"));
-        assert_eq!(pair_page("http://localhost:5173", &request).unwrap().as_str(),
-            format!("http://localhost:5173/devices/pair?request={request}"));
-        // The app stores a local dashboard as 127.0.0.1, but the page must open on `localhost`, the one origin the
-        // dashboard accepts changes from (its Origin check). Opening 127.0.0.1 made every sign-in there fail.
-        assert_eq!(pair_page("http://127.0.0.1:5173", &request).unwrap().as_str(),
-            format!("http://localhost:5173/devices/pair?request={request}"));
-        assert_eq!(pair_page(&pin_loopback("http://localhost:5173").unwrap().to_string(), &request).unwrap().as_str(),
-            format!("http://localhost:5173/devices/pair?request={request}"));
-        assert!(pair_page("https://remote.example.com", "short").is_err());
-        assert!(pair_page("https://remote.example.com", &("a".repeat(42) + "&")).is_err(), "nothing but base64url reaches the URL");
-        assert!(pair_page("http://remote.example.com", &request).is_err(), "plain http only on this computer");
-        for origin in ["", "remote.example.com", "file:///C:/Users/Public/Documents", "https://remote.example.com/path", "ws://localhost:5173"] {
-            assert!(pair_page(origin, &request).is_err(), "{origin} must never reach the browser opener");
-        }
-    }
-
-    #[tokio::test]
-    async fn pair_on_device_offers_the_browser_and_hears_a_denial() {
-        timeout(Duration::from_secs(8), async {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let origin = format!("http://{}", listener.local_addr().unwrap());
-            let bridge = Bridge::start(&origin, Policy::default(), false, false, Queue::load(None)).unwrap();
-            assert!(bridge.pair_page().is_err(), "no code, no page");
-            let request = "R".repeat(43);
-            let serve = async {
-                let (stream, _) = listener.accept().await.unwrap();
-                let mut server = tokio_tungstenite::accept_async(stream).await.unwrap();
-                server.next().await.unwrap().unwrap();
-                server.send(Message::text(json!({"op":"code","code":"abcde-fghjk","expiresIn":60,"request":request}).to_string())).await.unwrap();
-                server
-            };
-            let (code, mut server) = tokio::join!(bridge.pair("Test", "desktop"), serve);
-            assert_eq!(code.unwrap(), "ABCDE-FGHJK");
-            let state = bridge.state();
-            assert!(state.pair_in_browser);
-            assert_eq!(bridge.pair_page().unwrap().as_str(), format!("{}/devices/pair?request={request}", origin.replace("127.0.0.1", "localhost")));
-            assert!(!serde_json::to_string(&state).unwrap().contains(&request), "the request id never reaches the window");
-            server.close(Some(CloseFrame { code: PAIRING_DENIED.into(), reason: "Pairing denied".into() })).await.unwrap();
-            while bridge.state().problem.is_none() { sleep(Duration::from_millis(20)).await; }
-            let state = bridge.state();
-            assert_eq!(state.problem.as_deref(), Some("Pairing was denied in the dashboard."));
-            assert!(state.code.is_none() && !state.pair_in_browser && !state.paired);
-            assert!(bridge.pair_page().is_err());
-        })
-        .await
-        .unwrap();
     }
 
     #[tokio::test]
@@ -2170,7 +1873,7 @@ mod tests {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let origin = format!("http://{}", listener.local_addr().unwrap());
             let state = Shared::default();
-            state.lock().unwrap().policy = Policy { allow: Permissions::ALL, share_health: true };
+            state.lock().unwrap().policy = Policy { allow: Permissions::ALL, share_health: true, ask_first: false };
             let shared = state.clone();
             let task = tokio::spawn(async move {
                 let credential = DeviceCredential {
@@ -2278,7 +1981,8 @@ mod tests {
         let bridge = Bridge::start(&origin, Policy::default(), true, true, Queue::load(None)).unwrap();
         assert!(bridge.held());
         assert!(!bridge.state.lock().unwrap().auto_pending, "a held start never arms Start automatically");
-        assert!(bridge.pair("Test", "desktop").await.is_err());
+        let code = crate::pairing_code::parse(&crate::pairing_code::tests::encode(&origin, [1; 16], None)).unwrap();
+        assert!(bridge.pair_with_code("Test", "desktop", &code).await.is_err());
         assert!(bridge.enable(true).is_err());
         assert!(timeout(Duration::from_millis(1500), listener.accept()).await.is_err(), "no connection while held");
         bridge.hold(false);

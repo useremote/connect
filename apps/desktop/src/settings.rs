@@ -117,6 +117,8 @@ pub struct Settings {
     pub wake_others: bool,
     /// The most a viewer may do here, whatever the dashboard grants. Clipboard and files are ignored: transfer.rs owns them.
     pub allow: Permissions,
+    /// Ask me before each connection (consent.rs). A temporary pairing asks whatever this says.
+    pub ask_before_connect: bool,
     /// The release channel the update check follows (channel.rs). Defaults to the build's own channel, or stable.
     /// A value this build doesn't know reads as that default rather than making the whole file unreadable.
     #[serde(deserialize_with = "lenient_channel")]
@@ -143,6 +145,7 @@ impl Default for Settings {
             share_health: true,
             wake_others: true,
             allow: Permissions::ALL,
+            ask_before_connect: false,
             update_channel: crate::channel::default_channel(),
         }
     }
@@ -158,6 +161,7 @@ impl Settings {
         share_health: false,
         wake_others: false,
         allow: Permissions { input: false, elevated: false, displays: false, clipboard: false, files: false, audio: false },
+        ask_before_connect: true,
         update_channel: Channel::Stable,
     };
 
