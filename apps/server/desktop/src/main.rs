@@ -414,6 +414,43 @@ fn quit(app: AppHandle) {
     app.exit(0);
 }
 
+// ---------- crash recovery ----------
+//
+// While the app runs it checks the server every CHECK_EVERY and starts it again when `status` says it stopped without
+// being asked (a crash, or ended from outside: lifecycle.ts crashed). At most RESTARTS_PER_WINDOW starts in
+// RESTART_WINDOW, so a server that can't start (a port taken, a damaged file) isn't restarted in a loop; the window
+// then shows it stopped unexpectedly and Diagnostics says why. A stop the person asked for is never undone.
+
+const CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
+const RESTART_WINDOW: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+const RESTARTS_PER_WINDOW: usize = 3;
+
+/// Whether another automatic start fits in the window, recording it when it does.
+fn may_restart(starts: &mut std::collections::VecDeque<std::time::Instant>, now: std::time::Instant) -> bool {
+    while starts.front().is_some_and(|t| now.duration_since(*t) >= RESTART_WINDOW) {
+        starts.pop_front();
+    }
+    if starts.len() >= RESTARTS_PER_WINDOW {
+        return false;
+    }
+    starts.push_back(now);
+    true
+}
+
+fn supervise() {
+    let mut starts = std::collections::VecDeque::new();
+    loop {
+        std::thread::sleep(CHECK_EVERY);
+        if QUITTING.load(Ordering::SeqCst) {
+            return;
+        }
+        let Ok(status) = run_cli(vec!["status".into()]) else { continue };
+        if status.get("stoppedUnexpectedly").and_then(Value::as_bool) == Some(true) && may_restart(&mut starts, std::time::Instant::now()) {
+            let _ = run_cli(vec!["start".into()]);
+        }
+    }
+}
+
 // ---------- window and tray ----------
 
 fn show_main(app: &AppHandle) {
@@ -524,6 +561,7 @@ fn main() {
         .setup(move |app| {
             let _ = APP.set(app.handle().clone());
             let tray = build_tray(app.handle()).is_ok();
+            std::thread::spawn(supervise);
             if autostart {
                 // Started at sign-in: bring the server up whether or not the window shows.
                 std::thread::spawn(|| {
@@ -620,6 +658,20 @@ mod tests {
             assert!(args[2].contains("'C:\\it''s\\main.ts' logs --follow"));
             assert_eq!(console_command("node", "cli", true).0, "wt.exe");
         }
+    }
+
+    #[test]
+    fn crash_restarts_are_limited_per_window() {
+        use std::time::{Duration, Instant};
+        let mut starts = std::collections::VecDeque::new();
+        let t = Instant::now();
+        assert!(may_restart(&mut starts, t));
+        assert!(may_restart(&mut starts, t + Duration::from_secs(30)));
+        assert!(may_restart(&mut starts, t + Duration::from_secs(60)));
+        assert!(!may_restart(&mut starts, t + Duration::from_secs(90)), "a fourth start within ten minutes waits");
+        assert!(!may_restart(&mut starts, t + RESTART_WINDOW - Duration::from_secs(1)));
+        assert!(may_restart(&mut starts, t + RESTART_WINDOW), "the first start has left the window");
+        assert_eq!(starts.len(), RESTARTS_PER_WINDOW);
     }
 
     #[test]

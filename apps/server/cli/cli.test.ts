@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs, parseLog, setSetting } from "./main.ts";
 import { autostartPlan, openFileCommand, openFolderCommand, openWithCommand, resourcePercents, revealCommand, signInCommand, RUN_KEY } from "./system.ts";
 import { defaultSettings } from "../../dashboard/server/server-config.ts";
-import { lockHolder, parseElapsed, processInfo, sameServer, stopServer, CliError } from "./lifecycle.ts";
+import { crashed, lockHolder, parseElapsed, processInfo, sameServer, stopServer, CliError } from "./lifecycle.ts";
 import { holdMaintenance } from "../../dashboard/server/maintenance.ts";
 import { stopRequested } from "../../dashboard/server/managed.ts";
 
@@ -101,6 +101,44 @@ test("start, status, backup and restore while running, stop", { timeout: 120_000
   assert.equal((await rs(dir, "stop")).stopped, false);
   assert.ok(!existsSync(join(dir, "dashboard.lock")), "a clean stop releases the lock");
   await assert.rejects(fetch(`http://localhost:${PORT}/`));
+});
+
+test("a server that ends without being asked is reported, and a new start clears it", { timeout: 120_000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "remote-cli-crash-"));
+  assert.equal((await rs(dir, "setup", "--mode", "local", "--port", String(PORT + 1))).ok, true);
+  assert.equal((await rs(dir, "status")).stoppedUnexpectedly, false, "never started");
+  const started = await rs(dir, "start");
+  assert.equal(started.ok, true, started.error);
+  // Ended from outside, as a crash or Task Manager would: no exit record, its status file left behind.
+  process.kill(started.status.pid, "SIGKILL");
+  const until = Date.now() + 20_000;
+  let status = await rs(dir, "status");
+  while (status.state !== "stopped" && Date.now() < until) {
+    await new Promise((r) => setTimeout(r, 250));
+    status = await rs(dir, "status");
+  }
+  assert.equal(status.state, "stopped");
+  assert.equal(status.stoppedUnexpectedly, true);
+  const again = await rs(dir, "start");
+  assert.equal(again.ok, true, again.error);
+  assert.equal((await rs(dir, "status")).stoppedUnexpectedly, false);
+  assert.equal((await rs(dir, "stop")).ok, true);
+  const stopped = await rs(dir, "status");
+  assert.equal(stopped.state, "stopped");
+  assert.equal(stopped.stoppedUnexpectedly, false, "a stop that was asked for is not a crash");
+  const exit = JSON.parse(readFileSync(join(dir, "server-exit.json"), "utf8"));
+  assert.equal(exit.requested, true);
+  assert.equal(exit.code, 0);
+});
+
+test("crash rules: an exit nobody asked for, or a status file whose process is gone", () => {
+  const dead = () => false, living = () => true;
+  assert.equal(crashed(null, null), false, "nothing recorded: never started");
+  assert.equal(crashed({ pid: 5, requested: true, code: 0 }, null), false);
+  assert.equal(crashed({ pid: 5, requested: false, code: 1 }, null), true, "an uncaught error");
+  assert.equal(crashed(null, { pid: 7 }, dead), true, "ended by force from outside");
+  assert.equal(crashed(null, { pid: 7 }, living), false, "still being written");
+  assert.equal(crashed({ pid: 7, requested: true, code: -1 }, { pid: 7 }, dead), false, "the CLI ended it and said so");
 });
 
 test("errors come back as JSON with ok false", async () => {

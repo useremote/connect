@@ -45,7 +45,7 @@ const answers: Record<string, unknown> = {
   status: {
     name: "LIVING-ROOM-PC", state: "running", pid: 8124, startedAt: iso(2 * 86400e3 + 14 * 3600e3), uptimeSeconds: 2 * 86400 + 14 * 3600 + 7 * 60,
     mode: "lan", origin: "https://192.168.1.20:5173", listen: "192.168.1.20:5173, 127.0.0.1:5173", pin: "_2GbcZKenzrO41npT6fg0QiwldgNvZx_4-hK4sqIi_o", connected: 3,
-    cpuPercent: 0.5, memoryPercent: 0.6, diskPercent: 58, version: "0.1.0",
+    stoppedUnexpectedly: false, cpuPercent: 0.5, memoryPercent: 0.6, diskPercent: 58, version: "0.1.0",
     dataDir: "C:\\Users\\you\\AppData\\Local\\Remote\\dashboard", database: { path: "C:\\Users\\you\\AppData\\Local\\Remote\\dashboard\\auth.json.activity.sqlite", bytes: 1_245_184 },
     lastBackup: backups[0], settingsError: null,
     // ?owner-pending: no Owner yet, so the app shows the setup code.

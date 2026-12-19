@@ -142,6 +142,7 @@ function statusData(paths: Paths) {
     ...setupAccess(paths, origin),
     name: hostname(),
     state: s.state,
+    stoppedUnexpectedly: s.state === "stopped" && !!s.crashed,
     pid: s.pid,
     startedAt: s.startedAt,
     uptimeSeconds: s.startedAt && s.state !== "stopped" ? Math.floor((Date.now() - Date.parse(s.startedAt)) / 1000) : null,
@@ -421,7 +422,7 @@ async function main(argv: string[]) {
       const s = statusData(paths);
       return done(s, table([
         ["Name", s.name],
-        ["Status", s.state],
+        ["Status", s.stoppedUnexpectedly ? "stopped unexpectedly (see remote-server logs)" : s.state],
         ["Uptime", s.state === "stopped" ? "-" : uptime(s.startedAt)],
         ["Dashboard", s.origin || "-"],
         ["Mode", s.mode],

@@ -377,6 +377,11 @@ function App() {
       </PageHeading>
       {settingsBanner}
       {restartBanner}
+      {status.stoppedUnexpectedly && (
+        <Banner variant="error" icon={<WarningCircleIcon />} title="The server stopped unexpectedly"
+          description="Remote Server starts it again on its own, up to three times in ten minutes. The logs say why it stopped."
+          action={<Banner.Action variant="secondary" onClick={() => go("logs")}>Open logs</Banner.Action>} />
+      )}
       <Section title="Dashboard">
         <Row>
           <span className="flex min-w-0 flex-1 items-center gap-1">

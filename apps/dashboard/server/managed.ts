@@ -7,6 +7,9 @@
 //   folder lock this process holds (data-dir.ts, private to this account). Windows has no SIGTERM a detached process
 //   can catch, so this is how `remote-server stop` asks first before it ends the process by force.
 // - It runs the daily backup (backup.ts) and keeps the lan certificate current (tls.ts), reading server.json each time.
+// - When it exits it writes server-exit.json: its pid, exit code and whether it was asked to stop (dashboard.stop,
+//   Ctrl+C or a service stop). An exit nobody asked for, or a server-status.json left by a process that is gone, is a
+//   crash: `remote-server status` says so and the Remote Server app starts it again.
 import { appendFileSync, existsSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Server } from "node:http";
@@ -18,6 +21,10 @@ export const STATUS_FILE = "server-status.json";
 export const STOP_FILE = "dashboard.stop";
 export const LOG_FILE = "server.log";
 export const START_LOG = "server-start.log";
+export const EXIT_FILE = "server-exit.json";
+
+/** How the last server process ended, as it recorded it (or the CLI after ending it by force). */
+export type Exit = { pid: number; at: string; code: number; requested: boolean };
 export const LOG_MAX_BYTES = 5 * 1024 * 1024;
 export const LOG_KEEP = 3;
 export const STATUS_EVERY_MS = 5_000;
@@ -143,8 +150,11 @@ export function startManaged(o: ManagedOptions): () => void {
 
   // Only a stop request naming this process and its lock's nonce counts: a stale file never stops the next server, and
   // only someone who can read the private lock can stop this one.
+  let requested = false;
+  for (const signal of ["SIGINT", "SIGTERM"] as const) process.prependListener(signal, () => { requested = true; });
   const stopTimer = setInterval(() => {
     if (!stopRequested(stopFile, process.pid, lockNonce())) return;
+    requested = true;
     rmSync(stopFile, { force: true });
     console.log("Stopping: asked by remote-server stop.");
     o.server.close();
@@ -191,6 +201,12 @@ export function startManaged(o: ManagedOptions): () => void {
       if (current.pid === process.pid) rmSync(statusFile, { force: true });
     } catch {}
   };
-  process.once("exit", stop);
+  process.once("exit", (code) => {
+    stop();
+    const exit: Exit = { pid: process.pid, at: new Date().toISOString(), code, requested: requested && code === 0 };
+    try {
+      writeFileSync(join(o.dataDir, EXIT_FILE), JSON.stringify(exit), { mode: 0o600 });
+    } catch {}
+  });
   return stop;
 }

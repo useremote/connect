@@ -97,6 +97,7 @@ Everything is in the data folder, beside `auth.json` (see `REMOTE_AUTH_FILE` in 
 | `server.log`, `server.log.1` to `.3` | The server's log, rotated at 5 MB |
 | `server-start.log` | Errors from the last start, before logging began |
 | `server-status.json` | Written by the running server every 5 seconds for `status` |
+| `server-exit.json` | How the last server process ended: its exit code and whether it was asked to stop |
 | `dashboard.lock` | Held by the running server, private to this account: its process id, when that process started, its entry file and a random nonce |
 | `maintenance.lock` | Held by `backup restore` while it replaces files; nothing starts the server meanwhile |
 | `maintenance.json` | When the database was last checked and compacted |
@@ -173,6 +174,7 @@ The dashboard's own `auth.json.backup-*` copies, made before a data migration, a
 
 ## Recovery
 
+- The server crashed: `remote-server status` says it stopped unexpectedly when it exited without being asked (an error, or ended from outside, which leaves `server-status.json` behind). While the app runs it starts the server again on its own, at most three times in ten minutes, and its Overview says so. Without the app, run `remote-server start`; `remote-server logs` shows why it stopped.
 - The server won't start: `remote-server start` prints why. `remote-server diagnose` names port conflicts, a bad `server.json` and stale locks, and `remote-server diagnose --fix --yes` repairs what it can. `server-start.log` has errors from before logging began.
 - It won't stop: `stop` ends it by force after 10 seconds. A server ended by force leaves its lock; the next start takes it over once the process is gone. If `stop` says it can't confirm the process is still Remote Server, check Task Manager; the lock is released a minute after it was last active.
 - The setup code is lost or the page says it isn't right: open the dashboard from the app, or run `remote-server status` for the current code. Deleting `setup-secret` while there is no Owner makes a new one.

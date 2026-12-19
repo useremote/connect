@@ -14,7 +14,7 @@ import { hostname } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { LOCK_FILE, LOCK_STALE_MS } from "../../dashboard/server/data-dir.ts";
-import { LOG_FILE, START_LOG, STATUS_FILE, STOP_FILE, type Status } from "../../dashboard/server/managed.ts";
+import { EXIT_FILE, LOG_FILE, START_LOG, STATUS_FILE, STOP_FILE, type Exit, type Status } from "../../dashboard/server/managed.ts";
 import { tryListen, portOwner } from "../../dashboard/server/diagnostics.ts";
 import { readSettings, resolveNetwork } from "../../dashboard/server/server-config.ts";
 import { maintenanceHolder } from "../../dashboard/server/maintenance.ts";
@@ -132,11 +132,40 @@ export type State = {
   pid: number | null;
   startedAt: string | null;
   status: Status | null;
+  /** Stopped without being asked: it exited on its own, or a status file outlived its process. */
+  crashed?: boolean;
 };
+
+/**
+ * Whether a stopped server ended without being asked, from its exit record and a status file it couldn't remove.
+ * Exported for tests.
+ */
+export function crashed(exit: Partial<Exit> | null, leftover: { pid?: number } | null, isAlive = alive): boolean {
+  if (leftover && typeof leftover.pid === "number" && !isAlive(leftover.pid) && exit?.pid !== leftover.pid) return true;
+  return !!exit && exit.requested !== true;
+}
+
+function readJson<T>(file: string): T | null {
+  try {
+    return JSON.parse(readFileSync(file, "utf8")) as T;
+  } catch {
+    return null;
+  }
+}
+
+/** Records that the CLI ended process `pid`, so it isn't taken for a crash. */
+export function recordRequestedExit(dataDir: string, pid: number) {
+  try {
+    writePrivateFile(join(dataDir, EXIT_FILE), JSON.stringify({ pid, at: new Date().toISOString(), code: -1, requested: true } satisfies Exit));
+  } catch {}
+}
 
 export function serverState(dataDir: string): State {
   const holder = lockHolder(dataDir);
-  if (!holder) return { state: "stopped", pid: null, startedAt: null, status: null };
+  if (!holder) {
+    const unexpected = crashed(readJson<Exit>(join(dataDir, EXIT_FILE)), readJson<{ pid?: number }>(join(dataDir, STATUS_FILE)));
+    return { state: "stopped", pid: null, startedAt: null, status: null, crashed: unexpected };
+  }
   const status = readStatus(dataDir, holder.pid);
   return { state: status ? "running" : "starting", pid: holder.pid, startedAt: status?.startedAt ?? holder.startedAt, status };
 }
@@ -173,6 +202,9 @@ export async function startServer(paths: Paths, env: NodeJS.ProcessEnv = process
     throw new CliError(`Port ${net.port} is in use by ${who || "another program"}. Stop it, or run "remote-server config set port <number>".`);
   }
   rmSync(join(paths.dataDir, STOP_FILE), { force: true });
+  // A new start answers any earlier crash.
+  rmSync(join(paths.dataDir, EXIT_FILE), { force: true });
+  rmSync(join(paths.dataDir, STATUS_FILE), { force: true });
   const { mkdirSync } = await import("node:fs");
   mkdirSync(paths.dataDir, { recursive: true });
   const startLog = join(paths.dataDir, START_LOG);
@@ -248,7 +280,8 @@ export async function stopServer(paths: Paths, graceMs = STOP_GRACE_MS, identify
     }
   }
   rmSync(stopFile, { force: true });
-  // A server ended by force can't tidy up after itself.
+  // A server ended by force can't tidy up after itself, or say it was asked to stop.
+  if (forced) recordRequestedExit(paths.dataDir, pid);
   try {
     const s = JSON.parse(readFileSync(join(paths.dataDir, STATUS_FILE), "utf8")) as { pid?: number };
     if (s.pid === pid) rmSync(join(paths.dataDir, STATUS_FILE), { force: true });
