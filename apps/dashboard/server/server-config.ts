@@ -30,7 +30,7 @@ export type ServerSettings = {
   lanAddress: string;
   /** Take the client address from X-Forwarded-For. Only allowed in proxy mode. */
   trustProxy: boolean;
-  /** Answer Remote Host apps looking for a dashboard on the local network (discovery.ts). */
+  /** Ignored. LAN discovery was removed; the field stays so existing files and older Remote Server apps still load. */
   discovery: boolean;
   startup: {
     /** Start Remote Server when the user signs in. */
@@ -60,7 +60,6 @@ export function defaultSettings(mode: Mode = "local"): ServerSettings {
     publicUrl: "",
     lanAddress: "",
     trustProxy: mode === "proxy",
-    // Safe on a home network: only the https origin is answered (discovery.ts), and pairing still needs the owner.
     discovery: mode === "lan",
     startup: { atSignIn: false, minimized: true, keepRunningWhenClosed: true },
     backups: { daily: true, hour: 3, keepDays: 14 },
@@ -246,14 +245,13 @@ export type Network = {
   /** Serve HTTPS with the data folder's certificate (lan mode). */
   tls: boolean;
   trustProxy: boolean;
-  discovery: boolean;
   /** Which settings an environment variable replaced, for diagnostics. */
   overridden: string[];
 };
 
 /**
  * Where the server listens and the origin it answers as, from server.json with environment variables on top:
- * REMOTE_ORIGIN, REMOTE_PORT (or PORT), REMOTE_HOST, REMOTE_TRUST_PROXY and REMOTE_DISCOVERY each replace their part.
+ * REMOTE_ORIGIN, REMOTE_PORT (or PORT), REMOTE_HOST and REMOTE_TRUST_PROXY each replace their part.
  */
 export function resolveNetwork(settings: ServerSettings, env: NodeJS.ProcessEnv = process.env, lan: () => string | null = primaryLanAddress): Network {
   const overridden: string[] = [];
@@ -292,15 +290,10 @@ export function resolveNetwork(settings: ServerSettings, env: NodeJS.ProcessEnv 
     trustProxy = env.REMOTE_TRUST_PROXY === "1";
     overridden.push("REMOTE_TRUST_PROXY");
   }
-  let discovery = settings.discovery;
-  if (env.REMOTE_DISCOVERY !== undefined && env.REMOTE_DISCOVERY !== "") {
-    discovery = env.REMOTE_DISCOVERY === "1";
-    overridden.push("REMOTE_DISCOVERY");
-  }
   // Forwarded client addresses are only believable when nothing but a local proxy can reach the server.
   if (trustProxy && !isLoopbackHost(host))
     throw new SettingsError(`REMOTE_TRUST_PROXY needs the server to listen on loopback only (127.0.0.1), not ${host}: anyone who can reach it directly could fake their address. Put the proxy on this computer, or turn REMOTE_TRUST_PROXY off.`);
-  return { mode: settings.mode, origin: new URL(origin).origin, host, extraHosts, port: finalPort, tls: settings.mode === "lan", trustProxy, discovery, overridden };
+  return { mode: settings.mode, origin: new URL(origin).origin, host, extraHosts, port: finalPort, tls: settings.mode === "lan", trustProxy, overridden };
 }
 
 /** Whether a listen address is loopback only. */

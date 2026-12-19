@@ -5,7 +5,6 @@ import { config } from "./config.ts";
 import { startServer } from "./app.ts";
 import { DataError, prepareDataDir } from "./data-dir.ts";
 import { load } from "./store.ts";
-import { startDiscovery, subnetOf } from "./discovery.ts";
 import { buildLabel } from "@remote/shared/releases";
 import { installLogFile, startManaged } from "./managed.ts";
 import { dataDirOf } from "./server-config.ts";
@@ -74,9 +73,6 @@ startManaged({
   } : undefined,
 });
 
-// Answers Remote Host apps on the local network (discovery.ts): on by default in lan mode, opt-in otherwise.
-// In lan mode it answers only computers on the listening address's own subnet.
-if (config.discovery) startDiscovery(config.origin, undefined, config.mode === "lan" ? subnetOf(config.host) : undefined);
 console.log(`${buildLabel(config.version, config.buildChannel)} on ${config.origin} (listening on ${[config.host, ...config.extraHosts].join(" and ")} port ${config.port}, ${config.mode} mode)`);
 if (certificate) console.log(`Certificate pin ${certificate.pin}, valid until ${certificate.info.notAfter.toISOString().slice(0, 10)}.`);
 // Until the Owner exists, creating it needs the setup code (setup-secret.ts). The code itself is never logged.

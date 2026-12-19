@@ -49,7 +49,7 @@ test("readSettings gives defaults without a file and refuses a bad one; writeSet
 
 test("resolveNetwork: each mode's origin and listener, with environment variables on top", () => {
   const lan = () => "192.168.1.20";
-  assert.deepEqual(resolveNetwork(defaultSettings(), {}, lan), { mode: "local", origin: "http://localhost:5173", host: "127.0.0.1", extraHosts: [], port: 5173, tls: false, trustProxy: false, discovery: false, overridden: [] });
+  assert.deepEqual(resolveNetwork(defaultSettings(), {}, lan), { mode: "local", origin: "http://localhost:5173", host: "127.0.0.1", extraHosts: [], port: 5173, tls: false, trustProxy: false, overridden: [] });
   const l = resolveNetwork({ ...defaultSettings("lan"), port: 8443 }, {}, lan);
   assert.equal(l.origin, "https://192.168.1.20:8443");
   // Only the chosen address and loopback, never every interface.
@@ -64,8 +64,8 @@ test("resolveNetwork: each mode's origin and listener, with environment variable
   const p = resolveNetwork({ ...defaultSettings("proxy"), publicUrl: "https://remote.example.com" }, {}, lan);
   assert.deepEqual([p.origin, p.host, p.trustProxy, p.tls], ["https://remote.example.com", "127.0.0.1", true, false]);
   // The old environment-only setup keeps working as before.
-  const env = resolveNetwork(defaultSettings(), { REMOTE_ORIGIN: "https://remote.example.com", REMOTE_HOST: "127.0.0.1", REMOTE_TRUST_PROXY: "1", REMOTE_DISCOVERY: "1" }, lan);
-  assert.deepEqual([env.origin, env.host, env.port, env.trustProxy, env.discovery], ["https://remote.example.com", "127.0.0.1", 5173, true, true]);
+  const env = resolveNetwork(defaultSettings(), { REMOTE_ORIGIN: "https://remote.example.com", REMOTE_HOST: "127.0.0.1", REMOTE_TRUST_PROXY: "1" }, lan);
+  assert.deepEqual([env.origin, env.host, env.port, env.trustProxy], ["https://remote.example.com", "127.0.0.1", 5173, true]);
   // A forwarded address is only trusted when nothing but a local proxy can reach the listener.
   assert.throws(() => resolveNetwork(defaultSettings(), { REMOTE_HOST: "0.0.0.0", REMOTE_TRUST_PROXY: "1" }, lan), /loopback only/);
   assert.throws(() => resolveNetwork({ ...defaultSettings("proxy"), publicUrl: "https://r.example.com" }, { REMOTE_HOST: "192.168.1.20" }, lan), /loopback only/);

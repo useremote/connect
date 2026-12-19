@@ -6,12 +6,12 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import { WebSocket } from "ws";
 
 const dir = mkdtempSync(join(tmpdir(), "remote-unpair-users-"));
 const origin = "http://localhost:5173";
 Object.assign(process.env, { REMOTE_ORIGIN: origin, REMOTE_AUTH_FILE: join(dir, "auth.json") });
 const { createApp } = await import("./app.ts");
+const { pairDevice } = await import("./pair-for-tests.ts");
 const { load, update, createSession } = await import("./store.ts");
 const server = createApp().listen(0, "127.0.0.1");
 await once(server, "listening");
@@ -59,18 +59,10 @@ test("unpairing the only device keeps both people, with their scope", async () =
   assert.ok(load().grants.every(g => g.deviceId === ""));
 });
 
-/** Pairs a computer the way the owner does, with its code, and returns its id. */
+/** Pairs a computer the way the owner does, with a code from Add device, and returns its id. */
 async function pair(name: string) {
-  const socket = new WebSocket(base.replace("http:", "ws:") + "/api/enroll");
-  await once(socket, "open");
-  const code = once(socket, "message", { signal: AbortSignal.timeout(3000) });
-  socket.send(JSON.stringify({ op: "enroll", name, type: "desktop" }));
-  const shown = JSON.parse(((await code)[0] as Buffer).toString()) as { code: string };
-  const enrolled = once(socket, "message", { signal: AbortSignal.timeout(3000) });
   update(d => { for (const s of Object.values(d.sessions)) if (s.member === undefined) s.verifiedAt = Date.now(); });
-  const response = await fetch(base + "/api/devices", { method: "POST", headers: { origin, cookie: owner, "content-type": "application/json" }, body: JSON.stringify({ pairingCode: shown.code }) });
-  assert.equal(response.status, 201);
-  return (JSON.parse(((await enrolled)[0] as Buffer).toString()) as { deviceId: string }).deviceId;
+  return (await pairDevice(base, origin, owner, name)).deviceId;
 }
 
 test("a computer paired later is shared with the person who has all devices, and only with them", async () => {

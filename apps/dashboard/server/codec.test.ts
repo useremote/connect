@@ -83,14 +83,8 @@ test("the dashboard negotiates the codec between a host's probe and a viewer's d
   const cookie = "__Host-remote_session=" + createSession(load().revision);
   const receive = async (socket: WebSocket) => JSON.parse((await once(socket, "message", { signal: AbortSignal.timeout(3000) }))[0].toString());
 
-  const enroll = new WebSocket(ws + "/api/enroll");
-  await once(enroll, "open");
-  enroll.send(JSON.stringify({ op: "enroll", name: "Lab", type: "desktop" }));
-  const { code } = await receive(enroll);
-  const enrolled = receive(enroll);
-  const added = await fetch(base + "/api/devices", { method: "POST", headers: { origin, cookie, "content-type": "application/json" }, body: JSON.stringify({ pairingCode: code }) });
-  assert.equal(added.status, 201);
-  const { deviceId, credential } = await enrolled;
+  const { pairDevice } = await import("./pair-for-tests.ts");
+  const { deviceId, credential } = await pairDevice(base, origin, cookie);
   const host = new WebSocket(ws + "/api/host", { headers: { authorization: "Bearer " + credential, "x-remote-device": deviceId } });
   assert.equal((await receive(host)).op, "paired");
   const health = (codecs?: unknown) => host.send(JSON.stringify({ op: "health", enabled: true, uptime: 1, monitors: [{ id: 0, name: "One" }], codecs }));

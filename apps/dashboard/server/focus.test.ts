@@ -14,6 +14,7 @@ const dir = mkdtempSync(join(tmpdir(), "remote-focus-"));
 const origin = "http://localhost:5173";
 Object.assign(process.env, { REMOTE_ORIGIN: origin, REMOTE_AUTH_FILE: join(dir, "auth.json"), REMOTE_TEST_HEARTBEAT_MS: "100" });
 const { createApp } = await import("./app.ts");
+const { pairDevice } = await import("./pair-for-tests.ts");
 const { load, update, createSession, memberSession } = await import("./store.ts");
 const server = createApp().listen(0, "127.0.0.1");
 await once(server, "listening");
@@ -65,14 +66,8 @@ function recorder(socket: WebSocket) {
 }
 
 async function pair(name: string, health: Record<string, unknown> = { liveTune: true }) {
-  const enrolling = new WebSocket(ws + "/api/enroll");
-  await once(enrolling, "open");
-  const reply = receive(enrolling);
-  enrolling.send(JSON.stringify({ op: "enroll", name, type: "desktop" }));
-  const { code } = await reply;
-  const enrolled = receive(enrolling);
-  assert.equal((await api("/api/devices", "POST", { pairingCode: code })).status, 201);
-  const { deviceId, credential } = await enrolled;
+  update(d => { for (const s of Object.values(d.sessions)) if (s.member === undefined) s.verifiedAt = Date.now(); });
+  const { deviceId, credential } = await pairDevice(base, origin, owner, name);
   const host = new WebSocket(ws + "/api/host", { headers: { authorization: "Bearer " + credential, "x-remote-device": deviceId } });
   assert.equal((await receive(host)).op, "paired");
   host.send(JSON.stringify({ op: "health", enabled: true, uptime: 1, monitors: [], ...health }));

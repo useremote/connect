@@ -72,15 +72,16 @@ test("the dashboard may only run fixes that need no administrator, restart or ne
 });
 
 test("the firewall fix asks Windows for elevation and allows only private networks", () => {
-  const { cmd, args } = firewallFixCommand(8443, true);
+  const { cmd, args } = firewallFixCommand(8443);
   assert.equal(cmd, "powershell.exe");
   const outer = args.join(" ");
   assert.match(outer, /Start-Process -FilePath powershell\.exe -Verb RunAs -Wait -PassThru -WindowStyle Hidden/);
   const encoded = /'-EncodedCommand','([^']+)'/.exec(outer)![1]!;
   const inner = Buffer.from(encoded, "base64").toString("utf16le");
   assert.match(inner, /New-NetFirewallRule -DisplayName 'Remote Server' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 8443 -Profile Private/);
-  assert.match(inner, /-Protocol UDP -LocalPort 47652 -Profile Private/);
-  assert.doesNotMatch(Buffer.from(/'-EncodedCommand','([^']+)'/.exec(firewallFixCommand(80, false).args.join(" "))![1]!, "base64").toString("utf16le"), /UDP/);
+  // LAN discovery was removed: its old UDP rule goes, and none is added.
+  assert.match(inner, /Remove-NetFirewallRule -DisplayName 'Remote Server discovery'/);
+  assert.doesNotMatch(inner, /UDP/);
 });
 
 test("exports remove secrets and keep what helps", () => {

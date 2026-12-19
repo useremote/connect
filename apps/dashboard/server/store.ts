@@ -70,6 +70,10 @@ export interface PairedDevice {
   settings: Record<string, unknown>;
   /** Network details for Wake-on-LAN, as the computer last reported them (server/wake.ts). Owner-only. */
   wake?: WakeInfo;
+  /** The account that paired it: whoever issued the pairing code. Devices from before this was recorded are the Owner's. */
+  ownerId?: string;
+  /** A temporary pairing: when the device is removed and its credential revoked (ms). Absent: permanent. */
+  expiresAt?: number;
 }
 export interface Grant {
   allDevices?: boolean;
@@ -122,7 +126,6 @@ export interface MemberAccount {
   /** scrypt hash (password.ts). */
   password?: { hash: string; changedAt: string };
   createdAt: string;
-  helpOthers?: boolean;
   /** Admin, or User when missing. */
   role?: MemberRole;
   passkeys?: StoredPasskey[];
@@ -164,6 +167,8 @@ export interface AuthData {
   /** The release channel the owner follows (update.ts). Unset: REMOTE_UPDATE_CHANNEL, then the build's own. */
   updateChannel?: Channel;
   ownerPreferences?: Record<string, unknown>;
+  /** The Owner's server policies. Missing values mean the default. */
+  policies?: { adminsAddDevices?: boolean };
 }
 
 /** How someone proved who they are: a passkey or security key, a password with an authenticator code, or a password alone. */
@@ -229,6 +234,10 @@ export function load(): AuthData {
       }
       // Single sign-on was removed. Drop its saved client secret.
       delete (data as { sso?: unknown }).sso;
+      // Temporary remote support was removed, and with it the Help others permission.
+      for (const m of data.members ?? []) delete (m as { helpOthers?: unknown }).helpOthers;
+      // Devices paired before ownership was recorded belong to the Owner.
+      if (data.owner) for (const device of data.devices ?? []) device.ownerId ??= ownerUserId({ owner: data.owner });
       // Existing files predate revisions. Keep their sessions valid until an edit.
       cached = { key, data: { ...empty(), ...data, revision: data.revision ?? data.owner?.id ?? "" } };
     }

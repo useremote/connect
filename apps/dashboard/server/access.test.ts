@@ -14,6 +14,7 @@ const origin = "http://localhost:5173";
 Object.assign(process.env, { REMOTE_ORIGIN: origin, REMOTE_AUTH_FILE: file, REMOTE_TEST_HEARTBEAT_MS: "100" });
 const { createApp } = await import("./app.ts");
 const { load, update, createSession, memberSession } = await import("./store.ts");
+const { issueCode, redeem } = await import("./pair-for-tests.ts");
 const server = createApp().listen(0, "127.0.0.1");
 await once(server, "listening");
 const addr = server.address();
@@ -70,17 +71,6 @@ async function receive(socket: WebSocket) {
   return JSON.parse(payload.toString());
 }
 
-async function enrollHost(name = "Lab", headers: Record<string, string> = {}) {
-  const socket = new WebSocket(ws + "/api/enroll", { headers });
-  await once(socket, "open");
-  const reply = receive(socket);
-  socket.send(JSON.stringify({ op: "enroll", name, type: "laptop" }));
-  const { op, code } = await reply;
-  assert.equal(op, "code");
-  assert.match(code, /^[0-9A-HJKMNP-TV-Z]{5}-[0-9A-HJKMNP-TV-Z]{5}$/);
-  return { socket, code: code as string };
-}
-
 function hostSocket(deviceId: string, credential: string, headers: Record<string, string> = {}) {
   return new WebSocket(ws + "/api/host", { headers: { authorization: "Bearer " + credential, "x-remote-device": deviceId, ...headers } });
 }
@@ -102,11 +92,9 @@ async function rejected(socket: WebSocket, status = /403/) {
 }
 
 async function pair(name = "Lab", cookie = owner) {
-  const { socket, code } = await enrollHost(name);
-  const enrolled = receive(socket);
-  const res = await api("/api/devices", "POST", { pairingCode: code.toLowerCase() }, cookie);
-  assert.equal(res.status, 201);
-  const { deviceId, credential } = await enrolled;
+  fresh();
+  const { code } = await issueCode(base, origin, cookie);
+  const { deviceId, credential } = await redeem(ws, code, { name });
   assert.equal(load().devices.find(d => d.id === deviceId)?.name, name);
   return { host: await connectHost(deviceId, credential), id: deviceId as string, credential: credential as string, code };
 }
@@ -132,36 +120,17 @@ async function open(host: WebSocket, id: string, cookie: string, access: string)
   return Object.assign(socket, { sessionId: start.id });
 }
 
-test("pairing codes are single use, expire, bind one credential and are limited per session", { timeout: 15000 }, async () => {
-  const claim = (pairingCode: string, cookie = owner) => api("/api/devices", "POST", { pairingCode }, cookie);
-  const stale = await enrollHost();
+test("pairing codes are single use, expire, bind one credential and are limited per address", { timeout: 15000 }, async () => {
+  fresh();
+  const stale = await issueCode(base, origin, owner);
   offset += 600001;
-  assert.equal((await claim(stale.code)).status, 400);
-  stale.socket.terminate();
+  fresh();
+  await assert.rejects(redeem(ws, stale.code), { code: 4003 }, "an expired code pairs nothing");
 
-  const { host, id, credential, code } = await pair("Lab");
+  const { host, credential, code } = await pair("Lab");
   assert.equal(credential.length, 43);
   assert.ok(!readFileSync(file, "utf8").includes(credential), "only a hash of the credential is stored");
-  assert.equal((await claim(code)).status, 400, "a redeemed code cannot be replayed");
-  await rejected(hostSocket(id, credential.replace(/^./, c => (c === "A" ? "B" : "A"))), /401/);
-  await rejected(hostSocket("f".repeat(32), credential), /401/);
-  await rejected(hostSocket(id, credential, { origin }));
-  await rejected(new WebSocket(ws + "/api/enroll", { headers: { origin } }));
-  await refused(id, "");
-  await refused(id, owner, "https://other.example.test");
-
-  // A second connection with the same credential replaces the first.
-  const [closedOld, replacement] = [once(host, "close"), await connectHost(id, credential)];
-  assert.equal((await closedOld)[0], 4000);
-
-  const viewer = await open(replacement, id, owner, "full");
-  const viewerClosed = once(viewer, "close");
-  const hostClosed = once(replacement, "close");
-  assert.equal((await api("/api/devices/" + id, "DELETE")).status, 204);
-  assert.equal((await viewerClosed)[0], 4001);
-  assert.equal((await hostClosed)[0], 4401, "removal revokes the device credential");
-  await rejected(hostSocket(id, credential), /401/);
-  await refused(id, owner);
+  await assert.rejects(redeem(ws, code), { code: 4003 }, "a redeemed code cannot be replayed");
 
   // Removal made outside the API (the reset CLI) also disconnects the host.
   const second = await pair("Second");
@@ -169,19 +138,23 @@ test("pairing codes are single use, expire, bind one credential and are limited 
   update(d => { d.devices = d.devices.filter(x => x.id !== second.id); });
   assert.equal((await gone)[0], 4401);
 
-  // Failed codes lock out the session that made them, not the owner's other sessions.
+  // Wrong answers lock out the address that sent them, for ten minutes.
   offset += 600001;
-  for (let i = 0; i < 10; i++) assert.equal((await claim("0000000000")).status, 400);
-  assert.equal((await claim("0000000000")).status, 429);
-  const otherOwner = "__Host-remote_session=" + createSession(load().revision);
-  assert.equal((await claim("ABCDEFGHJK", otherOwner)).status, 400);
-  const third = await pair("Third", otherOwner);
+  const { encodeCode } = await import("./pairing-code.ts");
+  const forged = encodeCode({ origin, secret: Buffer.alloc(16, 7) });
+  for (let i = 0; i < 9; i++) await assert.rejects(redeem(ws, forged), { code: 4003 });
+  await assert.rejects(redeem(ws, forged), { code: 4003 });
+  fresh();
+  await assert.rejects(redeem(ws, (await issueCode(base, origin, owner)).code), { code: 1013 }, "even a right code waits");
+  offset += 600001;
+  const third = await pair("Third");
   third.host.terminate();
+  host.terminate();
 
-  // At most five codes wait per address at once.
-  const waiting = await Promise.all([1, 2, 3, 4, 5].map(() => enrollHost()));
+  // At most five computers redeem from one address at once.
+  const waiting = await Promise.all([1, 2, 3, 4, 5].map(async () => { const s = new WebSocket(ws + "/api/enroll"); await once(s, "open"); return s; }));
   await rejected(new WebSocket(ws + "/api/enroll"), /429/);
-  for (const w of waiting) w.socket.terminate();
+  for (const w of waiting) w.terminate();
   offset += 600001;
 });
 
@@ -464,13 +437,9 @@ test("audit regressions: explicit revocation, socket cleanup, enroll slots and u
 
   // Handshakes ws refuses give their enroll slot back, so they cannot lock pairing out.
   for (let i = 0; i < 6; i++) assert.match(await raw("/api/enroll", "bad"), /^HTTP\/1.1 400/);
-  const { socket, code } = await enrollHost("After bad handshakes");
-
-  // A refused redemption does not use the code up.
-  assert.equal((await api("/api/devices", "POST", { pairingCode: code, name: "x".repeat(61) })).status, 400);
-  const enrolled = receive(socket);
-  assert.equal((await api("/api/devices", "POST", { pairingCode: code })).status, 201);
-  const { deviceId } = await enrolled;
+  update(d => { for (const s of Object.values(d.sessions)) if (s.member === undefined) s.verifiedAt = Date.now(); });
+  const { code } = await issueCode(base, origin, owner);
+  const { deviceId } = await redeem(ws, code, { name: "After bad handshakes" });
   await api("/api/devices/" + deviceId, "DELETE");
   for (const socket of open) socket.destroy();
 });

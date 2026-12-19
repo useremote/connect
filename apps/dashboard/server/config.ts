@@ -6,7 +6,6 @@
 //   REMOTE_HOST           Interface to listen on. Default 127.0.0.1 (the chosen LAN address and 127.0.0.1 in lan mode).
 //   REMOTE_TRUST_PROXY    1 takes client addresses from X-Forwarded-For. Default: on in proxy mode, off otherwise.
 //                         Refused unless the server listens on loopback only.
-//   REMOTE_DISCOVERY      1 answers Remote Host apps on the local network (discovery.ts). Default: server.json.
 //   REMOTE_AUTH_FILE      Where the owner, passkeys and sessions are stored. Default: a per-user folder outside the
 //                         checkout (see dataFile below), so deleting or replacing the dashboard keeps its data.
 //   REMOTE_SESSION_HOURS  How long a sign-in lasts. Default 24.
@@ -68,8 +67,6 @@ export const config = {
   tls: network.tls,
   /** Take client addresses from X-Forwarded-For (activity.ts clientAddress). */
   trustProxy: network.trustProxy,
-  /** Answer LAN discovery probes (discovery.ts). */
-  discovery: network.discovery,
   dist: join(root, "dist"),
   sessionMs: (Number(process.env.REMOTE_SESSION_HOURS) || 24) * 60 * 60 * 1000,
   /** How long a passkey prompt can stay open. */

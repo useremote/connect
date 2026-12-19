@@ -16,6 +16,7 @@ const origin = "http://localhost:5173";
 // Trusting X-Forwarded-For lets the tests connect "from" any address.
 Object.assign(process.env, { REMOTE_ORIGIN: origin, REMOTE_AUTH_FILE: file, REMOTE_DATA_DIR: dir, REMOTE_TRUST_PROXY: "1" });
 const { createApp } = await import("./app.ts");
+const { issueCode, pairDevice, redeem } = await import("./pair-for-tests.ts");
 const { createSession, load, memberSession, update } = await import("./store.ts");
 const { safeNext } = await import("./http.ts");
 const { capabilities, grantPermissions } = await import("./permissions.ts");
@@ -54,18 +55,11 @@ const owner = firstCookie(setup);
 const stale = () => update(d => { for (const s of Object.values(d.sessions)) delete s.verifiedAt; });
 const fresh = () => update(d => { for (const s of Object.values(d.sessions)) s.verifiedAt = Date.now(); });
 
-async function receive(socket: WebSocket) {
-  const [payload] = await once(socket, "message", { signal: AbortSignal.timeout(3000) });
-  return JSON.parse(payload.toString());
-}
-
-async function enroll(from?: string, name = "Lab") {
+/** An open enrollment socket from this address, as a Remote Host about to redeem a code. */
+async function enroll(from?: string) {
   const socket = new WebSocket(ws + "/api/enroll", { headers: from ? { "x-forwarded-for": from } : {} });
   await once(socket, "open");
-  const reply = receive(socket);
-  socket.send(JSON.stringify({ op: "enroll", name, type: "laptop" }));
-  const { code } = await reply;
-  return { socket, code: code as string };
+  return { socket };
 }
 
 async function refusedUpgrade(from: string) {
@@ -76,11 +70,7 @@ async function refusedUpgrade(from: string) {
 
 async function pair(name = "Lab") {
   fresh();
-  const { socket, code } = await enroll(undefined, name);
-  const enrolled = receive(socket);
-  assert.equal((await api("/api/devices", "POST", { pairingCode: code })).status, 201);
-  const { deviceId } = await enrolled;
-  return deviceId as string;
+  return (await pairDevice(base, origin, owner, name)).deviceId;
 }
 
 async function expectReverify(res: Response) {
@@ -232,14 +222,12 @@ test("actions that create lasting access need a fresh verification; narrowing on
   fresh();
   assert.equal((await api(`/api/devices/${deviceId}/policy`, "PUT", { requireApproval: false, privacy: { files: true, audio: true } })).status, 204);
 
-  // Pairing: refused before the code is even tried, and the code stays valid.
+  // Pairing: no code without a fresh proof.
   stale();
-  const waiting = await enroll(undefined, "Laptop");
-  await expectReverify(await api("/api/devices", "POST", { pairingCode: waiting.code }));
+  await expectReverify(await api("/api/devices/codes", "POST", {}));
   fresh();
-  const enrolled = receive(waiting.socket);
-  assert.equal((await api("/api/devices", "POST", { pairingCode: waiting.code })).status, 201);
-  assert.equal((await enrolled).op, "enrolled");
+  const issued = await issueCode(base, origin, owner);
+  assert.equal((await redeem(ws, issued.code, { name: "Laptop" })).op, "enrolled");
 
   // Invitation cancellation cannot bypass account deletion confirmation.
   stale();
@@ -395,7 +383,7 @@ test("pairing limits count an IPv6 /64 as one client and cap a /48 (L5)", { time
   again.socket.terminate();
 });
 
-test("a computer that never asks for a code is closed after five seconds (L5)", { timeout: 10000 }, async () => {
+test("a computer that never says hello is closed after five seconds (L5)", { timeout: 10000 }, async () => {
   const socket = new WebSocket(ws + "/api/enroll", { headers: { "x-forwarded-for": "198.51.100.50" } });
   await once(socket, "open");
   const started = realNow();
@@ -404,78 +392,19 @@ test("a computer that never asks for a code is closed after five seconds (L5)", 
   assert.ok(took >= 4000 && took < 7000, `closed after ${took} ms`);
 });
 
-test("before pairing, the owner sees where the waiting computer connected from, and the code is not used up (L7)", { timeout: 10000 }, async () => {
+test("the enrollment holds a limited number of places in all, and gives them back (I-6)", { timeout: 15000 }, async () => {
   later();
-  fresh();
-  const waiting = await enroll("203.0.113.77", "Support laptop");
-  const preview = await api("/api/devices/preview", "POST", { pairingCode: waiting.code }, owner, { "x-forwarded-for": "198.51.100.1" });
-  assert.equal(preview.status, 200);
-  const body = await preview.json() as { name: string; type: string; ip: string; sameAddress: boolean; expiresAt: string };
-  assert.deepEqual([body.name, body.type, body.ip, body.sameAddress], ["Support laptop", "laptop", "203.0.113.77", false]);
-  assert.ok(Date.parse(body.expiresAt) > Date.now());
-  const same = await (await api("/api/devices/preview", "POST", { pairingCode: waiting.code }, owner, { "x-forwarded-for": "203.0.113.77" })).json() as { sameAddress: boolean };
-  assert.equal(same.sameAddress, true);
-  assert.equal((await api("/api/devices/preview", "POST", { pairingCode: "0000000000" })).status, 400);
-  // Members never see it.
-  const deviceId = load().devices[0]!.id;
-  update(d => { (d.members ??= []).push({ id: "preview", username: "preview", name: "preview", createdAt: new Date().toISOString() }); d.grants.push({ id: "m2", userId: "preview", deviceId, access: "full", expiresAt: null, inviteUntil: Date.now() + 60_000, accepted: true }); });
-  const member = "__Host-remote_session=" + memberSession("preview");
-  assert.equal((await api("/api/devices/preview", "POST", { pairingCode: waiting.code }, member)).status, 404);
-  const enrolled = receive(waiting.socket);
-  assert.equal((await api("/api/devices", "POST", { pairingCode: waiting.code })).status, 201, "the code still pairs");
-  assert.equal((await enrolled).op, "enrolled");
-});
-
-test("the pairing preview says same address only for the exact address, and same network for the rest of a /64 (A-4)", { timeout: 10000 }, async () => {
-  later();
-  fresh();
-  const waiting = await enroll("2001:db8:7:1::5", "Lab");
-  const preview = async (from: string) =>
-    (await (await api("/api/devices/preview", "POST", { pairingCode: waiting.code }, owner, { "x-forwarded-for": from })).json()) as { sameAddress: boolean; sameNetwork: boolean };
-  const neighbour = await preview("2001:db8:7:1::9");
-  assert.deepEqual([neighbour.sameAddress, neighbour.sameNetwork], [false, true], "another address in the same /64");
-  const exact = await preview("2001:DB8:7:1:0:0:0:5");
-  assert.deepEqual([exact.sameAddress, exact.sameNetwork], [true, false], "the same address, written differently");
-  const elsewhere = await preview("2001:db8:7:2::5");
-  assert.deepEqual([elsewhere.sameAddress, elsewhere.sameNetwork], [false, false]);
-  waiting.socket.terminate();
-  const v4 = await enroll("::ffff:203.0.113.5", "Lab");
-  const mapped = (await (await api("/api/devices/preview", "POST", { pairingCode: v4.code }, owner, { "x-forwarded-for": "203.0.113.5" })).json()) as { sameAddress: boolean; sameNetwork: boolean };
-  assert.deepEqual([mapped.sameAddress, mapped.sameNetwork], [true, false]);
-  v4.socket.terminate();
-});
-
-test("networks' extra enrollments may hold only a share of all places, and a /48 gets a limited number of codes an hour (I-6)", { timeout: 15000 }, async () => {
-  later();
-  const { enrollLimits } = await import("./devices.ts");
+  const { enrollLimits } = await import("./pairing.ts");
   const saved = { ...enrollLimits };
   const open: WebSocket[] = [];
-  Object.assign(enrollLimits, { total: 10, share: 0.5 });
+  Object.assign(enrollLimits, { total: 4 });
   try {
-    // One network: its first and four extra. Another: its first and one extra. Extras now hold half of ten.
-    for (let i = 1; i <= 5; i++) open.push((await enroll(`2001:db8:a:1::${i}`)).socket);
-    open.push((await enroll("2001:db8:b:1::1")).socket, (await enroll("2001:db8:b:2::1")).socket);
-    await refusedUpgrade("2001:db8:b:3::1");
-    await refusedUpgrade("2001:db8:a:2::1");
-    // A network's first still fits, so other computers can pair.
-    open.push((await enroll("2001:db8:c:1::1")).socket, (await enroll("198.51.100.20")).socket);
+    for (const from of ["198.51.100.31", "198.51.100.32", "2001:db8:f:1::1", "2001:db8:f:2::1"]) open.push((await enroll(from)).socket);
+    await refusedUpgrade("198.51.100.33");
   } finally {
     for (const socket of open) socket.terminate();
-  }
-  await new Promise(resolve => setTimeout(resolve, 100));
-  try {
-    Object.assign(enrollLimits, saved, { perNetworkHourly: 2 });
-    (await enroll("2001:db8:d:1::1")).socket.terminate();
-    (await enroll("2001:db8:d:2::1")).socket.terminate();
-    // Its third code this hour, from yet another /64 of the same /48.
-    const socket = new WebSocket(ws + "/api/enroll", { headers: { "x-forwarded-for": "2001:db8:d:3::1" } });
-    await once(socket, "open");
-    socket.send(JSON.stringify({ op: "enroll", name: "Lab", type: "laptop" }));
-    const [code] = await once(socket, "close", { signal: AbortSignal.timeout(3000) });
-    assert.equal(code, 1013);
-    // Another network is unaffected.
-    (await enroll("2001:db8:e:1::1")).socket.terminate();
-  } finally {
     Object.assign(enrollLimits, saved);
   }
+  await new Promise(resolve => setTimeout(resolve, 100));
+  (await enroll("198.51.100.33")).socket.terminate();
 });

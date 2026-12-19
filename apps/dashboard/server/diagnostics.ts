@@ -12,7 +12,6 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { AUTH_SCHEMA, activityFile, checkActivitySchema, checkAuthSchema, LOCK_FILE, LOCK_STALE_MS } from "./data-dir.ts";
 import { createBackup, listBackups } from "./backup.ts";
-import { DISCOVERY_PORT } from "./discovery.ts";
 import { defaultSettings, lanAddresses, primaryLanAddress, readSettings, resolveNetwork, settingsPath, writeSettings, type ServerSettings } from "./server-config.ts";
 import { ensureCertificate, inspectCertificate, currentNames, namesFor, renewalReason } from "./tls.ts";
 
@@ -237,7 +236,6 @@ function certificateNames(ctx: Context, settings: ServerSettings): string[] {
 
 /** The firewall rule names the fix creates. */
 export const FIREWALL_RULE = "Remote Server";
-export const DISCOVERY_RULE = "Remote Server discovery";
 
 /** The PowerShell that reports Remote Server's enabled inbound ports and the network profiles in use. */
 export const firewallQuery = `$ErrorActionPreference='SilentlyContinue'; ` +
@@ -249,16 +247,14 @@ export const firewallQuery = `$ErrorActionPreference='SilentlyContinue'; ` +
 
 /**
  * The elevated command that adds the inbound rules: private networks only, and only from computers on the same local
- * subnet (RemoteAddress LocalSubnet), TCP for the dashboard and UDP for discovery.
+ * subnet (RemoteAddress LocalSubnet), TCP for the dashboard. It also removes the UDP rule of the LAN discovery that
+ * Remote Server once had.
  */
-export function firewallFixCommand(port: number, discovery: boolean): { cmd: string; args: string[] } {
+export function firewallFixCommand(port: number): { cmd: string; args: string[] } {
   const rules = [
     `Remove-NetFirewallRule -DisplayName '${FIREWALL_RULE}' -ErrorAction SilentlyContinue`,
     `New-NetFirewallRule -DisplayName '${FIREWALL_RULE}' -Direction Inbound -Action Allow -Protocol TCP -LocalPort ${port} -Profile Private -RemoteAddress LocalSubnet | Out-Null`,
-    ...(discovery ? [
-      `Remove-NetFirewallRule -DisplayName '${DISCOVERY_RULE}' -ErrorAction SilentlyContinue`,
-      `New-NetFirewallRule -DisplayName '${DISCOVERY_RULE}' -Direction Inbound -Action Allow -Protocol UDP -LocalPort ${DISCOVERY_PORT} -Profile Private -RemoteAddress LocalSubnet | Out-Null`,
-    ] : []),
+    `Remove-NetFirewallRule -DisplayName 'Remote Server discovery' -ErrorAction SilentlyContinue`,
   ].join("; ");
   const encoded = Buffer.from(rules, "utf16le").toString("base64");
   // Start-Process -Verb RunAs shows the UAC prompt; the elevated PowerShell runs hidden and the caller waits for it.
@@ -429,7 +425,7 @@ export async function applyFix(ctx: Context, id: string, onCertificate?: (cert: 
       if (ctx.inServer) throw new FixError("Run this from Remote Server on the server computer: it needs administrator rights.");
       const { settings } = settingsOf(ctx);
       const net = resolveNetwork(settings, ctx.env);
-      const { cmd, args } = firewallFixCommand(net.port, net.discovery);
+      const { cmd, args } = firewallFixCommand(net.port);
       const out = await run(cmd, args, 120_000);
       if (out.code !== 0) throw new FixError("The firewall rule wasn't added. Windows asks for administrator approval; choose Yes to allow it.");
       return `Port ${net.port} is now allowed on private networks.`;

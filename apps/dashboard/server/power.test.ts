@@ -14,6 +14,7 @@ const origin = "http://localhost:5173";
 Object.assign(process.env, { REMOTE_ORIGIN: origin, REMOTE_AUTH_FILE: authFile, REMOTE_TEST_HEARTBEAT_MS: "100000",
   REMOTE_TEST_POWER_ANSWER_MS: "300" });
 const { createApp } = await import("./app.ts");
+const { pairDevice } = await import("./pair-for-tests.ts");
 const { load, update, createSession, memberSession } = await import("./store.ts");
 const server = createApp().listen(0, "127.0.0.1");
 await once(server, "listening");
@@ -52,14 +53,8 @@ async function next(socket: WebSocket, ms = 1000): Promise<Record<string, unknow
 }
 
 async function pair(name: string) {
-  const enrolling = new WebSocket(ws + "/api/enroll");
-  await once(enrolling, "open");
-  const code = next(enrolling);
-  enrolling.send(JSON.stringify({ op: "enroll", name, type: "desktop" }));
-  const enrolled = (async () => { await code; return next(enrolling); })();
-  const { code: pairingCode } = (await code)!;
-  assert.equal((await api("/api/devices", "POST", { pairingCode })).status, 201);
-  const { deviceId, credential } = (await enrolled)! as { deviceId: string; credential: string };
+  update(d => { for (const s of Object.values(d.sessions)) if (s.member === undefined) s.verifiedAt = Date.now(); });
+  const { deviceId, credential } = await pairDevice(base, origin, owner, name);
   return { id: deviceId, credential };
 }
 
