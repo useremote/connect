@@ -334,7 +334,17 @@ export function NoSettingsDialog({ open, onOpenChange }: { open: boolean; onOpen
  * one key at a time; a control that sets several keys calls it once per key, so callers update their state with a
  * function of the previous state. A scope without fields opens the "No settings found." popup.
  */
-export function ScopeSettings({ fields: all, values, onChange, query, defaults, onResetMany, gpus, displays, advancedExtra, extra, locked, disabledReasons, showNoMatches = true, descriptions }: {
+/** A section whose reset goes somewhere other than the defaults, such as back to Automatic. */
+export interface SectionReset {
+  label: string;
+  /** The confirmation's description. */
+  description: string;
+  entries: Record<string, SettingValue>;
+}
+
+export function ScopeSettings({ fields: all, values, onChange, query, defaults, onResetMany, gpus, displays, advancedExtra, extra, locked, disabledReasons, showNoMatches = true, descriptions, notes, sectionResets }: {
+  /** A line under a setting's label in place of its help, such as whether Automatic or the person picked it. */ notes?: Record<string, string>;
+  /** Sections whose reset button does something else than return to the defaults. */ sectionResets?: Record<string, SectionReset>;
   disabledReasons?: Record<string, string | undefined>; showNoMatches?: boolean;
   /** Turns every control off. The page says why once. */ locked?: boolean;
   /** Drawn after the sections. `advancedExtra` is the older name. */ extra?: ReactNode; advancedExtra?: ReactNode;
@@ -345,7 +355,7 @@ export function ScopeSettings({ fields: all, values, onChange, query, defaults, 
 }) {
   const fields = shown(all);
   const after = extra ?? advancedExtra;
-  const [resetting, setResetting] = useState<{ title: string; entries: Record<string, SettingValue> }>();
+  const [resetting, setResetting] = useState<{ title: string; entries: Record<string, SettingValue>; custom?: SectionReset }>();
   const [popup, setPopup] = useState(fields.length === 0);
   useEffect(() => setPopup(fields.length === 0), [fields.length]);
   const sections = sectionsOf(fields);
@@ -370,9 +380,15 @@ export function ScopeSettings({ fields: all, values, onChange, query, defaults, 
           // A control another setting switches off is left out until that setting needs it.
           const live = s.fields.filter(f => isActive(f, values));
           const keys = locked || !defaults ? [] : differingKeys(live.filter(f => !disabledReasons?.[f.key] && !unavailable(f)), values, defaults);
+          const custom = sectionResets?.[s.title];
+          const customOff = !custom || locked || Object.entries(custom.entries).every(([k, v]) => values[k] === v);
           return (
             <SettingsSection key={s.title} title={s.title} description={descriptions?.[s.title]} labels={live.flatMap((f) => [f.label, f.help ?? "", f.tip ?? ""])}
-              action={defaults && onResetMany ? (
+              action={custom && onResetMany ? (
+                <Button variant="ghost" size="sm" disabled={customOff} onClick={() => setResetting({ title: s.title, entries: custom.entries, custom })}>
+                  {custom.label}
+                </Button>
+              ) : defaults && onResetMany ? (
                 <Button variant="ghost" size="sm" disabled={keys.length === 0} aria-label={`Reset ${s.title} section to defaults`}
                   onClick={() => setResetting({ title: s.title, entries: Object.fromEntries(keys.map(k => [k, defaults[k]])) })}>
                   Reset section
@@ -383,7 +399,7 @@ export function ScopeSettings({ fields: all, values, onChange, query, defaults, 
                 const own = defaults ? fieldKeys(f).filter(k => Object.hasOwn(defaults, k)) : [];
                 const differs = own.some(k => values[k] !== defaults![k]);
                 return (
-                  <SettingRow key={f.key} label={f.label} help={reason ?? f.help} tip={f.tip}>
+                  <SettingRow key={f.key} label={f.label} help={reason ?? notes?.[f.key] ?? f.help} tip={f.tip}>
                     {defaults && <FieldReset label={f.label} differs={differs} disabled={locked || !!reason}
                       onReset={() => {
                         const entries = Object.fromEntries(own.map(k => [k, defaults[k]]));
@@ -402,8 +418,8 @@ export function ScopeSettings({ fields: all, values, onChange, query, defaults, 
       <ConfirmDialog
         open={!!resetting}
         onOpenChange={o => !o && setResetting(undefined)}
-        title={`Reset ${resetting?.title.toLowerCase() ?? ""} settings?`}
-        description="Each setting in this section goes back to its default."
+        title={resetting?.custom ? `${resetting.custom.label}?` : `Reset ${resetting?.title.toLowerCase() ?? ""} settings?`}
+        description={resetting?.custom?.description ?? "Each setting in this section goes back to its default."}
         confirm="Reset"
         tone="primary"
         onConfirm={() => resetting && onResetMany?.(resetting.entries)}

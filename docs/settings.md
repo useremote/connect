@@ -37,11 +37,25 @@ The Connect button shows which mode it will request. Its menu explains why any m
 
 ### Picture and connection
 
-- Open the stream toolbar to change picture and sound settings. **Adapt to the connection** can lower bitrate, frame rate and picture size, then restore them as conditions improve. Recent Windows hosts tune an open stream. Older hosts briefly reconnect to apply each step.
-- **HDR** and **Full colour detail (4:4:4)** offer **Auto** and **Off**. Auto selects a supported format using the host, browser and display capabilities. HDR requires an HDR display and compatible 10-bit encode and decode. 4:4:4 applies to SDR.
-- The statistics panel shows values. Turn on **Advanced** for more measurements. Host engine measurements are available to the Owner with **Share system details** enabled on the host.
-- The viewer retries eligible connection drops automatically. If the host stops sharing, start it again and choose **Reconnect** in the viewer.
+Streaming is automatic. **Optimize for** in the stream toolbar picks what Automatic protects when the connection or the browser can't keep up:
+
+| Preset | Automatic resolution | When something has to give |
+| --- | --- | --- |
+| Performance | This screen, at most 1080 lines | Bitrate, then size. Frame rate never goes under 60 fps. Reacts after 100 ms of added delay. Automatic codec tries H.264 first. |
+| Balanced (default) | This screen | Bitrate, then size, then frame rate, down to 720p and 30 fps. Reacts after 150 ms. |
+| Quality | This screen | Bitrate, then frame rate, then size, never under 1080p. Reacts after 250 ms. |
+
+Automatic bitrate follows the picture size: Performance streams a third less, Quality a third more. The server's stream limits cap every value.
+
+- **Resolution**, **Frame rate**, **Bitrate** and **Latency** can each be set by hand. Each shows **Automatic** with what the stream uses, or **Manual** with a reset. **Reset to automatic** returns all four and keeps the preset. A manual bitrate is a ceiling that adaptation can still lower. **Latency: Lowest** reacts to 60 ms of added delay with any preset.
+- Adaptation lowers and raises bitrate, frame rate and size as conditions change. Recent Windows hosts tune the running stream, so steps come within seconds. Older hosts briefly reconnect for each step. A step back up waits for a quiet spell that grows after each failed attempt. The path's own round trip is the lowest of the last two minutes, so moving to a slower network stops reading as congestion. Turn off **Adapt to the connection** under **Advanced** to keep fixed settings.
+- **Advanced** in session settings holds Adapt to the connection, Allow tearing and Power saving. Codec, HDR, Full colour detail (4:4:4) and encoder settings are in the computer's settings under **Advanced**.
+- **Codec: Automatic** picks HEVC, AV1 or H.264 by what the host encodes and the browser decodes in hardware. A codec that fails to decode in a browser is skipped there for 30 days. A codec set by hand is always used, and a browser that can't decode it shows how to switch back to Automatic.
+- **HDR** and **Full colour detail (4:4:4)** offer **Auto** and **Off**. Auto selects a supported format using the host, browser and display capabilities, and retries without it if the browser rejects the format. HDR requires an HDR display and compatible 10-bit encode and decode. 4:4:4 applies to SDR.
+- The statistics panel shows bitrate, the round trip from browser to host, picture and frame rate. Turn on **Advanced** for the dashboard and host round trips, added delay, decode timing and what adaptation holds. Host engine measurements are available to the Owner with **Share system details** enabled on the host.
+- The viewer retries eligible drops 8 times over about a minute. If those run out because the computer went offline, the stream starts again by itself when the computer is back. If the host stops sharing, start it again and choose **Reconnect** in the viewer.
 - When an authorized Owner or Admin connects to a busy device, **Disconnect and connect?** names the session they would replace. If that session changes before confirmation, connect again to confirm the new session.
+- Settings saved before presets were priorities keep their values: a former Custom setup becomes the preset its bitrate followed, else Balanced, and its own values show as Manual.
 
 ### Hidden tabs
 

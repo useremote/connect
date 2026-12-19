@@ -3,7 +3,7 @@ import { defaultGlobalSettings, defaultSessionSettings, type PersonalSettings, t
 import { actions, toasts, useStore } from "../lib/store";
 import { isAdmin } from "../lib/access";
 import { isOwnerAccount } from "../lib/owner";
-import { changeSetting, connectAccessOptions, globalFields, personalFields, sessionFields } from "../lib/settings";
+import { automaticReset, changeSetting, connectAccessOptions, globalFields, overrideNotes, personalFields, sessionFields } from "../lib/settings";
 import { focusTimingsProblem } from "../lib/stream-focus";
 import { NoMatches, PageHeader, SaveBar, SearchInput, SettingRow, SettingsGroup, SettingsSearchScope, SettingsSection } from "../components/common";
 import { ScopeSettings } from "../components/scope-settings";
@@ -84,6 +84,7 @@ function General() {
       </SettingsGroup>}
       {serverMatch && <SettingsGroup id="server-settings" title="Server" forceOpen={!!q}>
         <ScopeSettings fields={serverFields} values={draft} query={query} onChange={setServer}
+          notes={overrideNotes(draft)} sectionResets={{ "Stream defaults": automaticReset }}
           defaults={defaultGlobalSettings} onResetMany={entries => setDraft(d => ({ ...d, ...entries }))} showNoMatches={false}
           extra={<UpdateChannelSection />} />
         {owner && (

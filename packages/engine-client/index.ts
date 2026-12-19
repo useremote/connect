@@ -129,6 +129,20 @@ export function chooseCodec(setting: unknown, host?: EncoderReport, viewer?: Dec
   return usable.sort((a, b) => rank(a) - rank(b) || AUTO_ORDER.indexOf(a) - AUTO_ORDER.indexOf(b))[0] ?? "h264";
 }
 
+/** The presets that steer automatic streaming, Balanced first: the default and the settings of before presets. */
+export const STREAM_PRESETS = ["balanced", "performance", "quality"] as const;
+export type StreamPreset = typeof STREAM_PRESETS[number];
+export const isStreamPreset = (x: unknown): x is StreamPreset => (STREAM_PRESETS as readonly unknown[]).includes(x);
+
+/**
+ * The tallest picture Automatic resolution asks for under a preset, in lines of its shorter side, or 0 for the viewer's
+ * own screen. Performance stays at 1080 lines, the size every hardware encoder and decoder keeps up with at high frame
+ * rates. A resolution the person picks is never capped by this.
+ */
+export function presetMaxHeight(preset: unknown) {
+  return preset === "performance" ? 1080 : 0;
+}
+
 /** `codecs` carries the host's and the viewer's reports for an automatic codec. */
 export function colorCapabilities(device: Settings, host?: EncoderReport, viewer?: DecoderReport) {
   const wish = readEncoderGpu(device.encoder_gpu);
@@ -173,7 +187,10 @@ export function streamConfig(server: Settings, device: Settings, viewer: Setting
   const [w, h] = aspect.split(":").map(Number);
   const width = Math.round(size.height * w / h / 2) * 2;
   const [maxWidth, maxHeight] = resolutionLimit(server.max_allowed_stream_resolution ?? "0x0");
-  const ratio = Math.min(1, (maxWidth || 8192) / width, (maxHeight || 8192) / size.height);
+  // Automatic resolution under a preset with a ceiling: the screen's size, scaled down to it on its shorter side.
+  const presetLines = choice.mode === "device" ? presetMaxHeight(viewer.stream_preset) : 0;
+  const ratio = Math.min(1, (maxWidth || 8192) / width, (maxHeight || 8192) / size.height,
+    presetLines ? presetLines / Math.min(width, size.height) : 1);
   const height = Math.floor(size.height * ratio / 2) * 2;
   const auto = streamBitrateKbps(height, aspect, streamBitratePreset(viewer), requestHdr && codecs.displayHdr !== false);
   const fps = integer(viewer.stream_fps, 0, 240, 0);

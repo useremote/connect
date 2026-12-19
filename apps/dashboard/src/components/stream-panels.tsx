@@ -2,11 +2,13 @@ import { useRef, useState, type ReactNode } from "react";
 import { Button } from "@cloudflare/kumo/components/button";
 import { Loader } from "@cloudflare/kumo/components/loader";
 import { Popover } from "@cloudflare/kumo/components/popover";
+import { Select } from "@cloudflare/kumo/components/select";
 import { Slider } from "@cloudflare/kumo/components/slider";
 import { Switch } from "@cloudflare/kumo/components/switch";
 import { Text } from "@cloudflare/kumo/components/text";
 import { Tooltip } from "@cloudflare/kumo/components/tooltip";
-import { SlidersHorizontalIcon, SpeakerHighIcon, SpeakerSlashIcon, XIcon } from "@phosphor-icons/react";
+import { ArrowCounterClockwiseIcon, SlidersHorizontalIcon, SpeakerHighIcon, SpeakerSlashIcon, XIcon } from "@phosphor-icons/react";
+import { SelectWithCustom } from "@remote/ui/select-with-custom";
 import { hasPendingStreamSettings, restartStream, resumeStream, type ViewerStats } from "../lib/stream";
 import { isOwnerAccount } from "../lib/owner";
 import { actions, failed, toasts, useStore } from "../lib/store";
@@ -15,7 +17,8 @@ import { accessAtMost, accessLabel, accessModes } from "../lib/access";
 import { hostLevelLimit } from "../pages/connect";
 import { ConfirmDialog } from "./common";
 import { CustomSelect } from "./custom-select";
-import { sessionFields } from "../lib/settings";
+import { PRESET_HELP, PRESET_OPTIONS, sessionFields } from "../lib/settings";
+import { AUTOMATIC, automatic, isManual, OVERRIDE_KEYS, overrideNote, presetOf, type LiveStream } from "../lib/stream-policy";
 import { OrientationControl, ResolutionControl } from "./stream-display-controls";
 import type { Access, SessionSettings } from "../lib/types";
 
@@ -41,17 +44,22 @@ export function StreamStatsPanel({ stats, onClose }: { stats: ViewerStats | unde
   };
   const host = stats?.engine;
   const picture = [stats?.resolution?.replace(" x ", " × "), stats?.codec].filter(Boolean).join(" · ");
+  // The whole network path: this browser to the dashboard, and the dashboard to the computer when it reports it.
+  const roundTrip = t?.rttMs === undefined ? undefined : t.rttMs + (t.hostRttMs ?? 0);
   const simple: Row[] = [
     ["Connection", stats?.bitrate],
-    ["Delay", ms(t?.rttMs)],
+    ["Round trip", ms(roundTrip === undefined ? undefined : Math.round(roundTrip))],
     ["Picture", picture || undefined],
     ["Smoothness", fps(t?.shownFps)],
   ];
   const details: Row[] = [
+    ["Dashboard round trip", ms(t?.rttMs)],
+    ["Added delay", ms(t?.queueDelayMs)],
     ["Host round trip", ms(t?.hostRttMs)],
     ["Decode time", ms(t?.decodeMs)],
     ["Arrival jitter", ms(t?.jitterMs)],
     ["Dropped frames", t && String(t.droppedTotal)],
+    ["Adaptation", stats?.adapt ? (stats.adapt.enabled ? stats.adapt.held ?? "Full quality" : "Off") : undefined],
   ];
   if (owner) {
     details.push(
@@ -147,6 +155,24 @@ function Field({ label, children }: { label: string; children: ReactNode }) {
   );
 }
 
+/** A setting Automatic picks: its name with a reset while it is Manual, its control, and what Automatic picked. */
+function OverrideField({ label, manual, note, onReset, children }: { label: string; manual: boolean; note: string; onReset: () => void; children: ReactNode }) {
+  return (
+    <div role="group" aria-label={label} className="grid gap-1.5">
+      <div className="flex min-h-7 items-center justify-between gap-2">
+        <span aria-hidden className="text-sm text-kumo-default">{label}</span>
+        {manual && (
+          <Tooltip content="Back to Automatic" side="left" render={
+            <Button variant="ghost" size="sm" shape="square" aria-label={`Set ${label} to Automatic`} icon={<ArrowCounterClockwiseIcon />} onClick={onReset} />
+          } />
+        )}
+      </div>
+      {children}
+      <span className="text-xs text-kumo-subtle">{note}</span>
+    </div>
+  );
+}
+
 const accessText: Record<Access, string> = {
   view: "You can watch. Keyboard and mouse input stop.",
   user: "Keyboard and mouse work. Elevated keys and administrator windows stay off.",
@@ -204,8 +230,18 @@ export function StreamControls({ deviceId, stats, onAdvanced }: { deviceId: stri
     }
   };
   const set = <K extends keyof SessionSettings>(key: K, value: SessionSettings[K]) => actions.setSessionSetting(deviceId, key, value);
+  const setMany = (entries: Record<string, unknown>) => { for (const [k, v] of Object.entries(entries)) set(k as keyof SessionSettings, v as never); };
   // Resolution and frame rate reach the host only when the stream starts again.
   const pending = hasPendingStreamSettings(stats, s);
+  const preset = presetOf(s);
+  // What the running stream uses, for the notes under each setting.
+  const live: LiveStream | undefined = stats?.phase === "Connected" ? {
+    resolution: stats.resolution, fps: stats.adapt?.peakFps || undefined,
+    ceilingKbps: stats.adapt?.ceilingKbps || undefined, adaptedKbps: stats.adapt?.kbps,
+  } : undefined;
+  const override = (key: string) => ({ manual: isManual(key, s), note: overrideNote(key, s, live), onReset: () => setMany(AUTOMATIC[key]) });
+  const anyManual = OVERRIDE_KEYS.some(k => isManual(k, s));
+  const bitrate = sessionFields.find(f => f.key === "stream_bitrate")!;
   return (
     <>
     <Popover open={open} onOpenChange={setOpen}>
@@ -215,16 +251,43 @@ export function StreamControls({ deviceId, stats, onAdvanced }: { deviceId: stri
         <div ref={selectPortal} className="relative z-10" />
         <div className="max-h-[var(--available-height)] overflow-y-auto">
           <div className="grid gap-3 px-4 py-3">
-            <Popover.Title className="text-base font-semibold">Stream</Popover.Title>
-            <Field label="Resolution">
-              <ResolutionControl deviceId={deviceId} stats={stats} s={s} container={selectPortal} />
+            <div className="flex items-center justify-between gap-2">
+              <Popover.Title className="text-base font-semibold">Stream</Popover.Title>
+              <Button variant="ghost" size="sm" disabled={!anyManual} onClick={() => setMany(automatic())}>Reset to automatic</Button>
+            </div>
+            <Field label="Optimize for">
+              <div role="group" aria-label="Optimize for" className={segmentTrack}>
+                {PRESET_OPTIONS.map(([value, label]) => (
+                  <Button key={String(value)} variant="ghost" size="sm" className={segmentButton} aria-pressed={preset === value}
+                    onClick={() => set("stream_preset", String(value))}>{label}</Button>
+                ))}
+              </div>
+              <span className="text-xs text-kumo-subtle">{PRESET_HELP[preset]}</span>
             </Field>
+            <OverrideField label="Resolution" {...override("stream_resolution")}>
+              <ResolutionControl deviceId={deviceId} stats={stats} s={s} container={selectPortal} />
+            </OverrideField>
             <Field label="Orientation">
               <OrientationControl deviceId={deviceId} stats={stats} container={selectPortal} />
             </Field>
-            <Field label="Frame rate">
+            <OverrideField label="Frame rate" {...override("stream_fps")}>
               <CustomSelect field={sessionFields.find(f => f.key === "stream_fps")!} container={selectPortal} className="w-full" value={s.stream_fps} onChange={v => set("stream_fps", Number(v))} />
-            </Field>
+            </OverrideField>
+            <OverrideField label="Bitrate" {...override("stream_bitrate")}>
+              <SelectWithCustom label="Bitrate" className="w-full" container={selectPortal} value={s.stream_bitrate_auto ? "auto" : "custom"} items={{ auto: "Automatic" }}
+                onValueChange={next => set("stream_bitrate_auto", next !== "custom")}
+                custom={{
+                  type: "number", label: "Bitrate, custom", value: String(Math.round(s.stream_bitrate / 1000)), min: bitrate.min ?? 1, max: bitrate.max ?? 150, unit: "Mbps",
+                  onChange: next => {
+                    const n = Number(next);
+                    if (next.trim() !== "" && Number.isInteger(n) && n >= (bitrate.min ?? 1) && n <= (bitrate.max ?? 150)) set("stream_bitrate", n * 1000);
+                  },
+                }} />
+            </OverrideField>
+            <OverrideField label="Latency" {...override("stream_latency")}>
+              <Select aria-label="Latency" className="w-full" container={selectPortal} value={s.stream_latency} items={{ auto: "Automatic", lowest: "Lowest" }}
+                onValueChange={v => set("stream_latency", String(v))} />
+            </OverrideField>
             <Field label="Scaling">
               <div role="group" aria-label="Scaling mode" className={segmentTrack}>
                   {scalingOptions.map(([value, label]) => (

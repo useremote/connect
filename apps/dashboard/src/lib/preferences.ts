@@ -5,7 +5,7 @@ import type { SessionSettings } from "./types.ts";
 const portable = new Set([
   "stream_resolution", "stream_height", "stream_aspect", "stream_fps", "stream_bitrate", "stream_bitrate_auto",
   "stream_custom_width", "stream_custom_height", "show_performance_stats", "invert_wheel", "mouse_sensitivity",
-  "stream_scale", "playback_volume", "playback_muted", "stream_adaptive",
+  "stream_scale", "playback_volume", "playback_muted", "stream_adaptive", "stream_preset", "stream_latency",
 ]);
 
 function valid(key: string, value: unknown) {

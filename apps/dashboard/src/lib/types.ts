@@ -1,6 +1,8 @@
 // Data shapes for every screen. The app starts with no records: real data arrives through
 // `hydrate()` in store.ts, filled by your Backend implementation (see backend.ts).
 
+import { migrateStreamSettings } from "./stream-policy.ts";
+
 export type DeviceType = "desktop" | "laptop" | "server" | "mini-pc" | "monitor" | "tv" | "console" | "tablet" | "phone" | "vm";
 export type DeviceStatus = "online" | "connected" | "offline";
 
@@ -347,6 +349,7 @@ export const defaultGlobalSettings = {
   stream_bitrate_auto: true,
   stream_bitrate: 20000,
   stream_adaptive: true,
+  stream_latency: "auto",
   video_enhancement: "on",
   video_codec: "auto",
   hdr_enabled: true,
@@ -404,8 +407,9 @@ export const defaultSessionSettings = {
   stream_fps: 0,
   stream_bitrate: 20000,
   stream_bitrate_auto: true,
-  // Remote's own keys, not the engine's: adaptation, scaling and local playback.
+  // Remote's own keys, not the engine's: adaptation, its delay budget, scaling and local playback.
   stream_adaptive: true,
+  stream_latency: "auto",
   stream_scale: "fit",
   playback_volume: 100,
   playback_muted: false,
@@ -425,8 +429,9 @@ export type SessionSettings = typeof defaultSessionSettings;
 /** Keep only the known keys of a stored object, with the right type, filling gaps from `defaults`. */
 export function normalizeSettings<T extends Record<string, SettingValue>>(defaults: T, raw: unknown): T {
   const out: Record<string, SettingValue> = { ...defaults };
+  // Stream settings saved before presets were priorities are brought forward first (stream-policy.ts).
   if (raw && typeof raw === "object")
-    for (const [k, v] of Object.entries(raw as Record<string, unknown>)) if (Object.hasOwn(defaults, k) && typeof v === typeof defaults[k]) out[k] = (k === "stream_resolution" && typeof v === "string" && v.startsWith("auto") ? "device" : v) as SettingValue;
+    for (const [k, v] of Object.entries(migrateStreamSettings(raw as Record<string, unknown>))) if (Object.hasOwn(defaults, k) && typeof v === typeof defaults[k]) out[k] = v as SettingValue;
   return out as T;
 }
 

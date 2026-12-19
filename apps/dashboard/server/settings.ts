@@ -1,5 +1,5 @@
 import { encoderTuning, readEncoderGpu, resolutionLimit } from "@remote/engine-client";
-import { allows, deviceFields, globalFields, connectAccessOptions, legacyStreamPreset, personalFields, sessionFields, type Field } from "../src/lib/settings.ts";
+import { allows, deviceFields, globalFields, connectAccessOptions, personalFields, sessionFields, type Field } from "../src/lib/settings.ts";
 import { defaultDeviceSettings, normalizeSettings, defaultSessionSettings, type PersonalSettings, type SettingValue } from "../src/lib/types.ts";
 import { HttpError, cookies, jsonBody, send, type Routes } from "./http.ts";
 import { config } from "./config.ts";
@@ -32,7 +32,7 @@ function valid(field: Field, value: unknown) {
 export function viewerSettings(raw: Record<string, unknown>) {
   const prefs = normalizeSettings(defaultSessionSettings, raw);
   const safe: Record<string, SettingValue> = {};
-  for (const field of [...sessionFields, legacyStreamPreset]) {
+  for (const field of sessionFields) {
     const v = prefs[field.key as keyof typeof prefs];
     if (valid(field, v)) safe[field.key] = v;
   }
@@ -46,7 +46,7 @@ export function viewerSettings(raw: Record<string, unknown>) {
 
 export function checkedSettings(scope: "global" | "device", raw: unknown) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new HttpError(400, "Invalid settings.");
-  const fields = scope === "global" ? [...globalFields, legacyStreamPreset] : deviceFields;
+  const fields = scope === "global" ? globalFields : deviceFields;
   const out: Record<string, SettingValue> = {};
   for (const [key, value] of Object.entries(raw)) {
     if (removedKeys.has(key)) continue;
@@ -84,7 +84,7 @@ export const preferenceRoutes: Routes = {
     for (const [key, value] of Object.entries(raw)) {
       // Touchscreen input was removed. A page from before still sends its keys: ignored, like the saved ones.
       if (removedPreferences.has(key)) continue;
-      const field = [...personalFields, ...sessionFields, legacyStreamPreset].find(f => f.key === key);
+      const field = [...personalFields, ...sessionFields].find(f => f.key === key);
       if (!field || !valid(field, value)) throw new HttpError(400, "Unknown or invalid personal preference.");
       next[key] = value as SettingValue;
     }

@@ -12,7 +12,7 @@ import { isOwnerAccount } from "../lib/owner";
 import { isAdmin } from "../lib/access";
 import type { Device, DeviceSettings, SessionSettings } from "../lib/types";
 import { defaultDeviceSettings, normalizeSettings } from "../lib/types";
-import { sessionFields, changeSetting, deviceFields } from "../lib/settings";
+import { automaticReset, sessionFields, changeSetting, deviceFields, overrideNotes, QUALITY } from "../lib/settings";
 import { navigate } from "../lib/router";
 import { actions, openDialog, toasts, useStore } from "../lib/store";
 import { deviceIcon } from "../lib/icons";
@@ -320,7 +320,7 @@ export function DeviceSettingsPage({ id }: { id: string }) {
   const viewerGroup = matches(viewerWords) && (
     <SettingsGroup key="viewer" id="viewer-settings" title="Viewer preferences" forceOpen={!!q} description="Saved in this browser.">
       <ScopeSettings fields={sessionFields} values={viewer} query={query} onChange={(key, value) => setViewer(v => changeSetting(v, key, value))}
-        defaults={defaults} onResetMany={values => setViewer(v => ({ ...v, ...values }))} showNoMatches={false} />
+        notes={overrideNotes(viewer)} sectionResets={{ [QUALITY]: automaticReset }} defaults={defaults} onResetMany={values => setViewer(v => ({ ...v, ...values }))} showNoMatches={false} />
     </SettingsGroup>
   );
 

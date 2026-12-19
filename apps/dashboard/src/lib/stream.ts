@@ -5,6 +5,7 @@ import { bindingFor, bindingsOf, comboLines, type Binding } from "./shortcuts";
 import { transferMessage } from "./transfer";
 import { StreamMeter, type TelemetrySample } from "./stream-telemetry";
 import { Adapter, autoBitrateKbps, type AdaptOverrides, type Pressure } from "./stream-adapt";
+import { policyFor } from "./stream-policy";
 import { HELD_REASON, tuneLine } from "./stream-focus";
 import { isOwnerAccount } from "./owner";
 import { COLOR_PROFILES, readEngineStats, streamBitratePreset, STREAM_RESTART_CLOSE, type ColorProfile, type DecoderReport, type EngineStats } from "@remote/engine-client";
@@ -49,10 +50,16 @@ export interface ViewerStats extends StreamStats {
   liveTune?: boolean;
   /** The server lowered this stream because the tab has been in the background. */
   throttled?: boolean;
+  /** The stream ended after its retries ran out for a reason that can pass, such as the host going offline. */
+  retryable?: boolean;
   adapt?: {
     enabled: boolean;
     /** The ceiling adaptation works under, in kbps. */
     ceilingKbps: number;
+    /** The bitrate adaptation holds the stream at now, in kbps. */
+    kbps: number;
+    /** The highest frame rate the stream has reached. A still desktop sends fewer frames, so this is not the current rate. */
+    peakFps: number;
     manualCeiling: boolean;
     /** What adaptation holds now, or undefined at full quality. */
     held?: string;
@@ -65,7 +72,8 @@ export function videoKey(s: SessionSettings) {
   const dimensions = s.stream_resolution === "custom" ? [s.stream_custom_width, s.stream_custom_height]
     : s.stream_resolution === "fixed" ? [s.stream_height, s.stream_aspect] : [];
   const bitrate = s.stream_bitrate_auto ? streamBitratePreset(s) : s.stream_bitrate;
-  return JSON.stringify([s.stream_preset === "performance", s.stream_resolution, dimensions, s.stream_fps, bitrate, s.power_save, s.tearing_enabled]);
+  // The preset decides Automatic's resolution ceiling, bitrate share and codec order at the start of a stream.
+  return JSON.stringify([s.stream_preset, s.stream_resolution, dimensions, s.stream_fps, bitrate, s.power_save, s.tearing_enabled]);
 }
 
 export function hasPendingStreamSettings(stats: ViewerStats | undefined, settings: SessionSettings) {
@@ -383,7 +391,7 @@ async function openStream(id: string, requestedAccess: Access, signal?: AbortSig
   const liveHost = device?.health?.liveTune === true;
   const screenWidth = Math.round(innerWidth * devicePixelRatio), screenHeight = Math.round(innerHeight * devicePixelRatio);
   const decoders = await decoderReport(screenWidth, screenHeight, prefs.stream_fps || 60,
-    prefs.stream_bitrate_auto ? autoBitrateKbps(screenWidth, screenHeight, prefs.stream_bitrate_preset) : prefs.stream_bitrate);
+    prefs.stream_bitrate_auto ? autoBitrateKbps(screenWidth, screenHeight, streamBitratePreset(prefs)) : prefs.stream_bitrate);
   const algorithm = () => {
     const settings = sessionSettingsFor(id);
     if (settings.power_save || settings.video_enhancement !== "on") return "off";
@@ -459,7 +467,7 @@ async function openStream(id: string, requestedAccess: Access, signal?: AbortSig
         // A report older than a few polls is stale: the overlay closed, the host stopped answering or the display changed.
         engine: engineStats && performance.now() - engineStats.at < 5000 ? engineStats.stats : undefined,
         adapt: adapter && {
-          enabled: s.stream_adaptive, ceilingKbps: adapter.limits.ceilingKbps, manualCeiling: !prefs.stream_bitrate_auto,
+          enabled: s.stream_adaptive, ceilingKbps: adapter.limits.ceilingKbps, kbps: adapter.tune().kbps, peakFps: adapter.observedFps, manualCeiling: !prefs.stream_bitrate_auto,
           held: adapter.describe(), pressure: adapter.pressure,
         },
       };
@@ -479,18 +487,22 @@ async function openStream(id: string, requestedAccess: Access, signal?: AbortSig
       if (current && current !== adapter) {
         adapter = current;
         // A new adapter takes its limits from this stream. One that adapted keeps them, so steps up
-        // return to where the session began.
+        // return to where the session began. The ceiling is the server's: the automatic estimate for the picture
+        // as it arrives (HDR only when the stream is HDR) or the manual bitrate, within the owner's maximum.
         if (!adapter.adapted) {
-          adapter.limits = {
-            ceilingKbps: prefs.stream_bitrate_auto ? autoBitrateKbps(decodedWidth, decodedHeight, streamBitratePreset(prefs), device?.settings.hdr_enabled) : prefs.stream_bitrate,
-            baseHeight: decodedHeight, baseFps: prefs.stream_fps,
-          };
+          const estimate = prefs.stream_bitrate_auto ? autoBitrateKbps(decodedWidth, decodedHeight, streamBitratePreset(prefs), colorFormat === "hdr") : prefs.stream_bitrate;
+          const limit = Number(getState().server.max_allowed_bitrate) * 1000;
+          adapter.limits = { ceilingKbps: limit > 0 ? Math.min(estimate, limit) : estimate, baseHeight: decodedHeight, baseFps: prefs.stream_fps };
         }
         adapter.connected(now);
       }
+      if (adapter) adapter.live = player.liveTune;
       report();
       if (!adapter || !player.onRestart) return;
       const saved = sessionSettingsFor(id);
+      // Latency changes the delay budget of a running stream. The preset is part of the stream's settings (videoKey),
+      // so while this adapter serves the stream it is still the preset the adapter started with.
+      if (videoKey(saved) === settingsKey) adapter.policy = policyFor(saved);
       if (document.hidden || throttled || !saved.stream_adaptive || videoKey(saved) !== settingsKey) {
         adapter.connected(now);
         // Adaptation switched off while the stream is lowered: a host that can, goes back to full quality at once.
@@ -623,6 +635,9 @@ async function openStream(id: string, requestedAccess: Access, signal?: AbortSig
       const again = failed in failedCodecs();
       noteFailedCodec(failed);
       const reason = "This browser could not decode the " + (codecNames[codec] ?? "video") + " stream.";
+      // A codec the device names is kept by the server (engine-client chooseCodec), so another try fails the same way.
+      const chosen = device?.settings.video_codec;
+      if (!profile && chosen === codec) return finish(reason + " Set Codec to Automatic in this computer's settings.");
       if (failed !== "h264" && !again) {
         if (started && player.onDrop) {
           const drop = player.onDrop;
@@ -846,7 +861,7 @@ export function mountStream(id: string, el: HTMLElement, requestedAccess: Access
   let previousDisplay: number | undefined;
   // The previous stream's picture, kept on screen while a restart connects.
   let leftover: (() => void) | void;
-  const fresh = (settingsKey: string) => adapters.set(id, { settingsKey, controller: new Adapter({ ceilingKbps: 0, baseHeight: 0, baseFps: 0 }) });
+  const fresh = (settingsKey: string) => adapters.set(id, { settingsKey, controller: new Adapter({ ceilingKbps: 0, baseHeight: 0, baseFps: 0 }, policyFor(sessionSettingsFor(id))) });
   const clear = () => {
     el.replaceChildren();
     leftover?.();
@@ -949,7 +964,7 @@ export function mountStream(id: string, el: HTMLElement, requestedAccess: Access
         clear();
         // Out of retries: the stream ended for good and the page offers a Reconnect button.
         const message = e.retry ? `Couldn't reconnect after ${MAX_RETRIES} tries. ${e.message}` : e.message;
-        publish(id, { phase: "Disconnected", endedReason: message, message });
+        publish(id, { phase: "Disconnected", endedReason: message, message, retryable: !!e.retry });
       }
     });
   };

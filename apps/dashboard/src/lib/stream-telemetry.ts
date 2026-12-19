@@ -22,7 +22,7 @@ export interface TelemetrySample {
   rttMs?: number;
   /** Latest dashboard-to-host round trip, when reported by the dashboard. */
   hostRttMs?: number;
-  /** Lowest round trip seen: the path without queueing. */
+  /** Lowest round trip of the last two to four minutes: the path without queueing (BASE_WINDOW_MS). */
   rttBaseMs?: number;
   /** Round trip above the lowest, an estimate of additional delay along the dashboard path. */
   queueDelayMs?: number;
@@ -40,6 +40,12 @@ export interface TelemetrySample {
 
 const RING = 256;
 const STALL_MS = 2000;
+/**
+ * How long the lowest round trip stands for the path. A path that gets slower for good (another network, a roaming
+ * laptop) otherwise reads as queueing for the rest of the stream, and adaptation lowers it to the bottom and keeps it
+ * there. Two minutes is long enough that ordinary congestion, which adaptation answers within seconds, never raises it.
+ */
+export const BASE_WINDOW_MS = 120_000;
 
 /** Median of the first `n` values of `a`, sorted in place. */
 function median(a: Float64Array, n: number): number | undefined {
@@ -68,10 +74,14 @@ export class StreamMeter {
   private hostRtt?: number;
   private rtt?: number;
   private rttBase?: number;
+  /** The lowest round trip of the window that started at `windowStart`, which replaces the base when it ends. */
+  private windowMin?: number;
+  private windowStart: number;
   private pingAt?: number;
 
   constructor(now: number, rttBase?: number) {
     this.start = now;
+    this.windowStart = now;
     this.rttBase = rttBase;
   }
 
@@ -110,7 +120,12 @@ export class StreamMeter {
     if (this.pingAt === undefined) return;
     this.hostRtt = typeof hostRtt === 'number' && Number.isFinite(hostRtt) && hostRtt >= 0 ? hostRtt : undefined;
     this.rtt = now - this.pingAt;
-    this.rttBase = this.rttBase === undefined ? this.rtt : Math.min(this.rttBase, this.rtt);
+    this.windowMin = Math.min(this.windowMin ?? this.rtt, this.rtt);
+    if (now - this.windowStart >= BASE_WINDOW_MS) {
+      this.rttBase = this.windowMin;
+      this.windowMin = undefined;
+      this.windowStart = now;
+    } else this.rttBase = this.rttBase === undefined ? this.rtt : Math.min(this.rttBase, this.rtt);
     this.pingAt = undefined;
   }
 

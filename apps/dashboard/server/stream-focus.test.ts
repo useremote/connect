@@ -6,6 +6,7 @@ import {
   backgroundTune, BACKGROUND, focusStage, focusTimings, focusTimingsProblem, FOCUS_DEFAULTS, fullTune, Holds, readTune, sameTune, tuneLine,
 } from "../src/lib/stream-focus.ts";
 import { Adapter, bitrateAt, timing } from "../src/lib/stream-adapt.ts";
+import { policyFor } from "../src/lib/stream-policy.ts";
 import type { TelemetrySample } from "../src/lib/stream-telemetry.ts";
 
 const S = 1000, MIN = 60_000;
@@ -117,8 +118,9 @@ const sample = (over: Partial<TelemetrySample> = {}): TelemetrySample => ({
 });
 
 test("adaptation lowers bitrate first for the network, then size, then frame rate, and raises them back in reverse", () => {
-  Object.assign(timing, { graceMs: 0, window: 2, downAfter: 2, cooldownMs: 0, holdMs: 10, maxHoldMs: 100 });
-  const adapter = new Adapter({ ceilingKbps: 20_000, baseHeight: 1080, baseFps: 60 });
+  Object.assign(timing, { graceMs: 0, window: 2, cooldownMs: 0, holdMs: 10, maxHoldMs: 100 });
+  const quick = { ...policyFor({}), downAfter: 2 };
+  const adapter = new Adapter({ ceilingKbps: 20_000, baseHeight: 1080, baseFps: 60 }, quick);
   adapter.connected(0);
   let now = 0;
   const feed = (s: TelemetrySample, times = 2) => {
@@ -150,7 +152,7 @@ test("adaptation lowers bitrate first for the network, then size, then frame rat
   assert.deepEqual(ups, ["fps", "resolution", "bitrate", "bitrate", "bitrate", "bitrate"]);
   assert.deepEqual(adapter.tune(), { kbps: 20_000, fps: 0, scale: 100 });
   // A decoder that cannot keep up drops pixels and frames before bits.
-  const slow = new Adapter({ ceilingKbps: 20_000, baseHeight: 1440, baseFps: 60 });
+  const slow = new Adapter({ ceilingKbps: 20_000, baseHeight: 1440, baseFps: 60 }, quick);
   slow.connected(0);
   now = 0;
   const behind = sample({ decodeQueue: 8 });

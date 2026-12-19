@@ -35,7 +35,7 @@ import { AccessPill } from "../components/access-countdown";
 import { ShortcutReferenceDialog, ShortcutSettings } from "../components/shortcut-reference";
 import { TransferMenu, TransferOverlay } from "../components/transfer";
 import { StreamControls, StreamStatsPanel, StreamStatus } from "../components/stream-panels";
-import { sessionDialogFields } from "../lib/settings";
+import { sessionAdvancedFields, sessionDialogFields } from "../lib/settings";
 import { combos } from "../lib/shortcuts";
 import { BRAND } from "../lib/brand";
 
@@ -114,6 +114,7 @@ function SessionSettingsDialog({ open, onOpenChange, deviceId, deviceName, stats
           <div className="min-h-0 flex-1 overflow-y-auto border-t border-kumo-hairline px-8 py-5">
             <div className="grid gap-6">
             <ScopeSettings fields={sessionDialogFields} extra={<AdvancedSection forceOpen={!!query.trim()}>
+              <ScopeSettings fields={sessionAdvancedFields} showNoMatches={false} values={settings} query={query} onChange={(k, v) => actions.setSessionSetting(deviceId, k as keyof SessionSettings, v as never)} defaults={getState().sessionDefaults} onResetMany={entries => actions.restoreSessionSettings(deviceId, { ...settings, ...entries } as SessionSettings)} />
               <ShortcutSettings deviceId={deviceId} onReference={() => setReferenceOpen(true)} />
               <PreferenceBackup deviceId={deviceId} />
             </AdvancedSection>} values={settings} query={query} onChange={(k, v) => actions.setSessionSetting(deviceId, k as keyof SessionSettings, v as never)} defaults={getState().sessionDefaults} onResetMany={entries => actions.restoreSessionSettings(deviceId, { ...settings, ...entries } as SessionSettings)} />
@@ -318,6 +319,14 @@ export function SessionPage({ id, requestedAccess = defaultConnectAccess }: { id
     setAgain((n) => n + 1);
   };
 
+  // A stream that ran out of retries because the computer went away starts again by itself once it is back.
+  const ready = !!device && device.status !== "offline" && device.health?.enabled !== false;
+  const wasReady = useRef(ready);
+  useEffect(() => {
+    if (ready && !wasReady.current && stats?.phase === "Disconnected" && stats.retryable) reconnect();
+    wasReady.current = ready;
+  }, [ready, stats?.phase, stats?.retryable]);
+
   // The stream client renders into this element.
   useEffect(() => {
     if (!streamRef.current || !deviceById(id)) return;
@@ -465,7 +474,7 @@ export function SessionPage({ id, requestedAccess = defaultConnectAccess }: { id
 
         {statsOpen && <StreamStatsPanel onClose={() => actions.setSessionSetting(device.id, "show_performance_stats", false)} stats={stats} />}
 
-        <StreamStatus stats={stats} deviceId={device.id} ready={device.status !== "offline" && device.health?.enabled !== false} onReconnect={reconnect} />
+        <StreamStatus stats={stats} deviceId={device.id} ready={ready} onReconnect={reconnect} />
         <TransferOverlay deviceId={device.id} deviceName={device.name} />
         {/* Flex with auto margins centres an actual-size picture and still scrolls to every edge of a larger one. */}
         <div ref={streamRef} className="absolute inset-0 flex overflow-auto" />
