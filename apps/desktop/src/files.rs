@@ -85,28 +85,116 @@ mod restricted {
 
     pub(super) fn enter() -> Result<Guard, Reason> {
         const DENY: Reason = "admin-required";
-        // A split-token administrator has a linked UAC-filtered token. An elevated
-        // service or unsplit administrator without one cannot serve User requests.
+        let source = user_token();
+        // Tests on an elevated account without a filtered token (GitHub's Windows runners) use a stand-in for it.
+        #[cfg(test)]
+        let source = source.or_else(|e| test::stand_in().ok_or(e));
+        let source = source?;
+        unsafe {
+            let mut raw = null_mut();
+            if DuplicateToken(source.as_raw_handle(), SecurityImpersonation, &mut raw) == 0 { return Err(DENY); }
+            let token = OwnedHandle::from_raw_handle(raw);
+            if SetThreadToken(null(), token.as_raw_handle()) == 0 { return Err(DENY); }
+            Ok(Guard)
+        }
+    }
+
+    fn elevated(token: &OwnedHandle) -> Result<bool, Reason> {
+        let mut info = TOKEN_ELEVATION::default();
+        let mut len = 0;
+        // SAFETY: a valid token handle and an out buffer of the stated size.
+        if unsafe { GetTokenInformation(token.as_raw_handle(), TokenElevation, (&raw mut info).cast(), size_of_val(&info) as u32, &mut len) } == 0 { return Err("admin-required"); }
+        Ok(info.TokenIsElevated != 0)
+    }
+
+    /// This user's token without administrator rights. A split-token administrator has a linked UAC-filtered
+    /// token. An elevated service or unsplit administrator without one cannot serve User requests.
+    pub(super) fn user_token() -> Result<OwnedHandle, Reason> {
+        const DENY: Reason = "admin-required";
         unsafe {
             let mut raw = null_mut();
             if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &mut raw) == 0 { return Err(DENY); }
             let process = OwnedHandle::from_raw_handle(raw);
-            let elevated = |token: &OwnedHandle| {
-                let mut info = TOKEN_ELEVATION::default();
-                let mut len = 0;
-                if GetTokenInformation(token.as_raw_handle(), TokenElevation, (&raw mut info).cast(), size_of_val(&info) as u32, &mut len) == 0 { return Err(DENY); }
-                Ok(info.TokenIsElevated != 0)
-            };
             let source = if elevated(&process)? {
                 let mut link = TOKEN_LINKED_TOKEN::default();
                 let mut len = 0;
                 if GetTokenInformation(process.as_raw_handle(), TokenLinkedToken, (&raw mut link).cast(), size_of_val(&link) as u32, &mut len) == 0 { return Err(DENY); }
                 OwnedHandle::from_raw_handle(link.LinkedToken)
             } else { process };
-            if elevated(&source)? || DuplicateToken(source.as_raw_handle(), SecurityImpersonation, &mut raw) == 0 { return Err(DENY); }
-            let token = OwnedHandle::from_raw_handle(raw);
-            if SetThreadToken(null(), token.as_raw_handle()) == 0 { return Err(DENY); }
-            Ok(Guard)
+            if elevated(&source)? { return Err(DENY); }
+            Ok(source)
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) mod test {
+        use super::*;
+        use windows_sys::Win32::Foundation::LocalFree;
+
+        /// Whether this process is an elevated administrator without a linked filtered token, where user_token()
+        /// refuses by design.
+        pub fn unsplit_elevated() -> bool {
+            unsafe {
+                let mut raw = null_mut();
+                if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw) == 0 { return false; }
+                let process = OwnedHandle::from_raw_handle(raw);
+                if !elevated(&process).unwrap_or(false) { return false; }
+                let mut link = TOKEN_LINKED_TOKEN::default();
+                let mut len = 0;
+                if GetTokenInformation(process.as_raw_handle(), TokenLinkedToken, (&raw mut link).cast(), size_of_val(&link) as u32, &mut len) == 0 { return true; }
+                let linked = OwnedHandle::from_raw_handle(link.LinkedToken);
+                elevated(&linked).unwrap_or(true)
+            }
+        }
+
+        /// What UAC's filtered token is, built from this process token: Administrators for deny only, no
+        /// privileges beyond change notify, medium integrity. Only where the real one is missing.
+        pub fn stand_in() -> Option<OwnedHandle> {
+            if !unsplit_elevated() { return None; }
+            let token = filtered()?;
+            println!("note: elevated without a filtered token; the User identity is a restricted stand-in");
+            Some(token)
+        }
+
+        pub fn filtered() -> Option<OwnedHandle> {
+            unsafe {
+                let mut raw = null_mut();
+                if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT, &mut raw) == 0 { return None; }
+                let process = OwnedHandle::from_raw_handle(raw);
+                let mut admins = [0u8; 68];
+                let mut size = admins.len() as u32;
+                if CreateWellKnownSid(WinBuiltinAdministratorsSid, null_mut(), admins.as_mut_ptr().cast(), &mut size) == 0 { return None; }
+                let disable = SID_AND_ATTRIBUTES { Sid: admins.as_mut_ptr().cast(), Attributes: 0 };
+                let mut restricted = null_mut();
+                if CreateRestrictedToken(process.as_raw_handle(), DISABLE_MAX_PRIVILEGE | LUA_TOKEN, 1, &disable, 0, null(), 0, null(), &mut restricted) == 0 { return None; }
+                let token = OwnedHandle::from_raw_handle(restricted);
+                let mut medium = null_mut();
+                let sddl: Vec<u16> = "S-1-16-8192".encode_utf16().chain(Some(0)).collect();
+                if windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW(sddl.as_ptr(), &mut medium) == 0 { return None; }
+                let label = TOKEN_MANDATORY_LABEL { Label: SID_AND_ATTRIBUTES { Sid: medium, Attributes: 0x20 /* SE_GROUP_INTEGRITY */ } };
+                let ok = SetTokenInformation(token.as_raw_handle(), TokenIntegrityLevel, (&raw const label).cast(),
+                    (size_of_val(&label) + GetLengthSid(medium) as usize) as u32) != 0;
+                LocalFree(medium);
+                ok.then_some(token)
+            }
+        }
+
+        /// Whether `token` has Administrators enabled (not just for deny).
+        pub fn is_admin(token: &OwnedHandle) -> bool {
+            unsafe {
+                let mut raw = null_mut();
+                if DuplicateToken(token.as_raw_handle(), SecurityIdentification, &mut raw) == 0 { return true; }
+                let check = OwnedHandle::from_raw_handle(raw);
+                let mut admins = [0u8; 68];
+                let mut size = admins.len() as u32;
+                if CreateWellKnownSid(WinBuiltinAdministratorsSid, null_mut(), admins.as_mut_ptr().cast(), &mut size) == 0 { return true; }
+                let mut member = 0;
+                CheckTokenMembership(check.as_raw_handle(), admins.as_mut_ptr().cast(), &mut member) == 0 || member != 0
+            }
+        }
+
+        pub fn is_elevated(token: &OwnedHandle) -> bool {
+            elevated(token).unwrap_or(true)
         }
     }
 }
@@ -1009,6 +1097,29 @@ mod tests {
         (READ.load(Ordering::SeqCst), WRITE.load(Ordering::SeqCst))
     }
     const ID: &str = "abababababababababababababababab";
+
+    #[cfg(windows)]
+    #[test]
+    fn the_user_identity_is_never_an_administrator() {
+        use restricted::test::*;
+        // Production: an elevated process without a filtered token refuses User requests; any other gets a
+        // non-elevated token without Administrators.
+        match restricted::user_token() {
+            Ok(token) => {
+                assert!(!unsplit_elevated());
+                assert!(!is_elevated(&token) && !is_admin(&token), "the User identity holds no administrator rights");
+            }
+            Err(reason) => {
+                assert!(unsplit_elevated(), "only an unsplit elevated process lacks a User identity");
+                assert_eq!(reason, "admin-required");
+                println!("note: elevated without a filtered token; User requests are refused, as on such a host");
+            }
+        }
+        // The stand-in the other tests use on such a process holds no administrator rights either.
+        let stand_in = filtered().expect("a restricted token");
+        assert!(!is_elevated(&stand_in) && !is_admin(&stand_in));
+    }
+
     const XID: &str = "0123456789abcdef";
 
     fn setup() -> (Files, tempfile::TempDir, PathBuf) {

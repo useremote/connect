@@ -297,8 +297,49 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("host-policy.json");
         fs::write(&file, r#"{"level":"administrative"}"#).unwrap();
+        // An elevated process (GitHub's runners) makes files Administrators own: those count.
+        if owned_by_administrators(&file) && owned_by_administrators(dir.path()) {
+            assert_eq!(read(&file), Some(Level::Administrative), "an Administrators-owned policy counts");
+        } else {
+            println!("note: not elevated; an Administrators-owned policy can't be made here");
+        }
+        // The user's own SID as owner, as a standard user's or a filtered token's file has it.
+        own_by_this_user(&file);
+        assert!(!owned_by_administrators(&file));
         assert_eq!(read(&file), Some(Level::View));
         assert_eq!(read(&dir.path().join("none.json")), None);
+    }
+
+    #[cfg(windows)]
+    fn own_by_this_user(path: &Path) {
+        use std::os::windows::{ffi::OsStrExt, io::{AsRawHandle, FromRawHandle, OwnedHandle}};
+        use windows_sys::Win32::{
+            Foundation::ERROR_SUCCESS,
+            Security::{Authorization::{SetNamedSecurityInfoW, SE_FILE_OBJECT}, GetTokenInformation, TokenUser, OWNER_SECURITY_INFORMATION, TOKEN_QUERY, TOKEN_USER},
+            System::Threading::{GetCurrentProcess, OpenProcessToken},
+        };
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        // SAFETY: a token handle owned here, an aligned buffer large enough for TOKEN_USER and its SID, and a
+        // NUL-terminated path.
+        unsafe {
+            let mut raw = std::ptr::null_mut();
+            assert_ne!(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw), 0);
+            let token = OwnedHandle::from_raw_handle(raw);
+            let mut buffer = [0u64; 32];
+            let mut len = 0;
+            assert_ne!(GetTokenInformation(token.as_raw_handle(), TokenUser, buffer.as_mut_ptr().cast(), size_of_val(&buffer) as u32, &mut len), 0);
+            let user = &*buffer.as_ptr().cast::<TOKEN_USER>();
+            assert_eq!(SetNamedSecurityInfoW(wide.as_ptr(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, user.User.Sid,
+                std::ptr::null_mut(), std::ptr::null(), std::ptr::null()), ERROR_SUCCESS);
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn own_by_this_user(_: &Path) {}
+
+    #[cfg(not(windows))]
+    fn owned_by_administrators(_: &Path) -> bool {
+        false
     }
 
     #[test]
