@@ -17,6 +17,7 @@ import { revalidateTerminals, terminalHost, terminalMessage, terminalServer, ter
 import { filesDenied, filesFrame, filesHost, filesMessage, filesServer, filesUpgrade, revalidateFiles } from "./files.ts";
 import { backgroundTune, focusStage, focusTimings, fullTune, HELD_REASON, Holds, readTune, sameTune, type Tune, type TuneCeiling } from "../src/lib/stream-focus.ts";
 import { adminsAddDevices, enrollUpgrade, mayAddDevices, pairingRoutes, removeAfterLabel, REMOVE_AFTER, type RemoveAfter } from "./pairing.ts";
+import { administrators, notify, resolve } from "./notifications.ts";
 import { blocks, cacheMedia, mayTakeIdleSeat, mediaReady, newMedia, type Media, type Seat } from "./sessions.ts";
 import { accessUntil, capabilities, grantFor, grantPermissions, isAccess, lower, maxAccess, mayTerminal, overrideRows, permissionsFor, permitsLine, policy, prunePermissions, rank, type Capabilities } from "./permissions.ts";
 
@@ -260,6 +261,7 @@ function stop(host: Host, code: number = Close.ended, reason = code === Close.ho
   if (!which) return;
   if (which !== host.viewer) return leave(host, which, code, reason);
   const viewer = which;
+  endApproval(viewer, code);
   delete host.viewer;
   delete host.media;
   delete host.restrict;
@@ -287,10 +289,30 @@ function stop(host: Host, code: number = Close.ended, reason = code === Close.ho
   if (!viewer.pending) announce(host, `${viewer.user} ${code === Close.rejoin ? "handed over control" : "left"}`);
 }
 
+/** A request still waiting for an administrator ends with its connection: denied, or expired for everyone it was shown to. */
+function endApproval(viewer: Viewer, code: number) {
+  if (viewer.pending && !viewer.pending.local) resolve("approval:" + viewer.id, code === Close.denied ? "denied" : "expired");
+}
+
+/** The account that owns a device (pairing.ts ownerId), or the Owner for devices paired before ownership. */
+function deviceOwner(d: AuthData, deviceId: string) {
+  return d.devices.find(x => x.id === deviceId)?.ownerId ?? ownerUserId(d);
+}
+
+/** Tells a device's owner it came online or went offline: one item per device, replaced each time. */
+function presence(deviceId: string, name: string, online: boolean) {
+  try {
+    const d = load();
+    if (!d.owner || !d.devices.some(x => x.id === deviceId)) return;
+    notify([deviceOwner(d, deviceId)], { kind: "presence", key: "presence:" + deviceId, deviceId, title: `${name} is ${online ? "online" : "offline"}` });
+  } catch { /* the account file is busy: presence is not worth failing for */ }
+}
+
 /** One watcher leaves; the stream goes on for the others. `quiet` when the whole stream ends, which announces once. */
 function leave(host: Host, viewer: Viewer, code: number, reason: string, quiet = false) {
   if (!host.watchers.includes(viewer)) return;
   host.watchers = host.watchers.filter(w => w !== viewer);
+  endApproval(viewer, code);
   const now = Date.now();
   keepResumable(viewer, code, reason, now);
   if (!viewer.pending) {
@@ -498,6 +520,7 @@ function register(socket: WebSocket, deviceId: string, owner: string, name: stri
   }
   const host: Host = { socket, watchers: [], seen: Date.now(), credentialHash };
   activity(owner, name, "Device", "Connected", name, deviceId, ip);
+  presence(deviceId, name, true);
   const timing: NonNullable<ReturnType<typeof hostTiming.get>> = { sent: -1 };
   hostTiming.set(socket, timing);
   socket.on("pong", data => {
@@ -520,6 +543,7 @@ function register(socket: WebSocket, deviceId: string, owner: string, name: stri
     if (hosts.get(deviceId) === host) {
       hosts.delete(deviceId);
       activity(owner, name, "Device", "Disconnected", name, deviceId, ip);
+      presence(deviceId, name, false);
     }
   });
   socket.on("message", (data, binary) => {
@@ -737,7 +761,11 @@ function attach(socket: WebSocket, token: string, deviceId: string, client: stri
       // the new stream. A request still waiting for approval simply ends.
       const handOver = takeover || idleSeat;
       stop(host, handOver ? Close.rejoin : Close.ended, takeover ? "Ended by administrator takeover" : idleSeat ? `${person.name} took control` : "Administrator connected");
-      if (takeover) activity(d.owner!.id, person.name, "Session", `Took over ${previous.user}'s session`, device.name, deviceId, ip);
+      if (takeover) {
+        activity(d.owner!.id, person.name, "Session", `Took over ${previous.user}'s session`, device.name, deviceId, ip);
+        notify([previous.person, deviceOwner(d, deviceId)].filter(p => p !== person.id),
+          { kind: "control", deviceId, title: `${person.name} took control of ${device.name}`, body: `${previous.user} was in control and now watches.` });
+      }
     }
     if (join) host.watchers.push(viewer);
     else host.viewer = viewer;
@@ -832,6 +860,9 @@ function attach(socket: WebSocket, token: string, deviceId: string, client: stri
     if (policy(d, deviceId).requireApproval && !admin && !approved) {
       viewer.pending = { codec, options, displayId: device.settings.displayId ?? -1, expires: now + APPROVAL_MS };
       activity(viewer.owner, memberLabel(d, person.id), "User", `Approval requested for ${access} access`, device.name, deviceId, ip);
+      // Shown to everyone who may approve; the first answer resolves it for all of them.
+      notify(administrators(d), { kind: "approval", key: "approval:" + id, ref: id, deviceId, state: "pending",
+        title: `${memberLabel(d, person.id)} asks to connect to ${device.name}`, body: access === "view" ? "View only" : access === "full" ? "Administrative" : "Control" });
       socket.send(JSON.stringify({ pending: "approval" }));
       return;
     }
@@ -1024,6 +1055,8 @@ function receiveEmergencyLock(socket: WebSocket, deviceId: string, owner: string
       const device = data.devices.find(device => device.id === deviceId);
       if (data.owner?.id !== owner || device?.credentialHash !== credentialHash) return socket.close(Close.denied);
       recordEmergencyLock(owner, deviceId, device.name, event.id, event.locked, event.at, ip);
+      notify([ownerUserId(data), deviceOwner(data, deviceId)], { kind: "security", key: "lock:" + event.id, deviceId,
+        title: `Emergency lock ${event.locked ? "turned on" : "turned off"} on ${device.name}` });
       socket.send(JSON.stringify({ op: "emergency-lock-recorded", id: event.id }), () => socket.close());
     } catch {
       socket.close(1011, "Unable to record emergency lock event");
@@ -1450,7 +1483,10 @@ export const deviceRoutes: Routes = {
       const label = person ? memberLabel(d, person.id) : v.user;
       const now = Date.now();
       for (const [key, until] of denials) if (until <= now) denials.delete(key);
-      if (pending) denials.set(v.person + ":" + v.deviceId, now + DENIAL_COOLDOWN_MS);
+      if (pending) {
+        denials.set(v.person + ":" + v.deviceId, now + DENIAL_COOLDOWN_MS);
+        resolve("approval:" + v.id, "denied", you.name);
+      }
       stop(host, pending ? Close.denied : Close.ended, pending ? "Approval denied" : "Ended by administrator", v);
       activity(d.owner!.id, you.name, "User", pending ? `Denied ${label} access` : `Ended ${label}'s session`, v.device, v.deviceId, clientAddress(req));
     }
@@ -1483,6 +1519,7 @@ export const deviceRoutes: Routes = {
     v.approved = v.access;
     const label = memberLabel(d, identity(v.token, d)!.id);
     activity(d.owner.id, identity(session(req), d)?.name ?? d.owner.name, "User", `Approved ${label} with ${v.access} access`, v.device, v.deviceId, clientAddress(req));
+    resolve("approval:" + v.id, "completed", identity(session(req), d)?.name);
     proceed(host, v, v.pending.codec, v.pending.options, v.pending.displayId);
     send(res, 204);
   },

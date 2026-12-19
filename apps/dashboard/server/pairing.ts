@@ -18,6 +18,7 @@ import { encodeCode, enrollId, enrollProof, pairLink, pinnable, SECRET_BYTES } f
 import { PIN_PATTERN, sameMac, serverPin } from "./pairing-pin.ts";
 import { deviceDefaults } from "./settings.ts";
 import { active, hashToken, identity, load, memberAccount, ownerUserId, requireStepUp, roleOf, update, type AuthData, type Grant } from "./store.ts";
+import { administrators, notify } from "./notifications.ts";
 
 /** Close codes on /api/enroll, which Remote Host reads (apps/desktop/src/bridge.rs). */
 export const EnrollClose = { refused: 4003, update: 4426 };
@@ -123,6 +124,10 @@ function pair(entry: Issued, ip: string, name: string, type: string) {
       return { journal: d.owner.id, issuer: person };
     });
   } catch { return undefined; }
+  try {
+    const d = load();
+    notify(administrators(d).filter(p => p !== entry.issuer), { kind: "device", deviceId: id, title: `${done.issuer} added ${name}`, body: expiresAt ? `Removed after ${removeAfterLabel(entry.removeAfter!)}` : undefined });
+  } catch { /* the device is paired either way */ }
   activity(done.journal, done.issuer, "Pairing", expiresAt ? `Temporary device paired, removed after ${removeAfterLabel(entry.removeAfter!)}` : "Device paired", name, id, ip, entry.issuer);
   results.set(entry.id, { issuer: entry.issuer, deviceId: id, until: entry.until });
   return { deviceId: id, credential, ...(expiresAt ? { expiresAt } : {}) };

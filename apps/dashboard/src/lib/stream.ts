@@ -124,7 +124,10 @@ interface Player {
 // maximum (4005, after which the server picks the mode again) are retried, and so is a shared stream that changed
 // hands (4014: its controller left or was taken over), which this browser joins again.
 const retryable = (code: number) => code === 4012 || code === 1006 || code === 1001 || code === 4005 || code === 4014;
-function closeReason(code: number, pending = false, reason = "") {
+function closeReason(code: number, pending = false, reason = "", byComputer = false) {
+  // Waiting for the person at the computer (Ask me before each connection), not an administrator.
+  if (pending && byComputer && (code === 4001 || code === 4003))
+    return code === 4003 ? "The person at the computer didn't allow this connection." : "The person at the computer didn't answer in time.";
   switch (code) {
     case 4001: return pending ? "The owner did not answer in time." : "The session ended or access is no longer available.";
     case 4003: return pending ? "The owner declined this session." : "You don't have access to this device.";
@@ -460,7 +463,7 @@ async function openStream(id: string, requestedAccess: Access, signal?: AbortSig
     // The server lowers and then pauses a tab that stays away, by the time it was last in front, so it is told when
     // the tab goes and comes back. Only changes are sent: a new stream starts as in front.
     let throttled = false, reportedFront = true;
-    let shared = false, restricted = false, participants: Participant[] | undefined;
+    let shared = false, restricted = false, participants: Participant[] | undefined, byComputer = false;
     function syncFocus() {
       const front = tabInFront();
       if (front === reportedFront || !codec || closed) return;
@@ -766,7 +769,7 @@ async function openStream(id: string, requestedAccess: Access, signal?: AbortSig
         return;
       }
       finish(event.reason === "Settings are open on this computer" ? event.reason
-        : replaceSession && event.code === 4009 && event.reason !== HELD_REASON ? "Someone else is connected now. Connect again to confirm replacing them." : closeReason(event.code, pending, event.reason), retry, event.code);
+        : replaceSession && event.code === 4009 && event.reason !== HELD_REASON ? "Someone else is connected now. Connect again to confirm replacing them." : closeReason(event.code, pending, event.reason, byComputer), retry, event.code);
     };
     // An error is always followed by close, which carries the reason.
     socket.onerror = () => {};
@@ -787,11 +790,12 @@ async function openStream(id: string, requestedAccess: Access, signal?: AbortSig
           return report();
         }
         if (intro.pending === "approval" && !codec) {
-          // The owner decides; no picture can be late until they do.
+          // The owner, or the person at the computer, decides; no picture can be late until they do.
           pending = true;
+          byComputer = intro.by === "computer";
           clearTimeout(timeout);
           onPhase?.("approval");
-          publish(id, { phase: "Approval", message: "Waiting for the owner to approve this session." });
+          publish(id, { phase: "Approval", message: byComputer ? "Waiting for the person at the computer to allow this." : "Waiting for the owner to approve this session." });
           return;
         }
         if (Number.isInteger(intro.displayId)) displayId = intro.displayId;

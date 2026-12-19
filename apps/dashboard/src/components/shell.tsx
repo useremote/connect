@@ -1,3 +1,4 @@
+import { NotificationBell } from "./notifications";
 import { Keys } from "@remote/ui/keys";
 import { BuildChannelBadge } from "./build-channel-badge";
 import { forwardRef, useEffect, useState, type ComponentPropsWithoutRef, type ReactNode } from "react";
@@ -344,7 +345,10 @@ export function AppShell({ crumbs, children }: { crumbs: Crumb[]; children: Reac
             </Breadcrumbs>
           </LinkProvider>
           {/* An account with an end date sees the countdown wherever it goes. The Owner never has one. */}
-          {endsAt && <div className="ml-auto shrink-0"><AccessCountdown expiresAt={endsAt} /></div>}
+          <div className="ml-auto flex shrink-0 items-center gap-2">
+            {endsAt && <AccessCountdown expiresAt={endsAt} />}
+            <NotificationBell />
+          </div>
         </header>
         <main id="main" tabIndex={-1} className="min-h-0 flex-1 overflow-y-auto focus:outline-none">
           <div className={cx("mx-auto grid w-full grid-cols-[minmax(0,1fr)] gap-6 px-4 pt-6 pb-10 md:px-8", narrow ? "max-w-[864px]" : "max-w-[1100px]")}><StaleBanner />{children}</div>

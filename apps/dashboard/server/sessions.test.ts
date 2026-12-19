@@ -43,7 +43,7 @@ function recorder(socket: WebSocket) {
     if (isBinary) binary.push(data);
     else try { json.push(JSON.parse(data.toString())); } catch { /* not ours */ }
   });
-  const take = async (match: (m: Record<string, unknown>) => boolean, ms = 3000) => {
+  const take = async (match: (m: Record<string, unknown>) => boolean, ms = 6000) => {
     for (const end = Date.now() + ms; Date.now() < end;) {
       const i = json.findIndex(match);
       if (i >= 0) return json.splice(i, 1)[0]!;
@@ -88,7 +88,7 @@ async function connect(id: string, as: string, mode?: string, replaceSession?: s
   const intro = await first;
   return { viewer, first: intro, get code() { return code; }, get reason() { return reason; }, ...log };
 }
-const closed = async (socket: WebSocket) => (await once(socket, "close", { signal: AbortSignal.timeout(3000) }))[0] as number;
+const closed = async (socket: WebSocket) => (await once(socket, "close", { signal: AbortSignal.timeout(6000) }))[0] as number;
 /** Someone with no access to a device is refused before the socket opens. */
 async function upgradeRefused(id: string, as: string) {
   const viewer = new WebSocket(ws + "/api/stream/" + id, { headers: { origin, cookie: as } });

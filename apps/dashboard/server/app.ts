@@ -24,6 +24,7 @@ import { terminalRoutes } from "./terminal.ts";
 import { preferenceRoutes } from "./settings.ts";
 import { filesRoutes } from "./files.ts";
 import { diagnosticsRoutes } from "./diagnostics-routes.ts";
+import { notificationRoutes } from "./notifications.ts";
 import { load, identity, administrator, pendingApproval, sessionIsValid } from "./store.ts";
 
 function findRoute(routes: Routes, method: string, path: string) {
@@ -44,9 +45,9 @@ function findRoute(routes: Routes, method: string, path: string) {
 // (update.ts checks the role again). Asking for a terminal is listed so a member's attempt is refused and recorded in
 // terminal.ts, never granted.
 const selfService = Object.fromEntries(Object.entries(authRoutes).filter(([key]) => !["PATCH /api/profile", "PUT /api/password"].includes(key)));
-const common: Routes = { ...browserRoutes, ...acceptRoutes, ...memberRoutes, ...accountRoutes, ...preferenceRoutes, ...selfService, ...terminalRoutes, ...filesRoutes,
+const common: Routes = { ...browserRoutes, ...acceptRoutes, ...memberRoutes, ...accountRoutes, ...preferenceRoutes, ...selfService, ...terminalRoutes, ...filesRoutes, ...notificationRoutes,
   ...Object.fromEntries(Object.entries(deviceRoutes).filter(([key]) => memberDevices.has(key))) };
-const protectedRoutes: Routes = { ...browserRoutes, ...memberRoutes, ...accountRoutes, ...manageAccountRoutes, ...preferenceRoutes, ...authRoutes, ...updateRoutes, ...deviceRoutes, ...inviteRoutes, ...acceptRoutes, ...historyRoutes, ...permissionRoutes, ...ownershipRoutes, ...powerRoutes, ...wakeRoutes, ...terminalRoutes, ...filesRoutes, ...diagnosticsRoutes };
+const protectedRoutes: Routes = { ...browserRoutes, ...memberRoutes, ...accountRoutes, ...manageAccountRoutes, ...preferenceRoutes, ...authRoutes, ...updateRoutes, ...deviceRoutes, ...inviteRoutes, ...acceptRoutes, ...historyRoutes, ...permissionRoutes, ...ownershipRoutes, ...powerRoutes, ...wakeRoutes, ...terminalRoutes, ...filesRoutes, ...diagnosticsRoutes, ...notificationRoutes };
 
 async function api(req: IncomingMessage, res: ServerResponse, path: string, url: URL) {
   const method = req.method ?? "GET";
