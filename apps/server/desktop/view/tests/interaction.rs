@@ -1,0 +1,110 @@
+mod fixtures;
+use fixtures::Harness;
+use remote_server_view::{Msg, Page};
+use remote_ui::kumo_native::ui::{Input, Key, KeyPress};
+
+fn press(h: &mut Harness, key: Key) {
+    h.ui.input(Input::Key(KeyPress { key, ctrl: false, shift: false, alt: false }));
+}
+
+#[test]
+fn backups_reopens_with_the_saved_retention() {
+    for (flags, keep, days) in [("", "14", "14"), ("custom", "custom", "21")] {
+        let mut h = Harness::new("backups", flags);
+        h.send(Msg::Keep("custom"));
+        h.send(Msg::CustomInput("invalid".into()));
+        h.send(Msg::CustomBlur);
+        h.send(Msg::Go(Page::Overview));
+        h.send(Msg::Back);
+        assert_eq!(h.ui.app.bk.keep, keep);
+        assert_eq!(h.ui.app.bk.custom, days);
+        assert!(h.ui.app.bk.custom_error.is_empty());
+    }
+}
+
+#[test]
+fn custom_enter_then_blur_saves_only_once() {
+    let mut h = Harness::new("backups", "custom");
+    h.send(Msg::CustomInput("22".into()));
+    h.send(Msg::Keep("custom"));
+    press(&mut h, Key::Tab); // custom days
+    press(&mut h, Key::Enter);
+    assert_eq!(h.queue.borrow().len(), 1);
+    press(&mut h, Key::Tab); // blur before the save reply
+    assert_eq!(h.queue.borrow().len(), 1);
+    h.settle();
+    h.ui.send(Msg::CustomInput("23".into()));
+    h.ui.send(Msg::CustomBlur);
+    assert_eq!(h.queue.borrow().len(), 1);
+}
+
+#[test]
+fn successful_save_resets_a_draft_even_if_config_is_unchanged() {
+    let mut h = Harness::new("settings", "");
+    h.send(Msg::DraftPort(" 5173 ".into()));
+    assert!(h.ui.app.dirty());
+    h.send(Msg::SaveSettings);
+    assert!(!h.ui.app.dirty());
+    assert_eq!(h.ui.app.st.draft.port, "5173");
+}
+
+#[test]
+fn log_filter_arrows_follow_selection_and_wrap() {
+    let mut h = Harness::new("logs", "");
+    h.send(Msg::LogLevel("warn"));
+    press(&mut h, Key::Right);
+    assert_eq!(h.ui.app.log_level, "error");
+    press(&mut h, Key::Down);
+    assert_eq!(h.ui.app.log_level, "all");
+    press(&mut h, Key::Left);
+    assert_eq!(h.ui.app.log_level, "error");
+    press(&mut h, Key::Up);
+    assert_eq!(h.ui.app.log_level, "warn");
+    press(&mut h, Key::Tab);
+    press(&mut h, Key::Right);
+    assert_eq!(h.ui.app.log_level, "warn");
+}
+
+#[test]
+fn unrelated_messages_do_not_rearm_toast_timers() {
+    let mut h = Harness::new("logs", "");
+    h.send(Msg::Reply(remote_server_view::Op::SaveLogs, Ok(serde_json::json!(true))));
+    let wake = h.ui.next_wake();
+    // Make a duplicate timer observable before the existing polling timers.
+    h.ui.app.toasts.last_mut().unwrap().until = Some(std::time::Instant::now());
+    h.send(Msg::None);
+    assert_eq!(h.ui.next_wake(), wake);
+}
+
+#[test]
+fn truncated_values_are_hover_targets_at_both_window_sizes() {
+    use remote_ui::kumo::layout::{Kind, Laid};
+
+    fn center(node: &Laid, key: &str) -> Option<(f32, f32)> {
+        if matches!(&node.kind, Kind::Box(b) if b.key.as_deref() == Some(key)) {
+            let r = node.rect;
+            return Some((r.x + r.w / 2.0, r.y + r.h / 2.0));
+        }
+        node.children.iter().find_map(|child| center(child, key))
+    }
+
+    for (page, key) in [
+        ("logs", "log-message-0"),
+        ("diagnostics", "detail-settings"),
+        ("database", "db-path"),
+        ("settings", "status-Data folder"),
+        ("settings", "certificate-pin"),
+    ] {
+        for (width, height) in [(960.0, 680.0), (560.0, 420.0)] {
+            let mut h = Harness::new(page, "");
+            h.ui.resize((width, height), 1.0);
+            if page == "settings" {
+                h.ui.scroll_to("main-settings", 5000.0);
+            }
+            let (x, y) = center(h.ui.laid().unwrap(), key).unwrap_or_else(|| panic!("Missing {key}"));
+            let poll = h.ui.next_wake().unwrap();
+            h.ui.input(Input::Move(x, y));
+            assert!(h.ui.next_wake().unwrap() < poll, "No tooltip timer on {key} at {width} ({x}, {y})");
+        }
+    }
+}

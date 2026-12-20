@@ -246,6 +246,16 @@ pub struct BackupState {
     pub custom: String,
     pub custom_error: String,
     pub keep_days: u32,
+    pending_schedules: usize,
+}
+
+impl BackupState {
+    fn reset_retention(&mut self, days: u32) {
+        self.keep_days = days;
+        self.keep = if [7, 14, 30].contains(&days) { days.to_string() } else { "custom".into() };
+        self.custom = days.to_string();
+        self.custom_error.clear();
+    }
 }
 
 #[derive(Default)]
@@ -255,6 +265,7 @@ pub struct SettingsState {
     pub port_error: String,
     pub url_error: String,
     pub saving: bool,
+    reset_on_config: bool,
 }
 
 pub struct ServerView {
@@ -296,27 +307,12 @@ pub type CloseHook = Box<dyn FnMut(&mut Ctl<Msg>) -> bool>;
 pub fn url_error(v: &str) -> String {
     const ONLY: &str = "Enter only the address, starting with https://.";
     const ENTER: &str = "Enter the address, such as https://remote.example.com.";
-    let v = v.trim();
-    let Some((scheme, rest)) = v.split_once(':') else { return ENTER.into() };
-    let valid_scheme = scheme.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
-        && scheme.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c));
-    if !valid_scheme {
-        return ENTER.into();
+    let Ok(url) = url::Url::parse(v.trim()) else { return ENTER.into() };
+    if url.scheme() == "https" && matches!(url.path(), "" | "/") && url.query().unwrap_or_default().is_empty() {
+        String::new()
+    } else {
+        ONLY.into()
     }
-    if !scheme.eq_ignore_ascii_case("https") {
-        return ONLY.into();
-    }
-    let rest = rest.trim_start_matches(['/', '\\']);
-    let end = rest.find(['/', '?', '#', '\\']).unwrap_or(rest.len());
-    let host = &rest[..end];
-    let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
-    if host.is_empty() || host.contains(char::is_whitespace) || host.starts_with(':') {
-        return ENTER.into();
-    }
-    let tail = &rest[end..];
-    let tail = tail.split_once('#').map_or(tail, |(t, _)| t);
-    let (path, query) = tail.split_once('?').map_or((tail, ""), |(p, q)| (p, q));
-    if (path.is_empty() || path == "/") && query.is_empty() { String::new() } else { ONLY.into() }
 }
 
 fn parse<T: serde::de::DeserializeOwned>(v: Value) -> Result<T, serde_json::Error> {
@@ -483,7 +479,11 @@ impl ServerView {
             self.confirm = None;
             self.bk.restoring = None;
             self.bk.creating = false;
-            self.bk.custom_error.clear();
+            if next == Page::Backups {
+                if let Some(c) = &self.config {
+                    self.bk.reset_retention(c.settings.backups.keep_days);
+                }
+            }
             self.st.draft = self.st.saved.clone();
             self.clear_errors();
         }
@@ -497,17 +497,15 @@ impl ServerView {
     }
 
     fn set_config(&mut self, c: ConfigInfo) {
-        let changed = self.config.as_ref().map(|o| &o.settings) != Some(&c.settings) || self.config.is_none();
+        let changed = self.config.as_ref().map(|o| &o.settings) != Some(&c.settings);
         self.call(Op::Ignore, "set_keep_running", json!({ "on": c.settings.startup.keep_running_when_closed }));
-        if changed {
+        if changed || self.st.reset_on_config {
+            self.st.reset_on_config = false;
             self.st.saved = Draft::of(&c.settings);
             self.st.draft = self.st.saved.clone();
         }
         if self.config.as_ref().is_none_or(|o| o.settings.backups.keep_days != c.settings.backups.keep_days) {
-            let d = c.settings.backups.keep_days;
-            self.bk.keep = if [7, 14, 30].contains(&d) { d.to_string() } else { "custom".into() };
-            self.bk.custom = d.to_string();
-            self.bk.keep_days = d;
+            self.bk.reset_retention(c.settings.backups.keep_days);
         }
         self.config = Some(c);
     }
@@ -518,6 +516,7 @@ impl ServerView {
             args.push(k.into());
             args.push(v);
         }
+        self.bk.pending_schedules += 1;
         self.cli_owned(Op::Schedule(message), args);
     }
 
@@ -665,6 +664,7 @@ impl ServerView {
                 self.load_db();
             }
             Op::Schedule(message) => {
+                self.bk.pending_schedules -= 1;
                 match r {
                     Ok(_) => self.tell(message, None),
                     Err(e) => self.fail("The schedule wasn't saved", e),
@@ -678,6 +678,7 @@ impl ServerView {
                 match r {
                     Ok(v) => {
                         let restart = v["restartNeeded"].as_bool() == Some(true);
+                        self.st.reset_on_config = true;
                         self.tell("Settings saved", restart.then(|| "Restart the server to use the new network settings.".to_string()));
                         self.refresh_config();
                         self.refresh_status();
@@ -797,6 +798,7 @@ impl ServerView {
             Msg::RestartServer => self.act(Power::Restarting, &["restart"], "Server restarted", "The server didn't restart"),
             Msg::OpenDashboard(url) => self.call(Op::Open("The dashboard didn't open"), "open_url", json!({ "url": url })),
             Msg::SetupMode(m) => {
+                ctl.focus(Some(&format!("setup-mode-{m}")));
                 self.setup.mode = m;
                 self.setup.error.clear();
             }
@@ -846,7 +848,10 @@ impl ServerView {
             Msg::FixCancel => self.confirm = None,
             Msg::ExportDiagnostics => self.call(Op::ExportDiagnostics, "export_diagnostics", json!({})),
             Msg::LogQuery(q) => self.log_query = q,
-            Msg::LogLevel(l) => self.log_level = l,
+            Msg::LogLevel(l) => {
+                self.log_level = l;
+                ctl.focus(Some(&format!("log-level-{l}")));
+            }
             Msg::ExportLogs => {
                 let mut text: String = self.logs.iter().map(|l| format!("{} {} {}", l.at, l.level.to_uppercase(), l.text)).collect::<Vec<_>>().join("\n");
                 text.push('\n');
@@ -886,6 +891,7 @@ impl ServerView {
                 self.save_schedule(vec![("backups.daily", on.to_string())], if on { "Daily backups on".into() } else { "Daily backups off".into() });
             }
             Msg::Keep(v) => {
+                ctl.focus(Some(&format!("keep-{v}")));
                 self.bk.keep = v.into();
                 if v != "custom" {
                     self.save_schedule(vec![("backups.keepDays", v.to_string())], format!("Automatic backups are kept for {v} days"));
@@ -896,6 +902,10 @@ impl ServerView {
                 self.bk.custom_error.clear();
             }
             Msg::CustomBlur => {
+                // Enter submits the field and moving away can immediately submit it again.
+                if self.bk.pending_schedules != 0 {
+                    return;
+                }
                 let n = self.bk.custom.trim().parse::<u32>().ok().filter(|n| (1..=365).contains(n) && self.bk.custom.trim() == n.to_string());
                 match n {
                     None => self.bk.custom_error = "Enter 1 to 365 days.".into(),
@@ -904,6 +914,7 @@ impl ServerView {
                 }
             }
             Msg::DraftMode(m) => {
+                ctl.focus(Some(&format!("mode-{m}")));
                 let primary = self.config.as_ref().and_then(|c| c.primary_address.clone()).unwrap_or_default();
                 if m == "lan" && self.st.draft.lan_address.is_empty() {
                     self.st.draft.lan_address = primary;
@@ -920,6 +931,7 @@ impl ServerView {
                 self.clear_errors();
             }
             Msg::DraftLan(v) => {
+                ctl.focus(Some(&format!("lan-{v}")));
                 self.st.draft.lan_address = v;
                 self.clear_errors();
             }
@@ -967,8 +979,9 @@ impl App for ServerView {
 
     fn update(&mut self, msg: Msg, ctl: &mut Ctl<Msg>) {
         self.maximized = ctl.is_maximized();
+        let previous_toast = self.next_toast;
         self.handle(msg, ctl);
-        if let Some(next) = self.toasts.iter().filter_map(|t| t.until).min() {
+        for next in self.toasts.iter().rev().take_while(|t| t.id > previous_toast).filter_map(|t| t.until) {
             ctl.after(next.saturating_duration_since(Instant::now()), Msg::ToastTick);
         }
     }
@@ -993,5 +1006,10 @@ mod tests {
         assert_eq!(url_error("remote"), "Enter the address, such as https://remote.example.com.");
         assert_eq!(url_error("https://"), "Enter the address, such as https://remote.example.com.");
         assert_eq!(url_error("https://remote.example.com#top"), "");
+        assert_eq!(url_error("https://[::1]:8443/"), "");
+        assert_eq!(url_error("https://remote.example.com/app/../?"), "");
+        for invalid in ["https://remote:65536", "https://remote:abc", "https://[::1", "https://[invalid]"] {
+            assert_eq!(url_error(invalid), "Enter the address, such as https://remote.example.com.");
+        }
     }
 }

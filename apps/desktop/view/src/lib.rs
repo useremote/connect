@@ -1400,10 +1400,11 @@ impl App for HostView {
 
     fn update(&mut self, msg: Msg, ctl: &mut Ctl<Msg>) {
         self.maximized = ctl.is_maximized();
+        let previous_toast = self.next_toast;
         self.handle(msg, ctl);
         self.reconcile();
         self.take_focus(ctl);
-        if let Some(next) = self.toasts.iter().filter_map(|t| t.until).min() {
+        for next in self.toasts.iter().rev().take_while(|t| t.id > previous_toast).filter_map(|t| t.until) {
             ctl.after(next.saturating_duration_since(Instant::now()), Msg::ToastTick);
         }
     }
@@ -1493,7 +1494,10 @@ impl HostView {
             Msg::AutoEngine if !busy => self.draft.local.auto_engine = self.settings().map(|s| !s.auto_engine),
             Msg::KeepInTray if !busy => self.draft.local.keep_in_tray = self.settings().map(|s| !s.keep_in_tray),
             Msg::Notify if !busy => self.draft.local.notify_viewers = self.settings().map(|s| !s.notify_viewers),
-            Msg::Channel(c) if !busy => self.draft.local.update_channel = Some(c),
+            Msg::Channel(c) if !busy => {
+                ctl.focus(Some(&format!("channel-{c}")));
+                self.draft.local.update_channel = Some(c);
+            }
             Msg::AskFirst if !busy => self.draft.local.ask_before_connect = self.settings().map(|s| !s.ask_before_connect),
             Msg::ShareHealth if !busy => self.draft.local.share_health = self.settings().map(|s| !s.share_health),
             Msg::WakeOthers if !busy => self.draft.local.wake_others = self.settings().map(|s| !s.wake_others),
@@ -1590,7 +1594,10 @@ impl HostView {
                 }
             }
             Msg::EditName(n) => self.edit.name = n.chars().take(NAME_LIMIT).collect(),
-            Msg::EditKind(k) => self.edit.kind = k.to_string(),
+            Msg::EditKind(k) => {
+                self.edit.kind = k.to_string();
+                ctl.focus(Some(&format!("icon-{k}")));
+            }
             Msg::EditRestore => {
                 self.edit.name = self.status.as_ref().map(|s| s.system_name.clone()).unwrap_or_default();
                 self.edit.error.clear();
@@ -1632,6 +1639,7 @@ impl HostView {
                 }
             }
             Msg::SetupPreset(p) => {
+                ctl.focus(Some(&format!("preset-{p}")));
                 let available: Vec<&'static str> = SETUP_PERMISSIONS.iter().map(|(k, _)| *k).filter(|k| !self.setup_unavailable(k)).collect();
                 if let Some(s) = &mut self.setup {
                     s.preset = p.to_string();
@@ -1684,7 +1692,10 @@ impl HostView {
                 }
                 self.level.open = o;
             }
-            Msg::LevelChoice(c) => self.level.choice = c.to_string(),
+            Msg::LevelChoice(c) => {
+                ctl.focus(Some(&format!("level-{c}")));
+                self.level.choice = c.to_string();
+            }
             Msg::LevelChange => {
                 let Some(s) = &self.status else { return };
                 let waiting = if s.level_saved != s.level { &s.level_saved } else { &s.level };

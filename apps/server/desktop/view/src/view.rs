@@ -50,11 +50,15 @@ fn fact(label: &str, value: Vec<Node>, action: Option<Node>) -> Node {
     row(c)
 }
 
-fn action_row(label: &str, value: Option<String>, actions: Vec<Node>) -> Node {
+fn action_row(cx: &mut Cx<Msg>, label: &str, value: Option<String>, actions: Vec<Node>) -> Node {
     let mut c = vec![span()
         .class("grid min-w-0 flex-1 gap-0.5 text-sm")
         .child(span().text(label))
-        .child_opt(value.filter(|v| !v.is_empty()).map(|v| span().attr("role", "status").class("truncate text-kumo-subtle").text(v)))
+        .child_opt(value.filter(|v| !v.is_empty()).map(|v| {
+            let key = format!("status-{label}");
+            cx.tooltip(&key, &v);
+            span().attr("role", "status").attr("data-key", key).class("block truncate text-kumo-subtle").text(v)
+        }))
         .into()];
     c.extend(actions);
     row(c)
@@ -135,36 +139,10 @@ fn field(cx: &mut Cx<Msg>, key: &str, label: Option<&str>, value: &str, placehol
     root.into()
 }
 
-/// Kumo's Radio with each option's label keyed `<key>-<value>` so a click picks it.
-fn radio(cx: &mut Cx<Msg>, key: &str, r: Radio, values: &[String], pick: impl Fn(&str) -> Msg) -> Node {
-    let mut n = r.render();
-    if let Node::El(fs) = &mut n {
-        // Kumo 2.20 draws the legend as a plain line above the options.
-        for c in fs.children.iter_mut() {
-            if let Node::El(e) = c {
-                if e.tag == "legend" {
-                    e.tag = "div".into();
-                }
-            }
-        }
-        if let Some(Node::El(items)) = fs.children.iter_mut().find(|c| matches!(c, Node::El(e) if e.get_attr("data-kumo-part") == Some("items"))) {
-            for (i, c) in items.children.iter_mut().enumerate() {
-                if let (Node::El(label), Some(val)) = (c, values.get(i)) {
-                    let k = format!("{key}-{val}");
-                    label.attrs.push(("data-key".into(), k.clone()));
-                    cx.on_click(&k, pick(val));
-                }
-            }
-        }
-    }
-    n
-}
-
 fn segmented(cx: &mut Cx<Msg>, key: &str, legend: Option<&str>, options: &[(String, String)], value: &str, pick: impl Fn(&str) -> Msg) -> Node {
     let mut r = Radio::new(options.iter().map(|(v, l)| RadioItem::new(l.clone(), v.clone())).collect()).appearance(RadioAppearance::Segmented).horizontal().value(value);
     r.legend = legend.map(String::from);
-    let values: Vec<String> = options.iter().map(|o| o.0.clone()).collect();
-    radio(cx, key, r, &values, pick)
+    remote_ui::radio(cx, key, r, |i| pick(&options[i].0))
 }
 
 fn mode_choice(cx: &mut Cx<Msg>, key: &str, value: &str, pick: impl Fn(&str) -> Msg) -> Node {
@@ -172,8 +150,7 @@ fn mode_choice(cx: &mut Cx<Msg>, key: &str, value: &str, pick: impl Fn(&str) -> 
         .appearance(RadioAppearance::Card)
         .legend("How should the dashboard be reached?")
         .value(value);
-    let values: Vec<String> = MODES.iter().map(|m| m.0.to_string()).collect();
-    radio(cx, key, r, &values, pick)
+    remote_ui::radio(cx, key, r, |i| pick(MODES[i].0))
 }
 
 /// Kumo's default Banner: informational, no icon.
@@ -466,7 +443,7 @@ fn setup(v: &ServerView, cx: &mut Cx<Msg>, c: &ConfigInfo) -> Node {
         if let Some(code) = &r.setup_code {
             rows.push(setup_code(v, cx, code));
         }
-        rows.push(action_row("Create the owner account in the dashboard, then add your computers there.", None, vec![btn("setup-done", button("Done"))]));
+        rows.push(action_row(cx, "Create the owner account in the dashboard, then add your computers there.", None, vec![btn("setup-done", button("Done"))]));
         items.push(section("Remote Server is running", None, rows));
     } else {
         let mode = v.setup.mode.as_str();
@@ -505,12 +482,16 @@ fn check_badge(state: &str) -> (BadgeVariant, &'static str) {
     }
 }
 
-fn check_row(c: &Check, running: bool, actions: Vec<Node>) -> Node {
+fn check_row(cx: &mut Cx<Msg>, c: &Check, running: bool, actions: Vec<Node>) -> Node {
+    let key = format!("detail-{}", c.id);
+    if !running && !c.detail.is_empty() {
+        cx.tooltip(&key, &c.detail);
+    }
     let (variant, label) = check_badge(if running { "running" } else { &c.status });
     let mut kids = vec![span()
         .class("grid min-w-0 flex-1 gap-0.5 text-sm")
         .child(span().text(c.title.clone()))
-        .child(span().class("truncate text-kumo-subtle tabular-nums").text(if running { "Checking…".to_string() } else { c.detail.clone() }))
+        .child(span().attr("data-key", key).class("block truncate text-kumo-subtle tabular-nums").text(if running { "Checking…".to_string() } else { c.detail.clone() }))
         .into()];
     kids.extend(actions);
     kids.push(Badge::new(label).variant(variant).dot().render());
@@ -569,7 +550,7 @@ fn diagnostics(v: &ServerView, cx: &mut Cx<Msg>) -> Vec<Node> {
                         actions.push(btn(&k, sm(button(&f.label)).icon("wrench").disabled(v.checking || fixing)));
                     }
                     let running = v.checking || (v.fixing.is_some() && v.fixing.as_deref() == c.fix.as_ref().map(|f| f.id.as_str()));
-                    check_row(c, running, actions)
+                    check_row(cx, c, running, actions)
                 })
                 .collect()
         };
@@ -640,6 +621,8 @@ fn logs(v: &ServerView, cx: &mut Cx<Msg>) -> Vec<Node> {
         let row_class = "even:bg-kumo-elevated [--kumo-table-row-bg:var(--color-kumo-base)] even:[--kumo-table-row-bg:var(--color-kumo-elevated)]";
         let mut body = el("tbody");
         for (i, l) in shown.iter().enumerate() {
+            let key = format!("log-message-{i}");
+            cx.tooltip(&key, &l.text);
             let bg = if i % 2 == 1 { "bg-kumo-elevated" } else { "bg-kumo-base" };
             let at = fmt::parse_iso(&l.at).map_or_else(String::new, |t| fmt::clock(v.local(t)));
             let (label, class) = match l.level.as_str() {
@@ -652,7 +635,7 @@ fn logs(v: &ServerView, cx: &mut Cx<Msg>) -> Vec<Node> {
                     .class(row_class)
                     .child(el("td").class(bg).class("tabular-nums text-kumo-subtle").text(at))
                     .child(el("td").class(bg).class(class).text(label))
-                    .child(el("td").class(bg).class("truncate").text(l.text.split('\n').next().unwrap_or_default())),
+                    .child(el("td").attr("data-key", key).class(bg).class("truncate").text(l.text.split('\n').next().unwrap_or_default())),
             );
         }
         el("table")
@@ -683,7 +666,8 @@ fn database(v: &ServerView, cx: &mut Cx<Msg>) -> Vec<Node> {
     }
     cx.on_click("db-backups", Msg::Go(Page::Backups));
     let busy = v.db.busy;
-    if db.is_some() {
+    if let Some(d) = db {
+        cx.tooltip("db-path", &d.path);
         cx.on_click("db-show", Msg::DbShow);
         cx.on_click("db-open", Msg::DbOpen);
         if busy.is_none() {
@@ -712,7 +696,7 @@ fn database(v: &ServerView, cx: &mut Cx<Msg>) -> Vec<Node> {
             fact("Size", vec![span().class("tabular-nums").text(db.map_or_else(String::new, |d| fmt::size(d.bytes))).into()], None),
             fact(
                 "Location",
-                vec![span().class("truncate").text(db.map_or_else(String::new, |d| d.path.clone())).into()],
+                vec![span().attr("data-key", "db-path").class("block truncate").text(db.map_or_else(String::new, |d| d.path.clone())).into()],
                 Some(
                     span()
                         .class("flex gap-2")
@@ -721,8 +705,8 @@ fn database(v: &ServerView, cx: &mut Cx<Msg>) -> Vec<Node> {
                         .into(),
                 ),
             ),
-            action_row("Integrity", Some(integrity), vec![btn("db-check", button("Check now").loading(busy == Some("check")).disabled(busy.is_some() || db.is_none()))]),
-            action_row("Compact", Some(compact), vec![btn("db-compact", button("Compact").loading(busy == Some("compact")).disabled(busy.is_some() || db.is_none()))]),
+            action_row(cx, "Integrity", Some(integrity), vec![btn("db-check", button("Check now").loading(busy == Some("check")).disabled(busy.is_some() || db.is_none()))]),
+            action_row(cx, "Compact", Some(compact), vec![btn("db-compact", button("Compact").loading(busy == Some("compact")).disabled(busy.is_some() || db.is_none()))]),
         ],
     ));
     out
@@ -855,6 +839,7 @@ fn settings(v: &ServerView, cx: &mut Cx<Msg>, s: &Status, c: &ConfigInfo) -> Vec
         "Storage",
         None,
         vec![action_row(
+            cx,
             "Data folder",
             Some(s.data_dir.clone()),
             vec![btn(
@@ -866,7 +851,8 @@ fn settings(v: &ServerView, cx: &mut Cx<Msg>, s: &Status, c: &ConfigInfo) -> Vec
 
     let mut about = vec![fact("Remote Server", vec![span().class("tabular-nums").text(s.version.clone()).into()], None)];
     if let Some(pin) = s.pin.as_ref().filter(|p| !p.is_empty()) {
-        about.push(fact("Certificate pin", vec![span().class("truncate font-mono text-xs").text(pin.clone()).into()], None));
+        cx.tooltip("certificate-pin", pin);
+        about.push(fact("Certificate pin", vec![span().attr("data-key", "certificate-pin").class("block truncate font-mono text-xs").text(pin.clone()).into()], None));
     }
     items.push(section("About", None, about));
 

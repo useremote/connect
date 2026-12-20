@@ -581,7 +581,7 @@ fn settings(v: &HostView, cx: &mut Cx<Msg>) -> Node {
 
 /// Kumo's segmented Radio, each option keyed `<key>-<value>`.
 fn segmented(cx: &mut Cx<Msg>, key: &str, options: &[(&'static str, &str)], value: &str, disabled: bool, pick: impl Fn(&'static str) -> Msg) -> Node {
-    let mut r = Radio::new(options.iter().map(|(v, l)| {
+    let r = Radio::new(options.iter().map(|(v, l)| {
         let mut it = RadioItem::new(*l, *v);
         if disabled {
             it = it.disabled();
@@ -591,23 +591,7 @@ fn segmented(cx: &mut Cx<Msg>, key: &str, options: &[(&'static str, &str)], valu
     .appearance(RadioAppearance::Segmented)
     .horizontal()
     .value(value);
-    r.legend = None;
-    let mut n = r.render();
-    // Key each option's label so a click picks it.
-    if let Node::El(fs) = &mut n {
-        if let Some(Node::El(items)) = fs.children.iter_mut().find(|c| matches!(c, Node::El(e) if e.get_attr("data-kumo-part") == Some("items"))) {
-            for (i, c) in items.children.iter_mut().enumerate() {
-                if let (Node::El(label), Some((val, _))) = (c, options.get(i)) {
-                    let k = format!("{key}-{val}");
-                    label.attrs.push(("data-key".into(), k.clone()));
-                    if !disabled {
-                        cx.on_click(&k, pick(val));
-                    }
-                }
-            }
-        }
-    }
-    n
+    remote_ui::radio(cx, key, r, |i| pick(options[i].0))
 }
 
 fn footer(v: &HostView, cx: &mut Cx<Msg>) -> Node {
@@ -1089,9 +1073,7 @@ fn release_notes(markdown: &str) -> Node {
             notes::Block::Paragraph(t) => el("p").class("m-0").children(note_text(&t)),
             notes::Block::List(items) => el("ul")
                 .class("m-0 grid gap-1 pl-5")
-                .children(items.iter().map(|i| {
-                    el("li").class("flex gap-2").child(span().class("text-kumo-subtle -ml-3.5 w-1.5 shrink-0").text("•")).child(span().children(note_text(i)))
-                })),
+                .children(items.iter().map(|i| el("li").children(note_text(i)))),
         });
     }
     d.into()
@@ -1147,20 +1129,8 @@ fn level_dialog(v: &HostView, cx: &mut Cx<Msg>) -> Node {
     let s = v.status.as_ref();
     let current = s.map_or("control", |s| s.level.as_str());
     let waiting = s.filter(|s| s.level_saved != s.level).map_or(current, |s| s.level_saved.as_str());
-    let mut r = Radio::new(LEVELS.iter().map(|(val, label, hint)| RadioItem::new(*label, *val).description(*hint)).collect()).value(&v.level.choice);
-    r.legend = None;
-    let mut n = r.render();
-    if let Node::El(fs) = &mut n {
-        if let Some(Node::El(items)) = fs.children.iter_mut().find(|c| matches!(c, Node::El(e) if e.get_attr("data-kumo-part") == Some("items"))) {
-            for (i, c) in items.children.iter_mut().enumerate() {
-                if let Node::El(label) = c {
-                    let k = format!("level-{}", LEVELS[i].0);
-                    label.attrs.push(("data-key".into(), k.clone()));
-                    cx.on_click(&k, Msg::LevelChoice(LEVELS[i].0));
-                }
-            }
-        }
-    }
+    let r = Radio::new(LEVELS.iter().map(|(val, label, hint)| RadioItem::new(*label, *val).description(*hint)).collect()).value(&v.level.choice);
+    let n = remote_ui::radio(cx, "level", r, |i| Msg::LevelChoice(LEVELS[i].0));
     cx.on_click("level-cancel", Msg::LevelOpen(false));
     cx.on_click("level-save", Msg::LevelChange);
     dialog(
@@ -1262,11 +1232,12 @@ fn edit_dialog(v: &HostView, cx: &mut Cx<Msg>) -> Node {
     if let Some(err) = error {
         name_field = name_field.child(div().attr("role", "alert").class("text-sm leading-snug text-kumo-danger col-span-full basis-full").text(err));
     }
-    let mut grid = div().class("grid grid-cols-5 gap-2");
+    let mut grid = div().attr("role", "radiogroup").class("grid grid-cols-5 gap-2");
+    let tab_stop = DEVICE_ICONS.iter().position(|item| e.kind == item.0).unwrap_or(0);
     for (i, (kind, label, ic)) in DEVICE_ICONS.iter().enumerate() {
         let selected = e.kind == *kind;
         let key = format!("icon-{kind}");
-        cx.on_click(&key, Msg::EditKind(kind));
+        cx.on_radio(&key, i == tab_stop, Msg::EditKind(kind));
         cx.on_key(&key, move |k| {
             use remote_ui::kumo_native::ui::Key;
             let step: i32 = match k.key {
@@ -1284,6 +1255,7 @@ fn edit_dialog(v: &HostView, cx: &mut Cx<Msg>) -> Node {
             el("button")
                 .attr("type", "button")
                 .attr("role", "radio")
+                .attr("aria-checked", if selected { "true" } else { "false" })
                 .class("flex flex-col items-center gap-1.5 rounded-lg px-1 pt-3 pb-2.5 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-kumo-brand")
                 .class(if selected { "bg-kumo-tint text-kumo-default ring-2 ring-kumo-brand" } else { "bg-kumo-base text-kumo-subtle ring ring-kumo-line hover:bg-kumo-tint" })
                 .child(icon(ic).class("size-5 text-kumo-default"))

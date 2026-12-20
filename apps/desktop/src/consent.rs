@@ -14,6 +14,7 @@ pub const WAIT: Duration = Duration::from_secs(60);
 
 /// What the window shows: who, how, and the choices it may offer.
 #[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Prompt {
     pub id: String,
     pub viewer: String,
@@ -100,6 +101,21 @@ fn decide(mut allowed: Permissions, allow: bool, clipboard: bool, elevated: bool
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn prompt_round_trips_into_the_window() {
+        let prompt = Prompt {
+            id: "request".into(), viewer: "Ada".into(), access: "control",
+            clipboard: true, elevated: true, expires_at: 1_800_000_060,
+        };
+        let view: remote_host_view::Prompt = serde_json::from_value(serde_json::to_value(&prompt).unwrap()).unwrap();
+        assert_eq!(view.id, prompt.id);
+        assert_eq!(view.viewer, prompt.viewer);
+        assert_eq!(view.access, prompt.access);
+        assert_eq!(view.clipboard, prompt.clipboard);
+        assert_eq!(view.elevated, prompt.elevated);
+        assert_eq!(view.expires_at, prompt.expires_at as f64);
+    }
 
     fn local() -> Permissions { Permissions::ALL }
 

@@ -171,13 +171,14 @@ pub struct Handlers<M> {
     drag: bool,
     scroll: bool,
     focusable: bool,
+    skip_tab: bool,
     modal: Option<Option<M>>,
     selectable: bool,
 }
 
 impl<M> Default for Handlers<M> {
     fn default() -> Self {
-        Handlers { click: None, double_click: None, input: None, submit: None, blur: None, key: None, tooltip: None, drag: false, scroll: false, focusable: false, modal: None, selectable: false }
+        Handlers { click: None, double_click: None, input: None, submit: None, blur: None, key: None, tooltip: None, drag: false, scroll: false, focusable: false, skip_tab: false, modal: None, selectable: false }
     }
 }
 
@@ -200,6 +201,11 @@ impl<M: Clone> Cx<M> {
         let h = self.h(key);
         h.click = Some(msg);
         h.focusable = true;
+    }
+    /// Only the selected option in a radio group is a Tab stop. Pointer clicks still focus any option.
+    pub fn on_radio(&mut self, key: &str, selected: bool, msg: M) {
+        self.on_click(key, msg);
+        self.h(key).skip_tab = !selected;
     }
     /// A second click within the double-click time (title bars).
     pub fn on_double_click(&mut self, key: &str, msg: M) {
@@ -300,6 +306,13 @@ struct Edit {
     scroll: f32,
     /// When the caret last moved, for the blink.
     moved: Instant,
+}
+
+impl Edit {
+    fn for_field<M>(key: &str, handlers: &HashMap<String, Handlers<M>>, select_all: bool) -> Option<Self> {
+        let len = handlers.get(key)?.input.as_ref()?.0.chars().count();
+        Some(Self { key: key.into(), caret: len, anchor: if select_all { 0 } else { len }, scroll: 0.0, moved: Instant::now() })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -487,11 +500,8 @@ impl<A: App> Ui<A> {
             self.timers.push((now + d, m));
         }
         if let Some(f) = ctl.focus {
-            // As a browser's focus(): a ring only after keyboard use, and the caret at the end of a field.
-            self.set_focus(f, self.keyboard_mode);
-            if let Some(e) = &mut self.edit {
-                e.anchor = e.caret;
-            }
+            // A requested field may only exist in the next view. Keep the old handlers for blur.
+            self.move_focus(f, self.keyboard_mode);
         }
         for e in ctl.effects {
             if e == Effect::Close {
@@ -659,6 +669,10 @@ impl<A: App> Ui<A> {
             self.smooth.remove(&k);
         }
         apply_scroll(&mut laid, &mut self.scroll);
+        // Resolve app-requested focus against the new handlers, with the caret at the end.
+        if self.edit.is_none() {
+            self.edit = self.focused.as_ref().and_then(|key| Edit::for_field(key, &handlers, false));
+        }
         // The focused text field scrolls sideways to keep its caret in view.
         if let Some(edit) = &mut self.edit {
             if let Some((value, _)) = handlers.get(&edit.key).and_then(|h| h.input.as_ref()) {
@@ -685,10 +699,7 @@ impl<A: App> Ui<A> {
                 });
                 self.focused = first.cloned();
                 self.focus_visible = false;
-                self.edit = first.map(|k| {
-                    let len = handlers[k].input.as_ref().map_or(0, |i| i.0.chars().count());
-                    Edit { key: k.clone(), caret: len, anchor: 0, scroll: 0.0, moved: Instant::now() }
-                });
+                self.edit = first.and_then(|key| Edit::for_field(key, &handlers, true));
             } else if let Some(before) = self.focus_before_modal.take() {
                 self.focused = before.filter(|k| infos.contains_key(k));
                 self.edit = None;
@@ -779,7 +790,7 @@ impl<A: App> Ui<A> {
         // Kumo's tooltip: Base UI's default side (top), 10px from the trigger, flipped below when there is no room,
         // kept 5px inside the window. The arrow overlaps the popup by 2px and points at the trigger's center.
         let opts = Opts { mode: self.mode, viewport: self.size.0, viewport_h: self.size.1, ..Default::default() };
-        let popup = kumo::layout(&tooltip_popup(&text), &opts);
+        let popup = layout_tooltip(&text, &opts);
         let (w, h) = (popup.rect.w, popup.rect.h);
         let above = anchor.y - 10.0 - h >= 5.0 || anchor.y + anchor.h + 10.0 + h > self.size.1 - 5.0;
         let y = if above { anchor.y - 10.0 - h } else { anchor.y + anchor.h + 10.0 };
@@ -856,20 +867,27 @@ impl<A: App> Ui<A> {
         })
     }
 
-    fn set_focus(&mut self, key: Option<String>, visible: bool) {
+    fn move_focus(&mut self, key: Option<String>, visible: bool) -> bool {
         if key == self.focused {
-            return;
+            return false;
         }
         if let Some(msg) = self.focused.as_ref().and_then(|k| self.handlers(k)).and_then(|h| h.blur.clone()) {
             self.emit(msg);
         }
-        self.focused = key.clone();
+        self.focused = key;
         self.focus_visible = visible;
-        self.edit = key.and_then(|k| {
-            let len = self.handlers(&k)?.input.as_ref()?.0.chars().count();
-            Some(Edit { key: k, caret: len, anchor: if visible { 0 } else { len }, scroll: 0.0, moved: Instant::now() })
-        });
+        self.edit = None;
         self.dirty = true;
+        true
+    }
+
+    fn set_focus(&mut self, key: Option<String>, visible: bool) {
+        if !self.move_focus(key.clone(), visible) {
+            return;
+        }
+        if let (Some(key), Some(frame)) = (&key, &self.frame) {
+            self.edit = Edit::for_field(key, &frame.handlers, visible);
+        }
     }
 
     fn emit(&mut self, msg: A::Msg) {
@@ -1140,7 +1158,7 @@ impl<A: App> Ui<A> {
         let modal = self.modal();
         f.order
             .iter()
-            .filter(|k| f.handlers.get(*k).is_some_and(|h| h.focusable) && !f.infos.get(*k).is_some_and(|i| i.disabled))
+            .filter(|k| f.handlers.get(*k).is_some_and(|h| h.focusable && !h.skip_tab) && !f.infos.get(*k).is_some_and(|i| i.disabled))
             .filter(|k| modal.as_ref().is_none_or(|m| self.inside(k, m)))
             .cloned()
             .collect()
@@ -1580,10 +1598,45 @@ fn clip_mask(pixmap: &Pixmap, r: Rect, scale: f32) -> Option<tiny_skia::Mask> {
     Some(m)
 }
 
+/// Layout normally wraps at spaces. Split oversized tokens too, such as a Windows path
+/// or a log entry containing a long address, without losing any of their characters.
+fn layout_tooltip(value: &str, opts: &Opts) -> Laid {
+    let popup = kumo::layout(&tooltip_popup(value), opts);
+    let width = content_rect(&popup).w;
+    let Some(Laid { kind: Kind::Para(para), .. }) = first_para(&popup) else { return popup };
+    if para.pieces.iter().all(|p| p.width <= width + 1.0) {
+        return popup;
+    }
+    let ts = &para.runs[0].ts;
+    let mut wrapped = String::with_capacity(value.len());
+    for word in value.split_inclusive([' ', '\n']) {
+        let mut start = 0;
+        for (i, ch) in word.char_indices() {
+            if i > start && !ch.is_whitespace() && text::measure(&word[start..i + ch.len_utf8()], ts) > width {
+                wrapped.push('\n');
+                start = i;
+            }
+            wrapped.push(ch);
+        }
+    }
+    kumo::layout(&tooltip_popup(&wrapped), opts)
+}
+
+#[cfg(test)]
+#[test]
+fn long_tooltip_paths_fit_and_keep_every_character() {
+    let path = format!("C:/{}file.sqlite", "long-directory/".repeat(10));
+    let popup = layout_tooltip(&path, &Opts { viewport: 560.0, viewport_h: 420.0, ..Default::default() });
+    let Kind::Para(para) = &first_para(&popup).unwrap().kind else { unreachable!() };
+    assert!(popup.rect.w < 560.0);
+    assert!(para.pieces.iter().all(|p| p.width <= content_rect(&popup).w + 1.0));
+    assert_eq!(para.pieces.iter().map(|p| p.text.as_str()).collect::<String>(), path);
+}
+
 /// Kumo's tooltip popup (`kumo-tooltip-popup`).
 pub fn tooltip_popup(text: &str) -> Node {
     kumo::node::div()
-        .class("flex flex-col rounded-md bg-kumo-base px-2.5 py-1.5 text-sm text-kumo-default shadow-md outline outline-kumo-line")
+        .class("flex flex-col min-w-7 max-w-[calc(100vw-2rem)] rounded-md bg-kumo-base px-2.5 py-1.5 text-sm text-kumo-default shadow-md outline outline-kumo-line")
         .text(text.to_string())
         .into()
 }

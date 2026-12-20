@@ -43,7 +43,7 @@ cargo build --release --locked   # target/release/remote-host.exe
 
 To build a host you can run, use `npm run host` from the repository root. It initializes the engine submodule, builds `remote-engine.exe` with CMake into `apps/desktop/target/engine`, builds the release app, and copies the engine beside `remote-host.exe` (and beside a debug build, if one exists). Start the dashboard with `npm run dashboard`, then open the app and select Start. It finds the dashboard on port 5173. Select Pair and enter the code in Add device.
 
-Remote Server app, in `apps/server/desktop`: `cargo check`, `cargo test`, `cargo build --release`. It runs the CLI with Node from PATH.
+Remote Server app, in `apps/server/desktop`: `cargo check`, `cargo test`, `cargo build --release`. Debug builds use `REMOTE_SERVER_NODE` when set, then bundled Node if present, then Node from `PATH`. Release builds use only bundled Node.
 
 The windows are native: each app's `view/` crate holds its pages and behavior over `packages/remote-ui` and the Kumo port in `kumo/`. `cargo test` in a `view/` folder runs them with fixed answers, and its parity test draws each scenario to PNG files when `REMOTE_PARITY_OUT` names a folder. A plain `cargo build` produces a debug binary at `target/debug/remote-host.exe`.
 
@@ -113,8 +113,8 @@ The project uses two long-lived branches, `dev` for Dev pre-releases and `main` 
 
 | Job | Runner | Steps |
 | --- | --- | --- |
-| Dashboard and desktop UI | Ubuntu | `npm ci`, `npm run check`, `node --test apps/dashboard/server/*.test.ts`, `npm run build` |
-| Desktop host | Windows | `npm ci`, desktop UI build, `cargo check --locked`, `cargo test --locked` |
+| Dashboard | Ubuntu | `npm ci`, `npm run check`, `node --test apps/dashboard/server/*.test.ts`, `npm run build` |
+| Desktop apps | Windows | `npm ci`, tests for both native views, `cargo check --locked` and `cargo test --locked` for each app, Server CLI tests |
 | Engine submodule | Ubuntu | Recursive checkout, no missing or modified submodule, the pinned commit is in the history of `remote-engine` `main` for Stable, or `main` or `dev` for other targets |
 
 `remote-engine` is public, so the submodule needs no token.

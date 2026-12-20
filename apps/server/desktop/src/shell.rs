@@ -30,9 +30,14 @@ thread_local! {
     static TRAY: RefCell<Option<TrayIcon>> = const { RefCell::new(None) };
 }
 
-/// Runs `f` on the window's thread. False when there is no window (yet, or any more).
-pub fn on_main(f: impl FnOnce() + Send + 'static) -> bool {
-    PROXY.get().is_some_and(|p| p.run(f))
+/// The instance listener runs on its own thread. Keep its request here through startup,
+/// even when the first window starts hidden. Each proxy event finishes applying its
+/// effects before the window thread handles the next event (the acknowledgement).
+pub fn show_for_second_instance(answer: Box<dyn FnOnce() + Send>) {
+    let proxy = PROXY.wait();
+    if proxy.effect(Effect::Show) {
+        proxy.run(answer);
+    }
 }
 
 /// The window's handle, the owner of the file dialogs. 0 until the window exists.
@@ -211,6 +216,43 @@ fn handle(_: &remote_ui::kumo_native::winit::window::Window) -> isize {
 
 // ------------------------------------------------------------------ file dialogs
 
+/// A successful COM initialization belongs to this thread, including S_FALSE.
+#[cfg(windows)]
+struct ComApartment(std::marker::PhantomData<*mut ()>);
+
+#[cfg(windows)]
+impl ComApartment {
+    fn enter() -> Result<Self, String> {
+        use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+        // SAFETY: the reserved parameter is null. The guard balances each successful call.
+        let result = unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) };
+        if result < 0 {
+            return Err(format!("Couldn't initialize the file dialog (0x{result:08X})."));
+        }
+        Ok(Self(std::marker::PhantomData))
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ComApartment {
+    fn drop(&mut self) {
+        // SAFETY: the guard cannot leave the thread that entered the apartment.
+        unsafe { windows_sys::Win32::System::Com::CoUninitialize() };
+    }
+}
+
+#[cfg(windows)]
+fn dialog_failure(code: u32) -> Result<Option<PathBuf>, String> {
+    if code == 0 { Ok(None) } else { Err(format!("The file dialog failed (0x{code:04X}).")) }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn only_cancel_returns_no_file() {
+    assert_eq!(dialog_failure(0), Ok(None));
+    assert!(dialog_failure(0x3003).unwrap_err().contains("3003"));
+}
+
 /// A filter for the Windows dialogs: "Kind\0*.ext\0\0".
 #[cfg(windows)]
 fn filter(kind: &str, ext: &str) -> Vec<u16> {
@@ -220,7 +262,8 @@ fn filter(kind: &str, ext: &str) -> Vec<u16> {
 /// The Windows save dialog, owned by the window. None when the person cancels.
 #[cfg(windows)]
 pub fn save_dialog(name: &str, kind: &str) -> Result<Option<PathBuf>, String> {
-    use windows_sys::Win32::{System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx}, UI::Controls::Dialogs::*};
+    use windows_sys::Win32::UI::Controls::Dialogs::*;
+    let _apartment = ComApartment::enter()?;
     let ext = std::path::Path::new(name).extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
     let mut buffer = vec![0u16; 32768];
     for (i, c) in name.encode_utf16().take(buffer.len() - 1).enumerate() {
@@ -230,7 +273,6 @@ pub fn save_dialog(name: &str, kind: &str) -> Result<Option<PathBuf>, String> {
     let def_ext: Vec<u16> = ext.encode_utf16().chain([0]).collect();
     // SAFETY: the struct points at buffers that live through the call; the lengths are theirs.
     unsafe {
-        CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
         let mut dialog: OPENFILENAMEW = std::mem::zeroed();
         dialog.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
         dialog.hwndOwner = hwnd() as _;
@@ -242,7 +284,7 @@ pub fn save_dialog(name: &str, kind: &str) -> Result<Option<PathBuf>, String> {
         }
         dialog.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER | OFN_DONTADDTORECENT;
         if GetSaveFileNameW(&mut dialog) == 0 {
-            return Ok(None);
+            return dialog_failure(CommDlgExtendedError());
         }
     }
     let len = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
@@ -252,12 +294,12 @@ pub fn save_dialog(name: &str, kind: &str) -> Result<Option<PathBuf>, String> {
 /// The Windows open dialog for one existing file of a kind, owned by the window. None when the person cancels.
 #[cfg(windows)]
 pub fn open_dialog(kind: &str, ext: &str) -> Result<Option<PathBuf>, String> {
-    use windows_sys::Win32::{System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx}, UI::Controls::Dialogs::*};
+    use windows_sys::Win32::UI::Controls::Dialogs::*;
+    let _apartment = ComApartment::enter()?;
     let mut buffer = vec![0u16; 32768];
     let filter = filter(kind, ext);
     // SAFETY: as in save_dialog.
     unsafe {
-        CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
         let mut dialog: OPENFILENAMEW = std::mem::zeroed();
         dialog.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
         dialog.hwndOwner = hwnd() as _;
@@ -266,7 +308,7 @@ pub fn open_dialog(kind: &str, ext: &str) -> Result<Option<PathBuf>, String> {
         dialog.lpstrFilter = filter.as_ptr();
         dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER | OFN_DONTADDTORECENT;
         if GetOpenFileNameW(&mut dialog) == 0 {
-            return Ok(None);
+            return dialog_failure(CommDlgExtendedError());
         }
     }
     let len = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());

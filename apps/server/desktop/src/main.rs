@@ -585,23 +585,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let minimized = args.iter().any(|a| a == "--minimized");
     let autostart = args.iter().any(|a| a == "--autostart");
-    let claim = claim_instance(!minimized, std::time::Duration::from_secs(5), |answer| {
-        // Answers once the window's thread has brought it forward: a copy whose window thread hangs never does.
-        let answer = std::sync::Arc::new(std::sync::Mutex::new(Some(answer)));
-        let later = answer.clone();
-        let queued = shell::on_main(move || {
-            shell::show_main();
-            if let Some(a) = later.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                a();
-            }
-        });
-        if !queued {
-            // Still starting: its window shows by itself.
-            if let Some(a) = answer.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                a();
-            }
-        }
-    });
+    let claim = claim_instance(!minimized, std::time::Duration::from_secs(5), shell::show_for_second_instance);
     match claim {
         Claim::First => {}
         Claim::Answered => return,

@@ -5,11 +5,45 @@
 
 pub use kumo_native;
 pub use kumo_native::kumo;
-use kumo_native::kumo::components::{Badge, BadgeVariant, Button, ButtonShape, ButtonVariant, Size};
+use kumo_native::kumo::components::{Badge, BadgeVariant, Button, ButtonShape, ButtonVariant, Radio, Size};
 use kumo_native::kumo::node::{div, el, icon, span, Component, El, Icon, Node, Vector};
 use kumo_native::kumo::theme::Mode;
-use kumo_native::ui::{keyed, Cx};
+use kumo_native::ui::{keyed, Cx, Key};
 use std::time::Instant;
+
+/// Key Kumo's radio labels and give each group one Tab stop. The selection message
+/// moves focus to the picked label (`<key>-<value>`) for the next arrow press.
+pub fn radio<M: Clone + 'static>(cx: &mut Cx<M>, key: &str, radio: Radio, pick: impl Fn(usize) -> M) -> Node {
+    let mut node = radio.render();
+    let Node::El(fieldset) = &mut node else { return node };
+    let enabled: Vec<_> = radio.items.iter().enumerate().filter_map(|(i, item)| (!item.disabled).then_some(i)).collect();
+    let selected = enabled.iter().position(|&i| Some(&radio.items[i].value) == radio.value.as_ref()).unwrap_or(0);
+    for child in &mut fieldset.children {
+        let Node::El(part) = child else { continue };
+        // Kumo 2.20 draws the legend as a plain line above the options.
+        if part.tag == "legend" {
+            part.tag = "div".into();
+        }
+        if part.get_attr("data-kumo-part") != Some("items") {
+            continue;
+        }
+        for (at, &i) in enabled.iter().enumerate() {
+            let Some(Node::El(label)) = part.children.get_mut(i) else { continue };
+            let k = format!("{key}-{}", radio.items[i].value);
+            label.attrs.push(("data-key".into(), k.clone()));
+            label.class.push_str(" focus-visible:ring-2 focus-visible:ring-kumo-brand");
+            cx.on_radio(&k, at == selected, pick(i));
+            let prev = pick(enabled[(at + enabled.len() - 1) % enabled.len()]);
+            let next = pick(enabled[(at + 1) % enabled.len()]);
+            cx.on_key(&k, move |press| match press.key {
+                Key::Left | Key::Up => Some(prev.clone()),
+                Key::Right | Key::Down => Some(next.clone()),
+                _ => None,
+            });
+        }
+    }
+    node
+}
 
 /// Apply Remote's theme. Call once, before the first frame.
 pub fn init() {
