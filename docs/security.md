@@ -35,7 +35,7 @@ It removes the owner, every sign-in method and every session. The next visitor c
 
 ## Host app
 
-The window runs under a CSP that allows only its own files and Tauri IPC (`connect-src ipc: http://ipc.localhost`). It blocks form submission, plugins and inline scripts. Its capability file grants the main window event access and the minimize, maximize, close, drag and maximized-state window commands, and nothing else. The Rust side connects to the dashboard it is set up with and to GitHub for the release check, and opens a release page only if its URL came from the last check.
+The window is drawn natively in the app's own process, with no web page, script engine or IPC bridge to reach. The Rust side connects to the dashboard it is set up with and to GitHub for the release check, and opens a release page only if its URL came from the last check.
 
 ### Host controls
 

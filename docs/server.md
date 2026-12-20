@@ -4,7 +4,7 @@ Remote Server is the computer that runs the dashboard. It is three pieces in `ap
 
 - The dashboard server (`apps/dashboard/server`), the Node process people's browsers and every Remote Host connect to.
 - The `remote-server` CLI (`apps/server/cli`), which starts, stops, configures, checks, repairs and backs up that process. It works whether or not the server is running.
-- The Remote Server app (`apps/server/desktop`, window UI in `apps/server/ui`), a Tauri window over the CLI with a notification area icon. Every button runs a CLI command with `--json`. The window never passes a file path to the app: opening or showing the database, the data and backups folders, exporting and restoring from a file are fixed operations whose paths the app gets from the CLI or from a native file dialog, and the CLI commands that take a path (`backup export`, `diagnose export`, `backup restore <file>`, `--data-dir`) are refused from the window.
+- The Remote Server app (`apps/server/desktop`, window in `view/`), a native window over the CLI with a notification area icon. Every button runs a CLI command with `--json`. The window never passes a file path to the app: opening or showing the database, the data and backups folders, exporting and restoring from a file are fixed operations whose paths the app gets from the CLI or from a native file dialog, and the CLI commands that take a path (`backup export`, `diagnose export`, `backup restore <file>`, `--data-dir`) are refused from the window.
 
 People, devices, invitations and sessions are managed in the dashboard. The app and CLI only manage the server and the computer it runs on.
 
@@ -16,18 +16,17 @@ From a checkout (Node 26):
 
 ```sh
 npm ci
-npm run build                 # the dashboard page and both windows
+npm run build                 # the dashboard page
 npm run server -- setup       # asks how the dashboard is reached
 npm run server -- start
 ```
 
 `npm run server --` is `node apps/server/cli/main.ts`. Link it as `remote-server` with `npm link -w apps/server` if you want the short name.
 
-The app: build the window UI, then the Tauri app in `apps/server/desktop`:
+The app is a Rust program in `apps/server/desktop`:
 
 ```sh
-npm run build -w apps/server/ui
-cd apps/server/desktop && cargo build --release   # target/release/Remote Server.exe
+cd apps/server/desktop && cargo build --release   # target/release/remote-server-app.exe
 ```
 
 A debug build from a checkout runs the CLI with Node from PATH, or with `REMOTE_SERVER_NODE` and `REMOTE_SERVER_CLI`. A release build runs only the Node and CLI bundled beside it and says to reinstall when they are missing; it ignores both variables. Explorer, rundll32, where and PowerShell are always started by their full Windows paths.
@@ -42,7 +41,7 @@ npm run build -w apps/dashboard
 node apps/server/desktop/scripts/bundle.mjs --installer   # target/release/bundle/nsis/Remote Server_<version>_x64-setup.exe
 ```
 
-`bundle.mjs` stages `apps/server/desktop/bundle/` (never committed) and `--installer` then runs `tauri build` with `tauri.installer.conf.json`, which adds the staged folders as resources. Without `--installer` it only stages.
+`bundle.mjs` stages `apps/server/desktop/bundle/` (never committed) and `--installer` then builds the app with cargo and runs Tauri's bundler (`tauri bundle`) with `tauri.installer.conf.json`, which adds the staged folders as resources. Without `--installer` it only stages.
 
 - `node/`: `node.exe` and its license from a pinned Node 26 release (`NODE` in the script). The zip is downloaded from nodejs.org once into `bundle/cache`. A download must match both the SHA-256 pinned in the script and the release's `SHASUMS256.txt`, and a cached zip is checked against the pin on every run. To move to a newer Node 26, change the version and hash together from that release's `SHASUMS256.txt`.
 - `server/`: in the repository's layout, the dashboard server and the CLI, every repository file they load by a relative path, `apps/dashboard/dist`, and in `node_modules` only the packages the server code imports and their dependencies, copied from this checkout's `npm ci` install. Source files come only from what git tracks (their working copies), never tests, test helpers (`*-for-tests.ts`), end-to-end or demo scripts; a runtime import of an untracked or test file fails the build. Each package must match `package-lock.json` (path, version, not a development dependency), or the build fails and says to run `npm ci`. The workspace packages `@remote/shared` and `@remote/engine-client` are copied with their types stripped, since Node doesn't strip types inside `node_modules`, and the engine's JavaScript they import comes along with the engine's GPL notices.

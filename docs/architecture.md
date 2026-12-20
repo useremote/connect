@@ -6,11 +6,12 @@
 | --- | --- | --- | --- |
 | Dashboard page | `apps/dashboard/src` | Browser | Preact app using `@cloudflare/kumo` through `preact/compat` |
 | Dashboard server | `apps/dashboard/server` | Node | Serves the built page and the sign-in and update API on one origin |
-| Host app | `apps/desktop` | Windows host | Tauri 2 shell. Rust in `src/` owns state and commands, `ui/` is the window |
+| Host app | `apps/desktop` | Windows host | Rust app. `src/` owns state and commands, `view/` is the window, drawn natively with Kumo |
 | Remote Server CLI | `apps/server/cli` | Server computer, Node | `remote-server`: starts and stops the dashboard server, `server.json`, diagnostics, backups, logs. See [server.md](server.md) |
-| Remote Server app | `apps/server/desktop`, `apps/server/ui` | Server computer | Tauri 2 window over the CLI: every action runs `remote-server ... --json` |
-| Shared UI | `packages/ui` | Both UIs | `theme.css` and `list-motion.ts` |
-| Shared logic | `packages/shared` | Dashboard server, dashboard page, desktop UI | `releases.ts` (version comparison and release notes), `terminal.ts`, `transfer.ts` and `wake.ts` (wire formats and limits shared by server and page) |
+| Remote Server app | `apps/server/desktop` | Server computer | Native window (`view/`) over the CLI: every action runs `remote-server ... --json` |
+| Native windows | `packages/remote-ui`, `kumo/` | Both apps | Kumo components ported to Rust, drawn with winit, softbuffer and tiny-skia, and the pieces both windows share |
+| Shared UI | `packages/ui` | Dashboard page | `theme.css` and `list-motion.ts`. `packages/remote-ui` applies the same theme to the native windows |
+| Shared logic | `packages/shared` | Dashboard server, dashboard page | `releases.ts` (version comparison and release notes), `terminal.ts`, `transfer.ts` and `wake.ts` (wire formats and limits shared by server and page) |
 | Engine client | `packages/engine-client` | Dashboard server and page | Allowed input lines per access level, stream settings, bitrate estimates and encoder and decoder reports |
 | Streaming engine | `engine/` | Host | Headless `remote-engine.exe`, a fork of Moonlight Web, started by the host app per stream |
 
@@ -32,7 +33,7 @@ Browser (Preact) ---- HTTPS ----> Reverse proxy ---- HTTP ----> Dashboard server
                                                               /           built page
                                                               state: auth.json in a per-user data folder, activity journal beside it
 
-Host app window ---- Tauri IPC ----> Rust commands
+Host app window ---- in process ----> Rust commands
                                      status, start, stop, check_pairing_code, pair_with_code, take_pair_link,
                                      consent_status, consent_answer, unpair, forget_pairing, edit_device, set_startup, export_diagnostics, disconnect, reconnect,
                                      lock, unlock, save_settings, set_power_permission,
@@ -42,7 +43,7 @@ Host app window ---- Tauri IPC ----> Rust commands
                                      state: device.json, connection.json, settings.json, power.json,
                                      terminal.json, transfer.json, emergency-lock, Credential Manager
 
-Remote Server app ---- Tauri IPC ----> Rust commands ---- runs ----> remote-server CLI (--json)
+Remote Server app window ---- in process ----> Rust commands ---- runs ----> remote-server CLI (--json)
 remote-server CLI ---- spawns, stops ----> Dashboard server (detached; pid from dashboard.lock)
                   ---- reads, writes ----> server.json, backups/*.rsbak, server.log, tls/, server-status.json
 
@@ -92,7 +93,7 @@ The host app can add a screen that isn't a physical monitor. Viewers stream it a
 
 1. Browser to dashboard server. Every `/api` route except the public sign-in routes requires a valid server-side session cookie. State-changing requests must come from the dashboard's own origin. See [security.md](security.md).
 2. Dashboard server to disk. Account data lives in one file, `auth.json`, in a per-user data folder outside the checkout (see `REMOTE_AUTH_FILE`). `server.json`, the TLS key and backups sit beside it; the CLI and the Remote Server app act with the rights of the user who owns that folder.
-3. Window to Rust in the host app. The window can call only the registered commands, and its CSP allows connections to Tauri IPC alone.
+3. Window to Rust in the host app. The window is native code in the same process: there is no web page, IPC bridge or CSP, and it calls the same named commands.
 4. Host to GitHub. Both apps read public release metadata and may send a token from the environment, see [configuration.md](configuration.md).
 5. Engine to the network. The shipped engine has no listener: it is a child process of the host app that talks over stdin and stdout, and the host app relays its records over the authenticated dashboard connection. [deploy/Caddyfile](../deploy/Caddyfile) is for a stock Moonlight Web server and is not part of this path.
 6. Terminal. Opening a terminal requires a recently verified session, a single-use ticket and host permission. Each host allows one terminal at a time. See [host controls](security.md#host-controls).

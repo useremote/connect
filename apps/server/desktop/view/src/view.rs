@@ -1,5 +1,5 @@
 //! What the window draws for the current state. Class strings follow what Kumo 2.20 rendered for the earlier web
-//! window (apps/server/ui), so both look the same.
+//! window, so both look the same.
 
 use crate::*;
 use remote_ui::kumo::components::{input_classes, Badge, BadgeVariant, Button, ButtonVariant, Meter, Radio, RadioAppearance, RadioItem, Size};

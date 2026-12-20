@@ -47,22 +47,24 @@ jobs:
           node-version: 26
           cache: npm
       - run: npm ci
-      # The host embeds apps/desktop/ui/dist, so the UI is built first.
-      - run: npm run build -w apps/desktop/ui
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: apps/desktop
+          workspaces: |
+            apps/desktop
+            apps/desktop/view
+            apps/server/desktop
+            apps/server/desktop/view
+      # The windows are native Kumo (packages/remote-ui over kumo/): their views and behavior are tested on their own.
+      - run: cargo test --locked
+        working-directory: apps/desktop/view
       - run: cargo check --locked
         working-directory: apps/desktop
       - run: cargo test --locked
         working-directory: apps/desktop
       # Remote Server: the CLI starts and stops a real server and checks Windows file permissions.
       - run: node --test apps/server/cli/*.test.ts
-      # The Remote Server app embeds apps/server/ui/dist.
-      - run: npm run build -w apps/server/ui
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: apps/server/desktop
+      - run: cargo test --locked
+        working-directory: apps/server/desktop/view
       - run: cargo check --locked
         working-directory: apps/server/desktop
       - run: cargo test --locked

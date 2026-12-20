@@ -4,7 +4,7 @@
 
 - Node 26. CI and the author use it. The dashboard server runs TypeScript directly with `node server/main.ts`.
 - Git with submodule support.
-- For the host app, on Windows: Visual Studio Build Tools with the C++ workload, the WebView2 runtime, and rustup. `apps/desktop/rust-toolchain.toml` pins the MSVC toolchain `stable-x86_64-pc-windows-msvc`, which rustup installs on first use.
+- For the host app, on Windows: Visual Studio Build Tools with the C++ workload, and rustup. `apps/desktop/rust-toolchain.toml` pins the MSVC toolchain `stable-x86_64-pc-windows-msvc`, which rustup installs on first use.
 
 ## Checkout
 
@@ -22,19 +22,18 @@ Run from the repository root unless noted.
 
 | Command | What it does |
 | --- | --- |
-| `npm ci` | Installs the workspaces `apps/dashboard`, `apps/desktop/ui`, `apps/server`, `apps/server/ui` and `packages/*` |
+| `npm ci` | Installs the workspaces `apps/dashboard`, `apps/server` and `packages/*` |
 | `npm run host -- --installer` | Builds the per-user Windows installer, see [Windows installer](#windows-installer) |
-| `npm run check` | `tsc` for the dashboard page, the dashboard server, the desktop UI, the `remote-server` CLI and the Remote Server window |
+| `npm run check` | `tsc` for the dashboard page, the dashboard server and the `remote-server` CLI |
 | `node --test apps/dashboard/server/*.test.ts` | The dashboard server tests, see [Tests](#tests) |
-| `npm run build` | Builds the dashboard into `apps/dashboard/dist` and the desktop and Remote Server windows into `apps/desktop/ui/dist` and `apps/server/ui/dist` |
+| `npm run build` | Builds the dashboard into `apps/dashboard/dist` |
 | `npm run server -- <command>` | The `remote-server` CLI, see [server.md](server.md#cli-reference) |
 | `node --test apps/server/cli/*.test.ts` | CLI tests: starts a real server on port 5394 in a temporary data folder |
-| `npm run preview -w apps/server/ui` | Builds the Remote Server window with mocked CLI answers into `apps/server/ui/preview`, for checking it in a browser |
 | `npm run dashboard` | Runs `node build.mjs --serve`: rebuilds on change and serves the page and API on `http://localhost:5173` |
 | `npm run start -w apps/dashboard` | Serves a built dashboard. Run `npm run build` first |
 | `npm run reset-passkeys -w apps/dashboard -- --yes` | Removes the owner account and every sign-in method, see [security.md](security.md#account-recovery) |
 
-Host app, in `apps/desktop` after `npm run build -w apps/desktop/ui` (the binary embeds `ui/dist`):
+Host app, in `apps/desktop`:
 
 ```sh
 cargo check --locked
@@ -42,11 +41,11 @@ cargo test --locked
 cargo build --release --locked   # target/release/remote-host.exe
 ```
 
-To build a host you can run, use `npm run host` from the repository root. It initializes the engine submodule, builds `remote-engine.exe` with CMake into `apps/desktop/target/engine`, builds the window UI and the release app, and copies the engine beside `remote-host.exe` (and beside a debug build, if one exists). Start the dashboard with `npm run dashboard`, then open the app and select Start. It finds the dashboard on port 5173. Select Pair and enter the code in Add device.
+To build a host you can run, use `npm run host` from the repository root. It initializes the engine submodule, builds `remote-engine.exe` with CMake into `apps/desktop/target/engine`, builds the release app, and copies the engine beside `remote-host.exe` (and beside a debug build, if one exists). Start the dashboard with `npm run dashboard`, then open the app and select Start. It finds the dashboard on port 5173. Select Pair and enter the code in Add device.
 
-Remote Server app, in `apps/server/desktop` after `npm run build -w apps/server/ui`: `cargo check`, `cargo test`, `cargo build --release`. It runs the CLI with Node from PATH.
+Remote Server app, in `apps/server/desktop`: `cargo check`, `cargo test`, `cargo build --release`. It runs the CLI with Node from PATH.
 
-Rebuild `ui/` whenever the window contents change. A plain `cargo build` produces a debug binary at `target/debug/remote-host.exe`.
+The windows are native: each app's `view/` crate holds its pages and behavior over `packages/remote-ui` and the Kumo port in `kumo/`. `cargo test` in a `view/` folder runs them with fixed answers, and its parity test draws each scenario to PNG files when `REMOTE_PARITY_OUT` names a folder. A plain `cargo build` produces a debug binary at `target/debug/remote-host.exe`.
 
 ### Windows installer
 
@@ -102,7 +101,7 @@ To roll back, install the previous version. If it refuses to start because the d
 
 Run `node --test apps/dashboard/server/*.test.ts` from the root. The tests use temporary data and simulated hosts, and cover sign-in and account recovery (with a simulated identity provider), access modes and permissions, invitations, the activity journal and history, the device relay and stream viewer, power, Wake-on-LAN, the owner terminal and its re-verification, transfer, native touch, shortcuts, viewer preference backup and the release check. Single files work too, for example `node --test apps/dashboard/server/terminal.test.ts`.
 
-`apps/dashboard/tests/*.mjs` are Playwright scripts and benchmarks (`access-ui`, `connect-ui`, `history-ui`, `power-ui`, `terminal-ui`, `transfer-ui`, `desktop-flow`, `viewer`, `engine-bench`, `relay-bench`). They drive a running dashboard, and some need a built engine or a paired host, so they are run by hand and not by CI.
+`apps/dashboard/tests/*.mjs` are Playwright scripts and benchmarks (`access-ui`, `connect-ui`, `history-ui`, `power-ui`, `terminal-ui`, `transfer-ui`, `desktop-flow`, `viewer`, `engine-bench`, `relay-bench`). They drive a running dashboard, and some need a built engine or a paired host, so they are run by hand and not by CI. `desktop-flow` drove the old webview window and stops at once until it has a native driver.
 
 Rust unit tests in `apps/desktop/src` cover version parsing, release filtering, signed release metadata, permissions, settings, the emergency lock, power, transfer, Wake-on-LAN and the terminal. `apps/desktop/tests/update-verification/run.mjs` exercises update verification against fixtures. `cargo test -- --ignored` adds a test that reads a public repository's releases over the network. It uses `tauri-apps/tauri` unless `REMOTE_UPDATE_TEST_REPO` is set.
 

@@ -1,12 +1,12 @@
-// Build both UIs first. The dashboard uses the real server and a loopback mock host that echoes input; nothing runs
-// a shell. The desktop window uses mocked Tauri IPC. REMOTE_EVIDENCE=<dir> saves screenshots.
+// Build the dashboard first. It uses the real server and a loopback mock host that echoes input; nothing runs a
+// shell. The host window's terminal controls are tested natively (apps/desktop/view). REMOTE_EVIDENCE=<dir> saves
+// screenshots.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
 import { WebSocket } from "ws";
 
@@ -274,76 +274,6 @@ async function expectInputs(expected) {
   assert.equal(inputs(), expected);
 }
 
-async function desktop(connected, width) {
-  const page = await pageFor(width);
-  const dist = fileURLToPath(new URL("../../desktop/ui/dist/", import.meta.url));
-  await page.route("**/mock-desktop-terminal", route => route.fulfill({ path: join(dist, "index.html") }));
-  await page.route(/\/assets\/(app\.js|app\.css|inter\.woff2)$/, route => route.fulfill({ path: join(dist, "assets", new URL(route.request().url()).pathname.split("/").at(-1)) }));
-  await page.addInitScript(({ connected, name }) => {
-    const status = {
-      device: { name, type: "desktop", synced: true }, systemName: name,
-      running: connected, connected, paired: true, setupComplete: true, streaming: false, uptime: 0, appUptime: 0, startup: false,
-      startupMinimized: false, locked: false, held: false, dashboard: location.origin, dashboardFixed: false,
-      settings: { autoEngine: false, keepInTray: true, notifyViewers: true, shareHealth: false, allow: {} },
-      settingsProblem: null, powerSettings: { editable: true, allowed: [], supported: [] },
-      terminal: { editable: true, allowed: false, supported: true, elevated: false, active: null },
-    };
-    window.calls = [];
-    window.openTerminal = () => (status.terminal.active = { owner: "Owner", since: Math.floor(Date.now() / 1000) });
-    window.__TAURI_INTERNALS__ = {
-      metadata: { currentWindow: { label: "main" } }, transformCallback: () => 1,
-      invoke: async (command, args) => {
-        if (command === "take_settings_request") return false;
-        if (command === "set_settings_tab_active") return;
-        if (command === "status") return structuredClone(status);
-        if (command === "set_terminal_permission") {
-          window.calls.push([command, args]);
-          status.terminal.allowed = args.enabled;
-          if (!args.enabled) status.terminal.active = null;
-          return structuredClone(status);
-        }
-        if (command === "end_terminal") {
-          window.calls.push([command]);
-          status.terminal.active = null;
-          return structuredClone(status);
-        }
-        if (command === "plugin:app|version") return "0.1.0";
-        if (command === "check_update") return { current: "0.1.0", releases: [] };
-        if (command === "transfer_status") return { policy: {}, effective: {}, inbox: "", active: null, recent: [] };
-        if (command === "plugin:window|is_maximized") return false;
-        if (command === "plugin:event|listen") return 1;
-        throw Error(`Unexpected desktop command ${command}`);
-      },
-    };
-  }, { connected, name });
-  await page.goto(origin + "/mock-desktop-terminal");
-  await page.getByRole("button", { name: "Settings", exact: true }).click();
-  const allow = page.getByRole("switch", { name: "Allow remote terminal" });
-  await page.getByText("Remote terminal", { exact: true }).waitFor();
-  await allow.scrollIntoViewIfNeeded();
-  assert.equal(await allow.isChecked(), false, "saved opt-out");
-  if (connected) {
-    assert.equal(await allow.isDisabled(), true, "can't be turned on while Remote is running");
-    await page.getByText(/Click Stop/).first().waitFor();
-    await capture(page, "desktop-terminal-connected");
-  } else {
-    await allow.click();
-    // Settings changes wait in a draft until Save changes.
-    assert.deepEqual(await page.evaluate(() => window.calls), []);
-    await page.getByRole("button", { name: "Save changes", exact: true }).click();
-    await page.getByText("All changes saved", { exact: true }).waitFor();
-    await page.getByRole("switch", { name: "Allow remote terminal", checked: true }).waitFor();
-    await page.evaluate(() => window.openTerminal());
-    const banner = page.getByText("Owner has a terminal open on this computer");
-    await banner.waitFor();
-    await capture(page, "desktop-terminal-open");
-    await page.getByRole("button", { name: "End terminal" }).first().click();
-    await banner.waitFor({ state: "hidden" });
-    assert.deepEqual(await page.evaluate(() => window.calls), [["set_terminal_permission", { enabled: true }], ["end_terminal"]]);
-  }
-  await page.close();
-}
-
 try {
   await once(server, "listening");
   host = new WebSocket(origin.replace("http:", "ws:") + "/api/host", {
@@ -365,9 +295,7 @@ try {
   host.send(JSON.stringify({ op: "health", enabled: false, uptime: 1, monitors: [], terminal: true }));
   browser = await chromium.launch({ headless: true, executablePath: process.env.REMOTE_CHROMIUM });
   await dashboard();
-  await desktop(false, 1050);
-  await desktop(true, 480);
-  console.log("Terminal UI verified with a mock host and mock desktop IPC.");
+  console.log("Terminal UI verified with a mock host.");
 } finally {
   await browser?.close();
   host?.terminate();

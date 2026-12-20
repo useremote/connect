@@ -1,11 +1,11 @@
-// Build both UIs first. The dashboard uses a loopback mock host and the desktop uses mocked Tauri IPC.
+// Build the dashboard first. It uses a loopback mock host. The host window's power settings are tested natively
+// (apps/desktop/view).
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
 import { WebSocket } from "ws";
 
@@ -102,153 +102,6 @@ async function dashboard() {
   await member.close();
 }
 
-async function desktop(running, width, height = 800) {
-  const page = await pageFor(width);
-  await page.setViewportSize({ width, height });
-  const dist = fileURLToPath(new URL("../../desktop/ui/dist/", import.meta.url));
-  await page.route("**/mock-desktop-power", route => route.fulfill({ path: join(dist, "index.html") }));
-  await page.route(/\/assets\/(app\.js|app\.css|inter\.woff2)$/, route => route.fulfill({ path: join(dist, "assets", new URL(route.request().url()).pathname.split("/").at(-1)) }));
-  await page.addInitScript(({ running, name }) => {
-    const status = {
-      device: { name, type: "desktop", synced: true }, systemName: name,
-      running, connected: running, paired: true, setupComplete: true, streaming: false, uptime: 0, appUptime: 0, startup: false,
-      startupMinimized: false, locked: false, held: false, dashboard: location.origin, dashboardFixed: false,
-      settings: { autoEngine: false, keepInTray: true, notifyViewers: true, shareHealth: false, allow: {} },
-      settingsProblem: null, powerSettings: { editable: true, allowed: [], supported: ["restart", "shutdown"] },
-    };
-    window.powerChanges = [];
-    window.transferReads = 0;
-    window.updateChecks = 0;
-    const callbacks = new Map();
-    let settingsRequested = false;
-    let showSettings;
-    window.requestSettings = () => {
-      settingsRequested = true;
-      showSettings?.();
-    };
-    window.__TAURI_INTERNALS__ = {
-      metadata: { currentWindow: { label: "main" } },
-      transformCallback: callback => {
-        const id = callbacks.size + 1;
-        callbacks.set(id, callback);
-        return id;
-      },
-      invoke: async (command, args) => {
-        if (command === "set_settings_tab_active") {
-          window.settingsTabActive = args.active;
-          return;
-        }
-        if (command === "take_settings_request") {
-          const requested = settingsRequested;
-          settingsRequested = false;
-          return requested;
-        }
-        if (command === "status") return structuredClone(status);
-        if (command === "vdd_status") return "not_installed";
-        if (command === "virtual_display_status") return { supported: true, state: "missing" };
-        if (command === "set_power_permission") {
-          window.powerChanges.push(args);
-          status.powerSettings.allowed = args.enabled ? [args.action] : [];
-          return structuredClone(status);
-        }
-        if (command === "plugin:app|version") return "0.1.0";
-        if (command === "check_update") {
-          window.updateChecks += 1;
-          return { current: "0.1.0", releases: [] };
-        }
-        if (command === "transfer_status") {
-          window.transferReads += 1;
-          return { policy: {}, effective: {}, inbox: "", active: null, recent: [] };
-        }
-        if (command === "plugin:window|is_maximized") return false;
-        if (command === "plugin:event|listen") {
-          if (args.event === "show-settings") showSettings = callbacks.get(args.handler);
-          return args.handler;
-        }
-        throw Error(`Unexpected desktop command ${command}`);
-      },
-    };
-  }, { running, name });
-  await page.goto(origin + "/mock-desktop-power");
-  const gear = page.getByRole("button", { name: "Settings", exact: true });
-  const heading = page.getByRole("heading", { name: "Settings", exact: true });
-  const back = page.getByRole("button", { name: "Back to Remote Host" });
-  await gear.waitFor();
-  assert.equal(await page.getByRole("tablist").count(), 0);
-  await page.waitForFunction(() => window.updateChecks > 0);
-  assert.equal(await page.getByRole("button", { name: "Edit device" }).isDisabled(), running);
-  assert.deepEqual(await page.locator("main section h2").allTextContents(), ["Pairing", "Access", "Updates"]);
-  assert.equal(await page.evaluate(() => window.transferReads), 0);
-  assert.equal(await page.evaluate(() => [
-    new MouseEvent("contextmenu"), new WheelEvent("wheel", { ctrlKey: true }), new Event("drop"),
-    ...["F5", "r", "p", "f", "+", "-"].map(key => new KeyboardEvent("keydown", { key, ctrlKey: true })),
-  ].every(e => !window.dispatchEvent(new e.constructor(e.type, { key: e.key, ctrlKey: e.ctrlKey, cancelable: true })))), true);
-  if (height === 420) await capture(page, "remote-host-home-560x420");
-
-  await gear.focus();
-  await page.keyboard.press("Enter");
-  await heading.waitFor();
-  await page.waitForFunction(() => window.transferReads > 0);
-  assert.equal(await heading.evaluate(el => el === document.activeElement), true);
-  assert.equal(await page.evaluate(() => window.settingsTabActive), true);
-  assert.equal(await page.getByRole("navigation", { name: "breadcrumb" }).count(), 0);
-  assert.equal(await gear.count(), 0);
-  if (height === 420) await capture(page, "remote-host-settings-560x420");
-
-  await page.keyboard.press("Escape");
-  await gear.waitFor();
-  assert.equal(await gear.evaluate(el => el === document.activeElement), true);
-  assert.equal(await page.evaluate(() => window.settingsTabActive), false);
-  // This is the event emitted by both native Settings entry points.
-  await page.evaluate(() => window.requestSettings());
-  await heading.waitFor();
-  assert.equal(await heading.evaluate(el => el === document.activeElement), true);
-  await page.waitForFunction(() => window.transferReads === 2);
-  const restart = page.getByRole("switch", { name: "Allow restart" });
-  // Settings is one page: nothing waits behind Advanced.
-  assert.equal(await page.getByRole("button", { name: "Advanced" }).count(), 0);
-  await page.getByText("Remote power", { exact: true }).waitFor();
-  await restart.scrollIntoViewIfNeeded();
-  assert.equal(await restart.isChecked(), false, "saved opt-out");
-  assert.equal(await page.getByRole("switch", { name: "Allow sleep" }).isDisabled(), true);
-  if (running) {
-    assert.equal(await restart.isDisabled(), true);
-    await page.getByText(/Click Stop/).first().waitFor();
-  } else {
-    await page.getByRole("button", { name: "Reset Access section to defaults" }).click();
-    const reset = page.getByRole("dialog", { name: "Reset access settings?" });
-    await reset.waitFor();
-    await page.keyboard.press("Escape");
-    await reset.waitFor({ state: "hidden" });
-    assert.equal(await heading.isVisible(), true);
-    assert.equal(await page.evaluate(() => window.settingsTabActive), true);
-    await restart.focus();
-    await page.keyboard.press("Space");
-    await page.getByText("Unsaved changes", { exact: true }).waitFor();
-    await back.tap();
-    await gear.waitFor();
-    assert.equal(await gear.evaluate(el => el === document.activeElement), true);
-    await gear.tap();
-    await page.getByText("Unsaved changes", { exact: true }).waitFor();
-    assert.equal(await restart.isChecked(), true, "draft survives returning to Home");
-    assert.equal(await page.evaluate(() => window.powerChanges.length), 0);
-    await page.getByRole("button", { name: "Save changes", exact: true }).click();
-    await page.waitForFunction(() => window.powerChanges.length === 1);
-    assert.deepEqual(await page.evaluate(() => window.powerChanges), [{ action: "restart", enabled: true }]);
-    await page.getByRole("switch", { name: "Allow restart", checked: true }).waitFor();
-    assert.equal(await restart.isChecked(), true);
-  }
-  await capture(page, `desktop-power-${running ? "running" : "opted-in"}`);
-  // Settings has one driver row: its status and Install or Delete.
-  const install = page.getByRole("button", { name: "Install", exact: true });
-  await install.scrollIntoViewIfNeeded();
-  await page.getByText("Not installed", { exact: true }).waitFor();
-  assert.equal(await install.isDisabled(), running);
-  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-  await capture(page, "driver-missing-" + width);
-  await page.close();
-}
-
 try {
   await once(server, "listening");
   host = new WebSocket(origin.replace("http:", "ws:") + "/api/host", {
@@ -264,9 +117,7 @@ try {
   host.send(JSON.stringify({ op: "health", enabled: false, uptime: 1, monitors: [], power: ["restart"] }));
   browser = await chromium.launch({ headless: true, executablePath: process.env.REMOTE_CHROMIUM });
   await dashboard();
-  await desktop(true, 960);
-  await desktop(false, 560, 420);
-  console.log("Power UI verified with mock host and mock desktop IPC.");
+  console.log("Power UI verified with a mock host.");
 } finally {
   await browser?.close();
   host?.terminate();

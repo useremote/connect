@@ -1,5 +1,8 @@
 // Local Windows integration test against a real desktop. Use a dedicated test session because it moves the cursor.
-// Build both UIs, then build the debug host with remote-engine.exe beside it.
+// Build the dashboard, then build the debug host with remote-engine.exe beside it.
+//
+// Not runnable now: it drove the host window through WebView2's debugging port, and the window is native
+// (apps/desktop/view). The window steps need a native driver before this runs again.
 // The host starts without a dashboard or credential. Add device supplies the address and code for the first pairing.
 // The browser decodes the real desktop. Input moves the real cursor. No video is recorded.
 import { chromium } from "playwright-core";
@@ -14,6 +17,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { createServer } from "node:net";
 import { fileURLToPath } from "node:url";
 
+assert.fail("desktop-flow drove the old webview window. The host window is native now, so this script needs a native driver first.");
 assert.ok(!process.env.REMOTE_HOST_EXE, "Use the repository's debug host for test data isolation.");
 const binary = fileURLToPath(new URL("../../desktop/target/debug/remote-host.exe", import.meta.url));
 assert.ok(existsSync(binary), "Build the debug host first: " + binary);

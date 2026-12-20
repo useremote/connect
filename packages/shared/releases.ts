@@ -1,5 +1,5 @@
 // Release checks shared by the dashboard (server and page) and the host app's window.
-// No imports and no DOM, so the Node server, the browser and the Tauri window can all use it.
+// No imports and no DOM, so the Node server and the browser can both use it.
 //
 // A release counts only when it is installable: a published GitHub release whose tag is exactly its version
 // (v1.2.3 or v1.2.3-dev.4), carrying a release manifest (remote-release.json) and its

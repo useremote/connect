@@ -38,7 +38,7 @@
 **Remote** is a self-hosted remote desktop product made of three parts:
 
 - **Dashboard.** A web app and Node server you run yourself. It lists your computers, decides who may connect and how, and relays the stream to a browser.
-- **Remote Host.** A Windows desktop app (Tauri 2 and Rust) that runs on each computer you want to reach. The person at that computer can always narrow what the dashboard allows.
+- **Remote Host.** A Windows desktop app (Rust, with a native Kumo window) that runs on each computer you want to reach. The person at that computer can always narrow what the dashboard allows.
 - **Engine.** A headless C++ capture and encode process, a fork of [Moonlight Web](https://github.com/linckosz/moonlight-web), that the host app starts only while someone is streaming.
 
 The host app connects **out** to the dashboard over an authenticated WebSocket, so the computers need no inbound ports. The dashboard relays video, audio and checked input between the host and the viewer's browser.
@@ -69,15 +69,16 @@ Browser (Preact + Kumo)  --HTTPS-->  Reverse proxy  --HTTP-->  Dashboard server 
                                                                    ^
                                                                    | WSS /api/enroll, /api/host
                                                                    |
-                                          Host app (Tauri + Rust)  --stdin/stdout-->  remote-engine.exe
+                                          Host app (Rust)          --stdin/stdout-->  remote-engine.exe
 ```
 
 | Part | Path | Role |
 | --- | --- | --- |
 | Dashboard page | `apps/dashboard/src` | Preact app using `@cloudflare/kumo` |
 | Dashboard server | `apps/dashboard/server` | Sign-in, devices, permissions, invitations, relay, history and update API on one origin |
-| Host app | `apps/desktop` | Tauri 2 shell: Rust in `src/`, window UI in `ui/` |
+| Host app | `apps/desktop` | Rust app: state and commands in `src/`, the native window in `view/` |
 | Shared packages | `packages/ui`, `packages/shared`, `packages/engine-client` | Theme and list motion, release and wire-format logic, engine protocol helpers |
+| Native windows | `packages/remote-ui`, `kumo/` | Kumo components in Rust and the pieces both desktop windows share |
 | Engine | `engine/` | Git submodule of [useremote/remote-engine](https://github.com/useremote/remote-engine) |
 | Deployment examples | `deploy/` | Caddyfile, loopback patch and settings example for a stock Moonlight Web instance |
 
@@ -103,10 +104,10 @@ npm run server -- start    # prints the dashboard address
 
 Open the address it prints and create the owner account. "Your home network" serves HTTPS with its own certificate, so browsers warn once. The Remote Server app (`apps/server/desktop`) does the same with buttons, see [docs/server.md](docs/server.md).
 
-To build Remote Host, use **Windows** with Visual Studio Build Tools (C++ workload), CMake, the WebView2 runtime and rustup, then:
+To build Remote Host, use **Windows** with Visual Studio Build Tools (C++ workload), CMake and rustup, then:
 
 ```sh
-npm run host               # builds the engine, the window UI and the host app
+npm run host               # builds the engine and the host app
 npm run host -- --installer   # per-user NSIS installer
 ```
 

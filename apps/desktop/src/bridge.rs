@@ -5,7 +5,7 @@
 //! own credential over that same connection. Windows Credential Manager keeps it (see credstore.rs). The host then connects to /api/host
 //! with it and reconnects by itself after any drop. Removing the device in the dashboard revokes
 //! the credential, and the host forgets it. No shared key exists, and nothing secret reaches the
-//! webview.
+//! window.
 use crate::{credstore::DeviceCredential, revocations::Queue};
 use crate::policy::Permissions;
 use crate::pairing_code::PairingCode;

@@ -4,14 +4,12 @@
   "license": "MIT",
   "workspaces": [
     "apps/dashboard",
-    "apps/desktop/ui",
     "apps/server",
-    "apps/server/ui",
     "packages/*"
   ],
   "scripts": {
-    "build": "npm run build -w apps/dashboard -w apps/desktop/ui -w apps/server/ui",
-    "check": "npm run check -w apps/dashboard -w apps/desktop/ui -w apps/server -w apps/server/ui",
+    "build": "npm run build -w apps/dashboard",
+    "check": "npm run check -w apps/dashboard -w apps/server",
     "dashboard": "npm run dev -w apps/dashboard",
     "host": "node apps/desktop/build-host.mjs",
     "server": "node apps/server/cli/main.ts"
