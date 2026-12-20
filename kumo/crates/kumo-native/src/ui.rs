@@ -165,6 +165,7 @@ pub struct Handlers<M> {
     double_click: Option<M>,
     input: Option<(String, InputFn<M>)>,
     submit: Option<M>,
+    blur: Option<M>,
     key: Option<KeyFn<M>>,
     tooltip: Option<String>,
     drag: bool,
@@ -176,7 +177,7 @@ pub struct Handlers<M> {
 
 impl<M> Default for Handlers<M> {
     fn default() -> Self {
-        Handlers { click: None, double_click: None, input: None, submit: None, key: None, tooltip: None, drag: false, scroll: false, focusable: false, modal: None, selectable: false }
+        Handlers { click: None, double_click: None, input: None, submit: None, blur: None, key: None, tooltip: None, drag: false, scroll: false, focusable: false, modal: None, selectable: false }
     }
 }
 
@@ -213,6 +214,10 @@ impl<M: Clone> Cx<M> {
     /// Enter in the text field `key`.
     pub fn on_submit(&mut self, key: &str, msg: M) {
         self.h(key).submit = Some(msg);
+    }
+    /// Focus leaves `key` (another element takes it, or none does).
+    pub fn on_blur(&mut self, key: &str, msg: M) {
+        self.h(key).blur = Some(msg);
     }
     /// Keys pressed while `key` or something inside it has focus. Return a message to take the key.
     pub fn on_key(&mut self, key: &str, f: impl Fn(&KeyPress) -> Option<M> + 'static) {
@@ -854,6 +859,9 @@ impl<A: App> Ui<A> {
     fn set_focus(&mut self, key: Option<String>, visible: bool) {
         if key == self.focused {
             return;
+        }
+        if let Some(msg) = self.focused.as_ref().and_then(|k| self.handlers(k)).and_then(|h| h.blur.clone()) {
+            self.emit(msg);
         }
         self.focused = key.clone();
         self.focus_visible = visible;

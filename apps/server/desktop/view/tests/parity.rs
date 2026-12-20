@@ -1,0 +1,131 @@
+//! Each scenario drawn by the native window, compared pixel by pixel with the earlier web window's screenshot of
+//! the same state. The references come from a harness outside the repository (REMOTE_PARITY_REF names its folder);
+//! without it the test only draws, into REMOTE_PARITY_OUT when set.
+
+mod fixtures;
+use fixtures::Harness;
+use remote_server_view::{Check, Msg};
+
+const SCENARIOS: [(&str, &str); 25] = [
+    ("overview", "overview"),
+    ("overview-owner", "overview+owner"),
+    ("overview-stopped", "overview+stopped+crash+gaveup"),
+    ("overview-banners", "overview+settingserror+crash"),
+    ("setup", "overview+setup"),
+    ("setup-proxy", "overview+setup"),
+    ("setup-nonet", "overview+setup+nonet"),
+    ("diagnostics", "diagnostics"),
+    ("diagnostics-bottom", "diagnostics"),
+    ("logs", "logs"),
+    ("logs-errors", "logs"),
+    ("logs-empty", "logs+nologs"),
+    ("database", "database"),
+    ("database-missing", "database+nodb"),
+    ("backups", "backups"),
+    ("backups-custom", "backups+custom"),
+    ("backups-empty", "backups+nobackups"),
+    ("settings", "settings"),
+    ("settings-bottom", "settings"),
+    ("settings-proxy", "settings+proxy"),
+    ("settings-local", "settings+local"),
+    ("settings-two", "settings+two"),
+    ("dialog-stop", "overview"),
+    ("dialog-fix", "diagnostics"),
+    ("dialog-restore", "backups"),
+];
+
+fn firewall() -> Check {
+    serde_json::from_value(serde_json::json!({
+        "id": "firewall", "area": "network", "title": "Windows Firewall", "status": "warn", "detail": "Other computers may be blocked from port 5173",
+        "fix": { "id": "allow-firewall", "label": "Allow", "needsConfirmation": true, "needsAdmin": true }
+    }))
+    .unwrap()
+}
+
+fn harness(name: &str, hash: &str) -> Harness {
+    let (page, flags) = hash.split_once('+').unwrap_or((hash, ""));
+    let steps: Vec<Msg> = match name {
+        "setup-proxy" => vec![Msg::SetupMode("proxy".into())],
+        "setup-nonet" => vec![Msg::SetupMode("lan".into())],
+        "logs-errors" => vec![Msg::LogLevel("error")],
+        "dialog-stop" => vec![Msg::StopAsk],
+        "dialog-fix" => vec![Msg::FixAsk(vec![firewall()])],
+        "dialog-restore" => vec![Msg::RestoreAsk(Some("remote-20261218-030012-automatic".into()), "the backup from today at 11:24 AM".into())],
+        _ => vec![],
+    };
+    let mut h = Harness::new(page, flags);
+    // The reference clicked with the mouse.
+    h.ui.set_keyboard_mode(steps.is_empty());
+    for m in steps {
+        h.send(m);
+    }
+    match name {
+        "diagnostics-bottom" => h.ui.scroll_to("main-diagnostics", 5000.0),
+        "settings-bottom" => h.ui.scroll_to("main-settings", 5000.0),
+        _ => {}
+    }
+    h
+}
+
+/// Share of pixels whose channels differ by more than `tol`.
+fn diff(a: &[u8], b: &[u8], tol: u8) -> f64 {
+    let mut bad = 0usize;
+    for (pa, pb) in a.chunks(4).zip(b.chunks(4)) {
+        if pa.iter().zip(pb).take(3).any(|(x, y)| x.abs_diff(*y) > tol) {
+            bad += 1;
+        }
+    }
+    bad as f64 / (a.len() / 4) as f64
+}
+
+#[test]
+fn scenarios_match_the_web_window() {
+    let out = std::env::var_os("REMOTE_PARITY_OUT").map(std::path::PathBuf::from);
+    let reference = std::env::var_os("REMOTE_PARITY_REF").map(std::path::PathBuf::from);
+    let mut report = vec![];
+    for (name, hash) in SCENARIOS {
+        let mut h = harness(name, hash);
+        let png = h.png();
+        if let Some(o) = &out {
+            std::fs::create_dir_all(o).unwrap();
+            std::fs::write(o.join(format!("{name}.png")), &png).unwrap();
+        }
+        let Some(r) = &reference else { continue };
+        let Ok(want) = std::fs::read(r.join(format!("{name}.png"))) else { continue };
+        use remote_ui::kumo_native::tiny_skia::{Pixmap, PixmapPaint, Transform};
+        let a = Pixmap::decode_png(&png).unwrap();
+        let b = Pixmap::decode_png(&want).unwrap();
+        let share = diff(a.data(), b.data(), 24);
+        if let Some(o) = &out {
+            // Reference on the left, native on the right, differing pixels in red below.
+            let mut cmp = Pixmap::new(1920, 1360).unwrap();
+            cmp.draw_pixmap(0, 0, b.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+            cmp.draw_pixmap(960, 0, a.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+            let mut d = a.clone();
+            for (i, (pa, pb)) in a.data().chunks(4).zip(b.data().chunks(4)).enumerate() {
+                let bad = pa.iter().zip(pb).take(3).any(|(x, y)| x.abs_diff(*y) > 24);
+                let px = &mut d.data_mut()[i * 4..i * 4 + 4];
+                if bad {
+                    px.copy_from_slice(&[255, 0, 0, 255]);
+                } else {
+                    for c in &mut px[..3] {
+                        *c /= 3;
+                    }
+                }
+            }
+            cmp.draw_pixmap(0, 680, b.as_ref(), &PixmapPaint { opacity: 0.35, ..Default::default() }, Transform::identity(), None);
+            cmp.draw_pixmap(960, 680, d.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+            cmp.save_png(o.join(format!("{name}-cmp.png"))).unwrap();
+        }
+        report.push((name, share));
+    }
+    for (n, s) in &report {
+        println!("{n:24} {:6.2}% of pixels differ", s * 100.0);
+    }
+    if let Ok(limit) = std::env::var("REMOTE_PARITY_LIMIT") {
+        let limit: f64 = limit.parse().unwrap();
+        for (n, s) in &report {
+            assert!(*s * 100.0 <= limit, "{n} differs in {:.2}% of pixels", s * 100.0);
+        }
+    }
+}

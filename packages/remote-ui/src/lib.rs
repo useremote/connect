@@ -109,6 +109,12 @@ pub struct TitleMsgs<M> {
 /// The window has no system title bar: this header drags the window and holds its controls.
 /// `title` is the app's name; `badge` the dot badge beside the controls (Paired, Not paired ...).
 pub fn title_bar<M: Clone>(cx: &mut Cx<M>, title: &str, badge: Option<&str>, maximized: bool, close_label: &str, msgs: TitleMsgs<M>) -> Node {
+    let badge = badge.map(|b| Badge::new(b).variant(BadgeVariant::Neutral).dot().render());
+    title_bar_with(cx, "monitor", title, badge, maximized, close_label, msgs)
+}
+
+/// The title bar with another brand icon (Remote Server's drives) and any badge.
+pub fn title_bar_with<M: Clone>(cx: &mut Cx<M>, brand: &str, title: &str, badge: Option<Node>, maximized: bool, close_label: &str, msgs: TitleMsgs<M>) -> Node {
     cx.drag_region("titlebar");
     cx.on_double_click("titlebar", msgs.maximize.clone());
     cx.on_click("win-min", msgs.minimize);
@@ -130,11 +136,11 @@ pub fn title_bar<M: Clone>(cx: &mut Cx<M>, title: &str, badge: Option<&str>, max
             .child(
                 span()
                     .class("inline-flex size-6 shrink-0 items-center justify-center rounded-md bg-kumo-brand text-white")
-                    .child(icon("monitor").class("size-3.5")),
+                    .child(icon(brand).class("size-3.5")),
             )
             .child(span().class("text-base font-semibold text-kumo-default").text(title))
             .child(div().class("flex-1 self-stretch"))
-            .child_opt(badge.map(|b| Badge::new(b).variant(BadgeVariant::Neutral).dot().render()))
+            .child_opt(badge)
             .child(span().class("mx-1.5 h-4 w-px bg-kumo-line"))
             .child(
                 div()

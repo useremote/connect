@@ -1,0 +1,145 @@
+//! What the remote-server CLI answers (`--json`), as apps/server/cli writes it. Fields the window doesn't read are
+//! left out; unknown ones are ignored.
+
+use serde::Deserialize;
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Startup {
+    pub at_sign_in: bool,
+    pub minimized: bool,
+    pub keep_running_when_closed: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct BackupSettings {
+    pub daily: bool,
+    pub hour: u32,
+    pub keep_days: u32,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Settings {
+    pub mode: String,
+    pub port: u32,
+    pub public_url: String,
+    pub lan_address: String,
+    pub discovery: bool,
+    pub startup: Startup,
+    pub backups: BackupSettings,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Backup {
+    pub id: String,
+    pub created_at: String,
+    pub kind: String,
+    pub size: f64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Database {
+    pub path: String,
+    pub bytes: f64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Status {
+    pub name: String,
+    pub state: String,
+    pub uptime_seconds: Option<f64>,
+    pub mode: String,
+    pub origin: String,
+    pub pin: Option<String>,
+    pub connected: u32,
+    pub stopped_unexpectedly: bool,
+    pub cpu_percent: Option<f64>,
+    pub memory_percent: Option<f64>,
+    pub disk_percent: Option<f64>,
+    pub version: String,
+    pub data_dir: String,
+    pub database: Database,
+    pub settings_error: Option<String>,
+    pub setup_code: Option<String>,
+    pub setup_url: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ConfigInfo {
+    pub settings: Settings,
+    pub exists: bool,
+    pub addresses: Vec<String>,
+    pub primary_address: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Fix {
+    pub id: String,
+    pub label: String,
+    pub needs_confirmation: bool,
+    pub needs_admin: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Check {
+    pub id: String,
+    pub area: String,
+    pub title: String,
+    pub status: String,
+    pub detail: String,
+    pub fix: Option<Fix>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LogEntry {
+    pub at: String,
+    pub level: String,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DbCheck {
+    pub at: String,
+    pub ok: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DbCompact {
+    pub at: String,
+    pub before: f64,
+    pub after: f64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DbInfo {
+    pub path: String,
+    pub bytes: f64,
+    pub last_check: Option<DbCheck>,
+    pub last_compact: Option<DbCompact>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SetupResult {
+    pub origin: String,
+    pub setup_code: Option<String>,
+    pub setup_url: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Recovery {
+    pub gave_up: bool,
+}

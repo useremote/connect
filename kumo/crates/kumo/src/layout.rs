@@ -171,6 +171,8 @@ struct ElInfo {
     inline_left: Option<Len>,
     inline_top: Option<Len>,
     inline_rotate: Option<f32>,
+    /// `table-fixed`: columns without a fixed width share what is left equally.
+    fixed_table: bool,
 }
 
 fn default_display(tag: &str) -> Display {
@@ -346,6 +348,7 @@ fn style_tree(node: &Node, parent: &Inherit, theme: &Theme, opts: &Opts, first: 
                     Some("stable-both") => (10.0, 10.0),
                     _ => (0.0, 0.0),
                 }),
+                fixed_table: el.tag == "table" && el.class.split_whitespace().any(|c| c == "table-fixed"),
                 tag: el.tag.clone(),
                 key: el.get_attr("data-key").map(String::from),
                 label: el.get_attr("aria-label").map(String::from),
@@ -770,10 +773,13 @@ impl Builder {
                     // A cell with a fixed width fixes its column, as in CSS table layout.
                     let mut fixed = vec![None; cols as usize];
                     table_fixed_widths(children, &mut fixed);
+                    // `table-fixed` shares what the fixed columns leave equally, whatever the content.
+                    let fixed_layout = el.fixed_table;
                     ts.grid_template_columns = fixed
                         .iter()
                         .map(|w| GridTemplateComponent::Single(match w {
                             Some(px) => style_helpers::length(*px),
+                            None if fixed_layout => style_helpers::minmax(style_helpers::length(0.0), style_helpers::fr(1.0)),
                             None => style_helpers::auto(),
                         }))
                         .collect();
