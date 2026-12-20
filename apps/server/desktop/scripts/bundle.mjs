@@ -10,7 +10,7 @@
 // Packages come from this checkout's node_modules (installed by `npm ci`), so the versions are the lockfile's.
 //
 // node apps/server/desktop/scripts/bundle.mjs              stage only
-// node apps/server/desktop/scripts/bundle.mjs --installer  stage, then build the NSIS installer with Tauri
+// node apps/server/desktop/scripts/bundle.mjs --installer  stage, build the app, then pack the NSIS installer with Tauri's bundler
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -314,13 +314,14 @@ async function main() {
   smokeTest(node, server);
   console.log(`Staged Node ${NODE.version} and the server with ${packages.length} packages: ${packages.join(", ")}.`);
   if (!installer) return;
-  const ui = spawnSync("npm run build -w apps/server/ui", { cwd: root, stdio: "inherit", shell: true });
-  if (ui.status !== 0) throw new Error("The window UI didn't build.");
   // Like build-host.mjs: rustup's cargo even when this shell's PATH lacks it.
   const cargoBin = join(process.env.USERPROFILE ?? "", ".cargo", "bin");
   if (!process.env.PATH?.split(delimiter).includes(cargoBin)) process.env.PATH = cargoBin + delimiter + process.env.PATH;
+  // The window is native (view/), so cargo builds the app and Tauri's bundler only packs the installer.
+  const app = spawnSync("cargo", ["build", "--release", "--locked"], { cwd: desktop, stdio: "inherit" });
+  if (app.status !== 0) throw new Error("The app didn't build.");
   const tauri = join(root, "node_modules", "@tauri-apps", "cli", "tauri.js");
-  const build = spawnSync(process.execPath, [tauri, "build", "--bundles", "nsis", "--config", "tauri.installer.conf.json", "--ci", "--", "--locked"], { cwd: desktop, stdio: "inherit" });
+  const build = spawnSync(process.execPath, [tauri, "bundle", "--bundles", "nsis", "--config", "tauri.installer.conf.json", "--ci"], { cwd: desktop, stdio: "inherit" });
   if (build.status !== 0) throw new Error("The installer didn't build.");
   console.log(`Built the installer in ${join(desktop, "target", "release", "bundle", "nsis")}.`);
 }

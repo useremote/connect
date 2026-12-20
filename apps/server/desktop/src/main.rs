@@ -9,22 +9,22 @@
 //! Node: REMOTE_SERVER_NODE, then `node/node.exe` beside the app (bundled by the installer, see docs/server.md), then
 //! `node` from PATH. The CLI: REMOTE_SERVER_CLI, then `server/apps/server/cli/main.ts` beside the app (bundled), then
 //! the checkout's apps/server/cli. One copy runs per Windows user: a second launch shows the first one's window.
+//!
+//! The window is native: the Kumo view in view/, drawn by kumo-native (src/shell.rs). Its commands arrive in
+//! [`dispatch`], on threads of their own.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod shell;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use serde_json::Value;
-use tauri::{
-    AppHandle, Manager,
-    menu::{Menu, MenuItem},
-    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-};
-use tauri_plugin_dialog::DialogExt;
+use serde_json::{Value, json};
 
-static KEEP_RUNNING: AtomicBool = AtomicBool::new(true);
-static QUITTING: AtomicBool = AtomicBool::new(false);
+pub static KEEP_RUNNING: AtomicBool = AtomicBool::new(true);
+pub static QUITTING: AtomicBool = AtomicBool::new(false);
+pub const APP_ID: &str = env!("REMOTE_APP_ID");
 
 /// The CLI commands the window may run. `open` is left out: the app shows files itself.
 const ALLOWED: &[&str] = &["start", "stop", "restart", "status", "setup", "diagnose", "fix", "logs", "backup", "db", "config", "version"];
@@ -121,10 +121,6 @@ fn run_cli_unchecked(args: Vec<String>) -> Result<Value, String> {
     }
 }
 
-#[tauri::command]
-async fn cli(args: Vec<String>) -> Result<Value, String> {
-    tauri::async_runtime::spawn_blocking(move || run_cli(args)).await.map_err(|e| e.to_string())?
-}
 
 // ---------- files ----------
 //
@@ -232,10 +228,6 @@ fn open_file_plan(path: &str, associated: bool) -> Result<(String, Vec<String>),
     }
 }
 
-async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
-    tauri::async_runtime::spawn_blocking(f).await.map_err(|e| e.to_string())?
-}
-
 /// The database must exist before anything opens or shows it: Explorer would otherwise open a default folder and
 /// the Open with chooser would offer to open nothing.
 fn existing_database(path: &str) -> Result<&str, String> {
@@ -253,105 +245,63 @@ fn open_database_plan(path: &str, associated: bool) -> Result<((String, Vec<Stri
 }
 
 /// Opens the activity database with its app. Answers "opened" or "open-with" (Windows asked which app to use).
-#[tauri::command]
-async fn open_database() -> Result<String, String> {
-    blocking(|| {
-        let path = cli_string(&["db", "path"], "path")?;
-        #[cfg(windows)]
-        let associated = has_association(&path);
-        #[cfg(not(windows))]
-        let associated = true;
-        let (command, answer) = open_database_plan(&path, associated)?;
-        spawn_detached(command)?;
-        Ok(answer.into())
-    })
-    .await
+fn open_database() -> Result<String, String> {
+    let path = cli_string(&["db", "path"], "path")?;
+    #[cfg(windows)]
+    let associated = has_association(&path);
+    #[cfg(not(windows))]
+    let associated = true;
+    let (command, answer) = open_database_plan(&path, associated)?;
+    spawn_detached(command)?;
+    Ok(answer.into())
 }
 
 /// Shows the activity database selected in its folder.
-#[tauri::command]
-async fn show_database() -> Result<(), String> {
-    blocking(|| {
-        let path = cli_string(&["db", "path"], "path")?;
-        spawn_detached(reveal_command(existing_database(&path)?))
-    })
-    .await
+fn show_database() -> Result<(), String> {
+    let path = cli_string(&["db", "path"], "path")?;
+    spawn_detached(reveal_command(existing_database(&path)?))
 }
 
-#[tauri::command]
-async fn open_data_folder() -> Result<(), String> {
-    blocking(|| spawn_detached(folder_command(&cli_string(&["version"], "dataDir")?))).await
+fn open_data_folder() -> Result<(), String> {
+    spawn_detached(folder_command(&cli_string(&["version"], "dataDir")?))
 }
 
-#[tauri::command]
-async fn open_backups_folder() -> Result<(), String> {
-    blocking(|| {
-        let dir = cli_string(&["backup", "list"], "dir")?;
-        std::fs::create_dir_all(&dir).map_err(|e| format!("Couldn't make {dir}: {e}"))?;
-        spawn_detached(folder_command(&dir))
-    })
-    .await
+fn open_backups_folder() -> Result<(), String> {
+    let dir = cli_string(&["backup", "list"], "dir")?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Couldn't make {dir}: {e}"))?;
+    spawn_detached(folder_command(&dir))
 }
 
-fn save_dialog(app: &AppHandle, name: &str, kind: &str) -> Option<PathBuf> {
-    let ext = Path::new(name).extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
-    let mut dialog = app.dialog().file().set_file_name(name);
-    if !ext.is_empty() {
-        dialog = dialog.add_filter(kind, &[ext.as_str()]);
-    }
-    dialog.blocking_save_file().and_then(|p| p.into_path().ok())
-}
-
-/// Copies a backup to a file the person chooses. Answers the file, or null when they cancel.
-#[tauri::command]
-async fn export_backup(app: AppHandle, id: String) -> Result<Option<String>, String> {
+/// Copies a backup to a file the person chooses. Answers the file, or None when they cancel.
+fn export_backup(id: String) -> Result<Option<String>, String> {
     if !is_backup_id(&id) {
         return Err("That isn't a backup.".into());
     }
-    blocking(move || {
-        let Some(path) = save_dialog(&app, &format!("{id}.rsbak"), "Remote Server backup") else { return Ok(None) };
-        let path = path.to_string_lossy().into_owned();
-        let mut args = vec!["backup".to_string(), "export".into(), id, path];
-        args.push("--json".into());
-        run_cli_unchecked(args).map(|v| v.get("file").and_then(Value::as_str).map(str::to_string))
-    })
-    .await
+    let Some(path) = shell::save_dialog(&format!("{id}.rsbak"), "Remote Server backup")? else { return Ok(None) };
+    let args = vec!["backup".to_string(), "export".into(), id, path.to_string_lossy().into_owned(), "--json".into()];
+    run_cli_unchecked(args).map(|v| v.get("file").and_then(Value::as_str).map(str::to_string))
 }
 
 /// Saves a diagnostics report, secrets removed by the CLI, where the person chooses.
-#[tauri::command]
-async fn export_diagnostics(app: AppHandle) -> Result<Option<String>, String> {
-    blocking(move || {
-        let name = format!("remote-server-diagnostics-{}.json", today());
-        let Some(path) = save_dialog(&app, &name, "Diagnostics report") else { return Ok(None) };
-        let args = vec!["diagnose".to_string(), "export".into(), path.to_string_lossy().into_owned(), "--json".into()];
-        run_cli_unchecked(args).map(|v| v.get("file").and_then(Value::as_str).map(str::to_string))
-    })
-    .await
+fn export_diagnostics() -> Result<Option<String>, String> {
+    let name = format!("remote-server-diagnostics-{}.json", today());
+    let Some(path) = shell::save_dialog(&name, "Diagnostics report")? else { return Ok(None) };
+    let args = vec!["diagnose".to_string(), "export".into(), path.to_string_lossy().into_owned(), "--json".into()];
+    run_cli_unchecked(args).map(|v| v.get("file").and_then(Value::as_str).map(str::to_string))
 }
 
 /// Saves the log lines the window shows, where the person chooses.
-#[tauri::command]
-async fn save_logs(app: AppHandle, text: String) -> Result<Option<String>, String> {
-    blocking(move || {
-        let Some(path) = save_dialog(&app, "remote-server-logs.txt", "Text") else { return Ok(None) };
-        std::fs::write(&path, text).map_err(|e| format!("Couldn't save {}: {e}", path.display()))?;
-        Ok(Some(path.to_string_lossy().into_owned()))
-    })
-    .await
+fn save_logs(text: String) -> Result<Option<String>, String> {
+    let Some(path) = shell::save_dialog("remote-server-logs.txt", "Text")? else { return Ok(None) };
+    std::fs::write(&path, text).map_err(|e| format!("Couldn't save {}: {e}", path.display()))?;
+    Ok(Some(path.to_string_lossy().into_owned()))
 }
 
-/// Restores a backup file the person picks. Answers the CLI's result, or null when they cancel.
-#[tauri::command]
-async fn restore_backup_file(app: AppHandle) -> Result<Option<Value>, String> {
-    blocking(move || {
-        let Some(path) = app.dialog().file().add_filter("Remote Server backup", &["rsbak"]).blocking_pick_file().and_then(|p| p.into_path().ok()) else {
-            return Ok(None);
-        };
-        let args = vec!["backup".to_string(), "restore".into(), path.to_string_lossy().into_owned(), "--yes".into(), "--json".into()];
-        run_cli_unchecked(args).map(Some)
-    })
-    .await
+/// Restores a backup file the person picks. Answers the CLI's result, or None when they cancel.
+fn restore_backup_file() -> Result<Option<Value>, String> {
+    let Some(path) = shell::open_dialog("Remote Server backup", "rsbak")? else { return Ok(None) };
+    let args = vec!["backup".to_string(), "restore".into(), path.to_string_lossy().into_owned(), "--yes".into(), "--json".into()];
+    run_cli_unchecked(args).map(Some)
 }
 
 /// Today's date as YYYY-MM-DD, in UTC, for file names.
@@ -372,7 +322,7 @@ fn today() -> String {
 
 /// Whether the window may open this address: an https page, or the dashboard on this computer over http.
 fn url_allowed(url: &str) -> bool {
-    match tauri::Url::parse(url) {
+    match url::Url::parse(url) {
         Ok(u) => match u.scheme() {
             "https" => u.host_str().is_some() && u.username().is_empty() && u.password().is_none(),
             "http" => matches!(u.host_str(), Some("localhost" | "127.0.0.1")) && u.username().is_empty() && u.password().is_none(),
@@ -382,7 +332,6 @@ fn url_allowed(url: &str) -> bool {
     }
 }
 
-#[tauri::command]
 fn open_url(url: String) -> Result<(), String> {
     if !url_allowed(&url) {
         return Err("Only the dashboard's address opens from here.".into());
@@ -423,7 +372,6 @@ fn console_command(node: &str, cli: &str, wt: Option<&str>) -> (String, Vec<Stri
     }
 }
 
-#[tauri::command]
 fn open_console() -> Result<(), String> {
     let node = node_path()?.to_string_lossy().into_owned();
     let cli = cli_path()?.to_string_lossy().into_owned();
@@ -435,15 +383,37 @@ fn open_console() -> Result<(), String> {
     spawn_detached(console_command(&node, &cli, wt.as_deref()))
 }
 
-#[tauri::command]
 fn set_keep_running(on: bool) {
     KEEP_RUNNING.store(on, Ordering::SeqCst);
 }
 
-#[tauri::command]
-fn quit(app: AppHandle) {
-    QUITTING.store(true, Ordering::SeqCst);
-    app.exit(0);
+/// The view's commands, by name, with the arguments it sends. Runs on a thread of its own: it may block.
+pub fn dispatch(cmd: &str, args: Value) -> Result<Value, String> {
+    let text = |name: &str| args.get(name).and_then(Value::as_str).map(str::to_string).ok_or_else(|| format!("{cmd} needs {name}."));
+    let to = |v: Result<_, String>| v.map(|x: Option<String>| x.map_or(Value::Null, Value::String));
+    match cmd {
+        "cli" => run_cli(serde_json::from_value(args.get("args").cloned().unwrap_or_default()).map_err(|_| "No command.".to_string())?),
+        "open_database" => open_database().map(Value::String),
+        "show_database" => show_database().map(|_| Value::Null),
+        "open_data_folder" => open_data_folder().map(|_| Value::Null),
+        "open_backups_folder" => open_backups_folder().map(|_| Value::Null),
+        "export_backup" => to(export_backup(text("id")?)),
+        "export_diagnostics" => to(export_diagnostics()),
+        "save_logs" => to(save_logs(text("text")?)),
+        "restore_backup_file" => restore_backup_file().map(|v| v.unwrap_or(Value::Null)),
+        "open_url" => open_url(text("url")?).map(|_| Value::Null),
+        "open_console" => open_console().map(|_| Value::Null),
+        "set_keep_running" => {
+            set_keep_running(args.get("on").and_then(Value::as_bool).unwrap_or(true));
+            Ok(Value::Null)
+        }
+        "quit" => {
+            shell::exit();
+            Ok(Value::Null)
+        }
+        "recovery_status" => Ok(json!(recovery_status())),
+        _ => Err(format!("Unknown command: {cmd}")),
+    }
 }
 
 // ---------- crash recovery ----------
@@ -469,7 +439,6 @@ struct Recovery {
 
 static RECOVERY: std::sync::Mutex<Recovery> = std::sync::Mutex::new(Recovery { crashes: 0, last_crash: None, gave_up: false });
 
-#[tauri::command]
 fn recovery_status() -> Recovery {
     RECOVERY.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
@@ -539,45 +508,6 @@ fn supervise() {
             let _ = run_cli(vec!["start".into()]);
         }
     }
-}
-
-// ---------- window and tray ----------
-
-fn show_main(app: &AppHandle) {
-    if let Some(w) = app.get_webview_window("main") {
-        let _ = w.show();
-        let _ = w.unminimize();
-        let _ = w.set_focus();
-    }
-}
-
-fn build_tray(app: &AppHandle) -> tauri::Result<()> {
-    let open = MenuItem::with_id(app, "open", "Open Remote Server", true, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&open, &quit])?;
-    let mut builder = TrayIconBuilder::with_id("main")
-        .tooltip("Remote Server")
-        .menu(&menu)
-        .show_menu_on_left_click(false)
-        .on_menu_event(|app, event| match event.id().as_ref() {
-            "open" => show_main(app),
-            "quit" => {
-                QUITTING.store(true, Ordering::SeqCst);
-                // The server keeps running: it is a separate process, stopped only by Stop.
-                app.exit(0);
-            }
-            _ => {}
-        })
-        .on_tray_icon_event(|tray, event| {
-            if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
-                show_main(tray.app_handle());
-            }
-        });
-    if let Some(icon) = app.default_window_icon() {
-        builder = builder.icon(icon.clone());
-    }
-    builder.build(app)?;
-    Ok(())
 }
 
 /// One running copy per Windows user. A second launch asks the first to show its window, unless it was started
@@ -651,24 +581,25 @@ fn instance_name() -> String {
     }
 }
 
-static APP: std::sync::OnceLock<AppHandle> = std::sync::OnceLock::new();
-
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let minimized = args.iter().any(|a| a == "--minimized");
     let autostart = args.iter().any(|a| a == "--autostart");
     let claim = claim_instance(!minimized, std::time::Duration::from_secs(5), |answer| {
-        match APP.get() {
-            Some(app) => {
-                let handle = app.clone();
-                // Answers once the window is in front: a copy whose main thread hangs never does.
-                let _ = app.run_on_main_thread(move || {
-                    show_main(&handle);
-                    answer();
-                });
+        // Answers once the window's thread has brought it forward: a copy whose window thread hangs never does.
+        let answer = std::sync::Arc::new(std::sync::Mutex::new(Some(answer)));
+        let later = answer.clone();
+        let queued = shell::on_main(move || {
+            shell::show_main();
+            if let Some(a) = later.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                a();
             }
+        });
+        if !queued {
             // Still starting: its window shows by itself.
-            None => answer(),
+            if let Some(a) = answer.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                a();
+            }
         }
     });
     match claim {
@@ -676,43 +607,19 @@ fn main() {
         Claim::Answered => return,
         Claim::NoAnswer => return tell_no_answer(),
     }
-    tauri::Builder::default()
-        // The window only ever shows its own page.
-        .plugin(tauri::plugin::Builder::<tauri::Wry>::new("local-navigation")
-            .on_navigation(|_, url| {
-                matches!((url.scheme(), url.host_str()), ("tauri", Some("localhost")) | ("http" | "https", Some("tauri.localhost")))
-                    && matches!(url.path(), "/" | "/index.html")
-            }).build())
-        .plugin(tauri_plugin_dialog::init())
-        .setup(move |app| {
-            let _ = APP.set(app.handle().clone());
-            let tray = build_tray(app.handle()).is_ok();
-            std::thread::spawn(supervise);
-            if autostart {
-                // Started at sign-in: bring the server up whether or not the window shows.
-                std::thread::spawn(|| {
-                    let _ = run_cli(vec!["start".into()]);
-                });
-            }
-            if let Some(window) = app.get_webview_window("main") {
-                if !(minimized && tray) {
-                    window.show()?;
-                }
-            }
-            Ok(())
-        })
-        .on_window_event(|window, event| {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                if KEEP_RUNNING.load(Ordering::SeqCst) && !QUITTING.load(Ordering::SeqCst) && window.app_handle().tray_by_id("main").is_some() {
-                    api.prevent_close();
-                    let _ = window.hide();
-                }
-            }
-        })
-        .invoke_handler(tauri::generate_handler![cli, open_database, show_database, open_data_folder, open_backups_folder, export_backup,
-            export_diagnostics, save_logs, restore_backup_file, open_url, open_console, set_keep_running, quit, recovery_status])
-        .run(tauri::generate_context!())
-        .expect("Remote Server could not start");
+    let started = shell::run(minimized, move || {
+        std::thread::spawn(supervise);
+        if autostart {
+            // Started at sign-in: bring the server up whether or not the window shows.
+            std::thread::spawn(|| {
+                let _ = run_cli(vec!["start".into()]);
+            });
+        }
+    });
+    if let Err(e) = started {
+        eprintln!("Remote Server could not start: {e}");
+        std::process::exit(1);
+    }
 }
 
 #[cfg(test)]
