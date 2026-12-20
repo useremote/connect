@@ -266,8 +266,8 @@ pub struct Bridge {
     wake: Arc<Notify>,
     /// True while this computer keeps the link down: Disconnect in the window, or the emergency lock.
     hold: watch::Sender<bool>,
-    supervisor: tauri::async_runtime::JoinHandle<()>,
-    enrollment: tokio::sync::Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
+    supervisor: crate::rt::JoinHandle<()>,
+    enrollment: tokio::sync::Mutex<Option<crate::rt::JoinHandle<()>>>,
 }
 
 impl Drop for Bridge {
@@ -292,7 +292,7 @@ impl Bridge {
         }));
         let wake = Arc::new(Notify::new());
         let (hold, held_rx) = watch::channel(held);
-        let supervisor = tauri::async_runtime::spawn(supervise(origin.to_owned(), state.clone(), wake.clone(), held_rx, revocations.clone()));
+        let supervisor = crate::rt::spawn(supervise(origin.to_owned(), state.clone(), wake.clone(), held_rx, revocations.clone()));
         Ok(Self { origin: origin.to_owned(), state, wake, hold, supervisor, revocations, enrollment: tokio::sync::Mutex::new(None) })
     }
 
@@ -637,8 +637,7 @@ fn health(enabled: bool, state: &Shared) -> Message {
     let stats = crate::platform::stats();
     let mut report = if share { json!(stats) } else { json!({ "uptime": stats.uptime }) };
     report["op"] = json!("health");
-    use tauri::Manager;
-    if let Some(host) = crate::APP.get().and_then(|app| app.try_state::<crate::Host>()) {
+    if let Some(host) = crate::host() {
         let device = host.device.lock().unwrap();
         report["identity"] = json!(&*device);
     }
@@ -1056,7 +1055,7 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                                 crate::sync_identity(&data);
                                 continue;
                             }
-                            Some(op @ ("terminal-open" | "power")) if crate::tray::settings_tab_visible() => {
+                            Some(op @ ("terminal-open" | "power")) if crate::shell::settings_tab_visible() => {
                                 settings_refusal(true, op, id).unwrap()
                             }
                             Some("paired") if !validated => {

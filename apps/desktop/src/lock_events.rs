@@ -45,7 +45,7 @@ impl Queue {
 
     pub fn load(dir: Option<&Path>) -> Arc<Self> {
         let queue = Arc::new(Self::open(dir));
-        tauri::async_runtime::spawn(Self::deliver(Arc::downgrade(&queue), queue.wake.clone()));
+        crate::rt::spawn(Self::deliver(Arc::downgrade(&queue), queue.wake.clone()));
         queue
     }
 

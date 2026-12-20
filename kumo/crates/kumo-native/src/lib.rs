@@ -12,6 +12,7 @@ pub mod window;
 
 pub use kumo;
 pub use tiny_skia;
+pub use winit;
 
 use kumo::{Mode, Node, Opts};
 

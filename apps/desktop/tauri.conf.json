@@ -4,34 +4,18 @@
   "version": "0.1.0",
   "identifier": "dev.remote.host",
   "mainBinaryName": "Remote",
-  "build": {
-    "frontendDist": "ui/dist"
-  },
   "app": {
-    "windows": [
-      {
-        "label": "main",
-        "title": "Remote Host",
-        "width": 960,
-        "height": 680,
-        "minWidth": 560,
-        "minHeight": 420,
-        "center": true,
-        "decorations": false,
-        "shadow": true,
-        "visible": false,
-        "zoomHotkeysEnabled": false,
-        "backgroundColor": "#000000"
-      }
-    ],
-    "security": {
-      "csp": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src ipc: http://ipc.localhost; base-uri 'none'; form-action 'none'; object-src 'none'"
-    }
+    "windows": [],
+    "withGlobalTauri": false
   },
   "bundle": {
     "active": true,
-    "targets": ["nsis"],
-    "icon": ["icons/icon.ico"],
+    "targets": [
+      "nsis"
+    ],
+    "icon": [
+      "icons/icon.ico"
+    ],
     "publisher": "Remote",
     "shortDescription": "Remote Host",
     "windows": {
@@ -40,6 +24,9 @@
         "displayLanguageSelector": false,
         "installerIcon": "icons/icon.ico",
         "installerHooks": "installer-hooks.nsh"
+      },
+      "webviewInstallMode": {
+        "type": "skip"
       }
     }
   }

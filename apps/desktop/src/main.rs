@@ -1,6 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-//! Remote host app. The window is drawn by the Kumo frontend in `ui/`; this side owns state.
+//! Remote host app. The window is the native Kumo view in `view/`, shown by `shell.rs`; this side owns state.
 //!
 mod bridge;
 mod channel;
@@ -16,6 +16,8 @@ mod policy;
 mod power;
 mod revocations;
 mod settings;
+mod rt;
+mod shell;
 mod consent;
 mod pairing_code;
 mod terminal;
@@ -29,49 +31,7 @@ mod vdd;
 mod wake;
 use bridge::{Bridge, Policy};
 use settings::Settings;
-use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
-
-fn shortcut(value: Option<&str>) -> Result<Option<Shortcut>, String> {
-    let Some(value) = value.map(str::trim).filter(|s| !s.is_empty()) else { return Ok(None) };
-    let key = value.parse::<Shortcut>().map_err(|_| "Invalid keyboard shortcut.")?;
-    if key.mods.is_empty() { return Err("Include a modifier such as Ctrl or Alt.".into()); }
-    Ok(Some(key))
-}
-
-fn configure_webview(window: &tauri::WebviewWindow) -> tauri::Result<()> {
-    #[cfg(windows)]
-    window.with_webview(|view| unsafe {
-        use windows::core::Interface;
-        use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings3;
-        if let Ok(settings) = view.controller().CoreWebView2().and_then(|web| web.Settings()) {
-            let _ = settings.SetAreDefaultContextMenusEnabled(false);
-            let _ = settings.SetIsZoomControlEnabled(false);
-            let _ = settings.SetAreDevToolsEnabled(cfg!(debug_assertions));
-            if let Ok(keys) = settings.cast::<ICoreWebView2Settings3>() {
-                let _ = keys.SetAreBrowserAcceleratorKeysEnabled(false);
-            }
-        }
-    })?;
-    Ok(())
-}
-
-#[tauri::command]
-async fn open_settings(app: AppHandle) -> Result<(), String> {
-    let handle = app.clone();
-    tray::on_window_thread(&app, move || tray::show_settings(&handle))
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn set_settings_tab_active(active: bool) {
-    tray::set_settings_tab_active(active);
-}
-
-#[tauri::command]
-fn take_settings_request() -> bool {
-    tray::take_settings_request()
-}
+use shell::shortcut;
 
 use std::{
     fs,
@@ -80,16 +40,24 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Manager, State};
+use serde_json::{Value, json};
 
 /// Windows startup passes this when Remote should start in the notification area without its window.
 pub const MINIMIZED_ARG: &str = "--minimized";
 /// Releases one update check verifies at most.
 const MAX_VERIFIED_RELEASES: usize = 5;
-/// Set once the app runs, for the tray menu and the second-launch signal.
-pub static APP: OnceLock<AppHandle> = OnceLock::new();
+/// The host, once its settings are read, for the window, the tray menu and the dashboard link.
+static HOST: OnceLock<Host> = OnceLock::new();
 /// Set by an update, so closing the window then exits instead of hiding it.
-static QUITTING: AtomicBool = AtomicBool::new(false);
+pub static QUITTING: AtomicBool = AtomicBool::new(false);
+/// The version the app reports and its installer is named by (build.rs, from tauri.conf.json and the release stamp).
+pub const VERSION: &str = env!("REMOTE_VERSION");
+/// The app id for notifications and taskbar grouping, and the name of its settings folder.
+pub const APP_ID: &str = env!("REMOTE_APP_ID");
+
+pub(crate) fn host() -> Option<&'static Host> {
+    HOST.get()
+}
 
 /// The icon set the dashboard offers, in the same order.
 const DEVICE_TYPES: [&str; 10] = [
@@ -138,7 +106,7 @@ pub fn receive_link(link: String) {
     }
 }
 
-struct Host {
+pub(crate) struct Host {
     bridge: Mutex<Option<Arc<Bridge>>>,
     revocations: Arc<revocations::Queue>,
     lock_events: Arc<lock_events::Queue>,
@@ -148,7 +116,7 @@ struct Host {
     file: Option<PathBuf>,
     /// What the last finished update check offered, and for which channel. Only these install.
     verified: Mutex<Offers>,
-    settings: Mutex<Settings>,
+    pub(crate) settings: Mutex<Settings>,
     /// Why the saved settings couldn't be read. Cleared by the next save.
     settings_problem: Mutex<Option<String>>,
     /// Disconnect in the window or the tray: the link stays down until Reconnect. Not kept after a restart.
@@ -302,7 +270,7 @@ impl Host {
         self.file.as_ref().and_then(|f| f.parent())
     }
 
-    fn require_stopped(&self) -> Result<(), String> {
+    pub(crate) fn require_stopped(&self) -> Result<(), String> {
         check_local_edit(self.current().map(|bridge| bridge.state()))
     }
 
@@ -481,19 +449,16 @@ fn has_battery() -> bool {
     false
 }
 
-#[tauri::command]
-fn status(host: State<Host>) -> Status {
+fn status(host: &Host) -> Status {
     host.status()
 }
 
-#[tauri::command]
-fn finish_setup(host: State<Host>) -> Result<Status, String> {
+fn finish_setup(host: &Host) -> Result<Status, String> {
     settings::finish_setup(host.dir())?;
     Ok(host.status())
 }
 
-#[tauri::command]
-async fn start(host: State<'_, Host>) -> Result<Status, String> {
+async fn start(host: &Host) -> Result<Status, String> {
     if settings::locked() {
         return Err("The emergency lock is on. Unlock it first.".into());
     }
@@ -504,16 +469,14 @@ async fn start(host: State<'_, Host>) -> Result<Status, String> {
     Ok(host.status())
 }
 
-#[tauri::command]
-fn stop(host: State<Host>) -> Result<Status, String> {
+fn stop(host: &Host) -> Result<Status, String> {
     if let Some(bridge) = host.bridge.lock().unwrap().as_ref() {
         bridge.enable(false)?;
     }
     Ok(host.status())
 }
 
-#[tauri::command]
-fn unpair(host: State<Host>) -> Result<Status, String> {
+fn unpair(host: &Host) -> Result<Status, String> {
     let origin = {
         let mut slot = host.bridge.lock().unwrap();
         let bridge = slot.as_ref().ok_or("This computer isn't paired.")?;
@@ -529,8 +492,7 @@ fn unpair(host: State<Host>) -> Result<Status, String> {
 }
 
 /// `minimized` defaults to the current choice, so turning startup on or off keeps it.
-#[tauri::command]
-fn set_startup(host: State<Host>, enabled: bool, minimized: Option<bool>) -> Result<Status, String> {
+fn set_startup(host: &Host, enabled: bool, minimized: Option<bool>) -> Result<Status, String> {
     let now = platform::startup_mode();
     let minimized = minimized.unwrap_or(now == Some(true));
     host.require_stopped()?;
@@ -540,53 +502,45 @@ fn set_startup(host: State<Host>, enabled: bool, minimized: Option<bool>) -> Res
 
 /// Disconnects one person from the session, whatever their role on the dashboard. Their connection, and the consent
 /// it had, end; the others stay.
-#[tauri::command]
-fn end_participant(host: State<Host>, id: String) -> Result<Status, String> {
+fn end_participant(host: &Host, id: String) -> Result<Status, String> {
     host.current().ok_or("Not connected to the dashboard.")?.end_participant(&id)?;
     Ok(host.status())
 }
 
 /// Disconnect now: ends any stream and drops the dashboard link until Reconnect.
-#[tauri::command]
-fn disconnect(host: State<Host>) -> Status {
+fn disconnect(host: &Host) -> Status {
     host.disconnect();
     host.status()
 }
 
-#[tauri::command]
-fn reconnect(host: State<Host>) -> Result<Status, String> {
+fn reconnect(host: &Host) -> Result<Status, String> {
     host.reconnect()?;
     Ok(host.status())
 }
 
 /// The emergency lock. On at once; an error means it couldn't be kept for after a restart.
-#[tauri::command]
-fn lock(host: State<Host>) -> Result<Status, String> {
+fn lock(host: &Host) -> Result<Status, String> {
     host.lock()?;
     Ok(host.status())
 }
 
-#[tauri::command]
-fn unlock(host: State<Host>) -> Result<Status, String> {
+fn unlock(host: &Host) -> Result<Status, String> {
     host.unlock()?;
     Ok(host.status())
 }
 
 /// Saves all of this computer's choices at once. New limits apply to the next stream and health report.
-#[tauri::command]
-fn save_settings(app: AppHandle, host: State<Host>, settings: Settings) -> Result<Status, String> {
+fn save_settings(host: &Host, settings: Settings) -> Result<Status, String> {
     host.require_stopped()?;
     let old = shortcut(host.settings.lock().unwrap().lock_shortcut.as_deref()).unwrap_or(None);
     let next = shortcut(settings.lock_shortcut.as_deref())?;
-    let keys = app.global_shortcut();
-    if let Some(key) = next.filter(|k| !keys.is_registered(*k)) {
-        keys.register(key).map_err(|e| format!("Shortcut unavailable: {e}"))?;
-    }
+    // The new shortcut first, so a taken one leaves the saved settings as they were.
+    shell::register_shortcut(None, next.filter(|_| next != old))?;
     if let Err(error) = settings.save(Settings::path(host.dir()).as_deref()) {
-        if let Some(key) = next.filter(|_| next != old) { let _ = keys.unregister(key); }
+        if next != old { let _ = shell::register_shortcut(next, None); }
         return Err(error);
     }
-    if let Some(key) = old.filter(|_| next != old) { let _ = keys.unregister(key); }
+    if next != old { let _ = shell::register_shortcut(old, None); }
     // A new channel voids what the last check offered: an offer belongs to the channel it was made for (review A-2).
     if std::mem::replace(&mut *host.settings.lock().unwrap(), settings.clone()).update_channel != settings.update_channel {
         host.verified.lock().unwrap().withdraw();
@@ -600,8 +554,7 @@ fn save_settings(app: AppHandle, host: State<Host>, settings: Settings) -> Resul
 }
 
 /// Grants one action from the local window while the host is stopped.
-#[tauri::command]
-fn set_power_permission(host: State<Host>, action: String, enabled: bool) -> Result<Status, String> {
+fn set_power_permission(host: &Host, action: String, enabled: bool) -> Result<Status, String> {
     let action = power::Action::parse(&action).ok_or("Unknown power action.")?;
     host.require_stopped()?;
     power::save_permission(host.dir(), action, enabled)?;
@@ -609,32 +562,28 @@ fn set_power_permission(host: State<Host>, action: String, enabled: bool) -> Res
 }
 
 /// The virtual display's state and this computer's choices for it.
-#[tauri::command]
 fn virtual_display_status() -> virtual_display::Status {
     virtual_display::status()
 }
 
-#[tauri::command]
-async fn edit_displays(host: State<'_, Host>, change: String) -> Result<virtual_display::Status, String> {
+async fn edit_displays(host: &Host, change: String) -> Result<virtual_display::Status, String> {
     host.require_stopped()?;
-    tauri::async_runtime::spawn_blocking(move || virtual_display::edit_local(&change))
+    rt::spawn_blocking(move || virtual_display::edit_local(&change))
         .await.map_err(|e| e.to_string())??;
     Ok(virtual_display::status())
 }
 
 /// Turns the virtual display on at a mode from the list, or off. Never installs.
-#[tauri::command]
-async fn set_virtual_display(host: State<'_, Host>, on: bool, mode: Option<String>) -> Result<virtual_display::Status, String> {
+async fn set_virtual_display(host: &Host, on: bool, mode: Option<String>) -> Result<virtual_display::Status, String> {
     host.require_stopped()?;
-    tauri::async_runtime::spawn_blocking(move || virtual_display::set_local(on, mode.as_deref()))
+    rt::spawn_blocking(move || virtual_display::set_local(on, mode.as_deref()))
         .await
         .map_err(|e| e.to_string())??;
     Ok(virtual_display::status())
 }
 
 /// Sets whether the dashboard owner can manage virtual displays during a session.
-#[tauri::command]
-fn set_virtual_display_dashboard(host: State<Host>, enabled: bool) -> Result<virtual_display::Status, String> {
+fn set_virtual_display_dashboard(host: &Host, enabled: bool) -> Result<virtual_display::Status, String> {
     host.require_stopped()?;
     let mut choices = virtual_display::choices(host.dir());
     choices.dashboard = enabled;
@@ -643,8 +592,7 @@ fn set_virtual_display_dashboard(host: State<Host>, enabled: bool) -> Result<vir
 }
 
 /// Sets whether the dashboard owner can open a terminal on this computer.
-#[tauri::command]
-fn set_terminal_permission(host: State<Host>, enabled: bool) -> Result<Status, String> {
+fn set_terminal_permission(host: &Host, enabled: bool) -> Result<Status, String> {
     host.require_stopped()?;
     if !enabled {
         terminal::end_local(terminal::Reason::Disabled);
@@ -654,8 +602,7 @@ fn set_terminal_permission(host: State<Host>, enabled: bool) -> Result<Status, S
 }
 
 /// Ends the open terminal now.
-#[tauri::command]
-fn end_terminal(host: State<Host>) -> Status {
+fn end_terminal(host: &Host) -> Status {
     terminal::end_local(terminal::Reason::Local);
     host.status()
 }
@@ -665,38 +612,31 @@ pub fn tray_end_terminal() {
 }
 
 /// What clipboard and file transfer may do now, and the local switches. Never contains clipboard text.
-#[tauri::command]
 fn transfer_status() -> transfer::Status {
     transfer::status()
 }
 
 /// The person at this computer turns clipboard and file transfer on or off. The dashboard cannot reach this.
-#[tauri::command]
-fn set_transfer_policy(host: State<Host>, policy: transfer::Policy) -> Result<transfer::Status, String> {
+fn set_transfer_policy(host: &Host, policy: transfer::Policy) -> Result<transfer::Status, String> {
     host.require_stopped()?;
     transfer::set_policy(policy)
 }
 
 /// Stops the running transfer.
-#[tauri::command]
 fn cancel_transfer() -> Result<transfer::Status, String> {
     transfer::cancel()?;
     Ok(transfer::status())
 }
 
 /// Opens the Windows file dialog so the person here can pick one file to offer to the viewer.
-#[tauri::command]
-async fn send_file(window: tauri::WebviewWindow) -> Result<transfer::Status, String> {
-    #[cfg(windows)]
-    let owner = window.hwnd().map(|h| h.0 as isize).unwrap_or_default();
-    #[cfg(not(windows))]
-    let owner = { let _ = &window; 0 };
-    transfer::pick_and_send(owner).await?;
+async fn send_file() -> Result<transfer::Status, String> {
+    transfer::pick_and_send(shell::hwnd()).await?;
     Ok(transfer::status())
 }
 
-pub fn tray_disconnect(app: &AppHandle) {
-    let Some(host) = app.try_state::<Host>() else { return };
+#[allow(dead_code)]
+pub fn tray_disconnect() {
+    let Some(host) = host() else { return };
     if host.paused.load(Ordering::SeqCst) {
         let _ = host.reconnect();
     } else {
@@ -705,12 +645,12 @@ pub fn tray_disconnect(app: &AppHandle) {
 }
 
 /// Locks from the tray. Unlocking needs the window, where it asks first.
-pub fn tray_lock(app: &AppHandle) {
+pub fn tray_lock() {
     if settings::locked() {
-        tray::show_main(app);
-    } else if let Some(host) = app.try_state::<Host>() {
+        shell::show_main();
+    } else if let Some(host) = host() {
         if host.lock().is_err() {
-            tray::show_main(app);
+            shell::show_main();
         }
     }
 }
@@ -739,8 +679,7 @@ fn diagnostics(s: &Status) -> serde_json::Value {
 /// The last Run tests, for the export, which keeps only ids and statuses.
 static LAST_CHECKS: Mutex<Vec<checks::Check>> = Mutex::new(Vec::new());
 
-#[tauri::command]
-fn export_diagnostics(host: State<Host>) -> Result<String, String> {
+fn export_diagnostics(host: &Host) -> Result<String, String> {
     use std::io::Write;
     let dir = host.file.as_ref().and_then(|p| p.parent()).ok_or("Cannot locate host settings.")?;
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
@@ -751,8 +690,7 @@ fn export_diagnostics(host: State<Host>) -> Result<String, String> {
     Ok(path.display().to_string())
 }
 
-#[tauri::command]
-fn edit_device(host: State<Host>, name: String, kind: String) -> Result<Status, String> {
+fn edit_device(host: &Host, name: String, kind: String) -> Result<Status, String> {
     host.require_stopped()?;
     let name = name.trim().to_string();
     if !valid_name(&name) {
@@ -765,7 +703,7 @@ fn edit_device(host: State<Host>, name: String, kind: String) -> Result<Status, 
     {
         let mut current = host.device.lock().unwrap();
         let device = Device { name, kind, synced: false, changed_at: now.max(current.changed_at + 1) };
-        persist_device(&host, &device)?;
+        persist_device(host, &device)?;
         *current = device;
     }
     if let Some(bridge) = host.current() { bridge.refresh(); }
@@ -794,10 +732,10 @@ fn accepted_identity(current: &Device, data: &serde_json::Value) -> Option<Devic
 }
 
 fn sync_identity(data: &serde_json::Value) {
-    let Some(host) = APP.get().and_then(|app| app.try_state::<Host>()) else { return };
+    let Some(host) = host() else { return };
     let mut current = host.device.lock().unwrap();
     if let Some(next) = accepted_identity(&current, data) {
-        if persist_device(&host, &next).is_ok() { *current = next; }
+        if persist_device(host, &next).is_ok() { *current = next; }
     }
 }
 
@@ -834,7 +772,6 @@ fn confirmation(code: pairing_code::PairingCode) -> Result<serde_json::Value, St
 
 /// Checks a pairing code pasted from Add device and holds it for confirmation. Nothing is sent before the person
 /// confirms the dashboard it names.
-#[tauri::command]
 fn check_pairing_code(code: String) -> Result<serde_json::Value, String> {
     confirmation(pairing_code::parse(&code)?)
 }
@@ -842,17 +779,16 @@ fn check_pairing_code(code: String) -> Result<serde_json::Value, String> {
 /// Pairs with the code the person confirmed, by the id check_pairing_code or take_pair_link gave: an unconfirmed code
 /// can't pair, whatever the window sends. A code naming another dashboard pairs on a new link first: the app moves to
 /// it and saves it only once pairing succeeded, so a wrong code leaves the previous dashboard as it was.
-#[tauri::command]
-async fn pair_with_code(host: State<'_, Host>, confirmation: String) -> Result<Status, String> {
+async fn pair_with_code(host: &Host, confirmation: String) -> Result<Status, String> {
     if settings::locked() {
         return Err("The emergency lock is on. Unlock it before pairing.".into());
     }
     let code = dashboard::confirmed(&confirmation).ok_or("This confirmation has expired. Paste the code again.")?;
     let device = host.device.lock().unwrap().clone();
-    if may_switch(&host, &code.origin)? {
+    if may_switch(host, &code.origin)? {
         let next = Arc::new(host.new_bridge(&code.origin)?);
         let enrolled = next.pair_with_code(&device.name, &device.kind, &code).await?;
-        if let Err(error) = switch_to(&host, next.clone(), code.pin.clone(), enrolled.temporary) {
+        if let Err(error) = switch_to(host, next.clone(), code.pin.clone(), enrolled.temporary) {
             // Unsaved, a temporary pairing would stop asking first at the next launch: undo it instead.
             let _ = next.unpair();
             return Err(format!("Paired, but could not save it, so the pairing was removed: {error}"));
@@ -871,7 +807,6 @@ async fn pair_with_code(host: State<'_, Host>, confirmation: String) -> Result<S
 
 /// The pairing link waiting for the window, checked and held for confirmation like a pasted code. None when no link
 /// waits. A link is used up whether or not it was valid.
-#[tauri::command]
 fn take_pair_link() -> Result<Option<serde_json::Value>, String> {
     let Some(raw) = PENDING_LINK.lock().unwrap_or_else(|e| e.into_inner()).take() else { return Ok(None) };
     let code = deeplink::parse(&raw)?;
@@ -886,8 +821,7 @@ fn take_pair_link() -> Result<Option<serde_json::Value>, String> {
 }
 
 /// Hides the notice about what the level turned off (level.rs).
-#[tauri::command]
-fn dismiss_level_notice(host: State<Host>) -> Result<Status, String> {
+fn dismiss_level_notice(host: &Host) -> Result<Status, String> {
     level::dismiss_notice(host.dir().ok_or("Cannot locate host settings.")?)?;
     Ok(host.status())
 }
@@ -896,10 +830,9 @@ fn dismiss_level_notice(host: State<Host>) -> Result<Status, String> {
 /// applies at once, ending what the new level no longer allows, then asks Windows for an administrator to lock it when
 /// the machine file says more; without one it stays lowered but unlocked, which the status shows. Raising asks for an
 /// administrator only when the machine file doesn't allow the new level, and applies at the next launch.
-#[tauri::command]
-async fn set_level(host: State<'_, Host>, level: String) -> Result<Status, String> {
+async fn set_level(host: &Host, level: String) -> Result<Status, String> {
     let level = level::Level::parse(&level).ok_or("Choose View only, Control or Administrative.")?;
-    change_level(&host, level).await?;
+    change_level(host, level).await?;
     Ok(host.status())
 }
 
@@ -922,24 +855,22 @@ async fn change_level(host: &Host, target: level::Level) -> Result<(), String> {
 }
 
 /// Locks a lower level this user saved by writing the machine file at it (level::unlocked).
-#[tauri::command]
-async fn lock_level(host: State<'_, Host>) -> Result<Status, String> {
+async fn lock_level(host: &Host) -> Result<Status, String> {
     if level::unlocked() {
         let dir = host.dir().ok_or("Cannot locate host settings.")?.to_path_buf();
         let target = level::saved();
         write_machine_level(target).await?;
         level::settle(&dir, level::machine(), target)?;
-        apply_level(&host);
+        apply_level(host);
     }
     Ok(host.status())
 }
 
 /// Applies or declines the higher level the installer chose (level::installer_choice), then forgets it.
-#[tauri::command]
-async fn answer_level_offer(host: State<'_, Host>, apply: bool) -> Result<Status, String> {
+async fn answer_level_offer(host: &Host, apply: bool) -> Result<Status, String> {
     let offer = *LEVEL_OFFER.lock().unwrap_or_else(|e| e.into_inner());
     if let (true, Some(target)) = (apply, offer) {
-        change_level(&host, target).await?;
+        change_level(host, target).await?;
     }
     *LEVEL_OFFER.lock().unwrap_or_else(|e| e.into_inner()) = None;
     if let Ok(exe) = std::env::current_exe() {
@@ -961,7 +892,7 @@ fn apply_level(host: &Host) {
 async fn write_machine_level(level: level::Level) -> Result<(), String> {
     #[cfg(all(windows, not(test)))]
     {
-        let code = tauri::async_runtime::spawn_blocking(move || vdd::set_level(level)).await.map_err(|e| e.to_string())??;
+        let code = rt::spawn_blocking(move || vdd::set_level(level)).await.map_err(|e| e.to_string())??;
         match code {
             0 => Ok(()),
             1223 => Err("Windows didn't get an administrator's permission, so nothing changed for the computer.".into()),
@@ -977,12 +908,11 @@ async fn write_machine_level(level: level::Level) -> Result<(), String> {
 }
 
 /// Run tests: the dashboard checks (network, off the main thread) and this computer's own.
-#[tauri::command]
-async fn run_checks(host: State<'_, Host>) -> Result<Vec<checks::Check>, String> {
+async fn run_checks(host: &Host) -> Result<Vec<checks::Check>, String> {
     let status = host.status();
     let origin = status.dashboard.clone();
     let pin = origin.as_deref().and_then(tls::pin_for);
-    let (mut found, reach) = tauri::async_runtime::spawn_blocking(move || checks::dashboard(origin.as_deref(), pin.as_deref()))
+    let (mut found, reach) = rt::spawn_blocking(move || checks::dashboard(origin.as_deref(), pin.as_deref()))
         .await.map_err(|e| e.to_string())?;
     let offers = host.verified.lock().unwrap();
     let update = (offers.started > 0).then(|| !offers.installers.is_empty());
@@ -1000,8 +930,7 @@ async fn run_checks(host: State<'_, Host>) -> Result<Vec<checks::Check>, String>
 
 /// One repair from Run tests. Those that end something (unlock, forgetting the pairing) are confirmed in the window
 /// first, as their own buttons elsewhere are.
-#[tauri::command]
-async fn apply_fix(host: State<'_, Host>, id: String) -> Result<Status, String> {
+async fn apply_fix(host: &Host, id: String) -> Result<Status, String> {
     match id.as_str() {
         "reconnect" => {
             // Never undoes Disconnect: only Reconnect under Access does.
@@ -1288,9 +1217,8 @@ async fn fetch_releases(repo: &str, token: Option<&str>) -> Result<Vec<GitHubRel
     response.json().await.map_err(|e| format!("GitHub's answer wasn't readable: {e}"))
 }
 
-#[tauri::command]
-async fn check_update(app: AppHandle, host: State<'_, Host>) -> Result<ReleaseCheck, String> {
-    let current = app.package_info().version.to_string();
+async fn check_update(host: &Host) -> Result<ReleaseCheck, String> {
+    let current = VERSION.to_string();
     let selected = host.settings.lock().unwrap().update_channel;
     let id = { let mut offers = host.verified.lock().unwrap(); offers.started += 1; offers.started };
     let mut check = ReleaseCheck {
@@ -1422,19 +1350,18 @@ fn confirmed(host: &Host, now: &Version, version: &str, check: Option<u64>, down
 /// Installs a verified release from the last check. `check` is the check the person confirmed it from. An older
 /// release (`downgrade`) installs only when asked for by name, only after a move to a more stable channel, and only
 /// when it reads this computer's data.
-#[tauri::command]
-async fn install_update(version: String, downgrade: Option<bool>, check: Option<u64>, app: AppHandle, host: State<'_, Host>) -> Result<Status, String> {
+async fn install_update(host: &Host, version: String, downgrade: Option<bool>, check: Option<u64>) -> Result<Status, String> {
     if channel::build().is_none() {
         return Err("This is a development build, which takes no published updates.".into());
     }
-    let current = app.package_info().version.to_string();
+    let current = VERSION.to_string();
     let now = parse_version(&current).ok_or("Invalid version.")?;
     let downgrade = downgrade == Some(true);
-    let installer = confirmed(&host, &now, &version, check, downgrade)?;
+    let installer = confirmed(host, &now, &version, check, downgrade)?;
     let token = std::env::var("REMOTE_UPDATE_TOKEN").or_else(|_| std::env::var("GITHUB_TOKEN")).ok();
     let (dir, file) = installer.download(token.as_deref()).await?;
     // The download takes a while: the channel or the offers may have changed meanwhile. Check everything again.
-    confirmed(&host, &now, &version, check, downgrade)?;
+    confirmed(host, &now, &version, check, downgrade)?;
     let link = host.status().link;
     if link.streaming { return Err("End the active session before updating.".into()); }
     if installer.protocol != link.dashboard_protocol.unwrap_or(bridge::BRIDGE_PROTOCOL) {
@@ -1445,14 +1372,12 @@ async fn install_update(version: String, downgrade: Option<bool>, check: Option<
         .spawn().map_err(|_| "Windows could not launch the verified installer.")?;
     // The installer needs the application closed. Keep its verified executable available after exit.
     let _ = dir.keep();
-    QUITTING.store(true, Ordering::SeqCst);
-    app.exit(0);
+    shell::exit();
     Ok(host.status())
 }
 
 /// Opens a release page from the last check in the default browser.
-#[tauri::command]
-fn open_release(host: State<Host>, url: String) -> Result<(), String> {
+fn open_release(host: &Host, url: String) -> Result<(), String> {
     if !host.verified.lock().unwrap().installers.iter().any(|i| i.page == url) {
         return Err("That isn't a release from the last update check.".into());
     }
@@ -1499,11 +1424,11 @@ fn access_words(access: Option<&str>) -> &'static str {
 }
 
 /// Keeps the tray icon in step with the link and tells the person here when someone starts or stops viewing.
-fn watch(app: AppHandle) {
-    tauri::async_runtime::spawn(async move {
+fn watch() {
+    rt::spawn(async move {
         let mut last: Option<tray::Shown> = None;
         loop {
-            if let Some(host) = app.try_state::<Host>() {
+            if let Some(host) = host() {
                 let link = host.link();
                 let shown = tray::Shown {
                     locked: settings::locked(),
@@ -1519,38 +1444,32 @@ fn watch(app: AppHandle) {
                     asking: consent::consent_status().is_some(),
                 };
                 if last.as_ref() != Some(&shown) {
-                    if let Some(tray) = app.try_state::<tray::Tray>() {
-                        tray.show(&shown);
-                    }
+                    tray::show(&shown);
                     let notify = host.settings.lock().unwrap().notify_viewers;
                     let was = last.as_ref().is_some_and(|l| l.streaming);
                     if notify && shown.streaming && !was {
                         let who = shown.viewer.clone().unwrap_or_else(|| "Someone".into());
-                        tray::notify(&app, "Someone is viewing this computer".into(), format!("{who} connected. {}", access_words(link.access.as_deref())));
-                        if let Some(w) = app.get_webview_window("main") {
-                            let _ = w.request_user_attention(Some(tauri::UserAttentionType::Informational));
-                        }
+                        tray::notify("Someone is viewing this computer".into(), format!("{who} connected. {}", access_words(link.access.as_deref())));
+                        shell::attention(false);
                     } else if notify && was && !shown.streaming {
-                        tray::notify(&app, "Viewing ended".into(), "No one is viewing this computer now.".into());
+                        tray::notify("Viewing ended".into(), "No one is viewing this computer now.".into());
                     }
                     // Someone joined a running session as a viewer.
                     if notify && was && shown.streaming {
                         let before = last.as_ref().map(|l| l.watching.clone()).unwrap_or_default();
                         let joined: Vec<_> = shown.watching.iter().filter(|n| !before.contains(n)).cloned().collect();
                         if !joined.is_empty() {
-                            tray::notify(&app, "Someone else is watching".into(), format!("{} joined as a viewer. You can disconnect anyone from Remote Host.", joined.join(", ")));
+                            tray::notify("Someone else is watching".into(), format!("{} joined as a viewer. You can disconnect anyone from Remote Host.", joined.join(", ")));
                         }
                     }
                     // Always said, whatever the notification setting: a terminal can do anything this Windows user can.
                     let had_terminal = last.as_ref().is_some_and(|l| l.terminal.is_some());
                     if let (Some(who), false) = (&shown.terminal, had_terminal) {
-                        tray::notify(&app, "Terminal opened from the dashboard".into(),
+                        tray::notify("Terminal opened from the dashboard".into(),
                             format!("{who} opened a terminal on this computer. It can do anything your Windows account can. End it in {}.", channel::display_name()));
-                        if let Some(w) = app.get_webview_window("main") {
-                            let _ = w.request_user_attention(Some(tauri::UserAttentionType::Critical));
-                        }
+                        shell::attention(true);
                     } else if had_terminal && shown.terminal.is_none() && notify {
-                        tray::notify(&app, "Terminal ended".into(), "No terminal is open on this computer now.".into());
+                        tray::notify("Terminal ended".into(), "No terminal is open on this computer now.".into());
                     }
                     last = Some(shown);
                 }
@@ -1558,6 +1477,75 @@ fn watch(app: AppHandle) {
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         }
     });
+}
+
+/// One argument of a command, by the name the window sends it under. A missing one reads as null.
+fn arg<T: serde::de::DeserializeOwned>(args: &Value, name: &str) -> Result<T, String> {
+    serde_json::from_value(args.get(name).cloned().unwrap_or(Value::Null)).map_err(|e| format!("Invalid {name}: {e}"))
+}
+
+fn reply<T: Serialize>(result: Result<T, String>) -> Result<Value, String> {
+    result.and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string()))
+}
+
+/// Runs a command from the window by name. Called on a thread of its own, never the window's: some wait on the
+/// network, a UAC prompt or the window's thread.
+fn dispatch(host: &'static Host, cmd: &str, a: Value) -> Result<Value, String> {
+    let ok = |v: Value| Ok(v);
+    match cmd {
+        "status" => reply(Ok(status(host))),
+        "finish_setup" => reply(finish_setup(host)),
+        "start" => reply(rt::block_on(start(host))),
+        "stop" => reply(stop(host)),
+        "unpair" => reply(unpair(host)),
+        "set_startup" => reply(set_startup(host, arg(&a, "enabled")?, arg(&a, "minimized")?)),
+        "end_participant" => reply(end_participant(host, arg(&a, "id")?)),
+        "disconnect" => reply(Ok(disconnect(host))),
+        "reconnect" => reply(reconnect(host)),
+        "lock" => reply(lock(host)),
+        "unlock" => reply(unlock(host)),
+        "save_settings" => reply(save_settings(host, arg(&a, "settings")?)),
+        "set_power_permission" => reply(set_power_permission(host, arg(&a, "action")?, arg(&a, "enabled")?)),
+        "virtual_display_status" => reply(Ok(virtual_display_status())),
+        "edit_displays" => reply(rt::block_on(edit_displays(host, arg(&a, "change")?))),
+        "set_virtual_display" => reply(rt::block_on(set_virtual_display(host, arg(&a, "on")?, arg(&a, "mode")?))),
+        "set_virtual_display_dashboard" => reply(set_virtual_display_dashboard(host, arg(&a, "enabled")?)),
+        "set_terminal_permission" => reply(set_terminal_permission(host, arg(&a, "enabled")?)),
+        "end_terminal" => reply(Ok(end_terminal(host))),
+        "transfer_status" => reply(Ok(transfer_status())),
+        "set_transfer_policy" => reply(set_transfer_policy(host, arg(&a, "policy")?)),
+        "cancel_transfer" => reply(cancel_transfer()),
+        "send_file" => reply(rt::block_on(send_file())),
+        "export_diagnostics" => reply(export_diagnostics(host)),
+        "edit_device" => reply(edit_device(host, arg(&a, "name")?, arg(&a, "kind")?)),
+        "check_pairing_code" => reply(check_pairing_code(arg(&a, "code")?)),
+        "pair_with_code" => reply(rt::block_on(pair_with_code(host, arg(&a, "confirmation")?))),
+        "take_pair_link" => reply(take_pair_link()),
+        "dismiss_level_notice" => reply(dismiss_level_notice(host)),
+        "set_level" => reply(rt::block_on(set_level(host, arg(&a, "level")?))),
+        "lock_level" => reply(rt::block_on(lock_level(host))),
+        "answer_level_offer" => reply(rt::block_on(answer_level_offer(host, arg(&a, "apply")?))),
+        "run_checks" => reply(rt::block_on(run_checks(host))),
+        "apply_fix" => reply(rt::block_on(apply_fix(host, arg(&a, "id")?))),
+        "check_update" => reply(rt::block_on(check_update(host))),
+        "install_update" => reply(rt::block_on(install_update(host, arg(&a, "version")?, arg(&a, "downgrade")?, arg(&a, "check")?))),
+        "open_release" => reply(open_release(host, arg(&a, "url")?)),
+        "consent_status" => reply(Ok(consent::consent_status())),
+        "consent_answer" => reply(consent::consent_answer(arg(&a, "id")?, arg(&a, "allow")?, arg(&a, "clipboard")?, arg(&a, "elevated")?)),
+        "vdd_status" => ok(json!(vdd::vdd_status())),
+        "vdd_install" => rt::block_on(vdd::vdd_install(host)),
+        "vdd_uninstall" => rt::block_on(vdd::vdd_uninstall(host)),
+        "vdd_restart" => rt::block_on(vdd::vdd_restart()),
+        "open_settings" => { shell::show_settings(); ok(Value::Null) }
+        "take_settings_request" => ok(json!(shell::take_settings_request())),
+        "set_settings_tab_active" => { shell::set_settings_tab_active(arg(&a, "active")?); ok(Value::Null) }
+        _ => Err(format!("Unknown command {cmd}.")),
+    }
+}
+
+/// Tauri's settings folder, kept so an update keeps this computer's pairing and choices: %APPDATA%\<app id>.
+fn config_dir() -> Option<PathBuf> {
+    std::env::var_os("APPDATA").filter(|d| !d.is_empty()).map(|d| PathBuf::from(d).join(APP_ID))
 }
 
 fn obsolete_install_request(mut args: impl Iterator<Item = std::ffi::OsString>) -> bool {
@@ -1583,130 +1571,65 @@ fn main() {
     if !test_run {
         std::thread::spawn(updates::clean_stale);
     }
-    let context = tauri::generate_context!();
     #[cfg(windows)]
     {
         use windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
-        let id: Vec<u16> = context.config().identifier.encode_utf16().chain([0]).collect();
+        let id: Vec<u16> = APP_ID.encode_utf16().chain([0]).collect();
         // SAFETY: the buffer is a null-terminated UTF-16 id and lives through the call.
         unsafe { SetCurrentProcessExplicitAppUserModelID(id.as_ptr()); }
     }
-    tauri::Builder::default()
-        .plugin(tauri::plugin::Builder::<tauri::Wry>::new("local-navigation")
-            .on_navigation(|_, url| {
-                matches!((url.scheme(), url.host_str()),
-                    ("tauri", Some("localhost")) | ("http" | "https", Some("tauri.localhost")))
-                    && matches!(url.path(), "/" | "/index.html")
-            }).build())
-        .plugin(tauri_plugin_global_shortcut::Builder::new().with_handler(|app, _, event| {
-            if event.state == ShortcutState::Pressed && !settings::locked() { tray_lock(app); }
-        }).build())
-        .setup(move |app| {
-            let _ = APP.set(app.handle().clone());
-            let dir = app.path().app_config_dir().ok();
-            #[cfg(debug_assertions)]
-            let dir = std::env::var_os("REMOTE_TEST_DIR").map(PathBuf::from).or(dir);
-            // Data saved by a newer Remote Host is never touched: refuse to run before anything reads or writes it.
-            if let Some(dir) = dir.as_deref() {
-                if let Err(error) = datadir::prepare(dir) {
-                    datadir::refuse(dir, &error);
-                }
-            }
-            // What people may do here, before anything reads the terminal, power or file switches, which it caps:
-            // View only without this user's settings folder (level.rs). Then the installer's choice, as this user.
-            level::init(dir.as_deref());
-            if let (Some(d), Ok(exe)) = (dir.as_deref(), std::env::current_exe()) {
-                let offer = level::installer_choice(&exe.with_file_name(level::PENDING_FILE), d, level::machine_file());
-                *LEVEL_OFFER.lock().unwrap_or_else(|e| e.into_inner()) = offer;
-                level::refresh();
-            }
-            // Shown whatever the notification setting, like an open terminal: what these allow is this account.
-            if let Some((title, body)) = dir.as_deref().and_then(|d| launch_notice(terminal::opted_in(Some(d)), &power::opted_in(Some(d)))) {
-                tray::notify(app.handle(), title, body);
-            }
-            // Installs from before levels: tell this user once what the level turned off (level.rs). Decided before
-            // Host::load writes device.json, which tells an earlier install from a new one.
-            if let Some(d) = dir.as_deref() {
-                let existing = d.join("device.json").exists() || d.join("connection.json").exists() || settings::setup_complete(Some(d));
-                let elevated = Settings::load(Settings::path(Some(d)).as_deref()).0.allow.elevated;
-                let lost = level::lost(level::current(), terminal::switched_on(d), elevated);
-                if level::first_launch_notice(d, existing, !lost.is_empty()) {
-                    tray::notify(app.handle(), "Remote Host now limits what people may do here".into(),
-                        format!("This computer allows {} at most, so {} are off. Open Remote Host to allow administrative control.",
-                            if level::current() == level::Level::View { "View only" } else { "Control" }, lost.join(" and ")));
-                }
-            }
-            let file = dir.map(|d| d.join("device.json"));
-            app.manage(Host::load(file));
-            let host = app.state::<Host>();
-            let saved = host.settings.lock().unwrap().lock_shortcut.clone();
-            if let Err(error) = shortcut(saved.as_deref()).and_then(|key| {
-                key.map_or(Ok(()), |k| app.global_shortcut().register(k).map_err(|e| e.to_string()))
-            }) {
-                *host.settings_problem.lock().unwrap() = Some(format!("Lock shortcut unavailable: {error}"));
-            }
-            // Without a tray icon there is nowhere to come back from, so the window always shows then.
-            let tray = if test_run { None } else { tray::build(app.handle()).ok() };
-            let has_tray = tray.is_some();
-            if let Some(tray) = tray {
-                app.manage(tray);
-            }
-            if let Some(window) = app.get_webview_window("main") {
-                configure_webview(&window)?;
-                window.set_title(channel::display_name())?;
-                if !test_run && !(minimized && has_tray) {
-                    tray::show_main_window(&window)?;
-                } else {
-                    tray::hide_main(&window)?;
-                }
-            }
-            watch(app.handle().clone());
-            Ok(())
-        })
-        .on_window_event(|window, event| {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                if !QUITTING.load(Ordering::SeqCst) && virtual_display::changing() {
-                    api.prevent_close();
-                    return;
-                }
-                let app = window.app_handle();
-                let keep = app.try_state::<Host>().is_some_and(|h| h.settings.lock().unwrap().keep_in_tray);
-                if keep && !QUITTING.load(Ordering::SeqCst) && app.try_state::<tray::Tray>().is_some() {
-                    api.prevent_close();
-                    if let Some(main) = app.get_webview_window("main") {
-                        let _ = tray::hide_main(&main);
-                    }
-                    static TOLD: AtomicBool = AtomicBool::new(false);
-                    if !TOLD.swap(true, Ordering::SeqCst) {
-                        let name = channel::display_name();
-                        tray::notify(app, format!("{name} is still running"), format!("Open {name} from the notification area."));
-                    }
-                }
-            }
-        })
-        .invoke_handler(tauri::generate_handler![status, start, stop, edit_device, check_pairing_code, pair_with_code,
-            take_pair_link, set_level, lock_level, answer_level_offer, dismiss_level_notice, run_checks, apply_fix, consent::consent_status, consent::consent_answer,
-            unpair, set_startup, export_diagnostics, check_update, install_update, open_release, finish_setup,
-            disconnect, end_participant, reconnect, lock, unlock, save_settings, set_power_permission, set_terminal_permission, end_terminal, open_settings, take_settings_request, set_settings_tab_active,
-            vdd::vdd_status, vdd::vdd_install, vdd::vdd_uninstall, vdd::vdd_restart, virtual_display_status, edit_displays, set_virtual_display, set_virtual_display_dashboard,
-            transfer_status, set_transfer_policy, cancel_transfer, send_file])
-        .run(context)
-        .expect("Remote Host could not start");
+    let dir = config_dir();
+    #[cfg(debug_assertions)]
+    let dir = std::env::var_os("REMOTE_TEST_DIR").map(PathBuf::from).or(dir);
+    // Data saved by a newer Remote Host is never touched: refuse to run before anything reads or writes it.
+    if let Some(dir) = dir.as_deref() {
+        if let Err(error) = datadir::prepare(dir) {
+            datadir::refuse(dir, &error);
+        }
+    }
+    // What people may do here, before anything reads the terminal, power or file switches, which it caps:
+    // View only without this user's settings folder (level.rs). Then the installer's choice, as this user.
+    level::init(dir.as_deref());
+    if let (Some(d), Ok(exe)) = (dir.as_deref(), std::env::current_exe()) {
+        let offer = level::installer_choice(&exe.with_file_name(level::PENDING_FILE), d, level::machine_file());
+        *LEVEL_OFFER.lock().unwrap_or_else(|e| e.into_inner()) = offer;
+        level::refresh();
+    }
+    // Shown whatever the notification setting, like an open terminal: what these allow is this account.
+    if let Some((title, body)) = dir.as_deref().and_then(|d| launch_notice(terminal::opted_in(Some(d)), &power::opted_in(Some(d)))) {
+        tray::notify(title, body);
+    }
+    // Installs from before levels: tell this user once what the level turned off (level.rs). Decided before
+    // Host::load writes device.json, which tells an earlier install from a new one.
+    if let Some(d) = dir.as_deref() {
+        let existing = d.join("device.json").exists() || d.join("connection.json").exists() || settings::setup_complete(Some(d));
+        let elevated = Settings::load(Settings::path(Some(d)).as_deref()).0.allow.elevated;
+        let lost = level::lost(level::current(), terminal::switched_on(d), elevated);
+        if level::first_launch_notice(d, existing, !lost.is_empty()) {
+            tray::notify("Remote Host now limits what people may do here".into(),
+                format!("This computer allows {} at most, so {} are off. Open Remote Host to allow administrative control.",
+                    if level::current() == level::Level::View { "View only" } else { "Control" }, lost.join(" and ")));
+        }
+    }
+    let file = dir.map(|d| d.join("device.json"));
+    let host = HOST.get_or_init(|| Host::load(file));
+    let saved = host.settings.lock().unwrap().lock_shortcut.clone();
+    if let Err(error) = shell::start_shortcuts(saved.as_deref()) {
+        *host.settings_problem.lock().unwrap() = Some(format!("Lock shortcut unavailable: {error}"));
+    }
+    // Without a tray icon there is nowhere to come back from, so the window always shows then.
+    let has_tray = !test_run && tray::build().is_ok();
+    let visible = !test_run && !(minimized && has_tray);
+    if let Err(error) = shell::run(visible, watch) {
+        eprintln!("Remote Host could not open its window: {error}");
+        std::process::exit(1);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use channel::Channel;
-
-    #[test]
-    fn desktop_has_one_window_with_minimum_dimensions() {
-        let config: tauri::Config = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
-        let [window] = config.app.windows.as_slice() else { panic!("Expected one window") };
-        assert_eq!(window.label, "main");
-        assert!(window.create);
-        assert_eq!((window.min_width, window.min_height), (Some(560.), Some(420.)));
-    }
 
     #[test]
     fn launch_says_when_the_terminal_or_power_is_on() {
@@ -1947,7 +1870,7 @@ mod tests {
     #[ignore]
     fn reads_github_releases() {
         let repo = std::env::var("REMOTE_UPDATE_TEST_REPO").unwrap_or_else(|_| "tauri-apps/tauri".into());
-        let list = tauri::async_runtime::block_on(fetch_releases(&repo, None)).expect("GitHub releases");
+        let list = rt::block_on(fetch_releases(&repo, None)).expect("GitHub releases");
         assert!(!list.is_empty());
     }
 }

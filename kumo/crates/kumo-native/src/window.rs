@@ -39,6 +39,8 @@ impl Default for WindowConfig {
 pub enum Event<M> {
     Msg(M),
     Effect(Effect),
+    /// Code that must run on the window's thread, such as Win32 calls that need the thread owning a window.
+    Call(Box<dyn FnOnce() + Send>),
 }
 
 /// Sends messages and window changes to the window from any thread.
@@ -57,6 +59,10 @@ impl<M: 'static> Proxy<M> {
     }
     pub fn effect(&self, e: Effect) -> bool {
         self.0.send_event(Event::Effect(e)).is_ok()
+    }
+    /// Run `f` on the window's thread. False once the window has closed (`f` is then dropped unrun).
+    pub fn run(&self, f: impl FnOnce() + Send + 'static) -> bool {
+        self.0.send_event(Event::Call(Box::new(f))).is_ok()
     }
 }
 
@@ -241,6 +247,7 @@ impl<A: App> ApplicationHandler<Event<A::Msg>> for Shell<A> {
                 }
             }
             Event::Effect(e) => self.ui.push_effect(e),
+            Event::Call(f) => f(),
         }
         self.apply_effects(event_loop);
     }

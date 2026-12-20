@@ -2,9 +2,9 @@
 
 The Windows app that runs on a host computer. It pairs the host with the dashboard, starts the headless engine for each authorized stream, enforces the host's own limits on every viewer request and keeps itself up to date from signed releases.
 
-It is a Tauri 2 app. The Rust side in `src/main.rs` owns state and commands (`status`, `start`, `stop`, `pair`, `unpair`, `edit_device`, `set_dashboard`, `set_startup`, `export_diagnostics`, `disconnect`, `reconnect`, `lock`, `unlock`, `save_settings`, `set_power_permission`, `set_terminal_permission`, `end_terminal`, `transfer_status`, `set_transfer_policy`, `cancel_transfer`, `send_file`, `quit_app`, `check_update`, `install_update`, `open_release`, `take_pair_link`, `set_level`, `run_checks`, `apply_fix`). The window contents in `ui/` use Kumo components and are built like the dashboard. The window has no system title bar: the app header drags the window and holds the minimize, maximize and close buttons. Theme, release notes parsing and list motion come from [`packages/ui`](../../packages/ui) and [`packages/shared`](../../packages/shared).
+It is a native Rust app with no webview. `src/main.rs` owns state and commands (`status`, `start`, `stop`, `pair`, `unpair`, `edit_device`, `set_dashboard`, `set_startup`, `export_diagnostics`, `disconnect`, `reconnect`, `lock`, `unlock`, `save_settings`, `set_power_permission`, `set_terminal_permission`, `end_terminal`, `transfer_status`, `set_transfer_policy`, `cancel_transfer`, `send_file`, `quit_app`, `check_update`, `install_update`, `open_release`, `take_pair_link`, `set_level`, `run_checks`, `apply_fix`). The window is drawn natively: `view/` builds it from the Kumo Rust port (`kumo/`) and the shared Remote widgets (`packages/remote-ui`), and `src/shell.rs` shows it in one winit window and runs each command on a thread of its own. The window has no system title bar: the app header drags the window and holds the minimize, maximize and close buttons. `view/tests/parity.rs` renders each screen headlessly and can compare it with reference images.
 
-For build commands see [development](../../docs/development.md), for settings [configuration](../../docs/configuration.md), and for the capability and CSP setup [security](../../docs/security.md#host-app).
+For build commands see [development](../../docs/development.md), for settings [configuration](../../docs/configuration.md), and for the host's protections [security](../../docs/security.md#host-app).
 
 ## Current behavior
 
@@ -56,16 +56,18 @@ src/transfer.rs     clipboard and stream file transfer: opt-ins, limits and file
 src/files.rs        file manager: user folders and checked file operations
 src/lock_events.rs  emergency lock event queue
 src/settings.rs     settings.json and the fail-closed emergency lock
+src/shell.rs        the window, the lock shortcut and the commands the window calls
+src/rt.rs           the async runtime
 src/tray.rs         notification area icon, Windows notifications, single instance
 src/updates.rs      signed release verification and installer download
 src/virtual_display.rs  display layout, virtual outputs, modes and host permission
 installer-hooks.nsh NSIS hooks: the level page's result, uninstall cleanup and driver removal
 installer-vdd.ps1   the driver step's script (installer-vdd.nsh is generated from it)
 installer-level.ps1 the elevated level step's script (installer-level.nsh is generated from it)
-ui/                 window UI: build.mjs, src/
-capabilities/       Tauri permissions for the main window
-tauri.conf.json     window, CSP and version
+view/               the window: Kumo views over the commands, with headless parity tests
+build.rs            version and app id from tauri.conf.json, icon and manifest (app.rc, app.manifest)
+tauri.conf.json     version, app id and installer settings, read by build.rs and the installer bundler
 rust-toolchain.toml pinned MSVC toolchain
 ```
 
-`cargo test` covers version parsing, release filtering, signed release metadata, permissions, the lock, settings, the Run value, holding the dashboard link, pinned pairing against an in-process self-signed dashboard, link parsing, level clamping and the terminal's opt-in, request checks, limits and relay (with a fake shell; one test runs `echo` in a real pseudoconsole). None of them touch the real Run key or settings folder. The binary embeds `ui/dist`, so build the UI before compiling.
+`cargo test` covers version parsing, release filtering, signed release metadata, permissions, the lock, settings, the Run value, holding the dashboard link, pinned pairing against an in-process self-signed dashboard, link parsing, level clamping and the terminal's opt-in, request checks, limits and relay (with a fake shell; one test runs `echo` in a real pseudoconsole). None of them touch the real Run key or settings folder. `cargo test` in `view/` covers the window: release notes parsing and the parity renders.

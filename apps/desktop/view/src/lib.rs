@@ -266,19 +266,6 @@ pub struct LocalDraft {
     pub update_channel: Option<String>,
 }
 
-impl LocalDraft {
-    fn is_empty(&self) -> bool {
-        self.lock_shortcut.is_none()
-            && self.auto_engine.is_none()
-            && self.keep_in_tray.is_none()
-            && self.notify_viewers.is_none()
-            && self.ask_before_connect.is_none()
-            && self.share_health.is_none()
-            && self.wake_others.is_none()
-            && self.update_channel.is_none()
-    }
-}
-
 /// Unsaved settings changes.
 #[derive(Clone, Debug, Default)]
 pub struct Draft {
@@ -416,9 +403,19 @@ pub struct HostView {
     seen_pair_open: bool,
     seen_edit_open: bool,
     focus_next: Option<&'static str>,
+    on_close: Option<CloseHook>,
 }
 
+/// Decides what the window's close button does: true closes, false keeps it (it may hide instead).
+pub type CloseHook = Box<dyn FnMut(&mut Ctl<Msg>) -> bool>;
+
 impl HostView {
+    /// What closing does. Without a hook the window closes.
+    pub fn on_close(mut self, hook: impl FnMut(&mut Ctl<Msg>) -> bool + 'static) -> Self {
+        self.on_close = Some(Box::new(hook));
+        self
+    }
+
     /// A window over `host`. Send [`Msg::Start`] once to start: it reads the status and starts the timers.
     pub fn new(host: Arc<dyn Host>, spawn: Box<dyn Spawn>) -> Self {
         let installed = host.version();
@@ -465,6 +462,7 @@ impl HostView {
             seen_pair_open: false,
             seen_edit_open: false,
             focus_next: None,
+            on_close: None,
         }
     }
 
@@ -1410,9 +1408,9 @@ impl App for HostView {
         }
     }
 
-    fn close_requested(&mut self, _ctl: &mut Ctl<Msg>) -> bool {
+    fn close_requested(&mut self, ctl: &mut Ctl<Msg>) -> bool {
         // The host decides: hide to the notification area or quit (src/shell.rs).
-        true
+        self.on_close.as_mut().is_none_or(|hook| hook(ctl))
     }
 
     fn focus_changed(&mut self, focused: bool, _ctl: &mut Ctl<Msg>) {

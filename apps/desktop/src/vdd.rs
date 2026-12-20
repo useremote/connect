@@ -1,6 +1,5 @@
 use serde_json::{json, Value};
 
-#[tauri::command]
 pub fn vdd_status() -> &'static str {
     if !cfg!(all(windows, target_arch = "x86_64")) { "not_supported" } else { status_name(crate::virtual_display::driver()) }
 }
@@ -18,10 +17,9 @@ fn status_name(driver: crate::virtual_display::Driver) -> &'static str {
 }
 
 /// Restarts the driver's device after Windows stopped it, from this computer's window. The person here approves it.
-#[tauri::command]
 pub async fn vdd_restart() -> Result<Value, String> {
     if vdd_status() == "not_supported" { return Ok(json!({"status":"not_supported"})); }
-    tauri::async_runtime::spawn_blocking(|| match crate::virtual_display::restart_driver() {
+    crate::rt::spawn_blocking(|| match crate::virtual_display::restart_driver() {
         Ok(_) => json!({"status":"restarted"}),
         Err(message) => json!({"status":"failed", "message":message}),
     }).await.map_err(|e| e.to_string())
@@ -39,20 +37,18 @@ pub fn restart_device(instance: &str) -> Result<u32, String> {
         .or_else(|e| e.raw_os_error().map(|code| code as u32).ok_or_else(|| e.to_string()))
 }
 
-#[tauri::command]
-pub async fn vdd_install(host: tauri::State<'_, crate::Host>) -> Result<Value, String> {
-    change(&host, true).await
+pub async fn vdd_install(host: &crate::Host) -> Result<Value, String> {
+    change(host, true).await
 }
 
-#[tauri::command]
-pub async fn vdd_uninstall(host: tauri::State<'_, crate::Host>) -> Result<Value, String> {
-    change(&host, false).await
+pub async fn vdd_uninstall(host: &crate::Host) -> Result<Value, String> {
+    change(host, false).await
 }
 
 async fn change(host: &crate::Host, install: bool) -> Result<Value, String> {
     host.require_stopped()?;
     if vdd_status() == "not_supported" { return Ok(json!({"status":"not_supported"})); }
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::rt::spawn_blocking(move || {
         let Ok(_guard) = BUSY.try_lock() else { return result(170, install); };
         #[cfg(windows)]
         let code = run(install).unwrap_or_else(|e| e.raw_os_error().unwrap_or(1) as u32);

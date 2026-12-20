@@ -39,7 +39,6 @@ struct Waiting {
 static WAITING: Mutex<Option<Waiting>> = Mutex::new(None);
 
 /// What the window shows now, if a request waits.
-#[tauri::command]
 pub fn consent_status() -> Option<Prompt> {
     WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|w| w.prompt.clone())
 }
@@ -68,7 +67,7 @@ pub fn request(id: &str, data: &serde_json::Value, local: Permissions) -> onesho
     let (prompt, allowed) = offer(id, viewer, data, local);
     *slot = Some(Waiting { prompt, allowed, deadline: Instant::now() + WAIT, send });
     drop(slot);
-    if let Some(app) = crate::APP.get() { crate::tray::show_main(app); }
+    crate::shell::show_main();
     recv
 }
 
@@ -81,7 +80,6 @@ pub fn withdraw(id: &str) {
 }
 
 /// The person's answer from the window. Only ever narrows what the request was offered.
-#[tauri::command]
 pub fn consent_answer(id: String, allow: bool, clipboard: bool, elevated: bool) -> Result<(), String> {
     let waiting = {
         let mut slot = WAITING.lock().unwrap_or_else(|e| e.into_inner());

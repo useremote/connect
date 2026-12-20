@@ -2,18 +2,29 @@
 //!
 //! The icon's tooltip says what Remote is doing, so a stream is visible even with the
 //! window closed. Locking works from the menu; unlocking only in the window, where it asks first.
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use tauri::{
-    AppHandle, Emitter, Manager, Wry,
-    menu::{Menu, MenuItem},
-    tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent},
+use tray_icon::{
+    MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
+    menu::{Menu, MenuEvent, MenuItem},
 };
 
+/// Lives on the window's thread, which runs the message loop the icon needs (shell.rs).
 pub struct Tray {
-    icon: TrayIcon<Wry>,
+    icon: TrayIcon,
     /// Shows whether this computer asks before each connection. Read only: the setting is in the window.
-    ask_first: MenuItem<Wry>,
+    ask_first: MenuItem,
+}
+
+thread_local! {
+    static TRAY: RefCell<Option<Tray>> = const { RefCell::new(None) };
+}
+static PRESENT: AtomicBool = AtomicBool::new(false);
+
+/// Whether the icon is there to come back from, so closing the window may hide it.
+pub fn present() -> bool {
+    PRESENT.load(Ordering::SeqCst)
 }
 
 /// The facts the icon shows. Compared each second; the icon changes only when they do.
@@ -80,44 +91,64 @@ impl Shown {
 const ASK_ON: &str = "Asks before each connection";
 const ASK_OFF: &str = "Connects without asking";
 
-pub fn build(app: &AppHandle) -> tauri::Result<Tray> {
-    let open = MenuItem::with_id(app, "open", "Open", true, None::<&str>)?;
-    let settings = MenuItem::with_id(app, "settings", "Settings", true, None::<&str>)?;
-    let lock = MenuItem::with_id(app, "lock", "Emergency lock", true, None::<&str>)?;
-    let force_quit = MenuItem::with_id(app, "force-quit", format!("Force quit {}", crate::channel::display_name()), true, None::<&str>)?;
-    let ask_first = MenuItem::with_id(app, "ask-first", ASK_OFF, false, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&open, &settings, &ask_first, &lock, &force_quit])?;
-    let mut builder = TrayIconBuilder::with_id("main")
-        .tooltip(crate::channel::display_name())
-        .menu(&menu)
-        .show_menu_on_left_click(false)
-        .on_menu_event(|app, event| match event.id().as_ref() {
-            // Force quit is never gated: a stream with limited access hides and protects the window, and that is
-            // exactly when the person at this computer most needs a way out.
-            "force-quit" => force_quit_now(),
-            _ if restricted() => {}
-            "open" => show_main(app),
-            "settings" => { let _ = show_settings(app); }
-            "lock" => crate::tray_lock(app),
-            _ => {}
-        })
-        .on_tray_icon_event(|tray, event| {
-            if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
-                show_main(tray.app_handle());
-            }
-        });
-    if let Some(icon) = app.default_window_icon() {
-        builder = builder.icon(icon.clone());
+/// Adds the icon. Call on the window's thread, before its loop starts.
+pub fn build() -> Result<(), String> {
+    let open = MenuItem::with_id("open", "Open", true, None);
+    let settings = MenuItem::with_id("settings", "Settings", true, None);
+    let lock = MenuItem::with_id("lock", "Emergency lock", true, None);
+    let force_quit = MenuItem::with_id("force-quit", format!("Force quit {}", crate::channel::display_name()), true, None);
+    let ask_first = MenuItem::with_id("ask-first", ASK_OFF, false, None);
+    let menu = Menu::with_items(&[&open, &settings, &ask_first, &lock, &force_quit]).map_err(|e| e.to_string())?;
+    // Both handlers run on the window's thread, from its message loop.
+    MenuEvent::set_event_handler(Some(std::sync::Arc::new(|event: MenuEvent| match event.id().as_ref() {
+        // Force quit is never gated: a stream with limited access hides and protects the window, and that is
+        // exactly when the person at this computer most needs a way out.
+        "force-quit" => force_quit_now(),
+        _ if restricted() => {}
+        "open" => crate::shell::show_main(),
+        "settings" => crate::shell::show_settings(),
+        "lock" => crate::tray_lock(),
+        _ => {}
+    })));
+    TrayIconEvent::set_event_handler(Some(|event: TrayIconEvent| {
+        if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
+            if !restricted() { crate::shell::show_main(); }
+        }
+    }));
+    let mut builder = TrayIconBuilder::new()
+        .with_id("main")
+        .with_tooltip(crate::channel::display_name())
+        .with_menu(Box::new(menu))
+        .with_menu_on_left_click(false);
+    if let Some(icon) = icon() {
+        builder = builder.with_icon(icon);
     }
-    let icon = builder.build(app)?;
-    Ok(Tray { icon, ask_first })
+    let icon = builder.build().map_err(|e| e.to_string())?;
+    TRAY.with(|t| *t.borrow_mut() = Some(Tray { icon, ask_first }));
+    PRESENT.store(true, Ordering::SeqCst);
+    Ok(())
 }
 
-impl Tray {
-    pub fn show(&self, shown: &Shown) {
-        let _ = self.ask_first.set_text(if shown.ask_first { ASK_ON } else { ASK_OFF });
-        let _ = self.icon.set_tooltip(Some(shown.tooltip()));
-    }
+/// The executable's icon (app.rc), at the size Windows draws in the notification area.
+#[cfg(windows)]
+fn icon() -> Option<tray_icon::Icon> {
+    tray_icon::Icon::from_resource(1, None).ok()
+}
+
+#[cfg(not(windows))]
+fn icon() -> Option<tray_icon::Icon> {
+    None
+}
+
+/// Shows these facts on the icon, from any thread.
+pub fn show(shown: &Shown) {
+    let shown = shown.clone();
+    crate::shell::on_main(move || TRAY.with(|t| {
+        if let Some(tray) = t.borrow().as_ref() {
+            tray.ask_first.set_text(if shown.ask_first { ASK_ON } else { ASK_OFF });
+            let _ = tray.icon.set_tooltip(Some(shown.tooltip()));
+        }
+    }));
 }
 
 #[cfg(windows)]
@@ -212,38 +243,29 @@ fn restricted() -> bool {
     RESTRICTED.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+/// Keeps this window out of screen capture, so a viewer with limited access never sees it.
 #[cfg(windows)]
-fn protect(window: &tauri::WebviewWindow, protected: bool) -> tauri::Result<()> {
+fn protect(hwnd: isize, protected: bool) -> Result<(), String> {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
     };
-    let hwnd = window.hwnd()?.0;
+    if hwnd == 0 { return Ok(()); }
     let affinity = if protected { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE };
-    // The HWND belongs to this process and the call runs on the window thread.
-    if unsafe { SetWindowDisplayAffinity(hwnd, affinity) } == 0 {
-        return Err(std::io::Error::last_os_error().into());
+    // SAFETY: the HWND belongs to this process and the call runs on the window thread.
+    if unsafe { SetWindowDisplayAffinity(hwnd as _, affinity) } == 0 {
+        return Err(std::io::Error::last_os_error().to_string());
     }
     Ok(())
 }
 
 #[cfg(not(windows))]
-fn protect(window: &tauri::WebviewWindow, protected: bool) -> tauri::Result<()> {
-    window.set_content_protected(protected)
+fn protect(_: isize, _: bool) -> Result<(), String> {
+    Ok(())
 }
 
-pub(crate) async fn on_window_thread(
-    app: &AppHandle,
-    apply: impl FnOnce() -> tauri::Result<()> + Send + 'static,
-) -> tauri::Result<()> {
-    let (send, recv) = tokio::sync::oneshot::channel();
-    app.run_on_main_thread(move || { let _ = send.send(apply()); })?;
-    recv.await.map_err(std::io::Error::other)?
-}
-
-fn set_window_privacy(app: &AppHandle, active: bool) -> tauri::Result<()> {
-    for window in app.webview_windows().into_values() {
-        protect(&window, active)?;
-    }
+/// Runs on the window's thread.
+fn set_window_privacy(active: bool) -> Result<(), String> {
+    protect(crate::shell::hwnd(), active)?;
     RESTRICTED.store(active, std::sync::atomic::Ordering::SeqCst);
     Ok(())
 }
@@ -255,21 +277,27 @@ pub struct Privacy {
 }
 
 impl Privacy {
-    pub async fn apply(&mut self, access: &str) -> tauri::Result<()> {
+    pub async fn apply(&mut self, access: &str) -> Result<(), String> {
         let active = access != "full";
         if !active && !self.active { return Ok(()); }
-        let Some(app) = crate::APP.get() else { return Ok(()); };
         // Keep cleanup armed if a transition fails or the bridge is cancelled during it.
         self.active = true;
-        on_window_thread(app, move || set_window_privacy(app, active)).await?;
+        let (send, recv) = tokio::sync::oneshot::channel();
+        if !crate::shell::on_main(move || { let _ = send.send(set_window_privacy(active)); }) {
+            // No window: nothing to protect, and nothing in the tray menu to gate.
+            RESTRICTED.store(active, std::sync::atomic::Ordering::SeqCst);
+            self.active = active;
+            return Ok(());
+        }
+        recv.await.map_err(|e| e.to_string())??;
         self.active = active;
         Ok(())
     }
 
     fn restore(&mut self) {
         if !std::mem::take(&mut self.active) { return; }
-        if let Some(app) = crate::APP.get() {
-            let _ = app.run_on_main_thread(move || { let _ = set_window_privacy(app, false); });
+        if !crate::shell::on_main(|| { let _ = set_window_privacy(false); }) {
+            RESTRICTED.store(false, std::sync::atomic::Ordering::SeqCst);
         }
     }
 }
@@ -278,84 +306,10 @@ impl Drop for Privacy {
     fn drop(&mut self) { self.restore(); }
 }
 
-pub fn show_main(app: &AppHandle) {
-    if let Some(window) = app.get_webview_window("main") {
-        if show_main_window(&window).is_err() { return; }
-        let _ = window.set_focus();
-    }
-}
-
-// Keep a request made during startup until the webview has registered its listener.
-static SETTINGS_REQUESTED: AtomicBool = AtomicBool::new(false);
-static SETTINGS_TAB_ACTIVE: AtomicBool = AtomicBool::new(false);
-static MAIN_VISIBLE: AtomicBool = AtomicBool::new(false);
-
-pub fn set_settings_tab_active(active: bool) {
-    SETTINGS_TAB_ACTIVE.store(active, Ordering::SeqCst);
-}
-
-pub fn settings_tab_visible() -> bool {
-    MAIN_VISIBLE.load(Ordering::SeqCst) && SETTINGS_TAB_ACTIVE.load(Ordering::SeqCst)
-}
-
-pub fn take_settings_request() -> bool {
-    SETTINGS_REQUESTED.swap(false, Ordering::SeqCst)
-}
-
-pub fn show_settings(app: &AppHandle) -> tauri::Result<()> {
-    let Some(window) = app.get_webview_window("main") else {
-        return Err(std::io::Error::other("Remote Host window is unavailable").into());
-    };
-    show_main_window(&window)?;
-    window.set_focus()?;
-    SETTINGS_REQUESTED.store(true, Ordering::SeqCst);
-    window.emit_to(window.label(), "show-settings", ())
-}
-
-pub fn show_main_window(window: &tauri::WebviewWindow) -> tauri::Result<()> {
-    #[cfg(windows)]
-    cloak(window, false)?;
-    window.show()?;
-    window.unminimize()?;
-    #[cfg(windows)]
-    AsRef::<tauri::Webview>::as_ref(window).show()?;
-    MAIN_VISIBLE.store(true, Ordering::SeqCst);
-    Ok(())
-}
-
-pub fn hide_main(window: &tauri::WebviewWindow) -> tauri::Result<()> {
-    // Tauri's window hide only hides the parent HWND. Hide the WebView2 child and
-    // controller first so its compositor surface is withdrawn even on a cloaked window.
-    #[cfg(windows)]
-    let webview = AsRef::<tauri::Webview>::as_ref(window).hide();
-    window.hide()?;
-    MAIN_VISIBLE.store(false, Ordering::SeqCst);
-    // DWM can keep drawing a hidden WebView2 window's last surface as a white, click-through rectangle,
-    // which a stream then exposes or hides. Cloaking tells DWM to draw nothing for it until it is shown again.
-    #[cfg(windows)]
-    cloak(window, true)?;
-    #[cfg(windows)]
-    webview?;
-    Ok(())
-}
-
-#[cfg(windows)]
-fn cloak(window: &tauri::WebviewWindow, on: bool) -> tauri::Result<()> {
-    use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
-    let hwnd = window.hwnd()?.0;
-    let value: i32 = on.into();
-    // SAFETY: the HWND belongs to this process and value outlives the call.
-    let result = unsafe { DwmSetWindowAttribute(hwnd, DWMWA_CLOAK as u32, (&raw const value).cast(), size_of::<i32>() as u32) };
-    if result < 0 {
-        return Err(std::io::Error::from_raw_os_error(result).into());
-    }
-    Ok(())
-}
-
 /// A Windows notification. Shown under the installer's Start Menu shortcut, which carries the app id; a copy run
 /// without the installer may not show it. Never blocks the caller, and failing to show is not an error.
-pub fn notify(app: &AppHandle, title: String, body: String) {
-    let id = app.config().identifier.clone();
+pub fn notify(title: String, body: String) {
+    let id = crate::APP_ID;
     std::thread::spawn(move || {
         #[cfg(windows)]
         let _ = toast(&id, &title, &body);
@@ -489,10 +443,7 @@ pub fn claim_instance(minimized: bool, link: Option<&str>) -> bool {
         if let Some(link) = slot.as_ref().and_then(LinkSlot::take) {
             crate::receive_link(link);
         }
-        if let Some(app) = crate::APP.get() {
-            let app = app.clone();
-            let _ = app.clone().run_on_main_thread(move || show_main(&app));
-        }
+        crate::shell::show_main();
     });
     true
 }

@@ -39,13 +39,14 @@ try {
 }
 // Read by cargo at build time (src/channel.rs). Anything but stable or dev is a development build.
 process.env.REMOTE_BUILD_CHANNEL = channel === "development" ? "" : channel;
-// The version the app reports and the installer is named by. Tauri merges this over tauri.conf.json.
+// The version the app reports and the installer is named by. build.rs and the Tauri bundler both merge this over
+// tauri.conf.json, so the app and its installer agree.
 const productName = channel === "dev" ? "Remote Host (Dev)" : "Remote Host";
 const stamp = { version, productName };
 process.env.TAURI_CONFIG = JSON.stringify(stamp);
 console.log(`Building ${productName} ${version} (${channel}).`);
 
-// Cargo and Tauri inherit both release key sets' public pins for option_env! (src/main.rs release_trust):
+// Cargo inherits both release key sets' public pins for option_env! (src/main.rs release_trust):
 // REMOTE_RELEASE_PUBLIC_KEY and REMOTE_RELEASE_MLDSA65_PUBLIC_KEY verify stable releases only, and
 // REMOTE_PRERELEASE_PUBLIC_KEY and REMOTE_PRERELEASE_MLDSA65_PUBLIC_KEY Dev releases only. A build without
 // the pre-release pair never accepts a Dev release. Say so when a set is only half there.
@@ -111,8 +112,6 @@ if (!existsSync(engine)) {
 verifyEngineCheckout("after the build");
 console.log(`Engine ${pinnedEngine} built.`);
 
-run("npm", ["run", "build", "-w", "apps/desktop/ui"]);
-
 if (installer) {
   // Tauri bundles the engine and this commit file through tauri.installer.conf.json.
   const commit = pinnedEngine;
@@ -127,7 +126,9 @@ if (installer) {
   const file = join(desktop, "target", "installer", "version.conf.json");
   writeFileSync(file, JSON.stringify(stamp, null, 2));
   configs.push("--config", file);
-  run(process.execPath, [tauri, "build", "--bundles", "nsis", ...configs, "--ci", "--", "--locked"], desktop);
+  // The app is plain Rust (no Tauri runtime), so cargo builds it and the Tauri CLI only bundles the installer.
+  run("cargo", ["build", "--release", "--locked"], desktop);
+  run(process.execPath, [tauri, "bundle", "--bundles", "nsis", ...configs, "--ci"], desktop);
   const dir = join(desktop, "target", "release", "bundle", "nsis");
   const bundled = join(dir, `${productName}_${version}_x64-setup.exe`);
   if (!existsSync(bundled)) {

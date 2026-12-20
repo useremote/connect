@@ -84,7 +84,7 @@ impl Queue {
         let contact = Arc::new(Notify::new());
         pending.insert(notice.device_id.clone(), Pending { notice: notice.clone(), contact: contact.clone() });
         let queue = Arc::downgrade(self);
-        tauri::async_runtime::spawn(Self::deliver(queue, notice, contact));
+        crate::rt::spawn(Self::deliver(queue, notice, contact));
     }
 
     pub fn active(&self, origin: &str) -> Option<DeviceCredential> {
