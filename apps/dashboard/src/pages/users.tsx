@@ -13,7 +13,7 @@ import { accessLabel, isAdmin, isOwner } from "../lib/access";
 import { backend } from "../lib/backend";
 import { formatDateTime, formatExpiry } from "../lib/clock";
 import { actions, openDialog, run, toasts, useStore } from "../lib/store";
-import { Avatar, Card, ConfirmDialog, PageHeader, SearchInput } from "../components/common";
+import { Avatar, Card, ConfirmDialog, PageHeader, SearchInput, cx } from "../components/common";
 import { AppShell } from "../components/shell";
 import { RoleBadge } from "../components/role-badge";
 import { AppLink } from "../lib/router";
@@ -309,7 +309,7 @@ export function UsersPage() {
                   return (
                     // Narrow cards: the person and their menu on the first line, then access, then devices. Wide: a plain table row.
                     <Table.Row key={u.id} className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1.5 @max-2xl:px-3 @max-2xl:py-3 @2xl:table-row">
-                      <Table.Cell className="col-span-2 col-start-1 row-start-1 min-w-0 @max-2xl:p-0! @2xl:min-w-60 @2xl:align-middle">
+                      <Table.Cell className={cx("col-start-1 row-start-1 min-w-0 @max-2xl:p-0! @2xl:min-w-60 @2xl:align-middle", canApprove ? "col-span-3" : "col-span-2")}>
                         <div className="flex items-center gap-2.5">
                           <Avatar initials={u.initials} />
                           <div className="grid min-w-0">
@@ -334,8 +334,9 @@ export function UsersPage() {
                         <DevicesCell person={u} />
                       </Table.Cell>
                       <Table.Cell className="hidden whitespace-nowrap text-kumo-subtle @4xl:table-cell @4xl:align-middle">{lastSignIn}</Table.Cell>
-                      <Table.Cell className="col-start-3 row-start-1 @max-2xl:p-0! @2xl:w-px @2xl:align-middle">
-                        <div className="flex items-center justify-end gap-2">
+                      <Table.Cell className={cx("@max-2xl:p-0! @2xl:w-px @2xl:align-middle",
+                        canApprove ? "col-span-3 col-start-1 row-start-3 @max-2xl:pl-[34px]!" : "col-start-3 row-start-1")}>
+                        <div className={cx("flex flex-wrap items-center gap-2 @2xl:flex-nowrap @2xl:justify-end", !canApprove && "justify-end")}>
                           {canApprove && (
                             <>
                               <Button size="sm" variant="primary" onClick={() => { setApproving(u); setApproveOpen(true); }}>Approve</Button>
@@ -403,7 +404,7 @@ export function UsersPage() {
       <UsernameDialog open={renameOpen} onOpenChange={setRenameOpen} current={renaming?.username ?? ""} who={renaming?.name}
         onSave={username => renaming?.accountId ? actions.renameUser(renaming.accountId, username) : Promise.resolve(false)} />
       <DeleteAccountDialog open={deleteOpen} onOpenChange={setDeleteOpen} username={deleting?.username ?? ""} name={deleting?.name ?? ""}
-        devices={deleting?.owns?.map((d) => d.name)}
+        devices={deleting?.unpairs?.map((d) => d.name)}
         onDelete={typed => deleting?.accountId ? actions.deleteUser(deleting.accountId, typed) : Promise.resolve(false)} />
       <ConfirmDialog
         open={removeOpen}

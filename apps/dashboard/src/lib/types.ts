@@ -221,6 +221,8 @@ export interface User {
   pendingHours?: number;
   /** Devices this account paired or received, as far as this viewer may know them. */
   owns?: { id: string; name: string; type: DeviceType }[];
+  /** Devices that deleting this account would unpair. */
+  unpairs?: { id: string; name: string; type: DeviceType }[];
   /** Whether this viewer has something of theirs to approve now. */
   canApprove?: boolean;
   methods?: string;

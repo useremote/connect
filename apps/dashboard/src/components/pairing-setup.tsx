@@ -3,6 +3,7 @@
 // is withdrawn when the dialog closes. It is never stored in the page beyond this dialog.
 import { useEffect, useState } from "react";
 import { Badge } from "@cloudflare/kumo/components/badge";
+import { Banner } from "@cloudflare/kumo/components/banner";
 import { Button, LinkButton } from "@cloudflare/kumo/components/button";
 import { Select } from "@cloudflare/kumo/components/select";
 import { Tabs } from "@cloudflare/kumo/components/tabs";
@@ -50,13 +51,16 @@ export function PairingSetupProgress({ open, where: start, onClose }: { open: bo
   const device = useStore(s => status?.status === "added" ? s.devices.find(d => d.id === status.deviceId) : undefined);
   const owner = useStore(s => isOwner(s.me));
   const access = device && mainAccess(device.access);
+  const localAddress = /^(?:localhost\.?|127(?:\.\d{1,3}){3}|\[::1\])$/i.test(location.hostname);
+  const blocked = where === "another" && localAddress;
 
   useEffect(() => {
     if (open) setWhere(start);
-  }, [open]);
+    else setRemoveAfter("never");
+  }, [open, start]);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open || blocked) return;
     let closed = false;
     let id: string | undefined;
     let expiresAt = 0;
@@ -105,7 +109,7 @@ export function PairingSetupProgress({ open, where: start, onClose }: { open: bo
       clearTimeout(timer);
       if (id) void backend.cancelPairingCode(id);
     };
-  }, [open, request]);
+  }, [open, request, blocked]);
 
   useEffect(() => {
     if (!opened) return;
@@ -136,8 +140,11 @@ export function PairingSetupProgress({ open, where: start, onClose }: { open: bo
 
   return (
     <div className="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-5">
-      {!added && <Tabs variant="segmented" value={where} onValueChange={value => setWhere(value === "another" ? "another" : "this")}
-        tabs={[{ value: "this", label: "This computer" }, { value: "another", label: "Another computer" }]} />}
+      {!added && <Tabs variant="segmented" indicatorClassName="motion-reduce:transition-none" value={where} onValueChange={value => setWhere(value === "another" ? "another" : "this")}
+        tabs={[{ value: "this", label: "This computer", className: "flex-1 justify-center" },
+          { value: "another", label: "Another computer", className: "flex-1 justify-center" }]} />}
+      {!added && blocked && <Banner variant="alert" title="This address only works on this computer"
+        description={'In Remote Server, choose "Other devices at home", then open the dashboard at its new address.'} />}
       {!added && where === "this" && (
         <div className="grid gap-3">
           <p className="text-base text-kumo-subtle">Install Remote Host, then pair. It asks you to confirm the dashboard address.</p>
@@ -157,11 +164,10 @@ export function PairingSetupProgress({ open, where: start, onClose }: { open: bo
           )}
         </div>
       )}
-      {!added && where === "another" && (
+      {!added && where === "another" && !blocked && (
         <div className="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-3">
           <p className="text-base text-kumo-subtle">On the other computer, install Remote Host, choose Pair and paste this code. It works once.</p>
           <Download />
-          {/^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname) && <p className="text-base text-kumo-subtle">This dashboard address only works on the computer running Remote Server.</p>}
           {waiting && setup && (
             <div className="grid gap-1.5">
               <p className="text-base font-medium">Pairing code</p>
@@ -173,7 +179,7 @@ export function PairingSetupProgress({ open, where: start, onClose }: { open: bo
           )}
         </div>
       )}
-      {(waiting || !status) && !error && (
+      {!blocked && (waiting || !status) && !error && (
         <div className="grid gap-1.5">
           <Select label="Remove automatically after" className="w-full sm:w-56" items={REMOVE_AFTER} value={removeAfter}
             disabled={!setup} onValueChange={value => { if (typeof value === "string" && value in REMOVE_AFTER) void changeRemoveAfter(value as RemoveAfter); }} />
@@ -183,17 +189,17 @@ export function PairingSetupProgress({ open, where: start, onClose }: { open: bo
           {removeError && <p role="alert" className="text-sm text-kumo-danger">{removeError}</p>}
         </div>
       )}
-      <div role="status" className="grid gap-1.5">
+      {!blocked && <div role="status" className="grid gap-1.5">
         {progress && <div className="flex flex-wrap items-center gap-2">
           <Badge variant={online ? "success" : "neutral"}>{progress}</Badge>
           {added && device && <span className="min-w-0 break-all font-medium">{device.name}</span>}
-          {waiting && <span className="text-sm text-kumo-subtle" data-testid="setup-expires">Code expires in {clock(status.expiresIn)}</span>}
         </div>}
         {!setup && !error && <p className="text-base text-kumo-subtle">Getting a pairing code</p>}
         {added && !online && <p className="text-base text-kumo-subtle">Keep Remote Host open and connected. You can connect when the device comes online.</p>}
         {online && unavailable && <p className="text-base text-kumo-subtle">{unavailable}</p>}
         {waiting && unreachable && <p className="text-base text-kumo-subtle">Can't check pairing right now. Trying again automatically.</p>}
-      </div>
+      </div>}
+      {!blocked && waiting && <span role="timer" className="text-base text-kumo-subtle" data-testid="setup-expires">Code expires in {clock(status.expiresIn)}</span>}
       {added && device && (
         <div className="flex flex-wrap items-center gap-2">
           {online && !unavailable && access && (
@@ -202,8 +208,8 @@ export function PairingSetupProgress({ open, where: start, onClose }: { open: bo
           {shareable && <Button onClick={() => openDialog("share", { deviceId: device.id })}>Share with...</Button>}
         </div>
       )}
-      {error && <p role="alert" className="text-base text-kumo-danger">{error}</p>}
-      {(waiting || error || status?.status === "expired" || status?.status === "failed") && (
+      {!blocked && error && <p role="alert" className="text-base text-kumo-danger">{error}</p>}
+      {!blocked && (waiting || error || status?.status === "expired" || status?.status === "failed") && (
         <div className="flex flex-wrap items-center gap-3">
           <Button variant="secondary" onClick={() => setRequest(value => value + 1)}>Get a new code</Button>
           {owner && (error || status?.status !== "waiting" || unreachable) && (

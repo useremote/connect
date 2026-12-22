@@ -195,7 +195,8 @@ export function hydrate(data: Partial<ServerData>) {
       ...data,
       devices: data.devices.map((d) => {
         const old = state.devices.find((o) => o.id === d.id);
-        const next = { ...d, pinned: d.pinned || pins.has(d.id), settings: same(old?.settings, normalizeSettings(defaultDeviceSettings, d.settings)) };
+        const next = { ...d, pinned: d.pinned || pins.has(d.id),
+          settings: same(old?.settings, normalizeSettings(defaultDeviceSettings, d.settings)), policy: same(old?.policy, d.policy) };
         return same(old, next);
       }),
     };

@@ -50,7 +50,7 @@ export function DevicesPage() {
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <DashboardRefreshButton />
-          {mayAdd && devices.length > 0 && (
+          {mayAdd && (
             <Button id="add-computer" variant="primary" icon={<PlusIcon />} onClick={() => openDialog("add-device")}>
               Add device
             </Button>
@@ -70,7 +70,7 @@ export function DevicesPage() {
             contents={mayAdd ? (
               <div className="grid justify-items-center gap-4">
                 <div className="flex flex-wrap justify-center gap-2">
-                  <Button id="add-computer" variant="primary" icon={<DesktopIcon />} onClick={() => openDialog("add-device", { where: "this" })}>
+                  <Button icon={<DesktopIcon />} onClick={() => openDialog("add-device", { where: "this" })}>
                     This computer
                   </Button>
                   <Button icon={<LaptopIcon />} onClick={() => openDialog("add-device", { where: "another" })}>

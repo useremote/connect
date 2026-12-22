@@ -38,7 +38,7 @@ export function PeopleWithAccess({ device }: { device: Device }) {
         {device.owner && (
           <Row className="flex-wrap justify-between gap-3">
             <div className="grid min-w-0">
-              <span className="text-base font-medium [overflow-wrap:anywhere]">{device.owns ? "You" : device.owner.name}</span>
+              <span className="text-base font-medium text-kumo-default [overflow-wrap:anywhere]">{device.owns ? "You" : device.owner.name}</span>
               <span className="text-base text-kumo-subtle">Owner of this device</span>
             </div>
             {device.owns && <Button onClick={() => setTransfer(true)}>Transfer</Button>}
@@ -49,7 +49,7 @@ export function PeopleWithAccess({ device }: { device: Device }) {
           return (
             <Row key={p.accountId} className="flex-wrap justify-between gap-3">
               <div className="grid min-w-0 justify-items-start">
-                <span className="text-base font-medium [overflow-wrap:anywhere]">{mine ? `${p.name} (you)` : p.name}</span>
+                <span className="text-base font-medium text-kumo-default [overflow-wrap:anywhere]">{mine ? `${p.name} (you)` : p.name}</span>
                 <span className="text-base text-kumo-subtle">{accessLabel[p.access]}</span>
                 {p.expires && <span className="text-base text-kumo-subtle">{endText(p.expires)}</span>}
                 {p.status !== "Active" && <Badge variant={p.status === "Expired" ? "neutral" : "warning"}>{p.status === "Awaiting approval" ? "Waiting for approval" : p.status}</Badge>}
@@ -91,8 +91,8 @@ function PersonDialog({ device, person, onClose }: { device: Device; person?: Pe
     setEnd(undefined);
   }, [person]);
   // Nobody shares more than they hold, and Administrative is only for Admins and the Owner.
-  const levels = accessModes.filter(a => accessAtMost(a, device.access) && (a !== "full" || shown?.role !== "User")).reverse();
-  const allowed = (key: (typeof SWITCHES)[number]["key"]) => key === "terminal" ? device.terminal !== false : device.permissions?.[key] !== false;
+  const levels = accessModes.filter(a => accessAtMost(a, device.accountAccess ?? device.access) && (a !== "full" || shown?.role !== "User")).reverse();
+  const allowed = (key: (typeof SWITCHES)[number]["key"]) => device.owns || (key === "terminal" ? device.terminal === true : device.permissions?.[key] === true);
   async function save() {
     if (!shown || saving || end?.error) return;
     setSaving(true);
@@ -116,9 +116,12 @@ function PersonDialog({ device, person, onClose }: { device: Device; person?: Pe
         <fieldset className="grid gap-2 border-0 p-0">
           <legend className="mb-1 text-base font-medium text-kumo-default">Also allow</legend>
           {SWITCHES.map(s => {
-            const off = !allowed(s.key) || (s.needsControl && access === "view");
-            return <Checkbox key={s.key} label={s.label} checked={!off && switches[s.key] === true} disabled={off || saving}
-              onCheckedChange={checked => setSwitches(v => ({ ...v, [s.key]: checked === true }))} />;
+            const reason = !allowed(s.key) ? "Your access does not include this." : s.needsControl && access === "view" ? "Requires Control." : "";
+            return <div key={s.key} className="grid gap-0.5">
+              <Checkbox label={s.label} checked={!reason && switches[s.key] === true} disabled={!!reason || saving}
+                onCheckedChange={checked => setSwitches(v => ({ ...v, [s.key]: checked === true }))} />
+              {reason && <span className="pl-6 text-base text-kumo-subtle">{reason}</span>}
+            </div>;
           })}
         </fieldset>
         {shown && <AccessEnd key={shown.accountId + String(!!person)} expiresAt={shown.expires && Number.isFinite(Date.parse(shown.expires)) ? shown.expires : null} disabled={saving} onChange={setEnd} />}
@@ -141,7 +144,7 @@ function TransferDialog({ device, open, onClose }: { device: Device; open: boole
     setId("");
     setKeep(true);
   }, [open]);
-  const candidates = users.filter(u => u.accountId && !u.you && u.role !== "User" && !u.pendingApproval);
+  const candidates = users.filter(u => u.accountId && !u.you && u.role !== "User" && !u.pendingApproval && u.status !== "Expired");
   const chosen = candidates.find(u => u.accountId === id);
   async function confirm() {
     if (!chosen?.accountId || busy) return;
@@ -168,7 +171,7 @@ function TransferDialog({ device, open, onClose }: { device: Device; open: boole
         )}
         <div className="flex justify-end gap-2">
           <Button disabled={busy} onClick={onClose}>Cancel</Button>
-          <Button variant="destructive" loading={busy} disabled={!chosen} onClick={() => void confirm()}>Transfer</Button>
+          {candidates.length > 0 && <Button variant="destructive" loading={busy} disabled={!chosen} onClick={() => void confirm()}>Transfer</Button>}
         </div>
       </Dialog>
     </Dialog.Root>

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useLayoutEffect, useState } from "react";
 import { Button } from "@cloudflare/kumo/components/button";
 import { Dialog } from "@cloudflare/kumo/components/dialog";
 import { Input } from "@cloudflare/kumo/components/input";
@@ -20,11 +20,11 @@ export function UsernameDialog({ open, onOpenChange, current, who, onSave }: {
 }) {
   const [value, setValue] = useState("");
   const [busy, setBusy] = useState(false);
+  useLayoutEffect(() => { if (open) setValue(current); }, [open, current]);
   const next = value.trim().toLowerCase();
   const problem = next && next !== current && !validUsername(next) ? USERNAME_HELP : next === current ? "That is already the username." : "";
   function show(open: boolean) {
     if (busy) return;
-    if (open) setValue(current);
     onOpenChange(open);
   }
   async function save() {
@@ -36,7 +36,7 @@ export function UsernameDialog({ open, onOpenChange, current, who, onSave }: {
   }
   return (
     <Dialog.Root open={open} onOpenChange={show}>
-      <Dialog size="base" className="max-h-[calc(100dvh-2rem)] overflow-y-auto p-8">
+      <Dialog size="base" className="max-h-[calc(100dvh-2rem)] overflow-y-auto p-5 sm:p-8">
         <form className="grid gap-6" onSubmit={e => { e.preventDefault(); void save(); }}>
           <div className="grid gap-1.5">
             <Dialog.Title className="text-lg font-semibold">Change {who ? `${who}'s` : "your"} username</Dialog.Title>
@@ -46,7 +46,7 @@ export function UsernameDialog({ open, onOpenChange, current, who, onSave }: {
           </div>
           <Input label="New username" autoComplete="off" autoCapitalize="none" spellCheck={false} value={value} maxLength={32}
             error={problem && value ? problem : undefined} onChange={e => setValue(e.currentTarget.value)} autoFocus />
-          <div className="flex justify-end gap-2">
+          <div className="flex flex-wrap justify-end gap-2">
             <Button type="button" disabled={busy} onClick={() => show(false)}>Cancel</Button>
             <Button type="submit" variant="primary" loading={busy} disabled={busy || !next || !!problem}>Change username</Button>
           </div>
@@ -72,11 +72,11 @@ export function DeleteAccountDialog({ open, onOpenChange, username, name, own, d
 }) {
   const [typed, setTyped] = useState("");
   const [busy, setBusy] = useState(false);
+  useLayoutEffect(() => { if (open) setTyped(""); }, [open, username]);
   const confirm = !!own || devices.length > 0;
   const matches = !confirm || typed.trim().toLowerCase() === username.toLowerCase();
   function show(open: boolean) {
     if (busy) return;
-    if (open) setTyped("");
     onOpenChange(open);
   }
   async function remove() {
@@ -107,7 +107,7 @@ export function DeleteAccountDialog({ open, onOpenChange, username, name, own, d
             onChange={e => setTyped(e.currentTarget.value)} />
           {!matches && typed.length > 0 && <Text variant="secondary">Type the username exactly as shown.</Text>}
         </>}
-        <div className="flex justify-end gap-2">
+        <div className="flex flex-wrap justify-end gap-2">
           <Button disabled={busy} onClick={() => show(false)}>Cancel</Button>
           <Button variant="destructive" loading={busy} disabled={busy || !matches} onClick={() => void remove()}>
             Delete account
