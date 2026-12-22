@@ -84,11 +84,11 @@ The server closes a WebSocket with one of these codes (`Close` in `devices.ts`):
 
 ## Windows' own screens and local prompts
 
-Windows shows permission prompts, the lock screen and other security screens on a desktop that remote input can't reach. While a stream runs, the host app looks at which desktop receives input, about three times a second and whenever Windows reports a switch (`secure_desktop.rs`).
+Windows shows permission prompts, the lock screen and other security screens on a desktop that Remote Host's input can't reach. While a stream runs, the host app looks at which desktop receives input, about three times a second and whenever Windows reports a switch (`secure_desktop.rs`).
 
 - At the first look that isn't the ordinary desktop, input stops reaching the engine and held keys and buttons are released. They are released again when the ordinary desktop is back. An engine that doesn't take the release is ended.
 - At the second look in a row, the host sends `{"op":"secure-desktop","reason"}` with `uac`, `locked` or `other`, and `null` when input goes on. The health report carries the same as `secureDesktop`. The server also drops input meanwhile and tells viewers `{"secureDesktop": reason}`.
-- The health report's `adminInput` says whether remote input reaches administrator windows. Remote Host doesn't start itself as administrator, because it runs from a folder the user can write to. `adminInput` is false, and the server lowers Administrative sessions to Control.
+- The health report's `adminInput` says whether remote input reaches administrator windows. Remote Host doesn't start itself as administrator, because it runs from a folder the user can write to. A separate helper takes that input and answers permission prompts once the setting is on ([remote permission prompts](uac.md)). While the server can't reach the helper, `adminInput` is false and the server lowers Administrative sessions to Control.
 
 Input also waits, with held keys released first, while the window asks about a connection and for half a second after, so someone already connected can't answer for the person at the computer. An answer names the request it was shown for and counts for no other.
 
