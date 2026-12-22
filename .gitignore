@@ -28,6 +28,7 @@ dist/
 gitleaks-report*
 apps/desktop/target/
 apps/desktop/view/target/
+apps/desktop/view/kumo/
 apps/desktop/gen/
 credentials/
 
@@ -40,6 +41,7 @@ test-results/
 .vscode/
 apps/server/desktop/target/
 apps/server/desktop/view/target/
+apps/server/desktop/view/kumo/
 packages/update/target/
 apps/server/desktop/gen/
 apps/server/desktop/bundle/
