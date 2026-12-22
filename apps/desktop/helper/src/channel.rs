@@ -1,4 +1,4 @@
-//! Authenticated records for an ordered, single-use helper context. See docs/uac.md.
+//! Authenticated records for an ordered, single-use helper context. See docs/uac-internals.md.
 
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce, aead::AeadInPlace};
 use hkdf::Hkdf;

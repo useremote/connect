@@ -63,13 +63,13 @@ Settings > About > Check for updates looks for a newer release on the build's ch
 
 ## Choosing how it is reached
 
-`remote-server setup`, or the app's first page, offers three modes. Change them later with `remote-server config set mode <mode>` or in the app's Settings, then restart the server.
+`remote-server setup`, or the app's first page, offers `lan` and `local`. Change them later in the app's Settings or with `remote-server config set mode <mode>`, then restart the server. Connecting [your own domain](#your-own-domain) switches to `proxy`.
 
 | Mode | Choose it when | Address | Listens on |
 | --- | --- | --- | --- |
 | `local` | Only this computer opens the dashboard | `http://localhost:<port>` | `127.0.0.1` |
 | `lan` | Computers on your home network connect | `https://<this computer's LAN address>:<port>` | that LAN address and `127.0.0.1`, HTTPS |
-| `proxy` | You have your own address through Tailscale Serve, Cloudflare Tunnel or a reverse proxy | your `publicUrl` | `127.0.0.1`, plain HTTP for the proxy |
+| `proxy` | You connected your own domain | your domain, and `http://localhost:<port>` on this computer | `127.0.0.1`, plain HTTP for the tunnel or proxy |
 
 `lan` mode:
 
@@ -79,7 +79,22 @@ Settings > About > Check for updates looks for a newer release on the build's ch
 - Browsers show a certificate warning once per device. Passkeys need a trusted certificate, so in `lan` mode people sign in with a password and an authenticator app.
 - On Windows the Windows Firewall check offers to allow the port for the server's own program only, on private networks, from the local subnet (one UAC prompt). It also flags an older rule that lets in any address. A network Windows treats as public stays blocked; set it to private in Windows settings.
 
-`proxy` mode: point the proxy or tunnel at `http://127.0.0.1:<port>`, keep `/api` on the same origin as the pages, and pass WebSocket upgrades. The server trusts the last `X-Forwarded-For` hop for client addresses; it refuses to start with `REMOTE_TRUST_PROXY` on and a listener other than loopback, since anyone reaching it directly could then fake their address.
+### Your own domain
+
+The server runs at `http://localhost:<port>`, and a Cloudflare Tunnel, Tailscale Serve or reverse proxy on the same computer puts your domain in front of it:
+
+1. Point the tunnel or proxy for your domain at `http://localhost:<port>`. In a Cloudflare Tunnel that is the public hostname's service. Send every path there and pass WebSocket upgrades.
+2. In the app's Settings, enter the domain and choose **Connect**, or run `remote-server domain connect remote.example.com`.
+
+The domain is saved only after a request through it has reached this server. The app asks for a one-time path under `/.well-known/remote-server/`, and only the server with this data folder can give the answer. Otherwise nothing changes, and the app says whether the name doesn't exist, nothing answers, another program answers or WebSockets are blocked. From `lan` mode the server restarts on the local address for the check, and goes back if it fails.
+
+With a sign-in page in front, such as Cloudflare Access, the app asks you to open the domain in a browser and sign in, and finishes when that request arrives. Remote Host on other computers can't sign in there, so let `/api/enroll` and `/api/host*` through without it. Both check the device's own code or credential.
+
+`http://localhost:<port>` keeps working on this computer, so a broken tunnel locks nobody out. A passkey works only at the address it was made at: add a password or a second passkey before relying on the new address.
+
+If your proxy answers only from outside your network, `domain connect <domain> --skip-check` saves it unchecked.
+
+The server trusts the last `X-Forwarded-For` hop for client addresses; it refuses to start with `REMOTE_TRUST_PROXY` on and a listener other than loopback, since anyone reaching it directly could then fake their address.
 
 ## Creating the Owner: the setup code
 
@@ -89,7 +104,7 @@ Until the Owner account exists, whoever opens the dashboard first could create i
 - `remote-server status` and `setup` show the code and that address too (`setupCode`, `setupUrl` with `--json`).
 - Opened any other way, the dashboard's first page asks for the setup code.
 - In `local` mode, the person at this computer doesn't need it: a request from loopback, to a loopback listener, with a `localhost` origin, no trusted proxy and no forwarding header (`X-Forwarded-For`, `Forwarded`, `CF-Connecting-IP` and similar) creates the Owner without it. A proxy or tunnel on the same computer also connects from loopback, which is why a trusted proxy, a public origin or any forwarding header turns this off.
-- The server logs where the code is, never the code itself. The Public address check fetches `<publicUrl>/api/auth/session` to confirm the proxy reaches this server.
+- The server logs where the code is, never the code itself.
 
 ## Files
 
@@ -126,7 +141,9 @@ Every command takes `--json` (one JSON object, `{ "ok": true, ... }` or `{ "ok":
 | `stop --remember`, `resume` | For the installer: stop for an upgrade, then start again only if it was running |
 | `restart --firewall` | Restart and also allow the home network through Windows Firewall |
 | `address seen` | Stop saying that the address changed |
-| `setup [--mode local\|lan\|proxy] [--port n] [--public-url url] [--lan-address ip] [--start] [--firewall] [--at-sign-in on\|off]` | Writes `server.json` for a mode; asks when run in a terminal without `--mode`. With `--start` and no `--port` it picks a free port |
+| `setup [--mode local\|lan\|proxy] [--port n] [--public-url url] [--lan-address ip] [--start] [--firewall] [--at-sign-in on\|off]` | Writes `server.json` for a mode; asks when run in a terminal without `--mode`. `proxy` needs `--skip-check`; use `domain connect` instead. With `--start` and no `--port` it picks a free port |
+| `domain connect <domain> [--wait]` | Checks that the domain reaches this server, then saves it and restarts. `--wait` waits up to 5 minutes for someone to sign in to a page in front of it |
+| `domain disconnect` | Back to this computer only |
 | `diagnose [--fix] [--yes]` | Runs the checks below. `--fix` applies fixes that need no confirmation; with `--yes`, all of them |
 | `diagnose export [file]` | Saves a JSON report with checks, settings, status and the last 300 log lines, secrets removed |
 | `diagnose report` | Prints a short Markdown report to share, with secrets, names and addresses replaced |
@@ -162,7 +179,7 @@ Each check is `{ id, area, title, status: pass|warn|fail|skip, detail, fix?: { i
 | `port`: free, in use and by which program, or answering | `restart-server` when the server runs but doesn't answer (confirm) |
 | `origin`: the address matches the mode and this computer's addresses; the running server uses the current settings | `use-current-address` (confirm), `restart-server` |
 | `firewall`: Windows Firewall allows the port in `lan` mode from the local subnet only, and the network isn't public | `allow-firewall`: inbound rules "Remote Server" (TCP port), private profile and `RemoteAddress LocalSubnet` only, and removes the old "Remote Server discovery" rule (confirm, administrator) |
-| `public-url`: `proxy` mode address reaches this server | |
+| `public-url`: a connected domain reaches this server | |
 | `certificate`: present, not expiring, names every current address | `reissue-certificate`: same key, served without a restart |
 | `data-folder`: writable | |
 | `auth-file`: readable, schema this version reads | |

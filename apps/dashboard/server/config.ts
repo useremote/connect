@@ -56,6 +56,8 @@ export const config = {
   origin: origin.origin,
   rpID: origin.hostname,
   rpName: "Remote",
+  /** proxy mode: this computer also opens the dashboard at its local address, so a broken domain locks nobody out. */
+  localOrigin: network.mode === "proxy" && network.host === "127.0.0.1" ? `http://localhost:${network.port}` : null,
   port: network.port,
   host: network.host,
   /** More addresses the same server listens on (loopback in lan mode). */

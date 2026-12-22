@@ -7,6 +7,7 @@ import { hostname } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
+import { forget } from "../../dashboard/server/domain-check.ts";
 import { activityFile } from "../../dashboard/server/data-dir.ts";
 import { authFilePath, dataDirOf, defaultSettings, lanAddresses, MODES, primaryLanAddress, readSettings, resolveNetwork, validateSettings, writeSettings, SettingsError, type Mode, type ServerSettings } from "../../dashboard/server/server-config.ts";
 import { ensureCertificate, inspectCertificate, namesFor } from "../../dashboard/server/tls.ts";
@@ -17,6 +18,7 @@ import { PrivateFileError, writePrivateFile } from "../../dashboard/server/priva
 import { applyFix, FIXES, FixError, redact, redactText, runDiagnostics, type Check, type Context } from "../../dashboard/server/diagnostics.ts";
 import { LOG_FILE, START_LOG } from "../../dashboard/server/managed.ts";
 import { ADDRESS_FILE, CliError, currentCrash, freePort, lastCrash, readAddress, serverState, startServer, stopServer, type Paths } from "./lifecycle.ts";
+import { connectDomain, disconnectDomain, domainOrigin } from "./domain.ts";
 import { markdown, privateHere, scrub } from "./report.ts";
 import { applyAutostart, launch, openFolderCommand, resources, revealCommand, signInCommand } from "./system.ts";
 
@@ -27,12 +29,12 @@ const dashboardRoot = join(here, "..", "..", "dashboard");
 
 // ---------- arguments ----------
 
-type Flags = { json: boolean; yes: boolean; follow: boolean; fix: boolean; start: boolean; firewall: boolean; remember: boolean; values: Record<string, string> };
+type Flags = { json: boolean; yes: boolean; follow: boolean; fix: boolean; start: boolean; firewall: boolean; remember: boolean; wait: boolean; skipCheck: boolean; values: Record<string, string> };
 const VALUE_FLAGS = ["--data-dir", "--mode", "--port", "--public-url", "--lan-address", "--at-sign-in"];
 
 export function parseArgs(argv: string[]): { words: string[]; flags: Flags } {
   const words: string[] = [];
-  const flags: Flags = { json: false, yes: false, follow: false, fix: false, start: false, firewall: false, remember: false, values: {} };
+  const flags: Flags = { json: false, yes: false, follow: false, fix: false, start: false, firewall: false, remember: false, wait: false, skipCheck: false, values: {} };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]!;
     if (a === "--json") flags.json = true;
@@ -42,6 +44,8 @@ export function parseArgs(argv: string[]): { words: string[]; flags: Flags } {
     else if (a === "--start") flags.start = true;
     else if (a === "--firewall") flags.firewall = true;
     else if (a === "--remember") flags.remember = true;
+    else if (a === "--wait") flags.wait = true;
+    else if (a === "--skip-check") flags.skipCheck = true;
     else if (VALUE_FLAGS.includes(a.split("=")[0]!)) {
       const [name, inline] = a.split(/=(.*)/s) as [string, string | undefined];
       const value = inline ?? argv[++i];
@@ -221,9 +225,13 @@ const HELP = `Usage: remote-server <command> [--json] [--data-dir <folder>]
   stop --remember, resume         For the installer: stop for an upgrade, then start again if it was running
   restart --firewall              Also let your home network through Windows Firewall (Windows asks once)
   status                          State, address, uptime, connected computers, load
-  setup [--mode lan|proxy|local] [--port n] [--public-url https://...] [--start]
+  setup [--mode lan|proxy|local] [--port n] [--public-url https://... --skip-check] [--start]
         [--firewall] [--at-sign-in on|off]
                                   Choose how the dashboard is reached
+  domain connect <domain> [--wait]
+                                  Use your own domain, after checking that it reaches this server. --wait lets you
+                                  sign in to a page in front of it, such as Cloudflare Access
+  domain disconnect               Go back to this computer only
   address seen                    Stop saying that the address changed
   diagnose [--fix] [--yes]        Check the server, network and data; --fix repairs what it can
   diagnose export [file]          Save a diagnostics report with secrets removed
@@ -278,19 +286,21 @@ export function setSetting(current: ServerSettings, key: string, raw: string, va
   }
 }
 
+const UNCHECKED = "An address is saved only after it reaches this server. Run setup --mode local --start, then domain connect <domain>. --skip-check saves it unchecked.";
+
 async function setup(paths: Paths, flags: Flags) {
   let mode = flags.values.mode as Mode | undefined;
   if (!mode) {
     if (jsonMode || !process.stdin.isTTY) throw new CliError("Choose a mode: --mode local, lan or proxy.");
     const rl = createInterface({ input: process.stdin, output: process.stdout });
-    process.stdout.write(["Who should be able to reach this server?", "  1  Other devices at home", "  2  Anywhere, with my own web address (reverse proxy, Tailscale or Cloudflare Tunnel)", "  3  Only this computer", ""].join("\n"));
-    const pick = (await rl.question("Choose 1, 2 or 3: ")).trim();
-    mode = ({ "1": "lan", "2": "proxy", "3": "local" } as Record<string, Mode>)[pick];
-    if (mode === "proxy" && !flags.values["public-url"]) flags.values["public-url"] = (await rl.question("Your https address, such as https://remote.example.com: ")).trim();
+    process.stdout.write(["Who should be able to reach this server?", "  1  Other devices at home", "  2  Only this computer, or your own domain, which you connect afterwards", ""].join("\n"));
+    const pick = (await rl.question("Choose 1 or 2: ")).trim();
+    mode = ({ "1": "lan", "2": "local" } as Record<string, Mode>)[pick];
     rl.close();
     if (!mode) throw new CliError("Cancelled.");
   }
   if (!MODES.includes(mode)) throw new CliError(`mode must be one of ${MODES.join(", ")}.`);
+  if (mode === "proxy" && !flags.skipCheck) throw new CliError(UNCHECKED);
   const atSignIn = flags.values["at-sign-in"];
   if (atSignIn !== undefined && atSignIn !== "on" && atSignIn !== "off") throw new CliError("--at-sign-in is on or off.");
   const { settings: before, exists } = settingsOrDefaults(paths);
@@ -519,6 +529,22 @@ async function main(argv: string[]) {
     }
     case "setup":
       return setup(paths, flags);
+    case "domain": {
+      if (sub === "connect" && arg) {
+        const r = await connectDomain(paths, arg, { wait: flags.wait, skipCheck: flags.skipCheck });
+        return done({ ...r }, r.state === "connected" ? [`${r.origin} is connected.`, ...r.notes]
+          : [`${r.by} asks people to sign in before ${domainOrigin(arg)}. Run this again with --wait, and open the address it shows in your browser.`]);
+      }
+      if (sub === "disconnect") {
+        const r = await disconnectDomain(paths);
+        return done({ ...r }, `The dashboard is at ${r.origin} on this computer only.`);
+      }
+      if (sub === "cancel") {
+        forget(paths.dataDir);
+        return done({}, []);
+      }
+      throw new CliError("Use remote-server domain connect <domain>, or domain disconnect.");
+    }
     case "address": {
       if (sub !== "seen") throw new CliError("Use remote-server address seen.");
       const known = readAddress(paths.dataDir);
@@ -659,6 +685,8 @@ async function main(argv: string[]) {
         const current = settingsOrDefaults(paths);
         if (current.error) throw new CliError(`${current.error} ${jsonMode ? "Choose Run tests, then Reset settings" : 'Run "remote-server fix reset-settings"'} to start again from the defaults.`);
         const next = setSettings(current.settings, pairs);
+        if (next.mode === "proxy" && !flags.skipCheck && (current.settings.mode !== "proxy" || next.publicUrl !== current.settings.publicUrl))
+          throw new CliError("Use domain connect <domain>, which checks that the address reaches this server first. --skip-check saves it unchecked.");
         if (next.mode === "lan" && !next.lanAddress && !primaryLanAddress()) throw new CliError("This computer isn't connected to a network, so lan mode has no address to use.");
         writeSettings(paths.dataDir, next);
         if (next.startup.atSignIn !== current.settings.startup.atSignIn || (next.startup.atSignIn && next.startup.minimized !== current.settings.startup.minimized))

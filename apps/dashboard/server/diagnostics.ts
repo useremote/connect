@@ -5,6 +5,7 @@
 //
 // This module reads files and runs a few system commands (netstat, tasklist, lsof, PowerShell for the firewall), always
 // with hidden windows. It doesn't import config.ts, so it works while server.json is broken.
+import { checkDomain, currentQuestion, HOST_PATHS, verified } from "./domain-check.ts";
 import { execFile } from "node:child_process";
 import { existsSync, readFileSync, renameSync, rmSync, statfsSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { createConnection, createServer } from "node:net";
@@ -332,17 +333,13 @@ async function checkPublicUrl(ctx: Context): Promise<Check> {
   const base = { id: "public-url", area: "network" as const, title: "Public address" };
   if (settings.mode !== "proxy") return { ...base, status: "skip", detail: "Not used" };
   if (!ctx.running) return { ...base, status: "skip", detail: "Start the server to test it" };
-  const url = `${settings.publicUrl}/api/auth/session`;
   const started = Date.now();
-  try {
-    const res = await fetch(url, { signal: AbortSignal.timeout(8000), redirect: "manual", headers: { accept: "application/json" } });
-    const body = (await res.json().catch(() => null)) as { setupNeeded?: unknown } | null;
-    if (res.ok && body && typeof body.setupNeeded === "boolean") return { ...base, status: "pass", detail: `${settings.publicUrl} answered in ${Date.now() - started} ms` };
-    return { ...base, status: "fail", detail: `${settings.publicUrl} answered ${res.status}, but not as Remote. Check that your proxy or tunnel forwards to 127.0.0.1:${settings.port}` };
-  } catch (e) {
-    const cause = (e as { cause?: { code?: string } }).cause?.code ?? (e as Error).name;
-    return { ...base, status: "fail", detail: `${settings.publicUrl} didn't answer (${cause}). Check your proxy or tunnel` };
-  }
+  const r = await checkDomain(settings.publicUrl, currentQuestion(ctx.dataDir), `http://localhost:${resolveNetwork(settings, ctx.env).port}`);
+  if (r.state === "connected") return { ...base, status: "pass", detail: `${settings.publicUrl} answered in ${Date.now() - started} ms` };
+  if (r.state === "failed") return { ...base, status: "fail", detail: r.detail.replace(/\.$/, "") };
+  // Only a browser gets past a sign-in page, so what counts is that someone's did before.
+  if (verified(ctx.dataDir) === settings.publicUrl) return { ...base, status: "pass", detail: `${r.by} asks people to sign in first. Remote Host on other computers needs ${HOST_PATHS} let through` };
+  return { ...base, status: "fail", detail: `${settings.publicUrl} was never seen to reach this server, because ${r.by} asks for a sign-in first. Connect it again in Remote Server settings` };
 }
 
 function checkOrigin(ctx: Context): Check {

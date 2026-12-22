@@ -52,7 +52,7 @@ export function PairingSetupProgress({ open, where: start, onClose }: { open: bo
   const owner = useStore(s => isOwner(s.me));
   const access = device && mainAccess(device.access);
   const localAddress = /^(?:localhost\.?|127(?:\.\d{1,3}){3}|\[::1\])$/i.test(location.hostname);
-  const blocked = where === "another" && localAddress;
+  const blocked = where === "another" && localAddress && !!setup && !setup.elsewhere;
 
   useEffect(() => {
     if (open) setWhere(start);
@@ -60,7 +60,7 @@ export function PairingSetupProgress({ open, where: start, onClose }: { open: bo
   }, [open, start]);
 
   useEffect(() => {
-    if (!open || blocked) return;
+    if (!open) return;
     let closed = false;
     let id: string | undefined;
     let expiresAt = 0;
@@ -109,7 +109,7 @@ export function PairingSetupProgress({ open, where: start, onClose }: { open: bo
       clearTimeout(timer);
       if (id) void backend.cancelPairingCode(id);
     };
-  }, [open, request, blocked]);
+  }, [open, request]);
 
   useEffect(() => {
     if (!opened) return;
@@ -144,7 +144,7 @@ export function PairingSetupProgress({ open, where: start, onClose }: { open: bo
         tabs={[{ value: "this", label: "This computer", className: "flex-1 justify-center" },
           { value: "another", label: "Another computer", className: "flex-1 justify-center" }]} />}
       {!added && blocked && <Banner variant="alert" title="This address only works on this computer"
-        description={'In Remote Server, choose "Other devices at home", then open the dashboard at its new address.'} />}
+        description={'In Remote Server settings, choose "Other devices at home" or connect your own domain. Then open the dashboard at its new address.'} />}
       {!added && where === "this" && (
         <div className="grid gap-3">
           <p className="text-base text-kumo-subtle">Install Remote Host, then pair. It asks you to confirm the dashboard address.</p>

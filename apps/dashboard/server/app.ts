@@ -8,7 +8,9 @@ import { createServer as createTlsServer } from "node:https";
 import { readFile, stat } from "node:fs/promises";
 import { extname, join, normalize, sep } from "node:path";
 import { config } from "./config.ts";
-import { HttpError, checkSameOrigin, cookies, send, type Routes } from "./http.ts";
+import { answerCheck } from "./domain-check.ts";
+import { dataDirOf } from "./server-config.ts";
+import { HttpError, checkSameOrigin, cookies, direct, send, type Routes } from "./http.ts";
 import { protectedRoutes as authRoutes, publicRoutes } from "./auth.ts";
 import { updateRoutes } from "./update.ts";
 import { mountEngine, deviceRoutes, serverRoutes, revalidate } from "./devices.ts";
@@ -143,6 +145,7 @@ export function createApp({ dev = false, tls }: { dev?: boolean; tls?: Tls } = {
       return send(res, 400, { error: "Bad address." });
     }
     try {
+      if (answerCheck(req, res, path, dataDirOf(config.authFile), direct(req))) return;
       if (/^\/(?:api\/)?(?:guest|join|share|player)(?:\/|$)/i.test(path)) throw new HttpError(410, "This link is no longer supported.");
       if (path === "/api" || path.startsWith("/api/")) await api(req, res, path, url);
       else await staticFile(req, res, path, dev);

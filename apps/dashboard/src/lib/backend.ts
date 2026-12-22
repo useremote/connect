@@ -29,7 +29,8 @@ export const REMOVE_AFTER: Record<RemoveAfter, string> = { never: "Never", "1h":
 
 /** A pairing code from Add device (RMT1-...), its remote-host://pair link, and how long it works. Secret: shown in the
  * dialog only, never stored or logged. */
-export type PairingSetup = { id: string; code: string; link: string; expiresIn: number; removeAfter: RemoveAfter; pinned: boolean };
+/** `elsewhere`: other computers can use the code. */
+export type PairingSetup = { elsewhere?: boolean; id: string; code: string; link: string; expiresIn: number; removeAfter: RemoveAfter; pinned: boolean };
 
 export interface Backend {
   // devices

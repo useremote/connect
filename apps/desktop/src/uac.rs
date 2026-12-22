@@ -1,4 +1,4 @@
-//! Windows permission prompts answered from elsewhere (docs/uac.md). A helper that runs as SYSTEM sees and answers them,
+//! Windows permission prompts answered from elsewhere (docs/uac-internals.md). A helper that runs as SYSTEM sees and answers them,
 //! and takes the input of Administrative sessions. This app only passes sealed records between the helper's pipe and
 //! the dashboard: it can lose them, never read, change or make one.
 

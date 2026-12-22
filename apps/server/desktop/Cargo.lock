@@ -2041,7 +2041,6 @@ dependencies = [
  "remote-ui",
  "serde",
  "serde_json",
- "url",
 ]
 
 [[package]]

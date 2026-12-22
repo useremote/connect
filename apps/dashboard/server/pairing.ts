@@ -13,7 +13,7 @@ import type { IncomingMessage } from "node:http";
 import { WebSocket, WebSocketServer } from "ws";
 import { activity, clientAddress, failureClient, failureNetwork } from "./activity.ts";
 import { config } from "./config.ts";
-import { cookies, HttpError, jsonBody, send, text, type Routes } from "./http.ts";
+import { cookies, direct, HttpError, jsonBody, send, text, type Routes } from "./http.ts";
 import { encodeCode, enrollId, enrollProof, pairLink, pinnable, SECRET_BYTES } from "./pairing-code.ts";
 import { PIN_PATTERN, sameMac, serverPin } from "./pairing-pin.ts";
 import { defaultDeviceSettings } from "../src/lib/types.ts";
@@ -35,7 +35,7 @@ export const REMOVE_AFTER = { "1h": 3_600_000, "1d": 86_400_000, "7d": 604_800_0
 export type RemoveAfter = keyof typeof REMOVE_AFTER;
 const DEVICE_TYPES = ["desktop", "laptop", "server", "mini-pc", "monitor", "tv", "console", "tablet", "phone", "vm"];
 
-type Issued = { id: string; issuer: string; secret: Buffer; origin: string; pin?: string; until: number; removeAfter: RemoveAfter | null };
+type Issued = { id: string; issuer: string; secret: Buffer; origin: string; localOrigin?: string; pin?: string; until: number; removeAfter: RemoveAfter | null };
 const codes = new Map<string, Issued>(); // by id
 /** What became of a code, for its issuer's dialog, kept for as long as the code itself would have lasted. */
 const results = new Map<string, { issuer: string; deviceId?: string; until: number }>();
@@ -155,8 +155,10 @@ function enroll(socket: WebSocket, ip: string) {
       const id = typeof reply?.id === "string" ? reply.id : "";
       sweep();
       const pin = serverPin() ?? undefined;
+      // The link for this computer carries the local address beside a domain, and the MAC covers the address used.
+      const originFor = (c: Issued) => [c.origin, c.localOrigin].find(o => o && sameMac(enrollId(c.secret, nonce, o, c.pin), id));
       const entry = !isBinary && reply?.op === "redeem" && PIN_PATTERN.test(id)
-        ? [...codes.values()].find(c => (!c.pin || c.pin === pin) && sameMac(enrollId(c.secret, nonce, c.origin, c.pin), id)) : undefined;
+        ? [...codes.values()].find(c => (!c.pin || c.pin === pin) && originFor(c)) : undefined;
       if (!entry) {
         failedRedeems.add(client);
         return socket.close(EnrollClose.refused, "Invalid or expired pairing code");
@@ -168,7 +170,7 @@ function enroll(socket: WebSocket, ip: string) {
         results.set(entry.id, { issuer: entry.issuer, until: entry.until });
         return socket.close(EnrollClose.refused, "This pairing code was withdrawn");
       }
-      socket.send(JSON.stringify({ op: "enrolled", ...paired, serverTime: Date.now(), proof: enrollProof(entry.secret, nonce, entry.origin, entry.pin) }), () => socket.close(1000));
+      socket.send(JSON.stringify({ op: "enrolled", ...paired, serverTime: Date.now(), proof: enrollProof(entry.secret, nonce, originFor(entry)!, entry.pin) }), () => socket.close(1000));
     });
     socket.send(JSON.stringify({ op: "challenge", nonce }));
   });
@@ -251,9 +253,13 @@ export const pairingRoutes: Routes = {
     const secret = randomBytes(SECRET_BYTES);
     const id = randomBytes(16).toString("hex");
     const code = encodeCode({ origin: config.origin, secret, pin });
-    codes.set(id, { id, issuer: who.id, secret, origin: config.origin, pin, until: Date.now() + CODE_MS, removeAfter });
+    // Opened at the local address, "Pair on this device" stays on this computer: a sign-in page in front of the domain
+    // would stop Remote Host.
+    const localOrigin = direct(req) ? config.localOrigin! : undefined;
+    const link = pairLink(localOrigin ? encodeCode({ origin: localOrigin, secret }) : code);
+    codes.set(id, { id, issuer: who.id, secret, origin: config.origin, localOrigin, pin, until: Date.now() + CODE_MS, removeAfter });
     activity(d.owner!.id, who.name, "Pairing", "Pairing code created", "", "", clientAddress(req), who.id);
-    send(res, 201, { id, code, link: pairLink(code), expiresIn: CODE_MS / 1000, removeAfter: removeAfter ?? "never", pinned: !!pin });
+    send(res, 201, { id, code, link, elsewhere: config.mode !== "local", expiresIn: CODE_MS / 1000, removeAfter: removeAfter ?? "never", pinned: !!pin });
   },
   "GET /api/devices/codes/:id": async (req, res, params) => {
     const { who, entry } = own(req, params.id);

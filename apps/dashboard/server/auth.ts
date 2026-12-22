@@ -39,7 +39,7 @@ import {
 } from "@simplewebauthn/server";
 import { attempt, checkCodeRate, checkStart, countFailure, recordCodeFailure, recordFailure, reserve, reverified, sessionHash } from "./reverify.ts";
 import { config } from "./config.ts";
-import { HttpError, cookie, cookies, jsonBody, send, text, type Routes } from "./http.ts";
+import { HttpError, cookie, cookies, jsonBody, send, text, type Routes, site } from "./http.ts";
 import { clearPending, peekPending, startPending, takePending, type Pending } from "./pending.ts";
 import { checkNewPassword, DUMMY_HASH, hashPassword, verifyPassword } from "./password.ts";
 import { accountLabel, groupSecret, newSecret, qrDataUrl, verifyCode } from "./totp.ts";
@@ -125,10 +125,10 @@ function signedIn(req: IncomingMessage, res: ServerResponse, revision: string, f
   send(res, 200, { me: sessionView(token) }, [cookie(config.sessionCookie, token, config.sessionMs / 1000), clearPending]);
 }
 
-function registrationOptions(person: Pick<Person, "id" | "username" | "name">, existing: StoredPasskey[], kind: "passkey" | "key") {
+function registrationOptions(req: IncomingMessage, person: Pick<Person, "id" | "username" | "name">, existing: StoredPasskey[], kind: "passkey" | "key") {
   return generateRegistrationOptions({
     rpName: config.rpName,
-    rpID: config.rpID,
+    rpID: site(req).rpID,
     userID: Buffer.from(person.id, "base64url"),
     userName: person.username,
     userDisplayName: person.name,
@@ -144,14 +144,14 @@ function registrationOptions(person: Pick<Person, "id" | "username" | "name">, e
   });
 }
 
-async function verifyNew(response: RegistrationResponseJSON | undefined, p: Pending): Promise<StoredPasskey> {
+async function verifyNew(req: IncomingMessage, response: RegistrationResponseJSON | undefined, p: Pending): Promise<StoredPasskey> {
   let result;
   try {
     result = await verifyRegistrationResponse({
       response: response!,
       expectedChallenge: p.challenge!,
-      expectedOrigin: config.origin,
-      expectedRPID: config.rpID,
+      expectedOrigin: site(req).origin,
+      expectedRPID: site(req).rpID,
       requireUserVerification: true,
     });
   } catch {
@@ -191,7 +191,7 @@ async function passkeyOptions(req: IncomingMessage, res: ServerResponse, session
   const passkeys = session || !method ? all : all.filter((p) => (p.kind === "key") === (method === "key"));
   if (session && !passkeys.length) throw new HttpError(409, "No passkey is set up yet. Sign in another way, then add one in Account settings.");
   const options = await generateAuthenticationOptions({
-    rpID: config.rpID,
+    rpID: site(req).rpID,
     allowCredentials: passkeys.length ? passkeys.map((p) => ({ id: p.id, transports: p.transports })) : [{ id: unknownCredential }],
     userVerification: "required",
     timeout: config.ceremonyMs,
@@ -219,8 +219,8 @@ async function verifyPasskey(req: IncomingMessage, res: ServerResponse, reverify
     result = await verifyAuthenticationResponse({
       response,
       expectedChallenge: p.challenge!,
-      expectedOrigin: config.origin,
-      expectedRPID: config.rpID,
+      expectedOrigin: site(req).origin,
+      expectedRPID: site(req).rpID,
       requireUserVerification: true,
       credential: { id: passkey.id, publicKey: Buffer.from(passkey.publicKey, "base64url"), counter: passkey.counter, transports: passkey.transports },
     });
@@ -389,14 +389,14 @@ export const publicRoutes: Routes = {
     requireSetupAccess(req, body.setupCode);
     const details = setupDetails(body);
     const owner: Owner = { id: randomBytes(32).toString("base64url"), userId: newAccountId(), ...details };
-    const options = await registrationOptions({ id: owner.userId!, username: owner.username, name: owner.name }, [], "passkey");
+    const options = await registrationOptions(req, { id: owner.userId!, username: owner.username, name: owner.name }, [], "passkey");
     send(res, 200, options, [startPending({ kind: "first", revision: account.revision, challenge: options.challenge, owner })]);
   },
 
   "POST /api/auth/setup/verify": async (req, res) => {
     const { response, passkeyName } = await jsonBody<{ response: RegistrationResponseJSON; passkeyName: string }>(req);
     const p = takePending(req, "first");
-    const passkey = await verifyNew(response, { ...p, name: passkeyName });
+    const passkey = await verifyNew(req, response, { ...p, name: passkeyName });
     const account = changeCredentials(p.revision, (d) => {
       if (d.owner) throw ownerExists();
       d.owner = p.owner!;
@@ -526,7 +526,7 @@ export const protectedRoutes: Routes = {
     const d = requireRecent(req);
     const { person, member } = currentAccount(req, d);
     const passkeys = member === undefined ? d.passkeys : memberAccount(d, member)?.passkeys ?? [];
-    const options = await registrationOptions(person, passkeys, kind);
+    const options = await registrationOptions(req, person, passkeys, kind);
     send(res, 200, options, [startPending({ kind: "add", session: sessionHash(req), revision: d.revision, challenge: options.challenge, credentialKind: kind, name: text(body.name) })]);
   },
 
@@ -534,7 +534,7 @@ export const protectedRoutes: Routes = {
     const { response, passkeyName } = await jsonBody<{ response: RegistrationResponseJSON; passkeyName: string }>(req);
     const p = takePending(req, "add");
     if (p.session !== sessionHash(req)) throw new HttpError(403, "This prompt belongs to another session.");
-    const passkey = await verifyNew(response, { ...p, name: p.name || passkeyName });
+    const passkey = await verifyNew(req, response, { ...p, name: p.name || passkeyName });
     const next = changeFactors(req, p.revision, (auth, d) => {
       if (d.passkeys.some(x => x.id === passkey.id) || d.members?.some(m => m.passkeys?.some(x => x.id === passkey.id)))
         throw new HttpError(409, "That passkey is already added.");

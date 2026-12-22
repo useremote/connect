@@ -65,7 +65,7 @@ impl Fixture {
             { "id": "origin", "area": "network", "title": "Dashboard address", "status": "pass", "detail": "https://192.168.1.20:5173" },
             { "id": "firewall", "area": "network", "title": "Windows Firewall", "status": if self.has("passed") { "pass" } else { "warn" }, "detail": "Other devices may be blocked from port 5173",
               "fix": { "id": "allow-firewall", "label": "Allow", "needsConfirmation": true, "needsAdmin": true } },
-            { "id": "public-url", "area": "network", "title": "Public address", "status": "skip", "detail": "Not used" },
+            { "id": "public-url", "area": "network", "title": "Public address", "status": if self.has("broken") { "fail" } else { "skip" }, "detail": if self.has("broken") { "remote.example.com opens something else, not this Remote Server" } else { "Not used" } },
             { "id": "certificate", "area": "security", "title": "HTTPS certificate", "status": "pass", "detail": "Valid until 12/17/2028, self-signed, pinned by paired devices" },
             { "id": "data-folder", "area": "data", "title": "Data folder", "status": "pass", "detail": "C:\\Users\\you\\AppData\\Local\\Remote\\dashboard" },
             { "id": "auth-file", "area": "data", "title": "Account data", "status": "pass", "detail": "auth.json, data schema 4 of 4" },
@@ -124,6 +124,9 @@ impl Server for Fixture {
                 self.started.store(a.iter().any(|arg| arg == "--start"), Ordering::Relaxed);
                 json!({ "origin": "https://192.168.1.20:5173", "pin": null, "setupCode": "7K2M-QX4T-9RHV-B3NP-W8CJ-5FZD-YA6G-1EKS", "setupUrl": null })
             }
+            "domain connect remote.example.com" if self.has("refused") => return Err("remote.example.com opens something else, not this Remote Server. Point your tunnel or proxy for remote.example.com at http://localhost:5173, then try again.".into()),
+            "domain connect remote.example.com" if self.has("guarded") => json!({ "state": "sign-in", "by": "Cloudflare Access", "url": "https://remote.example.com/.well-known/remote-server/1" }),
+            _ if joined.starts_with("domain connect") => json!({ "state": "connected", "origin": "https://remote.example.com", "notes": [] }),
             _ => json!({ "ok": true }),
         })
     }

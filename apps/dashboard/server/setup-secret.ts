@@ -93,7 +93,7 @@ export function setupSecretMatches(dataDir: string, given: unknown): boolean {
   return timingSafeEqual(a, b);
 }
 
-const FORWARDING = ["forwarded", "x-forwarded-for", "x-real-ip", "cf-connecting-ip", "true-client-ip", "x-client-ip"];
+export const FORWARDING = ["forwarded", "x-forwarded-for", "x-real-ip", "cf-connecting-ip", "true-client-ip", "x-client-ip"];
 
 export type Listener = { host: string; origin: string; trustProxy: boolean };
 

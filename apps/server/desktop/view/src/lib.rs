@@ -83,23 +83,17 @@ impl Power {
     }
 }
 
-/// Each way to reach the server: value, choice, what it means, and the short name.
-pub const MODES: [(&str, &str, &str, &str); 3] = [
+/// Who reaches the server without a domain: value, choice, what it means, and the short name.
+pub const MODES: [(&str, &str, &str, &str); 2] = [
     ("lan", "Other devices at home", "Devices on your home network. Browsers warn once about its certificate.", "Your home network"),
-    (
-        "proxy",
-        "Anywhere, with my own web address",
-        "For an address you set up yourself with Tailscale, Cloudflare Tunnel or a reverse proxy.",
-        "Your web address",
-    ),
-    ("local", "Only this computer", "Nothing else can reach it.", "This computer only"),
+    ("local", "Only this computer", "Nothing else reaches it until you connect your own domain.", "This computer only"),
 ];
 
 /// Said before Windows asks to change its firewall.
 pub const FIREWALL_NOTE: &str = "Windows asks once to let your other devices reach this computer. Choose Yes.";
 
 pub fn mode_short(mode: &str) -> &'static str {
-    MODES.iter().find(|m| m.0 == mode).map_or("", |m| m.3)
+    if mode == "proxy" { "Your domain" } else { MODES.iter().find(|m| m.0 == mode).map_or("", |m| m.3) }
 }
 
 /// Where checking for a newer Remote Server stands.
@@ -127,6 +121,8 @@ pub enum Op {
     Fix(Check, Vec<Check>),
     Schedule(String),
     SaveSettings,
+    Domain,
+    DomainOff,
     BackupCreate,
     Restore(String),
     ExportBackup,
@@ -164,7 +160,6 @@ pub enum Msg {
     RestartServer,
     OpenDashboard(String),
     SetupMode(String),
-    SetupUrl(String),
     SetupAtSignIn,
     SetupGo,
     SetupDone,
@@ -189,7 +184,11 @@ pub enum Msg {
     CustomBlur,
     DraftMode(&'static str),
     DraftPort(String),
-    DraftUrl(String),
+    DomainInput(String),
+    DomainConnect,
+    /// Stops waiting for someone to sign in to a page in front of the domain.
+    DomainCancel,
+    DomainOff,
     DraftLan(String),
     SignIn,
     Discard,
@@ -205,7 +204,6 @@ pub enum Msg {
 pub struct Draft {
     pub mode: String,
     pub port: String,
-    pub public_url: String,
     pub lan_address: String,
 }
 
@@ -214,7 +212,6 @@ impl Draft {
         Draft {
             mode: s.mode.clone(),
             port: s.port.to_string(),
-            public_url: s.public_url.clone(),
             lan_address: s.lan_address.clone(),
         }
     }
@@ -226,8 +223,6 @@ pub struct SetupState {
     pub mode: String,
     /// Start with Windows is on unless switched off.
     pub manual_start: bool,
-    pub url: String,
-    pub error: String,
     pub working: bool,
     pub result: Option<SetupResult>,
 }
@@ -258,9 +253,20 @@ pub struct SettingsState {
     pub draft: Draft,
     pub saved: Draft,
     pub port_error: String,
-    pub url_error: String,
     pub saving: bool,
     reset_on_config: bool,
+}
+
+/// Connecting the user's own domain.
+#[derive(Default)]
+pub struct DomainState {
+    pub value: String,
+    pub error: String,
+    pub busy: bool,
+    /// A sign-in page is in front: who shows it, and the address to open and sign in at.
+    pub sign_in: Option<(String, String)>,
+    /// What still needs doing after it connected.
+    pub notes: Vec<String>,
 }
 
 pub struct ServerView {
@@ -291,6 +297,7 @@ pub struct ServerView {
     pub confirm: Option<Vec<Check>>,
     pub bk: BackupState,
     pub st: SettingsState,
+    pub domain: DomainState,
     pub copied: Option<String>,
     pub toasts: Vec<Toast>,
     next_toast: u64,
@@ -300,18 +307,6 @@ pub struct ServerView {
 
 /// Decides what the window's close button does: true closes, false keeps it (it may hide instead).
 pub type CloseHook = Box<dyn FnMut(&mut Ctl<Msg>) -> bool>;
-
-/// What a proxy address must look like: https, the address only (no path or query), as the web window's `new URL` check.
-pub fn url_error(v: &str) -> String {
-    const ONLY: &str = "Enter only the address, starting with https://.";
-    const ENTER: &str = "Enter the address, such as https://remote.example.com.";
-    let Ok(url) = url::Url::parse(v.trim()) else { return ENTER.into() };
-    if url.scheme() == "https" && matches!(url.path(), "" | "/") && url.query().unwrap_or_default().is_empty() {
-        String::new()
-    } else {
-        ONLY.into()
-    }
-}
 
 fn parse<T: serde::de::DeserializeOwned>(v: Value) -> Result<T, serde_json::Error> {
     serde_json::from_value(v)
@@ -346,6 +341,7 @@ impl ServerView {
             confirm: None,
             bk: BackupState { keep: "14".into(), custom: "14".into(), ..Default::default() },
             st: SettingsState::default(),
+            domain: DomainState::default(),
             copied: None,
             toasts: vec![],
             next_toast: 0,
@@ -516,15 +512,11 @@ impl ServerView {
         let d = self.st.draft.clone();
         let saved = self.st.saved.clone();
         self.st.port_error.clear();
-        self.st.url_error.clear();
         let port = d.port.trim().parse::<u32>().ok().filter(|p| (1..=65535).contains(p) && d.port.trim() == p.to_string());
         if port.is_none() {
             self.st.port_error = "Enter a port from 1 to 65535.".into();
         }
-        if d.mode == "proxy" {
-            self.st.url_error = url_error(&d.public_url);
-        }
-        if !self.st.port_error.is_empty() || !self.st.url_error.is_empty() {
+        if !self.st.port_error.is_empty() {
             return;
         }
         let port = port.unwrap_or_default();
@@ -534,9 +526,6 @@ impl ServerView {
             args.push(k.into());
             args.push(v);
         };
-        if d.mode == "proxy" {
-            pair("publicUrl", d.public_url.trim().into());
-        }
         if d.mode != saved.mode {
             pair("mode", d.mode.clone());
         }
@@ -547,6 +536,17 @@ impl ServerView {
         pair("port", port.to_string());
         self.st.saving = true;
         self.cli_owned(Op::SaveSettings, args);
+    }
+
+    fn connect_domain(&mut self, wait: bool) {
+        self.domain.error.clear();
+        self.domain.notes.clear();
+        self.domain.busy = true;
+        let mut args = vec!["domain".to_string(), "connect".into(), self.domain.value.trim().into()];
+        if wait {
+            args.push("--wait".into());
+        }
+        self.cli_owned(Op::Domain, args);
     }
 
     fn fix_next(&mut self, mut list: Vec<Check>) {
@@ -663,6 +663,47 @@ impl ServerView {
                     }
                     Err(e) => self.fail("Settings weren't saved", e),
                 }
+            }
+            Op::Domain => match r {
+                Ok(v) if v["state"] == "sign-in" => {
+                    let text = |k: &str| v[k].as_str().unwrap_or_default().to_string();
+                    self.domain.sign_in = Some((text("by"), text("url")));
+                    self.connect_domain(true);
+                }
+                r => {
+                    self.domain.busy = false;
+                    self.domain.sign_in = None;
+                    match r {
+                        Ok(v) => {
+                            self.domain.notes = parse(v["notes"].clone()).unwrap_or_default();
+                            self.restart_needed = false;
+                            self.tell("Your domain is connected", None);
+                        }
+                        // Someone who chose Cancel knows.
+                        Err(e) if e.contains("Cancelled") => {}
+                        Err(e) => self.domain.error = e,
+                    }
+                    self.st.reset_on_config = true;
+                    self.refresh_config();
+                    self.refresh_status();
+                    self.run_checks();
+                }
+            },
+            Op::DomainOff => {
+                self.domain.busy = false;
+                match r {
+                    Ok(_) => {
+                        self.domain.value.clear();
+                        self.domain.notes.clear();
+                        self.restart_needed = false;
+                        self.tell("Your domain is disconnected", Some("Remote Server is on this computer only.".into()));
+                    }
+                    Err(e) => self.fail("Your domain wasn't disconnected", e),
+                }
+                self.st.reset_on_config = true;
+                self.refresh_config();
+                self.refresh_status();
+                self.run_checks();
             }
             Op::CheckUpdate => match r {
                 Ok(v) => self.update = v["version"].as_str().map_or(Update::Newest, |v| Update::Ready(v.into())),
@@ -799,11 +840,6 @@ impl ServerView {
             Msg::SetupMode(m) => {
                 ctl.focus(Some(&format!("setup-mode-{m}")));
                 self.setup.mode = m;
-                self.setup.error.clear();
-            }
-            Msg::SetupUrl(u) => {
-                self.setup.url = u;
-                self.setup.error.clear();
             }
             Msg::SetupAtSignIn => self.setup.manual_start = !self.setup.manual_start,
             Msg::SetupGo => {
@@ -811,21 +847,11 @@ impl ServerView {
                     return;
                 }
                 let mode = self.setup_mode().to_string();
-                if mode == "proxy" {
-                    self.setup.error = url_error(&self.setup.url);
-                    if !self.setup.error.is_empty() {
-                        return;
-                    }
-                }
                 self.setup.working = true;
                 let sign_in = if self.setup.manual_start { "off" } else { "on" };
                 let mut args: Vec<String> = ["setup", "--mode", &mode, "--start", "--at-sign-in", sign_in].map(String::from).into();
                 if mode == "lan" {
                     args.push("--firewall".into());
-                }
-                if mode == "proxy" {
-                    args.push("--public-url".into());
-                    args.push(self.setup.url.trim().into());
                 }
                 self.cli_owned(Op::Setup, args);
             }
@@ -935,9 +961,30 @@ impl ServerView {
                 self.st.draft.port = v;
                 self.clear_errors();
             }
-            Msg::DraftUrl(v) => {
-                self.st.draft.public_url = v;
-                self.clear_errors();
+            Msg::DomainInput(v) => {
+                self.domain.value = v;
+                self.domain.error.clear();
+            }
+            Msg::DomainConnect => {
+                if self.domain.busy {
+                    return;
+                }
+                // Connecting again checks the one already saved.
+                if self.domain.value.trim().is_empty() {
+                    self.domain.value = self.config.as_ref().map(|c| c.settings.public_url.clone()).unwrap_or_default();
+                }
+                if self.domain.value.trim().is_empty() {
+                    self.domain.error = "Enter your domain, such as remote.example.com.".into();
+                } else {
+                    self.connect_domain(false);
+                }
+            }
+            Msg::DomainCancel => self.cli_owned(Op::Ignore, vec!["domain".into(), "cancel".into()]),
+            Msg::DomainOff => {
+                if !self.domain.busy {
+                    self.domain.busy = true;
+                    self.cli_owned(Op::DomainOff, vec!["domain".into(), "disconnect".into()]);
+                }
             }
             Msg::DraftLan(v) => {
                 ctl.focus(Some(&format!("lan-{v}")));
@@ -967,7 +1014,6 @@ impl ServerView {
 
     fn clear_errors(&mut self) {
         self.st.port_error.clear();
-        self.st.url_error.clear();
     }
 }
 
@@ -989,28 +1035,5 @@ impl App for ServerView {
 
     fn close_requested(&mut self, ctl: &mut Ctl<Msg>) -> bool {
         self.on_close.as_mut().is_none_or(|hook| hook(ctl))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn proxy_addresses_are_https_and_the_address_only() {
-        assert_eq!(url_error("https://remote.example.com"), "");
-        assert_eq!(url_error("https://remote.example.com/"), "");
-        assert_eq!(url_error(" https://remote.example.com:8443 "), "");
-        assert_eq!(url_error("http://remote.example.com"), "Enter only the address, starting with https://.");
-        assert_eq!(url_error("https://remote.example.com/app"), "Enter only the address, starting with https://.");
-        assert_eq!(url_error("https://remote.example.com/?x=1"), "Enter only the address, starting with https://.");
-        assert_eq!(url_error("remote"), "Enter the address, such as https://remote.example.com.");
-        assert_eq!(url_error("https://"), "Enter the address, such as https://remote.example.com.");
-        assert_eq!(url_error("https://remote.example.com#top"), "");
-        assert_eq!(url_error("https://[::1]:8443/"), "");
-        assert_eq!(url_error("https://remote.example.com/app/../?"), "");
-        for invalid in ["https://remote:65536", "https://remote:abc", "https://[::1", "https://[invalid]"] {
-            assert_eq!(url_error(invalid), "Enter the address, such as https://remote.example.com.");
-        }
     }
 }

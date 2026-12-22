@@ -6,14 +6,13 @@ mod fixtures;
 use fixtures::Harness;
 use remote_server_view::{Check, Msg};
 
-const SCENARIOS: [(&str, &str); 25] = [
+const SCENARIOS: [(&str, &str); 26] = [
     ("overview", "overview"),
     ("overview-owner", "overview+owner"),
     ("overview-stopped", "overview+stopped+crash+gaveup"),
     ("overview-banners", "overview+settingserror+crash"),
     ("overview-moved", "overview+moved"),
     ("setup", "overview+setup"),
-    ("setup-proxy", "overview+setup"),
     ("setup-nonet", "overview+setup+nonet"),
     ("setup-done", "overview+setup"),
     ("help", "help"),
@@ -23,6 +22,8 @@ const SCENARIOS: [(&str, &str); 25] = [
     ("settings", "settings"),
     ("settings-bottom", "settings+custom"),
     ("settings-proxy", "settings+proxy"),
+    ("settings-domain-refused", "settings+local+refused"),
+    ("settings-proxy-broken", "settings+proxy+broken"),
     ("settings-local", "settings+local"),
     ("settings-two", "settings+two"),
     ("settings-unsaved", "settings"),
@@ -45,7 +46,7 @@ fn firewall() -> Check {
 fn harness(name: &str, hash: &str) -> Harness {
     let (page, flags) = hash.split_once('+').unwrap_or((hash, ""));
     let steps: Vec<Msg> = match name {
-        "setup-proxy" => vec![Msg::SetupMode("proxy".into())],
+        "settings-domain-sign-in" | "settings-domain-refused" => vec![Msg::DomainInput("remote.example.com".into()), Msg::DomainConnect],
         "setup-nonet" => vec![Msg::SetupMode("lan".into())],
         "setup-done" => vec![Msg::SetupGo, Msg::Tick],
         "settings-unsaved" => vec![Msg::DraftPort("5200".into())],

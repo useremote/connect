@@ -495,10 +495,7 @@ fn setup(v: &ServerView, cx: &mut Cx<Msg>, c: &ConfigInfo) -> Node {
     } else {
         let mode = v.setup_mode();
         let no_network = mode == "lan" && c.primary_address.is_none();
-        let mut box_ = vec![mode_choice(cx, "setup-mode", mode, |m| Msg::SetupMode(m.into()))];
-        if mode == "proxy" {
-            box_.push(field(cx, "setup-url", Some("Your address"), &v.setup.url, Some("https://remote.example.com"), &v.setup.error, Msg::SetupUrl));
-        }
+        let box_ = vec![mode_choice(cx, "setup-mode", mode, |m| Msg::SetupMode(m.into()))];
         items.push(layer("grid gap-4 p-4", box_));
         let sign_in = if v.windows() { "Start with Windows" } else { "Start when I sign in" };
         items.push(layer("p-0", vec![setting_row(cx, "setup-startup", sign_in, !v.setup.manual_start, Msg::SetupAtSignIn)]));
@@ -510,7 +507,6 @@ fn setup(v: &ServerView, cx: &mut Cx<Msg>, c: &ConfigInfo) -> Node {
         }
         if !no_network {
             cx.on_click("setup-go", Msg::SetupGo);
-            cx.on_submit("setup-url", Msg::SetupGo);
         }
         items.push(
             div()
@@ -709,6 +705,66 @@ fn backups(v: &ServerView, cx: &mut Cx<Msg>, s: &Status) -> Vec<Node> {
 
 // ------------------------------------------------------------------ settings
 
+/// The user's own domain, in front of the local address. It counts only once it has reached this server.
+fn domain(v: &ServerView, cx: &mut Cx<Msg>, c: &ConfigInfo) -> Vec<Node> {
+    let d = &v.domain;
+    let local = format!("http://localhost:{}", c.settings.port);
+    let mut out: Vec<Node> = vec![];
+    let mut rows: Vec<Node> = vec![];
+    if let Some((by, url)) = d.sign_in.as_ref().filter(|_| d.busy) {
+        cx.on_click("domain-open", Msg::OpenDashboard(url.clone()));
+        cx.on_click("domain-cancel", Msg::DomainCancel);
+        out.push(banner(
+            Tone::Alert,
+            "sign-in",
+            &format!("Sign in to {by} to finish"),
+            Some(text("Open your domain and sign in. Remote Server connects it when the page arrives here.")),
+            vec![
+                banner_btn("domain-cancel", Tone::Alert, banner_action(Tone::Alert, false, "Cancel", None, false, false)),
+                banner_btn("domain-open", Tone::Alert, banner_action(Tone::Alert, true, "Open", Some("arrow-square-out"), false, false)),
+            ],
+        ));
+        return out;
+    }
+    for note in &d.notes {
+        out.push(banner(Tone::Alert, "warning-circle", "One more step", Some(text(note.clone())), vec![]));
+    }
+    let target = row(vec![
+        span()
+            .class("grid min-w-0 flex-1 gap-0.5 text-sm")
+            .child(span().text("Point your tunnel or proxy here"))
+            .child(span().class("truncate text-kumo-subtle tabular-nums").text(local.clone()))
+            .into(),
+        copy_button(v, cx, "local-address", &local),
+    ]);
+    if c.settings.mode == "proxy" {
+        let broken = v.checks.iter().flatten().find(|k| k.id == "public-url" && k.status == "fail").map(|k| format!("{}.", k.detail.trim_end_matches('.')));
+        let wrong = if d.error.is_empty() { broken } else { Some(d.error.clone()) };
+        cx.on_click("domain-off", Msg::DomainOff);
+        cx.on_click("domain-connect", Msg::DomainConnect);
+        let mut actions = vec![btn("domain-off", button("Disconnect").disabled(d.busy))];
+        if wrong.is_some() || d.busy {
+            actions.push(btn("domain-connect", primary("Try again").loading(d.busy)));
+        }
+        out.extend(wrong.map(|w| banner(Tone::Error, "warning-circle", "This domain doesn't reach Remote Server", Some(text(w)), vec![])));
+        rows.extend([action_row(cx, &c.settings.public_url, None, actions), target]);
+    } else {
+        cx.on_click("domain-connect", Msg::DomainConnect);
+        cx.on_submit("domain", Msg::DomainConnect);
+        let input = div().class("min-w-0 flex-1").child(field(cx, "domain", Some("Domain"), &d.value, Some("remote.example.com"), &d.error, Msg::DomainInput));
+        rows.extend([
+            target,
+            div()
+                .class("grid gap-3 border-t border-kumo-hairline px-4 py-4")
+                .child(input)
+                .child(div().class("flex justify-end").child(btn("domain-connect", primary("Connect").loading(d.busy))))
+                .into(),
+        ]);
+    }
+    out.push(section("Your own domain", None, rows));
+    out
+}
+
 fn settings(v: &ServerView, cx: &mut Cx<Msg>, s: &Status, c: &ConfigInfo) -> Vec<Node> {
     let d = &v.st.draft;
     cx.scroll("main-settings");
@@ -716,7 +772,6 @@ fn settings(v: &ServerView, cx: &mut Cx<Msg>, s: &Status, c: &ConfigInfo) -> Vec
     items.extend(restart_banner(v, cx));
 
     let port: Node = div().class("w-32").child(field(cx, "port", Some("Port"), &d.port, None, &v.st.port_error, Msg::DraftPort)).into();
-    let url = (d.mode == "proxy").then(|| field(cx, "public-url", Some("Your address"), &d.public_url, Some("https://remote.example.com"), &v.st.url_error, Msg::DraftUrl));
     let mut fields = vec![port];
     // Automatic unless there is more than one network to choose from, or one was chosen before.
     if d.mode == "lan" && (c.addresses.len() > 1 || !d.lan_address.is_empty()) {
@@ -725,16 +780,12 @@ fn settings(v: &ServerView, cx: &mut Cx<Msg>, s: &Status, c: &ConfigInfo) -> Vec
         let opts: Vec<(String, String)> = automatic.into_iter().chain(c.addresses.iter().cloned().chain(chosen).map(|a| (a.clone(), a))).collect();
         fields.push(segmented(cx, "lan", Some("This computer's address"), &opts, &d.lan_address, |a| Msg::DraftLan(a.into())));
     }
-    let mode = mode_choice(cx, "mode", &d.mode, |m| {
-        Msg::DraftMode(match m {
-            "local" => "local",
-            "proxy" => "proxy",
-            _ => "lan",
-        })
-    });
-    let mut network = vec![mode];
-    network.extend(url);
-    items.push(layer("grid gap-4 p-4", network));
+    // A domain already decides who reaches the server.
+    if d.mode != "proxy" {
+        let mode = mode_choice(cx, "mode", &d.mode, |m| Msg::DraftMode(if m == "local" { "local" } else { "lan" }));
+        items.push(layer("grid gap-4 p-4", vec![mode]));
+    }
+    items.extend(domain(v, cx, c));
 
     let at_sign_in = c.settings.startup.at_sign_in;
     let sign_in = if v.windows() { "Start with Windows" } else { "Start when I sign in" };

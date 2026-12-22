@@ -1,4 +1,4 @@
-// Windows permission prompts of a device, through the helper installed on it (apps/desktop/helper, docs/uac.md).
+// Windows permission prompts of a device, through the helper installed on it (apps/desktop/helper, docs/uac-internals.md).
 //
 // The helper and this server talk through Remote Host, which can only pass sealed records on or lose them. The server
 // checks who may do what. The helper checks the prompt on screen, and nothing older than a few seconds counts there.

@@ -13,7 +13,7 @@ import {
 } from "@simplewebauthn/server";
 import { config } from "./config.ts";
 import type { IncomingMessage } from "node:http";
-import { HttpError, cookie, cookies, jsonBody, send, text, type Routes } from "./http.ts";
+import { HttpError, cookie, cookies, jsonBody, send, text, type Routes, site } from "./http.ts";
 import { checkNewPassword, hashPassword, verifyPassword } from "./password.ts";
 import { clearPending, startPending, takePending } from "./pending.ts";
 import { isUsername, normalizeUsername, USERNAME_HELP } from "./usernames.ts";
@@ -201,7 +201,7 @@ export const loginRoutes: Routes = {
       const id = newAccountId();
       const options = await generateRegistrationOptions({
         rpName: config.rpName,
-        rpID: config.rpID,
+        rpID: site(req).rpID,
         userID: Buffer.from(id, "base64url"),
         userName: username,
         userDisplayName: name,
@@ -226,7 +226,7 @@ export const loginRoutes: Routes = {
     const kind = p.credentialKind ?? "passkey";
     let result;
     try {
-      result = await verifyRegistrationResponse({ response: response!, expectedChallenge: p.challenge!, expectedOrigin: config.origin, expectedRPID: config.rpID, requireUserVerification: true });
+      result = await verifyRegistrationResponse({ response: response!, expectedChallenge: p.challenge!, expectedOrigin: site(req).origin, expectedRPID: site(req).rpID, requireUserVerification: true });
     } catch {
       throw new HttpError(400, "Remote couldn't save that passkey.");
     }

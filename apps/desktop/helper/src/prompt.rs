@@ -2,7 +2,7 @@
 //!
 //! Yes and No are pressed with UI Automation inside the verified consent.exe, never with a click or a key, so a screen
 //! that takes its place can't be answered by mistake. Input from an Administrative session has no such binding: each
-//! event is sent alone, right after the desktop, the prompt and the lock were checked (docs/uac.md).
+//! event is sent alone, right after the desktop, the prompt and the lock were checked (docs/uac-internals.md).
 
 use crate::{
     action::Action,

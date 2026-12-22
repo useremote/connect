@@ -117,3 +117,29 @@ fn an_update_is_checked_then_confirmed_before_installing() {
     h.send(Msg::InstallConfirm);
     assert_eq!(installs(&h), 1);
 }
+
+#[test]
+fn a_domain_is_connected_only_after_it_reached_the_server() {
+    let mut h = Harness::new("settings", "local+refused");
+    h.send(Msg::DomainConnect);
+    assert!(h.ui.app.domain.error.starts_with("Enter your domain"));
+    h.send(Msg::DomainInput("remote.example.com".into()));
+    h.send(Msg::DomainConnect);
+    assert!(h.ui.app.domain.error.contains("not this Remote Server"), "{}", h.ui.app.domain.error);
+    assert!(!h.ui.app.domain.busy);
+
+    // A sign-in page in front: the address to open shows at once, while the server waits for it.
+    let mut h = Harness::new("settings", "local+guarded");
+    h.send(Msg::DomainInput("remote.example.com".into()));
+    h.ui.send(Msg::DomainConnect);
+    let answer = h.queue.borrow_mut().remove(0);
+    h.ui.send(answer);
+    assert_eq!(h.ui.app.domain.sign_in.as_ref().map(|s| s.0.as_str()), Some("Cloudflare Access"));
+    assert!(h.ui.app.domain.busy);
+    if let Some(out) = std::env::var_os("REMOTE_PARITY_OUT") {
+        h.ui.scroll_to("main-settings", 200.0);
+        std::fs::write(std::path::Path::new(&out).join("settings-domain-sign-in.png"), h.png()).unwrap();
+    }
+    h.settle();
+    assert!(!h.ui.app.domain.busy && h.ui.app.domain.sign_in.is_none() && h.ui.app.domain.error.is_empty());
+}

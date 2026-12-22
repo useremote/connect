@@ -1,6 +1,8 @@
 // Small HTTP helpers shared by the auth routes.
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { config } from "./config.ts";
+import { FORWARDING } from "./setup-secret.ts";
+import { isLoopbackHost } from "./server-config.ts";
 
 export class HttpError extends Error {
   status: number;
@@ -64,10 +66,25 @@ export async function jsonBody<T>(req: IncomingMessage): Promise<Partial<T>> {
   }
 }
 
+/** Whether a request came straight from this computer to the local address, past the proxy that serves the domain. */
+export function direct(req: IncomingMessage): boolean {
+  return !!config.localOrigin && "http://" + req.headers.host === config.localOrigin && !FORWARDING.some(h => req.headers[h] !== undefined) &&
+    isLoopbackHost(req.socket.remoteAddress ?? "");
+}
+
+/**
+ * The address a page was opened at, and the name its passkeys belong to: the dashboard's own, or the local one beside a
+ * domain. A passkey made at one doesn't work at the other, because browsers tie it to the name.
+ */
+export function site(req: IncomingMessage): { origin: string; rpID: string } {
+  return config.localOrigin && req.headers.origin === config.localOrigin && direct(req)
+    ? { origin: config.localOrigin, rpID: "localhost" } : { origin: config.origin, rpID: config.rpID };
+}
+
 /** State-changing requests must come from Remote's own pages. SameSite=Strict cookies back this up. */
 export function checkSameOrigin(req: IncomingMessage) {
-  const site = req.headers["sec-fetch-site"];
-  if (req.headers.origin !== config.origin || (site && site !== "same-origin")) {
+  const from = req.headers["sec-fetch-site"];
+  if (req.headers.origin !== site(req).origin || (from && from !== "same-origin")) {
     throw new HttpError(403, "This request didn't come from Remote.");
   }
 }
