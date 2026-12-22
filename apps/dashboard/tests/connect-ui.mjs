@@ -318,6 +318,8 @@ try {
   await owner.getByText("Test Member wants to connect", { exact: true }).waitFor();
   for (const width of [1280, 390]) {
     await owner.setViewportSize({ width, height: 800 });
+    // The page lays out for the new width a frame or two later.
+    await owner.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
     await owner.getByText("Test Member wants to connect", { exact: true }).waitFor();
     for (const name of ["Approve", "Deny"]) {
       const control = owner.getByRole("button", { name, exact: true });
