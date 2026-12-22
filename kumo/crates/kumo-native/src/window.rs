@@ -1,5 +1,8 @@
 //! A winit window that shows a [`Ui`]: softbuffer presents tiny-skia frames, and window input becomes [`Input`].
 
+pub use crate::system::animations_enabled;
+
+use crate::system;
 use crate::ui::{set_clipboard, App, Button, Cursor, Effect, Input, Key, KeyPress, ResizeEdge, Ui};
 use kumo::Mode;
 use std::num::NonZeroU32;
@@ -78,6 +81,10 @@ struct Shell<A: App> {
     cursor: Cursor,
     /// The caret the input method was last told about; none while it is off.
     ime: Option<(f32, f32, f32, f32)>,
+    /// Windows' "Text size", on top of the monitor's scale.
+    text_scale: f32,
+    /// Wakes the loop when a Windows setting changes, until the window exists to watch.
+    wake: Option<Box<dyn Fn()>>,
 }
 
 /// Open the window and run until the app exits. `on_window` gets the window once it exists (for native handles).
@@ -88,10 +95,14 @@ where
 {
     let event_loop = EventLoop::<Event<A::Msg>>::with_user_event().build().map_err(|e| e.to_string())?;
     on_proxy(Proxy(event_loop.create_proxy()));
+    let proxy = Proxy::<A::Msg>(event_loop.create_proxy());
+    let wake: Box<dyn Fn()> = Box::new(move || {
+        proxy.run(|| {});
+    });
     let mut ui = Ui::new(app, config.mode, config.size, 1.0);
-    ui.set_reduced_motion(!animations_enabled());
     ui.set_visible(config.visible);
-    let mut shell = Shell { config, ui, window: None, surface: None, pixmap: None, modifiers: ModifiersState::empty(), pointer: None, on_window: Some(Box::new(on_window)), cursor: Cursor::Default, ime: None };
+    let mut shell = Shell { config, ui, window: None, surface: None, pixmap: None, modifiers: ModifiersState::empty(), pointer: None, on_window: Some(Box::new(on_window)), cursor: Cursor::Default, ime: None, text_scale: 1.0, wake: Some(wake) };
+    shell.apply_settings();
     event_loop.run_app(&mut shell).map_err(|e| e.to_string())
 }
 
@@ -140,9 +151,25 @@ impl<A: App> Shell<A> {
         self.ime = area;
     }
 
+    /// Take on the Windows accessibility settings as they are now.
+    fn apply_settings(&mut self) {
+        let contrast = system::high_contrast().map(|c| c.tokens());
+        if kumo::theme::set_system_colors(contrast) {
+            self.ui.invalidate();
+        }
+        self.ui.set_reduced_motion(!system::animations_enabled());
+        let text_scale = system::text_scale();
+        if text_scale != self.text_scale {
+            self.text_scale = text_scale;
+            self.sync_size();
+        }
+        // A still spinner or a moving one, and whatever else the settings touch.
+        self.ui.invalidate();
+    }
+
     fn sync_size(&mut self) {
         let Some(w) = &self.window else { return };
-        let s = w.scale_factor() as f32;
+        let s = w.scale_factor() as f32 * self.text_scale;
         let p = w.inner_size();
         // Minimizing reports no size: keep the last layout.
         if p.width == 0 || p.height == 0 {
@@ -237,10 +264,20 @@ impl<A: App> ApplicationHandler<Event<A::Msg>> for Shell<A> {
             return;
         }
         let c = &self.config;
+        // Larger text gets a window that much larger, as far as the screen allows.
+        let room = event_loop.primary_monitor().map(|m| m.size().to_logical::<f64>(m.scale_factor()));
+        let scaled = |(w, h): (f32, f32)| {
+            let k = self.text_scale as f64;
+            let (w, h) = (w as f64 * k, h as f64 * k);
+            match room {
+                Some(room) if k > 1.0 => LogicalSize::new(w.min(room.width * 0.95), h.min(room.height * 0.9)),
+                _ => LogicalSize::new(w, h),
+            }
+        };
         let mut attrs = WindowAttributes::default()
             .with_title(c.title.clone())
-            .with_inner_size(LogicalSize::new(c.size.0 as f64, c.size.1 as f64))
-            .with_min_inner_size(LogicalSize::new(c.min_size.0 as f64, c.min_size.1 as f64))
+            .with_inner_size(scaled(c.size))
+            .with_min_inner_size(scaled(c.min_size))
             .with_decorations(c.decorated)
             .with_visible(false);
         if let Some((rgba, w, h)) = &c.icon {
@@ -270,6 +307,9 @@ impl<A: App> ApplicationHandler<Event<A::Msg>> for Shell<A> {
         let context = softbuffer::Context::new(window.clone()).ok();
         self.surface = context.and_then(|ctx| softbuffer::Surface::new(&ctx, window.clone()).ok());
         self.window = Some(window.clone());
+        if let Some(wake) = self.wake.take() {
+            settings::watch(&window, wake);
+        }
         self.sync_size();
         if let Some(f) = self.on_window.take() {
             f(&window);
@@ -388,6 +428,9 @@ impl<A: App> ApplicationHandler<Event<A::Msg>> for Shell<A> {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.apply_effects(event_loop);
+        if settings::take() {
+            self.apply_settings();
+        }
         self.schedule();
         event_loop.set_control_flow(match self.ui.next_wake() {
             Some(t) => ControlFlow::WaitUntil(t.max(Instant::now())),
@@ -424,21 +467,60 @@ fn icon(c: Cursor) -> CursorIcon {
     }
 }
 
-/// Windows' "Animation effects" setting: off means reduced motion.
+/// Watch the window for Windows settings changing. winit does not report them, and they are sent to the window
+/// directly, so this stands in front of its window procedure and wakes the event loop.
 #[cfg(windows)]
-pub fn animations_enabled() -> bool {
+mod settings {
+    use std::cell::RefCell;
+    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    static PREVIOUS: AtomicIsize = AtomicIsize::new(0);
+    static CHANGED: AtomicBool = AtomicBool::new(false);
+    thread_local!(static WAKE: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) });
+
     #[link(name = "user32")]
     unsafe extern "system" {
-        fn SystemParametersInfoW(action: u32, param: u32, pv: *mut core::ffi::c_void, win_ini: u32) -> i32;
+        fn SetWindowLongPtrW(window: isize, index: i32, value: isize) -> isize;
+        fn CallWindowProcW(previous: isize, window: isize, message: u32, wparam: usize, lparam: isize) -> isize;
     }
-    const SPI_GETCLIENTAREAANIMATION: u32 = 0x1042;
-    let mut on: i32 = 1;
-    // SAFETY: the action writes one BOOL into `on`, which lives through the call.
-    unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&mut on as *mut i32).cast(), 0) };
-    on != 0
+
+    unsafe extern "system" fn procedure(window: isize, message: u32, wparam: usize, lparam: isize) -> isize {
+        const WM_SYSCOLORCHANGE: u32 = 0x15;
+        const WM_SETTINGCHANGE: u32 = 0x1a;
+        const WM_THEMECHANGED: u32 = 0x31a;
+        if matches!(message, WM_SYSCOLORCHANGE | WM_SETTINGCHANGE | WM_THEMECHANGED) && !CHANGED.swap(true, Ordering::SeqCst) {
+            WAKE.with(|w| {
+                if let Some(wake) = w.borrow().as_ref() {
+                    wake();
+                }
+            });
+        }
+        // SAFETY: passes the message on to the procedure this one replaced.
+        unsafe { CallWindowProcW(PREVIOUS.load(Ordering::SeqCst), window, message, wparam, lparam) }
+    }
+
+    /// Call on the window's thread.
+    pub fn watch(window: &winit::window::Window, wake: Box<dyn Fn()>) {
+        let Ok(handle) = window.window_handle() else { return };
+        let RawWindowHandle::Win32(handle) = handle.as_raw() else { return };
+        WAKE.with(|w| *w.borrow_mut() = Some(wake));
+        const GWLP_WNDPROC: i32 = -4;
+        // SAFETY: the handle is this thread's live window, and `procedure` forwards everything to the old one.
+        let previous = unsafe { SetWindowLongPtrW(handle.hwnd.get(), GWLP_WNDPROC, procedure as *const () as isize) };
+        PREVIOUS.store(previous, Ordering::SeqCst);
+    }
+
+    /// Whether a setting changed since the last call.
+    pub fn take() -> bool {
+        CHANGED.swap(false, Ordering::SeqCst)
+    }
 }
 
 #[cfg(not(windows))]
-pub fn animations_enabled() -> bool {
-    true
+mod settings {
+    pub fn watch(_: &winit::window::Window, _: Box<dyn Fn()>) {}
+    pub fn take() -> bool {
+        false
+    }
 }

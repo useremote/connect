@@ -1024,7 +1024,11 @@ impl<A: App> Ui<A> {
     }
 
     fn scrollbars(&self, frame: &Frame<A::Msg>, line: Color, out: &mut Vec<Overlay>) {
-        let hot = Color { r: 0x52 as f32 / 255.0, g: 0x52 as f32 / 255.0, b: 0x52 as f32 / 255.0, a: 1.0 };
+        let hot = match kumo::Theme::get(self.mode).var("color-white") {
+            // High contrast: the grabbed thumb takes the highlight color.
+            Some(_) => kumo::Theme::get(self.mode).utility_color("bg", "kumo-brand").unwrap_or(line),
+            None => Color { r: 0x52 as f32 / 255.0, g: 0x52 as f32 / 255.0, b: 0x52 as f32 / 255.0, a: 1.0 },
+        };
         let mut keys: Vec<&String> = self.overflowing.iter().collect();
         keys.sort();
         for k in keys {

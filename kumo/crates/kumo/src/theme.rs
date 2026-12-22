@@ -3,7 +3,7 @@
 use crate::color::{parse_css_color, Color};
 use crate::gen::tokens::{DARK, LIGHT, PALETTE, TYPE_SCALE};
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::{OnceLock, RwLock};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum Mode {
@@ -38,7 +38,32 @@ pub fn set_overrides(list: Vec<(Option<Mode>, String, String)>) -> bool {
     OVERRIDES.set(list).is_ok()
 }
 
-fn build(mode: Mode) -> Theme {
+/// Colors the system forces over every theme (Windows high contrast), as `(token, css value)`.
+type SystemColors = Vec<(String, String)>;
+static SYSTEM: RwLock<Option<(SystemColors, [&'static Theme; 2])>> = RwLock::new(None);
+
+/// Replace token colors with the system's, or go back to the app's theme with `None`. `color-white` and
+/// `color-black` stand for the utilities of those names. What was laid out before keeps its colors, so draw again.
+/// Returns whether anything changed.
+pub fn set_system_colors(colors: Option<Vec<(String, String)>>) -> bool {
+    let mut system = SYSTEM.write().expect("theme lock");
+    if system.as_ref().map(|s| &s.0) == colors.as_ref() {
+        return false;
+    }
+    // Themes are shared by reference for the life of the process; these change only when a person changes them.
+    *system = colors.map(|colors| {
+        let themes = [Mode::Light, Mode::Dark].map(|mode| &*Box::leak(Box::new(build(mode, &colors))));
+        (colors, themes)
+    });
+    true
+}
+
+/// Whether system colors are in force ([`set_system_colors`]).
+pub fn forced_colors() -> bool {
+    SYSTEM.read().expect("theme lock").is_some()
+}
+
+fn build(mode: Mode, system: &[(String, String)]) -> Theme {
     let semantic = match mode {
         Mode::Light => LIGHT,
         Mode::Dark => DARK,
@@ -54,6 +79,9 @@ fn build(mode: Mode) -> Theme {
         if m.is_none_or(|m| m == mode) {
             raw.insert(k.trim_start_matches("--").to_string(), v.clone());
         }
+    }
+    for (k, v) in system {
+        raw.insert(k.clone(), v.clone());
     }
     let mut vars = HashMap::new();
     fn resolve(name: &str, raw: &HashMap<String, String>, depth: u8) -> Option<Color> {
@@ -75,9 +103,12 @@ impl Theme {
     pub fn get(mode: Mode) -> &'static Theme {
         static L: OnceLock<Theme> = OnceLock::new();
         static D: OnceLock<Theme> = OnceLock::new();
+        if let Some((_, [light, dark])) = SYSTEM.read().expect("theme lock").as_ref() {
+            return if mode == Mode::Light { light } else { dark };
+        }
         match mode {
-            Mode::Light => L.get_or_init(|| build(Mode::Light)),
-            Mode::Dark => D.get_or_init(|| build(Mode::Dark)),
+            Mode::Light => L.get_or_init(|| build(Mode::Light, &[])),
+            Mode::Dark => D.get_or_init(|| build(Mode::Dark, &[])),
         }
     }
 
@@ -95,8 +126,8 @@ impl Theme {
     /// `kumo-base` -> `--color-kumo-base`, text utilities prefer `--text-color-*`.
     pub fn utility_color(&self, kind: &str, name: &str) -> Option<Color> {
         match name {
-            "white" => return Some(Color::WHITE),
-            "black" => return Some(Color::BLACK),
+            "white" => return Some(self.var("color-white").unwrap_or(Color::WHITE)),
+            "black" => return Some(self.var("color-black").unwrap_or(Color::BLACK)),
             "transparent" => return Some(Color::TRANSPARENT),
             _ => {}
         }

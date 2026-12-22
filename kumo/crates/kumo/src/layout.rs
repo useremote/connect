@@ -511,12 +511,16 @@ fn box_paint(info: &ElInfo, st: &Style, inh: &Inherit) -> BoxPaint {
         stops.push(g.to.unwrap_or(Color { a: 0.0, ..from }));
         Some((g.angle, stops))
     });
+    // Forced colors are flat: a gradient becomes its end color, and depth effects go.
+    let forced = crate::theme::forced_colors();
+    let flat = gradient.as_ref().filter(|_| forced).and_then(|g| g.1.last().copied()).filter(|c| !c.is_transparent());
+    let gradient = gradient.filter(|_| !forced);
     BoxPaint {
         tag: info.tag.clone(),
         key: info.key.clone(),
         label: info.label.clone(),
         component: info.component.clone(),
-        bg: st.bg.map(|p| p.resolve(cur)).filter(|c| !c.is_transparent()),
+        bg: flat.or_else(|| st.bg.map(|p| p.resolve(cur)).filter(|c| !c.is_transparent())),
         gradient,
         border: st.border,
         // Tailwind v4 preflight: border color defaults to currentColor.
@@ -529,7 +533,7 @@ fn box_paint(info: &ElInfo, st: &Style, inh: &Inherit) -> BoxPaint {
         outline_color: res(st.outline_color, cur),
         outline_offset: st.outline_offset,
         radius: st.radius,
-        shadows: st.shadows.clone(),
+        shadows: if forced { Vec::new() } else { st.shadows.clone() },
         opacity: st.opacity,
         backdrop_blur: st.backdrop_blur,
         clip: st.clip,
