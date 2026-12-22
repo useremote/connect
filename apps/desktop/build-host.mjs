@@ -132,6 +132,8 @@ if (installer) {
   configs.push("--config", file);
   // The app is plain Rust (no Tauri runtime), so cargo builds it and the Tauri CLI only bundles the installer.
   run("cargo", ["build", "--release", "--locked"], desktop);
+  // The bundler packs mainBinaryName (Remote.exe). Without this copy it fails, or packs one left by an older build.
+  copyFileSync(join(desktop, "target", "release", "remote-host.exe"), join(desktop, "target", "release", "Remote.exe"));
   run(process.execPath, [tauri, "bundle", "--bundles", "nsis", ...configs, "--ci"], desktop);
   const dir = join(desktop, "target", "release", "bundle", "nsis");
   const bundled = join(dir, `${productName}_${version}_x64-setup.exe`);

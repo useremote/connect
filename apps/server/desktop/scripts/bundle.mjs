@@ -16,7 +16,7 @@
 // `npm run build -w apps/dashboard -- --channel-stamp ...`). The installer is Remote-Server_<version>_x64-setup.exe.
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { delimiter, dirname, join, relative, sep } from "node:path";
 import { stripTypeScriptTypes } from "node:module";
 import { fileURLToPath } from "node:url";
@@ -330,6 +330,8 @@ async function main() {
   // The window is native (view/), so cargo builds the app and Tauri's bundler only packs the installer.
   const app = spawnSync("cargo", ["build", "--release", "--locked"], { cwd: desktop, stdio: "inherit" });
   if (app.status !== 0) throw new Error("The app didn't build.");
+  // The bundler packs mainBinaryName. Without this copy it fails, or packs one left by an older build.
+  copyFileSync(join(desktop, "target", "release", "remote-server-app.exe"), join(desktop, "target", "release", "Remote Server.exe"));
   const tauri = join(root, "node_modules", "@tauri-apps", "cli", "tauri.js");
   const build = spawnSync(process.execPath, [tauri, "bundle", "--bundles", "nsis", "--config", "tauri.installer.conf.json", "--config", stamp, "--ci"], { cwd: desktop, stdio: "inherit" });
   if (build.status !== 0) throw new Error("The installer didn't build.");
