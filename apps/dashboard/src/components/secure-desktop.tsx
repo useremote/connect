@@ -7,7 +7,7 @@ import { failed } from "../lib/store";
 import type { SecureDesktop } from "../lib/types";
 
 const text: Record<SecureDesktop, [title: string, body: string]> = {
-  uac: ["Windows is asking for permission", "Your mouse and keyboard are paused until someone at the computer answers."],
+  uac: ["Waiting for approval", "Someone at the computer needs to answer the Windows permission prompt."],
   locked: ["This computer is locked", "Your mouse and keyboard are paused until someone at the computer unlocks it."],
   other: ["Windows is showing a protected screen", "Your mouse and keyboard are paused until someone at the computer closes it."],
 };

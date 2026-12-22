@@ -777,6 +777,12 @@ viewerChecks: try {
     await page.keyboard.press("Enter");
     assert.deepEqual(await since(), ["down 8", "up 8", "down 13", "up 13"]);
     from = (await sent()).length;
+    await field.dispatchEvent("compositionstart");
+    await page.keyboard.insertText("a");
+    assert.deepEqual(await since(), [], "unfinished composition sends no provisional keys");
+    await field.dispatchEvent("compositionend");
+    assert.deepEqual(await since(), ["down 65", "up 65"], "committed composition is sent once");
+    from = (await sent()).length;
     const touch = (type, id, x, y) => page.locator("canvas").dispatchEvent(type, { pointerType: "touch", pointerId: id, clientX: x, clientY: y, button: 0, isPrimary: id === 1 });
     await page.evaluate(() => { document.querySelector("canvas").setPointerCapture = () => {}; });
     // A tap clicks; holding still right-clicks; a drag holds the left button.
@@ -805,10 +811,10 @@ viewerChecks: try {
     assert.deepEqual((await since()).filter(line => !line.startsWith("move")), ["wheel -120", "wheel -120"]);
     // Windows' secure screen: said plainly, with a way to ask for help.
     await page.evaluate(() => ws.receive({ secureDesktop: "uac" }));
-    await page.getByText("Windows is asking for permission").waitFor();
+    await page.getByText("Waiting for approval", { exact: true }).waitFor();
     await page.getByRole("button", { name: "Ask for help" }).waitFor();
     await page.evaluate(() => ws.receive({ secureDesktop: null }));
-    await page.getByText("Windows is asking for permission").waitFor({ state: "detached" });
+    await page.getByText("Waiting for approval", { exact: true }).waitFor({ state: "detached" });
     await field.press("Escape");
     assert.equal(await page.getByRole("button", { name: "Show keyboard" }).evaluate(el => el === document.activeElement), true);
     // View only offers no keyboard.
