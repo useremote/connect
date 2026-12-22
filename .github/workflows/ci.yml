@@ -54,6 +54,11 @@ jobs:
             apps/desktop/view
             apps/server/desktop
             apps/server/desktop/view
+            packages/update
+      # The updater both apps share, then every kind of release through it and the dashboard's verifier.
+      - run: cargo test --locked
+        working-directory: packages/update
+      - run: node apps/desktop/tests/update-verification/run.mjs
       # The windows are native Kumo (packages/remote-ui over kumo/): their views and behavior are tested on their own.
       - run: bash "$GITHUB_WORKSPACE/.github/scripts/cargo-test.sh"
         shell: bash
@@ -73,6 +78,39 @@ jobs:
       - run: bash "$GITHUB_WORKSPACE/.github/scripts/cargo-test.sh"
         shell: bash
         working-directory: apps/server/desktop
+
+  # Builds both installers and runs them silently on the throwaway runner: install, start, upgrade, uninstall. This is
+  # the only place the installers and their hooks run before a release.
+  installers:
+    name: Installers
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+          cache: npm
+      - run: npm ci
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            apps/desktop
+            apps/server/desktop
+      - name: Build the Remote Host installer
+        run: npm run host -- --installer
+      - name: Build the Remote Server installer
+        run: |
+          npm run build
+          node apps/server/desktop/scripts/bundle.mjs --installer
+      - name: Install, start, upgrade and uninstall both
+        shell: bash
+        run: |
+          node .github/scripts/installer-test.mjs apps/server/desktop/target/release/bundle/nsis/Remote-Server_*-setup.exe \
+            apps/desktop/target/release/bundle/nsis/Remote_*-setup.exe
 
   engine-pin:
     name: Engine submodule

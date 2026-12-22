@@ -1,5 +1,5 @@
-# Source-based Windows release build. Manual only. It builds the engine and the host app from the
-# pinned source, bundles them into a per-user NSIS installer and uploads the installer with
+# Source-based Windows release build. Manual only. It builds the engine, Remote Host and Remote Server from the
+# pinned source, bundles each app into a per-user NSIS installer and uploads the installers with
 # checksums as a workflow artifact. On a release branch it then prepares a draft GitHub release, which a
 # maintainer reviews and publishes. Nothing is published by the workflow itself.
 #
@@ -11,8 +11,9 @@
 # checked for the same branch: stable may only ship engine commits from remote-engine main
 # (.github/scripts/engine-pin.sh), so a stable build can never carry a dev engine.
 #
-# It also writes remote-release.json, the release manifest that the update checks require. Two jobs:
-# - build compiles everything and never sees the signing key. It writes the manifest unsigned, so a run
+# It also writes remote-release.json and remote-server-release.json, the manifests each app's update check requires.
+# Two jobs:
+# - build compiles everything and never sees the signing key. It writes the manifests unsigned, so a run
 #   from any branch works and never waits for the release environment. An unsigned manifest is one no
 #   copy of Remote treats as installable.
 # - sign runs only for main and dev, with one of two key sets. A run from main uses the GitHub Environment
@@ -23,15 +24,16 @@
 #   never produce a stable release. The environments' branch rules are what enforce this: branch checks in this file are
 #   a second line only, because anyone who can push a branch can rewrite this file there. sign derives the channel from
 #   github.ref_name before it reads anything from the branch, verifies the build's attestation, checks out the same
-#   commit, runs no npm install and no build, rebuilds the manifest from the built files, stops unless it matches the one
-#   build wrote and attested and names the derived channel, and replaces the artifact with the signed copy.
+#   commit, runs no npm install and no build, rebuilds the manifests from the built files, stops unless they match the ones
+#   build wrote and attested and name the derived channel, and replaces the artifact with the signed copy.
 #   Setup: docs/security.md#release-signing.
 # - draft creates a draft release tagged v<version> from the signed artifact (marked as a pre-release for Dev), never a published one: it uploads only the files it lists and fails (deleting the release) unless
 #   GitHub reports a draft. Publishing the draft, by a maintainer, creates the tag. See .github/release-manifest.mjs.
 #
 # The build is `npm run host -- --installer`, the same command used locally: it initializes the engine
 # submodule and its openh264 and opus submodules, builds remote-engine.exe with CMake (Visual Studio 2022)
-# and bundles it beside the app with ENGINE_COMMIT.txt.
+# and bundles it beside the app with ENGINE_COMMIT.txt. Remote Server's is `npm run build`, which stamps the channel
+# into the dashboard, then apps/server/desktop/scripts/bundle.mjs --installer.
 name: Release build
 
 on:
@@ -77,7 +79,9 @@ jobs:
       - run: npm ci
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: apps/desktop
+          workspaces: |
+            apps/desktop
+            apps/server/desktop
       # Same rule as CI: a stable (main) release only ships engine code from remote-engine main.
       - name: Pinned engine commit is allowed for this branch
         shell: bash
@@ -95,19 +99,31 @@ jobs:
           REMOTE_CHANNEL_STAMP: ${{ steps.channel.outputs.channel }}
           REMOTE_PRERELEASE: ${{ steps.channel.outputs.prerelease }}
         run: npm run host -- --installer
+      - name: Build the Remote Server installer
+        env:
+          REMOTE_RELEASE_PUBLIC_KEY: ${{ vars.REMOTE_RELEASE_PUBLIC_KEY }}
+          REMOTE_RELEASE_MLDSA65_PUBLIC_KEY: ${{ vars.REMOTE_RELEASE_MLDSA65_PUBLIC_KEY }}
+          REMOTE_PRERELEASE_PUBLIC_KEY: ${{ vars.REMOTE_PRERELEASE_PUBLIC_KEY }}
+          REMOTE_PRERELEASE_MLDSA65_PUBLIC_KEY: ${{ vars.REMOTE_PRERELEASE_MLDSA65_PUBLIC_KEY }}
+          REMOTE_CHANNEL_STAMP: ${{ steps.channel.outputs.channel }}
+          REMOTE_PRERELEASE: ${{ steps.channel.outputs.prerelease }}
+        run: |
+          npm run build
+          node apps/server/desktop/scripts/bundle.mjs --installer
       - name: Collect and checksum
         shell: bash
         run: |
           mkdir out
           cp apps/desktop/target/release/bundle/nsis/*-setup.exe out/
+          cp apps/server/desktop/target/release/bundle/nsis/Remote-Server_*-setup.exe out/
           cp apps/desktop/target/installer/ENGINE_COMMIT.txt out/
           test "$(tr -d '[:space:]' < out/ENGINE_COMMIT.txt)" = "$(git rev-parse HEAD:engine)"
           (cd out && sha256sum *-setup.exe ENGINE_COMMIT.txt > SHA256SUMS.txt)
           cat out/SHA256SUMS.txt
-      # Versions in tauri.conf.json, Cargo.toml and the dashboard's package.json must agree, or this fails.
-      # This job has no signing key, so the manifest is unsigned here. The sign job signs this same manifest, unless both
+      # Versions in both apps' tauri.conf.json, Cargo.toml and the dashboard's package.json must agree, or this fails.
+      # This job has no signing key, so the manifests are unsigned here. The sign job signs these same manifests, unless both
       # public keys of the channel's key set are empty: then sign is skipped and this step warns that the build is unsigned.
-      - name: Write the release manifest
+      - name: Write the release manifests
         shell: bash
         env:
           REMOTE_RELEASE_SIGN_LATER: "1"
@@ -118,7 +134,7 @@ jobs:
           REMOTE_PRERELEASE: ${{ steps.channel.outputs.prerelease }}
         run: |
           node .github/release-manifest.mjs out
-          cat out/remote-release.json
+          cat out/remote-release.json out/remote-server-release.json
       # Build attestations need a public repository (or GitHub Enterprise Cloud).
       - name: Attest build provenance
         if: github.event.repository.private == false
@@ -127,6 +143,7 @@ jobs:
           subject-path: |
             out/*-setup.exe
             out/remote-release.json
+            out/remote-server-release.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: remote-windows-installer
@@ -170,7 +187,7 @@ jobs:
         with:
           name: remote-windows-installer
           path: out
-      # The installer and the unsigned manifest must be the ones this workflow built from this commit and branch on a
+      # The installers and the unsigned manifests must be the ones this workflow built from this commit and branch on a
       # GitHub-hosted runner, as the build job attested. Any mismatch fails the run before a key is used. Attestations
       # need a public repository (or GitHub Enterprise Cloud), like the build job's attest step.
       - name: Verify the build's attestation
@@ -183,13 +200,13 @@ jobs:
           REF: ${{ github.ref }}
         run: |
           set -euo pipefail
-          for file in out/*-setup.exe out/remote-release.json; do
+          for file in out/*-setup.exe out/remote-release.json out/remote-server-release.json; do
             gh attestation verify "$file" --repo "$REPO" --signer-workflow "$REPO/.github/workflows/release.yml" \
               --source-digest "$SHA" --source-ref "$REF" --deny-self-hosted-runners
           done
-      # The key reaches only this step. The manifest must be byte for byte the one the build job wrote
+      # The key reaches only this step. Each manifest must be byte for byte the one the build job wrote
       # and attested, so this job signs nothing the build did not produce.
-      - name: Sign the release manifest
+      - name: Sign the release manifests
         shell: bash
         env:
           CHANNEL: ${{ steps.channel.outputs.channel }}
@@ -202,18 +219,23 @@ jobs:
           # The same pre-release number as the build job, so both write the same manifest.
           REMOTE_PRERELEASE: ${{ github.ref != 'refs/heads/main' && github.run_number || '' }}
         run: |
-          cp out/remote-release.json "$RUNNER_TEMP/built.json"
-          if [ "$(jq -r .channel "$RUNNER_TEMP/built.json")" != "$CHANNEL" ]; then
-            echo "::error::The manifest isn't for the $CHANNEL channel this branch releases to."
-            exit 1
-          fi
-          rm -f out/remote-release.json.sig out/remote-release.json.mldsa65.sig
+          manifests="remote-release.json remote-server-release.json"
+          for name in $manifests; do
+            cp "out/$name" "$RUNNER_TEMP/$name"
+            if [ "$(jq -r .channel "$RUNNER_TEMP/$name")" != "$CHANNEL" ]; then
+              echo "::error::$name isn't for the $CHANNEL channel this branch releases to."
+              exit 1
+            fi
+            rm -f "out/$name.sig" "out/$name.mldsa65.sig"
+          done
           node .github/release-manifest.mjs out
-          cmp "$RUNNER_TEMP/built.json" out/remote-release.json
-          if [ ! -s out/remote-release.json.sig ] || [ ! -s out/remote-release.json.mldsa65.sig ]; then
-            echo "::error::Both signatures are required. Store both signing keys as secrets of the $CHANNEL channel's environment. See docs/security.md#release-signing."
-            exit 1
-          fi
+          for name in $manifests; do
+            cmp "$RUNNER_TEMP/$name" "out/$name"
+            if [ ! -s "out/$name.sig" ] || [ ! -s "out/$name.mldsa65.sig" ]; then
+              echo "::error::Both signatures are required. Store both signing keys as secrets of the $CHANNEL channel's environment. See docs/security.md#release-signing."
+              exit 1
+            fi
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: remote-windows-installer
@@ -263,6 +285,11 @@ jobs:
           set -euo pipefail
           channel=$(jq -r .channel out/remote-release.json)
           version=$(jq -r .version out/remote-release.json)
+          server="$(jq -r '.channel + " " + .version' out/remote-server-release.json)"
+          if [ "$server" != "$channel $version" ]; then
+            echo "::error::Remote Server's manifest is for $server, not $channel $version."
+            exit 1
+          fi
           if [ "$channel" != "$CHANNEL" ]; then
             echo "::error::The signed manifest is for $channel, but this branch releases $CHANNEL."
             exit 1
@@ -276,7 +303,8 @@ jobs:
           case "$version" in *[!0-9A-Za-z.-]*) echo "::error::Invalid version $version."; exit 1 ;; esac
           # Only these files are uploaded, whatever else the artifact holds.
           files=("out/Remote_${version}_x64-setup.exe" out/ENGINE_COMMIT.txt out/SHA256SUMS.txt out/remote-release.json \
-            out/remote-release.json.sig out/remote-release.json.mldsa65.sig)
+            out/remote-release.json.sig out/remote-release.json.mldsa65.sig "out/Remote-Server_${version}_x64-setup.exe" \
+            out/remote-server-release.json out/remote-server-release.json.sig out/remote-server-release.json.mldsa65.sig)
           for file in "${files[@]}"; do test -s "$file"; done
           if gh release view "v$version" > /dev/null 2>&1; then
             echo "::error::A release v$version already exists."
