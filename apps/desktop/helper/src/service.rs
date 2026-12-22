@@ -28,7 +28,9 @@ use windows_service::{
     service_dispatcher,
     service_manager::{ServiceManager, ServiceManagerAccess},
 };
-use windows_sys::Win32::Foundation::ERROR_SERVICE_DOES_NOT_EXIST;
+use windows_sys::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SHARING_VIOLATION,
+};
 
 pub const SERVICE_NAME: &str = "RemoteUacHelper";
 const DISPLAY_NAME: &str = "Remote Windows Permission Helper";
@@ -77,7 +79,7 @@ fn install(device: &OsStr, pin: &OsStr, digest: &OsStr) -> Result<()> {
     let dir = ProtectedDir::create()?;
     let result = place_and_register(&dir, &manager, &source, digest, &enrollment);
     if let Err(error) = result {
-        if let Err(rollback) = dir.remove() {
+        if let Err(rollback) = remove_files(dir) {
             return Err(format!("{error}. Installation cleanup failed: {rollback}").into());
         }
         return Err(error);
@@ -166,7 +168,28 @@ fn uninstall() -> Result<()> {
         stop(&service)?;
         service.delete()?;
     }
-    Ok(dir.remove()?)
+    Ok(remove_files(dir)?)
+}
+
+fn remove_files(mut dir: ProtectedDir) -> io::Result<()> {
+    // SCM can report Stopped just before the process releases its executable image. Retry only
+    // OS sharing/access failures. A failed owner, link, or ACL check has no native error code.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match dir.remove() {
+            Err(error)
+                if Instant::now() < deadline
+                    && matches!(
+                        error.raw_os_error().map(|code| code as u32),
+                        Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
+                    ) =>
+            {
+                thread::sleep(Duration::from_millis(100));
+                dir = ProtectedDir::open()?;
+            }
+            result => return result,
+        }
+    }
 }
 
 fn optional_service(manager: &ServiceManager) -> Result<Option<Service>> {
