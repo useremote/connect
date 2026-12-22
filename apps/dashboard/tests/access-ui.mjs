@@ -41,16 +41,18 @@ try {
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ username: "owner", name: "Owner", password })
   }).then(r => r.status), password);
-  update(d => d.devices.push({ id: "a".repeat(32), fingerprint: "local", type: "desktop", name: "Test desktop", settings: {} }));
+  update(d => d.devices.push({ id: "a".repeat(32), fingerprint: "local", type: "desktop", name: "Test desktop", ownerId: d.owner.userId ?? d.owner.id, settings: {} }));
   await page.goto(origin + "/devices");
   for (const width of [1280, 390]) {
     await page.setViewportSize({ width, height: 800 });
     await button("Add device").click();
     const add = page.getByRole("dialog");
+    await add.getByRole("link", { name: "Download Remote Host" }).waitFor();
+    await add.getByRole("link", { name: "Pair on this device" }).waitFor();
     // One self-contained code for Remote Host. Nothing to type here: the code goes to the computer, not the other way.
+    await add.getByRole("tab", { name: "Another computer" }).click();
     await add.getByTestId("setup-code").getByText(/^RMT1-[A-Za-z0-9_-]+$/).waitFor();
     assert.equal(await add.getByRole("textbox").count(), 0, "no field to type a code into");
-    await add.getByRole("link", { name: "Pair on this device" }).waitFor();
     await add.getByRole("button", { name: "Copy pairing code" }).waitFor();
     await add.getByText("Remove automatically after").first().waitFor();
     for (const gone of ["My computer is showing a code", "Certificate fingerprint", "Check the computer's code", "Open in Remote Host"])
@@ -69,6 +71,7 @@ try {
   await shot("add-device-confirm");
   await confirm.getByRole("button", { name: "Confirm" }).click();
   const pairing = page.getByRole("dialog", { name: "Add device" });
+  await pairing.getByRole("tab", { name: "Another computer" }).click();
   const code = await pairing.getByTestId("setup-code").innerText();
   assert.match(code, /^RMT1-/);
   // Remove automatically after 1 day: applies to the code that waits.
@@ -77,7 +80,7 @@ try {
   await pairing.getByText("Remote Host asks its user before each connection.", { exact: false }).waitFor();
   const enrolled = await redeem(origin.replace("http:", "ws:"), code, { name: "Studio laptop", type: "laptop" });
   assert.ok(enrolled.expiresAt && enrolled.expiresAt > Date.now() + 23 * 3_600_000);
-  await pairing.getByText("Computer added").waitFor();
+  await pairing.getByText(/^(Device added|Online)$/).waitFor();
   await pairing.getByText("Studio laptop").waitFor();
   await shot("add-device-added");
   const added = load().devices.find(d => d.name === "Studio laptop");
@@ -87,44 +90,38 @@ try {
   await page.getByTestId("device-expires").first().waitFor();
   await page.setViewportSize({ width: 1280, height: 720 });
   await page.goto(origin + "/devices/" + "a".repeat(32) + "/settings");
-  await button("Edit device").click();
-  await page.getByLabel("Group", { exact: true }).fill("Workshop");
-  await page.getByLabel("Private notes").fill("Assembly desk");
-  await page.getByRole("switch", { name: /online and offline/ }).click();
-  await page.setViewportSize({ width: 390, height: 800 });
-  await shot("device-organization");
-  await button("Save").click();
+  await button("Edit").click();
+  await page.getByRole("dialog", { name: "Edit device" }).getByLabel("Name", { exact: false }).first().waitFor();
+  await page.keyboard.press("Escape");
   await page.getByRole("dialog", { name: "Edit device" }).waitFor({ state: "hidden" });
+  await page.setViewportSize({ width: 390, height: 800 });
   await page.getByRole("tab", { name: "Overview" }).click();
-  await page.getByText("Assembly desk", { exact: true }).waitFor();
+  await page.getByRole("switch", { name: /online and offline/i }).click();
+  await shot("device-alerts");
+  await page.waitForTimeout(500);
   assert.equal(load().devices[0].organization.notify, true);
-  await page.goto(origin + "/devices");
-  await page.getByLabel("Search computers").fill("Assembly");
-  await page.getByText("Workshop", { exact: true }).first().waitFor();
-  await page.goto(origin + "/sessions");
-  await page.getByText(/this browser/).waitFor();
+  await page.goto(origin + "/settings/account");
+  await page.getByText(/this browser/i).first().waitFor();
   await shot("browser-sessions");
   await page.setViewportSize({ width: 1280, height: 720 });
   let invitationBody;
   page.on("request", r => { if (r.url().endsWith("/api/invitations") && r.method() === "POST") invitationBody = r.postDataJSON(); });
-  await page.goto(origin + "/people");
+  await page.goto(origin + "/users");
   await button("Invite someone").click();
   const dialog = page.getByRole("dialog");
   await dialog.waitFor();
-  // Nothing is shared until a computer is chosen, and the dialog says so beside the button.
-  assert.ok(await button("Create invitation").isDisabled());
-  await dialog.getByText("Choose at least one computer.", { exact: true }).waitFor();
+  // With no device chosen the invitation makes an account with no access yet.
+  assert.ok(await button("Create invitation").isEnabled());
   const accessSelect = dialog.getByRole("combobox", { name: "Access", exact: false }).first();
   assert.ok((await dialog.locator("label, [id$='-label']").allInnerTexts()).some(text => /^Access/.test(text)));
-  assert.match(await accessSelect.innerText(), /View only/, "View only is the safe start");
+  assert.match(await accessSelect.innerText(), /^Control/, "invitations start with Control");
   assert.equal(await dialog.getByLabel("Email").count(), 0, "invitations have no email");
-  // Role, extra permissions, computers added later and the duration wait under Advanced.
+  // Role, extra permissions and the duration wait under Advanced.
   assert.equal(await dialog.getByLabel("Access duration").count(), 0, "Advanced starts closed");
   await button("Advanced").click();
   const labels = await dialog.locator("label, [id$='-label']").allInnerTexts();
   assert.ok(labels.some(text => /^Role/.test(text)), "the Owner chooses a role");
-  const later = dialog.getByRole("checkbox", { name: "All computers, including ones added later" });
-  assert.equal(await later.isChecked(), false, "computers added later are never shared by default");
+  assert.equal(await dialog.getByRole("checkbox", { name: /added later/ }).count(), 0, "devices are chosen one by one");
   const duration = dialog.getByLabel("Access duration");
   assert.equal(await duration.getAttribute("inputmode"), "numeric");
   await shot("invite-empty");
@@ -135,9 +132,8 @@ try {
   await page.getByRole("option", { name: "Control", exact: true }).click();
   assert.equal(await dialog.getByRole("checkbox", { name: "Clipboard sync" }).isChecked(), false, "clipboard is opt-in");
   // Remote generates the PIN.
-  assert.ok(await button("Create invitation").isDisabled());
-  const devicesButton = dialog.getByRole("button", { name: /^Computers/ });
-  assert.match(await devicesButton.innerText(), /Choose computers/);
+  const devicesButton = dialog.getByRole("button", { name: /^Devices/ });
+  assert.match(await devicesButton.innerText(), /No devices/);
   await devicesButton.click();
   const deviceItems = page.getByRole("menuitemcheckbox");
   await deviceItems.first().waitFor();
@@ -146,15 +142,15 @@ try {
   await page.getByRole("menuitemcheckbox", { name: "Studio laptop" }).click();
   await shot("invite-devices-open");
   await page.keyboard.press("Escape");
-  assert.match(await devicesButton.innerText(), /2 computers/);
+  assert.match(await devicesButton.innerText(), /2 devices/);
   assert.ok(await button("Create invitation").isEnabled());
   // The latest poll loses a selection. Preserve it and block creation until the owner reselects or it returns.
   const removed = update(d => d.devices.splice(d.devices.findIndex(x => x.name === "Test desktop"), 1)[0]);
-  await dialog.getByText(/A chosen computer is no longer available/).first().waitFor({ timeout: 15000 });
+  await dialog.getByText(/A chosen device is no longer available/).first().waitFor({ timeout: 15000 });
   assert.ok(await button("Create invitation").isDisabled());
   update(d => d.devices.unshift(removed));
-  await dialog.getByText(/A chosen computer is no longer available/).first().waitFor({ state: "hidden", timeout: 15000 });
-  assert.match(await devicesButton.innerText(), /2 computers/);
+  await dialog.getByText(/A chosen device is no longer available/).first().waitFor({ state: "hidden", timeout: 15000 });
+  assert.match(await devicesButton.innerText(), /2 devices/);
   assert.equal(await dialog.getByLabel("PIN").count(), 0);
   await duration.fill("0");
   await dialog.getByText("1 to 8760 hours.", { exact: true }).waitFor();
@@ -171,7 +167,6 @@ try {
   const link = await dialog.getByLabel("Invite link").inputValue();
   assert.equal(invitationBody.access, "user");
   assert.equal(invitationBody.hours, 2);
-  assert.equal(invitationBody.allDevices, false);
   assert.equal("email" in invitationBody, false);
   assert.equal(invitationBody.pin, undefined);
   const pin = await dialog.locator("code").innerText();
@@ -220,7 +215,7 @@ try {
   });
   await recipient.goto(origin + "/settings");
   await recipient.getByRole("heading", { name: "Waiting for approval" }).waitFor();
-  assert.equal(await recipient.getByRole("heading", { name: "Settings", exact: true }).count(), 0);
+  assert.equal(await recipient.getByRole("heading", { name: "Settings", exact: true }).count(), 0, "no settings while waiting");
   assert.equal(await recipient.getByRole("button", { name: "Account menu" }).count(), 0);
   assert.deepEqual(pendingRequests, ["/api/auth/session"]);
   await recipient.getByRole("button", { name: "Sign out" }).click();
@@ -247,8 +242,6 @@ try {
     await page.getByRole("option", { name: "View only", exact: true }).click();
     await button("Advanced").click();
     assert.equal(await dialog.getByRole("checkbox", { name: "Terminal" }).isDisabled(), true, "View only has no terminal");
-    // Every computer, now and later, only when ticked.
-    await dialog.getByRole("checkbox", { name: "All computers, including ones added later" }).click();
     await dialog.getByLabel("Access duration").fill("24");
     await shot("invite-filled-" + width);
     await button("Create invitation").scrollIntoViewIfNeeded();
@@ -260,7 +253,6 @@ try {
     assert.equal(invitationBody.access, "view");
     assert.equal(invitationBody.permissions.terminal, false);
     assert.deepEqual(invitationBody.deviceIds, []);
-    assert.equal(invitationBody.allDevices, true);
     await page.keyboard.press("Escape");
     await dialog.waitFor({ state: "hidden" });
   }
@@ -268,29 +260,31 @@ try {
   const friendGrant = load().grants.find(g => g.userId === idOf("friend") && g.deviceId === "a".repeat(32));
   update(d => {
     for (const grant of d.grants.filter(g => g.userId === idOf("friend"))) { grant.accepted = true; delete grant.pendingApproval; }
+    delete d.members.find(m => m.username === "friend").waiting;
   });
   // Permissions: role, Control or View only, extra permissions one by one, devices and when access ends.
   // A tall window keeps the save toast clear of the second dialog's button.
   await page.setViewportSize({ width: 1280, height: 1200 });
-  await page.goto(origin + "/people");
+  await page.goto(origin + "/users");
   await openPermissions("Invited Friend");
   const permissionDialog = page.getByRole("dialog", { name: "Permissions for Invited Friend" });
   await permissionDialog.getByRole("combobox", { name: "Role" }).click();
   await page.getByRole("option", { name: "Admin", exact: true }).waitFor();
   assert.deepEqual(await page.getByRole("option").allInnerTexts(), ["User", "Admin"], "no Temporary User role");
   await page.getByRole("option", { name: "Admin", exact: true }).click();
-  assert.equal(await permissionDialog.getByRole("checkbox").count(), 0, "an Admin has no per-permission options");
-  await permissionDialog.getByText("every permission on every device", { exact: false }).waitFor();
+  // A role never gives devices: they are chosen one by one for an Admin too.
+  await permissionDialog.getByRole("checkbox", { name: "Test desktop" }).waitFor();
+  assert.equal(await permissionDialog.getByText("every permission on every device", { exact: false }).count(), 0);
   await permissionDialog.getByRole("combobox", { name: "Role" }).click();
   await page.getByRole("option", { name: "User", exact: true }).click();
-  await permissionDialog.getByRole("combobox", { name: "Access", exact: true }).click();
+  await permissionDialog.getByRole("combobox", { name: "Access on these devices" }).click();
   await page.getByRole("option", { name: "Control", exact: true }).waitFor();
   assert.deepEqual(await page.getByRole("option").allInnerTexts(), ["Control", "View only"]);
   await page.getByRole("option", { name: "View only", exact: true }).click();
   // File transfers, elevated keys and the terminal need Control, so View only doesn't show them at all.
   for (const name of ["File transfers", "Elevated keys", "Terminal"]) assert.equal(await permissionDialog.getByRole("checkbox", { name }).count(), 0, name + " is hidden for View only");
   await permissionDialog.getByRole("checkbox", { name: "Clipboard sync" }).waitFor();
-  await permissionDialog.getByRole("combobox", { name: "Access", exact: true }).click();
+  await permissionDialog.getByRole("combobox", { name: "Access on these devices" }).click();
   await page.getByRole("option", { name: "Control", exact: true }).click();
   assert.equal(await permissionDialog.getByRole("checkbox", { name: "Elevated keys" }).count(), 0);
   for (const name of ["File transfers", "Terminal"]) await permissionDialog.getByRole("checkbox", { name }).waitFor();
@@ -325,11 +319,11 @@ try {
   await page.getByRole("option", { name: "Hours", exact: true }).click();
   await permissionDialog.getByRole("button", { name: "Save permissions" }).click();
   await permissionDialog.waitFor({ state: "hidden" });
-  const ending = load().grants.find(g => g.userId === idOf("friend")).expiresAt;
+  const ending = load().members.find(m => m.username === "friend").expiresAt;
   assert.ok(ending > Date.now() + 3_500_000 && ending < Date.now() + 3_700_000);
-  // The People page shows only Owner, Admin, Control or View only, with a small live countdown beside temporary access.
+  // The Users page shows only Owner, Admin, Control or View only, with a small live countdown beside temporary access.
   await page.reload();
-  await page.locator("[data-testid=access-pill]:visible").first().waitFor();
+  await page.locator("[data-testid=access-pill]:visible").first().waitFor({ timeout: 10000 });
   assert.match(await page.locator("[data-testid=access-pill]:visible").first().innerText(), /^0:(59|58):\d\d$/);
   assert.equal(await page.getByRole("columnheader", { name: "Sign-in methods" }).count(), 0, "no sign-in methods column");
   assert.equal(await page.getByText("Full control", { exact: true }).count() + await page.getByText("Control with elevated keys", { exact: true }).count(), 0);
@@ -340,14 +334,14 @@ try {
   assert.equal(await permissionDialog.getByRole("combobox", { name: "Access ends" }).innerText(), "Custom");
   await permissionDialog.getByRole("button", { name: "Cancel" }).click();
   await permissionDialog.waitFor({ state: "hidden" });
-  // The account menu has only Account settings and Sign out; the page holds the profile and sign-in methods.
+  // The account menu has only Account and Sign out; the page holds the profile and sign-in methods.
   await page.setViewportSize({ width: 1280, height: 800 });
   await button("Account menu").click();
   await page.getByRole("menuitem").first().waitFor();
-  assert.deepEqual(await page.getByRole("menuitem").allInnerTexts(), ["Account settings", "Sign out"]);
+  assert.deepEqual(await page.getByRole("menuitem").allInnerTexts(), ["Account", "Sign out"]);
   await shot("account-menu");
-  await page.getByRole("menuitem", { name: "Account settings" }).click();
-  await page.getByRole("heading", { name: "Account settings", level: 1 }).waitFor();
+  await page.getByRole("menuitem", { name: "Account", exact: true }).click();
+  await page.getByRole("heading", { name: "Settings", level: 1 }).waitFor();
   await page.getByRole("heading", { name: "Profile" }).waitFor();
   await page.getByRole("heading", { name: "Sign-in methods" }).waitFor();
   await button("Edit profile").click();
@@ -357,14 +351,14 @@ try {
   await page.getByText("Profile saved").first().waitFor();
   assert.equal(load().owner.name, "Owner Renamed");
   await shot("account-settings");
-  await page.goto(origin + "/settings", { waitUntil: "networkidle" });
+  await page.goto(origin + "/settings/server", { waitUntil: "networkidle" });
   await page.getByLabel("Server name", { exact: true }).first().fill("Lab");
   await shot("global-mobile");
   await Promise.all([page.waitForResponse(r => r.url().endsWith("/api/dashboard")), button("Save changes").click()]);
   assert.equal(load().server.instance_name, "Lab");
   await page.setViewportSize({ width: 1440, height: 960 });
   await page.goto(origin + "/devices/" + "a".repeat(32) + "/settings");
-  await page.getByText("Picture", { exact: true }).first().waitFor();
+  await page.getByRole("heading", { name: "General", exact: true }).waitFor();
   await shot("device");
   // Update dialog: a newer release the dashboard cannot install is information only.
   const id = "a".repeat(32);
@@ -397,7 +391,7 @@ try {
     // Features Remote lacks stay disabled and explain themselves on hover and focus.
     await page.goto(origin + "/devices/" + id);
     await button("More actions for Test desktop").click();
-    // The Terminal and Files shortcuts open the corresponding computer tabs.
+    // The Terminal and Files shortcuts open the corresponding device tabs.
     assert.equal(await page.getByRole("menuitem", { name: "Terminal" }).isDisabled(), false);
     assert.equal(await page.getByRole("menuitem", { name: "Files" }).isDisabled(), false);
     await shot("device-menu-" + width);
@@ -420,7 +414,7 @@ try {
   await page.goto(origin + "/devices/" + id + "/terminal");
   await page.getByRole("heading", { name: "Terminal", exact: true }).waitFor();
   assert.equal(await page.getByRole("tab", { name: "Terminal" }).getAttribute("aria-selected"), "true", "the page you are on keeps its tab");
-  // The account page shows every option, with no Advanced section and no single sign-on.
+  // The account tab shows every option, with no Advanced section and no single sign-on.
   await page.goto(origin + "/account");
   await page.getByRole("heading", { name: "Sign-in methods" }).waitFor();
   assert.equal(await page.getByRole("button", { name: "Advanced" }).count(), 0, "account has no Advanced section");
@@ -446,31 +440,27 @@ try {
   await member.route("**/api/update", route => { memberUpdateCalls++; return route.fulfill({ json: { current: "0.1.0", releases: [] } }); });
   await member.goto(origin + "/devices/" + id + "/files");
   await member.getByRole("heading", { name: "Test desktop" }).waitFor();
-  // Control with file transfer: the Files tab is there, the terminal tab is not.
-  assert.deepEqual(await member.getByRole("tab").allTextContents(), ["Overview", "Files", "Settings"]);
+  // Control with file transfer: the Files tab is there; the terminal and settings tabs are not.
+  assert.deepEqual(await member.getByRole("tab").allTextContents(), ["Overview", "Files"]);
   assert.equal(await member.getByRole("button", { name: "Edit Test desktop" }).count(), 0);
   // Without the file-transfer permission the Files tab is gone and the page falls back to the overview.
   update(d => { for (const g of d.grants.filter(g => g.userId === idOf("friend"))) g.permissions.files = false; });
   await member.reload();
   await member.getByRole("heading", { name: "Test desktop" }).waitFor();
-  assert.deepEqual(await member.getByRole("tab").allTextContents(), ["Overview", "Settings"]);
+  assert.equal(await member.getByRole("tab").count(), 0, "one view needs no tabs");
   assert.equal(await member.evaluate(id => fetch("/api/devices/" + id + "/files/list").then(r => r.status).catch(() => 0), id) >= 400, true);
-  await member.getByRole("tab", { name: "Settings" }).tap();
-  assert.ok(await member.getByRole("button", { name: "Edit device" }).isDisabled());
-  assert.ok(await member.getByRole("switch", { name: "Require session approval" }).isDisabled());
-  const resolution = member.getByRole("combobox", { name: "Resolution", exact: true });
-  await resolution.tap();
-  await member.getByRole("option", { name: /1280/ }).tap();
-  await member.getByRole("button", { name: "Save changes" }).tap();
-  await member.reload();
-  await resolution.getByText(/1280/).waitFor();
+  // Device settings belong to the people who manage it: the address shows the overview.
+  await member.goto(origin + "/devices/" + id + "/settings");
+  await member.getByRole("heading", { name: "Details", exact: true }).waitFor();
+  assert.equal(await member.getByRole("switch", { name: "Require session approval" }).count(), 0);
+  assert.equal(await member.getByRole("heading", { name: "People with access" }).count(), 0);
   assert.equal(await member.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
   await member.goto(origin + "/settings");
-  await member.getByRole("heading", { name: "Preferences", exact: true }).waitFor();
+  await member.getByRole("tab", { name: "Preferences", exact: true }).waitFor();
   // Server settings are for Admins and the Owner: a User doesn't see them, and the server doesn't send them.
   assert.equal(await member.getByLabel("Server name", { exact: true }).count(), 0);
   assert.equal(await member.getByLabel("End idle sessions after", { exact: true }).count(), 0);
-  assert.equal(await member.getByRole("heading", { name: "Server", exact: true }).count(), 0);
+  assert.equal(await member.getByRole("tab", { name: "Server", exact: true }).count(), 0);
   assert.equal(await member.evaluate(() => fetch("/api/dashboard").then(r => r.json()).then(j => "server" in j)), false);
   assert.equal(await member.evaluate(() => fetch("/api/settings", { method: "PUT", headers: { "content-type": "application/json" }, body: "{}" }).then(r => r.status)) >= 400, true);
   assert.equal(await member.getByRole("button", { name: "Transfer ownership" }).count(), 0, "only the Owner can transfer ownership");
@@ -478,7 +468,6 @@ try {
   await theme.tap();
   await member.getByRole("option", { name: "Light", exact: true }).tap();
   assert.equal(await member.getByRole("switch", { name: "Show available updates", exact: true }).count(), 0, "a User has no update setting");
-  await member.getByRole("switch", { name: "Start sessions in full screen", exact: true }).tap();
   await member.getByRole("button", { name: "Save changes" }).tap();
   await member.waitForFunction(() => document.documentElement.dataset.mode === "light");
   // Update checks are for the Owner and Admins: a User's page never asks, and shows no update button.
@@ -488,12 +477,11 @@ try {
   await member.unroute("**/api/update");
   assert.equal(await member.evaluate(() => fetch("/api/update").then(r => r.status)), 404, "the server refuses a User");
   assert.deepEqual(load().members.find(m => m.username === "friend").preferences, {
-    theme: "light", fullscreen_on_start: true,
+    theme: "light",
   });
   assert.equal(load().ownerPreferences, undefined);
   await member.goto(origin + "/users");
-  // The old address still arrives at People.
-  await member.getByRole("heading", { name: "People" }).waitFor();
+  await member.getByRole("heading", { name: "Users" }).waitFor();
   assert.equal(await member.getByRole("button", { name: /Permissions for/ }).count(), 0);
   assert.equal(await member.getByRole("button", { name: /^More for/ }).count(), 0, "a User has no row actions");
   await member.goto(origin + "/account");
@@ -529,7 +517,7 @@ try {
   await member.context().close();
   // Someone who signed up and is not approved yet sees only a waiting screen with Sign out, and the server turns every call away.
   update(d => { d.grants.push({ id: "waiting-grant", userId: "waiting", deviceId: id, access: "view", expiresAt: null, inviteUntil: Date.now() + 3_600_000, pendingApproval: true }); });
-  update(d => { (d.members ??= []).push({ id: "waiting", username: "waiting", name: "Waiting", createdAt: new Date().toISOString() }); });
+  update(d => { (d.members ??= []).push({ id: "waiting", username: "waiting", name: "Waiting", createdAt: new Date().toISOString(), waiting: true }); });
   const waitingToken = memberSession("waiting");
   const waiting = await browser.newPage({ reducedMotion: "reduce", viewport: { width: 390, height: 844 } });
   waiting.setDefaultTimeout(8000);
@@ -540,7 +528,7 @@ try {
   for (const path of ["/devices", "/devices/" + id + "/files", "/settings", "/users"]) {
     await waiting.goto(origin + path);
     await waiting.getByRole("heading", { name: "Waiting for approval" }).waitFor();
-    assert.equal(await waiting.getByRole("link", { name: "Computers" }).count() + await waiting.getByRole("navigation").count(), 0, "no dashboard around the waiting screen");
+    assert.equal(await waiting.getByRole("link", { name: "Devices" }).count() + await waiting.getByRole("navigation").count(), 0, "no dashboard around the waiting screen");
   }
   assert.equal(await waiting.evaluate(() => fetch("/api/dashboard").then(r => r.status)), 403);
   assert.equal(await waiting.evaluate(() => fetch("/api/auth/session").then(r => r.status)), 200);

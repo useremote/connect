@@ -165,11 +165,11 @@ export function DeviceOverviewPage({ id }: { id: string }) {
       ) : availability && <p className="text-base text-kumo-subtle">{availability}</p>}
       <DeviceActivity device={device} terminals={terminals} />
       {device.manages && <PeopleWithAccess device={device} />}
-      {device.manages && device.organization && (
+      {device.manages && (
         <Card>
           <SettingRow label="Online and offline alerts" help="Show a message in this dashboard when it comes online or goes offline.">
-            <Switch aria-label="Online and offline alerts" checked={device.organization.notify}
-              onCheckedChange={notify => void actions.editDevice(device.id, device.name, device.type, { ...device.organization!, notify })} />
+            <Switch aria-label="Online and offline alerts" checked={!!device.organization?.notify}
+              onCheckedChange={notify => void actions.editDevice(device.id, device.name, device.type, { group: "", notes: "", ...device.organization, notify })} />
           </SettingRow>
         </Card>
       )}
