@@ -14,6 +14,18 @@ public static class RemotePipeSmoke {
     private static extern SafePipeHandle CreateFile(
          string path, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
 
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern SafePipeHandle CreateNamedPipeW(
+         string name, uint open, uint mode, uint instances, uint output, uint input, uint timeout, IntPtr security);
+
+    // Asks for a message pipe in both directions, like the helper's. The error, or 0 when Windows allowed it.
+    public static int SecondInstance(string name) {
+        using (var handle = CreateNamedPipeW(name, 3, 6, 1, 4096, 4096, 0, IntPtr.Zero)) {
+            var error = Marshal.GetLastWin32Error();
+            return handle.IsInvalid ? error : 0;
+        }
+    }
+
     [DllImport("user32.dll")]
     private static extern bool GetCursorPos(out long point);
 
@@ -34,15 +46,6 @@ public static class RemotePipeSmoke {
 $name = '\\.\pipe\Remote.Uac.v1'
 $errorCode = 0
 
-if ($CheckAcl) {
-    # FILE_APPEND_DATA is also FILE_CREATE_PIPE_INSTANCE. Requesting it must fail even with the logon SID.
-    $handle = [RemotePipeSmoke]::Open($name, 0x100187, [ref] $errorCode)
-    try {
-        if (-not $handle.IsInvalid -or $errorCode -ne 5) { throw "Unexpected pipe ACL result ($errorCode)" }
-    } finally { $handle.Dispose() }
-    exit 0
-}
-
 $wait = [Diagnostics.Stopwatch]::StartNew()
 do {
     $handle = [RemotePipeSmoke]::Open($name, 0x100183, [ref] $errorCode)
@@ -51,6 +54,17 @@ do {
     Start-Sleep -Milliseconds 100
 } while ($wait.ElapsedMilliseconds -lt 7000)
 if ($handle.IsInvalid) { throw "The helper pipe did not become ready for the runner console logon ($errorCode)" }
+
+if ($CheckAcl) {
+    # While the pipe is held open, so it exists: another program must not be able to stand in for the helper with an
+    # instance of its own. Windows checks that before the instance limit, which would give 231. Opening the pipe with
+    # FILE_CREATE_PIPE_INSTANCE proves nothing, because Windows ignores that right there.
+    try {
+        $errorCode = [RemotePipeSmoke]::SecondInstance($name)
+        if ($errorCode -ne 5) { throw "Another instance of the helper's pipe was not refused by its permissions ($errorCode)" }
+    } finally { $handle.Dispose() }
+    exit 0
+}
 
 $pipe = [IO.Pipes.NamedPipeClientStream]::new([IO.Pipes.PipeDirection]::InOut, $false, $true, $handle)
 try {
