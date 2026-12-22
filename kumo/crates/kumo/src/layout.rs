@@ -411,9 +411,19 @@ enum Payload {
 }
 
 struct Built {
-    id: NodeId,
+    id: Option<NodeId>,
     payload: Payload,
     children: Vec<Built>,
+}
+
+fn layout_ids(nodes: &[Built], ids: &mut Vec<NodeId>) {
+    for node in nodes {
+        if let Some(id) = node.id {
+            ids.push(id);
+        } else {
+            layout_ids(&node.children, ids);
+        }
+    }
 }
 
 fn lp(l: Len) -> LengthPercentage {
@@ -679,7 +689,7 @@ impl Builder {
         let idx = self.paras.len();
         self.paras.push(Para { runs, align: inh.align, nowrap: inh.nowrap || truncate, truncate, line_height: inh.lh_px(), pieces: vec![] });
         let id = self.tree.new_leaf_with_context(extra, Leaf::Para(idx)).unwrap();
-        Built { id, payload: Payload::Para(idx), children: vec![] }
+        Built { id: Some(id), payload: Payload::Para(idx), children: vec![] }
     }
 
     fn build(&mut self, n: &SNode, parent_display: Display) -> Vec<Built> {
@@ -700,18 +710,24 @@ impl Builder {
                 s.size = taffy::Size { width: Dimension::length(w), height: Dimension::length(h) };
                 s.flex_shrink = 0.0;
                 let id = self.tree.new_leaf_with_context(s, Leaf::Fixed(w, h)).unwrap();
-                vec![Built { id, payload: Payload::Icon(name.clone(), *weight, *color), children: vec![] }]
+                vec![Built { id: Some(id), payload: Payload::Icon(name.clone(), *weight, *color), children: vec![] }]
             }
             SNode::Vector { w, h, view_box, body, color, style, inh } => {
                 let mut s = self.taffy_style(style, inh, parent_display, None);
                 s.size = taffy::Size { width: Dimension::length(*w), height: Dimension::length(*h) };
                 s.flex_shrink = 0.0;
                 let id = self.tree.new_leaf_with_context(s, Leaf::Fixed(*w, *h)).unwrap();
-                vec![Built { id, payload: Payload::Vector(*view_box, body.clone(), *color), children: vec![] }]
+                vec![Built { id: Some(id), payload: Payload::Vector(*view_box, body.clone(), *color), children: vec![] }]
             }
             SNode::El { el, style, inh, children } => {
                 if style.display == Display::Contents {
-                    return children.iter().flat_map(|c| self.build(c, parent_display)).collect();
+                    let children = children.iter().flat_map(|c| self.build(c, parent_display)).collect();
+                    // Cells remain direct grid items in Taffy. Keep the row in the output tree for its semantics.
+                    if el.tag == "tr" {
+                        let row = Style { visible: style.visible, ..Style::default() };
+                        return vec![Built { id: None, payload: Payload::Box(Box::new(box_paint(el, &row, inh))), children }];
+                    }
+                    return children;
                 }
                 // A pure inline element (span with text) becomes one paragraph.
                 if style.display == Display::Inline && !has_box_decoration(style) && children.iter().all(is_inline_content) {
@@ -806,9 +822,10 @@ impl Builder {
                     }
                 }
                 self.cross_stretch.pop();
-                let ids: Vec<NodeId> = kids.iter().map(|k| k.id).collect();
+                let mut ids = Vec::new();
+                layout_ids(&kids, &mut ids);
                 let id = self.tree.new_with_children(ts, &ids).unwrap();
-                vec![Built { id, payload: Payload::Box(Box::new(box_paint(el, style, inh))), children: kids }]
+                vec![Built { id: Some(id), payload: Payload::Box(Box::new(box_paint(el, style, inh))), children: kids }]
             }
         }
     }
@@ -970,7 +987,17 @@ fn place_para(p: &mut Para, rect: Rect, content_w: f32) {
 }
 
 fn collect(b: &Builder, built: Built, ox: f32, oy: f32, paras: &mut Vec<Para>) -> Laid {
-    let l = b.tree.layout(built.id).unwrap();
+    let Some(id) = built.id else {
+        let children: Vec<_> = built.children.into_iter().map(|c| collect(b, c, ox, oy, paras)).collect();
+        let rect = children.iter().map(|c| c.rect).reduce(|a, b| {
+            let x = a.x.min(b.x);
+            let y = a.y.min(b.y);
+            Rect { x, y, w: (a.x + a.w).max(b.x + b.w) - x, h: (a.y + a.h).max(b.y + b.h) - y }
+        }).unwrap_or(Rect { x: ox, y: oy, ..Rect::default() });
+        let Payload::Box(row) = built.payload else { unreachable!("only a box can have no layout node") };
+        return Laid { rect, scroll: (0.0, 0.0), kind: Kind::Box(row), children };
+    };
+    let l = b.tree.layout(id).unwrap();
     let rect = Rect { x: ox + l.location.x, y: oy + l.location.y, w: l.size.width, h: l.size.height };
     let children = built.children.into_iter().map(|c| collect(b, c, rect.x, rect.y, paras)).collect();
     let kind = match built.payload {
@@ -1020,7 +1047,8 @@ pub fn layout(node: &Node, opts: &Opts) -> Laid {
     };
     // Wrap in a root container so the component sizes like it would inside a page.
     let mut built = b.build(&styled, Display::Block);
-    let ids: Vec<NodeId> = built.iter().map(|k| k.id).collect();
+    let mut ids = Vec::new();
+    layout_ids(&built, &mut ids);
     let root_style = taffy::Style {
         display: taffy::Display::Flex,
         flex_direction: FlexDirection::Column,

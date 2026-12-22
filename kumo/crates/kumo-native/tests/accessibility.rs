@@ -2,13 +2,14 @@
 
 use kumo::prelude::*;
 use kumo_native::accesskit::{Action, ActionData, ActionRequest, Live, Node as A11y, NodeId, Role, Toggled, TreeId, TreeUpdate};
-use kumo_native::ui::{keyed, App, Ctl, Cx, Ui};
+use kumo_native::ui::{keyed, App, Ctl, Cx, Input, Key, KeyPress, Ui};
 
 #[derive(Default)]
 struct Form {
     name: String,
     on: bool,
     dialog: bool,
+    requested_focus: bool,
     saved: u32,
 }
 
@@ -44,6 +45,10 @@ impl App for Form {
         if self.dialog {
             cx.modal("dialog", Some(Msg::Close));
             cx.on_click("yes", Msg::Save);
+            cx.on_click("no", Msg::Close);
+            if self.requested_focus {
+                cx.on_input("note", "", Msg::Name);
+            }
             root = root.child(div().class("absolute inset-0").child(keyed(
                 "dialog",
                 div()
@@ -51,16 +56,23 @@ impl App for Form {
                     .class("absolute top-8 left-8 w-64 bg-kumo-base p-4")
                     .child(el("h2").text("Allow Ada to connect?"))
                     .child(el("p").text("They will see your screen."))
-                    .child(keyed("yes", Button::new("Allow").render())),
+                    .child_opt(self.requested_focus.then(|| keyed("note", el("input").attr("aria-label", "Note"))))
+                    .child(keyed("yes", Button::new("Allow").render()))
+                    .child(keyed("no", Button::new("Refuse").render())),
             )));
         }
         root.into()
     }
-    fn update(&mut self, msg: Msg, _: &mut Ctl<Msg>) {
+    fn update(&mut self, msg: Msg, ctl: &mut Ctl<Msg>) {
         match msg {
             Msg::Name(n) => self.name = n,
             Msg::Toggle => self.on = !self.on,
-            Msg::Open => self.dialog = true,
+            Msg::Open => {
+                self.dialog = true;
+                if self.requested_focus {
+                    ctl.focus(Some("no"));
+                }
+            }
             Msg::Close => self.dialog = false,
             Msg::Save => self.saved += 1,
         }
@@ -132,9 +144,53 @@ fn an_open_dialog_is_announced_and_keeps_actions_inside() {
     assert_eq!(node.live(), Some(Live::Assertive));
     assert_eq!(node.description(), Some("They will see your screen."));
     assert_eq!(tree.focus, dialog);
+    ui.input(Input::Key(KeyPress { key: Key::Enter, ctrl: false, shift: false, alt: false }));
+    assert_eq!(ui.app.saved, 0, "Enter on opening must never allow a connection");
     ask(&mut ui, share, Action::Click, None);
     assert!(!ui.app.on, "nothing behind the dialog can be worked");
     let (allow, _) = find(&tree, Role::Button, "Allow");
     ask(&mut ui, allow, Action::Click, None);
     assert_eq!(ui.app.saved, 1);
+}
+
+#[test]
+fn a_modal_honors_requested_focus_and_restores_the_opener() {
+    let mut ui = Ui::new(Form { requested_focus: true, ..Form::default() }, Mode::Dark, (400.0, 300.0), 1.0);
+    let opener = find(&ui.accessibility("Demo"), Role::Button, "Remove").0;
+    ask(&mut ui, opener, Action::Focus, None);
+    ui.send(Msg::Open);
+    let tree = ui.accessibility("Demo");
+    assert_eq!(tree.focus, find(&tree, Role::Button, "Refuse").0);
+    ui.input(Input::Key(KeyPress { key: Key::Enter, ctrl: false, shift: false, alt: false }));
+    assert!(!ui.app.dialog);
+    assert_eq!(ui.app.saved, 0);
+    assert_eq!(ui.accessibility("Demo").focus, opener);
+}
+
+#[test]
+fn a_table_has_header_and_data_rows_with_their_cells() {
+    struct Data;
+    impl App for Data {
+        type Msg = ();
+        fn view(&self, _: &mut Cx<()>) -> Node {
+            Table::new(&["Name", "Status"]).text_row(&["Study", "Online"]).text_row(&["Den", "Offline"]).render()
+        }
+        fn update(&mut self, _: (), _: &mut Ctl<()>) {}
+    }
+    let tree = Ui::new(Data, Mode::Dark, (400.0, 300.0), 1.0).accessibility("Demo");
+    let node = |id| &tree.nodes.iter().find(|(key, _)| *key == id).unwrap().1;
+    let table = &tree.nodes.iter().find(|(_, n)| n.role() == Role::Table).unwrap().1;
+    assert_eq!(table.children().len(), 3);
+    for (i, id) in table.children().iter().enumerate() {
+        let row = node(*id);
+        assert_eq!(row.role(), Role::Row);
+        assert_eq!(row.children().len(), 2);
+        let role = if i == 0 { Role::ColumnHeader } else { Role::Cell };
+        for cell in row.children() {
+            assert_eq!(node(*cell).role(), role);
+        }
+        let first = node(row.children()[0]);
+        assert_eq!(node(first.children()[0]).value(), Some(["Name", "Study", "Den"][i]));
+        assert!(row.bounds().unwrap().y1 > row.bounds().unwrap().y0);
+    }
 }

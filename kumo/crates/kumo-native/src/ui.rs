@@ -434,6 +434,8 @@ pub struct Ui<A: App> {
     focus_visible: bool,
     /// The keyboard was used last (or nothing yet): focus moved by the app shows its ring.
     keyboard_mode: bool,
+    /// An app-requested focus change, resolved against the next view.
+    pending_focus: Option<Option<String>>,
     /// Focus before the open dialog took it, to give back when it closes.
     focus_before_modal: Option<Option<String>>,
     edit: Option<Edit>,
@@ -487,6 +489,7 @@ impl<A: App> Ui<A> {
             focused: None,
             focus_visible: false,
             keyboard_mode: true,
+            pending_focus: None,
             focus_before_modal: None,
             edit: None,
             preedit: None,
@@ -608,8 +611,7 @@ impl<A: App> Ui<A> {
             self.timers.push((now + d, m));
         }
         if let Some(f) = ctl.focus {
-            // A requested field may only exist in the next view. Keep the old handlers for blur.
-            self.move_focus(f, self.keyboard_mode);
+            self.pending_focus = Some(f);
         }
         for e in ctl.effects {
             if e == Effect::Close {
@@ -825,7 +827,7 @@ impl<A: App> Ui<A> {
         if !self.dirty {
             return self.frame.as_ref().is_none_or(|f| !f.painted);
         }
-        if self.frame.is_some() {
+        if self.frame.is_some() && self.pending_focus.is_none() {
             let (mut node, handlers, escape) = self.describe();
             self.advance_scrolls();
             self.post_process(&mut node, &mut HashMap::new(), &mut Vec::new(), &mut vec![], false);
@@ -963,6 +965,40 @@ impl<A: App> Ui<A> {
         // Scroll offsets, clamped to what each container can scroll now.
         self.advance_scrolls();
         apply_scroll(&mut laid, &mut self.scroll);
+        let modal = topmost_modal(&order, &handlers);
+        let modal_changed = modal != self.last_modal;
+        let eligible = |key: &str| {
+            handlers.get(key).is_some_and(|h| h.focusable)
+                && infos.get(key).is_some_and(|i| !i.disabled && modal.as_ref().is_none_or(|m| i.ancestors.contains(m)))
+        };
+        let requested = self.pending_focus.take().filter(|f| f.as_deref().is_none_or(&eligible));
+        let default = if modal_changed {
+            if modal.is_some() {
+                if self.last_modal.is_none() {
+                    self.focus_before_modal = Some(self.focused.clone());
+                }
+                // A modal with only actions waits for a deliberate Tab or click.
+                Some(order.iter().find(|k| eligible(k) && handlers.get(*k).is_some_and(|h| h.input.is_some())).cloned())
+            } else {
+                self.focus_before_modal.take().map(|f| f.filter(|k| eligible(k)))
+            }
+        } else {
+            None
+        };
+        let show_focus = requested.is_some() && self.keyboard_mode;
+        let select_all = modal_changed && modal.is_some();
+        self.last_modal = modal;
+        if let Some(next) = requested.or(default) {
+            if self.move_focus(next, show_focus) || modal_changed {
+                if select_all {
+                    self.edit = self.focused.as_ref().and_then(|key| Edit::for_field(key, &handlers, true));
+                }
+                self.pump();
+                // Rebuild interaction states and text with the input focused.
+                self.build();
+                return;
+            }
+        }
         // Resolve app-requested focus against the new handlers, with the caret at the end.
         if self.edit.is_none() {
             self.edit = self.focused.as_ref().and_then(|key| Edit::for_field(key, &handlers, false));
@@ -982,32 +1018,6 @@ impl<A: App> Ui<A> {
             }
         }
         let animating = has_animation(&laid);
-        // A dialog that just opened takes focus; one that closed gives it back.
-        let modal = topmost_modal(&order, &handlers);
-        if modal != self.last_modal {
-            if let Some(m) = &modal {
-                if self.last_modal.is_none() {
-                    self.focus_before_modal = Some(self.focused.clone());
-                }
-                let first = order.iter().find(|k| {
-                    k.as_str() != m.as_str()
-                        && infos.get(*k).is_some_and(|i| i.ancestors.iter().any(|a| a == m) && !i.disabled)
-                        && handlers.get(*k).is_some_and(|h| h.input.is_some())
-                });
-                self.focused = first.cloned();
-                self.focus_visible = false;
-                self.edit = first.and_then(|key| Edit::for_field(key, &handlers, true));
-            } else if let Some(before) = self.focus_before_modal.take() {
-                self.focused = before.filter(|k| infos.contains_key(k));
-                self.edit = None;
-            }
-            self.last_modal = modal;
-            let stamp = self.stamp(processed, &handlers, &laid, animating);
-            self.frame = Some(Frame { laid, handlers, infos, order, escape, animating, stamp, painted: false });
-            // Focus moved: draw again so the new focus shows.
-            self.build();
-            return;
-        }
         // Focus on something that went away is dropped.
         if let Some(f) = &self.focused {
             if !infos.contains_key(f) {
