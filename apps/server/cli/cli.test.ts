@@ -225,6 +225,23 @@ test("diagnose report is Markdown with the problem and no names", async () => {
   assert.ok(markdown({ version: "1", channel: "stable", state: "running", mode: "lan", port: 1, origin: "", atSignIn: true, daily: true, problems: [], checks: [], log: [] }).includes("All passed."));
 });
 
+test("an upgrade stops the server and starts it again only if it was running", { timeout: 120_000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "rs-upgrade-"));
+  assert.equal((await rs(dir, "setup", "--mode", "local", "--port", String(PORT + 6), "--start")).ok, true);
+  try {
+    assert.equal((await rs(dir, "stop", "--remember")).stopped, true);
+    // A second stop, as the uninstaller and installer of one upgrade both ask, keeps what the first noted.
+    assert.equal((await rs(dir, "stop", "--remember")).stopped, false);
+    assert.equal((await rs(dir, "resume")).started, true);
+    assert.equal((await rs(dir, "status")).state, "running");
+    assert.equal((await rs(dir, "resume")).started, false);
+  } finally {
+    await rs(dir, "stop");
+  }
+  await rs(dir, "stop", "--remember");
+  assert.equal((await rs(dir, "resume")).started, false, "it wasn't running");
+});
+
 test("errors come back as JSON with ok false", async () => {
   const dir = mkdtempSync(join(tmpdir(), "remote-cli-"));
   writeFileSync(join(dir, "server.json"), JSON.stringify({ mode: "proxy" }));

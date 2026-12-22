@@ -2,7 +2,7 @@
 // remote-server: runs and looks after Remote Server on this computer. Every action of the Remote Server app calls it
 // with --json and reads one JSON object back ({ ok: true, ... } or { ok: false, error }). See docs/server.md.
 import { createInterface } from "node:readline/promises";
-import { existsSync, readFileSync, statSync, writeFileSync, openSync, readSync, closeSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, statSync, writeFileSync, openSync, readSync, closeSync } from "node:fs";
 import { hostname } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -21,16 +21,18 @@ import { markdown, privateHere, scrub } from "./report.ts";
 import { applyAutostart, launch, openFolderCommand, resources, revealCommand, signInCommand } from "./system.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
+/** Left by `stop --remember` for the `resume` after an upgrade. */
+const RESUME_FILE = "resume.json";
 const dashboardRoot = join(here, "..", "..", "dashboard");
 
 // ---------- arguments ----------
 
-type Flags = { json: boolean; yes: boolean; follow: boolean; fix: boolean; start: boolean; firewall: boolean; values: Record<string, string> };
+type Flags = { json: boolean; yes: boolean; follow: boolean; fix: boolean; start: boolean; firewall: boolean; remember: boolean; values: Record<string, string> };
 const VALUE_FLAGS = ["--data-dir", "--mode", "--port", "--public-url", "--lan-address", "--at-sign-in"];
 
 export function parseArgs(argv: string[]): { words: string[]; flags: Flags } {
   const words: string[] = [];
-  const flags: Flags = { json: false, yes: false, follow: false, fix: false, start: false, firewall: false, values: {} };
+  const flags: Flags = { json: false, yes: false, follow: false, fix: false, start: false, firewall: false, remember: false, values: {} };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]!;
     if (a === "--json") flags.json = true;
@@ -39,6 +41,7 @@ export function parseArgs(argv: string[]): { words: string[]; flags: Flags } {
     else if (a === "--fix") flags.fix = true;
     else if (a === "--start") flags.start = true;
     else if (a === "--firewall") flags.firewall = true;
+    else if (a === "--remember") flags.remember = true;
     else if (VALUE_FLAGS.includes(a.split("=")[0]!)) {
       const [name, inline] = a.split(/=(.*)/s) as [string, string | undefined];
       const value = inline ?? argv[++i];
@@ -215,6 +218,7 @@ const print = (e: LogEntry) => process.stdout.write(jsonMode ? JSON.stringify(e)
 const HELP = `Usage: remote-server <command> [--json] [--data-dir <folder>]
 
   start | stop | restart          Run or stop the server in the background
+  stop --remember, resume         For the installer: stop for an upgrade, then start again if it was running
   restart --firewall              Also let your home network through Windows Firewall (Windows asks once)
   status                          State, address, uptime, connected computers, load
   setup [--mode lan|proxy|local] [--port n] [--public-url https://...] [--start]
@@ -473,7 +477,15 @@ async function main(argv: string[]) {
     }
     case "stop": {
       const r = await stopServer(paths);
+      if (flags.remember && r.stopped) writePrivateFile(join(paths.dataDir, RESUME_FILE), "{}");
       return done(r, r.stopped ? (r.forced ? "Remote Server stopped (it had to be ended by force)." : "Remote Server stopped.") : "Remote Server isn't running.");
+    }
+    case "resume": {
+      const marker = join(paths.dataDir, RESUME_FILE);
+      if (!existsSync(marker)) return done({ started: false }, []);
+      rmSync(marker, { force: true });
+      const r = await startServer(paths);
+      return done({ started: true, status: r.status }, "Remote Server started again.");
     }
     case "restart": {
       await stopServer(paths);
