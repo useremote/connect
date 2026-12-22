@@ -3,6 +3,7 @@
     "windows": { "nsis": { "template": "installer.nsi" } },
     "resources": {
       "target/engine/headless/Release/remote-engine.exe": "remote-engine.exe",
+      "target/uac-helper/release/remote-uac-helper.exe": "remote-uac-helper.exe",
       "target/installer/ENGINE_COMMIT.txt": "ENGINE_COMMIT.txt",
       "../../engine/backend/installer/drivers/vdd/MttVDD.inf": "vdd/MttVDD.inf",
       "../../engine/backend/installer/drivers/vdd/MttVDD.dll": "vdd/MttVDD.dll",

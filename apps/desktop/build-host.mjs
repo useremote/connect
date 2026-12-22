@@ -112,6 +112,10 @@ if (!existsSync(engine)) {
 verifyEngineCheckout("after the build");
 console.log(`Engine ${pinnedEngine} built.`);
 
+const helperTarget = join(desktop, "target", "uac-helper");
+run("cargo", ["build", "--release", "--locked", "--target-dir", helperTarget], join(desktop, "helper"));
+const uacHelper = join(helperTarget, "release", "remote-uac-helper.exe");
+
 if (installer) {
   // Tauri bundles the engine and this commit file through tauri.installer.conf.json.
   const commit = pinnedEngine;
@@ -145,6 +149,7 @@ if (installer) {
     const dir = join(desktop, "target", profile);
     if (!existsSync(join(dir, "remote-host.exe"))) continue;
     copyFileSync(engine, join(dir, "remote-engine.exe"));
+    copyFileSync(uacHelper, join(dir, "remote-uac-helper.exe"));
   }
   console.log("\nBuilt " + join(desktop, "target", "release", "remote-host.exe") + " with remote-engine.exe beside it.");
 }
