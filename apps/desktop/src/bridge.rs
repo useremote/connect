@@ -1192,7 +1192,7 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                             }
                             Some("keyframe") => {
                                 // Someone joined the stream as a viewer: ask the engine for a fresh keyframe, at most once
-                                // a second. Today's engine ignores the line; the dashboard replays its cached keyframe.
+                                // a second. The engine sends none by itself. The dashboard asks again until one arrives.
                                 if let Some(p) = process.as_mut().filter(|p| p.id == id) {
                                     if p.asked_keyframe.is_some_and(|at| at.elapsed() < Duration::from_secs(1)) { continue; }
                                     p.asked_keyframe = Some(Instant::now());

@@ -18,7 +18,7 @@ import { filesDenied, filesFrame, filesHost, filesMessage, filesServer, filesUpg
 import { backgroundTune, focusStage, focusTimings, fullTune, HELD_REASON, Holds, readTune, sameTune, type Tune, type TuneCeiling } from "../src/lib/stream-focus.ts";
 import { adminsAddDevices, enrollUpgrade, mayAddDevices, pairingRoutes, removeAfterLabel, REMOVE_AFTER, type RemoveAfter } from "./pairing.ts";
 import { administrators, notify, resolve } from "./notifications.ts";
-import { blocks, cacheMedia, mayTakeIdleSeat, mediaReady, newMedia, type Media, type Seat } from "./sessions.ts";
+import { blocks, mayAskKeyframe, mayTakeIdleSeat, watcherFrame, type Media, type Seat, type Watching } from "./sessions.ts";
 import { accessUntil, capabilities, grantFor, grantPermissions, isAccess, lower, maxAccess, mayTerminal, overrideRows, permissionsFor, permitsLine, policy, prunePermissions, rank, type Capabilities } from "./permissions.ts";
 
 // Close codes a viewer acts on. Only "host offline" and "access changed" are worth reconnecting after.
@@ -38,7 +38,7 @@ export const Close = {
 } as const;
 
 /** `access` is this session's mode: the one the viewer chose, lowered to their maximum. `pending` holds a stream waiting for the owner. */
-type Viewer = { /** What the person at the computer allowed when it asks before each connection. */ consent?: { clipboard: boolean; elevated: boolean }; admin: boolean; user: string; /** The viewer's permanent account id, fixed at connect so a later revocation can't change it. */ person: string; /** Whether they were the Owner when they connected: the Owner's stream has controls others' don't. */ primary: boolean; device: string; /** The server's journal key (Owner.id), not an account. */ owner: string; lastSwitch?: number; /** When this viewer last asked to switch the virtual display. */ lastVirtual?: number; /** When this viewer last asked for engine statistics. */ lastStats?: number; socket: WebSocket; token: string; deviceId: string; access: Access; id: string; prefix: Buffer; started: number; lastInput: number; until: number; client: string; ip: string;
+type Viewer = Watching & { /** What the person at the computer allowed when it asks before each connection. */ consent?: { clipboard: boolean; elevated: boolean }; admin: boolean; user: string; /** The viewer's permanent account id, fixed at connect so a later revocation can't change it. */ person: string; /** Whether they were the Owner when they connected: the Owner's stream has controls others' don't. */ primary: boolean; device: string; /** The server's journal key (Owner.id), not an account. */ owner: string; lastSwitch?: number; /** When this viewer last asked to switch the virtual display. */ lastVirtual?: number; /** When this viewer last asked for engine statistics. */ lastStats?: number; socket: WebSocket; token: string; deviceId: string; access: Access; id: string; prefix: Buffer; started: number; lastInput: number; until: number; client: string; ip: string;
   /** When the account file and permissions were last checked for this stream (permitted). */
   checked?: { stamp: string; at: number };
   inputGraceUntil?: number; grantId?: string; approved?: Access; caps: Capabilities; pending?: { codec: string; options: string; displayId: unknown; expires: number; /** Waiting for the person at the computer, not an administrator. */ local?: true };
@@ -132,10 +132,10 @@ function probeHost(socket: WebSocket) {
 }
 /**
  * `viewer` holds the host stream: its id and prefix name the engine's stream, and it controls unless its mode is View.
- * `watchers` are View only participants sharing that stream. `media` is what a joiner needs to start decoding, and
+ * `watchers` are View only participants sharing that stream. `media` is what a joiner is told about the picture, and
  * `restrict` is set while the controller keeps more viewers out (sessions.ts blocks).
  */
-type Host = { socket: WebSocket; identity?: DeviceIdentity; viewer?: Viewer; watchers: Viewer[]; media?: Media; restrict?: { role: Role; person: string };
+type Host = { socket: WebSocket; identity?: DeviceIdentity; viewer?: Viewer; watchers: Viewer[]; media?: Media; askedKeyframe?: number; restrict?: { role: Role; person: string };
   health?: Health; seen: number; credentialHash: string };
 const participantsOf = (host: Host) => host.viewer ? [host.viewer, ...host.watchers] : [...host.watchers];
 /** Whether `v` is still one of the host's participants (the holder or a watcher). */
@@ -560,7 +560,7 @@ function register(socket: WebSocket, deviceId: string, owner: string, name: stri
       const record = data.subarray(16);
       if (data[16] === 4) {
         if (data.length !== 21) return;
-        cacheMedia(host.media ??= newMedia(), record);
+        (host.media ??= {}).display = record;
         for (const v of audience()) if (v.socket.readyState === WebSocket.OPEN) v.socket.send(JSON.stringify({ displayId: data.readInt32BE(17) }));
         return;
       }
@@ -575,17 +575,21 @@ function register(socket: WebSocket, deviceId: string, owner: string, name: stri
       }
       if (data[16] === 6) {
         if (data.length !== 18 || data[17] > 2) return;
-        cacheMedia(host.media ??= newMedia(), record);
+        (host.media ??= {}).color = record;
         for (const v of audience()) if (v.socket.readyState === WebSocket.OPEN)
           v.socket.send(JSON.stringify({ colorFormat: data[17] === 1 ? "hdr" : data[17] === 2 ? "444" : "sdr" }));
         return;
       }
       // Clipboard and file transfer are the controller's alone.
       if (hostTransferFrame(viewer, record)) return;
-      if (data[16] === 1 || data[16] === 2) cacheMedia(host.media ??= newMedia(), record);
       for (const v of audience()) {
         // Audio frames are dropped here when privacy blocks sound, so hosts that ignore permissions still send none on.
         if (data[16] === 3 && !v.caps.audio) continue;
+        if (v.watcher) {
+          const frame = watcherFrame(v, data[16]!, v.socket.bufferedAmount);
+          if (frame.wantsKeyframe) askKeyframe(host, viewer);
+          if (!frame.send) continue;
+        }
         if (v.socket.bufferedAmount > 8_388_608) { stop(host, Close.ended, "Viewer too slow", v); continue; }
         if (v.socket.readyState === WebSocket.OPEN) v.socket.send(record);
       }
@@ -885,8 +889,8 @@ function proceed(host: Host, viewer: Viewer, codec: string, options: string, dis
 }
 
 /**
- * Joins a viewer to the running stream: records the session, sends the stream's codec and what a decoder needs to
- * start (the last keyframe and the deltas after it), and asks the host for a fresh keyframe. No engine starts.
+ * Joins a viewer to the running stream: records the session, sends the stream's codec, and asks the host for the
+ * keyframe their picture starts from (sessions.ts watcherFrame). No engine starts.
  */
 function watch(host: Host, viewer: Viewer) {
   const holder = host.viewer;
@@ -907,11 +911,17 @@ function watch(host: Host, viewer: Viewer) {
   viewer.socket.send(JSON.stringify({ codec: holder.codec, sessionId: viewer.id, access: viewer.access, displayId: display ?? -1,
     permissions: viewer.caps, liveTune: true, shared: true }));
   if (media?.color) viewer.socket.send(JSON.stringify({ colorFormat: media.color[1] === 1 ? "hdr" : media.color[1] === 2 ? "444" : "sdr" }));
-  if (mediaReady(media)) for (const frame of media!.frames) viewer.socket.send(frame);
-  // Remote Host passes this to the engine as a `keyframe` line. Today's engine ignores it, so the cache above is what
-  // lets a viewer start, and past its cap a viewer waits for the next keyframe.
-  if (host.socket.readyState === WebSocket.OPEN) host.socket.send(JSON.stringify({ op: "keyframe", id: holder.id }));
+  viewer.skipping = true;
+  askKeyframe(host, holder);
   announce(host, `${viewer.user} joined as a viewer`);
+}
+
+/** Asks the host's engine for a keyframe. Asked again while a watcher still waits, as the host drops requests that come too soon. */
+function askKeyframe(host: Host, holder: Viewer) {
+  const now = Date.now();
+  if (!mayAskKeyframe(host.askedKeyframe, now) || host.socket.readyState !== WebSocket.OPEN) return;
+  host.askedKeyframe = now;
+  host.socket.send(JSON.stringify({ op: "keyframe", id: holder.id }));
 }
 
 /** Starts a stream the viewer may run now: records it, tells the viewer its mode and permissions, and starts the host. */
@@ -930,7 +940,7 @@ function begin(host: Host, viewer: Viewer, codec: string, options: string, displ
   }
   activity(viewer.owner, viewer.user, "Session", viewer.access === "full" ? "Session started" : `Session started with ${viewer.access} access`, viewer.device, viewer.deviceId, viewer.ip);
   viewer.codec = codec;
-  host.media = newMedia();
+  host.media = {};
   viewer.socket.send(JSON.stringify({ codec, sessionId: viewer.id, access: viewer.access, displayId, permissions: viewer.caps, liveTune: host.health?.liveTune === true }));
   host.socket.send(JSON.stringify({ op: "start", id: viewer.id, admin: viewer.admin, access: viewer.engine, options, viewer: viewer.user, permissions: viewer.caps }));
   openRelay(viewer, { id: viewer.id, viewer: viewer.socket, host: host.socket,

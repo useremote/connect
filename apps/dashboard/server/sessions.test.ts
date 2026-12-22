@@ -8,11 +8,11 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { WebSocket } from "ws";
 import type { Grant } from "./store.ts";
-import { blocks, cacheMedia, mayTakeIdleSeat, MEDIA_CACHE_MAX, mediaReady, newMedia } from "./sessions.ts";
+import { blocks, mayAskKeyframe, mayTakeIdleSeat, WATCHER_BEHIND, watcherFrame, type Watching } from "./sessions.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "remote-sessions-"));
 const origin = "http://localhost:5173";
-Object.assign(process.env, { REMOTE_ORIGIN: origin, REMOTE_AUTH_FILE: join(dir, "auth.json"), REMOTE_TEST_HEARTBEAT_MS: "100" });
+Object.assign(process.env, { REMOTE_ORIGIN: origin, REMOTE_AUTH_FILE: join(dir, "auth.json"), REMOTE_TEST_HEARTBEAT_MS: "100000" });
 const { createApp } = await import("./app.ts");
 const { pairDevice } = await import("./pair-for-tests.ts");
 const { load, update, createSession, memberSession } = await import("./store.ts");
@@ -112,25 +112,22 @@ test("a controller's 'no more viewers' keeps out only its own rank and below", (
   assert.equal(mayTakeIdleSeat("Admin", "Owner"), true);
 });
 
-test("the media cache keeps the last keyframe and its deltas, and gives up past its cap", () => {
-  const media = newMedia();
-  cacheMedia(media, Buffer.from([2, 9]));
-  assert.equal(mediaReady(media), false, "a delta without a keyframe is useless");
-  cacheMedia(media, Buffer.from([1, 1]));
-  cacheMedia(media, Buffer.from([2, 2]));
-  cacheMedia(media, Buffer.from([3, 3]));
-  cacheMedia(media, Buffer.from([6, 1]));
-  assert.deepEqual(media.frames.map(f => [...f]), [[1, 1], [2, 2]], "audio is live only");
-  assert.deepEqual([...media.color!], [6, 1]);
-  cacheMedia(media, Buffer.from([1, 7]));
-  assert.deepEqual(media.frames.map(f => [...f]), [[1, 7]], "a new keyframe starts over");
-  cacheMedia(media, Buffer.alloc(MEDIA_CACHE_MAX, 2));
-  assert.equal(mediaReady(media), false, "past the cap a joiner waits for the next keyframe");
-  cacheMedia(media, Buffer.from([1, 8]));
-  assert.equal(mediaReady(media), true);
+test("a watcher starts at a keyframe, and one that falls behind skips to the next", () => {
+  const w: Watching = { skipping: true };
+  assert.deepEqual(watcherFrame(w, 2, 0), { send: false, wantsKeyframe: true }, "a delta is useless to a joiner");
+  assert.deepEqual(watcherFrame(w, 3, 0), { send: false, wantsKeyframe: false }, "no sound before the picture");
+  assert.deepEqual(watcherFrame(w, 1, 0), { send: true, wantsKeyframe: false });
+  assert.deepEqual(watcherFrame(w, 2, WATCHER_BEHIND), { send: true, wantsKeyframe: false });
+  assert.deepEqual(watcherFrame(w, 2, WATCHER_BEHIND + 1), { send: false, wantsKeyframe: false }, "a slow link skips and asks for nothing yet");
+  assert.deepEqual(watcherFrame(w, 1, WATCHER_BEHIND), { send: false, wantsKeyframe: false }, "not even a keyframe while the backlog drains");
+  assert.deepEqual(watcherFrame(w, 2, 0), { send: false, wantsKeyframe: true }, "caught up: a keyframe is wanted");
+  assert.deepEqual(watcherFrame(w, 1, 0), { send: true, wantsKeyframe: false });
+  assert.equal(mayAskKeyframe(undefined, 0), true);
+  assert.equal(mayAskKeyframe(1000, 2000), false, "Remote Host would drop it");
+  assert.equal(mayAskKeyframe(1000, 2100), true);
 });
 
-test("viewers share the controller's stream, start from its last keyframe, and send no input", { timeout: 15000 }, async () => {
+test("viewers share the controller's stream, start at a keyframe, and send no input", { timeout: 15000 }, async () => {
   const device = await pair("Shared");
   const control = member("ctl", device.id, "user"), watcher = member("watch", device.id, "user");
   try {
@@ -154,13 +151,18 @@ test("viewers share the controller's stream, start from its last keyframe, and s
     const seen = await view.take(m => Array.isArray(m.participants));
     assert.equal((seen.participants as { you?: boolean; seat: string }[]).find(p => p.you)?.seat, "view");
     await wait(50);
-    assert.deepEqual(view.binary.map(b => [...b]), [[1, 0xaa], [2, 0xbb]], "a joiner starts from the cached keyframe");
+    device.host.send(record(id, 2, 0xb0));
+    await wait(1150);
+    device.host.send(record(id, 2, 0xb1));
+    assert.equal((await device.op("keyframe")).id, id, "asked again while the joiner still waits");
+    assert.deepEqual(view.binary, [], "a joiner gets nothing it can't decode");
+    device.host.send(record(id, 1, 0xab));
 
     device.host.send(record(id, 2, 0xcc));
     device.host.send(record(id, 3, 0xdd));
     await wait(80);
-    assert.deepEqual(ctl.binary.map(b => [...b]), [[1, 0xaa], [2, 0xbb], [2, 0xcc], [3, 0xdd]]);
-    assert.deepEqual(view.binary.slice(2).map(b => [...b]), [[2, 0xcc], [3, 0xdd]], "fanned out, not encoded again");
+    assert.deepEqual(ctl.binary.map(b => [...b]), [[1, 0xaa], [2, 0xbb], [2, 0xb0], [2, 0xb1], [1, 0xab], [2, 0xcc], [3, 0xdd]]);
+    assert.deepEqual(view.binary.map(b => [...b]), [[1, 0xab], [2, 0xcc], [3, 0xdd]], "fanned out, not encoded again");
 
     // Only the controller's input reaches the host. A viewer's is dropped without ending its session.
     view.viewer.send("move 1 1");
