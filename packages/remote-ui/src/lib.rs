@@ -163,6 +163,7 @@ pub fn title_bar_with<M: Clone>(cx: &mut Cx<M>, brand: &str, title: &str, badge:
     } else {
         ghost_icon(close_glyph(), close_label)
     };
+    let divider = badge.as_ref().map(|_| span().class("mx-1.5 h-4 w-px bg-kumo-line"));
     keyed(
         "titlebar",
         el("header")
@@ -175,7 +176,7 @@ pub fn title_bar_with<M: Clone>(cx: &mut Cx<M>, brand: &str, title: &str, badge:
             .child(span().class("text-base font-semibold text-kumo-default").text(title))
             .child(div().class("flex-1 self-stretch"))
             .child_opt(badge)
-            .child(span().class("mx-1.5 h-4 w-px bg-kumo-line"))
+            .child_opt(divider)
             .child(
                 div()
                     .class("flex items-center gap-1")
@@ -357,7 +358,7 @@ pub enum DialogSize {
     Xl,
 }
 
-/// Kumo's Dialog: a blurred backdrop and the popup, keyed as a modal. `class` is what the app passes to
+/// Kumo's Dialog: a dimmed backdrop and the popup, keyed as a modal. `class` is what the app passes to
 /// `<Dialog className>`; `dismiss` is sent by Escape and by a press outside it.
 pub fn dialog<M: Clone>(cx: &mut Cx<M>, key: &str, size: DialogSize, class: &str, dismiss: Option<M>, children: Vec<Node>) -> Node {
     cx.modal(key, dismiss);
@@ -369,15 +370,15 @@ pub fn dialog<M: Clone>(cx: &mut Cx<M>, key: &str, size: DialogSize, class: &str
         DialogSize::Xl => "sm:w-[48rem]",
     };
     div()
-        .class("absolute inset-0 z-10")
-        .child(div().class("absolute inset-0 bg-black/35 opacity-80 backdrop-blur-[8px]"))
+        .class("absolute inset-0 z-10 flex flex-col items-center pt-8 sm:pt-16")
+        .child(div().class("absolute inset-0 bg-kumo-recessed opacity-80"))
         .child(keyed(
             key,
             el("div")
                 .attr("role", "dialog")
                 .attr("data-kumo-scrollbar", "none")
                 .class(format!(
-                    "overflow-hidden shadow-none ring ring-kumo-line absolute top-8 left-1/2 sm:top-16 w-full max-w-[calc(100vw-2rem)] sm:max-h-[calc(100dvh-6rem)] -translate-x-1/2 overflow-x-hidden rounded-xl bg-kumo-base text-kumo-default {w} {class}"
+                    "overflow-hidden shadow-none ring ring-kumo-line relative shrink-0 w-full max-w-[calc(100vw-2rem)] sm:max-h-[calc(100dvh-6rem)] overflow-x-hidden rounded-xl bg-kumo-base text-kumo-default {w} {class}"
                 ))
                 .children(children),
         ))
