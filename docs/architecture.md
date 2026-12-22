@@ -34,12 +34,13 @@ Browser (Preact) ---- HTTPS ----> Reverse proxy ---- HTTP ----> Dashboard server
                                                               state: auth.json in a per-user data folder, activity journal beside it
 
 Host app window ---- in process ----> Rust commands
-                                     status, start, stop, check_pairing_code, pair_with_code, take_pair_link,
-                                     consent_status, consent_answer, unpair, forget_pairing, edit_device, set_startup, export_diagnostics, disconnect, reconnect,
-                                     lock, unlock, save_settings, set_power_permission,
-                                     set_terminal_permission, end_terminal, transfer_status,
-                                     set_transfer_policy, cancel_transfer, send_file, quit_app,
-                                     check_update, install_update, open_release
+                                     status, set_connections, disconnect, reconnect, lock, unlock,
+                                     check_pairing_code, pair_with_code, take_pair_link, unpair, edit_device,
+                                     consent_answer, end_participant, end_terminal,
+                                     save_settings, set_startup, set_level, set_power_permission,
+                                     set_terminal_permission, set_transfer_policy, cancel_transfer, send_file,
+                                     run_checks, apply_fix, report, check_update, install_update, open_release
+                                     (the full list is dispatch in src/main.rs)
                                      state: device.json, connection.json, settings.json, power.json,
                                      terminal.json, transfer.json, emergency-lock, Credential Manager
 
@@ -54,6 +55,46 @@ Dashboard server, Host app ---- HTTPS ----> api.github.com (release check)
 ```
 
 The host app connects out to the dashboard over WebSocket: `/api/enroll` while pairing, then `/api/host` with its device credential. The dashboard relays frames from the host to the viewer's browser and checked input back. See [pairing](security.md#pairing-and-device-credentials). Each heartbeat carries a health report: whether capture is on, host uptime, engine and app uptime while they run, CPU and memory load, the monitors, and the OS name and Remote Host version. The dashboard shows the fields a host reports and hides the rest.
+
+The host app's window reads `status` when the host says something changed, so nothing polls while it is hidden or idle. Settings apply as they are switched, one after another. While someone is connected, or a request to connect waits, the host only takes changes that allow less.
+
+## Shared sessions
+
+One person controls a computer and any number of others watch the same stream (`sessions.ts`, `devices.ts`). The engine encodes once and the server copies the video to each viewer.
+
+- **Joining.** A new viewer gets no video until a keyframe arrives, since it has nothing to decode against. The server asks the host with `{"op":"keyframe","id"}` until one comes. The host passes on at most one request a second, as the engine line `keyframe`.
+- **Falling behind.** A viewer with more than 4 MB of unsent video skips ahead: it gets nothing until it has caught up and the next keyframe arrives. Nobody else is slowed down.
+- **Who is there.** The server sends the host `{"op":"participants","list"}` with each person's id, name and seat (`control` or `view`). The window and the notification area show them, and the person at the computer can disconnect anyone with `participant-end`.
+- **Changing seats.** When the controller leaves or is taken over, the stream restarts and the others are told to rejoin.
+
+The server closes a WebSocket with one of these codes (`Close` in `devices.ts`):
+
+| Code | Sent to | Meaning |
+| --- | --- | --- |
+| 4000 | Host | Another connection from the same computer replaced this one |
+| 4001 | Viewer | Ended: stopped, revoked, expired or idle |
+| 4003 | Viewer, pairing | Refused, or approval denied. While pairing: a wrong, used, withdrawn or expired code |
+| 4005 | Viewer | Their access fell below this session's mode: connect again with the lower one |
+| 4009 | Viewer | Someone else is connected |
+| 4012 | Viewer | The computer is offline |
+| 4013 | Viewer | The tab stayed in the background. The session is held for them |
+| 4014 | Viewer | The shared stream restarted: connect again |
+| 4401 | Host | The computer was removed: forget the credential |
+| 4426 | Pairing | Remote Host or the dashboard needs an update |
+
+## Windows' own screens and local prompts
+
+Windows shows permission prompts, the lock screen and other security screens on a desktop that remote input can't reach. While a stream runs, the host app looks at which desktop receives input, about three times a second and whenever Windows reports a switch (`secure_desktop.rs`).
+
+- At the first look that isn't the ordinary desktop, input stops reaching the engine and held keys and buttons are released. They are released again when the ordinary desktop is back. An engine that doesn't take the release is ended.
+- At the second look in a row, the host sends `{"op":"secure-desktop","reason"}` with `uac`, `locked` or `other`, and `null` when input goes on. The health report carries the same as `secureDesktop`. The server also drops input meanwhile and tells viewers `{"secureDesktop": reason}`.
+- The health report's `adminInput` says whether remote input reaches administrator windows. Remote Host doesn't start itself as administrator, because it runs from a folder the user can write to. `adminInput` is false, and the server lowers Administrative sessions to Control.
+
+Input also waits, with held keys released first, while the window asks about a connection and for half a second after, so someone already connected can't answer for the person at the computer. An answer names the request it was shown for and counts for no other.
+
+## Notifications
+
+`notifications.ts` keeps a list for each member, in memory with a small copy on disk: at most 50 items each, for 30 days. The kinds are `assistance`, `approval`, `device`, `control`, `presence` and `security`. An item that asks for something starts pending and ends once, for everyone who got it. The page reads `GET /api/notifications`, marks items with `POST /api/notifications/read` and follows changes over server-sent events at `GET /api/notifications/stream`.
 
 ## Modules
 
@@ -73,7 +114,7 @@ Dashboard server (`apps/dashboard/server`), beyond sign-in and the device relay 
 - `browsers.ts`: a signed-in person's own browser sessions, which they can sign out.
 - `server-config.ts`, `tls.ts`, `backup.ts`, `managed.ts`, `diagnostics.ts`, `diagnostics-routes.ts`: Remote Server's `server.json`, the `lan` mode certificate, `.rsbak` backups, what a running server does for the CLI (log file, status file, stop request, daily backup), and the checks and repairs shared with the CLI and the owner's `/api/diagnostics`.
 
-Host app (`apps/desktop/src`): `policy.rs` (viewer permissions), `power.rs` (power actions), `wake.rs` (adapter reports and magic packets), `terminal.rs` (PowerShell terminal in a pseudoconsole), `settings.rs` (`settings.json` and the emergency lock), `transfer.rs` (clipboard and files), `virtual_display.rs` (the virtual display, see [below](#virtual-display)) and `tray.rs` (notification area icon, notifications, single instance), `pairing_code.rs` and `deeplink.rs` (pairing codes and links), `consent.rs` (ask before each connection), beside `bridge.rs`, `credstore.rs`, `platform.rs` and `updates.rs`.
+Host app (`apps/desktop/src`): `policy.rs` (viewer permissions), `power.rs` (power actions), `wake.rs` (adapter reports and magic packets), `terminal.rs` (PowerShell terminal in a pseudoconsole), `settings.rs` (`settings.json` and the lock behind Block all connections), `transfer.rs` (clipboard and files), `virtual_display.rs` (the virtual display, see [below](#virtual-display)) and `tray.rs` (notification area icon, notifications, single instance), `pairing_code.rs` and `deeplink.rs` (pairing codes and links), `consent.rs` (ask before each connection), `secure_desktop.rs` and `elevation.rs` (see [above](#windows-own-screens-and-local-prompts)), `awake.rs` (keeps the computer awake while it is plugged in and takes connections, if that is on), `log.rs`, `redact.rs` and `report.rs` (a small local log and Copy report, both without names, addresses and secrets), beside `bridge.rs`, `credstore.rs`, `platform.rs` and `updates.rs`.
 
 Dashboard page (`apps/dashboard/src`): `pages/` for devices, sessions, the connect and session pages, history, files, terminal, users, settings and account; `lib/stream.ts` and `lib/stream-adapt.ts` for the viewer and its adaptation; `lib/shortcuts.ts` (custom shortcuts), `lib/native-touch.ts`, `lib/preferences.ts` (viewer settings backup) and `lib/vt.ts` (the terminal's small VT emulator).
 
@@ -87,7 +128,11 @@ The host app can add a screen that isn't a physical monitor. Viewers stream it a
 - **The monitor menu.** The viewer's monitor button lists physical monitors and virtual displays as two groups. The owner can add or delete a virtual display while the stream allows display changes. Click the trash icon on the display row twice to delete it.
 - **Size and orientation.** A size the viewer names is the size of the stream. The engine only streams a frame larger than its display when asked to, and the dashboard asks for every named size (an older build clamped a 1080p monitor asked for 2560 x 1440 to 1080p). On a virtual display the owner's choice also remakes the display at that size, with any width and height from 480 to 4096 pixels, and can turn it (landscape or portrait). A physical monitor is never remade: its orientation is shown and the other choices say why they are off. A portrait display takes the sizes turned.
 - **The host's pointer.** A viewer's relative pointer motion stops at the edge of the streamed display, and switching displays leaves the host's pointer where it is.
-- **Uninstall.** Uninstalling Remote Host removes the driver it installed (another UAC prompt) and its folder under Program Files. Updates leave it alone. A driver installed some other way is left installed; to remove it by hand: in Device Manager, open **Display adapters**, right-click **Virtual Display Driver**, choose **Uninstall device**, and select the option to remove the driver. Or, in an administrator terminal, run `pnputil /enum-devices /class Display` and `pnputil /remove-device <instance id>` for the Virtual Display Driver, then `pnputil /enum-drivers`, find the `oemNN.inf` whose original name is `mttvdd.inf`, and run `pnputil /delete-driver oemNN.inf /uninstall /force`. Then delete `C:\VirtualDisplayDriver` if it exists.
+- **Uninstall.** Uninstalling Remote Host removes the driver it installed (another UAC prompt), its folder under Program Files, and `C:\VirtualDisplayDriver` if an administrator owns it and nothing but the driver's settings file is in it. Updates leave it alone. A driver installed some other way is left installed; to remove it by hand: in Device Manager, open **Display adapters**, right-click **Virtual Display Driver**, choose **Uninstall device**, and select the option to remove the driver. Or, in an administrator terminal, run `pnputil /enum-devices /class Display` and `pnputil /remove-device <instance id>` for the Virtual Display Driver, then `pnputil /enum-drivers`, find the `oemNN.inf` whose original name is `mttvdd.inf`, and run `pnputil /delete-driver oemNN.inf /uninstall /force`. Then delete `C:\VirtualDisplayDriver` if it exists.
+
+## Updating and uninstalling the host app
+
+An update runs the installer quietly (`/P /UPDATE /R`): it shows progress, asks nothing, starts Remote Host again and never changes what people may do on the computer. Uninstalling keeps the settings and the pairing unless the person ticks the box to delete them. Then the uninstaller runs `remote-host.exe --unpair`, which opens no window and tells the dashboard to remove the computer, waiting up to 10 seconds. `%ProgramData%\Remote\host-policy.json` always stays, so installing again can't allow more than an administrator chose.
 
 ## Trust boundaries
 
