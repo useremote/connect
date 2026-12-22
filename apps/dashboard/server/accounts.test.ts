@@ -209,7 +209,10 @@ test("ownership moves to an approved account after confirming it, and the old Ow
   assert.deepEqual(d.grants.filter(g => g.userId === "heir").map(g => [g.deviceId, g.access]), [["desk", "user"]], "the new Owner has what they had before, and nothing more");
 
   // The old Owner's browser stays signed in, as an Admin; they can't hand ownership back or on.
-  const session = await (await api("/api/auth/session", "GET", undefined, owner)).json() as { me: { username: string; role: string } };
+  const session = await (await api("/api/auth/session", "GET", undefined, owner)).json() as { me: { username: string; role: string }; passkeysWork: boolean };
+  assert.equal(session.passkeysWork, true);
+  const { passkeysWork } = await import("./auth.ts");
+  assert.deepEqual([{ tls: true, rpID: "remote.local" }, { tls: false, rpID: "192.168.1.2" }, { tls: false, rpID: "[::1]" }, { tls: false, rpID: "remote.example.com" }].map(passkeysWork), [false, false, false, true]);
   assert.deepEqual([session.me.username, session.me.role], ["owner", "Admin"]);
   assert.equal((await post({ userId: "deputy", confirm: "deputy" })).status, 403);
   // The new Owner signs in with the password they had.

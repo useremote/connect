@@ -23,6 +23,7 @@ import { adminsAddDevices, enrollUpgrade, mayAddDevices, pairingRoutes, removeAf
 import { notify, pending, resolve } from "./notifications.ts";
 import { blocks, mayAskKeyframe, mayTakeIdleSeat, watcherFrame, type Media, type Seat, type Watching } from "./sessions.ts";
 import { accessUntil, capabilities, devicePermissionRoutes, fullAccess, managesDevice, maxAccess, mayTerminal, permissionsFor, permitsLine, policy, type Capabilities } from "./permissions.ts";
+import { testValue } from "./testing.ts";
 
 // Close codes a viewer acts on. Only "host offline" and "access changed" are worth reconnecting after.
 export const Close = {
@@ -194,7 +195,7 @@ const denied = () => new HttpError(403, "You don't have access to this device.")
 const session = (req: IncomingMessage) => cookies(req)[config.sessionCookie];
 const DEVICE_TYPES = ["desktop", "laptop", "server", "mini-pc", "monitor", "tv", "console", "tablet", "phone", "vm"];
 /** How long the person at the computer has to answer before a connection is refused. Remote Host gives up first. */
-const CONSENT_MS = Number(process.env.REMOTE_TEST_CONSENT_MS) || 65_000;
+const CONSENT_MS = Number(testValue("CONSENT_MS")) || 65_000;
 
 export { clientAddress };
 
@@ -238,8 +239,8 @@ function sessionCaps(d: AuthData, token: string, id: string, mode: Access, parti
   return participant?.watcher ? watcherCaps(caps) : caps;
 }
 
-const APPROVAL_MS = Number(process.env.REMOTE_TEST_APPROVAL_MS) || 120_000;
-const DENIAL_COOLDOWN_MS = Number(process.env.REMOTE_TEST_DENIAL_MS) || 60_000;
+const APPROVAL_MS = Number(testValue("APPROVAL_MS")) || 120_000;
+const DENIAL_COOLDOWN_MS = Number(testValue("DENIAL_MS")) || 60_000;
 /** When each person may next ask to stream a device after the owner denied them, by person and device. */
 const denials = new Map<string, number>();
 const RESUME_MS = 300_000;
@@ -1029,7 +1030,7 @@ function permitted(host: Host, viewer: Viewer): Capabilities | undefined {
 /** Ping every socket so dead connections close and both ends can reconnect. */
 // Sockets from handleUpgrade never emit "connection", so each one is first seen here: it gets its pong
 // listener and one interval to answer. Only a socket that missed a ping is closed.
-const HEARTBEAT_MS = Number(process.env.REMOTE_TEST_HEARTBEAT_MS) || 15_000;
+const HEARTBEAT_MS = Number(testValue("HEARTBEAT_MS")) || 15_000;
 function heartbeat(...servers: WebSocketServer[]) {
   const seen = new WeakSet<WebSocket>();
   const alive = new WeakSet<WebSocket>();

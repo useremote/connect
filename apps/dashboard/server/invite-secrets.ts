@@ -80,8 +80,3 @@ export function openInvite(digest: string, sealed: string | undefined): InviteSe
     return undefined;
   }
 }
-
-/** For tests that swap the account file. */
-export function forgetInviteKey() {
-  cached = undefined;
-}

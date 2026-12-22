@@ -532,43 +532,20 @@ test("personal settings are validated and isolated from the server and other use
     assert.equal((await api("/api/devices/" + id, "PATCH", { name: "Changed" }, member)).status, 403);
     const dashboard = async (as: string) => (await api("/api/dashboard", "GET", undefined, as)).json() as Promise<{ personal: Record<string, unknown> }>;
     const personal = (await dashboard(member)).personal;
-    assert.deepEqual([personal.theme, personal.fullscreen_on_start, personal.check_updates, personal.stream_fps, personal.mouse_sensitivity], ["light", true, true, 30, 1.2]);
-    assert.equal((await dashboard(other)).personal.theme, "dark");
-    assert.equal((await dashboard(owner)).personal.theme, "dark");
+    assert.deepEqual([personal.theme, personal.fullscreen_on_start, personal.check_updates, personal.stream_fps, personal.mouse_sensitivity], ["light", false, false, 30, 1], "what the page no longer offers is ignored");
+    assert.equal((await dashboard(other)).personal.theme, "system");
+    assert.equal((await dashboard(owner)).personal.theme, "system");
     // Touchscreen input was removed. Its old keys are ignored, whether a page sends them or they are saved.
     assert.equal((await api("/api/preferences", "PUT", { touch_input: "native", touch_screen: true, touch_sensitivity: 3, stream_fps: 30 }, member)).status, 200);
-    update(d => { const m = d.members?.find(m => m.id === "pref-viewer"); if (m) m.preferences = { ...m.preferences, touch_input: "native", touch_screen: true }; });
+    update(d => { const m = d.members?.find(m => m.id === "pref-viewer"); if (m) m.preferences = { ...m.preferences, touch_input: "native", touch_screen: true, clock: "24h", connect_access: "full" };
+      Object.assign(d.server, { stream_fps: 24, video_codec: "hevc" }); });
+    assert.deepEqual(load().members!.find(m => m.id === "pref-viewer")!.preferences, { theme: "light", stream_fps: 30 }, "dropped when the file is read");
+    assert.ok(!("stream_fps" in load().server) && !("video_codec" in load().server));
     const cleaned = (await dashboard(member)).personal;
     for (const key of ["touch_input", "touch_screen", "touch_sensitivity"]) assert.equal(key in cleaned, false, key);
     assert.equal(cleaned.stream_fps, 30);
     assert.equal(load().devices.find(d => d.id === id)?.name, "Personal settings");
     assert.equal(load().server.max_allowed_frame_rate, 45);
-  } finally {
-    host.terminate();
-    await api("/api/devices/" + id, "DELETE");
-  }
-});
-
-test("the default connection access is validated per role and stays personal", async () => {
-  const { host, id } = await pair("Default access");
-  const member = grant("access-user", id, "user");
-  update(d => {
-    d.members = [...d.members ?? [], { id: "access-user", username: "access-user", name: "Access user", createdAt: new Date().toISOString() }];
-  });
-  try {
-    const dashboard = async (as: string) => (await api("/api/dashboard", "GET", undefined, as)).json() as Promise<{ personal: Record<string, unknown> }>;
-    assert.equal((await dashboard(member)).personal.connect_access, "view", "View Only until chosen");
-    assert.equal((await api("/api/preferences", "PUT", { connect_access: "bogus" }, member)).status, 400);
-    assert.equal((await api("/api/preferences", "PUT", { connect_access: 3 }, member)).status, 400);
-    assert.equal((await api("/api/preferences", "PUT", { connect_access: "full" }, member)).status, 400, "a user never gets Admin Control as the default");
-    assert.equal((await dashboard(member)).personal.connect_access, "view");
-    assert.equal((await api("/api/preferences", "PUT", { connect_access: "user" }, member)).status, 200);
-    assert.equal((await dashboard(member)).personal.connect_access, "user");
-    assert.equal((await dashboard(owner)).personal.connect_access, "view", "other people keep their own");
-    assert.equal((await api("/api/preferences", "PUT", { connect_access: "full" })).status, 200, "the owner may choose Admin Control");
-    assert.equal((await dashboard(owner)).personal.connect_access, "full");
-    assert.equal((await dashboard(member)).personal.connect_access, "user");
-    assert.equal((await api("/api/preferences", "PUT", { connect_access: "view" })).status, 200);
   } finally {
     host.terminate();
     await api("/api/devices/" + id, "DELETE");

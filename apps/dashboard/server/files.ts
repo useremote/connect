@@ -28,6 +28,7 @@ import { authStamp, hashToken, identity, load, type AuthData } from "./store.ts"
 import { accessUntil, capabilities, fullAccess, managesDevice, maxAccess, policy } from "./permissions.ts";
 import { activity, clientAddress, clientName, filesAudit } from "./activity.ts";
 import { Pipe } from "./transfer.ts";
+import { testValue } from "./testing.ts";
 
 /** Close codes the page reads: ended, refused, or the computer went away. */
 const CLOSED = 4001;
@@ -41,7 +42,7 @@ const MESSAGES_PER_SECOND = 50;
 const MESSAGE_BURST = 200;
 /** Bytes queued for a browser past which a download stops. */
 const BROWSER_BACKLOG = 4 * 1024 * 1024;
-const ANSWER_MS = Number(process.env.REMOTE_TEST_FILES_ANSWER_MS) || OPEN_MS;
+const ANSWER_MS = Number(testValue("FILES_ANSWER_MS")) || OPEN_MS;
 
 type CloseReason = "owner" | "signed-out" | "denied" | "removed" | "disconnected" | "disabled" | "idle" | "error" | "refused";
 const CLOSE_TEXT: Record<CloseReason, string> = {

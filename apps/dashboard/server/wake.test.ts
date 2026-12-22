@@ -14,7 +14,7 @@ const dir = mkdtempSync(join(tmpdir(), "remote-wake-"));
 const authFile = join(dir, "auth.json");
 const origin = "http://localhost:5173";
 Object.assign(process.env, { REMOTE_ORIGIN: origin, REMOTE_AUTH_FILE: authFile, REMOTE_TEST_HEARTBEAT_MS: "100000",
-  REMOTE_TEST_WAKE_ANSWER_MS: "300", REMOTE_TEST_WAKE_SETTLE_MS: "300" });
+  REMOTE_TEST_WAKE_ANSWER_MS: "300", REMOTE_TEST_WAKE_SETTLE_MS: "1200" });
 delete process.env.REMOTE_WAKE_DIRECT;
 const { createApp } = await import("./app.ts");
 const { pairDevice } = await import("./pair-for-tests.ts");
@@ -302,13 +302,13 @@ test("a finished empty report clears a computer's details, one still being read 
   assert.equal(stored()!.updatedAt, first);
   assert.deepEqual(macs(), [a.mac]);
   // ...then the latest list is.
-  await wait(300);
+  await wait(1200);
   report(host, { adapters: [a, b] });
   await settle();
   assert.deepEqual(macs(), [a.mac, b.mac]);
   const written = stored()!.updatedAt;
   // The same adapters in another order aren't a change.
-  await wait(300);
+  await wait(1200);
   report(host, { adapters: [b, a] });
   await settle();
   assert.equal(stored()!.updatedAt, written);
@@ -317,7 +317,7 @@ test("a finished empty report clears a computer's details, one still being read 
   await settle();
   assert.deepEqual(macs(), [a.mac, b.mac]);
   // Finished with no usable adapter: cleared, so no stale address is offered.
-  await wait(300);
+  await wait(1200);
   report(host, { adapters: [] });
   await settle();
   assert.equal(stored(), undefined);

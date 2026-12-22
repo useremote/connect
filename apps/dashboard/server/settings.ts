@@ -1,10 +1,11 @@
 import { encoderTuning, readEncoderGpu, resolutionLimit } from "@remote/engine-client";
-import { allows, deviceFields, globalFields, connectAccessOptions, personalFields, sessionFields, type Field } from "../src/lib/settings.ts";
-import { defaultDeviceSettings, normalizeSettings, defaultSessionSettings, type PersonalSettings, type SettingValue } from "../src/lib/types.ts";
+import { allows, deviceFields, globalFields, personalFields, sessionFields, type Field } from "../src/lib/settings.ts";
+import { normalizeSettings, defaultSessionSettings, type PersonalSettings, type SettingValue } from "../src/lib/types.ts";
 import { HttpError, cookies, jsonBody, send, type Routes } from "./http.ts";
 import { config } from "./config.ts";
 import { accountFor } from "./members.ts";
-import { identity, memberAccount, ownerUserId, roleOf, update, type AuthData, type Person } from "./store.ts";
+import { NOT_SERVER, PREFERENCES } from "./stored-settings.ts";
+import { identity, memberAccount, ownerUserId, update, type AuthData, type Person } from "./store.ts";
 import { focusTimingsProblem } from "../src/lib/stream-focus.ts";
 
 // Settings of the old Moonlight Web engine. Old clients and saved files may still send them; they are dropped.
@@ -49,7 +50,7 @@ export function checkedSettings(scope: "global" | "device", raw: unknown) {
   const fields = scope === "global" ? globalFields : deviceFields;
   const out: Record<string, SettingValue> = {};
   for (const [key, value] of Object.entries(raw)) {
-    if (removedKeys.has(key)) continue;
+    if (removedKeys.has(key) || (scope === "global" && NOT_SERVER.has(key))) continue;
     const field = fields.find(f => f.key === key);
     if (!field || !valid(field, value)) throw new HttpError(400, "Unknown or invalid setting.");
     try {
@@ -67,22 +68,21 @@ export function checkedSettings(scope: "global" | "device", raw: unknown) {
   return out;
 }
 
-export function preferences(d: AuthData, person: Person): PersonalSettings {
+/** What the page gets: the person's preferences over the defaults, and whether to tell them about updates. */
+export function preferences(d: AuthData, person: Person): Omit<PersonalSettings, "connect_access" | "clock"> {
   const owner = person.id === ownerUserId(d);
   const saved = owner ? d.ownerPreferences : memberAccount(d, person.id)?.preferences;
-  const defaults: PersonalSettings = { ...normalizeSettings(defaultSessionSettings, d.server),
-    theme: "dark", clock: "12h", check_updates: owner && d.server.check_updates !== false, fullscreen_on_start: d.server.fullscreen_on_start === true, connect_access: "view" };
-  return normalizeSettings(defaults, saved);
+  return { ...normalizeSettings({ ...defaultSessionSettings, theme: "system" }, saved), check_updates: owner && d.server.check_updates !== false, fullscreen_on_start: false } as Omit<PersonalSettings, "connect_access" | "clock">;
 }
 
-const removedPreferences = new Set(["touch_input", "touch_screen", "touch_sensitivity"]);
+/** Preferences the page once had. One from before still sends them: ignored. */
+const removedPreferences = new Set([...[...personalFields, ...sessionFields].map(f => f.key).filter(key => !PREFERENCES.has(key)), "clock", "connect_access", "check_updates", "fullscreen_on_start", "touch_input", "touch_screen", "touch_sensitivity"]);
 
 export const preferenceRoutes: Routes = {
   "PUT /api/preferences": async (req, res) => {
     const raw = await jsonBody<Record<string, unknown>>(req);
     const next: Record<string, SettingValue> = {};
     for (const [key, value] of Object.entries(raw)) {
-      // Touchscreen input was removed. A page from before still sends its keys: ignored, like the saved ones.
       if (removedPreferences.has(key)) continue;
       const field = [...personalFields, ...sessionFields].find(f => f.key === key);
       if (!field || !valid(field, value)) throw new HttpError(400, "Unknown or invalid personal preference.");
@@ -92,7 +92,6 @@ export const preferenceRoutes: Routes = {
     const saved = update(d => {
       const person = identity(token, d);
       if (!person) throw new HttpError(401, "Sign in again.");
-      if (!connectAccessOptions(roleOf(d, person.id) !== "User").includes(String(next.connect_access ?? "view"))) throw new HttpError(400, "Your role can't use that default access.");
       if (person.id === ownerUserId(d)) d.ownerPreferences = { ...d.ownerPreferences, ...next };
       else {
         const member = accountFor(d, person.id);
@@ -103,11 +102,3 @@ export const preferenceRoutes: Routes = {
     send(res, 200, saved);
   },
 };
-
-export function deviceDefaults(server: Record<string, unknown>) {
-  return normalizeSettings(defaultDeviceSettings, server);
-}
-
-export function publicDefaults(server: Record<string, unknown>) {
-  return Object.fromEntries(globalFields.filter(f => f.key !== "check_updates" && f.key !== "fullscreen_on_start").map(f => [f.key, server[f.key]]));
-}

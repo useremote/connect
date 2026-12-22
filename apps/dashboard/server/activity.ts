@@ -8,6 +8,7 @@ import { randomUUID } from "node:crypto";
 import type { IncomingMessage } from "node:http";
 import { config } from "./config.ts";
 import { ACTIVITY_SCHEMA, activityFile, refuseNewerActivity } from "./data-dir.ts";
+import { testValue } from "./testing.ts";
 
 /** The peer address. Behind a reverse proxy (proxy mode, or REMOTE_TRUST_PROXY=1) the last X-Forwarded-For hop. */
 export function clientAddress(req: IncomingMessage) {
@@ -37,14 +38,14 @@ const MODES: readonly string[] = ["full", "user", "view"];
 const SECURITY: readonly string[] = ["Sign-in", "Pairing", "Invite", "User", "History", "Power", "Settings", "Terminal", "Files", "Security"];
 const SECURITY_SQL = SECURITY.map(t => `'${t}'`).join(",");
 /** Ordinary activity rows kept. Security rows are never pruned, so a flood of sessions cannot erase them. */
-const ORDINARY_KEEP = Number(process.env.REMOTE_TEST_ORDINARY_KEEP) || 50_000;
+const ORDINARY_KEEP = Number(testValue("ORDINARY_KEEP")) || 50_000;
 /**
  * Routine events kept per person, for sign-ins and for the terminal: successful member sign-ins, sign-outs, and refused attempts to
  * reach a terminal the account doesn't have. A member signing in and out or retrying the terminal in a loop could otherwise grow
  * the journal without limit and bury the owner's other security events. The cap is applied as each one is recorded,
  * and they are listed apart from other security events. Every other security event is still never pruned.
  */
-const ROUTINE_KEEP = Number(process.env.REMOTE_TEST_ROUTINE_KEEP) || 500;
+const ROUTINE_KEEP = Number(testValue("ROUTINE_KEEP")) || 500;
 const ROUTINE: readonly (readonly [Category, string])[] = [["Sign-in", "Member signed in"], ["Sign-in", "Signed out"],
   ["Terminal", "Terminal refused: not allowed"], ["Terminal", "Terminal refused: not the owner"]];
 const ROUTINE_SQL = "(" + ROUTINE.map(([tag, text]) => `(tag='${tag}' AND text='${text}')`).join(" OR ") + ")";
@@ -235,8 +236,6 @@ function prefix(ip: string, groups: number) {
 
 /** The address refused sign-ins are counted against: an IPv4 address, or the /64 network of an IPv6 address. */
 export const failureClient = (ip: string) => prefix(ip, 4);
-/** An address in one normal form, for comparing two exactly: IPv4-mapped IPv6 as IPv4, IPv6 in short form. */
-export const exactAddress = (ip: string) => prefix(ip, 8).replace(/\/128$/, "");
 /** The network refused sign-ins are also capped, kept and listed by: an IPv4 address, or the /48 of an IPv6 address. */
 export const failureNetwork = (ip: string) => prefix(ip, 3);
 

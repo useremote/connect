@@ -16,7 +16,7 @@ import { config } from "./config.ts";
 import { cookies, HttpError, jsonBody, send, text, type Routes } from "./http.ts";
 import { encodeCode, enrollId, enrollProof, pairLink, pinnable, SECRET_BYTES } from "./pairing-code.ts";
 import { PIN_PATTERN, sameMac, serverPin } from "./pairing-pin.ts";
-import { deviceDefaults } from "./settings.ts";
+import { defaultDeviceSettings } from "../src/lib/types.ts";
 import { hashToken, identity, isAdministrator, load, memberAccount, ownerUserId, requireStepUp, update, type AuthData } from "./store.ts";
 import { notify } from "./notifications.ts";
 
@@ -35,7 +35,7 @@ export const REMOVE_AFTER = { "1h": 3_600_000, "1d": 86_400_000, "7d": 604_800_0
 export type RemoveAfter = keyof typeof REMOVE_AFTER;
 const DEVICE_TYPES = ["desktop", "laptop", "server", "mini-pc", "monitor", "tv", "console", "tablet", "phone", "vm"];
 
-type Issued = { id: string; issuer: string; digest: string; secret: Buffer; origin: string; pin?: string; until: number; removeAfter: RemoveAfter | null };
+type Issued = { id: string; issuer: string; secret: Buffer; origin: string; pin?: string; until: number; removeAfter: RemoveAfter | null };
 const codes = new Map<string, Issued>(); // by id
 /** What became of a code, for its issuer's dialog, kept for as long as the code itself would have lasted. */
 const results = new Map<string, { issuer: string; deviceId?: string; until: number }>();
@@ -102,7 +102,7 @@ function pair(entry: Issued, ip: string, name: string, type: string) {
   try {
     done = update(d => {
       if (!d.owner || !mayAddDevices(d, entry.issuer)) throw denied();
-      d.devices.push({ id, credentialHash: hashToken(credential), name, type, settings: deviceDefaults(d.server), ownerId: entry.issuer, ...(expiresAt ? { expiresAt } : {}) });
+      d.devices.push({ id, credentialHash: hashToken(credential), name, type, settings: { ...defaultDeviceSettings }, ownerId: entry.issuer, ...(expiresAt ? { expiresAt } : {}) });
       const person = identityName(d, entry.issuer);
       return { journal: d.owner.id, issuer: person };
     });
@@ -251,7 +251,7 @@ export const pairingRoutes: Routes = {
     const secret = randomBytes(SECRET_BYTES);
     const id = randomBytes(16).toString("hex");
     const code = encodeCode({ origin: config.origin, secret, pin });
-    codes.set(id, { id, issuer: who.id, digest: hashToken(secret.toString("base64url")), secret, origin: config.origin, pin, until: Date.now() + CODE_MS, removeAfter });
+    codes.set(id, { id, issuer: who.id, secret, origin: config.origin, pin, until: Date.now() + CODE_MS, removeAfter });
     activity(d.owner!.id, who.name, "Pairing", "Pairing code created", "", "", clientAddress(req), who.id);
     send(res, 201, { id, code, link: pairLink(code), expiresIn: CODE_MS / 1000, removeAfter: removeAfter ?? "never", pinned: !!pin });
   },
@@ -276,6 +276,3 @@ export const pairingRoutes: Routes = {
     send(res, 204);
   },
 };
-
-/** Test hooks: whether a secret's digest is all this process would show of it. */
-export const waitingCodes = () => [...codes.values()].map(c => ({ id: c.id, issuer: c.issuer, digest: c.digest, until: c.until }));

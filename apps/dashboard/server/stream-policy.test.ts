@@ -8,8 +8,7 @@ import { automatic, isManual, migrateStreamSettings, overrideNote, policyFor, pr
 import { BASE_WINDOW_MS, StreamMeter, type TelemetrySample } from "../src/lib/stream-telemetry.ts";
 import { changeSetting } from "../src/lib/settings.ts";
 import { defaultSessionSettings, normalizeSettings } from "../src/lib/types.ts";
-import { exportPreferences, importPreferences } from "../src/lib/preferences.ts";
-import { checkedSettings, viewerSettings } from "./settings.ts";
+import { viewerSettings } from "./settings.ts";
 
 const quiet: TelemetrySample = { receivedFps: 144, shownFps: 144, droppedFrames: 0, droppedFps: 0, dropPct: 0, droppedTotal: 0, receivedKbps: 8000,
   rttMs: 20, rttBaseMs: 20, queueDelayMs: 0, pingStalled: false, decodeMs: 3, renderMs: 1, decodeQueue: 0, jitterMs: 1 };
@@ -148,16 +147,10 @@ test("choosing a preset keeps manual values, and a manual value keeps the preset
   assert.equal(changeSetting(quality, "stream_resolution", "1920x1080").stream_preset, "quality");
 });
 
-test("the server accepts the preset and latency from viewers and owners, and old Custom still", () => {
+test("the server accepts the preset and latency from viewers, and old Custom still", () => {
   assert.equal(viewerSettings({ stream_preset: "quality", stream_latency: "lowest" }).stream_latency, "lowest");
   assert.equal(viewerSettings({ stream_preset: "custom" }).stream_preset, "balanced", "read as the preset it stands for");
   assert.equal(viewerSettings({ stream_latency: "instant" }).stream_latency, undefined, "an unknown value is dropped");
-  assert.deepEqual(checkedSettings("global", { stream_preset: "performance", stream_latency: "lowest" }), { stream_preset: "performance", stream_latency: "lowest" });
-  assert.throws(() => checkedSettings("global", { stream_latency: "instant" }));
-  const backup = exportPreferences({ ...defaultSessionSettings, stream_preset: "quality", stream_latency: "lowest" });
-  const back = importPreferences(backup, defaultSessionSettings);
-  assert.equal(back.stream_preset, "quality");
-  assert.equal(back.stream_latency, "lowest");
 });
 
 test("the path's own round trip is the lowest of the last few minutes, so a slower network stops reading as queueing", () => {

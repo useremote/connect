@@ -7,7 +7,8 @@ import { computeAutoBitrate } from "../../../engine/backend/headless/AutoBitrate
 import { Adapter, autoBitrateKbps, bitrateAt, classify, fpsRungs, heightRungs, timing } from "../src/lib/stream-adapt.ts";
 import { StreamMeter, type TelemetrySample } from "../src/lib/stream-telemetry.ts";
 import { defaultSessionSettings } from "../src/lib/types.ts";
-import { checkedSettings, viewerSettings } from "./settings.ts";
+import { checkedSettings, preferences, viewerSettings } from "./settings.ts";
+import type { AuthData, Person } from "./store.ts";
 
 const quiet: TelemetrySample = { receivedFps: 60, shownFps: 60, droppedFrames: 0, droppedFps: 0, dropPct: 0, droppedTotal: 0, receivedKbps: 8000,
   rttMs: 20, rttBaseMs: 20, queueDelayMs: 0, pingStalled: false, decodeMs: 3, renderMs: 1, decodeQueue: 0, jitterMs: 1 };
@@ -190,10 +191,12 @@ test("an adapted handshake reaches the host's settings line, within the owner's 
   assert.equal(viewerSettings({ ...base, playback_volume: 400 }).playback_volume, undefined, "out of range is dropped");
 });
 
-test("global defaults accept numeric options and carry forward stored presets", () => {
-  const defaults = { stream_preset: "performance", stream_resolution: "fixed", stream_aspect: "21:9",
-    stream_height: 1440, stream_fps: 144, stream_bitrate_auto: false, stream_bitrate: 23000, stream_adaptive: false };
-  assert.deepEqual(checkedSettings("global", defaults), defaults);
-  assert.throws(() => checkedSettings("global", { stream_bitrate: 23500 }));
+test("the server keeps limits, not stream defaults: those of an older version are dropped", () => {
+  const defaults = { stream_preset: "performance", stream_resolution: "fixed", stream_fps: 144, video_codec: "hevc", fullscreen_on_start: true };
+  assert.deepEqual(checkedSettings("global", { ...defaults, max_allowed_frame_rate: 60, native_host_enabled: true }), { max_allowed_frame_rate: 60, native_host_enabled: true });
+  assert.throws(() => checkedSettings("global", { max_allowed_frame_rate: -1 }));
+  const d = { owner: { id: "o", userId: "o" }, server: defaults, devices: [], grants: [], members: [], ownerPreferences: { connect_access: "full" } } as unknown as AuthData;
+  const mine = preferences(d, { id: "o" } as Person);
+  assert.deepEqual([mine.stream_preset, mine.stream_fps, mine.fullscreen_on_start, "connect_access" in mine], ["balanced", 0, false, false]);
   assert.equal(viewerSettings(defaults).stream_preset, "performance");
 });

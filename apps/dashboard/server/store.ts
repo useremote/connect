@@ -14,6 +14,7 @@ import type { Channel } from "@remote/shared/releases";
 import { alive, AUTH_SCHEMA } from "./data-dir.ts";
 import { replacePrivateFile } from "./private-files.ts";
 import { dropDeadInvites } from "./access.ts";
+import { keptPreferences, keptServer } from "./stored-settings.ts";
 
 export interface Owner {
   /**
@@ -251,6 +252,10 @@ export function load(): AuthData {
         if (g.access === "full") g.access = "user";
         if (g.permissions) g.permissions.elevated = false;
       }
+      // Settings no page offers any more.
+      if (data.server) data.server = keptServer(data.server);
+      if (data.ownerPreferences) data.ownerPreferences = keptPreferences(data.ownerPreferences);
+      for (const m of data.members ?? []) if (m.preferences) m.preferences = keptPreferences(m.preferences);
       // Single sign-on was removed. Drop its saved client secret.
       delete (data as { sso?: unknown }).sso;
       // Temporary remote support was removed, and with it the Help others permission.

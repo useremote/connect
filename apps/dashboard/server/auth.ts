@@ -4,7 +4,7 @@
 // authenticator). An account with an authenticator app is asked for its code after any of them.
 //
 // Public:
-//   GET  /api/auth/session           { me, setupNeeded, methods }: me is null without a valid session
+//   GET  /api/auth/session           { me, setupNeeded, methods, passkeysWork }: me is null without a valid session
 //   POST /api/auth/login/options     passkey or security key, step 1: { username, method: "passkey" | "key" }
 //   POST /api/auth/login/verify      passkey or security key, step 2: starts a session, or answers { needsCode }
 //   POST /api/auth/login/password    username and password; may answer { needsCode } for the authenticator step
@@ -26,6 +26,7 @@
 //   POST   /api/totp/setup           authenticator app, step 1: secret and QR code
 //   POST   /api/totp/verify          authenticator app, step 2: confirm a code to turn it on
 //   DELETE /api/totp                 turn the authenticator app off
+import { isIP } from "node:net";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { randomBytes } from "node:crypto";
 import {
@@ -269,6 +270,9 @@ function requireSetupAccess(req: IncomingMessage, code: unknown) {
 
 // ---------- public routes ----------
 
+/** Browsers refuse passkeys and security keys on a certificate they don't trust, such as this server's own, and on a numeric address. */
+export const passkeysWork = ({ tls, rpID }: { tls: boolean; rpID: string }) => !tls && !isIP(rpID.replace(/^\[|\]$/g, ""));
+
 export const publicRoutes: Routes = {
   "GET /api/auth/session": async (req, res) => {
     const d = load();
@@ -278,6 +282,7 @@ export const publicRoutes: Routes = {
       me: token ? sessionView(token, d) : null,
       setupNeeded: !d.owner,
       setupCodeNeeded: !d.owner && setupCodeNeeded(req),
+      passkeysWork: passkeysWork(config),
       methods: { passkey: keys.some(k => k.kind !== "key"), key: keys.some(k => k.kind === "key"), password: !!d.password || !!d.members?.some(m => m.password) },
     });
   },

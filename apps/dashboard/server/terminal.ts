@@ -26,6 +26,7 @@ import { authStamp, hashToken, identity, load, ownerUserId, pendingApproval, rec
 import { manages, mayEnd } from "./access.ts";
 import { accessUntil, mayTerminal, maxAccess } from "./permissions.ts";
 import { activity, clientAddress, clientName, terminalAudit } from "./activity.ts";
+import { testValue } from "./testing.ts";
 
 /** Close codes the page reads: ended for good, refused, or the computer went away. */
 const CLOSED = 4001;
@@ -39,7 +40,7 @@ const MAX_TICKETS = 100;
 /** Output queued for a browser past which it is too slow to follow, and input queued for a host. */
 const BROWSER_BACKLOG = 1024 * 1024;
 const HOST_BACKLOG = 256 * 1024;
-const ANSWER_MS = Number(process.env.REMOTE_TEST_TERMINAL_ANSWER_MS) || OPEN_MS;
+const ANSWER_MS = Number(testValue("TERMINAL_ANSWER_MS")) || OPEN_MS;
 /** Browser messages of any kind accepted per second once the burst is used: keys, pasted pieces, answers, resizes. */
 const MESSAGES_PER_SECOND = 100;
 const MESSAGE_BURST = 400;

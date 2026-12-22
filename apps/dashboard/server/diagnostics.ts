@@ -10,7 +10,7 @@ import { existsSync, readFileSync, renameSync, rmSync, statfsSync, statSync, unl
 import { createConnection, createServer } from "node:net";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { AUTH_SCHEMA, activityFile, checkActivitySchema, checkAuthSchema, LOCK_FILE, LOCK_STALE_MS } from "./data-dir.ts";
+import { activityFile, checkActivitySchema, checkAuthSchema, LOCK_FILE, LOCK_STALE_MS } from "./data-dir.ts";
 import { createBackup, listBackups } from "./backup.ts";
 import { defaultSettings, lanAddresses, primaryLanAddress, readSettings, resolveNetwork, settingsPath, writeSettings, type ServerSettings } from "./server-config.ts";
 import { ensureCertificate, inspectCertificate, currentNames, namesFor, renewalReason } from "./tls.ts";
@@ -76,32 +76,31 @@ function checkSettings(ctx: Context): Check {
   const { error } = settingsOf(ctx);
   const base = { id: "settings", area: "server" as const, title: "Settings file" };
   if (error) return { ...base, status: "fail", detail: error, fix: FIXES["reset-settings"] };
-  return { ...base, status: "pass", detail: existsSync(settingsPath(ctx.dataDir)) ? "server.json is valid" : "No server.json yet, using the defaults" };
+  return { ...base, status: "pass", detail: existsSync(settingsPath(ctx.dataDir)) ? "No problems found" : "Nothing changed yet, using the defaults" };
 }
 
 function checkProcess(ctx: Context): Check {
   const base = { id: "process", area: "server" as const, title: "Server process" };
   if (ctx.running) {
-    const since = ctx.running.startedAt ? `, running since ${new Date(ctx.running.startedAt).toLocaleString()}` : "";
-    return { ...base, status: "pass", detail: `Process ${ctx.running.pid}${since}` };
+    return { ...base, status: "pass", detail: ctx.running.startedAt ? `Running since ${new Date(ctx.running.startedAt).toLocaleString()}` : "Running" };
   }
   const crash = ctx.crash;
   if (crash) {
-    const how = crash.kind === "ended" ? "was ended from outside or crashed" : `exited with code ${crash.code ?? "unknown"} without being asked`;
-    return { ...base, status: "fail", detail: `Remote Server stopped unexpectedly: process ${crash.pid} ${how} (${new Date(crash.at).toLocaleString()}). See the logs`, fix: FIXES["start-server"] };
+    const how = crash.kind === "ended" ? "it crashed or something else ended it" : `it closed by itself with code ${crash.code ?? "unknown"}`;
+    return { ...base, status: "fail", detail: `Remote Server stopped unexpectedly: ${how} (${new Date(crash.at).toLocaleString()}). See the logs`, fix: FIXES["start-server"] };
   }
   return { ...base, status: "fail", detail: "Remote Server isn't running", fix: FIXES["start-server"] };
 }
 
 function checkLock(ctx: Context): Check {
-  const base = { id: "lock", area: "server" as const, title: "Data folder lock" };
+  const base = { id: "lock", area: "server" as const, title: "Other servers" };
   const guard = join(ctx.dataDir, LOCK_FILE + ".takeover");
   try {
     const age = Date.now() - statSync(guard).mtimeMs;
     if (age > LOCK_STALE_MS && !ctx.running)
-      return { ...base, status: "fail", detail: "A server stopped while starting and left a lock behind, so none can start", fix: FIXES["clear-stale-lock"] };
+      return { ...base, status: "fail", detail: "A server stopped while it was starting, and now none can start", fix: FIXES["clear-stale-lock"] };
   } catch {}
-  return { ...base, status: "pass", detail: ctx.running ? "Held by the running server" : "Free" };
+  return { ...base, status: "pass", detail: "No other server uses this data folder" };
 }
 
 /** Who listens on a TCP port, as "name (process 123)", or "" when it can't be told. */
@@ -179,8 +178,7 @@ function checkAuth(ctx: Context): Check {
   if (!existsSync(ctx.authFile)) return { ...base, status: "pass", detail: "No account data yet. Open the dashboard to create the owner" };
   try {
     checkAuthSchema(ctx.authFile);
-    const data = JSON.parse(readFileSync(ctx.authFile, "utf8")) as { schema?: number };
-    return { ...base, status: "pass", detail: `auth.json, data schema ${data.schema ?? 0} of ${AUTH_SCHEMA}` };
+    return { ...base, status: "pass", detail: "No problems found" };
   } catch (e) {
     return { ...base, status: "fail", detail: `${(e as Error).message} Restore a backup in Backups` };
   }
@@ -229,7 +227,7 @@ function checkCertificate(ctx: Context): Check {
   const reason = renewalReason(info, currentNames(certificateNames(ctx, settings)));
   if (reason.includes("expired")) return { ...base, status: "fail", detail: `Expired on ${info.notAfter.toLocaleDateString()}`, fix: FIXES["reissue-certificate"] };
   if (reason) return { ...base, status: "warn", detail: `${reason[0]!.toUpperCase()}${reason.slice(1)}`, fix: FIXES["reissue-certificate"] };
-  return { ...base, status: "pass", detail: `Valid until ${info.notAfter.toLocaleDateString()}, self-signed, pinned by paired hosts` };
+  return { ...base, status: "pass", detail: `Valid until ${info.notAfter.toLocaleDateString()}. Paired devices trust it` };
 }
 
 /** The extra certificate names for these settings, the same ones the server issues with (main.ts). */
@@ -326,7 +324,7 @@ function checkOrigin(ctx: Context): Check {
   } catch (e) {
     return { ...base, status: "fail", detail: (e as Error).message };
   }
-  const env = net.overridden.length ? ` (${net.overridden.join(", ")} set in the environment)` : "";
+  const env = net.overridden.length ? " (chosen where the server is started, not in Settings)" : "";
   if (settings.mode === "lan") {
     const host = new URL(net.origin).hostname;
     const here = lanAddresses();

@@ -11,7 +11,7 @@ import { acceptsChannel, channelForBranch, channelMismatch, channelOfVersion, co
 import { DASHBOARD_INSTALL, DEVELOPMENT_BUILD, NO_KEY, buildCheck, checkForUpdates, resetUpdateChecks, runCheck } from "./update.ts";
 import { sha256, trustWarnings, trustedKeys, verifyManifest, type ReleasePins } from "./update-trust.ts";
 import { releasePins } from "./config.ts";
-import { buildManifest, releaseVersion, signManifest } from "../../../.github/release-manifest.mjs";
+import { buildManifest, PRODUCTS, releaseVersion, signManifest } from "../../../.github/release-manifest.mjs";
 
 const repo = "useremote/remote";
 const { privateKey } = generateKeyPairSync("ed25519");
@@ -273,16 +273,16 @@ test("the build job says the sign job will sign only when the public key lets th
     return { out, bytes: readFileSync(join(dir, "remote-release.json")), signed: existsSync(join(dir, "remote-release.json.sig")) };
   };
   try {
-    writeFileSync(join(dir, hostInstallerName(releaseVersion())), "installer");
+    for (const { installer } of PRODUCTS) writeFileSync(join(dir, `${installer}_${releaseVersion()}_x64-setup.exe`), "installer");
     const pin = execFileSync("git", ["rev-parse", "HEAD:engine"], { cwd: fileURLToPath(new URL("../../../", import.meta.url)), encoding: "utf8" }).trim();
     writeFileSync(join(dir, "ENGINE_COMMIT.txt"), pin + "\n");
     const key = publicKey();
     const build = run({ REMOTE_RELEASE_SIGN_LATER: "1", REMOTE_RELEASE_PUBLIC_KEY: key, REMOTE_RELEASE_MLDSA65_PUBLIC_KEY: mlPin });
-    assert.match(build.out, /The sign job signs this same manifest\./);
+    assert.match(build.out, /The sign job signs these same manifests\./);
     assert.doesNotMatch(build.out, /::warning::/);
     const skipped = run({ REMOTE_RELEASE_SIGN_LATER: "1", REMOTE_RELEASE_PUBLIC_KEY: "" });
     assert.doesNotMatch(skipped.out, /sign job/);
-    assert.match(skipped.out, /::warning::REMOTE_RELEASE_SIGNING_KEY isn't set, so the manifest is unsigned\./);
+    assert.match(skipped.out, /::warning::REMOTE_RELEASE_SIGNING_KEY isn't set, so the manifests are unsigned\./);
     const sign = run({ REMOTE_RELEASE_SIGNING_KEY: pem, REMOTE_RELEASE_PUBLIC_KEY: key, REMOTE_RELEASE_MLDSA65_SIGNING_KEY: mlPem, REMOTE_RELEASE_MLDSA65_PUBLIC_KEY: mlPin });
     assert.ok(existsSync(join(dir, "remote-release.json.mldsa65.sig")));
     assert.deepEqual([build.signed, skipped.signed, sign.signed], [false, false, true]);

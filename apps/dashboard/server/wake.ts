@@ -31,10 +31,11 @@ import { load, update, type AuthData, type PairedDevice } from "./store.ts";
 import { manages } from "./access.ts";
 import { deviceManager } from "./power.ts";
 import { activity, clientAddress, powerRequested } from "./activity.ts";
+import { testValue } from "./testing.ts";
 
 /** How long a relay may act on a request, and how long to wait for its answer. */
 const REQUEST_MS = 10_000;
-const ANSWER_MS = Number(process.env.REMOTE_TEST_WAKE_ANSWER_MS) || REQUEST_MS;
+const ANSWER_MS = Number(testValue("WAKE_ANSWER_MS")) || REQUEST_MS;
 const PER_DEVICE = 4;
 const PER_DASHBOARD = 20;
 const WINDOW_MS = 600_000;
@@ -54,7 +55,7 @@ const saved = new Map<string, { key: string; at: number }>();
  * written at the first report after that. The first details, and their removal when the computer stops sharing them,
  * are written at once.
  */
-const SETTLE_MS = Number(process.env.REMOTE_TEST_WAKE_SETTLE_MS) || 5 * 60_000;
+const SETTLE_MS = Number(testValue("WAKE_SETTLE_MS")) || 5 * 60_000;
 
 /** Whether this server may send magic packets itself. Read at each request so tests can change it. */
 const direct = () => process.env.REMOTE_WAKE_DIRECT === "1";
@@ -210,7 +211,7 @@ function warnings(info: WakeInfo | undefined): string[] {
 
 /** This server's own IPv4 networks. Tests list theirs in REMOTE_TEST_WAKE_INTERFACES, as "192.168.1.2/24,...". */
 function ownNetworks(): { ipv4: string; prefix: number }[] {
-  const test = process.env.REMOTE_TEST_WAKE_INTERFACES;
+  const test = testValue("WAKE_INTERFACES");
   if (test !== undefined) return test.split(",").filter(Boolean).map(x => ({ ipv4: x.split("/")[0]!, prefix: Number(x.split("/")[1]) }));
   return Object.values(networkInterfaces()).flat().flatMap(i =>
     i && i.family === "IPv4" && !i.internal && i.cidr ? [{ ipv4: i.address, prefix: Number(i.cidr.split("/")[1]) }] : []);
@@ -293,7 +294,7 @@ export async function sendMagicPackets(macs: string[], destinations: { address: 
 
 /** Where direct mode sends: the subnet's broadcast address on ports 9 and 7. Tests point it at a local socket. */
 function directDestinations(broadcast: string) {
-  const test = /^127\.0\.0\.1:(\d{1,5})$/.exec(process.env.REMOTE_TEST_WAKE_DIRECT_TO ?? "");
+  const test = /^127\.0\.0\.1:(\d{1,5})$/.exec(testValue("WAKE_DIRECT_TO") ?? "");
   if (test) return [{ address: "127.0.0.1", port: Number(test[1]) }];
   return WAKE_PORTS.map(port => ({ address: broadcast, port }));
 }

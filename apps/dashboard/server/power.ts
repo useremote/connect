@@ -20,6 +20,7 @@ import { cookies, HttpError, jsonBody, send, text, type Routes } from "./http.ts
 import { hashToken, identity, load, type AuthData } from "./store.ts";
 import { held, manages } from "./access.ts";
 import { activity, clientAddress, powerRequested } from "./activity.ts";
+import { testValue } from "./testing.ts";
 
 export const POWER_ACTIONS = ["restart", "sleep", "shutdown"] as const;
 export type PowerAction = (typeof POWER_ACTIONS)[number];
@@ -29,7 +30,7 @@ const isAction = (value: unknown): value is PowerAction => POWER_ACTIONS.include
 /** How long a confirmation dialog stays valid, how long the host may act on a request, and how long to wait for its answer. */
 const INTENT_MS = 120_000;
 const REQUEST_MS = 10_000;
-const ANSWER_MS = Number(process.env.REMOTE_TEST_POWER_ANSWER_MS) || REQUEST_MS;
+const ANSWER_MS = Number(testValue("POWER_ANSWER_MS")) || REQUEST_MS;
 const MAX_INTENTS = 200;
 const PER_DEVICE = 3;
 const WINDOW_MS = 600_000;
