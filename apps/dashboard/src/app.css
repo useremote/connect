@@ -5,6 +5,8 @@
 :root[data-mode="light"] {
   color-scheme: light;
   --color-kumo-muted: #555;
+  --text-color-kumo-subtle: #686868;
+  --text-color-kumo-warning: #994c00;
 }
 
 /* Kumo sources are added by build.mjs from the files esbuild bundled. */

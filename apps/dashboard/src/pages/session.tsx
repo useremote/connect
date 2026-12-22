@@ -89,10 +89,9 @@ function DeviceName({ id, name }: { id: string; name: string }) {
             {others.map(d => {
               const Icon = deviceIcon(d.type);
               return (
-                <DropdownMenu.Item key={d.id} icon={<Icon />} onClick={async () => {
+                <DropdownMenu.Item key={d.id} icon={<Icon />} onClick={() => {
                   const target = deviceById(d.id);
-                  if (!target || connectUnavailable(target)) return;
-                  if (await actions.endOwnSession(id)) startConnect(target.id, mainAccess(target.access));
+                  if (target) startConnect(target.id, mainAccess(target.access));
                 }}>
                   {d.name}
                 </DropdownMenu.Item>
