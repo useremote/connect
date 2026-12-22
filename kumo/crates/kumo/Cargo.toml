@@ -7,6 +7,8 @@ license.workspace = true
 
 [dependencies]
 serde_json = { version = "1", features = ["preserve_order"] }
+harfrust = "0.16"
+unicode-bidi = "0.3"
 taffy = { version = "0.17", default-features = false, features = ["std", "flexbox", "grid", "block_layout", "content_size", "taffy_tree"] }
 ttf-parser = "0.25"
 

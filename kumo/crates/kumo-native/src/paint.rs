@@ -169,12 +169,10 @@ impl ttf_parser::OutlineBuilder for GlyphSink<'_> {
 
 /// The outline of a run of text with its baseline at (x, y), in layout pixels.
 pub fn text_path(s: &str, ts: &TextStyle, x: f32, y: f32) -> Option<Path> {
-    let face = ts.font.face();
-    let scale = ts.size / face.units_per_em() as f32;
     let mut pb = PathBuilder::new();
-    text::glyphs(s, ts, x, |g, gx| {
-        let mut sink = GlyphSink { pb: &mut pb, scale, x: gx, y };
-        let _ = face.outline_glyph(g, &mut sink);
+    text::glyphs(s, ts, x, |g| {
+        let mut sink = GlyphSink { pb: &mut pb, scale: g.scale, x: g.x, y: y - g.rise };
+        let _ = g.face.outline_glyph(g.id, &mut sink);
     });
     pb.finish()
 }

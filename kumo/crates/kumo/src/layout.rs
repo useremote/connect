@@ -877,6 +877,10 @@ fn break_lines(runs: &[Run], max_w: Option<f32>) -> Vec<Vec<(usize, String, f32)
                 tokens.push("\n".into());
                 continue;
             }
+            // Chinese and Japanese break between characters; they write no spaces.
+            if matches!(ch, '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' | '\u{20000}'..='\u{3ffff}') && !cur.is_empty() {
+                tokens.push(std::mem::take(&mut cur));
+            }
             cur.push(ch);
             if ch == ' ' {
                 tokens.push(std::mem::take(&mut cur));

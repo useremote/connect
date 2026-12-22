@@ -1,5 +1,10 @@
 //! Text measurement, line breaking and glyph outlines from bundled fonts
 //! (Inter for Kumo's sans stack, JetBrains Mono for its mono stack).
+//!
+//! What those fonts lack (Chinese, Japanese, Korean, Arabic, Hebrew, emoji and so on) comes from the fonts
+//! Windows installs, read the first time a character needs one. Such text is put in visual order and shaped.
+//! The base direction is always left to right, like the interface around it, and explicit direction controls
+//! are ignored: a name cannot reorder the words next to it.
 
 use std::fmt::Write;
 use std::sync::OnceLock;
@@ -122,21 +127,7 @@ fn kern(face: &Face, a: GlyphId, b: GlyphId) -> i16 {
 
 /// Advance width of a string in px.
 pub fn measure(text: &str, ts: &TextStyle) -> f32 {
-    let face = ts.font.face();
-    let scale = ts.size / face.units_per_em() as f32;
-    let mut w = 0.0;
-    let mut prev: Option<GlyphId> = None;
-    let tab_adv = face.glyph_hor_advance(glyph(face, '0')).unwrap_or(0);
-    for c in text.chars() {
-        let g = glyph(face, c);
-        let adv = if ts.tabular && c.is_ascii_digit() { tab_adv } else { face.glyph_hor_advance(g).unwrap_or(0) };
-        if let Some(p) = prev {
-            w += kern(face, p, g) as f32 * scale;
-        }
-        w += adv as f32 * scale;
-        prev = Some(g);
-    }
-    w
+    glyphs(text, ts, 0.0, |_| {})
 }
 
 /// Greedy line breaking at spaces. Returns lines (without trailing spaces).
@@ -261,24 +252,65 @@ impl OutlineBuilder for PathBuilder<'_> {
 /// SVG path data for `text` with its baseline starting at (x, y).
 pub fn outline(text: &str, ts: &TextStyle, x: f32, y: f32) -> String {
     let mut out = String::new();
-    let face = ts.font.face();
-    let scale = ts.size / face.units_per_em() as f32;
-    glyphs(text, ts, x, |g, gx| {
-        let mut b = PathBuilder { out: &mut out, scale, x: gx, y };
-        let _ = face.outline_glyph(g, &mut b);
+    glyphs(text, ts, x, |g| {
+        let mut b = PathBuilder { out: &mut out, scale: g.scale, x: g.x, y: y - g.rise };
+        let _ = g.face.outline_glyph(g.id, &mut b);
     });
     out
 }
 
-/// Each glyph of `text` with its pen position, starting at `x`: what [`outline`] draws.
-/// Renderers outline or cache glyphs themselves from [`FontId::face`] with it.
-pub fn glyphs(text: &str, ts: &TextStyle, x: f32, mut each: impl FnMut(GlyphId, f32)) {
+/// One glyph to draw: its font, its outline's scale to px, its pen position and how far above the baseline.
+pub struct Glyph {
+    pub face: &'static Face<'static>,
+    pub id: GlyphId,
+    pub scale: f32,
+    pub x: f32,
+    pub rise: f32,
+}
+
+/// Each glyph of `text` from left to right, starting at `x`: what [`outline`] draws. Returns the pen position
+/// after the last one.
+pub fn glyphs(text: &str, ts: &TextStyle, x: f32, mut each: impl FnMut(Glyph)) -> f32 {
+    let face = ts.font.face();
+    if text.chars().all(|c| !is_complex(c) && (c.is_ascii() || face.glyph_index(c).is_some())) {
+        return simple(text.chars(), ts, x, &mut each);
+    }
+    // Direction controls take no part, neither in the order nor as glyphs.
+    let text: String = text.chars().filter(|c| !is_direction_control(*c)).collect();
+    let bidi = unicode_bidi::BidiInfo::new(&text, Some(unicode_bidi::Level::ltr()));
+    let kana = text.chars().any(|c| matches!(c, '\u{3040}'..='\u{30ff}'));
+    let mut pen = x;
+    for para in &bidi.paragraphs {
+        let (levels, runs) = bidi.visual_runs(para, para.range.clone());
+        for run in runs {
+            let rtl = levels[run.start].is_rtl();
+            let mut parts = split_by_font(&text[run], face, kana);
+            if rtl {
+                parts.reverse();
+            }
+            for (font, part) in parts {
+                pen = match font {
+                    Some(font) => font.shape(part, rtl, ts.size, pen, &mut each),
+                    None if rtl => simple(part.chars().rev().map(mirrored), ts, pen, &mut each),
+                    None => simple(part.chars(), ts, pen, &mut each),
+                };
+            }
+        }
+    }
+    pen
+}
+
+/// The bundled font's glyphs one character at a time, with pair kerning.
+fn simple(chars: impl Iterator<Item = char>, ts: &TextStyle, x: f32, each: &mut impl FnMut(Glyph)) -> f32 {
     let face = ts.font.face();
     let scale = ts.size / face.units_per_em() as f32;
     let mut pen = x;
     let mut prev: Option<GlyphId> = None;
     let tab_adv = face.glyph_hor_advance(glyph(face, '0')).unwrap_or(0);
-    for c in text.chars() {
+    for c in chars {
+        if is_joiner(c) {
+            continue;
+        }
         let g = glyph(face, c);
         if let Some(p) = prev {
             pen += kern(face, p, g) as f32 * scale;
@@ -289,10 +321,128 @@ pub fn glyphs(text: &str, ts: &TextStyle, x: f32, mut each: impl FnMut(GlyphId, 
             let own = face.glyph_hor_advance(g).unwrap_or(0);
             xoff = (tab_adv as f32 - own as f32) / 2.0 * scale;
         }
-        each(g, pen + xoff);
+        each(Glyph { face, id: g, scale, x: pen + xoff, rise: 0.0 });
         pen += adv as f32 * scale;
         prev = Some(g);
     }
+    pen
+}
+
+/// Brackets face the other way in right-to-left text. The shaper does this for its own runs.
+fn mirrored(c: char) -> char {
+    match c {
+        '(' => ')',
+        ')' => '(',
+        '[' => ']',
+        ']' => '[',
+        '{' => '}',
+        '}' => '{',
+        '<' => '>',
+        '>' => '<',
+        _ => c,
+    }
+}
+
+fn is_direction_control(c: char) -> bool {
+    matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+/// Invisible characters that shape their neighbors.
+fn is_joiner(c: char) -> bool {
+    matches!(c, '\u{200b}'..='\u{200d}' | '\u{2060}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{e0000}'..='\u{e007f}')
+}
+
+/// Needs more than one glyph per character from left to right.
+fn is_complex(c: char) -> bool {
+    matches!(c, '\u{0300}'..='\u{036f}' | '\u{0590}'..='\u{08ff}' | '\u{fb1d}'..='\u{fdff}' | '\u{fe70}'..='\u{feff}' | '\u{10800}'..='\u{10fff}' | '\u{1e800}'..='\u{1efff}')
+        || is_direction_control(c)
+        || is_joiner(c)
+}
+
+/// Runs of characters that one font draws; `None` is the bundled font.
+fn split_by_font<'a>(run: &'a str, primary: &Face, kana: bool) -> Vec<(Option<&'static Fallback>, &'a str)> {
+    let mut parts: Vec<(Option<&'static Fallback>, usize)> = Vec::new();
+    for (at, c) in run.char_indices() {
+        // Marks, joiners and skin tones stay with the character they belong to.
+        let follows = is_joiner(c) || matches!(c, '\u{1f3fb}'..='\u{1f3ff}' | '\u{0300}'..='\u{036f}');
+        let last = parts.last().map(|p| p.0);
+        let font = match last {
+            Some(font) if follows || font.is_some_and(|f| f.has(c) && (c == ' ' || primary.glyph_index(c).is_none())) => font,
+            _ if primary.glyph_index(c).is_some() => None,
+            _ => fallback(c, kana),
+        };
+        if last.is_none_or(|l| l.map(|f| f as *const Fallback) != font.map(|f| f as *const Fallback)) {
+            parts.push((font, at));
+        }
+    }
+    let ends = parts.iter().skip(1).map(|p| p.1).chain([run.len()]).collect::<Vec<_>>();
+    parts.into_iter().zip(ends).map(|((font, start), end)| (font, &run[start..end])).collect()
+}
+
+/// An installed Windows font.
+struct Fallback {
+    face: Face<'static>,
+    font: harfrust::Font,
+}
+
+impl Fallback {
+    fn load(file: &str) -> Option<Fallback> {
+        let windows = std::env::var_os("SystemRoot")?;
+        let data = std::fs::read(std::path::Path::new(&windows).join("Fonts").join(file)).ok()?;
+        // Kept for the life of the process: the outlines borrow from it.
+        let data: &'static [u8] = Vec::leak(data);
+        let face = Face::parse(data, 0).ok()?;
+        let font = harfrust::Font::new(data, 0)?;
+        Some(Fallback { face, font })
+    }
+
+    fn has(&self, c: char) -> bool {
+        self.face.glyph_index(c).is_some()
+    }
+
+    fn shape(&'static self, text: &str, rtl: bool, size: f32, x: f32, each: &mut impl FnMut(Glyph)) -> f32 {
+        let mut buffer = harfrust::Buffer::new();
+        buffer.push_str(text);
+        buffer.set_direction(if rtl { harfrust::Direction::RightToLeft } else { harfrust::Direction::LeftToRight });
+        buffer.guess_segment_properties();
+        if harfrust::shape(&harfrust::ShaperFont::new(&self.font), &mut buffer, harfrust::ShapeOptions::new()).is_err() {
+            return x;
+        }
+        let scale = size / self.face.units_per_em() as f32;
+        let mut pen = x;
+        for (info, at) in buffer.glyph_infos().iter().zip(buffer.glyph_positions()) {
+            each(Glyph { face: &self.face, id: GlyphId(info.glyph_id as u16), scale, x: pen + at.x_offset as f32 * scale, rise: at.y_offset as f32 * scale });
+            pen += at.x_advance as f32 * scale;
+        }
+        pen
+    }
+}
+
+/// The installed fonts tried for missing characters, loaded on first use.
+const FONT_FILES: [&str; 22] = [
+    "segoeui.ttf", "msyh.ttc", "YuGothR.ttc", "malgun.ttf", "seguiemj.ttf", "seguisym.ttf", "Nirmala.ttc", "LeelawUI.ttf",
+    "msjh.ttc", "msgothic.ttc", "simsun.ttc", "simsunb.ttf", "mingliub.ttc", "ebrima.ttf", "gadugi.ttf", "mmrtext.ttf",
+    "himalaya.ttf", "monbaiti.ttf", "msyi.ttf", "phagspa.ttf", "tahoma.ttf", "arial.ttf",
+];
+
+/// The first installed font with `c`, trying the one made for its script before the rest.
+fn fallback(c: char, kana: bool) -> Option<&'static Fallback> {
+    static FONTS: [OnceLock<Option<Fallback>>; FONT_FILES.len()] = [const { OnceLock::new() }; FONT_FILES.len()];
+    let at = |i: usize| FONTS[i].get_or_init(|| Fallback::load(FONT_FILES[i])).as_ref().filter(|f| f.has(c));
+    let first: &[usize] = match c {
+        '\u{0590}'..='\u{08ff}' | '\u{fb1d}'..='\u{fdff}' | '\u{fe70}'..='\u{feff}' => &[0],
+        '\u{3040}'..='\u{30ff}' => &[2, 9],
+        '\u{1100}'..='\u{11ff}' | '\u{3130}'..='\u{318f}' | '\u{ac00}'..='\u{d7af}' => &[3],
+        // Japanese writes the shared ideographs its own way.
+        '\u{2e80}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' | '\u{ff00}'..='\u{ffef}' if kana => &[2, 1],
+        '\u{2e80}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' | '\u{ff00}'..='\u{ffef}' => &[1, 8, 2],
+        '\u{2600}'..='\u{27bf}' | '\u{1f000}'..='\u{1faff}' => &[4, 5],
+        '\u{0900}'..='\u{0dff}' => &[6],
+        '\u{0e00}'..='\u{0eff}' | '\u{1780}'..='\u{17ff}' => &[7],
+        '\u{20000}'..='\u{3ffff}' => &[11, 12],
+        _ => &[],
+    };
+    first.iter().copied().chain(0..FONT_FILES.len()).find_map(at)
 }
 
 #[cfg(test)]
@@ -305,5 +455,54 @@ mod tests {
         assert!(w > 35.0 && w < 55.0, "{w}");
         assert!(!outline("Hi", &ts, 0.0, 14.0).is_empty());
         assert_eq!(wrap("one two three", &ts, Some(40.0)).len(), 3);
+    }
+
+    fn style() -> TextStyle {
+        TextStyle { size: 14.0, line_height: 21.0, font: FontId::Sans400, tabular: false }
+    }
+
+    fn drawn(text: &str) -> Vec<(bool, u16, f32)> {
+        let mut out = Vec::new();
+        let primary = style().font.face() as *const Face;
+        glyphs(text, &style(), 0.0, |g| out.push((std::ptr::eq(g.face, primary), g.id.0, g.x)));
+        out
+    }
+
+    #[test]
+    fn direction_controls_draw_nothing() {
+        let plain = drawn("Ada wants to connect");
+        assert_eq!(drawn("\u{202e}Ada\u{202c} wants to connect\u{200f}"), plain);
+    }
+
+    /// Needs the fonts every Windows installation has.
+    #[cfg(windows)]
+    #[test]
+    fn names_in_other_scripts_have_glyphs() {
+        let question = glyph(style().font.face(), '?').0;
+        for name in ["\u{674e}\u{5c0f}\u{9f99}", "\u{5c71}\u{7530}\u{305f}\u{308d}\u{3046}", "\u{ae40}\u{bbfc}\u{c218}", "\u{645}\u{62d}\u{645}\u{62f}", "\u{5d3}\u{5d5}\u{5d3}", "\u{1f600}", "\u{920}\u{93e}\u{915}\u{941}\u{930}"] {
+            let glyphs = drawn(name);
+            assert!(!glyphs.is_empty(), "{name}");
+            assert!(glyphs.iter().all(|g| !g.0 && g.1 != 0 || g.1 != question && g.0), "{name}: {glyphs:?}");
+            assert!(measure(name, &style()) > 8.0, "{name}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn right_to_left_names_are_ordered_and_joined() {
+        // Hebrew dalet, vav, gimel: the first letter is drawn rightmost.
+        let logical: Vec<u16> = ["\u{5d3}", "\u{5d5}", "\u{5d2}"].iter().map(|c| drawn(c)[0].1).collect();
+        let visual: Vec<u16> = drawn("\u{5d3}\u{5d5}\u{5d2}").iter().map(|g| g.1).collect();
+        assert_eq!(visual, logical.iter().rev().copied().collect::<Vec<_>>());
+        // Arabic letters take joined forms, unlike the same letters on their own.
+        let alone: Vec<u16> = ["\u{628}", "\u{628}", "\u{628}"].iter().map(|c| drawn(c)[0].1).collect();
+        let joined: Vec<u16> = drawn("\u{628}\u{628}\u{628}").iter().map(|g| g.1).collect();
+        assert_eq!(joined.len(), 3);
+        assert_ne!(joined, alone);
+        // Inside an English sentence the sentence stays left to right.
+        let sentence = drawn("Ada \u{5d3}\u{5d5}\u{5d2} asks");
+        assert_eq!(sentence[0].1, drawn("A")[0].1);
+        assert_eq!(sentence.last().unwrap().1, drawn("s")[0].1);
+        assert!(sentence.windows(2).all(|w| w[0].2 <= w[1].2), "left to right pen positions");
     }
 }
