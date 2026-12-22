@@ -22,69 +22,87 @@ pub fn gaussian(pixmap: &mut Pixmap, sigma: f32) {
     let data = pixmap.data_mut();
     let mut tmp = vec![0u8; data.len()];
     for d in boxes(sigma) {
-        pass(data, &mut tmp, w, h, d, true);
-        pass(&tmp, data, w, h, d, false);
+        rows(data, &mut tmp, w, d);
+        columns(&tmp, data, w, h, d);
     }
 }
 
-/// Blur only a region (x, y, w, h) of a pixmap, in place: the backdrop behind a dialog.
-pub fn gaussian_region(pixmap: &mut Pixmap, x: u32, y: u32, w: u32, h: u32, sigma: f32) {
-    let (pw, ph) = (pixmap.width(), pixmap.height());
-    let (x, y) = (x.min(pw), y.min(ph));
-    let (w, h) = (w.min(pw - x), h.min(ph - y));
-    if w == 0 || h == 0 {
-        return;
-    }
-    if x == 0 && y == 0 && w == pw && h == ph {
-        return gaussian(pixmap, sigma);
-    }
-    let Some(mut sub) = Pixmap::new(w, h) else { return };
-    let stride = pw as usize * 4;
-    for row in 0..h as usize {
-        let src = (y as usize + row) * stride + x as usize * 4;
-        sub.data_mut()[row * w as usize * 4..(row + 1) * w as usize * 4].copy_from_slice(&pixmap.data()[src..src + w as usize * 4]);
-    }
-    gaussian(&mut sub, sigma);
-    for row in 0..h as usize {
-        let dst = (y as usize + row) * stride + x as usize * 4;
-        pixmap.data_mut()[dst..dst + w as usize * 4].copy_from_slice(&sub.data()[row * w as usize * 4..(row + 1) * w as usize * 4]);
-    }
-}
-
-/// One box pass of width `d` along rows (`horizontal`) or columns, from `src` into `dst`. Edges are transparent.
-fn pass(src: &[u8], dst: &mut [u8], w: usize, h: usize, d: usize, horizontal: bool) {
-    let (len, lines) = if horizontal { (w, h) } else { (h, w) };
-    let at = |line: usize, i: usize| if horizontal { (line * w + i) * 4 } else { (i * w + line) * 4 };
+/// One box pass of width `d` along rows. Edges are transparent.
+fn rows(src: &[u8], dst: &mut [u8], w: usize, d: usize) {
     // The window covers [i - left, i + right].
     let left = d / 2;
     let right = d - 1 - left;
-    let div = d as u32;
-    for line in 0..lines {
+    let div = Divide::new(d);
+    for (src, dst) in src.chunks_exact(w * 4).zip(dst.chunks_exact_mut(w * 4)) {
         let mut sum = [0u32; 4];
-        for i in 0..right.min(len) {
-            let p = at(line, i);
+        for i in 0..right.min(w) {
             for c in 0..4 {
-                sum[c] += src[p + c] as u32;
+                sum[c] += src[i * 4 + c] as u32;
             }
         }
-        for i in 0..len {
-            let add = i + right;
-            if add < len {
-                let p = at(line, add);
+        for i in 0..w {
+            if i + right < w {
                 for c in 0..4 {
-                    sum[c] += src[p + c] as u32;
+                    sum[c] += src[(i + right) * 4 + c] as u32;
                 }
             }
-            let q = at(line, i);
             for c in 0..4 {
-                dst[q + c] = ((sum[c] + div / 2) / div) as u8;
+                dst[i * 4 + c] = div.apply(sum[c]);
             }
             if i >= left {
-                let p = at(line, i - left);
                 for c in 0..4 {
-                    sum[c] -= src[p + c] as u32;
+                    sum[c] -= src[(i - left) * 4 + c] as u32;
                 }
             }
+        }
+    }
+}
+
+/// The same pass along columns, a whole row of running sums at a time so memory is read in order.
+fn columns(src: &[u8], dst: &mut [u8], w: usize, h: usize, d: usize) {
+    let left = d / 2;
+    let right = d - 1 - left;
+    let div = Divide::new(d);
+    let row = |i: usize| &src[i * w * 4..(i + 1) * w * 4];
+    let mut sum = vec![0u32; w * 4];
+    let add = |sum: &mut [u32], i: usize| sum.iter_mut().zip(row(i)).for_each(|(s, v)| *s += *v as u32);
+    for i in 0..right.min(h) {
+        add(&mut sum, i);
+    }
+    for (i, out) in dst.chunks_exact_mut(w * 4).enumerate() {
+        if i + right < h {
+            add(&mut sum, i + right);
+        }
+        out.iter_mut().zip(&sum).for_each(|(o, s)| *o = div.apply(*s));
+        if i >= left {
+            sum.iter_mut().zip(row(i - left)).for_each(|(s, v)| *s -= *v as u32);
+        }
+    }
+}
+
+/// Rounded division by a box width, as a multiplication.
+struct Divide {
+    half: u64,
+    by: u64,
+}
+
+impl Divide {
+    fn new(d: usize) -> Self {
+        let d = d as u64;
+        Divide { half: d / 2, by: (1u64 << 32).div_ceil(d) }
+    }
+    fn apply(&self, sum: u32) -> u8 {
+        (((sum as u64 + self.half) * self.by) >> 32) as u8
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn multiplied_division_is_exact() {
+    for d in 1usize..=600 {
+        let div = Divide::new(d);
+        for sum in 0..=255 * d as u32 {
+            assert_eq!(div.apply(sum), ((sum + d as u32 / 2) / d as u32) as u8, "{sum} / {d}");
         }
     }
 }

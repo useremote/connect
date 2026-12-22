@@ -28,11 +28,34 @@ pub fn set_lcd_text(on: bool, gamma: f32) {
 /// FreeType's default LCD filter: five taps over the subpixels, summing to 256.
 const LCD_FILTER: [u32; 5] = [8, 77, 86, 77, 8];
 
-/// Parsed paths and vector trees, kept between frames.
+/// Parsed paths, vector trees and blurs, kept between frames.
 #[derive(Default)]
 pub struct Cache {
     icons: HashMap<(String, u8), Option<Path>>,
     vectors: HashMap<String, Option<resvg::usvg::Tree>>,
+    shadows: HashMap<ShadowKey, Pixmap>,
+    shadow_bytes: usize,
+    /// The last blurred backdrop, by what was under it.
+    backdrop: Option<(u64, Pixmap)>,
+    pixels: u64,
+}
+
+/// A blurred shape: its geometry to 1/16 device pixel within its layer, color, deviation and fill rule.
+type ShadowKey = (Vec<i32>, [u32; 4], u32, bool);
+
+/// Shadows kept before the cache starts over.
+const SHADOW_CACHE: usize = 32 << 20;
+
+impl Cache {
+    /// Pixels of the pixmaps painted into since the last call, layers and blurs included: what a frame cost,
+    /// independent of the machine.
+    pub fn take_pixels(&mut self) -> u64 {
+        std::mem::take(&mut self.pixels)
+    }
+
+    pub(crate) fn count(&mut self, pixels: u64) {
+        self.pixels += pixels;
+    }
 }
 
 /// One frame: where to paint and at what scale.
@@ -224,9 +247,10 @@ impl Painter<'_> {
         }
         let Some(b) = path.bounds().transform(ts) else { return };
         let (pw, ph) = (self.pixmap.width() as i32, self.pixmap.height() as i32);
-        let x0 = (b.left().floor() as i32 - 1).max(0);
+        // Two columns past either edge, so the LCD filter sees what a wider pixmap would.
+        let x0 = (b.left().floor() as i32 - 1).max(-2);
         let y0 = (b.top().floor() as i32 - 1).max(0);
-        let x1 = (b.right().ceil() as i32 + 1).min(pw);
+        let x1 = (b.right().ceil() as i32 + 1).min(pw + 2);
         let y1 = (b.bottom().ceil() as i32 + 1).min(ph);
         if x1 <= x0 || y1 <= y0 {
             return;
@@ -245,6 +269,9 @@ impl Painter<'_> {
             let row = &cd[(yy * stride) as usize..((yy + 1) * stride) as usize];
             for xx in 0..w as i32 {
                 let (dx, dy) = (x0 + xx, y0 + yy);
+                if dx < 0 || dx >= pw {
+                    continue;
+                }
                 let clip = mask.map_or(1.0, |m| m.data()[(dy * pw + dx) as usize] as f32 / 255.0);
                 if clip <= 0.0 {
                     continue;
@@ -294,12 +321,66 @@ impl Painter<'_> {
         self.node(n, ts, None);
     }
 
+    /// [`Painter::paint_at`] into a pixmap whose top left is at device pixel `(x, y)` of the window.
+    pub(crate) fn paint_region(&mut self, n: &Laid, origin: (i32, i32), dx: f32, dy: f32) {
+        let ts = self.base().post_translate(-origin.0 as f32, -origin.1 as f32).pre_translate(dx, dy);
+        self.node(n, ts, None);
+    }
+
     pub fn paint_at(&mut self, n: &Laid, dx: f32, dy: f32, mask: Option<&Mask>) {
         let ts = self.base().pre_translate(dx, dy);
         self.node(n, ts, mask);
     }
 
+    /// Paint with another pixmap as the target.
+    fn on<R>(&mut self, pixmap: &mut Pixmap, f: impl FnOnce(&mut Painter) -> R) -> R {
+        self.cache.count(pixmap.width() as u64 * pixmap.height() as u64);
+        f(&mut Painter { pixmap, scale: self.scale, mode: self.mode, cache: &mut *self.cache, time: self.time })
+    }
+
+    /// The device pixels of `r`, as far as they are in the pixmap: x, y, width, height.
+    fn region(&self, r: Rect, ts: Transform) -> Option<(i32, i32, u32, u32)> {
+        device_region(r, ts, self.pixmap.width(), self.pixmap.height())
+    }
+
+    /// Run `f` clipped to a rounded box. It paints into a pixmap the size of the box, starting from what is under
+    /// it, which is then blended back through the box's shape.
+    pub(crate) fn clipped(&mut self, r: Rect, radii: [f32; 4], ts: Transform, mask: Option<&Mask>, f: impl FnOnce(&mut Painter, Transform)) {
+        let Some((x, y, w, h)) = self.region(r, ts) else { return };
+        let (Some(path), Some(mut layer), Some(mut shape)) = (rrect(r, radii), crop(self.pixmap, x, y, w, h), Mask::new(w, h)) else { return };
+        let inner = ts.post_translate(-x as f32, -y as f32);
+        shape.fill_path(&path, FillRule::Winding, true, inner);
+        self.on(&mut layer, |p| f(p, inner));
+        let (pw, row) = (self.pixmap.width() as usize, w as usize);
+        let data = self.pixmap.data_mut();
+        for yy in 0..h as usize {
+            let at = (y as usize + yy) * pw + x as usize;
+            let dst = &mut data[at * 4..(at + row) * 4];
+            let src = &layer.data()[yy * row * 4..(yy + 1) * row * 4];
+            let cov = &shape.data()[yy * row..(yy + 1) * row];
+            for (xx, (dst, src)) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)).enumerate() {
+                let mut c = cov[xx] as u32;
+                if let Some(m) = mask {
+                    c = (c * m.data()[at + xx] as u32 + 127) / 255;
+                }
+                match c {
+                    0 => {}
+                    255 => dst.copy_from_slice(src),
+                    _ => {
+                        for ch in 0..4 {
+                            dst[ch] = ((src[ch] as u32 * c + dst[ch] as u32 * (255 - c) + 127) / 255) as u8;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn node(&mut self, n: &Laid, ts: Transform, mask: Option<&Mask>) {
+        // Nothing of it is in the pixmap.
+        if self.region(bounds(n), ts).is_none() {
+            return;
+        }
         match &n.kind {
             Kind::Box(b) => self.paint_box(n, b, ts, mask),
             Kind::Para(p) => {
@@ -375,51 +456,72 @@ impl Painter<'_> {
         let y0 = (bounds.top() - pad).floor();
         let w = ((bounds.right() + pad).ceil() - x0).max(1.0) as u32;
         let h = ((bounds.bottom() + pad).ceil() - y0).max(1.0) as u32;
-        if w > 8192 || h > 8192 {
+        if w > 8192 || h > 8192 || x0 >= self.pixmap.width() as f32 || y0 >= self.pixmap.height() as f32 || x0 + w as f32 <= 0.0 || y0 + h as f32 <= 0.0 {
             return;
         }
-        let Some(mut layer) = Pixmap::new(w, h) else { return };
-        layer.fill_path(path, &solid(c), rule, ts.post_translate(-x0, -y0), None);
-        blur::gaussian(&mut layer, sd);
+        let local = ts.post_translate(-x0, -y0);
+        let Some(shape) = path.clone().transform(local) else { return };
+        let geometry = shape
+            .points()
+            .iter()
+            .flat_map(|p| [(p.x * 16.0).round() as i32, (p.y * 16.0).round() as i32])
+            .chain([w as i32, h as i32, shape.verbs().len() as i32])
+            .collect();
+        let key: ShadowKey = (geometry, [c.r, c.g, c.b, c.a].map(f32::to_bits), sd.to_bits(), rule == FillRule::EvenOdd);
+        let layer = match self.cache.shadows.remove(&key) {
+            Some(layer) => layer,
+            None => {
+                let Some(mut layer) = Pixmap::new(w, h) else { return };
+                layer.fill_path(path, &solid(c), rule, local, None);
+                blur::gaussian(&mut layer, sd);
+                self.cache.count(w as u64 * h as u64);
+                self.cache.shadow_bytes += layer.data().len();
+                if self.cache.shadow_bytes > SHADOW_CACHE {
+                    self.cache.shadows.clear();
+                    self.cache.shadow_bytes = layer.data().len();
+                }
+                layer
+            }
+        };
         self.pixmap.draw_pixmap(x0 as i32, y0 as i32, layer.as_ref(), &PixmapPaint::default(), Transform::identity(), mask);
+        self.cache.shadows.insert(key, layer);
+    }
+
+    /// `backdrop-filter: blur(radius)` over the device pixels under `r`, reused while they stay the same.
+    fn backdrop(&mut self, r: Rect, ts: Transform, radius: f32) {
+        let Some((x, y, w, h)) = self.region(r, ts) else { return };
+        let Some(mut under) = crop(self.pixmap, x, y, w, h) else { return };
+        let sigma = radius * ts.sx;
+        let key = hash_pixels(under.data(), [sigma.to_bits() as u64, w as u64, h as u64]);
+        if !matches!(&self.cache.backdrop, Some((k, _)) if *k == key) {
+            blur::gaussian(&mut under, sigma);
+            self.cache.count(w as u64 * h as u64);
+            self.cache.backdrop = Some((key, under));
+        }
+        let Some((_, blurred)) = &self.cache.backdrop else { return };
+        paste(self.pixmap, blurred, x, y);
     }
 
     fn paint_box(&mut self, n: &Laid, b: &BoxPaint, ts: Transform, mask: Option<&Mask>) {
         let r = n.rect;
         // Opacity groups paint into a layer first.
         if b.opacity < 0.999 {
+            let Some((x, y, w, h)) = self.region(bounds(n), ts) else { return };
+            let inner = ts.post_translate(-x as f32, -y as f32);
             // A backdrop blur belongs to the group, so the faded box shows the blurred backdrop over the sharp one.
-            let layer = if b.backdrop_blur > 0.0 {
-                let mut copy = self.pixmap.clone();
-                backdrop(&mut copy, r, ts, b.backdrop_blur);
-                Some(copy)
-            } else {
-                Pixmap::new(self.pixmap.width(), self.pixmap.height())
-            };
+            let layer = if b.backdrop_blur > 0.0 { crop(self.pixmap, x, y, w, h) } else { Pixmap::new(w, h) };
             let Some(mut layer) = layer else { return };
-            {
-                let mut sub = Painter { pixmap: &mut layer, scale: self.scale, mode: self.mode, cache: self.cache, time: self.time };
-                let mut inner = b.clone();
-                inner.opacity = 1.0;
-                inner.backdrop_blur = 0.0;
-                sub.paint_box(n, &inner, ts, mask);
-            }
+            let mut group = b.clone();
+            group.opacity = 1.0;
+            self.on(&mut layer, |p| p.paint_box(n, &group, inner, None));
             let paint = PixmapPaint { opacity: b.opacity.clamp(0.0, 1.0), ..Default::default() };
-            self.pixmap.draw_pixmap(0, 0, layer.as_ref(), &paint, Transform::identity(), None);
+            self.pixmap.draw_pixmap(x, y, layer.as_ref(), &paint, Transform::identity(), mask);
             return;
         }
         if b.backdrop_blur > 0.0 {
-            backdrop(self.pixmap, r, ts, b.backdrop_blur);
+            self.backdrop(r, ts, b.backdrop_blur);
         }
-        let mut ts = ts;
-        let tx = b.translate.0 + b.translate_pct.0 / 100.0 * r.w;
-        let ty = b.translate.1 + b.translate_pct.1 / 100.0 * r.h;
-        if tx != 0.0 || ty != 0.0 {
-            ts = ts.pre_translate(tx, ty);
-        }
-        if b.rotate != 0.0 {
-            ts = ts.pre_concat(Transform::from_rotate_at(b.rotate, r.x + r.w / 2.0, r.y + r.h / 2.0));
-        }
+        let ts = box_transform(r, b, ts);
         if b.visible {
             for s in b.shadows.iter().rev().filter(|s| !s.inset && !s.color.is_transparent()) {
                 let sr = grow(Rect { x: r.x + s.x, y: r.y + s.y, ..r }, s.spread);
@@ -463,14 +565,15 @@ impl Painter<'_> {
                 }
             }
             for s in b.shadows.iter().filter(|s| s.inset && !s.color.is_transparent()) {
-                let clip = self.clip_mask(r, b.radius, ts, mask);
                 let inner = Rect { x: r.x + s.x + s.spread, y: r.y + s.y + s.spread, w: r.w - 2.0 * s.spread, h: r.h - 2.0 * s.spread };
                 if let Some(path) = band((grow(r, 20.0 + s.blur), grow_radii(b.radius, 20.0)), (inner, b.radius)) {
-                    if s.blur > 0.0 {
-                        self.blurred(&path, s.color, FillRule::EvenOdd, s.blur / 2.0, ts, clip.as_ref());
-                    } else {
-                        self.fill(&path, s.color, FillRule::EvenOdd, ts, clip.as_ref());
-                    }
+                    self.clipped(r, b.radius, ts, mask, |p, ts| {
+                        if s.blur > 0.0 {
+                            p.blurred(&path, s.color, FillRule::EvenOdd, s.blur / 2.0, ts, None);
+                        } else {
+                            p.fill(&path, s.color, FillRule::EvenOdd, ts, None);
+                        }
+                    });
                 }
             }
             if b.border.iter().any(|w| *w > 0.0) && !b.border_color.is_transparent() {
@@ -482,40 +585,24 @@ impl Painter<'_> {
                 }
             }
         }
-        let clipped = if b.clip { self.clip_mask(r, b.radius, ts, mask) } else { None };
-        let child_mask = clipped.as_ref().or(mask);
         let mut order: Vec<&Laid> = n.children.iter().collect();
         order.sort_by_key(|c| match &c.kind {
             Kind::Box(cb) if cb.positioned => (1, cb.z),
             _ => (0, 0),
         });
-        for c in order {
-            if !b.visible && matches!(&c.kind, Kind::Para(_) | Kind::Icon { .. }) {
-                continue;
-            }
-            self.node(c, ts, child_mask);
+        if !b.visible {
+            order.retain(|c| !matches!(&c.kind, Kind::Para(_) | Kind::Icon { .. }));
+        }
+        // Most boxes that clip hold content that fits anyway.
+        if b.clip && !order.iter().all(|c| within(bounds(c), r, b.radius)) {
+            self.clipped(r, b.radius, ts, mask, |p, ts| order.iter().for_each(|c| p.node(c, ts, None)));
+        } else {
+            order.iter().for_each(|c| self.node(c, ts, mask));
         }
         if b.visible && b.outline > 0.0 && !b.outline_color.is_transparent() {
             let o = b.outline_offset;
             if let Some(path) = band((grow(r, o + b.outline), grow_radii(b.radius, o + b.outline)), (grow(r, o), grow_radii(b.radius, o))) {
                 self.fill(&path, b.outline_color, FillRule::EvenOdd, ts, mask);
-            }
-        }
-    }
-
-    /// A mask of the rounded box, intersected with the current one.
-    fn clip_mask(&self, r: Rect, radii: [f32; 4], ts: Transform, mask: Option<&Mask>) -> Option<Mask> {
-        let path = rrect(r, radii)?;
-        match mask {
-            Some(m) => {
-                let mut m = m.clone();
-                m.intersect_path(&path, FillRule::Winding, true, ts);
-                Some(m)
-            }
-            None => {
-                let mut m = Mask::new(self.pixmap.width(), self.pixmap.height())?;
-                m.fill_path(&path, FillRule::Winding, true, ts);
-                Some(m)
             }
         }
     }
@@ -537,7 +624,6 @@ impl Painter<'_> {
             }
             return;
         }
-        let clip = self.clip_mask(r, b.radius, ts, mask);
         let mut pb = PathBuilder::new();
         let mut side = |x: f32, y: f32, w: f32, h: f32| {
             if let Some(rr) = tiny_skia::Rect::from_xywh(x, y, w, h) {
@@ -557,19 +643,156 @@ impl Painter<'_> {
             side(r.x + r.w - rt, r.y, rt, r.h);
         }
         if let Some(path) = pb.finish() {
-            self.fill(&path, b.border_color, FillRule::Winding, ts, clip.as_ref());
+            self.clipped(r, b.radius, ts, mask, |p, ts| p.fill(&path, b.border_color, FillRule::Winding, ts, None));
         }
     }
 }
 
-/// Lay out nothing, paint a tree: a new pixmap of the tree's size at `scale`, on `background`.
-/// `backdrop-filter: blur(radius)` over the device pixels under `r`.
-fn backdrop(pixmap: &mut Pixmap, r: Rect, ts: Transform, radius: f32) {
-    let x0 = (r.x * ts.sx + ts.tx).floor().max(0.0);
-    let y0 = (r.y * ts.sy + ts.ty).floor().max(0.0);
-    let x1 = ((r.x + r.w) * ts.sx + ts.tx).ceil().max(x0);
-    let y1 = ((r.y + r.h) * ts.sy + ts.ty).ceil().max(y0);
-    crate::blur::gaussian_region(pixmap, x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32, radius * ts.sx);
+/// A box's own translation and rotation on top of its parent's transform.
+pub(crate) fn box_transform(r: Rect, b: &BoxPaint, mut ts: Transform) -> Transform {
+    let tx = b.translate.0 + b.translate_pct.0 / 100.0 * r.w;
+    let ty = b.translate.1 + b.translate_pct.1 / 100.0 * r.h;
+    if tx != 0.0 || ty != 0.0 {
+        ts = ts.pre_translate(tx, ty);
+    }
+    if b.rotate != 0.0 {
+        ts = ts.pre_concat(Transform::from_rotate_at(b.rotate, r.x + r.w / 2.0, r.y + r.h / 2.0));
+    }
+    ts
+}
+
+pub(crate) fn union(a: Rect, b: Rect) -> Rect {
+    if a.w <= 0.0 || a.h <= 0.0 {
+        return b;
+    }
+    if b.w <= 0.0 || b.h <= 0.0 {
+        return a;
+    }
+    let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+    Rect { x, y, w: (a.x + a.w).max(b.x + b.w) - x, h: (a.y + a.h).max(b.y + b.h) - y }
+}
+
+/// Everything a node and its children can paint, in its parent's coordinates: shadows, rings, outlines and text
+/// that overruns its box included.
+pub(crate) fn bounds(n: &Laid) -> Rect {
+    match &n.kind {
+        Kind::Box(b) => {
+            let mut reach = b.ring.max(b.outline + b.outline_offset).max(0.0);
+            for s in b.shadows.iter().filter(|s| !s.inset) {
+                reach = reach.max(s.x.abs().max(s.y.abs()) + s.spread.max(0.0) + s.blur * 2.0 + if s.blur > 0.0 { 4.0 } else { 0.0 });
+            }
+            let mut all = grow(n.rect, reach);
+            if !b.clip {
+                for c in &n.children {
+                    all = union(all, bounds(c));
+                }
+            }
+            let identity = Transform::identity();
+            let ts = box_transform(n.rect, b, identity);
+            if ts == identity { all } else { transformed(all, ts) }
+        }
+        Kind::Para(p) => p.pieces.iter().filter(|piece| !piece.text.trim().is_empty()).fold(Rect::default(), |all, piece| {
+            let size = p.runs[piece.run].ts.size;
+            union(all, Rect { x: piece.x - 1.0, y: piece.baseline - size * 1.1, w: piece.width + 2.0, h: size * 1.45 })
+        }),
+        Kind::Icon { .. } => n.rect,
+        // Charts may draw outside their box.
+        Kind::Vector { body, .. } => grow(n.rect, if body.contains("animateTransform") { 1.0 } else { 64.0 }),
+    }
+}
+
+/// The box around `r` once transformed.
+pub(crate) fn transformed(r: Rect, ts: Transform) -> Rect {
+    let mut p = [
+        Point::from_xy(r.x, r.y),
+        Point::from_xy(r.x + r.w, r.y),
+        Point::from_xy(r.x, r.y + r.h),
+        Point::from_xy(r.x + r.w, r.y + r.h),
+    ];
+    ts.map_points(&mut p);
+    let x0 = p.iter().map(|p| p.x).fold(f32::MAX, f32::min);
+    let y0 = p.iter().map(|p| p.y).fold(f32::MAX, f32::min);
+    let x1 = p.iter().map(|p| p.x).fold(f32::MIN, f32::max);
+    let y1 = p.iter().map(|p| p.y).fold(f32::MIN, f32::max);
+    Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+}
+
+/// Whether `r` lies inside the rounded box, so clipping it would change nothing.
+fn within(r: Rect, clip: Rect, radii: [f32; 4]) -> bool {
+    if r.w <= 0.0 || r.h <= 0.0 {
+        return true;
+    }
+    const SLACK: f32 = 0.01;
+    let (x0, y0, x1, y1) = (r.x, r.y, r.x + r.w, r.y + r.h);
+    let (cx0, cy0, cx1, cy1) = (clip.x, clip.y, clip.x + clip.w, clip.y + clip.h);
+    if x0 < cx0 - SLACK || y0 < cy0 - SLACK || x1 > cx1 + SLACK || y1 > cy1 + SLACK {
+        return false;
+    }
+    let max = (clip.w.min(clip.h) / 2.0).max(0.0);
+    let [tl, tr, br, bl] = radii.map(|v| v.clamp(0.0, max));
+    // How far a corner of `r` is from the center of that corner's arc, outward in both directions.
+    let outside = |dx: f32, dy: f32, radius: f32| dx > 0.0 && dy > 0.0 && dx * dx + dy * dy > (radius + SLACK) * (radius + SLACK);
+    !(outside(cx0 + tl - x0, cy0 + tl - y0, tl)
+        || outside(x1 - (cx1 - tr), cy0 + tr - y0, tr)
+        || outside(x1 - (cx1 - br), y1 - (cy1 - br), br)
+        || outside(cx0 + bl - x0, y1 - (cy1 - bl), bl))
+}
+
+/// The device pixels of `r` under `ts`, clamped to a `width` x `height` pixmap.
+pub(crate) fn device_region(r: Rect, ts: Transform, width: u32, height: u32) -> Option<(i32, i32, u32, u32)> {
+    if r.w <= 0.0 || r.h <= 0.0 {
+        return None;
+    }
+    let d = transformed(r, ts);
+    let x0 = (d.x.floor() as i32).max(0);
+    let y0 = (d.y.floor() as i32).max(0);
+    let x1 = ((d.x + d.w).ceil() as i32).min(width as i32);
+    let y1 = ((d.y + d.h).ceil() as i32).min(height as i32);
+    (x1 > x0 && y1 > y0).then(|| (x0, y0, (x1 - x0) as u32, (y1 - y0) as u32))
+}
+
+/// A copy of a region that lies inside the pixmap.
+fn crop(pixmap: &Pixmap, x: i32, y: i32, w: u32, h: u32) -> Option<Pixmap> {
+    let mut out = Pixmap::new(w, h)?;
+    let (stride, row) = (pixmap.width() as usize * 4, w as usize * 4);
+    for (i, dst) in out.data_mut().chunks_exact_mut(row).enumerate() {
+        let at = (y as usize + i) * stride + x as usize * 4;
+        dst.copy_from_slice(&pixmap.data()[at..at + row]);
+    }
+    Some(out)
+}
+
+/// Copy `from` over the pixels at (x, y), which it lies inside.
+pub(crate) fn paste(pixmap: &mut Pixmap, from: &Pixmap, x: i32, y: i32) {
+    let (stride, row) = (pixmap.width() as usize * 4, from.width() as usize * 4);
+    for (i, src) in from.data().chunks_exact(row).enumerate() {
+        let at = (y as usize + i) * stride + x as usize * 4;
+        pixmap.data_mut()[at..at + row].copy_from_slice(src);
+    }
+}
+
+/// Copy the window's `(x, y, w, h)` out of `part`, whose top left is at `origin` in the window.
+pub(crate) fn paste_part(pixmap: &mut Pixmap, part: &Pixmap, origin: (i32, i32), (x, y, w, h): (i32, i32, u32, u32)) {
+    let (stride, from, row) = (pixmap.width() as usize * 4, part.width() as usize * 4, w as usize * 4);
+    for i in 0..h as usize {
+        let src = (y - origin.1) as usize * from + i * from + (x - origin.0) as usize * 4;
+        let dst = (y as usize + i) * stride + x as usize * 4;
+        pixmap.data_mut()[dst..dst + row].copy_from_slice(&part.data()[src..src + row]);
+    }
+}
+
+/// A fast 64-bit hash of pixel bytes, for telling whether a blur's input changed.
+fn hash_pixels(data: &[u8], seed: [u64; 3]) -> u64 {
+    let mix = |h: u64, v: u64| (h.rotate_left(23) ^ v).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let mut lanes = [seed[0], seed[1], seed[2], 0x2545_f491_4f6c_dd1d];
+    let mut chunks = data.chunks_exact(32);
+    for c in &mut chunks {
+        for (lane, v) in lanes.iter_mut().zip(c.chunks_exact(8)) {
+            *lane = mix(*lane, u64::from_le_bytes(v.try_into().expect("8 bytes")));
+        }
+    }
+    let tail = chunks.remainder().iter().fold(data.len() as u64, |h, b| mix(h, *b as u64));
+    lanes.iter().fold(tail, |h, v| mix(h, *v))
 }
 
 pub fn render(laid: &Laid, scale: f32, mode: Mode, background: Option<Color>, cache: &mut Cache) -> Option<Pixmap> {

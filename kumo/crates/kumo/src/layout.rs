@@ -40,7 +40,7 @@ pub struct Rect {
 }
 
 /// A run of text with one style.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Run {
     pub text: String,
     pub ts: TextStyle,
@@ -49,7 +49,7 @@ pub struct Run {
 }
 
 /// A positioned piece of a line.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Piece {
     pub x: f32,
     pub baseline: f32,
@@ -58,7 +58,7 @@ pub struct Piece {
     pub width: f32,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Para {
     pub runs: Vec<Run>,
     pub align: Option<Align>,
@@ -68,7 +68,7 @@ pub struct Para {
     pub pieces: Vec<Piece>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BoxPaint {
     pub tag: String,
     /// The element's `data-key` attribute: how an interactive renderer finds it again.
@@ -102,7 +102,7 @@ pub struct BoxPaint {
     pub color: Color,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Kind {
     Box(Box<BoxPaint>),
     Para(Para),
@@ -110,7 +110,7 @@ pub enum Kind {
     Vector { view_box: (f32, f32, f32, f32), body: String, color: Color },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Laid {
     pub rect: Rect,
     /// How far its content can scroll (x, y): more than zero when a clipping box overflows.

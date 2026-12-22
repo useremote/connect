@@ -191,3 +191,64 @@ fn spinners_stop_asking_for_frames_when_unseen_or_motion_is_reduced() {
     ui.render(&mut pm);
     assert_eq!(pm.data(), still.data());
 }
+
+/// Repainting only what changed leaves the same pixels as painting the whole window.
+#[test]
+fn repainting_the_changed_part_matches_a_full_paint() {
+    for scale in [1.0f32, 1.25, 2.0] {
+        let new = || {
+            let mut ui = Ui::new(Demo { rows: 30, ..Default::default() }, Mode::Dark, (400.0, 300.0), scale);
+            ui.set_reduced_motion(true);
+            ui
+        };
+        let (w, h) = ((400.0 * scale) as u32, (300.0 * scale) as u32);
+        let (mut kept, mut full) = (new(), new());
+        let mut window = Pixmap::new(w, h).unwrap();
+        kept.render(&mut window);
+        let steps: Vec<(&str, Box<dyn Fn(&mut Ui<Demo>)>)> = vec![
+            ("hover", Box::new(|ui| ui.input(Input::Move(30.0, 70.0)))),
+            ("unhover", Box::new(|ui| ui.input(Input::Move(390.0, 10.0)))),
+            ("focus", Box::new(|ui| ui.input(key(Key::Tab)))),
+            ("type", Box::new(|ui| ui.input(Input::Text("Grace Hopper".into())))),
+            ("select", Box::new(|ui| ui.input(Input::Key(KeyPress { key: Key::Home, ctrl: false, shift: true, alt: false })))),
+            ("switch", Box::new(|ui| ui.send(Msg::Toggle))),
+            ("scroll", Box::new(|ui| ui.scroll_to("list", 55.0))),
+            ("wheel over the list", Box::new(|ui| {
+                ui.input(Input::Move(396.0, 250.0));
+                ui.input(Input::Wheel(0.0, 37.0));
+            })),
+            ("dialog", Box::new(|ui| ui.send(Msg::Open))),
+            ("closed", Box::new(|ui| ui.send(Msg::Close))),
+        ];
+        for (name, step) in steps {
+            step(&mut kept);
+            step(&mut full);
+            kept.render_if_changed(&mut window);
+            let mut want = Pixmap::new(w, h).unwrap();
+            full.render(&mut want);
+            let off = window.data().iter().zip(want.data()).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+            assert!(off <= 2, "{name} at {scale}: a channel differs by {off}");
+        }
+    }
+}
+
+/// What a change costs, in pixels painted rather than in time.
+#[test]
+fn a_small_change_paints_a_small_part_of_the_window() {
+    let window = 800u64 * 600;
+    let mut ui = Ui::new(Demo { rows: 200, ..Default::default() }, Mode::Dark, (800.0, 600.0), 1.0);
+    let mut pm = Pixmap::new(800, 600).unwrap();
+    ui.render(&mut pm);
+    ui.take_painted_pixels();
+    ui.render(&mut pm);
+    // One clipped scroll list and no blur: the window, and at most the list's own pixmap.
+    let full = ui.take_painted_pixels();
+    assert!(full <= window * 2, "a full paint touched {full} of {window} pixels");
+    ui.input(Input::Move(30.0, 70.0));
+    assert!(ui.render_if_changed(&mut pm));
+    let hover = ui.take_painted_pixels();
+    assert!(hover > 0 && hover < window / 10, "a hover painted {hover} of {window} pixels");
+    ui.send(Msg::Name(String::new()));
+    assert!(!ui.render_if_changed(&mut pm));
+    assert_eq!(ui.take_painted_pixels(), 0);
+}

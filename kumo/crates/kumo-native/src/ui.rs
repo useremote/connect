@@ -347,6 +347,42 @@ struct Smooth {
     start: Instant,
 }
 
+/// What the runtime draws over the app's tree, in layout pixels.
+#[derive(PartialEq)]
+enum Overlay {
+    /// A scrollbar thumb.
+    Thumb(Rect, Color),
+    /// The selection or caret of a text field, clipped to the field.
+    Field { clip: Rect, rect: Rect, color: Color },
+    /// The tooltip and its arrow.
+    Popup(Box<Laid>, f32, f32),
+}
+
+impl Overlay {
+    fn bounds(&self) -> Rect {
+        match self {
+            Overlay::Thumb(r, _) => *r,
+            Overlay::Field { clip, .. } => *clip,
+            Overlay::Popup(laid, x, y) => {
+                let b = paint::bounds(laid);
+                Rect { x: b.x + x, y: b.y + y, ..b }
+            }
+        }
+    }
+}
+
+/// What the last painted pixmap holds.
+struct Shown {
+    pixels: (u32, u32),
+    size: (f32, f32),
+    scale: f32,
+    mode: Mode,
+    generation: u64,
+    time: f32,
+    laid: Laid,
+    overlays: Vec<Overlay>,
+}
+
 /// Window chrome the runtime draws and handles itself.
 #[derive(Clone, Copy, Debug)]
 pub struct Chrome {
@@ -363,6 +399,9 @@ impl Default for Chrome {
 const SCROLLBAR: f32 = 10.0;
 const SCROLL_TIME: f32 = 0.15;
 const TOOLTIP_DELAY: Duration = Duration::from_millis(600);
+/// Painted around a changed area and then thrown away: a curve cut by a pixmap's edge is drawn slightly
+/// differently there, so that edge must not be copied back.
+const REPAINT_MARGIN: f32 = 32.0;
 const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 /// The loader's frame with reduced motion: a still arc.
 const STILL: f32 = 0.75;
@@ -396,6 +435,7 @@ pub struct Ui<A: App> {
     tooltip_suppressed: Option<String>,
     last_click: Option<(String, Instant)>,
     frame: Option<Frame<A::Msg>>,
+    shown: Option<Shown>,
     timers: Vec<(Instant, A::Msg)>,
     queue: VecDeque<A::Msg>,
     effects: Vec<Effect>,
@@ -438,6 +478,7 @@ impl<A: App> Ui<A> {
             tooltip_suppressed: None,
             last_click: None,
             frame: None,
+            shown: None,
             timers: vec![],
             queue: VecDeque::new(),
             effects: vec![],
@@ -770,13 +811,18 @@ impl<A: App> Ui<A> {
     }
 
     /// [`Ui::render`] into a pixmap that still holds the last frame painted into it: nothing to do, and false,
-    /// when the picture is unchanged.
+    /// when the picture is unchanged; otherwise only the part that changed is painted.
     pub fn render_if_changed(&mut self, pixmap: &mut Pixmap) -> bool {
         if !self.prepare() {
             return false;
         }
-        self.paint(pixmap);
+        self.paint(pixmap, true);
         true
+    }
+
+    /// Pixels painted since the last call, for tests of what a change costs.
+    pub fn take_painted_pixels(&mut self) -> u64 {
+        self.cache.take_pixels()
     }
 
     fn build(&mut self) {
@@ -865,66 +911,117 @@ impl<A: App> Ui<A> {
     pub fn render(&mut self, pixmap: &mut Pixmap) {
         self.build();
         self.dirty = false;
-        self.paint(pixmap);
+        self.paint(pixmap, false);
     }
 
-    fn paint(&mut self, pixmap: &mut Pixmap) {
-        let theme = kumo::Theme::get(self.mode);
-        pixmap.fill(paint::color(theme.utility_color("bg", "kumo-canvas").unwrap_or(Color::BLACK)));
+    /// Paint the frame, or with `keep` only where it differs from what `pixmap` already shows.
+    fn paint(&mut self, pixmap: &mut Pixmap, keep: bool) {
+        let overlays = self.overlays();
         let Some(frame) = &mut self.frame else { return };
         frame.painted = true;
-        let time = frame.stamp.time;
-        {
-            let mut p = Painter { pixmap, scale: self.scale, mode: self.mode, cache: &mut self.cache, time };
-            p.paint(&frame.laid);
+        let next = Shown {
+            pixels: (pixmap.width(), pixmap.height()),
+            size: self.size,
+            scale: self.scale,
+            mode: self.mode,
+            generation: self.generation,
+            time: frame.stamp.time,
+            laid: frame.laid.clone(),
+            overlays,
+        };
+        let changed = self.shown.as_ref().filter(|_| keep).and_then(|last| damage(last, &next));
+        let canvas = paint::color(kumo::Theme::get(self.mode).utility_color("bg", "kumo-canvas").unwrap_or(Color::BLACK));
+        match changed {
+            Some(r) => {
+                let ts = Transform::from_scale(self.scale, self.scale);
+                let (pw, ph) = (pixmap.width(), pixmap.height());
+                let around = Rect { x: r.x - REPAINT_MARGIN, y: r.y - REPAINT_MARGIN, w: r.w + 2.0 * REPAINT_MARGIN, h: r.h + 2.0 * REPAINT_MARGIN };
+                let regions = paint::device_region(r, ts, pw, ph).zip(paint::device_region(around, ts, pw, ph));
+                if let Some(((x, y, w, h), (ox, oy, ow, oh))) = regions {
+                    // A change over most of the window costs less painted in place.
+                    if (ow as u64 * oh as u64) * 10 < pw as u64 * ph as u64 * 7 {
+                        if let Some(mut part) = Pixmap::new(ow, oh) {
+                            part.fill(canvas);
+                            self.scene(&mut part, (ox, oy), &next);
+                            paint::paste_part(pixmap, &part, (ox, oy), (x, y, w, h));
+                        }
+                    } else {
+                        pixmap.fill(canvas);
+                        self.scene(pixmap, (0, 0), &next);
+                    }
+                }
+            }
+            None => {
+                pixmap.fill(canvas);
+                self.scene(pixmap, (0, 0), &next);
+            }
         }
-        self.paint_scrollbars(pixmap);
-        self.paint_caret(pixmap);
-        self.paint_tooltip(pixmap);
+        self.shown = Some(next);
     }
 
-    fn paint_scrollbars(&mut self, pixmap: &mut Pixmap) {
-        let Some(frame) = &self.frame else { return };
-        let theme = kumo::Theme::get(self.mode);
-        let line = theme.utility_color("bg", "kumo-line").unwrap_or(Color::BLACK);
-        let hot = Color { r: 0x52 as f32 / 255.0, g: 0x52 as f32 / 255.0, b: 0x52 as f32 / 255.0, a: 1.0 };
-        for k in &self.overflowing {
-            let Some(b) = find_key(&frame.laid, k) else { continue };
-            let Some(thumb) = thumb_rect(b, *self.scroll.get(k).unwrap_or(&0.0)) else { continue };
-            let lit = frame.stamp.lit_thumbs.contains(k);
-            if let Some(path) = paint::rrect(thumb, [thumb.w / 2.0; 4]) {
-                pixmap.fill_path(&path, &paint::solid(if lit { hot } else { line }), tiny_skia::FillRule::Winding, Transform::from_scale(self.scale, self.scale), None);
+    /// Draw the tree and what lies over it into `pixmap`, whose top left is at device pixel `origin`.
+    fn scene(&mut self, pixmap: &mut Pixmap, origin: (i32, i32), shown: &Shown) {
+        self.cache.count(pixmap.width() as u64 * pixmap.height() as u64);
+        let ts = Transform::from_scale(shown.scale, shown.scale).post_translate(-origin.0 as f32, -origin.1 as f32);
+        let mut p = Painter { pixmap, scale: shown.scale, mode: shown.mode, cache: &mut self.cache, time: shown.time };
+        p.paint_region(&shown.laid, origin, 0.0, 0.0);
+        for overlay in &shown.overlays {
+            match overlay {
+                Overlay::Thumb(r, color) => {
+                    if let Some(path) = paint::rrect(*r, [r.w / 2.0; 4]) {
+                        p.pixmap.fill_path(&path, &paint::solid(*color), tiny_skia::FillRule::Winding, ts, None);
+                    }
+                }
+                Overlay::Field { clip, rect, color } => {
+                    if let Some(rect) = tiny_skia::Rect::from_xywh(rect.x, rect.y, rect.w, rect.h) {
+                        p.clipped(*clip, [0.0; 4], ts, None, |p, ts| p.pixmap.fill_rect(rect, &paint::solid(*color), ts, None));
+                    }
+                }
+                Overlay::Popup(laid, x, y) => p.paint_region(laid, origin, *x, *y),
             }
         }
     }
 
-    fn paint_caret(&mut self, pixmap: &mut Pixmap) {
-        let (Some(edit), Some(frame)) = (&self.edit, &self.frame) else { return };
+    fn overlays(&self) -> Vec<Overlay> {
+        let mut out = Vec::new();
+        let Some(frame) = &self.frame else { return out };
+        let theme = kumo::Theme::get(self.mode);
+        self.scrollbars(frame, theme.utility_color("bg", "kumo-line").unwrap_or(Color::BLACK), &mut out);
+        self.caret(frame, &mut out);
+        self.tooltip(frame, &mut out);
+        out
+    }
+
+    fn scrollbars(&self, frame: &Frame<A::Msg>, line: Color, out: &mut Vec<Overlay>) {
+        let hot = Color { r: 0x52 as f32 / 255.0, g: 0x52 as f32 / 255.0, b: 0x52 as f32 / 255.0, a: 1.0 };
+        let mut keys: Vec<&String> = self.overflowing.iter().collect();
+        keys.sort();
+        for k in keys {
+            let Some(b) = find_key(&frame.laid, k) else { continue };
+            let Some(thumb) = thumb_rect(b, *self.scroll.get(k).unwrap_or(&0.0)) else { continue };
+            out.push(Overlay::Thumb(thumb, if frame.stamp.lit_thumbs.contains(k) { hot } else { line }));
+        }
+    }
+
+    fn caret(&self, frame: &Frame<A::Msg>, out: &mut Vec<Overlay>) {
+        let Some(edit) = &self.edit else { return };
         let Some(field) = find_key(&frame.laid, &edit.key) else { return };
         let Some((value, _)) = frame.handlers.get(&edit.key).and_then(|h| h.input.as_ref()) else { return };
         let Some((ts, x0, top, h, color)) = field_text(field, value) else { return };
         let clip = content_rect(field);
-        let ts_px = Transform::from_scale(self.scale, self.scale);
-        let mask = clip_mask(pixmap, clip, self.scale);
         let x_at = |i: usize| x0 + text::measure(&value.chars().take(i).collect::<String>(), &ts);
         if edit.anchor != edit.caret {
             let (a, b) = (edit.anchor.min(edit.caret), edit.anchor.max(edit.caret));
-            let theme = kumo::Theme::get(self.mode);
-            let mut sel = theme.utility_color("bg", "kumo-brand").unwrap_or(Color::BLACK);
+            let mut sel = kumo::Theme::get(self.mode).utility_color("bg", "kumo-brand").unwrap_or(Color::BLACK);
             sel.a = 0.4;
-            if let Some(r) = tiny_skia::Rect::from_xywh(x_at(a), top, x_at(b) - x_at(a), h) {
-                pixmap.fill_rect(r, &paint::solid(sel), ts_px, mask.as_ref());
-            }
+            out.push(Overlay::Field { clip, rect: Rect { x: x_at(a), y: top, w: x_at(b) - x_at(a), h }, color: sel });
         }
         if frame.stamp.edit.as_ref().is_some_and(|e| e.5) && self.window_focused {
-            if let Some(r) = tiny_skia::Rect::from_xywh(x_at(edit.caret).round(), top, 1.0, h) {
-                pixmap.fill_rect(r, &paint::solid(color), ts_px, mask.as_ref());
-            }
+            out.push(Overlay::Field { clip, rect: Rect { x: x_at(edit.caret).round(), y: top, w: 1.0, h }, color });
         }
     }
 
-    fn paint_tooltip(&mut self, pixmap: &mut Pixmap) {
-        let Some(frame) = &self.frame else { return };
+    fn tooltip(&self, frame: &Frame<A::Msg>, out: &mut Vec<Overlay>) {
         let Some((key, text)) = &frame.stamp.tooltip else { return };
         let Some(anchor) = find_key(&frame.laid, key).map(|l| l.rect) else { return };
         // Kumo's tooltip: Base UI's default side (top), 10px from the trigger, flipped below when there is no room,
@@ -938,9 +1035,8 @@ impl<A: App> Ui<A> {
         let arrow = kumo::layout(&tooltip_arrow(above), &opts);
         let ax = (anchor.x + anchor.w / 2.0 - 10.0).clamp(x + 4.0, x + w - 24.0);
         let ay = if above { y + h - 2.0 } else { y - 8.0 };
-        let mut p = Painter { pixmap, scale: self.scale, mode: self.mode, cache: &mut self.cache, time: 0.0 };
-        p.paint_at(&popup, x, y, None);
-        p.paint_at(&arrow, ax, ay, None);
+        out.push(Overlay::Popup(Box::new(popup), x, y));
+        out.push(Overlay::Popup(Box::new(arrow), ax, ay));
     }
 
     // ------------------------------------------------------------------ input
@@ -1731,11 +1827,62 @@ fn topmost_modal<M>(order: &[String], handlers: &HashMap<String, Handlers<M>>) -
     order.iter().rev().find(|k| handlers.get(*k).is_some_and(|h| h.modal.is_some())).cloned()
 }
 
-fn clip_mask(pixmap: &Pixmap, r: Rect, scale: f32) -> Option<tiny_skia::Mask> {
-    let mut m = tiny_skia::Mask::new(pixmap.width(), pixmap.height())?;
-    let rr = tiny_skia::Rect::from_xywh(r.x, r.y, r.w, r.h)?;
-    m.fill_path(&tiny_skia::PathBuilder::from_rect(rr), tiny_skia::FillRule::Winding, false, Transform::from_scale(scale, scale));
-    Some(m)
+/// The part of the window that differs between two painted frames, in layout pixels. None when everything has to
+/// be painted again; an empty rectangle when nothing changed.
+fn damage(last: &Shown, next: &Shown) -> Option<Rect> {
+    if (last.pixels, last.size, last.generation) != (next.pixels, next.size, next.generation) || last.scale != next.scale || last.mode != next.mode {
+        return None;
+    }
+    // A backdrop blur reads the pixels around it, which a part of the window does not have.
+    if has_backdrop(&last.laid) || has_backdrop(&next.laid) {
+        return None;
+    }
+    let everywhere = Rect { x: 0.0, y: 0.0, w: next.size.0, h: next.size.1 };
+    let mut all = Rect::default();
+    changed(&last.laid, &next.laid, Transform::identity(), everywhere, last.time != next.time, &mut all);
+    for o in last.overlays.iter().filter(|o| !next.overlays.contains(o)).chain(next.overlays.iter().filter(|o| !last.overlays.contains(o))) {
+        all = paint::union(all, o.bounds());
+    }
+    if all.w > 0.0 && all.h > 0.0 {
+        // Antialiasing reaches into the next pixel.
+        all = Rect { x: all.x - 2.0, y: all.y - 2.0, w: all.w + 4.0, h: all.h + 4.0 };
+    }
+    Some(all)
+}
+
+/// Add to `all` where two trees painted under the same transform differ.
+fn changed(a: &Laid, b: &Laid, ts: Transform, clip: Rect, ticked: bool, all: &mut Rect) {
+    if a.rect == b.rect && a.kind == b.kind && a.children.len() == b.children.len() {
+        let (mut ts, mut clip) = (ts, clip);
+        match &b.kind {
+            Kind::Box(bx) => {
+                ts = paint::box_transform(b.rect, bx, ts);
+                if bx.clip {
+                    clip = intersect(clip, paint::transformed(b.rect, ts));
+                }
+            }
+            Kind::Vector { body, .. } if ticked && body.contains("animateTransform") => {
+                *all = paint::union(*all, intersect(paint::transformed(paint::bounds(b), ts), clip));
+            }
+            _ => {}
+        }
+        for (a, b) in a.children.iter().zip(&b.children) {
+            changed(a, b, ts, clip, ticked, all);
+        }
+    } else {
+        for n in [a, b] {
+            *all = paint::union(*all, intersect(paint::transformed(paint::bounds(n), ts), clip));
+        }
+    }
+}
+
+fn intersect(a: Rect, b: Rect) -> Rect {
+    let (x, y) = (a.x.max(b.x), a.y.max(b.y));
+    Rect { x, y, w: ((a.x + a.w).min(b.x + b.w) - x).max(0.0), h: ((a.y + a.h).min(b.y + b.h) - y).max(0.0) }
+}
+
+fn has_backdrop(l: &Laid) -> bool {
+    matches!(&l.kind, Kind::Box(b) if b.backdrop_blur > 0.0) || l.children.iter().any(has_backdrop)
 }
 
 /// Layout normally wraps at spaces. Split oversized tokens too, such as a Windows path
