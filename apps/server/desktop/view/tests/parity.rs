@@ -6,7 +6,7 @@ mod fixtures;
 use fixtures::Harness;
 use remote_server_view::{Check, Msg};
 
-const SCENARIOS: [(&str, &str); 23] = [
+const SCENARIOS: [(&str, &str); 25] = [
     ("overview", "overview"),
     ("overview-owner", "overview+owner"),
     ("overview-stopped", "overview+stopped+crash+gaveup"),
@@ -30,6 +30,8 @@ const SCENARIOS: [(&str, &str); 23] = [
     ("dialog-fix", "help"),
     ("dialog-report", "help"),
     ("dialog-restore", "backups"),
+    ("settings-update", "settings"),
+    ("dialog-update", "settings"),
 ];
 
 fn firewall() -> Check {
@@ -48,6 +50,8 @@ fn harness(name: &str, hash: &str) -> Harness {
         "setup-done" => vec![Msg::SetupGo],
         "settings-unsaved" => vec![Msg::DraftPort("5200".into())],
         "dialog-report" => vec![Msg::CopyReport],
+        "settings-update" => vec![Msg::CheckUpdate],
+        "dialog-update" => vec![Msg::CheckUpdate, Msg::InstallAsk],
         "dialog-stop" => vec![Msg::StopAsk],
         "dialog-fix" => vec![Msg::FixAsk(vec![firewall()])],
         "dialog-restore" => vec![Msg::RestoreAsk(Some("remote-20261218-030012-automatic".into()), "the backup from today at 11:24 AM".into())],
@@ -60,7 +64,7 @@ fn harness(name: &str, hash: &str) -> Harness {
         h.send(m);
     }
     match name {
-        "settings-bottom" => h.ui.scroll_to("main-settings", 5000.0),
+        "settings-bottom" | "settings-update" => h.ui.scroll_to("main-settings", 5000.0),
         _ => {}
     }
     h

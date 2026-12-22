@@ -31,6 +31,9 @@ struct Case {
     serve: BTreeMap<String, String>,
     #[serde(default)]
     legacy: bool,
+    /// Verified as Remote Server's release.
+    #[serde(default)]
+    server: bool,
     /// A client built without the pre-release key set.
     #[serde(default)]
     no_prerelease: bool,
@@ -48,7 +51,7 @@ struct Download {
 
 fn staged(temp: &Path) -> Vec<String> {
     std::fs::read_dir(temp).map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|n| n.starts_with("remote-update-")).collect()).unwrap_or_default()
+        .filter(|n| n.starts_with("remote-update-") || n.starts_with("remote-server-update-")).collect()).unwrap_or_default()
 }
 
 fn fail(failures: &mut Vec<String>, case: &str, what: String) { failures.push(format!("{case}: {what}")); }
@@ -77,13 +80,20 @@ fn signed_release_fixtures() {
             stable: Some(crate::KeySet { ed: &f.public_key, ml: (!case.legacy).then_some(f.ml_public_key.as_str()) }),
             prerelease: (!case.no_prerelease).then_some(crate::KeySet { ed: &f.prerelease_public_key, ml: (!case.legacy).then_some(f.prerelease_ml_public_key.as_str()) }),
         };
-        let verified = rt.block_on(updates::verify(&f.repo, &release, &case.version, &trust, Some(&f.token)));
+        let verified = rt.block_on(async {
+            if !case.server {
+                return updates::verify(&f.repo, &release, &case.version, &trust, Some(&f.token)).await;
+            }
+            let release = crate::Release { tag_name: &release.tag_name, html_url: &release.html_url, prerelease: release.prerelease, assets: &release.assets };
+            crate::verify(&crate::SERVER, crate::tls::client_config()?, &f.repo, &release, &case.version, &trust, Some(&f.token)).await
+        });
         let outcome = match &verified { Ok(_) => "ok".to_owned(), Err(e) => e.clone() };
         let mut line = format!("{:<34} verify={outcome}", case.name);
         if outcome != case.verify { fail(&mut failures, &case.name, format!("verify gave {outcome:?}, expected {:?}", case.verify)); }
+        let (agent, prefix) = if case.server { ("Remote-server", "remote-server-update-") } else { ("Remote-host", "remote-update-") };
         let check_requests = |stage: &str, failures: &mut Vec<String>| {
             for r in reqwest::fake::requests() {
-                if !r.https_only || r.user_agent.as_deref() != Some("Remote-host") || r.bearer.as_deref() != Some(f.token.as_str())
+                if !r.https_only || r.user_agent.as_deref() != Some(agent) || r.bearer.as_deref() != Some(f.token.as_str())
                     || !r.url.starts_with(&asset_api) || !r.headers.iter().any(|(k, v)| k == "Accept" && v == "application/octet-stream") {
                     failures.push(format!("{}: {stage} made an unexpected request {r:?}", case.name));
                 }
@@ -102,7 +112,7 @@ fn signed_release_fixtures() {
                 let got = match result {
                     Ok((dir, file)) => {
                         let name = dir.path().file_name().unwrap().to_string_lossy().into_owned();
-                        if dir.path().parent().map(|p| p.canonicalize().unwrap()) != Some(temp.clone()) || !name.starts_with("remote-update-") {
+                        if dir.path().parent().map(|p| p.canonicalize().unwrap()) != Some(temp.clone()) || !name.starts_with(prefix) {
                             fail(&mut failures, &case.name, format!("staged outside the temp folder: {:?}", dir.path()));
                         }
                         if file != dir.path().join("Remote-setup.exe") { fail(&mut failures, &case.name, format!("staged as {file:?}")); }
@@ -110,7 +120,7 @@ fn signed_release_fixtures() {
                         if Some(&sha) != d.sha256.as_ref() { fail(&mut failures, &case.name, format!("staged installer sha256 {sha}")); }
                         // What install_update does before exiting: keep the folder for the installer. The next start removes it.
                         let kept = dir.keep();
-                        updates::clean_stale();
+                        if case.server { crate::clean_stale(&crate::SERVER) } else { updates::clean_stale() }
                         if kept.exists() { fail(&mut failures, &case.name, "clean_stale left the kept update folder".into()); }
                         line += &format!(" download=ok staged={name}\\Remote-setup.exe sha256={}.. cleaned=yes", &sha[..12]);
                         "ok".to_owned()

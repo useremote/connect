@@ -102,6 +102,17 @@ pub fn mode_short(mode: &str) -> &'static str {
     MODES.iter().find(|m| m.0 == mode).map_or("", |m| m.3)
 }
 
+/// Where checking for a newer Remote Server stands.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Update {
+    #[default]
+    Unchecked,
+    Checking,
+    Newest,
+    Ready(String),
+    Installing(String),
+}
+
 /// What an answer belongs to.
 #[derive(Clone, Debug)]
 pub enum Op {
@@ -120,6 +131,8 @@ pub enum Op {
     Restore(String),
     ExportBackup,
     OpenDatabase,
+    CheckUpdate,
+    InstallUpdate(String),
     /// Opening something: only a failure is said, with this title.
     Open(&'static str),
     Ignore,
@@ -182,6 +195,10 @@ pub enum Msg {
     Discard,
     SaveSettings,
     OpenDataFolder,
+    CheckUpdate,
+    InstallAsk,
+    InstallConfirm,
+    InstallCancel,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -264,6 +281,8 @@ pub struct ServerView {
     pub reporting: bool,
     pub restart_needed: bool,
     pub stop_open: bool,
+    pub update: Update,
+    pub install_open: bool,
     pub recovery: Recovery,
     /// The 3-second timer is stopped while the window is hidden.
     paused: bool,
@@ -318,6 +337,8 @@ impl ServerView {
             reporting: false,
             restart_needed: false,
             stop_open: false,
+            update: Update::default(),
+            install_open: false,
             recovery: Recovery::default(),
             paused: false,
             setup: SetupState::default(),
@@ -643,6 +664,21 @@ impl ServerView {
                     Err(e) => self.fail("Settings weren't saved", e),
                 }
             }
+            Op::CheckUpdate => match r {
+                Ok(v) => self.update = v["version"].as_str().map_or(Update::Newest, |v| Update::Ready(v.into())),
+                Err(e) => {
+                    self.update = Update::Unchecked;
+                    self.fail("Couldn't check for updates", e);
+                }
+            },
+            // On success the app closes for the installer, so only a failure comes back.
+            Op::InstallUpdate(version) => {
+                if let Err(e) = r {
+                    self.update = Update::Ready(version);
+                    self.fail("The update wasn't installed", e);
+                    self.refresh_status();
+                }
+            }
             Op::BackupCreate => {
                 self.bk.creating = false;
                 match r {
@@ -830,6 +866,21 @@ impl ServerView {
             Msg::ReportClose => self.report = None,
             Msg::DbShow => self.call(Op::Open("The folder didn't open"), "show_database", json!({})),
             Msg::DbOpen => self.call(Op::OpenDatabase, "open_database", json!({})),
+            Msg::CheckUpdate => {
+                if !matches!(self.update, Update::Checking | Update::Installing(_)) {
+                    self.update = Update::Checking;
+                    self.call(Op::CheckUpdate, "check_update", json!({}));
+                }
+            }
+            Msg::InstallAsk => self.install_open = true,
+            Msg::InstallCancel => self.install_open = false,
+            Msg::InstallConfirm => {
+                self.install_open = false;
+                if let Update::Ready(version) = self.update.clone() {
+                    self.update = Update::Installing(version.clone());
+                    self.call(Op::InstallUpdate(version), "install_update", json!({}));
+                }
+            }
             Msg::BackupCreate => {
                 if !self.bk.creating {
                     self.bk.creating = true;

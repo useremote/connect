@@ -16,6 +16,7 @@
 
 mod monitor;
 mod shell;
+mod update;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -321,6 +322,22 @@ fn set_keep_running(on: bool) {
     KEEP_RUNNING.store(on, Ordering::SeqCst);
 }
 
+fn install_update() -> Result<(), String> {
+    // The server is stopped on purpose until the installer starts it again.
+    let wanted = monitor::with_keeper(|k| {
+        let wanted = k.wanted;
+        k.stopped_on_request();
+        wanted
+    });
+    let done = update::install(|args| run_cli_unchecked(args.iter().map(|a| a.to_string()).collect()));
+    match done {
+        Ok(()) => shell::exit(),
+        Err(_) if wanted => monitor::with_keeper(|k| k.want(std::time::Instant::now())),
+        Err(_) => {}
+    }
+    done
+}
+
 /// The view's commands, by name, with the arguments it sends. Runs on a thread of its own: it may block.
 pub fn dispatch(cmd: &str, args: Value) -> Result<Value, String> {
     let text = |name: &str| args.get(name).and_then(Value::as_str).map(str::to_string).ok_or_else(|| format!("{cmd} needs {name}."));
@@ -348,6 +365,8 @@ pub fn dispatch(cmd: &str, args: Value) -> Result<Value, String> {
             monitor::with_keeper(|k| k.want(std::time::Instant::now()));
             Ok(Value::Null)
         }
+        "check_update" => update::check(),
+        "install_update" => install_update().map(|_| Value::Null),
         _ => Err(format!("Unknown command: {cmd}")),
     }
 }
@@ -433,6 +452,8 @@ fn main() {
         Claim::Answered => return,
         Claim::NoAnswer => return tell_no_answer(),
     }
+    // Installers from earlier updates.
+    std::thread::spawn(|| remote_update::clean_stale(&remote_update::SERVER));
     let started = shell::run(minimized, move || {
         // Started at sign-in: bring the server up whether or not the window shows.
         std::thread::spawn(move || monitor::keep(autostart));

@@ -17,6 +17,9 @@ embed-resource = "3"
 # The window: Kumo drawn natively (view/ and packages/remote-ui), shown by kumo-native's winit runtime (src/shell.rs).
 remote-server-view = { path = "view" }
 remote-ui = { path = "../../../packages/remote-ui" }
+# The verified updater shared with Remote Host; tokio runs its requests.
+remote-update = { path = "../../../packages/update" }
+tokio = { version = "1", features = ["rt", "time"] }
 # The notification area icon and its menu.
 tray-icon = { version = "0.27", default-features = false }
 # Checks the addresses the window may open in the browser.

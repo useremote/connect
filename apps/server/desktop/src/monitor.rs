@@ -164,7 +164,7 @@ pub struct Seen<'a> {
 #[derive(Default)]
 pub struct Keeper {
     /// The server should be running: started at sign-in or seen running, and not stopped on request since.
-    wanted: bool,
+    pub wanted: bool,
     seen_running: bool,
     failures: usize,
     next_try: Option<Instant>,

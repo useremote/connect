@@ -76,12 +76,13 @@ try {
   /** A throwaway copy of the files the release CLI reads, at `version`, committed with `engine` as the submodule pin. */
   function releaseRepo(version, { protocol = 1, cargoVersion = version } = {}) {
     const dir = join(root, `repo-${version}-p${protocol}-${cargoVersion}`);
-    for (const f of [".github/release-manifest.mjs", "packages/shared/releases.ts", "apps/desktop/tauri.conf.json", "apps/desktop/Cargo.toml", "apps/dashboard/package.json", "apps/desktop/src/datadir.rs"]) {
+    for (const f of [".github/release-manifest.mjs", "packages/shared/releases.ts", "apps/desktop/tauri.conf.json", "apps/desktop/Cargo.toml", "apps/dashboard/package.json", "apps/server/desktop/tauri.conf.json", "apps/desktop/src/datadir.rs"]) {
       mkdirSync(dirname(join(dir, f)), { recursive: true });
       cpSync(join(repoRoot, f), join(dir, f));
     }
     const edit = (f, fn) => writeFileSync(join(dir, f), fn(readFileSync(join(dir, f), "utf8")));
     edit("apps/desktop/tauri.conf.json", (s) => s.replace(/"version":\s*"[^"]+"/, `"version": "${version}"`));
+    edit("apps/server/desktop/tauri.conf.json", (s) => s.replace(/"version":\s*"[^"]+"/, `"version": "${version}"`));
     edit("apps/dashboard/package.json", (s) => s.replace(/"version":\s*"[^"]+"/, `"version": "${version}"`));
     edit("apps/desktop/Cargo.toml", (s) => s.replace(/^version\s*=\s*"[^"]+"/m, `version = "${cargoVersion}"`));
     edit("packages/shared/releases.ts", (s) => s.replace(/BRIDGE_PROTOCOL = \d+;/, `BRIDGE_PROTOCOL = ${protocol};`));
@@ -107,6 +108,7 @@ try {
     const installer = Buffer.alloc(size, 0x5a);
     installer.write(`MZ fake Remote ${version} installer for update tests, never executed\n`);
     writeFileSync(join(out, `Remote_${version}_x64-setup.exe`), installer);
+    writeFileSync(join(out, `Remote-Server_${version}_x64-setup.exe`), Buffer.from(`MZ fake Remote Server ${version} installer, never executed\n`));
     writeFileSync(join(out, "ENGINE_COMMIT.txt"), marker);
     return out;
   }
@@ -193,7 +195,8 @@ try {
   /** A GitHub release built from a CLI output folder, with damage applied by `edit`. */
   function release(name, out, version, expect, edit = () => {}) {
     const files = {};
-    for (const f of [`Remote_${version}_x64-setup.exe`, "ENGINE_COMMIT.txt", "remote-release.json", "remote-release.json.sig", mlName]) {
+    for (const f of [`Remote_${version}_x64-setup.exe`, `Remote-Server_${version}_x64-setup.exe`, "ENGINE_COMMIT.txt",
+      ...["remote-release.json", "remote-server-release.json"].flatMap((m) => [m, `${m}.sig`, `${m}.mldsa65.sig`])]) {
       try { files[f] = read(out, f); } catch { /* unsigned */ }
     }
     const assets = Object.entries(files).map(([n, data]) => ({ name: n, size: data.length, url: `https://api.github.com/repos/${REPO}/releases/assets/${nextId++}`, digest: `sha256:${sha256(data)}`, data }));
@@ -263,6 +266,15 @@ try {
   release("installer longer at download", out011, "0.1.1", { verify: "ok", protocol: 1, dashboard: "ok", download: { expect: "Release asset too large." } }, (a) => { const i = inst(a); i.serve = Buffer.concat([i.data, Buffer.from("x")]); });
   release("installer over 256 MiB", out011, "0.1.1", { verify: "Installer too large.", dashboard: "reject" }, (a) => {
     const m = manifestOf(a); const big = 300 * 1024 * 1024; const f = m.files.find((x) => x.name.endsWith("-setup.exe")); f.size = big; inst(a).size = big; resign(a, json(m));
+  });
+  // Remote Server's own manifest, from the same release (packages/update; the dashboard only offers the host).
+  const serverDownload = { download: { expect: "ok", sha256: sha256(read(out011, "Remote-Server_0.1.1_x64-setup.exe")) } };
+  release("server upgrade to 0.1.1", out011, "0.1.1", { server: true, verify: "ok", protocol: 1, dashboard: "ok", ...serverDownload });
+  release("server, host manifest in its place", out011, "0.1.1", { server: true, verify: UNTRUSTED, dashboard: "ok" }, (a) => {
+    for (const end of ["", ".sig", ".mldsa65.sig"]) {
+      const from = a.byName("remote-release.json" + end);
+      Object.assign(a.byName("remote-server-release.json" + end), { data: from.data, size: from.size, digest: from.digest });
+    }
   });
   // Where the two verifiers read the same signed manifest differently. Today's CLI writes neither.
   release("manifest lists a third file", out011, "0.1.1", { verify: UNTRUSTED, dashboard: "reject" }, (a) => {

@@ -101,6 +101,9 @@ impl Server for Fixture {
         if cmd == "status" {
             return Ok(self.status());
         }
+        if cmd == "check_update" {
+            return Ok(json!({ "version": "0.2.0" }));
+        }
         if cmd != "cli" {
             return Ok(Value::Null);
         }

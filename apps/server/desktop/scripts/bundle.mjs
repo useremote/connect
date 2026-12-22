@@ -11,9 +11,12 @@
 //
 // node apps/server/desktop/scripts/bundle.mjs              stage only
 // node apps/server/desktop/scripts/bundle.mjs --installer  stage, build the app, then pack the NSIS installer with Tauri's bundler
+//
+// The app and the installer carry the version and channel the dashboard page was built with (dist/build-info.json, from
+// `npm run build -w apps/dashboard -- --channel-stamp ...`). The installer is Remote-Server_<version>_x64-setup.exe.
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { delimiter, dirname, join, relative, sep } from "node:path";
 import { stripTypeScriptTypes } from "node:module";
 import { fileURLToPath } from "node:url";
@@ -317,13 +320,24 @@ async function main() {
   // Like build-host.mjs: rustup's cargo even when this shell's PATH lacks it.
   const cargoBin = join(process.env.USERPROFILE ?? "", ".cargo", "bin");
   if (!process.env.PATH?.split(delimiter).includes(cargoBin)) process.env.PATH = cargoBin + delimiter + process.env.PATH;
+  // The same stamp the server reports, so the app, its installer and its updates agree.
+  const { version, channel } = JSON.parse(readFileSync(join(root, "apps", "dashboard", "dist", "build-info.json"), "utf8"));
+  process.env.REMOTE_BUILD_CHANNEL = channel === "development" ? "" : channel;
+  process.env.TAURI_CONFIG = JSON.stringify({ version });
+  const stamp = join(desktop, "target", "installer", "version.conf.json");
+  mkdirSync(dirname(stamp), { recursive: true });
+  writeFileSync(stamp, process.env.TAURI_CONFIG + "\n");
   // The window is native (view/), so cargo builds the app and Tauri's bundler only packs the installer.
   const app = spawnSync("cargo", ["build", "--release", "--locked"], { cwd: desktop, stdio: "inherit" });
   if (app.status !== 0) throw new Error("The app didn't build.");
   const tauri = join(root, "node_modules", "@tauri-apps", "cli", "tauri.js");
-  const build = spawnSync(process.execPath, [tauri, "bundle", "--bundles", "nsis", "--config", "tauri.installer.conf.json", "--ci"], { cwd: desktop, stdio: "inherit" });
+  const build = spawnSync(process.execPath, [tauri, "bundle", "--bundles", "nsis", "--config", "tauri.installer.conf.json", "--config", stamp, "--ci"], { cwd: desktop, stdio: "inherit" });
   if (build.status !== 0) throw new Error("The installer didn't build.");
-  console.log(`Built the installer in ${join(desktop, "target", "release", "bundle", "nsis")}.`);
+  // Releases and the updater use a name without spaces (packages/update).
+  const dir = join(desktop, "target", "release", "bundle", "nsis");
+  const setup = join(dir, `Remote-Server_${version}_x64-setup.exe`);
+  renameSync(join(dir, `Remote Server_${version}_x64-setup.exe`), setup);
+  console.log(`Built ${setup} (${channel}).`);
 }
 
 if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {

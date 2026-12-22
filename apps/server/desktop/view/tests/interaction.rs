@@ -1,6 +1,6 @@
 mod fixtures;
 use fixtures::Harness;
-use remote_server_view::{Msg, Page};
+use remote_server_view::{Msg, Page, Update};
 use remote_ui::kumo_native::ui::{Input, Key, KeyPress};
 
 fn press(h: &mut Harness, key: Key) {
@@ -103,4 +103,17 @@ fn truncated_values_are_hover_targets_at_both_window_sizes() {
             assert!(h.ui.next_wake().unwrap() < poll, "No tooltip timer on {key} at {width} ({x}, {y})");
         }
     }
+}
+
+#[test]
+fn an_update_is_checked_then_confirmed_before_installing() {
+    let mut h = Harness::new("settings", "");
+    h.send(Msg::CheckUpdate);
+    assert_eq!(h.ui.app.update, Update::Ready("0.2.0".into()));
+    h.send(Msg::InstallAsk);
+    assert!(h.ui.app.install_open);
+    let installs = |h: &Harness| h.server.calls.lock().unwrap().iter().filter(|(c, _)| c == "install_update").count();
+    assert_eq!(installs(&h), 0, "nothing installs before it is confirmed");
+    h.send(Msg::InstallConfirm);
+    assert_eq!(installs(&h), 1);
 }

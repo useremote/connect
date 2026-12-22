@@ -251,6 +251,21 @@ pub fn root(v: &ServerView, cx: &mut Cx<Msg>) -> Node {
             if let Some(list) = &v.confirm {
                 overlays.push(fix_dialog(cx, list));
             }
+            if v.install_open
+                && let Update::Ready(version) = &v.update
+            {
+                overlays.push(confirm_dialog(
+                    cx,
+                    "update-dialog",
+                    &format!("Install version {version}?"),
+                    Some("Your data is backed up first. Remote Server then stops for about a minute while it updates, and devices reconnect.".into()),
+                    "Install update",
+                    false,
+                    Msg::InstallConfirm,
+                    Msg::InstallCancel,
+                    None,
+                ));
+            }
             if let Some((_, label)) = &v.bk.restoring {
                 overlays.push(confirm_dialog(
                     cx,
@@ -276,6 +291,33 @@ pub fn root(v: &ServerView, cx: &mut Cx<Msg>) -> Node {
         root = root.child(t);
     }
     root.into()
+}
+
+/// The version, and checking for and installing a newer one.
+fn about(v: &ServerView, cx: &mut Cx<Msg>, version: &str) -> Vec<Node> {
+    let state = match &v.update {
+        Update::Ready(new) => Some(format!("Version {new} is ready")),
+        Update::Installing(new) => Some(format!("Installing version {new}")),
+        Update::Newest => Some("Up to date".into()),
+        _ => None,
+    };
+    let action = match &v.update {
+        Update::Ready(_) => {
+            cx.on_click("update", Msg::InstallAsk);
+            btn("update", primary("Install update"))
+        }
+        Update::Installing(_) => btn("update", primary("Install update").loading(true).disabled(true)),
+        other => {
+            let busy = *other == Update::Checking;
+            if !busy {
+                cx.on_click("update", Msg::CheckUpdate);
+            }
+            btn("update", button("Check for updates").loading(busy).disabled(busy))
+        }
+    };
+    let mut value: Vec<Node> = vec![span().class("tabular-nums").text(version).into()];
+    value.extend(state.map(|s| span().attr("role", "status").class("text-kumo-subtle").text(s).into()));
+    vec![fact("Remote Server", value, Some(action))]
 }
 
 // ------------------------------------------------------------------ overview
@@ -731,7 +773,7 @@ fn settings(v: &ServerView, cx: &mut Cx<Msg>, s: &Status, c: &ConfigInfo) -> Vec
     ));
     items.push(section("Advanced", None, advanced));
 
-    items.push(section("About", None, vec![fact("Remote Server", vec![span().class("tabular-nums").text(s.version.clone()).into()], None)]));
+    items.push(section("About", None, about(v, cx, &s.version)));
 
     let dirty = v.dirty();
     let footer = dirty.then(|| {
