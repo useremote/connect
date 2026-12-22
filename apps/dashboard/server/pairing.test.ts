@@ -278,8 +278,14 @@ test("a computer that asks first starts a stream only when its person allows it"
   assert.equal(started.id, allowed.id);
   assert.equal(started.permissions.clipboard, false);
   assert.equal((await intro).sessionId, allowed.id);
+  // The participants list and the stop arrive before the next request.
+  const left = new Promise<void>(resolve => host.on("message", function heard(data) {
+    if (JSON.parse(data.toString()).op !== "stop") return;
+    host.off("message", heard);
+    resolve();
+  }));
   allowed.viewer.close();
-  await new Promise(r => setTimeout(r, 50));
+  await left;
   // Unanswered: refused when the wait ends, and the computer is told to stop asking.
   const unanswered = await open();
   const stop = receive(host);

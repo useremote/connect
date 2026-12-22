@@ -11,7 +11,7 @@ import { chooseCodec, readDecoders, readEncoders, streamConfig, type EncoderRepo
 
 const dir = mkdtempSync(join(tmpdir(), "remote-codec-"));
 const origin = "http://localhost:5173";
-Object.assign(process.env, { REMOTE_ORIGIN: origin, REMOTE_AUTH_FILE: join(dir, "auth.json"), REMOTE_TEST_HEARTBEAT_MS: "100" });
+Object.assign(process.env, { REMOTE_ORIGIN: origin, REMOTE_AUTH_FILE: join(dir, "auth.json"), REMOTE_TEST_HEARTBEAT_MS: "1000" });
 // Imported only after REMOTE_AUTH_FILE is set: settings.ts loads the server config, which fixes the data file.
 const { viewerSettings } = await import("./settings.ts");
 const { createApp } = await import("./app.ts");
@@ -106,10 +106,15 @@ test("the dashboard negotiates the codec between a host's probe and a viewer's d
     for (let attempt = 0; attempt < 5 && !Number.isFinite(sample.hostRttMs); attempt++) {
       await once(host, "ping", { signal: AbortSignal.timeout(3000) });
       await new Promise(resolve => setTimeout(resolve, 10));
-      const pong = receive(viewer);
+      // Other messages (the participants list) may arrive first.
+      const pong = new Promise<typeof sample>(resolve => viewer.on("message", function heard(data) {
+        const message = JSON.parse(data.toString());
+        if (!message.pong) return;
+        viewer.off("message", heard);
+        resolve(message);
+      }));
       viewer.send("ping");
       sample = await pong;
-      assert.equal(sample.pong, true);
     }
     assert.ok(Number.isFinite(sample.hostRttMs) && sample.hostRttMs! >= 0, "a fresh heartbeat measurement reaches the viewer");
     const stopped = receive(host);

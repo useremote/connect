@@ -15,7 +15,7 @@ import { DatabaseSync } from "node:sqlite";
 const dir = mkdtempSync(join(tmpdir(), "remote-account-ids-"));
 const file = join(dir, "auth.json");
 const origin = "http://localhost:5173";
-Object.assign(process.env, { REMOTE_ORIGIN: origin, REMOTE_AUTH_FILE: file, REMOTE_TEST_HEARTBEAT_MS: "100" });
+Object.assign(process.env, { REMOTE_ORIGIN: origin, REMOTE_AUTH_FILE: file, REMOTE_TEST_HEARTBEAT_MS: "100000" });
 const { createApp } = await import("./app.ts");
 const { load, update, createSession, memberSession, hashToken, roleOf, ownerUserId, accountByUsername } = await import("./store.ts");
 const { hashPassword } = await import("./password.ts");

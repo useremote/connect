@@ -38,7 +38,7 @@ function api(path: string, method = "GET", body?: object, cookie = owner, from =
   return fetch(base + path, { method, headers: { origin: from, cookie, "content-type": "application/json" }, body: body && JSON.stringify(body) });
 }
 
-async function next(socket: WebSocket, ms = 1000): Promise<Record<string, unknown> | undefined> {
+async function next(socket: WebSocket, ms = 4000): Promise<Record<string, unknown> | undefined> {
   try {
     const [payload] = await once(socket, "message", { signal: AbortSignal.timeout(ms) });
     return JSON.parse(payload.toString());

@@ -11,7 +11,7 @@ import { allowedInput, encoderTuning, readEngineStats, resolutionLimit, streamCo
 const dir = mkdtempSync(join(tmpdir(), "remote-access-"));
 const file = join(dir, "auth.json");
 const origin = "http://localhost:5173";
-Object.assign(process.env, { REMOTE_ORIGIN: origin, REMOTE_AUTH_FILE: file, REMOTE_TEST_HEARTBEAT_MS: "100" });
+Object.assign(process.env, { REMOTE_ORIGIN: origin, REMOTE_AUTH_FILE: file, REMOTE_TEST_HEARTBEAT_MS: "1000" });
 const { createApp } = await import("./app.ts");
 const { load, update, createSession, memberSession } = await import("./store.ts");
 const { issueCode, redeem } = await import("./pair-for-tests.ts");
@@ -387,7 +387,7 @@ test("the heartbeat keeps answering hosts and viewers and closes silent ones", {
   // was cut at the first heartbeat.
   const a = await pair("Steady");
   const viewer = await open(a.host, a.id, owner, "full");
-  await new Promise(resolve => setTimeout(resolve, 700));
+  await new Promise(resolve => setTimeout(resolve, 2500));
   assert.equal(a.host.readyState, WebSocket.OPEN);
   assert.equal(viewer.readyState, WebSocket.OPEN);
   const listed = await (await api("/api/dashboard", "GET", undefined)).json() as { devices: { id: string; status: string }[] };

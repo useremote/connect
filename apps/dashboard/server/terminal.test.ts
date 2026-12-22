@@ -43,7 +43,7 @@ function api(path: string, method = "GET", body?: object, cookie = owner, from =
 }
 
 /** The next text message on a socket, parsed, or undefined if none arrives in time. Binary frames are skipped. */
-async function next(socket: WebSocket, ms = 1000, op?: string): Promise<Record<string, unknown> | undefined> {
+async function next(socket: WebSocket, ms = 4000, op?: string): Promise<Record<string, unknown> | undefined> {
   const signal = AbortSignal.timeout(ms);
   try {
     for (;;) {

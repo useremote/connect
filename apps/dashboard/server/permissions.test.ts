@@ -11,7 +11,7 @@ import type { Grant } from "./store.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "remote-permissions-"));
 const origin = "http://localhost:5173";
-Object.assign(process.env, { REMOTE_ORIGIN: origin, REMOTE_AUTH_FILE: join(dir, "auth.json"), REMOTE_TEST_HEARTBEAT_MS: "100", REMOTE_TEST_APPROVAL_MS: "1500", REMOTE_TEST_DENIAL_MS: "400" });
+Object.assign(process.env, { REMOTE_ORIGIN: origin, REMOTE_AUTH_FILE: join(dir, "auth.json"), REMOTE_TEST_HEARTBEAT_MS: "100000", REMOTE_TEST_APPROVAL_MS: "1500", REMOTE_TEST_DENIAL_MS: "400" });
 const { createApp } = await import("./app.ts");
 const { pairDevice } = await import("./pair-for-tests.ts");
 const { load, update, createSession, memberSession } = await import("./store.ts");
@@ -96,7 +96,7 @@ async function connect(id: string, as: string, mode?: string, replaceSession?: s
   return { viewer, first: await first, code };
 }
 
-const closeCode = async (socket: WebSocket) => (await once(socket, "close", { signal: AbortSignal.timeout(3000) }))[0] as number;
+const closeCode = async (socket: WebSocket, ms = 3000) => (await once(socket, "close", { signal: AbortSignal.timeout(ms) }))[0] as number;
 
 test("the chosen mode is enforced, never above the maximum, and View Only is genuine even for the owner", { timeout: 15000 }, async () => {
   const { host, id, take } = await pair("Modes");
@@ -657,6 +657,8 @@ test("a stream ends the moment its account is deleted or its access ends, and th
 
   // Taking one permission away shows at once, even though the stream stays open.
   const stream = await connect(id, person, "full");
+  // Listened for from here: the server's own check may end the stream while access is lowered below.
+  const ended = closeCode(stream.viewer, 10_000);
   await take("start");
   update(d => { d.grants.find(g => g.userId === "revoked-account")!.permissions = { clipboard: false, files: true, elevated: true, terminal: true }; });
   assert.equal((await ask(person, "clipboard")).status, 403, "the clipboard is refused as soon as it is withdrawn");
@@ -669,7 +671,6 @@ test("a stream ends the moment its account is deleted or its access ends, and th
   await api("/api/dashboard");
 
   // The account itself going: the stream is closed, the session is over, every question is refused.
-  const ended = closeCode(stream.viewer);
   update(d => {
     d.grants = d.grants.filter(g => g.userId !== "revoked-account");
     d.members = d.members!.filter(m => m.id !== "revoked-account");

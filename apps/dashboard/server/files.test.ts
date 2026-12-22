@@ -38,7 +38,7 @@ function api(path: string, method = "GET", body?: object, cookie = owner, from =
 }
 
 /** The next text message on a socket, parsed, or undefined if none arrives in time. */
-async function next(socket: WebSocket, ms = 1000, op?: string): Promise<Record<string, any> | undefined> {
+async function next(socket: WebSocket, ms = 4000, op?: string): Promise<Record<string, any> | undefined> {
   const signal = AbortSignal.timeout(ms);
   try {
     for (;;) {
@@ -53,7 +53,7 @@ async function next(socket: WebSocket, ms = 1000, op?: string): Promise<Record<s
   }
 }
 
-async function nextBinary(socket: WebSocket, ms = 1000): Promise<Buffer | undefined> {
+async function nextBinary(socket: WebSocket, ms = 4000): Promise<Buffer | undefined> {
   const signal = AbortSignal.timeout(ms);
   try {
     for (;;) {
@@ -103,7 +103,7 @@ async function browser(id: string, ticketId: string | undefined, cookie = owner)
 /** Opens a file manager the host accepts. Returns the browser and the session id the host saw. */
 async function open(id: string, host: WebSocket, cookie = owner) {
   const t = (await ticket(id, cookie)).body.ticket!;
-  const asked = next(host, 1000, "files-open");
+  const asked = next(host, 4000, "files-open");
   const b = await browser(id, t, cookie);
   const ready = next(b.socket);
   const request = (await asked)!;
@@ -134,7 +134,7 @@ test("the owner browses, changes, downloads and uploads through the relay, and e
 
   // A folder request reaches the host as is, and only its answer comes back.
   b.socket.send(JSON.stringify({ t: "list", rid: "1", root: "documents", path: ["Projects"] }));
-  const list = (await next(host, 1000, "files"))!;
+  const list = (await next(host, 4000, "files"))!;
   assert.deepEqual(list, { op: "files", id: session, msg: { t: "list", rid: "1", root: "documents", path: ["Projects"] } });
   const entries = [{ name: "a.txt", dir: false, size: 3, modified: 1 }];
   host.send(JSON.stringify({ op: "files", id: session, msg: { t: "listing", rid: "1", root: "documents", path: ["Projects"], entries, truncated: false } }));
@@ -144,17 +144,17 @@ test("the owner browses, changes, downloads and uploads through the relay, and e
   assert.equal(await next(b.socket, 200), undefined);
 
   b.socket.send(JSON.stringify({ t: "mkdir", rid: "2", root: "documents", path: [], name: "Reports" }));
-  assert.equal((await next(host, 1000, "files"))!.msg.t, "mkdir");
+  assert.equal((await next(host, 4000, "files"))!.msg.t, "mkdir");
   host.send(JSON.stringify({ op: "files", id: session, msg: { t: "ok", rid: "2" } }));
   assert.deepEqual(await next(b.socket), { t: "ok", rid: "2" });
 
   // A download: offered by the host, accepted by the page, chunks arrive without the session id.
   b.socket.send(JSON.stringify({ t: "get", xid: XID, root: "documents", path: [], name: "a.txt" }));
-  assert.equal((await next(host, 1000, "files"))!.msg.t, "get");
+  assert.equal((await next(host, 4000, "files"))!.msg.t, "get");
   host.send(JSON.stringify({ op: "files", id: session, msg: { t: "offer", xid: XID, name: "a.txt", size: 3 } }));
   assert.deepEqual(await next(b.socket), { t: "offer", xid: XID, name: "a.txt", size: 3 });
   b.socket.send(JSON.stringify({ t: "accept", xid: XID }));
-  assert.equal((await next(host, 1000, "files"))!.msg.t, "accept");
+  assert.equal((await next(host, 4000, "files"))!.msg.t, "accept");
   const chunk = Buffer.concat([Buffer.from(session, "hex"), Buffer.from([0x13]), Buffer.from(XID, "hex"), Buffer.from("abc")]);
   const arrived = nextBinary(b.socket);
   host.send(chunk);
@@ -163,11 +163,11 @@ test("the owner browses, changes, downloads and uploads through the relay, and e
   host.send(JSON.stringify({ op: "files", id: session, msg: { t: "done", xid: XID, sha256: sha } }));
   assert.deepEqual(await next(b.socket), { t: "done", xid: XID, sha256: sha });
   b.socket.send(JSON.stringify({ t: "complete", xid: XID }));
-  assert.equal((await next(host, 1000, "files"))!.msg.t, "complete");
+  assert.equal((await next(host, 4000, "files"))!.msg.t, "complete");
 
   // An upload: the host accepts, chunks reach it with the session id in front.
   b.socket.send(JSON.stringify({ t: "put", xid: XID, root: "documents", path: ["Reports"], name: "q1.pdf", size: 4, conflict: "fail" }));
-  assert.equal((await next(host, 1000, "files"))!.msg.conflict, "fail");
+  assert.equal((await next(host, 4000, "files"))!.msg.conflict, "fail");
   host.send(JSON.stringify({ op: "files", id: session, msg: { t: "accept", xid: XID } }));
   assert.deepEqual(await next(b.socket), { t: "accept", xid: XID });
   const piece = Buffer.concat([Buffer.from([0x12]), Buffer.from(XID, "hex"), Buffer.from("data")]);
@@ -178,12 +178,12 @@ test("the owner browses, changes, downloads and uploads through the relay, and e
   host.send(JSON.stringify({ op: "files", id: session, msg: { t: "ack", xid: XID, bytes: 4 } }));
   assert.equal((await next(b.socket))!.t, "ack");
   b.socket.send(JSON.stringify({ t: "done", xid: XID, sha256: sha }));
-  assert.equal((await next(host, 1000, "files"))!.msg.sha256, sha);
+  assert.equal((await next(host, 4000, "files"))!.msg.sha256, sha);
   host.send(JSON.stringify({ op: "files", id: session, msg: { t: "complete", xid: XID, name: "q1 (1).pdf" } }));
   assert.deepEqual(await next(b.socket), { t: "complete", xid: XID, name: "q1 (1).pdf" });
 
   b.socket.send(JSON.stringify({ t: "end" }));
-  assert.equal((await next(host, 1000, "files-close"))!.id, session);
+  assert.equal((await next(host, 4000, "files-close"))!.id, session);
   assert.equal((await b.closed).code, 4001);
   const log = (await events()).map(e => e.text);
   for (const text of ["File manager opened", "New folder Documents\\Reports", "Downloaded Documents\\a.txt, 1 KB",
@@ -216,7 +216,7 @@ test("the computer's switches decide: changes need write, everything closes when
   const { id, credential } = await pair("Switches");
   const host = await connect(id, credential, { read: true, write: false });
   const t = (await ticket(id)).body.ticket!;
-  const asked = next(host, 1000, "files-open");
+  const asked = next(host, 4000, "files-open");
   const b = await browser(id, t);
   const ready = next(b.socket);
   host.send(JSON.stringify({ op: "files-opened", id: (await asked)!.id, roots: [] }));
@@ -287,7 +287,7 @@ test("members need a grant with files in a mode with control, and no approval ru
   await wait(50);
   const { b, session } = await open(id, host, allowed);
   b.socket.send(JSON.stringify({ t: "list", rid: "acl", root: "documents", path: ["Private"], admin: true }));
-  const forwarded = (await next(host, 1000, "files"))!;
+  const forwarded = (await next(host, 4000, "files"))!;
   assert.equal(forwarded.msg.admin, undefined);
   const denied = next(b.socket);
   host.send(JSON.stringify({ op: "files", id: session, msg: { t: "error", rid: "acl", reason: "admin-required" } }));

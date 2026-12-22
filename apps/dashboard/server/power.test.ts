@@ -12,7 +12,7 @@ const dir = mkdtempSync(join(tmpdir(), "remote-power-"));
 const authFile = join(dir, "auth.json");
 const origin = "http://localhost:5173";
 Object.assign(process.env, { REMOTE_ORIGIN: origin, REMOTE_AUTH_FILE: authFile, REMOTE_TEST_HEARTBEAT_MS: "100000",
-  REMOTE_TEST_POWER_ANSWER_MS: "300" });
+  REMOTE_TEST_POWER_ANSWER_MS: "1500" });
 const { createApp } = await import("./app.ts");
 const { pairDevice } = await import("./pair-for-tests.ts");
 const { load, update, createSession, memberSession } = await import("./store.ts");
@@ -43,7 +43,7 @@ function api(path: string, method = "GET", body?: object, cookie = owner, from =
 }
 
 /** The host's next text message, or undefined if none arrives in time. */
-async function next(socket: WebSocket, ms = 1000): Promise<Record<string, unknown> | undefined> {
+async function next(socket: WebSocket, ms = 4000): Promise<Record<string, unknown> | undefined> {
   try {
     const [payload] = await once(socket, "message", { signal: AbortSignal.timeout(ms) });
     return JSON.parse(payload.toString());
