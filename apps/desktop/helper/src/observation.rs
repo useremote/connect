@@ -1,6 +1,6 @@
-//! Read-only Windows checks. A verified process is only a candidate: no prompt kind is inferred.
+//! Read-only Windows checks: which desktop takes input, whether the console is unlocked, and the verified prompt process.
 
-use crate::guard::{Logon, PromptTarget};
+use crate::link::Target;
 use std::{
     mem::{size_of, size_of_val},
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
@@ -34,13 +34,20 @@ use windows_sys::Win32::{
     UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId},
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Logon {
+    session: u32,
+    authentication_id: u64,
+}
+
 pub struct Candidate {
-    target: PromptTarget,
+    target: Target,
+    logon: Logon,
     process: OwnedHandle,
 }
 
 impl Candidate {
-    pub fn target(&self) -> PromptTarget {
+    pub fn target(&self) -> Target {
         self.target
     }
 
@@ -96,8 +103,8 @@ impl Candidate {
         let creation_time =
             u64::from(created.dwHighDateTime) << 32 | u64::from(created.dwLowDateTime);
         let candidate = Self {
-            target: PromptTarget {
-                logon,
+            logon,
+            target: Target {
                 pid,
                 creation_time,
                 window: window as usize,
@@ -109,7 +116,7 @@ impl Candidate {
 
     /// Revalidation is an observation. It does not make a later global input operation atomic.
     pub fn still_foreground(&self) -> bool {
-        if unlocked_console() != Some(self.target.logon) || !on_prompt_desktop() {
+        if unlocked_console() != Some(self.logon) || !on_prompt_desktop() {
             return false;
         }
         let mut pid = 0;
@@ -160,7 +167,7 @@ fn session_of(pid: u32) -> Option<u32> {
     (unsafe { ProcessIdToSessionId(pid, &mut session) } != 0).then_some(session)
 }
 
-fn unlocked_console() -> Option<Logon> {
+pub fn unlocked_console() -> Option<Logon> {
     // SAFETY: both calls are pure queries without pointer arguments.
     let (session, current) = unsafe { (WTSGetActiveConsoleSessionId(), GetCurrentProcessId()) };
     if session == 0
@@ -231,19 +238,26 @@ fn session_unlocked(session: u32) -> bool {
 }
 
 fn on_prompt_desktop() -> bool {
-    // SAFETY: the station and thread desktop handles are borrowed. The opened input desktop is
-    // closed once after comparing its name within the same window station.
+    // SAFETY: the station and thread desktop handles are borrowed.
     unsafe {
         if !object_named(GetProcessWindowStation(), "WinSta0")
             || !object_named(GetThreadDesktop(GetCurrentThreadId()), "Winlogon")
         {
             return false;
         }
+    }
+    input_desktop("Winlogon")
+}
+
+/// Whether the desktop with this name takes input now. It can be asked from any desktop.
+pub fn input_desktop(name: &str) -> bool {
+    // SAFETY: the opened desktop is checked and closed once.
+    unsafe {
         let input = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS);
         if input.is_null() {
             return false;
         }
-        let matches = object_named(input, "Winlogon");
+        let matches = object_named(input, name);
         CloseDesktop(input);
         matches
     }

@@ -33,7 +33,8 @@ use windows_sys::Win32::{
 
 pub const PIPE_NAME: &str = r"\\.\pipe\Remote.Uac.v1";
 pub const MAX_REQUEST: usize = 4 * 1024;
-const RATE: usize = 120;
+/// Records a second: mouse movement is one record each.
+const RATE: usize = 1_000;
 
 #[derive(Default)]
 struct Limit(VecDeque<u64>);
@@ -99,7 +100,8 @@ impl Pipe {
                     | PIPE_NOWAIT
                     | PIPE_REJECT_REMOTE_CLIENTS,
                 1,
-                MAX_FRAME as u32,
+                // Room for a picture while the one before it is still being read.
+                2 * MAX_FRAME as u32,
                 MAX_REQUEST as u32,
                 0,
                 &attrs,
@@ -237,6 +239,10 @@ impl Pipe {
             ));
         }
         Ok(())
+    }
+
+    pub fn connected(&self) -> bool {
+        self.connected
     }
 
     pub fn disconnect(&mut self) {

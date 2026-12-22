@@ -1,9 +1,15 @@
-//! Service lifecycle and authenticated health. No interactive desktop work runs in session zero.
+//! The commands: install and uninstall, the enrollment code, the service, and the two processes it runs on.
+//!
+//! The service itself runs in session zero and touches no desktop. It keeps one worker in the console session, which
+//! talks to Remote Host's pipe (link.rs) and acts on the desktop (desktop.rs, prompt.rs).
 
 use remote_uac_helper::{
+    desktop::{Console, real_pixels},
     enrollment::Enrollment,
-    health::Health,
+    link::Link,
     pipe::Pipe,
+    process::{Child, Job},
+    prompt,
     protected_path::{Name, ProtectedDir},
 };
 use sha2::{Digest, Sha256};
@@ -28,8 +34,12 @@ use windows_service::{
     service_dispatcher,
     service_manager::{ServiceManager, ServiceManagerAccess},
 };
-use windows_sys::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SHARING_VIOLATION,
+use windows_sys::Win32::{
+    Foundation::{ERROR_ACCESS_DENIED, ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SHARING_VIOLATION},
+    System::RemoteDesktop::{ProcessIdToSessionId, WTSGetActiveConsoleSessionId},
+    UI::WindowsAndMessaging::{
+        MB_ICONINFORMATION, MB_SETFOREGROUND, MB_TOPMOST, MessageBoxW,
+    },
 };
 
 pub const SERVICE_NAME: &str = "RemoteUacHelper";
@@ -48,9 +58,12 @@ pub fn command() -> Result<()> {
     match args.as_slice() {
         [verb, device, pin, digest] if verb == "install" => install(device, pin, digest),
         [verb] if verb == "uninstall" => uninstall(),
+        [verb] if verb == "code" => show_code(),
         [verb] if verb == "run" => Ok(service_dispatcher::start(SERVICE_NAME, ffi_main)?),
+        [verb] if verb == "worker" => work(),
+        [verb] if verb == "prompt" => Ok(prompt::run()?),
         _ => Err(
-            "expected install DEVICE SERVER_PUBLIC_KEY RELEASE_SHA256, uninstall, or run".into(),
+            "expected install DEVICE SERVER_PUBLIC_KEY RELEASE_SHA256, uninstall, code, run, worker or prompt".into(),
         ),
     }
 }
@@ -85,6 +98,26 @@ fn install(device: &OsStr, pin: &OsStr, digest: &OsStr) -> Result<()> {
         return Err(error);
     }
     println!("{}", hex::encode(enrollment.public_key()));
+    Ok(())
+}
+
+/// Shown by this elevated copy rather than by Remote Host, which any program of this Windows user could change.
+fn show_code() -> Result<()> {
+    let code = Enrollment::read(ProtectedDir::open()?.read(Name::Enrollment)?)?.code();
+    let wide = |text: &str| -> Vec<u16> { text.encode_utf16().chain(Some(0)).collect() };
+    let text = wide(&format!(
+        "To finish, open this computer in your Remote dashboard and enter this code:\n\n{code}\n\nOnly the owner of this computer in Remote can do that."
+    ));
+    let title = wide("Answer Windows permission prompts remotely");
+    // SAFETY: both strings are NUL terminated and outlive the call.
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            text.as_ptr(),
+            title.as_ptr(),
+            MB_ICONINFORMATION | MB_SETFOREGROUND | MB_TOPMOST,
+        )
+    };
     Ok(())
 }
 
@@ -254,45 +287,27 @@ fn service_main(_args: Vec<OsString>) {
         if fs::canonicalize(env::current_exe()?)? != fs::canonicalize(dir.path(Name::Executable))? {
             return Err("helper is not running from its protected installation".into());
         }
-        let enrollment = Enrollment::read(dir.read(Name::Enrollment)?)?;
-        let peer = enrollment.peer().map_err(|_| "invalid helper enrollment")?;
+        Enrollment::read(dir.read(Name::Enrollment)?)?;
+        let job = Job::new()?;
         handler.set_service_status(status(
             ServiceState::Running,
             ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN,
             0,
         ))?;
-        let started = Instant::now();
-        let mut retry_at = started;
-        let mut pipe = None;
-        let mut health = Health::new(&peer);
+        let mut worker: Option<(u32, Child)> = None;
         while let Err(mpsc::RecvTimeoutError::Timeout) =
-            stop_rx.recv_timeout(Duration::from_millis(50))
+            stop_rx.recv_timeout(Duration::from_millis(500))
         {
-            if pipe.is_none() && Instant::now() >= retry_at {
-                pipe = Pipe::for_active_console().ok();
-                retry_at = Instant::now() + Duration::from_millis(250);
+            // SAFETY: a plain query. No console is represented by MAX.
+            let session = unsafe { WTSGetActiveConsoleSessionId() };
+            if worker
+                .as_ref()
+                .is_some_and(|(at, child)| *at != session || !child.running())
+            {
+                worker = None;
             }
-            let Some(pipe_server) = pipe.as_mut() else {
-                continue;
-            };
-            let now = started.elapsed().as_millis() as u64;
-            match pipe_server.poll(now) {
-                Ok(Some(frame)) => {
-                    let result = health.reply(frame, now);
-                    if !result.is_ok_and(|response| pipe_server.send(&response).is_ok()) {
-                        pipe_server.disconnect();
-                        health = Health::new(&peer);
-                    }
-                }
-                Ok(None) => {}
-                Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-                    pipe = None;
-                    health = Health::new(&peer);
-                }
-                Err(_) => {
-                    pipe_server.disconnect();
-                    health = Health::new(&peer);
-                }
+            if worker.is_none() && session != 0 && session != u32::MAX {
+                worker = job.spawn("worker", session).ok().map(|child| (session, child));
             }
         }
         Ok(())
@@ -315,4 +330,56 @@ fn status(state: ServiceState, controls: ServiceControlAccept, exit: u32) -> Ser
         wait_hint: Duration::ZERO,
         process_id: None,
     }
+}
+
+/// Runs as SYSTEM in the console session for as long as that is the console.
+fn work() -> Result<()> {
+    real_pixels();
+    let enrollment = Enrollment::read(ProtectedDir::open()?.read(Name::Enrollment)?)?;
+    let peer = enrollment.peer().map_err(|_| "invalid helper enrollment")?;
+    let mut session = 0;
+    // SAFETY: the out parameter is valid for the call.
+    if unsafe { ProcessIdToSessionId(std::process::id(), &mut session) } == 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    let started = Instant::now();
+    let mut link = Link::new(&peer, enrollment.public_key(), Console::new());
+    let mut pipe: Option<Pipe> = None;
+    let mut retry_at = started;
+    // SAFETY: a plain query.
+    while unsafe { WTSGetActiveConsoleSessionId() } == session {
+        // Every step of the mouse goes through here while someone uses it.
+        thread::sleep(Duration::from_millis(if link.leased() { 4 } else { 40 }));
+        if pipe.is_none() && Instant::now() >= retry_at {
+            pipe = Pipe::for_active_console().ok();
+            retry_at = Instant::now() + Duration::from_millis(250);
+        }
+        let now = started.elapsed().as_millis() as u64;
+        let mut frames = link.tick(now).unwrap_or_default();
+        let Some(server) = pipe.as_mut() else {
+            continue;
+        };
+        let served = loop {
+            if server.connected() && frames.drain(..).any(|frame| server.send(&frame).is_err()) {
+                break Err(false);
+            }
+            match server.poll(now) {
+                Ok(None) => break Ok(()),
+                Ok(Some(record)) => match link.receive(record, now) {
+                    Ok(next) => frames = next,
+                    Err(_) => break Err(false),
+                },
+                // Someone else signed in: the pipe has to be made again for them.
+                Err(error) => break Err(error.kind() == io::ErrorKind::PermissionDenied),
+            }
+        };
+        if let Err(renew) = served {
+            link.reset(now);
+            server.disconnect();
+            if renew {
+                pipe = None;
+            }
+        }
+    }
+    Ok(())
 }
