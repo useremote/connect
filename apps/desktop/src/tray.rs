@@ -405,7 +405,7 @@ impl LinkSlot {
 #[cfg(windows)]
 pub fn claim_instance(minimized: bool, link: Option<&str>) -> bool {
     use windows_sys::Win32::{
-        Foundation::{ERROR_ALREADY_EXISTS, GetLastError},
+        Foundation::{ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError},
         System::Threading::{CreateEventW, INFINITE, SetEvent, WaitForSingleObject},
     };
     let mut name = String::from("Local\\dev.remote.host.open");
@@ -421,7 +421,9 @@ pub fn claim_instance(minimized: bool, link: Option<&str>) -> bool {
     // SAFETY: a NUL-terminated name and default security. The handle stays open for the life of the process.
     let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, wide.as_ptr()) };
     if event.is_null() {
-        return true; // Can't tell: run rather than refuse to start.
+        // A copy running as administrator owns the name, and this one may not ask it to show its window.
+        // Anything else can't be told: run rather than refuse to start.
+        return unsafe { GetLastError() } != ERROR_ACCESS_DENIED;
     }
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
         if let (Some(link), Some(slot)) = (link, LinkSlot::open(&name)) {

@@ -6,7 +6,7 @@
 //! with it and reconnects by itself after any drop. Removing the device in the dashboard revokes
 //! the credential, and the host forgets it. No shared key exists, and nothing secret reaches the
 //! window.
-use crate::{credstore::DeviceCredential, revocations::Queue};
+use crate::{credstore::DeviceCredential, revocations::Queue, secure_desktop};
 use crate::policy::Permissions;
 use crate::pairing_code::PairingCode;
 use futures_util::{SinkExt, StreamExt};
@@ -123,6 +123,8 @@ pub fn endpoint(origin: &str, path: &str) -> Result<reqwest::Url, String> {
 
 /// REMOTE_ENGINE for development, otherwise remote-engine.exe beside this app (where the installer puts it).
 pub fn engine_path() -> Result<PathBuf, String> {
+    #[cfg(test)]
+    if let Some(path) = tests::ENGINE.with(|e| e.borrow().clone()) { return Ok(path); }
     let engine = match env::var_os("REMOTE_ENGINE") {
         Some(path) => PathBuf::from(path),
         None => env::current_exe()
@@ -164,6 +166,8 @@ pub struct LinkState {
     #[serde(skip)]
     control: Option<mpsc::UnboundedSender<Control>>,
     pub problem: Option<String>,
+    /// Windows shows a screen of its own, so remote input is paused (secure_desktop.rs). None while no stream runs.
+    pub secure_desktop: Option<&'static str>,
     /// Start the engine when the dashboard next confirms this computer. Set at launch when Start
     /// automatically is on; cleared by Stop, the lock and that first start.
     #[serde(skip)]
@@ -210,6 +214,7 @@ impl LinkState {
         self.viewer = None;
         self.access = None;
         self.permissions = None;
+        self.secure_desktop = None;
     }
 }
 
@@ -555,6 +560,7 @@ where
     }
 }
 
+#[derive(Debug)]
 enum Ended {
     Revoked,
     Replaced,
@@ -588,7 +594,7 @@ async fn supervise(origin: String, state: Shared, wake: Arc<Notify>, mut hold: w
         };
         set(&state, |s| s.paired = true);
         let started = Instant::now();
-        let ended = session(&origin, &credential, &state, &mut hold, Some(&revocations)).await;
+        let ended = session(&origin, &credential, &state, &mut hold, Some(&revocations), secure_desktop::Windows).await;
         set(&state, |s| { s.connected = false; s.control = None; s.clear_stream(); });
         match ended {
             Ended::Revoked => {
@@ -646,6 +652,9 @@ fn health(enabled: bool, state: &Shared) -> Message {
     report["localAllow"] = json!({ "input": policy.allow.input, "elevated": policy.allow.elevated,
         "displays": policy.allow.displays, "audio": policy.allow.audio });
     report["level"] = json!(crate::level::current().name());
+    // Whether input in administrator windows can work here at all, and the Windows screen that pauses input now.
+    report["adminInput"] = json!(crate::elevation::is_elevated());
+    report["secureDesktop"] = json!(state.lock().unwrap().secure_desktop);
     report["version"] = json!(env!("CARGO_PKG_VERSION"));
     if share {
         report["appUptime"] = json!(crate::platform::app_uptime());
@@ -840,7 +849,7 @@ pub(crate) fn host_request(origin: &str, path: &str, credential: &DeviceCredenti
 }
 
 async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, hold: &mut watch::Receiver<bool>,
-    revocations: Option<&Queue>) -> Ended
+    revocations: Option<&Queue>, desktop: impl secure_desktop::Source) -> Ended
 {
     if !credential.valid() { return Ended::Revoked; }
     let Ok(request) = host_request(origin, "/api/host", credential) else { return Ended::Dropped("Invalid dashboard address.") };
@@ -885,11 +894,19 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
     let mut terminals = crate::terminal::Terminals::new(crate::settings::locked);
     // The dashboard's file manager (files.rs). Dropping it with this session removes partial uploads.
     let mut files = crate::files::Files::new();
+    // Windows' own secure screens, which remote input can't reach (secure_desktop.rs). Watched while a stream runs.
+    let mut desktop = secure_desktop::Watch::new(desktop);
     loop {
         // Whatever ended the stream (stop, removal, hold, a failed engine) ends its transfer and removes partial files.
         if process.is_none() {
             recovering = None;
             privacy = Default::default();
+            if desktop.stream_ended() {
+                set(state, |s| s.secure_desktop = None);
+                if !matches!(timeout(Duration::from_secs(5), socket.send(secure_desktop_message(None))).await, Ok(Ok(()))) {
+                    return Ended::Dropped("Lost the connection to the dashboard. Reconnecting…");
+                }
+            }
         }
         transfers.sync(process.as_ref().map(|p| p.id.as_str()));
         let reply = tokio::select! {
@@ -975,6 +992,21 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                 }
             }
             _ = heartbeat.tick(), if validated => health(enabled, state),
+            _ = desktop.due(), if process.is_some() => {
+                let Some(change) = desktop.look() else { continue };
+                // Whatever the viewer holds goes up before anything else, so no key stays down behind the screen or after it.
+                let releases = desktop.releases();
+                if let Some(p) = process.as_mut() {
+                    for line in releases {
+                        let _ = timeout(Duration::from_secs(1), p.input.write_all(format!("{line}\n").as_bytes())).await;
+                    }
+                }
+                set(state, |s| {
+                    s.secure_desktop = change.map(secure_desktop::Reason::name);
+                    s.record(change.map_or("remote input goes on", secure_desktop::Reason::event));
+                });
+                secure_desktop_message(change)
+            }
             _ = async { tokio::time::sleep_until(pending_power.as_ref().unwrap().ready).await },
                 if pending_power.is_some() => {
                 let request = pending_power.take().unwrap();
@@ -1176,12 +1208,14 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                                     // Input this stream may not send is dropped here, before the engine sees it.
                                     // Nothing queued behind an emergency lock or Disconnect reaches the engine.
                                     if !allowed.allows_line(line) || *hold.borrow() || crate::settings::locked() { continue; }
+                                    // Behind one of Windows' secure screens no input reaches it. Choosing a display still may.
+                                    if desktop.shown().is_some() && !line.starts_with("display ") { continue; }
                                     if line.len() > 64 || line.contains(['\n', '\r']) || !matches!(timeout(Duration::from_secs(1), p.input.write_all(format!("{line}\n").as_bytes())).await, Ok(Ok(()))) {
                                         if recovering.is_some_and(|at| at.elapsed() < Duration::from_secs(20)) { continue; }
                                         process = None;
                                         set(state, LinkState::clear_stream);
                                         Message::text(format!("ended {id}"))
-                                    } else { continue; }
+                                    } else { desktop.sent(line); continue; }
                                 } else { continue; }
                             }
                             Some("participants") if validated => {
@@ -1331,6 +1365,11 @@ const DASHBOARD_OPS: &[&str] = &[
     "files-open", "files", "files-close", "terminal-open", "terminal-input", "terminal-resize", "terminal-close", "consent-request",
     "participants", "keyframe",
 ];
+
+/// Tells the dashboard that a Windows screen paused remote input, or with None that input goes on.
+fn secure_desktop_message(reason: Option<secure_desktop::Reason>) -> Message {
+    Message::text(json!({ "op": "secure-desktop", "reason": reason.map(secure_desktop::Reason::name) }).to_string())
+}
 
 /// How long an answer to "Ask me before each connection" holds for the stream it was about.
 const CONSENT_HOLD: Duration = Duration::from_secs(15);
@@ -1883,6 +1922,92 @@ mod tests {
         assert_eq!(s.engine_seconds(), None);
     }
 
+    thread_local! {
+        /// The program tests on this thread run as the engine.
+        pub static ENGINE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    }
+
+    const STREAM: &str = "0123456789abcdef0123456789abcdef";
+    const OPTIONS: &str = "1920 1080 60 20000 1 1 0 h264 0 0 1 focused 1 0 0 0 50 0 -1 0 0 0 0 0 -1";
+
+    /// Runs `script` as the engine of a session whose dashboard side is `play`.
+    #[cfg(windows)]
+    async fn with_engine<F: Future<Output = ()>>(script: &str, desktop: secure_desktop::tests::Fake, state: Shared,
+        play: impl FnOnce(WebSocketStream<tokio::net::TcpStream>, PathBuf) -> F)
+    {
+        crate::settings::unlocked_for_test(timeout(Duration::from_secs(60), async {
+            let dir = tempfile::tempdir().unwrap();
+            let engine = dir.path().join("engine.cmd");
+            std::fs::write(&engine, script).unwrap();
+            ENGINE.with(|e| *e.borrow_mut() = Some(engine));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            { let mut s = state.lock().unwrap(); s.policy = Policy { allow: Permissions::ALL, share_health: false, ask_first: false }; s.set_running(true); }
+            let credential = DeviceCredential { device_id: "a".repeat(32), credential: "b".repeat(43) };
+            let (_hold, mut held) = watch::channel(false);
+            let dashboard = async {
+                let mut server = tokio_tungstenite::accept_async(listener.accept().await.unwrap().0).await.unwrap();
+                server.send(Message::text(r#"{"op":"paired"}"#)).await.unwrap();
+                server.send(Message::text(json!({ "op": "start", "id": STREAM, "access": "user", "viewer": "Ada", "options": OPTIONS,
+                    "permissions": { "input": true } }).to_string())).await.unwrap();
+                play(server, dir.path().to_owned()).await;
+            };
+            tokio::select! {
+                () = dashboard => {}
+                ended = session(&origin, &credential, &state, &mut held, None, desktop) => panic!("the session ended early: {ended:?}"),
+            }
+            ENGINE.with(|e| *e.borrow_mut() = None);
+        })).await.unwrap();
+    }
+
+    /// The next message that isn't a health report.
+    #[cfg(windows)]
+    async fn next_text(server: &mut WebSocketStream<tokio::net::TcpStream>) -> String {
+        loop {
+            if let Message::Text(text) = server.next().await.unwrap().unwrap() {
+                if !text.contains("\"op\":\"health\"") && !text.contains("\"op\":\"transfer\"") { return text.to_string(); }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_secure_screen_pauses_input_and_says_so() {
+        use secure_desktop::{Look, Reason, tests::Fake};
+        let desktop = Fake::new();
+        let state = Shared::default();
+        // This engine keeps every line it is given.
+        with_engine("@findstr \"^\" > \"%~dp0lines.txt\"\r\n", desktop.clone(), state.clone(), async |mut server, dir| {
+            let input = |line: &str| Message::text(json!({ "op": "input", "id": STREAM, "line": line }).to_string());
+            server.send(input("down 17")).await.unwrap();
+            while !state.lock().unwrap().streaming { sleep(Duration::from_millis(10)).await; }
+            sleep(Duration::from_millis(100)).await;
+            desktop.show(Look::Secure(Reason::Uac));
+            assert_eq!(next_text(&mut server).await, r#"{"op":"secure-desktop","reason":"uac"}"#);
+            assert_eq!(state.lock().unwrap().secure_desktop, Some("uac"));
+            let Message::Text(report) = health(true, &state) else { panic!() };
+            let report: Value = serde_json::from_str(&report).unwrap();
+            assert_eq!((report["secureDesktop"].as_str(), report["adminInput"].is_boolean()), (Some("uac"), true));
+            server.send(input("down 65")).await.unwrap();
+            sleep(Duration::from_millis(100)).await;
+            desktop.show(Look::Default);
+            assert_eq!(next_text(&mut server).await, r#"{"op":"secure-desktop","reason":null}"#);
+            server.send(input("down 66")).await.unwrap();
+            // A stream that ends behind the screen takes the report back.
+            desktop.show(Look::Secure(Reason::Locked));
+            assert_eq!(next_text(&mut server).await, r#"{"op":"secure-desktop","reason":"locked"}"#);
+            server.send(Message::text(json!({ "op": "stop", "id": STREAM }).to_string())).await.unwrap();
+            assert_eq!(next_text(&mut server).await, r#"{"op":"secure-desktop","reason":null}"#);
+            assert_eq!(state.lock().unwrap().secure_desktop, None);
+            let lines = loop {
+                let lines = std::fs::read_to_string(dir.join("lines.txt")).unwrap_or_default();
+                if lines.contains("up 66") { break lines; }
+                sleep(Duration::from_millis(20)).await;
+            };
+            assert_eq!(lines.lines().skip(1).collect::<Vec<_>>(), ["down 17", "up 17", "up 17", "down 66", "up 66"], "nothing typed behind the prompt");
+        }).await;
+    }
+
     #[tokio::test]
     async fn disabled_host_distinguishes_revocation_from_transport_failure() {
         for close in [REMOVED, 1011] {
@@ -1895,7 +2020,7 @@ mod tests {
                         credential: "b".repeat(43),
                     };
                     let (_hold, mut held) = watch::channel(false);
-                    session(&origin, &credential, &Shared::default(), &mut held, None).await
+                    session(&origin, &credential, &Shared::default(), &mut held, None, secure_desktop::tests::Fake::new()).await
                 });
                 let (stream, _) = listener.accept().await.unwrap();
                 let mut server = tokio_tungstenite::accept_async(stream).await.unwrap();
@@ -1991,7 +2116,7 @@ mod tests {
             let (_hold, mut held) = watch::channel(false);
             let host = tokio::spawn(async move {
                 let credential = DeviceCredential { device_id: "a".repeat(32), credential: "b".repeat(43) };
-                session(&origin, &credential, &Shared::default(), &mut held, None).await
+                session(&origin, &credential, &Shared::default(), &mut held, None, secure_desktop::tests::Fake::new()).await
             });
             let (stream, _) = listener.accept().await.unwrap();
             let mut server = tokio_tungstenite::accept_async(stream).await.unwrap();
@@ -2027,7 +2152,7 @@ mod tests {
                     credential: "b".repeat(43),
                 };
                 let (_hold, mut held) = watch::channel(false);
-                session(&origin, &credential, &shared, &mut held, None).await
+                session(&origin, &credential, &shared, &mut held, None, secure_desktop::tests::Fake::new()).await
             });
             let (stream, _) = listener.accept().await.unwrap();
             let mut server =
@@ -2097,7 +2222,7 @@ mod tests {
             let (hold, mut held) = watch::channel(false);
             let task = tokio::spawn(async move {
                 let credential = DeviceCredential { device_id: "a".repeat(32), credential: "b".repeat(43) };
-                session(&origin, &credential, &shared, &mut held, None).await
+                session(&origin, &credential, &shared, &mut held, None, secure_desktop::tests::Fake::new()).await
             });
             let (stream, _) = listener.accept().await.unwrap();
             let mut server = tokio_tungstenite::accept_async(stream).await.unwrap();

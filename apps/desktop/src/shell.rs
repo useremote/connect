@@ -237,6 +237,7 @@ pub fn run(visible: bool, on_start: impl FnOnce() + 'static) -> Result<(), Strin
         if let Some(f) = on_start.take() { f(); }
     }, |window| {
         HWND.store(handle(window), Ordering::SeqCst);
+        crate::secure_desktop::watch_switches();
     })
 }
 

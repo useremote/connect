@@ -12,7 +12,7 @@ use serde_json::Value;
 pub struct Permissions {
     /// Keyboard and mouse.
     pub input: bool,
-    /// Input in elevated windows and Ctrl+Alt+Del (the engine's "full" access).
+    /// Input in administrator windows (the engine's "full" access). Held only while Remote Host runs as administrator.
     pub elevated: bool,
     /// Switching between displays during a stream.
     pub displays: bool,
@@ -120,13 +120,11 @@ impl Permissions {
     }
 
     /// Whether a line from the viewer may reach the engine. Only the input vocabulary passes: engine
-    /// commands such as `stats` have their own ops with their own checks.
+    /// commands such as `stats` have their own ops with their own checks. `attention` (Ctrl+Alt+Del) doesn't: Windows
+    /// takes it only from its own services.
     pub fn allows_line(self, line: &str) -> bool {
         if line.starts_with("display ") {
             return self.displays;
-        }
-        if line == "attention" {
-            return self.elevated;
         }
         let op = line.split(' ').next().unwrap_or_default();
         const INPUT: [&str; 7] = ["down", "up", "press", "release", "wheel", "move", "relative"];
@@ -159,7 +157,6 @@ mod tests {
         for mode in ["full", "elevated"] {
             let user = Permissions::for_account(mode, &caps, false);
             assert_eq!(user.engine_access_for(mode), "user");
-            assert!(!user.allows_line("attention"));
             assert_eq!(Permissions::for_account(mode, &caps, true).engine_access_for(mode), mode);
         }
     }
@@ -230,18 +227,17 @@ mod tests {
     #[test]
     fn input_lines_follow_the_permissions() {
         let view = Permissions { input: false, elevated: false, ..Permissions::ALL };
-        assert!(!view.allows_line("down 65") && !view.allows_line("attention"));
+        assert!(!view.allows_line("down 65"));
         assert!(view.allows_line("display 1"));
         let user = Permissions { elevated: false, displays: false, ..Permissions::ALL };
-        assert!(user.allows_line("move 1 2") && !user.allows_line("attention") && !user.allows_line("display 0"));
-        assert!(Permissions::ALL.allows_line("attention"));
+        assert!(user.allows_line("move 1 2") && !user.allows_line("display 0"));
         // Touchscreen input was removed: touch lines never reach the engine.
         assert!(!view.allows_line("touch down 0 5000 5000") && !user.allows_line("touch down 0 5000 5000 512"));
     }
 
     #[test]
     fn only_input_commands_pass_as_input() {
-        for line in ["stats", "stats ", "downx 65", "", "probe", "full"] {
+        for line in ["attention", "stats", "stats ", "downx 65", "", "probe", "full"] {
             assert!(!Permissions::ALL.allows_line(line), "{line:?}");
         }
         for line in ["down 65", "up 65", "press 1", "release 1", "wheel -120", "move 1 2", "relative 3 4"] {
