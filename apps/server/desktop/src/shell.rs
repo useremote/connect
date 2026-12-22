@@ -36,6 +36,7 @@ thread_local! {
 pub fn show_for_second_instance(answer: Box<dyn FnOnce() + Send>) {
     let proxy = PROXY.wait();
     if proxy.effect(Effect::Show) {
+        proxy.send(Msg::Shown);
         proxy.run(answer);
     }
 }
@@ -48,8 +49,32 @@ pub fn hwnd() -> isize {
 pub fn show_main() {
     if let Some(p) = PROXY.get() {
         p.effect(Effect::Show);
+        p.send(Msg::Shown);
     }
 }
+
+/// A Windows notification from this app (its Start menu shortcut carries the same id).
+#[cfg(windows)]
+pub fn notify(title: &str, body: &str) {
+    use windows::{
+        Data::Xml::Dom::XmlDocument,
+        UI::Notifications::{ToastNotification, ToastNotificationManager},
+        core::HSTRING,
+    };
+    let escape = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    let xml = format!("<toast><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text></binding></visual></toast>", escape(title), escape(body));
+    let show = || -> windows::core::Result<()> {
+        let doc = XmlDocument::new()?;
+        doc.LoadXml(&HSTRING::from(xml))?;
+        let toast = ToastNotification::CreateToastNotification(&doc)?;
+        ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(crate::APP_ID))?.Show(&toast)
+    };
+    // Nothing to do when Windows has notifications off: the window says the same.
+    let _ = show();
+}
+
+#[cfg(not(windows))]
+pub fn notify(_: &str, _: &str) {}
 
 /// Ends the app. The server keeps running: it is a separate process, stopped only by Stop.
 pub fn exit() {
@@ -172,6 +197,12 @@ fn window_icon() -> Option<(Vec<u8>, u32, u32)> {
 
 /// Opens the window and runs until the app ends. `minimized` starts in the notification area when the icon is there.
 pub fn run(minimized: bool, on_start: impl FnOnce() + 'static) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let id: Vec<u16> = crate::APP_ID.encode_utf16().chain([0]).collect();
+        // SAFETY: a NUL-terminated string that lives through the call.
+        unsafe { windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(id.as_ptr()) };
+    }
     remote_ui::init();
     let tray = build_tray().is_ok();
     let config = WindowConfig {

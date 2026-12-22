@@ -16,7 +16,7 @@ import { holdMaintenance, MaintenanceError } from "../../dashboard/server/mainte
 import { PrivateFileError, writePrivateFile } from "../../dashboard/server/private-files.ts";
 import { applyFix, FIXES, FixError, redact, redactText, runDiagnostics, type Check, type Context } from "../../dashboard/server/diagnostics.ts";
 import { LOG_FILE } from "../../dashboard/server/managed.ts";
-import { CliError, currentCrash, freePort, lastCrash, serverState, startServer, stopServer, type Paths } from "./lifecycle.ts";
+import { ADDRESS_FILE, CliError, currentCrash, freePort, lastCrash, readAddress, serverState, startServer, stopServer, type Paths } from "./lifecycle.ts";
 import { applyAutostart, launch, openFolderCommand, resources, revealCommand, signInCommand } from "./system.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -154,6 +154,8 @@ function statusData(paths: Paths) {
     listen: s.status?.listen ?? null,
     pin: s.status?.pin ?? cert?.pin ?? null,
     connected: s.status?.connected ?? 0,
+    // The address changed since someone last looked: paired devices need the new one.
+    addressChangedFrom: settings.mode === "lan" ? readAddress(paths.dataDir)?.previous ?? null : null,
     ...resources(s.status && s.state !== "stopped" ? { cpu: s.status.cpu, rss: s.status.rss } : null, paths.dataDir),
     version: s.status?.version ?? versionInfo().version,
     dataDir: paths.dataDir,
@@ -217,6 +219,7 @@ const HELP = `Usage: remote-server <command> [--json] [--data-dir <folder>]
   setup [--mode lan|proxy|local] [--port n] [--public-url https://...] [--start]
         [--firewall] [--at-sign-in on|off]
                                   Choose how the dashboard is reached
+  address seen                    Stop saying that the address changed
   diagnose [--fix] [--yes]        Check the server, network and data; --fix repairs what it can
   diagnose export [file]          Save a diagnostics report with secrets removed
   fix <id> [--yes]                Run one repair from diagnose
@@ -259,7 +262,7 @@ export function setSetting(current: ServerSettings, key: string, raw: string, va
     if (!MODES.includes(mode)) throw new CliError(`mode must be one of ${MODES.join(", ")}.`);
     next.trustProxy = mode === "proxy";
     next.discovery = mode === "lan";
-    next.lanAddress = mode === "lan" ? primaryLanAddress() ?? "" : "";
+    next.lanAddress = "";
   }
   if (!validate) return next;
   try {
@@ -291,14 +294,15 @@ async function setup(paths: Paths, flags: Flags) {
     backups: before.backups,
     port: flags.values.port ? Number(flags.values.port) : before.port,
     publicUrl: mode === "proxy" ? flags.values["public-url"] ?? before.publicUrl : "",
-    lanAddress: mode === "lan" ? flags.values["lan-address"] ?? primaryLanAddress() ?? "" : "",
+    // Empty follows the router: the address is picked at each start.
+    lanAddress: mode === "lan" ? flags.values["lan-address"] ?? "" : "",
   };
   try {
     next = validateSettings(next);
   } catch (e) {
     throw new CliError((e as Error).message);
   }
-  if (mode === "lan" && !next.lanAddress) throw new CliError("This computer isn't connected to a network. Connect it, then run setup again.");
+  if (mode === "lan" && !next.lanAddress && !primaryLanAddress()) throw new CliError("This computer isn't connected to a network. Connect it, then run setup again.");
   if (flags.start && serverState(paths.dataDir).state !== "stopped") await stopServer(paths);
   // Without --port, a port another program holds is stepped over rather than reported.
   const net = resolveNetwork(next, process.env);
@@ -481,6 +485,12 @@ async function main(argv: string[]) {
     }
     case "setup":
       return setup(paths, flags);
+    case "address": {
+      if (sub !== "seen") throw new CliError("Use remote-server address seen.");
+      const known = readAddress(paths.dataDir);
+      if (known) writePrivateFile(join(paths.dataDir, ADDRESS_FILE), JSON.stringify({ ...known, previous: null }));
+      return done({}, []);
+    }
     case "diagnose": {
       if (sub === "export") {
         const ctx = context(paths);
@@ -611,7 +621,7 @@ async function main(argv: string[]) {
         const current = settingsOrDefaults(paths);
         if (current.error) throw new CliError(`${current.error} Run "remote-server fix reset-settings" to start again from the defaults.`);
         const next = setSettings(current.settings, pairs);
-        if (next.mode === "lan" && !next.lanAddress) throw new CliError("This computer isn't connected to a network, so lan mode has no address to use.");
+        if (next.mode === "lan" && !next.lanAddress && !primaryLanAddress()) throw new CliError("This computer isn't connected to a network, so lan mode has no address to use.");
         writeSettings(paths.dataDir, next);
         if (next.startup.atSignIn !== current.settings.startup.atSignIn || (next.startup.atSignIn && next.startup.minimized !== current.settings.startup.minimized))
           await applyAutostart(next.startup.atSignIn, signInCommand(process.env, fileURLToPath(import.meta.url), next.startup.minimized));

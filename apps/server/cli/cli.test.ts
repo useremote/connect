@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 import { allowThroughFirewall, parseArgs, parseLog, setSetting } from "./main.ts";
 import { autostartPlan, EXPLORER, RUNDLL32, openFileCommand, openFolderCommand, openWithCommand, resourcePercents, revealCommand, signInCommand, RUN_KEY } from "./system.ts";
 import { defaultSettings } from "../../dashboard/server/server-config.ts";
-import { crashOf, freePort, lockHolder, parseElapsed, processInfo, sameServer, stopServer, CliError } from "./lifecycle.ts";
+import { crashOf, followedAddress, freePort, nextAddress, lockHolder, parseElapsed, processInfo, sameServer, stopServer, CliError } from "./lifecycle.ts";
 import { holdMaintenance } from "../../dashboard/server/maintenance.ts";
 import { stopRequested } from "../../dashboard/server/managed.ts";
 
@@ -180,6 +180,21 @@ test("the firewall rule is added only when missing, and a declined prompt is rep
   assert.deepEqual(await run([check("warn", "blocked", true), check("warn", "blocked", true)], async () => { throw new Error("declined"); }),
     { state: "blocked", detail: "blocked", asked: 1 });
   assert.deepEqual(await run([check("warn", "public network")]), { state: "blocked", detail: "public network", asked: 0 });
+});
+
+test("a new network address is followed and remembered", () => {
+  const here = ["192.168.1.30"];
+  assert.equal(followedAddress("192.168.1.20", here, "192.168.1.30"), "");
+  assert.equal(followedAddress("192.168.1.30", here, "192.168.1.30"), "192.168.1.30");
+  assert.equal(followedAddress("192.168.1.20", ["203.0.113.5"], "203.0.113.5"), "192.168.1.20", "never moves to a public address");
+  assert.equal(followedAddress("", here, "192.168.1.30"), "");
+  const first = nextAddress(null, "192.168.1.20");
+  assert.deepEqual(first, { current: "192.168.1.20", previous: null });
+  const moved = nextAddress(first, "192.168.1.30");
+  assert.deepEqual(moved, { current: "192.168.1.30", previous: "192.168.1.20" });
+  assert.equal(nextAddress(moved, "localhost"), moved, "off the network changes nothing");
+  assert.deepEqual(nextAddress(moved, "192.168.1.40"), { current: "192.168.1.40", previous: "192.168.1.20" });
+  assert.deepEqual(nextAddress(moved, "192.168.1.20"), { current: "192.168.1.20", previous: null });
 });
 
 test("errors come back as JSON with ok false", async () => {

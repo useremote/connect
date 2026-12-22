@@ -14,6 +14,7 @@
 //! [`dispatch`], on threads of their own.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod monitor;
 mod shell;
 
 use std::path::{Path, PathBuf};
@@ -27,7 +28,7 @@ pub static QUITTING: AtomicBool = AtomicBool::new(false);
 pub const APP_ID: &str = env!("REMOTE_APP_ID");
 
 /// The CLI commands the window may run. `open` is left out: the app shows files itself.
-const ALLOWED: &[&str] = &["start", "stop", "restart", "status", "setup", "diagnose", "fix", "logs", "backup", "db", "config", "version"];
+const ALLOWED: &[&str] = &["start", "stop", "restart", "status", "setup", "diagnose", "fix", "logs", "backup", "db", "config", "version", "address"];
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -102,6 +103,10 @@ fn cli_command(args: &[String]) -> Result<Command, String> {
 }
 
 fn run_cli(args: Vec<String>) -> Result<Value, String> {
+    // A stop asked for here isn't something to recover from.
+    if args.first().is_some_and(|a| a == "stop") {
+        monitor::with_keeper(|k| k.stopped_on_request());
+    }
     run_cli_unchecked(cli_args(&args)?)
 }
 
@@ -411,102 +416,13 @@ pub fn dispatch(cmd: &str, args: Value) -> Result<Value, String> {
             shell::exit();
             Ok(Value::Null)
         }
-        "recovery_status" => Ok(json!(recovery_status())),
+        "status" => monitor::status(),
+        "recovery_status" => Ok(json!(monitor::with_keeper(|k| k.recovery()))),
+        "retry" => {
+            monitor::with_keeper(|k| k.want(std::time::Instant::now()));
+            Ok(Value::Null)
+        }
         _ => Err(format!("Unknown command: {cmd}")),
-    }
-}
-
-// ---------- crash recovery ----------
-//
-// While the app runs it checks the server every CHECK_EVERY. It starts the server again only when this app saw it
-// running and `status` now says it stopped without being asked (a crash, or ended from outside: lifecycle.ts
-// crashed). A stop someone asked for, a server that was already down when the app started (after a restart or sign-out)
-// and one that never ran are left alone. At most RESTARTS_PER_WINDOW starts in RESTART_WINDOW: after that it gives up,
-// and the window says so until the server runs again.
-
-const CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
-const RESTART_WINDOW: std::time::Duration = std::time::Duration::from_secs(10 * 60);
-const RESTARTS_PER_WINDOW: usize = 3;
-
-/// What the window shows about crashes in this app session.
-#[derive(Clone, Default, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Recovery {
-    crashes: u32,
-    last_crash: Option<String>,
-    gave_up: bool,
-}
-
-static RECOVERY: std::sync::Mutex<Recovery> = std::sync::Mutex::new(Recovery { crashes: 0, last_crash: None, gave_up: false });
-
-fn recovery_status() -> Recovery {
-    RECOVERY.lock().unwrap_or_else(|e| e.into_inner()).clone()
-}
-
-/// Whether another automatic start fits in the window, recording it when it does.
-fn may_restart(starts: &mut std::collections::VecDeque<std::time::Instant>, now: std::time::Instant) -> bool {
-    while starts.front().is_some_and(|t| now.duration_since(*t) >= RESTART_WINDOW) {
-        starts.pop_front();
-    }
-    if starts.len() >= RESTARTS_PER_WINDOW {
-        return false;
-    }
-    starts.push_back(now);
-    true
-}
-
-#[derive(Debug, PartialEq)]
-enum Step {
-    Nothing,
-    Restart,
-    GiveUp,
-}
-
-/// One check: the server's state and whether it stopped unexpectedly, against what this session has seen.
-fn step(state: &str, unexpected: bool, seen_running: &mut bool, starts: &mut std::collections::VecDeque<std::time::Instant>, now: std::time::Instant) -> Step {
-    match state {
-        "running" => {
-            *seen_running = true;
-            Step::Nothing
-        }
-        "stopped" if unexpected && *seen_running => {
-            *seen_running = false;
-            if may_restart(starts, now) { Step::Restart } else { Step::GiveUp }
-        }
-        "stopped" => {
-            *seen_running = false;
-            Step::Nothing
-        }
-        _ => Step::Nothing,
-    }
-}
-
-fn supervise() {
-    let mut starts = std::collections::VecDeque::new();
-    let mut seen_running = false;
-    loop {
-        std::thread::sleep(CHECK_EVERY);
-        if QUITTING.load(Ordering::SeqCst) {
-            return;
-        }
-        let Ok(status) = run_cli(vec!["status".into()]) else { continue };
-        let state = status.get("state").and_then(Value::as_str).unwrap_or("");
-        let unexpected = status.get("stoppedUnexpectedly").and_then(Value::as_bool) == Some(true);
-        let action = step(state, unexpected, &mut seen_running, &mut starts, std::time::Instant::now());
-        {
-            let mut r = RECOVERY.lock().unwrap_or_else(|e| e.into_inner());
-            if state == "running" {
-                r.gave_up = false;
-            }
-            if action != Step::Nothing {
-                r.crashes += 1;
-                r.last_crash = status.pointer("/lastCrash/at").and_then(Value::as_str).map(str::to_string);
-                r.gave_up = action == Step::GiveUp;
-            }
-        }
-        if action == Step::Restart {
-            let _ = run_cli(vec!["start".into()]);
-        }
     }
 }
 
@@ -592,13 +508,8 @@ fn main() {
         Claim::NoAnswer => return tell_no_answer(),
     }
     let started = shell::run(minimized, move || {
-        std::thread::spawn(supervise);
-        if autostart {
-            // Started at sign-in: bring the server up whether or not the window shows.
-            std::thread::spawn(|| {
-                let _ = run_cli(vec!["start".into()]);
-            });
-        }
+        // Started at sign-in: bring the server up whether or not the window shows.
+        std::thread::spawn(move || monitor::keep(autostart));
     });
     if let Err(e) = started {
         eprintln!("Remote Server could not start: {e}");
@@ -679,20 +590,6 @@ mod tests {
     }
 
     #[test]
-    fn crash_restarts_are_limited_per_window() {
-        use std::time::{Duration, Instant};
-        let mut starts = std::collections::VecDeque::new();
-        let t = Instant::now();
-        assert!(may_restart(&mut starts, t));
-        assert!(may_restart(&mut starts, t + Duration::from_secs(30)));
-        assert!(may_restart(&mut starts, t + Duration::from_secs(60)));
-        assert!(!may_restart(&mut starts, t + Duration::from_secs(90)), "a fourth start within ten minutes waits");
-        assert!(!may_restart(&mut starts, t + RESTART_WINDOW - Duration::from_secs(1)));
-        assert!(may_restart(&mut starts, t + RESTART_WINDOW), "the first start has left the window");
-        assert_eq!(starts.len(), RESTARTS_PER_WINDOW);
-    }
-
-    #[test]
     fn the_database_opens_only_once_it_exists() {
         let dir = std::env::temp_dir().join(format!("remote-server-db-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -746,25 +643,6 @@ mod tests {
         answering.store(false, Ordering::SeqCst);
         assert_eq!(claim_instance(true, Duration::from_millis(300), |_| {}), Claim::NoAnswer, "a first copy that doesn't answer is noticed");
         assert_eq!(shown.load(Ordering::SeqCst), 2);
-    }
-
-    #[test]
-    fn crash_restarts_need_a_server_seen_running_and_stop_after_repeated_failures() {
-        use std::time::{Duration, Instant};
-        let mut starts = std::collections::VecDeque::new();
-        let mut seen = false;
-        let t = Instant::now();
-        assert_eq!(step("stopped", true, &mut seen, &mut starts, t), Step::Nothing, "down when the app started: after a restart or sign-out");
-        assert_eq!(step("running", false, &mut seen, &mut starts, t), Step::Nothing);
-        assert_eq!(step("stopped", false, &mut seen, &mut starts, t), Step::Nothing, "a stop someone asked for");
-        assert_eq!(step("stopped", true, &mut seen, &mut starts, t), Step::Nothing, "not seen running since");
-        for i in 0..3 {
-            step("running", false, &mut seen, &mut starts, t + Duration::from_secs(i * 60));
-            assert_eq!(step("stopped", true, &mut seen, &mut starts, t + Duration::from_secs(i * 60 + 30)), Step::Restart);
-        }
-        step("running", false, &mut seen, &mut starts, t + Duration::from_secs(200));
-        assert_eq!(step("stopped", true, &mut seen, &mut starts, t + Duration::from_secs(230)), Step::GiveUp, "a fourth crash in ten minutes");
-        assert_eq!(step("stopped", true, &mut seen, &mut starts, t + Duration::from_secs(260)), Step::Nothing, "and it stays given up");
     }
 
     #[test]

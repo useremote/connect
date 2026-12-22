@@ -16,7 +16,7 @@ import { fileURLToPath } from "node:url";
 import { LOCK_FILE, LOCK_STALE_MS } from "../../dashboard/server/data-dir.ts";
 import { EXIT_FILE, LOG_FILE, START_LOG, STATUS_FILE, STOP_FILE, type Exit, type Status } from "../../dashboard/server/managed.ts";
 import { tryListen, portOwner } from "../../dashboard/server/diagnostics.ts";
-import { readSettings, resolveNetwork } from "../../dashboard/server/server-config.ts";
+import { lanAddresses, primaryLanAddress, readSettings, resolveNetwork, writeSettings } from "../../dashboard/server/server-config.ts";
 import { maintenanceHolder } from "../../dashboard/server/maintenance.ts";
 import { writePrivateFile } from "../../dashboard/server/private-files.ts";
 
@@ -211,6 +211,34 @@ export async function freePort(from: number, hosts: string[]): Promise<number> {
   return from;
 }
 
+const PRIVATE = /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/;
+
+/**
+ * The saved home network address, or "" (pick at start) when this computer no longer has it and has another private
+ * one, so a new address from the router doesn't keep the server from starting.
+ */
+export function followedAddress(saved: string, here: string[], primary: string | null): string {
+  return saved && !here.includes(saved) && primary && PRIVATE.test(primary) ? "" : saved;
+}
+
+export const ADDRESS_FILE = "address.json";
+export type Address = { current: string; previous: string | null };
+
+export const readAddress = (dataDir: string) => readJson<Address>(join(dataDir, ADDRESS_FILE));
+
+/** The address record after serving on `host`: what it was before, until that is seen or comes back. */
+export function nextAddress(known: Address | null, host: string): Address | null {
+  if (host === "localhost" || known?.current === host) return known;
+  const previous = known ? known.previous ?? known.current : null;
+  return { current: host, previous: previous === host ? null : previous };
+}
+
+function noteAddress(dataDir: string, origin: string) {
+  const known = readAddress(dataDir);
+  const next = nextAddress(known, new URL(origin).hostname);
+  if (next && next !== known) writePrivateFile(join(dataDir, ADDRESS_FILE), JSON.stringify(next));
+}
+
 /** Starts the server in the background and waits until it serves. Returns its status. */
 export async function startServer(paths: Paths, env: NodeJS.ProcessEnv = process.env): Promise<{ already: boolean; status: Status }> {
   const current = serverState(paths.dataDir);
@@ -223,7 +251,11 @@ export async function startServer(paths: Paths, env: NodeJS.ProcessEnv = process
   const busy0 = maintenanceHolder(paths.dataDir);
   if (busy0) throw new CliError(`Remote Server is busy ${busy0.what} (process ${busy0.pid}). Start it when that finishes.`);
   // Refuse a bad server.json here, with its message, rather than in a background process.
-  const settings = readSettings(paths.dataDir).settings;
+  let settings = readSettings(paths.dataDir).settings;
+  if (settings.mode === "lan") {
+    const lanAddress = followedAddress(settings.lanAddress, lanAddresses(), primaryLanAddress());
+    if (lanAddress !== settings.lanAddress) settings = writeSettings(paths.dataDir, { ...settings, lanAddress });
+  }
   const net = resolveNetwork(settings, env);
   const main = serverMain();
   if (!existsSync(main)) throw new CliError(`Can't find the dashboard server at ${main}.`);
@@ -255,6 +287,7 @@ export async function startServer(paths: Paths, env: NodeJS.ProcessEnv = process
     child.once("exit", (code) => (exited = code ?? 1));
     child.unref();
     const status = await waitForStatus(paths.dataDir, child.pid!, () => exited, startLog);
+    if (settings.mode === "lan") noteAddress(paths.dataDir, status.origin);
     return { already: false, status };
   } finally {
     closeSync(err);
@@ -272,7 +305,7 @@ async function waitForStatus(dataDir: string, pid: number, exited: (() => number
     }
     await pause(200);
   }
-  throw new CliError(`Remote Server didn't finish starting in ${START_TIMEOUT_MS / 1000} seconds. See "remote-server logs".`);
+  throw new CliError(`Remote Server didn't finish starting in ${START_TIMEOUT_MS / 1000} seconds. Open "Something wrong?" to see why.`);
 }
 
 /** Stops the server: asks first, then by force once it is sure the process is still the server. Returns false when it wasn't running. */

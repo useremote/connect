@@ -57,6 +57,7 @@ pub struct Status {
     pub origin: String,
     pub pin: Option<String>,
     pub connected: u32,
+    pub address_changed_from: Option<String>,
     pub stopped_unexpectedly: bool,
     pub cpu_percent: Option<f64>,
     pub memory_percent: Option<f64>,
@@ -148,5 +149,6 @@ pub struct SetupResult {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Recovery {
-    pub gave_up: bool,
+    pub problem: Option<String>,
+    pub retrying: bool,
 }

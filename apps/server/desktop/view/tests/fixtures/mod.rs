@@ -97,7 +97,7 @@ impl Fixture {
             "uptimeSeconds": if stopped { Value::Null } else { json!(2 * 86400 + 14 * 3600 + 7 * 60) },
             "mode": self.settings()["mode"], "origin": if self.has("proxy") { "https://remote.example.com" } else { "https://192.168.1.20:5173" },
             "pin": "_2GbcZKenzrO41npT6fg0QiwldgNvZx_4-hK4sqIi_o", "connected": if self.has("one") { 1 } else { 3 },
-            "stoppedUnexpectedly": self.has("crash"), "cpuPercent": if stopped { Value::Null } else { json!(12) },
+            "stoppedUnexpectedly": self.has("crash"), "addressChangedFrom": self.has("moved").then_some("192.168.1.9"), "cpuPercent": if stopped { Value::Null } else { json!(12) },
             "memoryPercent": if stopped { Value::Null } else { json!(34) }, "diskPercent": 58, "version": "0.1.0",
             "dataDir": "C:\\Users\\you\\AppData\\Local\\Remote\\dashboard",
             "database": { "path": "C:\\Users\\you\\AppData\\Local\\Remote\\dashboard\\auth.json.activity.sqlite", "bytes": 1_245_184 },
@@ -112,7 +112,10 @@ impl Server for Fixture {
     fn invoke(&self, cmd: &str, args: Value) -> Result<Value, String> {
         self.calls.lock().unwrap().push((cmd.to_string(), args.clone()));
         if cmd == "recovery_status" {
-            return Ok(json!({ "crashes": if self.has("gaveup") { 3 } else { 0 }, "gaveUp": self.has("gaveup") }));
+            return Ok(json!({ "problem": self.has("gaveup").then_some("Port 5173 is in use by another program. Close that program, or choose another port in Settings."), "retrying": false }));
+        }
+        if cmd == "status" {
+            return Ok(self.status());
         }
         if cmd != "cli" {
             return Ok(Value::Null);
@@ -120,7 +123,6 @@ impl Server for Fixture {
         let a: Vec<String> = serde_json::from_value(args["args"].clone()).unwrap_or_default();
         let joined = a.join(" ");
         Ok(match joined.as_str() {
-            "status" => self.status(),
             "config get" => json!({
                 "settings": self.settings(), "exists": !self.has("setup"), "error": null, "file": "server.json",
                 "addresses": if self.has("two") { json!(["192.168.1.20", "10.0.0.5"]) } else { json!(["192.168.1.20"]) },

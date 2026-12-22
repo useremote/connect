@@ -350,26 +350,39 @@ fn overview(v: &ServerView, cx: &mut Cx<Msg>, s: &Status) -> Vec<Node> {
             vec![banner_btn("allow-firewall", Tone::Alert, banner_action(Tone::Alert, false, "Allow", None, false, false))],
         ));
     }
-    if s.stopped_unexpectedly {
-        cx.on_click("open-logs", Msg::Go(Page::Logs));
-        let (title, desc) = if v.gave_up {
-            (
-                "The server keeps stopping, so Remote Server stopped restarting it",
-                "It stopped three times in ten minutes. Check the logs and Diagnostics, then start it again.",
-            )
-        } else {
-            (
-                "The server stopped unexpectedly",
-                "Remote Server starts it again when it stops like this while the app runs, up to three times in ten minutes. The logs say why.",
-            )
-        };
+    if let Some(problem) = &v.recovery.problem {
+        cx.on_click("retry", Msg::Retry);
         out.push(banner(
             Tone::Error,
             "warning-circle",
-            title,
-            Some(text(desc)),
+            "Remote Server couldn't be started",
+            Some(text(problem.clone())),
+            vec![banner_btn("retry", Tone::Error, banner_action(Tone::Error, false, "Try again", None, false, false))],
+        ));
+    } else if v.recovery.retrying && !running {
+        out.push(banner(Tone::Alert, "warning-circle", "The server didn't start. Trying again", None, vec![]));
+    } else if s.stopped_unexpectedly {
+        cx.on_click("open-logs", Msg::Go(Page::Logs));
+        out.push(banner(
+            Tone::Error,
+            "warning-circle",
+            "The server stopped unexpectedly",
+            None,
             vec![banner_btn("open-logs", Tone::Error, banner_action(Tone::Error, false, "Open logs", None, false, false))],
         ));
+    }
+    if s.address_changed_from.is_some() {
+        cx.on_click("address-seen", Msg::AddressSeen);
+        out.push(banner(
+            Tone::Alert,
+            "warning-circle",
+            "This server's address changed",
+            Some(text("Pair your devices with the new address below.")),
+            vec![banner_btn("address-seen", Tone::Alert, banner_action(Tone::Alert, false, "OK", None, false, false))],
+        ));
+    }
+    if running && s.mode == "lan" && s.origin.starts_with("https://localhost") {
+        out.push(banner(Tone::Alert, "warning-circle", "This computer isn't connected to a network", None, vec![]));
     }
 
     // Dashboard
@@ -828,8 +841,9 @@ fn settings(v: &ServerView, cx: &mut Cx<Msg>, s: &Status, c: &ConfigInfo) -> Vec
     };
     let left: Option<Node> = if d.mode == "proxy" {
         Some(div().class("min-w-0").child(field(cx, "public-url", Some("Your address"), &d.public_url, Some("https://remote.example.com"), &v.st.url_error, Msg::DraftUrl)).into())
-    } else if d.mode == "lan" && addresses.len() > 1 {
-        let opts: Vec<(String, String)> = addresses.iter().map(|a| (a.clone(), a.clone())).collect();
+    } else if d.mode == "lan" && (addresses.len() > 1 || !d.lan_address.is_empty()) {
+        let automatic = [(String::new(), "Automatic".to_string())];
+        let opts: Vec<(String, String)> = automatic.into_iter().chain(addresses.iter().map(|a| (a.clone(), a.clone()))).collect();
         Some(segmented(cx, "lan", Some("This computer's address"), &opts, &d.lan_address, |a| Msg::DraftLan(a.into())))
     } else {
         None

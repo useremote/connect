@@ -1,5 +1,5 @@
 //! The Remote Server window, drawn natively with Kumo (kumo-native). Every server action runs the remote-server CLI
-//! through [`Server`]; the app adds file dialogs, folders and the browser. Calls run off the window thread through
+//! through [`Server`]; the app adds file dialogs, folders, the browser and a status it reads without Node. Calls run off the window thread through
 //! [`Spawn`], so the same views run in the app and in tests with fixtures.
 //!
 //! The behavior follows the earlier web window step for step: status every 3 seconds, logs every 3 seconds while
@@ -137,6 +137,10 @@ pub enum Msg {
     None,
     Start,
     Tick,
+    /// The window came back from the notification area.
+    Shown,
+    Retry,
+    AddressSeen,
     Reply(Op, Result<Value, String>),
     Go(Page),
     Back,
@@ -287,7 +291,9 @@ pub struct ServerView {
     pub logs: Vec<LogEntry>,
     pub restart_needed: bool,
     pub stop_open: bool,
-    pub gave_up: bool,
+    pub recovery: Recovery,
+    /// The 3-second timer is stopped while the window is hidden.
+    paused: bool,
     pub setup: SetupState,
     pub fixing: Option<String>,
     pub confirm: Option<Vec<Check>>,
@@ -341,7 +347,8 @@ impl ServerView {
             logs: vec![],
             restart_needed: false,
             stop_open: false,
-            gave_up: false,
+            recovery: Recovery::default(),
+            paused: false,
             setup: SetupState::default(),
             fixing: None,
             confirm: None,
@@ -440,7 +447,7 @@ impl ServerView {
 
     fn refresh_status(&self) {
         self.call(Op::Recovery, "recovery_status", json!({}));
-        self.cli(Op::Status, &["status"]);
+        self.call(Op::Status, "status", json!({}));
     }
     fn refresh_config(&self) {
         self.cli(Op::Config, &["config", "get"]);
@@ -560,7 +567,8 @@ impl ServerView {
         if d.mode != saved.mode {
             pair("mode", d.mode.clone());
         }
-        if d.mode == "lan" && !d.lan_address.is_empty() && (d.mode != saved.mode || d.lan_address != saved.lan_address) {
+        // Empty is automatic, which a mode switch already sets.
+        if d.mode == "lan" && d.lan_address != saved.lan_address && !(d.mode != saved.mode && d.lan_address.is_empty()) {
             pair("lanAddress", d.lan_address.clone());
         }
         pair("port", port.to_string());
@@ -600,7 +608,7 @@ impl ServerView {
             },
             Op::Recovery => {
                 if let Ok(Ok(rec)) = r.map(parse::<Recovery>) {
-                    self.gave_up = rec.gave_up;
+                    self.recovery = rec;
                 }
             }
             Op::Config => match r {
@@ -766,6 +774,22 @@ impl ServerView {
         match msg {
             Msg::None => {}
             Msg::Start => self.start(ctl),
+            Msg::Tick if !ctl.is_visible() => self.paused = true,
+            Msg::Shown => {
+                if std::mem::take(&mut self.paused) {
+                    self.handle(Msg::Tick, ctl);
+                }
+            }
+            Msg::Retry => {
+                self.call(Op::Ignore, "retry", json!({}));
+                self.recovery = Recovery { problem: None, retrying: true };
+            }
+            Msg::AddressSeen => {
+                if let Some(s) = &mut self.status {
+                    s.address_changed_from = None;
+                }
+                self.cli(Op::Ignore, &["address", "seen"]);
+            }
             Msg::Tick => {
                 self.refresh_status();
                 if self.page == Page::Logs {
@@ -942,10 +966,6 @@ impl ServerView {
             }
             Msg::DraftMode(m) => {
                 ctl.focus(Some(&format!("mode-{m}")));
-                let primary = self.config.as_ref().and_then(|c| c.primary_address.clone()).unwrap_or_default();
-                if m == "lan" && self.st.draft.lan_address.is_empty() {
-                    self.st.draft.lan_address = primary;
-                }
                 self.st.draft.mode = m.into();
                 self.clear_errors();
             }
