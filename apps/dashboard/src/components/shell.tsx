@@ -14,7 +14,6 @@ import {
   GearSixIcon,
   MagnifyingGlassIcon,
   MonitorIcon,
-  MonitorPlayIcon,
   SignOutIcon,
   UserGearIcon,
   UsersIcon,
@@ -69,8 +68,7 @@ const EASE = "duration-(--sidebar-animation-duration) ease-(--sidebar-easing) mo
 const FADE = "transition-opacity delay-100 duration-150 ease-out group-data-[icons]/sidebar:opacity-0 group-data-[icons]/sidebar:delay-0 motion-reduce:transition-none";
 
 const nav = [
-  { href: "/devices", label: "Computers", icon: DesktopIcon, match: ["/devices", "/connect", "/session"] },
-  { href: "/sessions", label: "Active connections", icon: MonitorPlayIcon, match: ["/sessions"] },
+  { href: "/devices", label: "Devices", icon: DesktopIcon, match: ["/devices", "/connect", "/session"] },
   { href: "/people", label: "People", icon: UsersIcon, match: ["/people", "/users"] },
   { href: "/history", label: "History", icon: ClockCounterClockwiseIcon, match: ["/history"] },
 ];

@@ -267,7 +267,7 @@ export async function dashboard() {
       if (id !== generation) return;
       if (response.status === 401) {
         stopRefresh();
-        setState({ me: null, authSettings: null, dialog: { kind: null, payload: {} }, devices: [], users: [], overrides: [],
+        setState({ me: null, authSettings: null, dialog: { kind: null, payload: {} }, devices: [], users: [], overrides: [], otherDevices: [],
           history: [], events: [], sessions: [], releases: null, passkeys: [], streamStats: {}, hostInfo: [], services: [] });
         return;
       }
@@ -365,6 +365,9 @@ const devices = {
   setDeviceExpiry: (id, removeAfter) => withStepUp(() => change("PATCH", "/api/devices/" + encodeURIComponent(id) + "/expiry", { removeAfter })),
   savePolicies: policies => withStepUp(() => change("PUT", "/api/policies", policies)),
   removeDevice: id => change("DELETE", "/api/devices/" + id),
+  setDevicePerson: (id, account, edit) => changePermissions("PUT", "/api/devices/" + encodeURIComponent(id) + "/people/" + encodeURIComponent(account), edit),
+  removeDevicePerson: (id, account) => change("DELETE", "/api/devices/" + encodeURIComponent(id) + "/people/" + encodeURIComponent(account)),
+  transferDevice: (id, accountId, keepAccess) => withStepUp(() => change("POST", "/api/devices/" + encodeURIComponent(id) + "/owner", { accountId, keepAccess })),
   editDevice: (id, name, type, organization) => change("PATCH", "/api/devices/" + id, { name, type, organization }),
   saveDeviceSettings: (id, settings, name) => change("PATCH", "/api/devices/" + id, { settings, name }),
   saveDevicePolicy: (id, policy) => changePermissions("PUT", "/api/devices/" + encodeURIComponent(id) + "/policy", policy),

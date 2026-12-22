@@ -45,6 +45,10 @@ function setTarget(next: Target) {
 }
 const subscribe = (l: () => void) => (listeners.add(l), () => void listeners.delete(l));
 
+export function openWake(device: Device) {
+  setTarget({ open: true, deviceId: device.id, name: device.name });
+}
+
 /** The Wake item of the device menu. Offered for offline computers; the dialog explains whether it can work. */
 export function DeviceWakeItem({ device }: { device: Device }) {
   const id = useId();
@@ -60,7 +64,7 @@ export function DeviceWakeItem({ device }: { device: Device }) {
     );
   }
   return (
-    <DropdownMenu.Item icon={<SunHorizonIcon />} onClick={() => setTarget({ open: true, deviceId: device.id, name: device.name })}>
+    <DropdownMenu.Item icon={<SunHorizonIcon />} onClick={() => openWake(device)}>
       Wake…
     </DropdownMenu.Item>
   );

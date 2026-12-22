@@ -10,6 +10,7 @@ import { call } from "../lib/remote-backend";
 import type { Passkey } from "../lib/types";
 import { Card, ConfirmDialog, Meta, PageHeader, Row, SectionHeading, req } from "../components/common";
 import { AppShell } from "../components/shell";
+import { BrowserSessions } from "../components/browser-sessions";
 import { RoleBadge } from "../components/role-badge";
 import { AccessCountdown } from "../components/access-countdown";
 import { formatDate } from "../lib/clock";
@@ -442,6 +443,7 @@ export function AccountPage() {
       </div>
 
       <UsernameDialog open={usernameOpen} onOpenChange={setUsernameOpen} current={me?.username ?? ""} onSave={username => actions.changeUsername(username)} />
+      <BrowserSessions />
       <DeleteAccountDialog open={deleteAccountOpen} onOpenChange={setDeleteAccountOpen} own username={me?.username ?? ""} name={me?.name ?? ""}
         onDelete={typed => actions.deleteOwnAccount(typed)} />
 

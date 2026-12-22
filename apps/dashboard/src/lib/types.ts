@@ -114,6 +114,22 @@ export interface Device {
   settings: DeviceSettings;
 }
 
+/** A device on this server that its Owner can't reach: enough to recognize it, remove it and end its sessions. */
+export interface OtherDevice {
+  id: string;
+  name: string;
+  type: DeviceType;
+  status: DeviceStatus;
+  owner: { id: string; name: string };
+}
+
+/** What one person may do on one device, as the device page and the Share dialog save it. */
+export interface DevicePersonEdit {
+  access: Access;
+  permissions: GrantPermissions;
+  expiresInMinutes?: number | null;
+}
+
 /** What the permissions panel saves in one call. Left out, a field stays as it is. */
 export interface UserPermissionEdit {
   /** Only the Owner changes a role. */

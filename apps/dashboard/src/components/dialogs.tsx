@@ -11,7 +11,6 @@ import {
   TerminalWindowIcon,
   GearIcon,
 } from "@phosphor-icons/react";
-import { isAdmin } from "../lib/access";
 import type { Device, DeviceType } from "../lib/types";
 import { navigate } from "../lib/router";
 import { actions, closeDialog, deviceById, useStore } from "../lib/store";
@@ -22,6 +21,7 @@ import { DeviceWakeDialog } from "./device-wake";
 import { StepUpDialog } from "./confirm-identity";
 import { PairingSetupProgress } from "./pairing-setup";
 import { InviteDialog } from "./invite-dialog";
+import { ShareDialog } from "./share-computer";
 
 // ---------- features Remote doesn't have yet ----------
 
@@ -42,25 +42,26 @@ export function NotAvailable({ children, reason = NOT_AVAILABLE }: { children: R
 // ---------- the More menu used in rows and the device header ----------
 
 export function DeviceMenu({ device, trigger = "ghost" }: { device: Device; trigger?: "ghost" | "secondary" }) {
-  const owner = useStore(s => isAdmin(s.me));
-  if (!owner) return null;
+  if (!device.manages && !device.terminal && !device.fileTransfer) return null;
   return (
     <DropdownMenu>
       <DropdownMenu.Trigger render={<Button variant={trigger} shape="square" aria-label={`More actions for ${device.name}`} icon={<DotsThreeIcon />} />} />
       <DropdownMenu.Content align="end" className="w-56">
-        {/* The terminal page says whether this computer allows it now (server/terminal.ts). */}
-        <DropdownMenu.Item icon={<TerminalWindowIcon />} onClick={() => navigate(`/devices/${device.id}/terminal`)}>
+        {/* The terminal page says whether this device allows it now (server/terminal.ts). */}
+        {device.terminal && <DropdownMenu.Item icon={<TerminalWindowIcon />} onClick={() => navigate(`/devices/${device.id}/terminal`)}>
           Terminal
-        </DropdownMenu.Item>
-        <DropdownMenu.Item icon={<FolderIcon />} disabled={device.policy?.privacy.files === false} onClick={() => navigate(`/devices/${device.id}/files`)}>
-          {device.policy?.privacy.files === false ? "Files (turned off for this computer)" : "Files"}
-        </DropdownMenu.Item>
-        <DropdownMenu.Separator />
-        <DevicePowerItems device={device} />
-        <DropdownMenu.Separator />
-        <DropdownMenu.Item icon={<GearIcon />} onClick={() => navigate(`/devices/${device.id}/settings`)}>
-          Computer settings
-        </DropdownMenu.Item>
+        </DropdownMenu.Item>}
+        {(device.fileTransfer || device.manages) && <DropdownMenu.Item icon={<FolderIcon />} disabled={device.policy?.privacy.files === false} onClick={() => navigate(`/devices/${device.id}/files`)}>
+          {device.policy?.privacy.files === false ? "Files (turned off for this device)" : "Files"}
+        </DropdownMenu.Item>}
+        {device.manages && <>
+          <DropdownMenu.Separator />
+          <DevicePowerItems device={device} />
+          <DropdownMenu.Separator />
+          <DropdownMenu.Item icon={<GearIcon />} onClick={() => navigate(`/devices/${device.id}/settings`)}>
+            Device settings
+          </DropdownMenu.Item>
+        </>}
       </DropdownMenu.Content>
     </DropdownMenu>
   );
@@ -90,15 +91,16 @@ function Actions({ children }: { children: React.ReactNode }) {
 function DeviceConfirms() {
   const devices = useStore((s) => s.devices);
   const remove = useDialog("remove");
-  const xd = devices.find((d) => d.id === remove.payload.deviceId) ?? deviceById(remove.payload.deviceId);
+  const other = useStore((s) => s.otherDevices.find((d) => d.id === remove.payload.deviceId));
+  const xd = devices.find((d) => d.id === remove.payload.deviceId) ?? deviceById(remove.payload.deviceId) ?? other;
 
   return (
     <>
       <ConfirmDialog
         {...remove}
-        title={xd ? `Remove ${xd.name}?` : "Remove computer?"}
-        description="Any active session ends. To use this computer again, add it from Remote Host."
-        confirm="Remove computer"
+        title={xd ? `Remove ${xd.name}?` : "Remove device?"}
+        description="Any active session ends and everyone loses access. To use it again, pair it from Remote Host."
+        confirm="Remove device"
         onConfirm={() => {
           if (!xd) return;
           return actions.removeDevice(xd.id).then(ok => {
@@ -210,8 +212,8 @@ function AddDeviceDialog() {
   return (
     <Dialog.Root open={d.open} onOpenChange={d.onOpenChange}>
       <Dialog size="lg" className="grid max-h-[calc(100dvh-2rem)] grid-cols-[minmax(0,1fr)] gap-5 overflow-y-auto p-5 sm:p-8">
-        <DialogHeader title="Add device" description="Pair a computer that has Remote Host installed. The pairing code works once, for 10 minutes." />
-        <PairingSetupProgress open={d.open} onClose={closeDialog} />
+        <DialogHeader title="Add device" description="The computer you add needs Remote Host, a small app that lets it accept connections." />
+        <PairingSetupProgress open={d.open} where={d.payload.where === "another" ? "another" : "this"} onClose={closeDialog} />
         <Actions><Button onClick={closeDialog}>Close</Button></Actions>
       </Dialog>
     </Dialog.Root>
@@ -249,6 +251,7 @@ export function GlobalDialogs() {
       <AddDeviceDialog />
       <StepUpDialog />
       <InviteDialog />
+      <ShareDialog />
       <SimpleConfirms />
     </>
   );

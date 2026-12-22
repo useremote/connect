@@ -1,17 +1,17 @@
-// Add device: one pairing code at a time, for Remote Host on the computer being added. "Pair on this device" opens it
-// with a remote-host://pair link when this browser runs on that computer; anywhere else, the code is copied and pasted
-// into Remote Host. The code carries this dashboard's address and a one-time secret, works once for ten minutes, and
+// Add device: one pairing code at a time, for Remote Host on the computer being added. For this computer, "Pair on this
+// device" opens it with a remote-host://pair link; for another one, the code is copied and pasted into Remote Host. The code carries this dashboard's address and a one-time secret, works once for ten minutes, and
 // is withdrawn when the dialog closes. It is never stored in the page beyond this dialog.
 import { useEffect, useState } from "react";
 import { Badge } from "@cloudflare/kumo/components/badge";
 import { Button, LinkButton } from "@cloudflare/kumo/components/button";
 import { Select } from "@cloudflare/kumo/components/select";
+import { Tabs } from "@cloudflare/kumo/components/tabs";
 import { ArrowSquareOutIcon, DownloadSimpleIcon } from "@phosphor-icons/react";
 import { backend, REMOVE_AFTER, type PairingSetup, type RemoveAfter } from "../lib/backend";
 import { call } from "../lib/remote-backend";
-import { accessLabel, isOwner, mainAccess } from "../lib/access";
+import { isAdmin, isOwner, mainAccess } from "../lib/access";
 import { AppLink } from "../lib/router";
-import { useStore } from "../lib/store";
+import { openDialog, useStore } from "../lib/store";
 import { connectUnavailable, startConnect } from "../pages/connect";
 import { CopyButton } from "./common";
 
@@ -24,7 +24,19 @@ const OPEN_WAIT_MS = 4000;
 
 const clock = (seconds: number) => `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
 
-export function PairingSetupProgress({ open, onClose }: { open: boolean; onClose: () => void }) {
+type Where = "this" | "another";
+
+function Download({ label = "Download Remote Host" }: { label?: string }) {
+  return (
+    <a className="flex items-center gap-1.5 justify-self-start text-base text-kumo-link hover:underline" href={HOST_DOWNLOAD} target="_blank" rel="noreferrer">
+      <DownloadSimpleIcon aria-hidden />{label}
+    </a>
+  );
+}
+
+export function PairingSetupProgress({ open, where: start, onClose }: { open: boolean; where: Where; onClose: () => void }) {
+  const [where, setWhere] = useState<Where>(start);
+  const shareable = useStore(s => isAdmin(s.me));
   const [request, setRequest] = useState(0);
   const [setup, setSetup] = useState<PairingSetup>();
   const [status, setStatus] = useState<SetupStatus>();
@@ -38,6 +50,10 @@ export function PairingSetupProgress({ open, onClose }: { open: boolean; onClose
   const device = useStore(s => status?.status === "added" ? s.devices.find(d => d.id === status.deviceId) : undefined);
   const owner = useStore(s => isOwner(s.me));
   const access = device && mainAccess(device.access);
+
+  useEffect(() => {
+    if (open) setWhere(start);
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
@@ -115,39 +131,46 @@ export function PairingSetupProgress({ open, onClose }: { open: boolean; onClose
   const waiting = status?.status === "waiting";
   const added = status?.status === "added";
   const progress = !status ? "" : waiting ? opened ? "Waiting for Remote Host to pair" : "Waiting for Remote Host"
-    : added ? online ? "Online" : "Computer added"
+    : added ? online ? "Online" : "Device added"
     : status.status === "expired" ? "Code expired or replaced" : "Pairing failed";
 
   return (
     <div className="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-5">
-      {waiting && setup && (
-        <div className="grid gap-2">
+      {!added && <Tabs variant="segmented" value={where} onValueChange={value => setWhere(value === "another" ? "another" : "this")}
+        tabs={[{ value: "this", label: "This computer" }, { value: "another", label: "Another computer" }]} />}
+      {!added && where === "this" && (
+        <div className="grid gap-3">
+          <p className="text-base text-kumo-subtle">Install Remote Host, then pair. It asks you to confirm the dashboard address.</p>
+          <Download />
           {/* A link, so the browser hands it to Remote Host. Nothing about it is sent anywhere else. */}
-          <LinkButton variant="primary" className="justify-self-start" icon={<ArrowSquareOutIcon />} href={setup.link}
-            onClick={() => { setNotOpened(false); setOpened(true); }}>
-            Pair on this device
-          </LinkButton>
-          <p className="text-base text-kumo-subtle">Use this when the dashboard is open on the computer you're adding. Remote Host asks you to confirm the dashboard address.</p>
+          {waiting && setup && (
+            <LinkButton variant="primary" className="justify-self-start" icon={<ArrowSquareOutIcon />} href={setup.link}
+              onClick={() => { setNotOpened(false); setOpened(true); }}>
+              Pair on this device
+            </LinkButton>
+          )}
+          {waiting && notOpened && (
+            <div className="grid gap-1.5 rounded-lg bg-kumo-recessed p-4 ring ring-kumo-line" data-testid="setup-fallback">
+              <p className="text-base font-medium">Remote Host didn't open?</p>
+              <p className="text-base text-kumo-subtle">Install it with the link above, then choose Pair on this device again.</p>
+            </div>
+          )}
         </div>
       )}
-      {waiting && notOpened && (
-        <div className="grid gap-2 rounded-lg bg-kumo-recessed p-4 ring ring-kumo-line" data-testid="setup-fallback">
-          <p className="text-base font-medium">Remote Host didn't open?</p>
-          <p className="text-base text-kumo-subtle">Install Remote Host on this computer and choose Pair on this device again. On another computer, copy the pairing code below and paste it under Pair in Remote Host.</p>
-          <a className="flex items-center gap-1.5 justify-self-start text-base text-kumo-brand hover:underline" href={HOST_DOWNLOAD} target="_blank" rel="noreferrer">
-            <DownloadSimpleIcon aria-hidden />Download Remote Host
-          </a>
-        </div>
-      )}
-      {waiting && setup && (
-        <div className="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-2">
-          <p className="text-base font-medium">Pairing code</p>
-          <p className="text-base text-kumo-subtle">For another computer: in Remote Host, select Pair and paste this code. It works once.</p>
+      {!added && where === "another" && (
+        <div className="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-3">
+          <p className="text-base text-kumo-subtle">On the other computer, install Remote Host, choose Pair and paste this code. It works once.</p>
+          <Download />
           {/^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname) && <p className="text-base text-kumo-subtle">This dashboard address only works on the computer running Remote Server.</p>}
-          <div className="flex items-center gap-2 rounded-lg bg-kumo-recessed px-3 py-2 ring ring-kumo-line">
-            <span className="min-w-0 flex-1 select-all truncate font-mono text-sm" data-testid="setup-code" title="Pairing code">{setup.code}</span>
-            <CopyButton text={setup.code} label="Copy pairing code" />
-          </div>
+          {waiting && setup && (
+            <div className="grid gap-1.5">
+              <p className="text-base font-medium">Pairing code</p>
+              <div className="flex items-center gap-2 rounded-lg bg-kumo-recessed px-3 py-2 ring ring-kumo-line">
+                <span className="min-w-0 flex-1 select-all truncate font-mono text-sm" data-testid="setup-code" title="Pairing code">{setup.code}</span>
+                <CopyButton text={setup.code} label="Copy pairing code" />
+              </div>
+            </div>
+          )}
         </div>
       )}
       {(waiting || !status) && !error && (
@@ -155,8 +178,8 @@ export function PairingSetupProgress({ open, onClose }: { open: boolean; onClose
           <Select label="Remove automatically after" className="w-full sm:w-56" items={REMOVE_AFTER} value={removeAfter}
             disabled={!setup} onValueChange={value => { if (typeof value === "string" && value in REMOVE_AFTER) void changeRemoveAfter(value as RemoveAfter); }} />
           <p className="text-sm text-kumo-subtle">{removeAfter === "never"
-            ? "The computer stays paired until you remove it."
-            : "The computer is removed after this time. Remote Host asks its user before each connection."}</p>
+            ? "The device stays paired until you remove it."
+            : "The device is removed after this time. Remote Host asks its user before each connection."}</p>
           {removeError && <p role="alert" className="text-sm text-kumo-danger">{removeError}</p>}
         </div>
       )}
@@ -167,14 +190,17 @@ export function PairingSetupProgress({ open, onClose }: { open: boolean; onClose
           {waiting && <span className="text-sm text-kumo-subtle" data-testid="setup-expires">Code expires in {clock(status.expiresIn)}</span>}
         </div>}
         {!setup && !error && <p className="text-base text-kumo-subtle">Getting a pairing code</p>}
-        {added && !online && <p className="text-base text-kumo-subtle">Keep Remote Host open and connected. You can connect when the computer comes online.</p>}
+        {added && !online && <p className="text-base text-kumo-subtle">Keep Remote Host open and connected. You can connect when the device comes online.</p>}
         {online && unavailable && <p className="text-base text-kumo-subtle">{unavailable}</p>}
         {waiting && unreachable && <p className="text-base text-kumo-subtle">Can't check pairing right now. Trying again automatically.</p>}
       </div>
-      {online && !unavailable && device && access && (
-        <Button variant="primary" className="justify-self-start" onClick={() => { onClose(); startConnect(device.id, access); }}>
-          Connect ({accessLabel[access]})
-        </Button>
+      {added && device && (
+        <div className="flex flex-wrap items-center gap-2">
+          {online && !unavailable && access && (
+            <Button variant="primary" onClick={() => { onClose(); startConnect(device.id, access); }}>Connect</Button>
+          )}
+          {shareable && <Button onClick={() => openDialog("share", { deviceId: device.id })}>Share with...</Button>}
+        </div>
       )}
       {error && <p role="alert" className="text-base text-kumo-danger">{error}</p>}
       {(waiting || error || status?.status === "expired" || status?.status === "failed") && (

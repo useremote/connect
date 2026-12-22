@@ -1,7 +1,6 @@
 // App state. One external store keeps the bundle free of a state library.
 // It starts empty. Real data comes in through `hydrate()`, and every change goes through `backend`.
 import { changeSetting } from "./settings";
-import { isAdmin } from "./access";
 import { useSyncExternalStore } from "react";
 import { createKumoToastManager } from "@cloudflare/kumo/components/toast";
 import { backend, NotConnectedError, type InviteRequest } from "./backend";
@@ -14,6 +13,8 @@ import {
   type AuthSettings,
   type SignInMethods,
   type Device,
+  type DevicePersonEdit,
+  type OtherDevice,
   type DevicePolicy,
   type DeviceSettings,
   type DeviceType,
@@ -37,7 +38,8 @@ export type DialogKind =
   | "edit-device"
   | "add-device"
   | "invite"
-  | "disconnect";
+  | "disconnect"
+  | "share";
 
 export interface State {
   /** False until the startup session check finishes, so the sign-in page never flashes for a signed-in user. */
@@ -52,6 +54,8 @@ export interface State {
   /** Password, authenticator app and single sign-on, for Account > Authentication. */
   authSettings: AuthSettings | null;
   devices: Device[];
+  /** Sent to the server Owner: devices they have no access to. */
+  otherDevices: OtherDevice[];
   /** Whether this account may add devices: the Owner, or an Admin while the Owner allows it. */
   mayAddDevices: boolean;
   /** The Owner's server policies, sent to administrators only. */
@@ -75,11 +79,10 @@ export interface State {
   /** The open dialog. `payload` stays after closing so the closing animation keeps its content. */
   dialog: { kind: DialogKind | null; payload: Record<string, string> };
   paletteOpen: boolean;
-  endedBanner: string | null;
 }
 
 /** The parts of state that come from the backend. */
-export type ServerData = Omit<State, "authReady" | "setupNeeded" | "setupCodeNeeded" | "signInMethods" | "dialog" | "paletteOpen" | "endedBanner" | "sessionSettings">;
+export type ServerData = Omit<State, "authReady" | "setupNeeded" | "setupCodeNeeded" | "signInMethods" | "dialog" | "paletteOpen" | "sessionSettings">;
 
 // Pins and per-device stream preferences are this browser's choices, so they live in localStorage.
 const PINS = "remote.pins";
@@ -109,6 +112,7 @@ let state: State = {
   signInMethods: { passkey: false, key: false, password: false },
   authSettings: null,
   devices: [],
+  otherDevices: [],
   mayAddDevices: false,
   sessions: [],
   users: [],
@@ -126,7 +130,6 @@ let state: State = {
   streamStats: {},
   dialog: { kind: null, payload: {} },
   paletteOpen: false,
-  endedBanner: null,
 };
 
 const listeners = new Set<() => void>();
@@ -351,7 +354,7 @@ export const actions = {
 
   async signOut() {
     if (await run(() => backend.signOut(), "Couldn't sign out")) {
-      setState({ me: null, paletteOpen: false, dialog: { kind: null, payload: {} }, authSettings: null, overrides: [] });
+      setState({ me: null, paletteOpen: false, dialog: { kind: null, payload: {} }, authSettings: null, overrides: [], otherDevices: [] });
       void actions.refreshAuthStatus();
     }
   },
@@ -367,7 +370,7 @@ export const actions = {
 
   async editDevice(id: string, name: string, type: DeviceType, organization: Device["organization"]) {
     const d = deviceById(id);
-    if (!d || !isAdmin(state.me)) return false;
+    if (!d?.manages) return false;
     const ok = await run(() => backend.editDevice(id, name.trim() || d.name, type, organization), "Couldn't update the device", "Device updated");
     if (ok) updateDevice(id, { name: name.trim() || d.name, type, organization });
     return ok;
@@ -375,13 +378,18 @@ export const actions = {
 
   async saveDeviceSettings(id: string, settings: DeviceSettings, name: string, quiet = false) {
     const d = deviceById(id);
-    if (!d || !isAdmin(state.me)) return false;
+    if (!d?.manages) return false;
     const ok = await run(() => backend.saveDeviceSettings(id, settings, name.trim() || d.name), "Couldn't save the settings", quiet ? undefined : "Settings saved");
     if (ok) updateDevice(id, { settings, name: name.trim() || d.name });
     return ok;
   },
 
-  removeDevice: (id: string) => run(() => backend.removeDevice(id), "Couldn't delete the device", "Device deleted"),
+  removeDevice: (id: string) => run(() => backend.removeDevice(id), "Couldn't remove the device", "Device removed"),
+  setDevicePerson: (id: string, accountId: string, edit: DevicePersonEdit) =>
+    run(() => backend.setDevicePerson(id, accountId, edit), "Couldn't save their access", "Access saved"),
+  removeDevicePerson: (id: string, accountId: string) => run(() => backend.removeDevicePerson(id, accountId), "Couldn't remove their access", "Access removed"),
+  transferDevice: (id: string, accountId: string, keepAccess: boolean) =>
+    run(() => backend.transferDevice(id, accountId, keepAccess), "Couldn't transfer the device", "Device transferred"),
   saveDevicePolicy: (id: string, policy: DevicePolicy, quiet = false) => run(() => backend.saveDevicePolicy(id, policy), "Couldn't save the device policy", quiet ? undefined : "Device policy saved"),
 
   async refreshDashboard() {
@@ -408,20 +416,18 @@ export const actions = {
 
   async disconnect(sessionId: string) {
     const ses = state.sessions.find((s) => s.id === sessionId);
-    const me = state.me;
-    // The server decides who may end whose session; this only keeps buttons from asking for what can't work.
-    if (!ses || !me || (ses.canDisconnect === false) || (!isAdmin(me) && (ses.userId !== me.id || ses.pending))) return;
+    if (!ses || !state.me || ses.canDisconnect === false) return;
     const d = deviceById(ses.deviceId);
-    const onError = ses.pending ? "Couldn't deny the request" : "Couldn't disconnect the session";
-    if (await run(() => backend.disconnect(sessionId), onError)) {
-      const endedBanner = ses.pending ? null : `${ses.user}'s session on ${d?.name ?? "the device"} ended.`;
-      setState((s) => ({ sessions: s.sessions.filter((x) => x.id !== sessionId), endedBanner }));
-      if (ses.pending) toasts.add({ title: "Connection denied", timeout: 5000 });
-    }
+    // The server decides who may end whose session; this only keeps buttons from asking for what can't work.
+    if (ses.canDisconnect === undefined && !d?.manages && (!isMine(ses) || ses.pending)) return;
+    const onError = ses.pending ? "Couldn't deny the request" : "Couldn't end the session";
+    if (await run(() => backend.disconnect(sessionId), onError, ses.pending ? "Connection denied" : "Session ended"))
+      setState((s) => ({ sessions: s.sessions.filter((x) => x.id !== sessionId) }));
   },
 
   approveSession(sessionId: string) {
-    if (!isAdmin(state.me) || !state.sessions.some(s => s.id === sessionId && s.pending)) return;
+    const pending = state.sessions.find(s => s.id === sessionId && s.pending);
+    if (!pending || !deviceById(pending.deviceId)?.manages) return;
     return run(() => backend.approveSession(sessionId), "Couldn't approve the session", "Session approved");
   },
 

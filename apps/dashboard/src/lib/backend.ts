@@ -1,5 +1,5 @@
 // Dashboard boundary for the same-origin server and stream client.
-import type { Access, ConnectPhase, Device, DeviceSettings, DeviceType, Me, PersonalSettings, ReleaseCheck, ServerSettings, SignInMethods } from "./types";
+import type { Access, ConnectPhase, Device, DeviceSettings, DeviceType, Me, PersonalSettings, ReleaseCheck, ServerSettings, SignInMethods, DevicePersonEdit } from "./types";
 import type { DevicePolicy, OutgoingInvitation, UserPermissionEdit } from "./types";
 
 /** A password sign-in may need the authenticator code next; single sign-on leaves the page. */
@@ -84,6 +84,11 @@ export interface Backend {
   checkAllowed(deviceId: string, action: "terminal" | "files" | "clipboard" | "elevated" | "input"): Promise<boolean>;
   saveUserPermissions(id: string, edits: UserPermissionEdit): Promise<void>;
   savePreferences(settings: Partial<PersonalSettings>): Promise<void>;
+  /** Gives one person access to a device, or changes what they have on it. */
+  setDevicePerson(deviceId: string, accountId: string, edit: DevicePersonEdit): Promise<void>;
+  removeDevicePerson(deviceId: string, accountId: string): Promise<void>;
+  /** The device's owner hands it to another Admin or the server Owner, and keeps or gives up their own access. */
+  transferDevice(deviceId: string, accountId: string, keepAccess: boolean): Promise<void>;
   /** Cancels an unclaimed invitation. */
   removeUser(id: string): Promise<void>;
   /** Invitations nobody has used yet: every one for the Owner, an Admin's own for an Admin. */

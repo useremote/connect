@@ -17,7 +17,7 @@ export function cx(...c: (string | false | null | undefined)[]) {
   return c.filter(Boolean).join(" ");
 }
 
-export const statusLabel: Record<DeviceStatus, string> = { online: "Online", connected: "Connected", offline: "Offline" };
+export const statusLabel: Record<DeviceStatus, string> = { online: "Online", connected: "In use", offline: "Offline" };
 
 /** A field label with a red asterisk. Pair it with `required` on the input, which tells screen readers. */
 export function req(label: string) {

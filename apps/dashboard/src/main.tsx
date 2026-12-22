@@ -27,7 +27,6 @@ import { startListMotion } from "@remote/ui/list-motion";
 
 // Page code loads on demand, then the rest prefetches when the browser is idle so later visits never flash blank.
 const load = {
-  SessionsPage: () => import("./pages/sessions"),
   UsersPage: () => import("./pages/users"),
   HistoryPage: () => import("./pages/history"),
   SettingsPage: () => import("./pages/settings"),
@@ -36,7 +35,6 @@ const load = {
   SessionPage: () => import("./pages/session"),
   TerminalPage: () => import("./pages/terminal"),
 };
-const SessionsPage = lazy(() => load.SessionsPage().then((m) => ({ default: m.SessionsPage })));
 const UsersPage = lazy(() => load.UsersPage().then((m) => ({ default: m.UsersPage })));
 const HistoryPage = lazy(() => load.HistoryPage().then((m) => ({ default: m.HistoryPage })));
 const SettingsPage = lazy(() => load.SettingsPage().then((m) => ({ default: m.SettingsPage })));
@@ -99,7 +97,8 @@ function Routes() {
   if ((m = match("/devices/:id/settings", path))) return <DeviceSettingsPage key={m.id} id={m.id} />;
   if ((m = match("/devices/:id/files", path))) return <DeviceFilesPage key={m.id} id={m.id} />;
   if ((m = match("/devices/:id/terminal", path))) return <TerminalPage key={m.id} id={m.id} />;
-  if (path === "/sessions") return <SessionsPage />;
+  // Who is connected now is shown on each device: old links arrive there.
+  if (path === "/sessions") return <Redirect to="/devices" />;
   if (path === "/people") return <UsersPage />;
   // People was called Users: old links and bookmarks still arrive.
   if (path === "/users") return <Redirect to="/people" />;

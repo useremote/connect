@@ -4,7 +4,7 @@ import { CommandPalette } from "@cloudflare/kumo/components/command-palette";
 import {
   ClockCounterClockwiseIcon,
   GearSixIcon,
-  MonitorPlayIcon,
+  DesktopIcon,
   PlusIcon,
   PowerIcon,
   UserGearIcon,
@@ -51,7 +51,7 @@ export function AppCommandPalette() {
     const all: Group[] = [
       {
         id: "devices",
-        label: "Computers",
+        label: "Devices",
         // One entry per device, at what its Connect button asks for.
         items: devices.map((d) => {
           const access = mainAccess(d.access);
@@ -70,7 +70,7 @@ export function AppCommandPalette() {
         id: "pages",
         label: "Pages",
         items: [
-          { id: "p-sessions", title: "Active connections", hint: "Page", icon: <MonitorPlayIcon size={16} />, run: () => navigate("/sessions") },
+          { id: "p-devices", title: "Devices", hint: "Page", icon: <DesktopIcon size={16} />, run: () => navigate("/devices") },
           { id: "p-users", title: "People", hint: "Page", icon: <UsersIcon size={16} />, run: () => navigate("/people") },
           { id: "p-history", title: "History", hint: "Page", icon: <ClockCounterClockwiseIcon size={16} />, run: () => navigate("/history") },
           { id: "p-settings", title: "Settings", hint: "Page", icon: <GearSixIcon size={16} />, run: () => navigate("/settings") },

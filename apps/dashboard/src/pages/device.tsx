@@ -22,7 +22,6 @@ import { ScopeSettings } from "../components/scope-settings";
 import { AppShell } from "../components/shell";
 import { ConnectButton } from "../components/connect-button";
 import { DevicePolicySettings, policyFrom, policyLabels, policyValues, type PolicyKey, type PolicyValues } from "../components/device-policy";
-import { ShareComputer } from "../components/share-computer";
 import { DeviceExpiry } from "../components/device-expiry";
 import { connectUnavailable } from "./connect";
 import { FileManager } from "./files";
@@ -296,7 +295,7 @@ export function DeviceSettingsPage({ id }: { id: string }) {
             <Button disabled={!owner} onClick={() => openDialog("edit-device", { deviceId: device.id })}>Edit device</Button>
           </SettingRow>
           {owner && <SettingRow label="Sharing" help="Give someone access to this computer.">
-            <ShareComputer device={device} />
+            <Button onClick={() => openDialog("share", { deviceId: device.id })}>Share with...</Button>
           </SettingRow>}
           <DeviceExpiry device={device} />
         </SettingsSection>
