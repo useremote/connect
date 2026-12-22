@@ -162,7 +162,7 @@ test("two dashboards starting together: exactly one holds the folder, with and w
     const go = Number(process.argv[3]);
     while (Date.now() < go) {}
     try { lockDataDir(process.argv[2]); console.log("won"); setTimeout(() => {}, 1000); }
-    catch (e) { console.log("lost " + e.constructor.name); }`;
+    catch (e) { console.log("lost " + e.constructor.name + (e.code ? " " + e.code + " " + e.syscall : "")); }`;
   const run = async () => {
     const go = String(Date.now() + 1200);
     const children = [0, 1, 2].map(() => spawn(process.execPath, ["--input-type=module", "-e", code, module, dir, go], { stdio: ["ignore", "pipe", "inherit"] }));

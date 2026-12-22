@@ -71,6 +71,14 @@ async function receive(socket: WebSocket) {
   return JSON.parse(payload.toString());
 }
 
+/** The next message that isn't the file transfer greeting, which the server repeats on a timer when abilities change. */
+async function receiveStream(socket: WebSocket) {
+  for (;;) {
+    const message = await receive(socket);
+    if (!message.transfer) return message;
+  }
+}
+
 function hostSocket(deviceId: string, credential: string, headers: Record<string, string> = {}) {
   return new WebSocket(ws + "/api/host", { headers: { authorization: "Bearer " + credential, "x-remote-device": deviceId, ...headers } });
 }
@@ -524,7 +532,7 @@ test("an invitation link makes one account and the person waits for explicit app
   host.send(JSON.stringify({ op: "health", adminInput: true, enabled: true, cpu: 24, memory: 55, uptime: 100,
     monitors: [{ id: 0, name: "First" }, { id: 1, name: "Second" }] }));
   const viewer = await open(host, id, signed, "view");
-  const ack = receive(viewer), change = receive(host);
+  const ack = receiveStream(viewer), change = receive(host);
   viewer.send("display 1");
   const forwarded = await change;
   assert.equal(forwarded.line, "display 1");
@@ -532,7 +540,7 @@ test("an invitation link makes one account and the person waits for explicit app
   assert.equal((await ack).displayId, 1);
   // Engine statistics are the owner's, like a host's encoders and load: a member's poll goes nowhere, and a record
   // that reaches the dashboard anyway is not passed on.
-  const nextLine = receive(host), shown = receive(viewer);
+  const nextLine = receive(host), shown = receiveStream(viewer);
   viewer.send("stats");
   await new Promise(r => setTimeout(r, 550));
   viewer.send("display 0");
@@ -649,7 +657,7 @@ test("users list one row per person, the owner for everyone, and real host and v
   type Row = { id: string; name: string; username?: string; methods?: string; you?: boolean; role: string; lastActive?: string;
     status?: string; grants?: { id: string; device?: string; access: string; status: string }[] };
   type Snapshot = { users: Row[]; devices: { id: string; os: string; host: string; health?: { uptime: number; engineUptime?: number; appUptime?: number } }[];
-    sessions: { client: string; ip: string }[]; history: { id: string; client: string }[] };
+    sessions: { client: string; ip: string; deviceId: string }[]; history: { id: string; client: string }[] };
   const snapshot = async (cookie = owner) => (await api("/api/dashboard", "GET", undefined, cookie)).json() as Promise<Snapshot>;
 
   const all = await snapshot();
@@ -679,8 +687,10 @@ test("users list one row per person, the owner for everyone, and real host and v
   assert.deepEqual([desk.os, desk.host, desk.health?.uptime, desk.health?.engineUptime, desk.health?.appUptime],
     ["Windows 11 Pro 24H2", "Remote 0.1.0", 900, 60, 120]);
   assert.deepEqual([den.os, den.host, den.health?.engineUptime], ["", "", undefined], "oversized or stopped values are dropped");
-  assert.equal(live.sessions[0]!.client, "Edge on Windows");
-  assert.match(live.sessions[0]!.ip, /127\.0\.0\.1/);
+  // An earlier test's session may still be closing, so look for this device's.
+  const session = live.sessions.find(x => x.deviceId === first.id)!;
+  assert.equal(session.client, "Edge on Windows");
+  assert.match(session.ip, /127\.0\.0\.1/);
   const closed = once(viewer, "close");
   viewer.close();
   await closed;

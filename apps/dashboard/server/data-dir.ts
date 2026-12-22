@@ -305,6 +305,9 @@ function createExclusive(path: string, body: string) {
   }
 }
 
+/** Windows briefly refuses a file that another process is deleting or scanning. */
+const busyFile = (e: unknown) => process.platform === "win32" && ["EPERM", "EACCES", "EBUSY"].includes((e as NodeJS.ErrnoException).code ?? "");
+
 /**
  * Runs `work` while holding `<lock>.takeover`, so only one process at a time decides that a lock is abandoned and
  * removes it. Waits up to `waitMs` for another to finish. A takeover file older than LOCK_STALE_MS was left by a
@@ -318,6 +321,10 @@ function withTakeover<T>(path: string, work: () => T, waitMs = 5000): T {
       closeSync(openSync(guard, "wx", 0o600));
       break;
     } catch (e) {
+      if (busyFile(e) && Date.now() < deadline) {
+        pause(20);
+        continue;
+      }
       if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
       let age: number;
       try {
@@ -394,12 +401,15 @@ export function lockDataDir(dir: string, isAlive = alive, onLost = lost): () => 
     pid: process.pid, host: hostname(), nonce, startedAt: new Date().toISOString(),
     processStartedAt: Math.round(Date.now() - process.uptime() * 1000), entry: process.argv[1] ?? "",
   });
+  const deadline = Date.now() + 2000;
   for (let attempt = 0; ; attempt++) {
     try {
-      createExclusive(path, mine);
-      break;
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+      try {
+        createExclusive(path, mine);
+        break;
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+      }
       if (attempt >= 3) throw new LockHeld(`Another Remote dashboard is starting on ${dir}. Try again in a moment.`);
       withTakeover(path, () => {
         const found = readLock(path);
@@ -408,6 +418,10 @@ export function lockDataDir(dir: string, isAlive = alive, onLost = lost): () => 
         if (why) throw new LockHeld(why);
         unlinkSync(path);
       });
+    } catch (e) {
+      if (!busyFile(e) || Date.now() >= deadline) throw e;
+      attempt--;
+      pause(20);
     }
   }
   heldNonce = nonce;
