@@ -27,6 +27,7 @@ dist/
 .wrangler/
 gitleaks-report*
 apps/desktop/target/
+apps/desktop/view/target/
 apps/desktop/gen/
 credentials/
 
@@ -38,5 +39,6 @@ test-results/
 .idea/
 .vscode/
 apps/server/desktop/target/
+apps/server/desktop/view/target/
 apps/server/desktop/gen/
 apps/server/desktop/bundle/

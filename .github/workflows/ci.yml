@@ -55,19 +55,23 @@ jobs:
             apps/server/desktop
             apps/server/desktop/view
       # The windows are native Kumo (packages/remote-ui over kumo/): their views and behavior are tested on their own.
-      - run: cargo test --locked
+      - run: bash "$GITHUB_WORKSPACE/.github/scripts/cargo-test.sh"
+        shell: bash
         working-directory: apps/desktop/view
       - run: cargo check --locked
         working-directory: apps/desktop
-      - run: cargo test --locked
+      - run: bash "$GITHUB_WORKSPACE/.github/scripts/cargo-test.sh"
+        shell: bash
         working-directory: apps/desktop
       # Remote Server: the CLI starts and stops a real server and checks Windows file permissions.
       - run: node --test apps/server/cli/*.test.ts
-      - run: cargo test --locked
+      - run: bash "$GITHUB_WORKSPACE/.github/scripts/cargo-test.sh"
+        shell: bash
         working-directory: apps/server/desktop/view
       - run: cargo check --locked
         working-directory: apps/server/desktop
-      - run: cargo test --locked
+      - run: bash "$GITHUB_WORKSPACE/.github/scripts/cargo-test.sh"
+        shell: bash
         working-directory: apps/server/desktop
 
   engine-pin:
