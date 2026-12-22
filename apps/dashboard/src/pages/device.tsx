@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 import { Button } from "@cloudflare/kumo/components/button";
 import { Empty } from "@cloudflare/kumo/components/empty";
+import { Switch } from "@cloudflare/kumo/components/switch";
 import { Badge } from "@cloudflare/kumo/components/badge";
 import { Meter } from "@cloudflare/kumo/components/meter";
 import { Tabs } from "@cloudflare/kumo/components/tabs";
@@ -8,20 +9,20 @@ import { Text } from "@cloudflare/kumo/components/text";
 import { call } from "../lib/remote-backend";
 import { colorCapabilities, type DecoderReport } from "@remote/engine-client";
 import { decoderReport } from "../lib/stream";
-import { isOwnerAccount } from "../lib/owner";
-import { isAdmin } from "../lib/access";
-import type { Device, DeviceSettings, SessionSettings } from "../lib/types";
+import type { Device, DeviceSettings } from "../lib/types";
 import { defaultDeviceSettings, normalizeSettings } from "../lib/types";
-import { automaticReset, sessionFields, changeSetting, deviceFields, overrideNotes, QUALITY } from "../lib/settings";
+import { deviceFields, type Field } from "../lib/settings";
 import { navigate } from "../lib/router";
 import { actions, openDialog, toasts, useStore } from "../lib/store";
 import { deviceIcon } from "../lib/icons";
-import { Card, DashboardRefreshButton, LocalTimestamp, Meta, NoMatches, PinToggle, Row, SaveBar, SearchInput, SettingRow, SettingsGroup, SettingsSearchScope, SettingsSection, StatusBadge } from "../components/common";
+import { AdvancedSection, Card, DashboardRefreshButton, LocalTimestamp, Meta, PinToggle, Row, SaveBar, SettingRow, SettingsSection, StatusBadge } from "../components/common";
 import { DeviceMenu } from "../components/dialogs";
 import { ScopeSettings } from "../components/scope-settings";
 import { AppShell } from "../components/shell";
-import { ConnectButton } from "../components/connect-button";
-import { DevicePolicySettings, policyFrom, policyLabels, policyValues, type PolicyKey, type PolicyValues } from "../components/device-policy";
+import { DeviceAction } from "../components/device-action";
+import { DeviceActivity, useTerminals } from "../components/device-activity";
+import { PeopleWithAccess } from "../components/people-access";
+import { DevicePolicySettings, policyFrom, policyValues, type PolicyKey, type PolicyValues } from "../components/device-policy";
 import { DeviceExpiry } from "../components/device-expiry";
 import { connectUnavailable } from "./connect";
 import { FileManager } from "./files";
@@ -50,10 +51,8 @@ function useTerminalTab(id: string, owner: boolean) {
 export const filesAllowed = (device: Device) => device.policy?.privacy.files !== false;
 
 export function DeviceHeader({ device, tab }: { device: Device; tab: DeviceTab }) {
-  // Only the owner may rename a device or change its icon (the server refuses anyone else).
-  const owner = useStore(s => isAdmin(s.me));
-  // Admins and the Owner have files and the terminal; a User only if their account includes them.
-  const files = owner || device.fileTransfer === true;
+  // People who manage a device have its files and settings; others only what their access includes.
+  const files = !!device.manages || device.fileTransfer === true;
   const terminal = useTerminalTab(device.id, device.terminal === true);
   const Icon = deviceIcon(device.type);
   // A tab appears only when it is allowed, except the one you are on.
@@ -62,7 +61,7 @@ export function DeviceHeader({ device, tab }: { device: Device; tab: DeviceTab }
     // Offered to whoever has file transfer; the tab says why files are unavailable when they are.
     ...(files ? [{ value: "files", label: "Files" }] : []),
     ...(terminal || tab === "terminal" ? [{ value: "terminal", label: "Terminal" }] : []),
-    { value: "settings", label: "Settings" },
+    ...(device.manages ? [{ value: "settings", label: "Settings" }] : []),
   ];
   const paths: Record<string, string> = { overview: "", files: "/files", terminal: "/terminal", settings: "/settings" };
   return (
@@ -86,7 +85,7 @@ export function DeviceHeader({ device, tab }: { device: Device; tab: DeviceTab }
           {tab === "overview" && <DashboardRefreshButton />}
           <PinToggle size="base" pinned={device.pinned} name={device.name} onToggle={() => actions.togglePin(device.id)} />
           <DeviceMenu device={device} trigger="secondary" />
-          {(tab === "overview" || tab === "files") && <ConnectButton device={device} />}
+          {(tab === "overview" || tab === "files") && <DeviceAction device={device} />}
         </div>
       </div>
       {tabs.length > 1 && <Tabs
@@ -102,8 +101,8 @@ export function DeviceHeader({ device, tab }: { device: Device; tab: DeviceTab }
 
 function NotFound() {
   return (
-    <AppShell crumbs={[{ label: "Computers", href: "/devices" }, { label: "Not found" }]}>
-      <Empty title="This device isn't on the server" contents={<Button onClick={() => navigate("/devices")}>Back to computers</Button>} />
+    <AppShell crumbs={[{ label: "Devices", href: "/devices" }, { label: "Not found" }]}>
+      <Empty title="This device isn't on the server" contents={<Button onClick={() => navigate("/devices")}>Back to devices</Button>} />
     </AppShell>
   );
 }
@@ -145,21 +144,35 @@ function Detail({ label, children, stacked }: { label: string; children: React.R
 
 export function DeviceOverviewPage({ id }: { id: string }) {
   const device = useStore((s) => s.devices.find((d) => d.id === id));
+  const terminals = useTerminals(!!device?.terminal);
   if (!device) return <NotFound />;
   const offline = device.status === "offline";
   const availability = connectUnavailable(device);
   const health = offline ? undefined : device.health;
   const cpu = percentage(health?.cpu);
   const memory = percentage(health?.memory);
-  const uptimes = ([["System uptime", formatUptime(health?.uptime)], ["Engine uptime", formatUptime(health?.engineUptime)],
-    ["Remote uptime", formatUptime(health?.appUptime)]] as const).filter(([, value]) => value);
+  const running = formatUptime(health?.uptime);
   const hasMeters = cpu !== undefined || memory !== undefined;
   const hasLastSeen = Number.isFinite(Date.parse(device.lastUsed));
   const displays = device.displays ?? [];
   return (
-    <AppShell crumbs={[{ label: "Computers", href: "/devices" }, { label: device.name }]}>
+    <AppShell crumbs={[{ label: "Devices", href: "/devices" }, { label: device.name }]}>
       <DeviceHeader device={device} tab="overview" />
-      {availability && <p className="text-base text-kumo-subtle">{availability}</p>}
+      {offline ? (
+        <p className="text-base text-kumo-subtle">
+          Offline{hasLastSeen && <>, last seen <LocalTimestamp timestamp={device.lastUsed} /></>}. Open Remote Host on it and check its connection.
+        </p>
+      ) : availability && <p className="text-base text-kumo-subtle">{availability}</p>}
+      <DeviceActivity device={device} terminals={terminals} />
+      {device.manages && <PeopleWithAccess device={device} />}
+      {device.manages && device.organization && (
+        <Card>
+          <SettingRow label="Online and offline alerts" help="Show a message in this dashboard when it comes online or goes offline.">
+            <Switch aria-label="Online and offline alerts" checked={device.organization.notify}
+              onCheckedChange={notify => void actions.editDevice(device.id, device.name, device.type, { ...device.organization!, notify })} />
+          </SettingRow>
+        </Card>
+      )}
       <section className="grid min-w-0 content-start gap-2.5">
         <Text as="h2" variant="heading">Details</Text>
         <Card>
@@ -171,11 +184,9 @@ export function DeviceOverviewPage({ id }: { id: string }) {
           ) : (
             <Detail label="CPU and memory"><span className="text-kumo-subtle">{offline ? "Offline" : "Not reported"}</span></Detail>
           )}
-          {device.organization?.group && <Detail label="Group">{device.organization.group}</Detail>}
           {device.details.map(([key, value]) => <Detail key={key} label={key}>{value}</Detail>)}
-          {health && <Detail label="Engine"><Badge variant={health.enabled ? "success" : "neutral"}>{health.enabled ? "Enabled" : "Stopped"}</Badge></Detail>}
-          {uptimes.map(([label, value]) => <Detail key={label} label={label}>{value}</Detail>)}
-          {hasLastSeen && <Detail label="Last seen"><LocalTimestamp timestamp={device.lastUsed} /></Detail>}
+          {health && <Detail label="Sharing"><Badge variant={health.enabled ? "success" : "neutral"}>{health.enabled ? "On" : "Off"}</Badge></Detail>}
+          {running && <Detail label="Running for">{running}</Detail>}
           {displays.length > 0 && (
             <Detail label="Displays">
               <ul className="space-y-1.5 text-right">
@@ -188,7 +199,6 @@ export function DeviceOverviewPage({ id }: { id: string }) {
               </ul>
             </Detail>
           )}
-          {device.organization?.notes && <Detail label="Private notes" stacked>{device.organization.notes}</Detail>}
         </Card>
       </section>
       {device.activity.length > 0 && (
@@ -212,34 +222,28 @@ export function DeviceOverviewPage({ id }: { id: string }) {
 
 export function DeviceFilesPage({ id }: { id: string }) {
   const device = useStore((s) => s.devices.find((d) => d.id === id));
-  const allowed = useStore(s => isAdmin(s.me) || device?.fileTransfer === true);
+  const allowed = !!device?.manages || device?.fileTransfer === true;
   if (!device) return <NotFound />;
   if (!allowed) return <DeviceOverviewPage id={id} />;
   return (
-    <AppShell crumbs={[{ label: "Computers", href: "/devices" }, { label: device.name }, { label: "Files" }]}>
+    <AppShell crumbs={[{ label: "Devices", href: "/devices" }, { label: device.name }, { label: "Files" }]}>
       <DeviceHeader device={device} tab="files" />
       <FileManager key={device.id} id={device.id} name={device.name} />
     </AppShell>
   );
 }
 
-const generalLabels = ["General", "Name", "Icon", "Type", "Group", "Private notes", "Alerts", "Sharing", "Remove automatically"];
-const removeLabels = ["Remove computer", "Remove from this server"];
+// Video and sound settings most people never touch. The display is chosen while connected, and hidden-tab handling is
+// automatic, so neither has a control here.
+const advancedFields: Field[] = deviceFields
+  .filter(f => !["displayId", "focus_throttle", "mute_host_audio"].includes(f.key))
+  .map(f => ({ ...f, section: f.section === "Sound" ? "Sound" : "Video" }));
 
 export function DeviceSettingsPage({ id }: { id: string }) {
-  const owner = useStore(s => isOwnerAccount(s.me) || isAdmin(s.me));
   const device = useStore((s) => s.devices.find((d) => d.id === id));
-  // New devices start from the owner's "Stream defaults", so Reset returns to those, as the server does.
-  const server = useStore((s) => s.server);
-  const defaults = useStore(s => s.sessionDefaults);
-  const savedViewer = useStore(s => s.sessionSettings[id] ?? s.sessionDefaults);
-  const [viewer, setViewer] = useState(savedViewer);
-  useEffect(() => setViewer(savedViewer), [savedViewer]);
-  const viewerChanged = Object.entries(viewer).some(([key, value]) => savedViewer[key as keyof SessionSettings] !== value);
-  const resetTo = useMemo(() => normalizeSettings(defaultDeviceSettings, server), [server]);
+  const viewer = useStore(s => s.sessionSettings[id] ?? s.sessionDefaults);
   const [draft, setDraft] = useState<DeviceSettings | undefined>(device && normalizeSettings(defaultDeviceSettings, device.settings));
   const [policy, setPolicy] = useState<PolicyValues | undefined>(device && policyValues(device));
-  const [query, setQuery] = useState("");
   const [saving, setSaving] = useState(false);
   const [decoders, setDecoders] = useState<DecoderReport>();
   useEffect(() => {
@@ -253,10 +257,11 @@ export function DeviceSettingsPage({ id }: { id: string }) {
   }, [device?.id, device?.settings]);
   useEffect(() => setPolicy(device && policyValues(device)), [device?.id, device?.policy]);
   if (!device || !draft || !policy) return <NotFound />;
+  if (!device.manages) return <DeviceOverviewPage id={id} />;
 
   const color = colorCapabilities(draft, device.health?.codecs, decoders);
   const colorReason = (host: boolean, browser: boolean, feature: string) =>
-    !device.health?.codecs ? "Connect the host to check its encoder."
+    !device.health?.codecs ? "Turn the device on to check what it can do."
       : !host ? `The selected encoder and codec cannot stream ${feature}.`
       : !decoders ? "Checking browser support."
       : !browser ? `This browser cannot decode ${feature}.` : undefined;
@@ -266,76 +271,48 @@ export function DeviceSettingsPage({ id }: { id: string }) {
   };
   const saved = normalizeSettings(defaultDeviceSettings, device.settings);
   const savedPolicy = policyValues(device);
-  const deviceChanged = owner && (Object.keys(draft) as (keyof DeviceSettings)[]).some((k) => draft[k] !== saved[k]);
-  const policyChanged = owner && (Object.keys(policy) as PolicyKey[]).some(k => policy[k] !== savedPolicy[k]);
-  const q = query.trim().toLowerCase();
-  const matches = (list: string[]) => !q || list.some(l => l.toLowerCase().includes(q));
-  const deviceWords = [...generalLabels, ...policyLabels, ...removeLabels, ...deviceFields.flatMap(f => [f.section, f.label, f.help ?? "", f.tip ?? ""])];
-  const viewerWords = sessionFields.flatMap(f => [f.section, f.label, f.help ?? "", f.tip ?? ""]);
+  const deviceChanged = (Object.keys(draft) as (keyof DeviceSettings)[]).some((k) => draft[k] !== saved[k]);
+  const policyChanged = (Object.keys(policy) as PolicyKey[]).some(k => policy[k] !== savedPolicy[k]);
 
   async function save() {
     if (!device || !draft || !policy) return;
     setSaving(true);
     let ok = true;
-    if (viewerChanged) {
-      if (Object.entries(defaults).every(([key, value]) => viewer[key as keyof SessionSettings] === value)) actions.clearSessionSettings(id);
-      else actions.restoreSessionSettings(id, viewer);
-    }
     if (deviceChanged) ok = (await actions.saveDeviceSettings(device.id, draft, device.name, true)) && ok;
     if (policyChanged) ok = (await actions.saveDevicePolicy(device.id, policyFrom(policy), true)) && ok;
     setSaving(false);
     if (ok) toasts.add({ title: "Settings saved", timeout: 5000 });
   }
 
-  const deviceGroup = matches(deviceWords) && (
-    <SettingsGroup key="device" id="device-settings" title="Device" forceOpen={!!q} description={owner ? undefined : "Only admins can change device settings."}>
-      <SettingsSearchScope query={query}>
-        <SettingsSection title="General" labels={generalLabels}>
-          <SettingRow label="Name and icon" help="Edit the name, icon, group, private notes and online alerts.">
-            <Button disabled={!owner} onClick={() => openDialog("edit-device", { deviceId: device.id })}>Edit device</Button>
-          </SettingRow>
-          {owner && <SettingRow label="Sharing" help="Give someone access to this computer.">
-            <Button onClick={() => openDialog("share", { deviceId: device.id })}>Share with...</Button>
-          </SettingRow>}
-          <DeviceExpiry device={device} />
-        </SettingsSection>
-      </SettingsSearchScope>
-      <ScopeSettings locked={!owner} fields={deviceFields} gpus={device.health?.codecs?.gpus} displays={device.displays} disabledReasons={colorReasons} values={draft} query={query}
-        onChange={(k, v) => setDraft(d => d && { ...d, [k]: v })} defaults={resetTo} onResetMany={entries => setDraft(d => d && { ...d, ...entries })} showNoMatches={false} />
-      <SettingsSearchScope query={query}>
-        <DevicePolicySettings values={policy} locked={!owner} onChange={(key, on) => setPolicy(p => p && { ...p, [key]: on })} />
-      </SettingsSearchScope>
-      {owner && (
-        <SettingsSearchScope query={query}>
-          <SettingsSection title="Remove computer" labels={removeLabels}>
-            <SettingRow label="Remove from this server" help="Any active session ends. The computer has to pair again to come back.">
-              <Button variant="secondary-destructive" onClick={() => openDialog("remove", { deviceId: device.id })}>
-                Remove computer
-              </Button>
-            </SettingRow>
-          </SettingsSection>
-        </SettingsSearchScope>
-      )}
-    </SettingsGroup>
-  );
-  const viewerGroup = matches(viewerWords) && (
-    <SettingsGroup key="viewer" id="viewer-settings" title="Viewer preferences" forceOpen={!!q} description="Saved in this browser.">
-      <ScopeSettings fields={sessionFields} values={viewer} query={query} onChange={(key, value) => setViewer(v => changeSetting(v, key, value))}
-        notes={overrideNotes(viewer)} sectionResets={{ [QUALITY]: automaticReset }} defaults={defaults} onResetMany={values => setViewer(v => ({ ...v, ...values }))} showNoMatches={false} />
-    </SettingsGroup>
-  );
-
   return (
-    <AppShell crumbs={[{ label: "Computers", href: "/devices" }, { label: device.name, href: `/devices/${device.id}` }, { label: "Settings" }]}>
+    <AppShell crumbs={[{ label: "Devices", href: "/devices" }, { label: device.name, href: `/devices/${device.id}` }, { label: "Settings" }]}>
       <DeviceHeader device={device} tab="settings" />
-      <div className="grid w-full max-w-[800px] grid-cols-[minmax(0,1fr)] gap-10">
-        <SearchInput label="Search device settings" value={query} onChange={setQuery} className="w-full max-w-80" />
-        {!deviceGroup && !viewerGroup && <NoMatches query={query} />}
-        {deviceGroup}
-        {viewerGroup}
-        <SaveBar dirty={viewerChanged || deviceChanged || policyChanged} saving={saving}
+      <div className="grid w-full max-w-[800px] grid-cols-[minmax(0,1fr)] gap-8">
+        <SettingsSection title="General" labels={[]}>
+          <SettingRow label="Name and icon">
+            <Button onClick={() => openDialog("edit-device", { deviceId: device.id })}>Edit</Button>
+          </SettingRow>
+          <DeviceExpiry device={device} />
+          <SettingRow label="Require session approval" help="Each session waits until someone who manages this device approves it.">
+            <Switch aria-label="Require session approval" checked={policy.requireApproval} onCheckedChange={on => setPolicy(p => p && { ...p, requireApproval: on })} />
+          </SettingRow>
+          <SettingRow label="Mute the computer while connected">
+            <Switch aria-label="Mute the computer while connected" checked={draft.mute_host_audio} onCheckedChange={on => setDraft(d => d && { ...d, mute_host_audio: on })} />
+          </SettingRow>
+        </SettingsSection>
+        <AdvancedSection>
+          <ScopeSettings fields={advancedFields} gpus={device.health?.codecs?.gpus} disabledReasons={colorReasons} values={draft} query=""
+            onChange={(k, v) => setDraft(d => d && { ...d, [k]: v })} defaults={defaultDeviceSettings} onResetMany={entries => setDraft(d => d && { ...d, ...entries })} showNoMatches={false} />
+          <DevicePolicySettings values={policy} onChange={(key, on) => setPolicy(p => p && { ...p, [key]: on })} />
+        </AdvancedSection>
+        <SettingsSection title="Remove device" labels={[]}>
+          <SettingRow label="Remove from this server" help="Any active session ends. It has to be paired again to come back.">
+            <Button variant="secondary-destructive" onClick={() => openDialog("remove", { deviceId: device.id })}>Remove device</Button>
+          </SettingRow>
+        </SettingsSection>
+        <SaveBar dirty={deviceChanged || policyChanged} saving={saving}
           onSave={() => void save()}
-          onDiscard={() => { setViewer(savedViewer); setDraft(saved); setPolicy(savedPolicy); }} />
+          onDiscard={() => { setDraft(saved); setPolicy(savedPolicy); }} />
       </div>
     </AppShell>
   );

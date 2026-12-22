@@ -1,4 +1,3 @@
-import { Switch } from "@cloudflare/kumo/components/switch";
 import { useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
 import { Button } from "@cloudflare/kumo/components/button";
 import { Dialog } from "@cloudflare/kumo/components/dialog";
@@ -118,17 +117,11 @@ function EditDeviceDialog() {
   const d = useDialog("edit-device");
   const device = useStore((s) => s.devices.find((x) => x.id === d.payload.deviceId));
   const [name, setName] = useState("");
-  const [group, setGroup] = useState("");
-  const [notes, setNotes] = useState("");
-  const [notify, setNotify] = useState(false);
   const [type, setType] = useState<DeviceType>("desktop");
   const refs = useRef<(HTMLButtonElement | null)[]>([]);
   useLayoutEffect(() => {
     if (d.open && device) {
       setName(device.name);
-      setGroup(device.organization?.group ?? "");
-      setNotes(device.organization?.notes ?? "");
-      setNotify(device.organization?.notify ?? false);
       setType(device.type);
     }
   }, [d.open]);
@@ -152,16 +145,10 @@ function EditDeviceDialog() {
           className="grid gap-5"
           onSubmit={async (e) => {
             e.preventDefault();
-            if (device && (await actions.editDevice(device.id, name, type, { group: group.trim(), notes: notes.trim(), notify }))) closeDialog();
+            if (device && (await actions.editDevice(device.id, name, type, device.organization))) closeDialog();
           }}
         >
           <Input label={req("Name")} value={name} onChange={(e) => setName(e.currentTarget.value)} required maxLength={60} />
-          <Input label="Group" value={group} onChange={e => setGroup(e.currentTarget.value)} maxLength={50} />
-          <Input label="Private notes" value={notes} onChange={e => setNotes(e.currentTarget.value)} maxLength={500} />
-          <div className="flex items-center justify-between gap-3 text-base">
-            <span id="availability-label">Show online and offline alerts while viewing the dashboard</span>
-            <Switch aria-labelledby="availability-label" checked={notify} onCheckedChange={setNotify} />
-          </div>
           <div className="grid gap-1.5">
             <span id="icon-label" className="text-base font-medium text-kumo-default">
               Icon
