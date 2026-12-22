@@ -7,18 +7,17 @@ import { isOwnerAccount } from "../lib/owner";
 import { run, useStore } from "../lib/store";
 import type { Device } from "../lib/types";
 import { SettingRow } from "./common";
-import { useClock } from "../lib/clock";
+import { formatDateTime } from "../lib/clock";
 
 const CHOICES: Record<RemoveAfter, string> = { ...REMOVE_AFTER, never: "Keep this computer" };
 
 export function DeviceExpiry({ device }: { device: Device }) {
   const me = useStore(s => s.me);
   const [saving, setSaving] = useState(false);
-  const { dateTime } = useClock();
   const allowed = !!me && (isOwnerAccount(me) || !!device.owns);
   if (!allowed && !device.expiresAt) return null;
   const help = device.expiresAt
-    ? `Paired until ${dateTime(device.expiresAt)}, then removed. Remote Host asks before each connection.`
+    ? `Paired until ${formatDateTime(device.expiresAt)}, then removed. Remote Host asks before each connection.`
     : "Stays paired until someone removes it.";
   return (
     <SettingRow label="Remove automatically" help={help}>

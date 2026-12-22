@@ -11,7 +11,7 @@ import { Text } from "@cloudflare/kumo/components/text";
 import type { OutgoingInvitation, User } from "../lib/types";
 import { accessLabel, isAdmin, isOwner } from "../lib/access";
 import { backend } from "../lib/backend";
-import { useClock } from "../lib/clock";
+import { formatDateTime, formatExpiry } from "../lib/clock";
 import { actions, openDialog, run, toasts, useStore } from "../lib/store";
 import { Avatar, Card, ConfirmDialog, PageHeader, SearchInput } from "../components/common";
 import { AppShell } from "../components/shell";
@@ -71,10 +71,9 @@ function StatusBadge({ person }: { person: User }) {
   const status = person.status;
   if (!status || status === "Active") return null;
   const grant = (person.grants ?? []).find((g) => g.inviteUntil);
-  const { dateTime } = useClock();
   const badge = <Badge variant={status === "Awaiting approval" ? "warning" : status === "Invited" ? "outline" : "secondary"}>{status === "Awaiting approval" ? "Waiting for approval" : status}</Badge>;
   if (status !== "Invited" || !grant?.inviteUntil) return badge;
-  return <Tooltip content={`Link expires ${dateTime(grant.inviteUntil)}`} render={<span tabIndex={0} className="inline-flex rounded-full focus-visible:ring-2 focus-visible:ring-kumo-brand focus-visible:outline-none">{badge}</span>} />;
+  return <Tooltip content={`Link expires ${formatDateTime(grant.inviteUntil)}`} render={<span tabIndex={0} className="inline-flex rounded-full focus-visible:ring-2 focus-visible:ring-kumo-brand focus-visible:outline-none">{badge}</span>} />;
 }
 
 
@@ -87,9 +86,8 @@ function linkLeft(iso: string, now: number) {
 
 /** The live countdown on an invitation. The exact time is on hover and focus. */
 function LinkCountdown({ expiresAt, now }: { expiresAt: string; now: number }) {
-  const { expiry } = useClock();
   const left = linkLeft(expiresAt, now);
-  const exact = expiry(expiresAt, now);
+  const exact = formatExpiry(expiresAt, now);
   return (
     <Tooltip
       content={`Expires ${exact}`}
@@ -238,7 +236,6 @@ export function UsersPage() {
   const owner = useStore((s) => isOwner(s.me));
   /** The Owner manages everyone else; an Admin manages Users, never the Owner or another Admin. The server checks again. */
   const manages = (u: User) => !u.primaryOwner && u.role !== "Owner" && (owner || u.role === "User");
-  const { dateTime } = useClock();
   const [search, setSearch] = useState("");
   const [permitting, setPermitting] = useState<string | null>(null);
   const [renaming, setRenaming] = useState<User | null>(null);
@@ -302,7 +299,7 @@ export function UsersPage() {
               </Table.Header>
               <Table.Body data-motion-list="">
                 {shown.map((u) => {
-                  const lastSignIn = dateTime(u.lastActive);
+                  const lastSignIn = formatDateTime(u.lastActive);
                   const mine = admin && manages(u);
                   const canPermit = mine && !u.you && !u.pendingApproval;
                   const canRemove = !u.you && !u.pendingApproval && managedGrants(u).length > 0;

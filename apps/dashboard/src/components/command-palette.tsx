@@ -74,7 +74,7 @@ export function AppCommandPalette() {
           { id: "p-users", title: "Users", hint: "Page", icon: <UsersIcon size={16} />, run: () => navigate("/users") },
           { id: "p-history", title: "History", hint: "Page", icon: <ClockCounterClockwiseIcon size={16} />, run: () => navigate("/history") },
           { id: "p-settings", title: "Settings", hint: "Page", icon: <GearSixIcon size={16} />, run: () => navigate("/settings") },
-          { id: "p-auth", title: "Account settings", hint: "Page", icon: <UserGearIcon size={16} />, run: () => navigate("/account") },
+          { id: "p-auth", title: "Account", hint: "Page", icon: <UserGearIcon size={16} />, run: () => navigate("/settings/account") },
         ],
       },
       {

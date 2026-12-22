@@ -377,7 +377,6 @@ const devices = {
     const personal = await call<PersonalSettings>("PUT", "/api/preferences", settings);
     hydrate({ personal, server: getState().server });
     // Dates stored as text (a passkey's "added" and "last used") follow the clock too.
-    if ("clock" in settings) show(await call<ServerSettings>("GET", "/api/auth/settings"));
   },
   saveServer: settings => withStepUp(() => change("PUT", "/api/settings", settings), "Asking for your passkey less often needs a recent sign-in."),
   async inviteUser(req) {

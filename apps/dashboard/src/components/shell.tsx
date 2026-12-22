@@ -31,7 +31,7 @@ import { UpdateButton } from "./update";
 import { BRAND } from "../lib/brand";
 import { Banner } from "@cloudflare/kumo/components/banner";
 import { useStaleSince } from "../lib/reachability";
-import { useClock } from "../lib/clock";
+import { formatTime } from "../lib/clock";
 
 export type Crumb = { label: string; href?: string };
 
@@ -153,8 +153,8 @@ function AccountMenu({ collapsed }: { collapsed: boolean }) {
           </div>
         </div>
         <DropdownMenu.Separator />
-        <DropdownMenu.Item icon={<UserGearIcon />} onClick={() => navigate("/account")}>
-          Account settings
+        <DropdownMenu.Item icon={<UserGearIcon />} onClick={() => navigate("/settings/account")}>
+          Account
         </DropdownMenu.Item>
         <DropdownMenu.Item icon={<SignOutIcon />} onClick={() => actions.signOut()}>
           Sign out
@@ -280,13 +280,12 @@ let shownPath: string | null = null;
 /** Says when the page shows old data because the server can't be reached, and when it was last updated. */
 function StaleBanner() {
   const since = useStaleSince();
-  const { time } = useClock();
   if (!since) return null;
   return (
     <Banner
       variant="alert"
       title="Can't reach Remote right now"
-      description={`Showing what was last loaded at ${time(since)}. This page catches up on its own once the connection is back.`}
+      description={`Showing what was last loaded at ${formatTime(since)}. This page catches up on its own once the connection is back.`}
       action={<Button size="sm" onClick={() => location.reload()}>Reload</Button>}
     />
   );
@@ -298,7 +297,7 @@ export function AppShell({ crumbs, children }: { crumbs: Crumb[]; children: Reac
   const title = crumbs[crumbs.length - 1]?.label;
   const { path } = useLocation();
   // Settings pages read as one centred column. 864px is the 800px column plus the page padding.
-  const narrow = /^\/(settings|settings\/diagnostics|account)$|^\/devices\/[^/]+\/settings$/.test(path);
+  const narrow = /^\/settings(\/(account|server|diagnostics))?$|^\/devices\/[^/]+\/settings$/.test(path);
   // Read once per page, so a page that opens in the remembered state doesn't animate into it.
   const [startOpen] = useState(() => !storedCollapsed());
   useEffect(() => {

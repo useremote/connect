@@ -42,7 +42,7 @@ export function TransferOwnership() {
           <div className="grid gap-1.5">
             <Dialog.Title className="text-lg font-semibold">Transfer ownership</Dialog.Title>
             <Dialog.Description className="text-base text-kumo-subtle">
-              The new Owner takes over this Remote, its settings and its sign-in methods. You become an Admin with admin control of every device. You confirm with your passkey or authenticator code first.
+              The new Owner takes over this Remote, its settings and its sign-in methods. You become an Admin and keep your own devices. You confirm with your passkey or authenticator code first.
             </Dialog.Description>
           </div>
           {candidates.length === 0 ? (

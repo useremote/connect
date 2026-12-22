@@ -11,7 +11,7 @@ import { ClockCounterClockwiseIcon, DownloadSimpleIcon, FunnelSimpleIcon, TrashI
 import type { Access, AuditEvent, HistoryEntry } from "../lib/types";
 import { navigate } from "../lib/router";
 import { actions, useStore } from "../lib/store";
-import { useClock } from "../lib/clock";
+import { formatDateTime } from "../lib/clock";
 import { isAdmin } from "../lib/access";
 import { Card, ConfirmDialog, PageHeader, SearchInput, cx } from "../components/common";
 import { AppShell } from "../components/shell";
@@ -95,7 +95,6 @@ export function HistoryPage({ tab }: { tab: Tab }) {
 const includes = (values: string[], search: string) => !search || values.some((v) => v.toLowerCase().includes(search.toLowerCase()));
 
 function SessionHistory({ owner }: { owner: boolean }) {
-  const { dateTime } = useClock();
   const history = useStore((s) => s.history);
   const [search, setSearch] = useState("");
   const [day, setDay] = useState("");
@@ -191,9 +190,9 @@ function SessionHistory({ owner }: { owner: boolean }) {
                       <span className={h.access ? undefined : "text-kumo-subtle"}>{modeLabel[h.access]}</span>
                     </Table.Cell>
                     <Table.Cell>
-                      <span className="text-kumo-subtle">{dateTime(h.started)}</span>
+                      <span className="text-kumo-subtle">{formatDateTime(h.started)}</span>
                     </Table.Cell>
-                    <Table.Cell>{dateTime(h.ended)}</Table.Cell>
+                    <Table.Cell>{formatDateTime(h.ended)}</Table.Cell>
                     <Table.Cell>{h.duration}</Table.Cell>
                     <Table.Cell>
                       <span className="text-kumo-subtle">{h.client}</span>
@@ -212,7 +211,7 @@ function SessionHistory({ owner }: { owner: boolean }) {
                               variant="ghost"
                               size="sm"
                               shape="square"
-                              aria-label={`Delete the ${h.device} connection of ${dateTime(h.started)} from history`}
+                              aria-label={`Delete the ${h.device} connection of ${formatDateTime(h.started)} from history`}
                               icon={<TrashIcon />}
                               onClick={() => setDeleting(h)}
                             />
@@ -234,7 +233,7 @@ function SessionHistory({ owner }: { owner: boolean }) {
         description={
           deleting && (
             <>
-              The {deleting.device} connection by {deleting.user}, started {dateTime(deleting.started)}, is deleted for good. Activity and security
+              The {deleting.device} connection by {deleting.user}, started {formatDateTime(deleting.started)}, is deleted for good. Activity and security
               events are kept, and the deletion is recorded as a security event.
             </>
           )
@@ -284,7 +283,6 @@ function exportSessions(rows: HistoryEntry[]) {
 }
 
 function Events({ kind }: { kind: EventKind }) {
-  const { dateTime } = useClock();
   const all = useStore((s) => s.events);
   const events = all.filter((e) => e.kind === kind);
   const [search, setSearch] = useState("");
@@ -342,7 +340,7 @@ function Events({ kind }: { kind: EventKind }) {
                 {rows.map((e) => (
                   <Table.Row key={e.id}>
                     <Table.Cell>
-                      <span className="whitespace-nowrap text-kumo-subtle">{dateTime(e.time)}</span>
+                      <span className="whitespace-nowrap text-kumo-subtle">{formatDateTime(e.time)}</span>
                     </Table.Cell>
                     <Table.Cell>{e.user}</Table.Cell>
                     <Table.Cell>

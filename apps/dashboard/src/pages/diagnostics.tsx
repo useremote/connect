@@ -14,7 +14,7 @@ import { call, withStepUp } from "../lib/remote-backend";
 import { navigate } from "../lib/router";
 import { toasts, useStore } from "../lib/store";
 import { isOwnerAccount } from "../lib/owner";
-import { useClock } from "../lib/clock";
+import { formatDateTime } from "../lib/clock";
 import { Card, ConfirmDialog, PageHeader, Row } from "../components/common";
 import { AppShell } from "../components/shell";
 
@@ -93,7 +93,6 @@ function CheckRow({ check, busy, onFix }: { check: Check; busy: string; onFix: (
 }
 
 function Results({ report, busy, onFix }: { report: Report; busy: string; onFix: (ids: string[]) => void }) {
-  const { dateTime } = useClock();
   const counted = report.checks.filter((c) => c.status !== "skip");
   const passed = counted.filter((c) => c.status === "pass").length;
   const problems = report.checks.filter((c) => c.status === "fail").length;
@@ -107,7 +106,7 @@ function Results({ report, busy, onFix }: { report: Report; busy: string; onFix:
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="grid gap-1" role="status">
             <Text as="h2" variant="heading">{summary}</Text>
-            <Text variant="secondary">Tested {dateTime(report.generatedAt)}</Text>
+            <Text variant="secondary">Tested {formatDateTime(report.generatedAt)}</Text>
           </div>
           {fixes.length > 0 && (
             <Button variant="primary" icon={<WrenchIcon />} disabled={!!busy} loading={busy === "all"} onClick={() => onFix(fixes)}>
@@ -173,12 +172,12 @@ export function DiagnosticsPage() {
     }
   };
 
-  const crumbs = [{ label: "Settings", href: "/settings" }, { label: "Diagnostics" }];
+  const crumbs = [{ label: "Settings", href: "/settings/server" }, { label: "Diagnostics" }];
   if (!owner) {
     return (
       <AppShell crumbs={crumbs}>
         <Empty title="Only the owner can run diagnostics" description="Ask the owner of this server to run them."
-          contents={<Button onClick={() => navigate("/settings")}>Back to settings</Button>} />
+          contents={<Button onClick={() => navigate("/settings/server")}>Back to settings</Button>} />
       </AppShell>
     );
   }

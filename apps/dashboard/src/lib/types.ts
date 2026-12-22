@@ -347,7 +347,7 @@ export type PersonalSettings = SessionSettings & {
   fullscreen_on_start: boolean;
   /** What a plain Connect asks for: Admin Control (full), Control (user) or View Only (view). Lowered to what the device allows. */
   connect_access: "full" | "user" | "view";
-  theme: "dark" | "light";
+  theme: "dark" | "light" | "system";
   /** How every time in the dashboard is shown: 12 hour (2:05 PM) or 24 hour (14:05). */
   clock: "12h" | "24h";
 };

@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { Badge } from "@cloudflare/kumo/components/badge";
 import { Tooltip } from "@cloudflare/kumo/components/tooltip";
 import { ClockCountdownIcon } from "@phosphor-icons/react";
-import { useClock } from "../lib/clock";
+import { formatExpiry } from "../lib/clock";
 
 /** "2 days", "3 hours 5 minutes", "40 minutes", "under a minute": how long is left until `iso`, or "" when it has passed. */
 export function timeLeft(iso: string, now = Date.now()) {
@@ -43,11 +43,10 @@ export function useNow(every = 15_000) {
  */
 export function AccessPill({ expiresAt }: { expiresAt?: string | null }) {
   const now = useNow(1000);
-  const { expiry } = useClock();
   if (!expiresAt) return null;
   const left = clockLeft(expiresAt, now);
   const hour = Date.parse(expiresAt) - now < 3_600_000;
-  const exact = expiry(expiresAt, now);
+  const exact = formatExpiry(expiresAt, now);
   return (
     <Tooltip
       content={`Expires ${exact}`}
@@ -66,13 +65,12 @@ export function AccessPill({ expiresAt }: { expiresAt?: string | null }) {
 /** When an account's access ends, as a badge that counts down. Nothing is drawn for an account with no end. */
 export function AccessCountdown({ expiresAt, who = "Access" }: { expiresAt?: string | null; who?: string }) {
   const now = useNow();
-  const { expiry } = useClock();
   if (!expiresAt) return null;
   const left = timeLeft(expiresAt, now);
   const hour = Date.parse(expiresAt) - now < 3_600_000;
   return (
     <Tooltip
-      content={`Expires ${expiry(expiresAt, now)}`}
+      content={`Expires ${formatExpiry(expiresAt, now)}`}
       render={
         <span data-testid="access-countdown" className="inline-flex" tabIndex={0}>
           <Badge variant={hour ? "warning" : "secondary"}>

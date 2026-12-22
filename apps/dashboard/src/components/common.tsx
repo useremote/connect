@@ -8,10 +8,10 @@ import { LayerCard } from "@cloudflare/kumo/components/layer-card";
 import { Text } from "@cloudflare/kumo/components/text";
 import { Tooltip } from "@cloudflare/kumo/components/tooltip";
 import { Collapsible } from "@cloudflare/kumo/components/collapsible";
-import { CaretDownIcon, CaretRightIcon, CheckIcon, CopyIcon, MagnifyingGlassIcon, StarIcon } from "@phosphor-icons/react";
+import { CaretRightIcon, CheckIcon, CopyIcon, MagnifyingGlassIcon, StarIcon } from "@phosphor-icons/react";
 import type { DeviceStatus } from "../lib/types";
 import { actions, failed } from "../lib/store";
-import { useClock } from "../lib/clock";
+import { formatDateTime } from "../lib/clock";
 
 export function cx(...c: (string | false | null | undefined)[]) {
   return c.filter(Boolean).join(" ");
@@ -42,8 +42,7 @@ export function StatusBadge({ status }: { status: DeviceStatus }) {
 }
 
 export function LocalTimestamp({ timestamp }: { timestamp: string }) {
-  const { dateTime } = useClock();
-  return <time dateTime={timestamp}>{dateTime(timestamp)}</time>;
+  return <time dateTime={timestamp}>{formatDateTime(timestamp)}</time>;
 }
 
 export function DashboardRefreshButton() {
@@ -278,49 +277,6 @@ export function useSettingsMatch(...labels: (string | undefined)[]) {
   return !q || labels.some((l) => l?.toLowerCase().includes(q));
 }
 
-const collapsedKey = (id: string) => `remote.settings-collapsed.${id}`;
-
-/** Whether a settings group is folded, kept per group in this browser. */
-function useCollapsed(id: string | undefined) {
-  const [collapsed, setCollapsed] = useState(() => {
-    try { return !!id && localStorage.getItem(collapsedKey(id)) === "1"; } catch { return false; }
-  });
-  const set = (next: boolean) => {
-    setCollapsed(next);
-    try { if (id) next ? localStorage.setItem(collapsedKey(id), "1") : localStorage.removeItem(collapsedKey(id)); } catch { /* storage is off */ }
-  };
-  return [collapsed, set] as const;
-}
-
-/**
- * A titled block of settings sections, such as "Preferences" or "Server". The header folds it, and the choice is kept in
- * this browser. A search opens every group so no match stays hidden. Sections inside it do not fold.
- */
-export function SettingsGroup({ title, description, id, forceOpen = false, children }: { title: string; description?: ReactNode; id?: string; forceOpen?: boolean; children: ReactNode }) {
-  const [collapsed, setCollapsed] = useCollapsed(id);
-  const open = forceOpen || !collapsed;
-  const panel = id ? `${id}-panel` : undefined;
-  return (
-    <section className="grid grid-cols-[minmax(0,1fr)]" aria-labelledby={id}>
-      <div className="grid gap-1">
-        <Text as="h2" variant="heading" size="lg" id={id}>
-          <button type="button" aria-expanded={open} aria-controls={panel} aria-disabled={forceOpen} onClick={() => { if (!forceOpen) setCollapsed(open); }}
-            className="-mx-2 flex w-[calc(100%+1rem)] cursor-pointer items-center justify-between gap-3 rounded-md px-2 py-1 text-left hover:bg-kumo-tint focus-visible:ring-2 focus-visible:ring-kumo-brand focus-visible:outline-none">
-            <span>{title}</span>
-            <CaretDownIcon aria-hidden className={cx("shrink-0 text-kumo-subtle transition-transform duration-200 motion-reduce:transition-none", !open && "-rotate-90")} />
-          </button>
-        </Text>
-        {description && <Text variant="secondary">{description}</Text>}
-      </div>
-      {/* The panel keeps its size while it closes, so nothing inside reflows mid-animation. */}
-      <div id={panel} aria-hidden={!open} inert={!open}
-        className={cx("grid transition-[grid-template-rows,visibility,margin] duration-200 motion-reduce:transition-none", open ? "visible mt-5 grid-rows-[1fr]" : "invisible mt-0 grid-rows-[0fr]")}>
-        <div className="-m-1 grid min-h-0 grid-cols-[minmax(0,1fr)] gap-5 overflow-hidden p-1">{children}</div>
-      </div>
-    </section>
-  );
-}
-
 export function SettingsSection({ title, description, labels, children, action }: { title: string; description?: string; labels: string[]; children: ReactNode; action?: ReactNode }) {
   const q = useContext(SearchContext);
   const sectionMatch = !q || title.toLowerCase().includes(q);
@@ -368,7 +324,7 @@ export function SettingRow({ label, help, tip, children }: { label: string; help
 export function SaveBar({ dirty, saving, problem, onSave, onDiscard }: { dirty: boolean; saving?: boolean; problem?: string; onSave: () => void; onDiscard: () => void }) {
   if (!dirty && !saving && !problem) return null;
   return (
-    <div className="sticky bottom-0 z-10 -mb-10 flex flex-wrap items-center justify-end gap-x-4 gap-y-2 py-4">
+    <div className="sticky bottom-0 z-10 -mb-10 flex flex-wrap items-center justify-end gap-x-4 gap-y-2 border-t border-kumo-line bg-kumo-canvas py-4">
       <span role="status" className={cx("min-w-0 flex-1 text-base", problem ? "text-kumo-danger" : "text-kumo-subtle")}>
         {problem ?? "You have unsaved changes."}
       </span>

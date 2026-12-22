@@ -10,7 +10,7 @@ import { SunHorizonIcon } from "@phosphor-icons/react";
 import { WAKE_REQUIREMENTS } from "@remote/shared/wake";
 import { call } from "../lib/remote-backend";
 import { useStore } from "../lib/store";
-import { currentClock, formatTime } from "../lib/clock";
+import { formatTime } from "../lib/clock";
 import type { Device } from "../lib/types";
 
 type Adapter = { mac: string; media: "wired" | "wifi" | "other"; network: string; magic: "enabled" | "disabled" | "unsupported" | "unknown"; armed: boolean | null };
@@ -70,7 +70,7 @@ export function DeviceWakeItem({ device }: { device: Device }) {
   );
 }
 
-const time = (iso: string) => formatTime(iso, currentClock(), true);
+const time = (iso: string) => formatTime(iso, true);
 
 /** Checks whether a computer can be woken, sends the packet on request, and reports who sent it. */
 export function DeviceWakeDialog() {

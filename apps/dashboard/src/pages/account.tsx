@@ -8,8 +8,7 @@ import { DesktopIcon, DeviceMobileIcon, DotsThreeIcon, KeyIcon, PasswordIcon, Pe
 import { actions, failed, setState, toasts, useStore } from "../lib/store";
 import { call } from "../lib/remote-backend";
 import type { Passkey } from "../lib/types";
-import { Card, ConfirmDialog, Meta, PageHeader, Row, SectionHeading, req } from "../components/common";
-import { AppShell } from "../components/shell";
+import { Card, ConfirmDialog, Meta, Row, SectionHeading, req } from "../components/common";
 import { BrowserSessions } from "../components/browser-sessions";
 import { RoleBadge } from "../components/role-badge";
 import { AccessCountdown } from "../components/access-countdown";
@@ -314,7 +313,8 @@ const initialsOf = (name: string) => name.split(/\s+/).filter(Boolean).slice(0, 
 
 type Open = "profile" | "password" | "passkey" | "key" | "totp" | null;
 
-export function AccountPage() {
+/** Your own account: profile, sign-in methods, signed-in browsers and deletion. A tab of Settings. */
+export function AccountSettings() {
   const me = useStore(s => s.me);
   const primaryOwner = me?.primaryOwner === true;
   const [member, setMember] = useState<MemberAccount | null>(null);
@@ -387,9 +387,8 @@ export function AccountPage() {
     ));
 
   return (
-    <AppShell crumbs={[{ label: "Account settings" }]}>
-      <PageHeader title="Account settings" />
-      <div className="grid w-full max-w-[800px] grid-cols-[minmax(0,1fr)] gap-8">
+    <>
+      <div className="grid grid-cols-[minmax(0,1fr)] gap-8">
       <ProfileSection onEdit={() => (primaryOwner || member) && show("profile")} onUsername={() => setUsernameOpen(true)} />
       <section className="grid grid-cols-[minmax(0,1fr)] gap-3">
         <SectionHeading title="Sign-in methods" />
@@ -431,13 +430,14 @@ export function AccountPage() {
         </Card>
       </section>
 
+      <BrowserSessions />
       <section className="grid grid-cols-[minmax(0,1fr)] gap-3">
         <SectionHeading title="Delete account" />
         <Card>
           <Method
             icon={<TrashIcon />}
             name="Delete your account"
-            detail={me?.role === "Owner" ? "You are the Owner. Transfer ownership to someone else in Settings first." : "Deletes your sign-in methods and your access to every device. History keeps a record."}
+            detail={me?.role === "Owner" ? "You are the Owner. Transfer ownership to someone else in Server settings first." : "Deletes your sign-in methods and your access to every device. History keeps a record."}
             action={<Button variant="secondary-destructive" disabled={!me || me.role === "Owner"} onClick={() => setDeleteAccountOpen(true)}>Delete account</Button>}
           />
         </Card>
@@ -445,7 +445,6 @@ export function AccountPage() {
       </div>
 
       <UsernameDialog open={usernameOpen} onOpenChange={setUsernameOpen} current={me?.username ?? ""} onSave={username => actions.changeUsername(username)} />
-      <BrowserSessions />
       <DeleteAccountDialog open={deleteAccountOpen} onOpenChange={setDeleteAccountOpen} own devices={ownDevices} username={me?.username ?? ""} name={me?.name ?? ""}
         onDelete={typed => actions.deleteOwnAccount(typed)} />
 
@@ -500,6 +499,6 @@ export function AccountPage() {
         confirm="Turn off"
         onConfirm={() => actions.disableAuthenticator()}
       />
-    </AppShell>
+    </>
   );
 }

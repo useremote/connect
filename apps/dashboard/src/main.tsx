@@ -31,7 +31,6 @@ const load = {
   HistoryPage: () => import("./pages/history"),
   SettingsPage: () => import("./pages/settings"),
   DiagnosticsPage: () => import("./pages/diagnostics"),
-  AccountPage: () => import("./pages/account"),
   SessionPage: () => import("./pages/session"),
   TerminalPage: () => import("./pages/terminal"),
 };
@@ -39,7 +38,6 @@ const UsersPage = lazy(() => load.UsersPage().then((m) => ({ default: m.UsersPag
 const HistoryPage = lazy(() => load.HistoryPage().then((m) => ({ default: m.HistoryPage })));
 const SettingsPage = lazy(() => load.SettingsPage().then((m) => ({ default: m.SettingsPage })));
 const DiagnosticsPage = lazy(() => load.DiagnosticsPage().then((m) => ({ default: m.DiagnosticsPage })));
-const AccountPage = lazy(() => load.AccountPage().then((m) => ({ default: m.AccountPage })));
 const SessionPage = lazy(() => load.SessionPage().then((m) => ({ default: m.SessionPage })));
 const TerminalPage = lazy(() => load.TerminalPage().then((m) => ({ default: m.TerminalPage })));
 const prefetch = () => Object.values(load).forEach((l) => void l());
@@ -105,9 +103,11 @@ function Routes() {
   if (path === "/history") return <HistoryPage tab="sessions" />;
   if (path === "/history/events") return <HistoryPage tab="activity" />;
   if (path === "/history/security") return <HistoryPage tab="security" />;
-  if (path === "/settings") return <SettingsPage />;
+  if (path === "/settings") return <SettingsPage tab="preferences" />;
+  if (path === "/settings/account") return <SettingsPage tab="account" />;
+  if (path === "/settings/server") return <SettingsPage tab="server" />;
   if (path === "/settings/diagnostics") return <DiagnosticsPage />;
-  if (path === "/account" || path === "/account/authentication") return <AccountPage />;
+  if (path === "/account" || path === "/account/authentication") return <Redirect to="/settings/account" />;
   const access = query.get("access");
   const requestedAccess = isAccess(access) ? access : defaultConnectAccess;
   if ((m = match("/connect/:id", path))) return <ConnectPage key={`${m.id}:${requestedAccess}`} id={m.id} requestedAccess={requestedAccess} />;
@@ -120,11 +120,18 @@ function SignedInOnly({ children }: { children: ReactNode }) {
 }
 
 function App() {
-  const theme = useStore(s => s.me && !s.me.pendingApproval ? s.personal.theme : "dark");
+  const choice = useStore(s => s.me && !s.me.pendingApproval ? s.personal.theme : "dark");
   useEffect(() => {
-    document.documentElement.dataset.mode = theme;
-    document.querySelector<HTMLMetaElement>('meta[name="color-scheme"]')?.setAttribute("content", theme);
-  }, [theme]);
+    const dark = window.matchMedia("(prefers-color-scheme: dark)");
+    const apply = () => {
+      const theme = choice === "system" ? (dark.matches ? "dark" : "light") : choice;
+      document.documentElement.dataset.mode = theme;
+      document.querySelector<HTMLMetaElement>('meta[name="color-scheme"]')?.setAttribute("content", theme);
+    };
+    apply();
+    dark.addEventListener("change", apply);
+    return () => dark.removeEventListener("change", apply);
+  }, [choice]);
   return (
     <CSPProvider disableStyleElements>
       <LinkProvider component={AppLink}>
