@@ -25,6 +25,20 @@
   ${EndIf}
 !macroend
 
+; A firewall rule that couldn't be removed is said in the log and on the installer's standard output.
+!macro REMOTE_CHECK_RULE_GONE
+  nsExec::Exec '"$SYSDIR\netsh.exe" advfirewall firewall show rule name="Remote Server"'
+  Pop $0
+  ${If} $0 = 0
+    StrCpy $0 'The Windows Firewall rule "Remote Server" was not removed. An administrator can remove it.'
+    DetailPrint "$0"
+    StrLen $1 "$0"
+    IntOp $1 $1 + 2
+    System::Call 'kernel32::GetStdHandle(i -11) p .r2'
+    System::Call 'kernel32::WriteFile(p r2, m "$0$\r$\n", i r1, *i .r3, p 0)'
+  ${EndIf}
+!macroend
+
 !macro NSIS_HOOK_PREINSTALL
   !insertmacro REMOTE_STOP_SERVER
 !macroend
@@ -37,6 +51,9 @@
 !macro NSIS_HOOK_PREUNINSTALL
   !insertmacro REMOTE_STOP_SERVER
   ${If} $UpdateMode <> 1
+    ; Start with Windows, which the app sets and an upgrade keeps.
+    DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Remote Server"
+
     ; The firewall rule was added with administrator approval, so removing it needs that too.
     nsExec::Exec '"$SYSDIR\netsh.exe" advfirewall firewall show rule name="Remote Server"'
     Pop $0
@@ -50,6 +67,7 @@
         MessageBox MB_OK|MB_ICONINFORMATION "Remote Server added a Windows Firewall rule so your other devices could reach it. Windows asks once to remove it. Choose Yes."
         ExecShellWait "runas" "$SYSDIR\netsh.exe" 'advfirewall firewall delete rule name="Remote Server"' SW_HIDE
       ${EndIf}
+      !insertmacro REMOTE_CHECK_RULE_GONE
     ${EndIf}
 
     ${IfNot} ${Silent}

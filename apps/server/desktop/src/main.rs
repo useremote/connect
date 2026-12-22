@@ -444,6 +444,12 @@ fn instance_name() -> String {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // The copy that watches an update (update.rs): no window and no claim on the one running copy.
+    if let [flag, installer, app] = args.as_slice()
+        && flag == update::WATCH
+    {
+        return update::watch(installer, app);
+    }
     let minimized = args.iter().any(|a| a == "--minimized");
     let autostart = args.iter().any(|a| a == "--autostart");
     let claim = claim_instance(!minimized, std::time::Duration::from_secs(5), shell::show_for_second_instance);
@@ -456,7 +462,13 @@ fn main() {
     std::thread::spawn(|| remote_update::clean_stale(&remote_update::SERVER));
     let started = shell::run(minimized, move || {
         // Started at sign-in: bring the server up whether or not the window shows.
-        std::thread::spawn(move || monitor::keep(autostart));
+        std::thread::spawn(move || {
+            // An upgrade that stopped the server and didn't get it running again. A failure is retried like any other.
+            if run_cli_unchecked(vec!["resume".into(), "--json".into()]).is_err() {
+                monitor::with_keeper(|k| k.want(std::time::Instant::now()));
+            }
+            monitor::keep(autostart)
+        });
     });
     if let Err(e) = started {
         eprintln!("Remote Server could not start: {e}");

@@ -1,6 +1,8 @@
 //! Remote Server updates itself with the verified updater it shares with Remote Host (packages/update). The installer
 //! is downloaded and checked first; then the server is stopped, its data is backed up and the installer runs, which
-//! starts the server again. Whatever fails after the stop, the server is started again and nothing is installed.
+//! starts the server again. If the backup or starting the installer fails, the server is started again and nothing is
+//! installed. A copy of the app outside the install folder runs the installer, so a failed install reopens the app,
+//! which starts the server again.
 
 use std::sync::{Mutex, PoisonError};
 
@@ -48,14 +50,38 @@ fn apply(cli: impl Fn(&[&str]) -> Result<Value, String>, launch: impl FnOnce() -
     done
 }
 
+/// The argument that makes a copy of the app run the installer: `--watch-update <installer> <app>`.
+pub const WATCH: &str = "--watch-update";
+
+/// Runs the installer as an update that reopens the app; if it fails, reopens the app that was there.
+pub fn watch(installer: &str, app: &str) {
+    watch_with(
+        || std::process::Command::new(installer).args(["/P", "/UPDATE", "/R"]).status().is_ok_and(|s| s.success()),
+        || {
+            let _ = std::process::Command::new(app).arg("--minimized").spawn();
+        },
+    );
+}
+
+fn watch_with(install: impl FnOnce() -> bool, reopen: impl FnOnce()) {
+    if !install() {
+        reopen();
+    }
+}
+
 /// Installs what [`check`] found. On success the installer is running and the app must close.
 pub fn install(cli: impl Fn(&[&str]) -> Result<Value, String>) -> Result<(), String> {
     let installer = FOUND.lock().unwrap_or_else(PoisonError::into_inner).clone().ok_or("Check for updates again.")?;
     // Downloaded and checked while the server still runs, so it is down only for the install itself.
     let (folder, file) = block(installer.download(None))?;
     apply(cli, || {
-        // Passive, as an update, and open the app again afterwards.
-        std::process::Command::new(&file).args(["/P", "/UPDATE", "/R"]).spawn().map(|_| ()).map_err(|e| format!("Couldn't start the installer: {e}"))
+        // Outside the install folder and under another name, so the installer can replace the app and doesn't close it.
+        let app = std::env::current_exe().map_err(|e| format!("Couldn't start the installer: {e}"))?;
+        let watcher = std::env::temp_dir().join("remote-server-update-watch.exe");
+        std::fs::copy(&app, &watcher)
+            .and_then(|_| std::process::Command::new(&watcher).arg(WATCH).arg(&file).arg(&app).spawn())
+            .map(|_| ())
+            .map_err(|e| format!("Couldn't start the installer: {e}"))
     })?;
     // The installer runs from this folder after the app has closed; the next start removes it.
     let _ = folder.keep();
@@ -80,6 +106,15 @@ mod tests {
             },
         );
         (done, steps.into_inner())
+    }
+
+    #[test]
+    fn a_failed_install_reopens_the_app() {
+        for (installed, reopens) in [(true, 0), (false, 1)] {
+            let mut opened = 0;
+            watch_with(|| installed, || opened += 1);
+            assert_eq!(opened, reopens);
+        }
     }
 
     #[test]

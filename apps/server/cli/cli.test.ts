@@ -232,6 +232,14 @@ test("an upgrade stops the server and starts it again only if it was running", {
     assert.equal((await rs(dir, "stop", "--remember")).stopped, true);
     // A second stop, as the uninstaller and installer of one upgrade both ask, keeps what the first noted.
     assert.equal((await rs(dir, "stop", "--remember")).stopped, false);
+    // A start that fails keeps the note, so it is tried again.
+    const busy = createServer();
+    await new Promise<void>((resolve) => busy.listen(PORT + 6, "127.0.0.1", resolve));
+    try {
+      assert.equal((await rs(dir, "resume")).ok, false);
+    } finally {
+      busy.close();
+    }
     assert.equal((await rs(dir, "resume")).started, true);
     assert.equal((await rs(dir, "status")).state, "running");
     assert.equal((await rs(dir, "resume")).started, false);
@@ -240,6 +248,10 @@ test("an upgrade stops the server and starts it again only if it was running", {
   }
   await rs(dir, "stop", "--remember");
   assert.equal((await rs(dir, "resume")).started, false, "it wasn't running");
+  assert.equal((await rs(dir, "start")).ok, true);
+  await rs(dir, "stop", "--remember");
+  await rs(dir, "stop");
+  assert.equal((await rs(dir, "resume")).started, false, "a stop asked for cancels the upgrade's start");
 });
 
 test("errors come back as JSON with ok false", async () => {

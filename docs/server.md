@@ -55,11 +55,11 @@ Before building, the script runs the bundled CLI (`version`) and loads the serve
 
 The app runs as one copy per Windows user. Opening it again shows the running copy's window; a launch at sign-in while it runs does nothing. If the running copy doesn't answer within 5 seconds, the new one says so and suggests ending it in Task Manager.
 
-It installs to `%LOCALAPPDATA%\Remote Server`; data is in `%LOCALAPPDATA%\Remote\dashboard`. Upgrading and uninstalling stop the server first, and an upgrade starts it again. Uninstalling removes the firewall rule (one Windows prompt) and asks whether to keep accounts and backups. A silent uninstall keeps them.
+It installs to `%LOCALAPPDATA%\Remote Server`; data is in `%LOCALAPPDATA%\Remote\dashboard`. Upgrading and uninstalling stop the server first, and an upgrade starts it again; if that start or the upgrade fails, the app starts it when it next opens. Uninstalling removes Start with Windows and the firewall rule (one Windows prompt; a silent uninstall without administrator rights says it couldn't) and asks whether to keep accounts and backups. A silent uninstall keeps them.
 
 ### Updates
 
-Settings > About > Check for updates looks for a newer release on the build's channel. Install update downloads it, checks its signed manifest (`remote-server-release.json`, the same keys and checks as Remote Host's, `packages/update`), stops the server, backs up, and runs the installer, which starts the server again. If anything fails, nothing is installed and the server starts again. A build not made by a release, or without release keys, doesn't update itself.
+Settings > About > Check for updates looks for a newer release on the build's channel. Install update downloads it, checks its signed manifest (`remote-server-release.json`, the same keys and checks as Remote Host's, `packages/update`), stops the server, backs up, and runs the installer, which starts the server again. If the backup or the installer fails, the server starts again. A build not made by a release, or without release keys, doesn't update itself.
 
 ## Choosing how it is reached
 
@@ -111,7 +111,7 @@ Everything is in the data folder, beside `auth.json` (see `REMOTE_AUTH_FILE` in 
 | `maintenance.lock` | Held by `backup restore` while it replaces files; nothing starts the server meanwhile |
 | `maintenance.json` | When the database was last checked and compacted |
 | `address.json` | The current and previous LAN address, for the address changed notice |
-| `resume.json` | Left by `stop --remember` until `resume` |
+| `resume.json` | Left by `stop --remember` until the server is ready again or a plain `stop` |
 
 ## CLI reference
 

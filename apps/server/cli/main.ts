@@ -473,18 +473,22 @@ async function main(argv: string[]) {
     }
     case "start": {
       const r = await startServer(paths);
+      rmSync(join(paths.dataDir, RESUME_FILE), { force: true });
       return done({ already: r.already, status: r.status }, [r.already ? "Remote Server is already running." : "Remote Server started.", `Dashboard: ${r.status.origin}`, ...(r.status.pin ? [`Certificate pin: ${r.status.pin}`] : [])]);
     }
     case "stop": {
       const r = await stopServer(paths);
       if (flags.remember && r.stopped) writePrivateFile(join(paths.dataDir, RESUME_FILE), "{}");
+      // A stop someone asked for cancels an upgrade's pending start.
+      else if (!flags.remember) rmSync(join(paths.dataDir, RESUME_FILE), { force: true });
       return done(r, r.stopped ? (r.forced ? "Remote Server stopped (it had to be ended by force)." : "Remote Server stopped.") : "Remote Server isn't running.");
     }
     case "resume": {
       const marker = join(paths.dataDir, RESUME_FILE);
       if (!existsSync(marker)) return done({ started: false }, []);
-      rmSync(marker, { force: true });
+      // Kept until the server is ready, so a failed start is tried again (the app does at its next start).
       const r = await startServer(paths);
+      rmSync(marker, { force: true });
       return done({ started: true, status: r.status }, "Remote Server started again.");
     }
     case "restart": {

@@ -63,7 +63,7 @@ step("Install and start Remote Server");
 install(serverSetup);
 assert.ok(existsSync(join(serverDir, "Remote Server.exe")), "the app is installed");
 cli("setup", "--mode", "local", "--start");
-const first = await running("after install");
+let first = await running("after install");
 cli("backup", "create");
 assert.equal(backups().length, 1);
 
@@ -81,12 +81,26 @@ assert.ok(!existsSync(join(hostDir, "Remote.exe")), "the app is gone");
 assert.equal(backups().length, 1, "Remote Host's uninstaller leaves the server's data");
 await running("after Remote Host came and went");
 
+step("An update whose installer fails reopens the app, which starts the server again");
+const app = join(serverDir, "Remote Server.exe");
+cli("stop", "--remember");
+run(app, ["--watch-update", join(local, "no-such-installer.exe"), app]);
+for (let i = 0; i < 60 && cli("status").state !== "running"; i++) await wait(2000);
+await running("after a failed update");
+assert.ok(!existsSync(join(data, "resume.json")), "the note is gone once the server is ready");
+run("taskkill", ["/F", "/IM", "Remote Server.exe"]);
+first = cli("status");
+
 step("Upgrade Remote Server while it runs");
+const runKey = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+const startsWithWindows = () => spawnSync("reg", ["query", runKey, "/v", "Remote Server"], { stdio: "ignore" }).status === 0;
+run("reg", ["add", runKey, "/v", "Remote Server", "/d", `"${app}" --minimized`, "/f"]);
 run("netsh", ["advfirewall", "firewall", "add", "rule", "name=Remote Server", "dir=in", "action=allow", "protocol=TCP", `localport=${new URL(first.origin).port}`]);
 install(serverSetup, "/UPDATE");
 const upgraded = await running("after the upgrade");
 assert.notEqual(upgraded.pid, first.pid, "the old server was stopped and a new one started");
 assert.ok(firewallRule(), "an upgrade keeps the firewall rule");
+assert.ok(startsWithWindows(), "an upgrade keeps Start with Windows");
 assert.equal(backups().length, 1);
 
 step("Uninstall Remote Server silently");
@@ -95,6 +109,7 @@ assert.ok(!existsSync(join(serverDir, "node", "node.exe")), "the files are gone"
 assert.ok(!alive(upgraded.pid), "the server was stopped");
 await assert.rejects(fetch(upgraded.origin), "nothing answers any more");
 assert.ok(!firewallRule(), "the firewall rule is removed");
+assert.ok(!startsWithWindows(), "Start with Windows is removed");
 assert.equal(backups().length, 1, "a silent uninstall never deletes accounts or backups");
 
 console.log("\nBoth installers passed.");
