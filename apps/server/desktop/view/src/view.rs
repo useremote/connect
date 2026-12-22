@@ -3,7 +3,7 @@
 
 use crate::*;
 use remote_ui::kumo::components::{input_classes, Badge, BadgeVariant, Button, ButtonVariant, Meter, Radio, RadioAppearance, RadioItem, Size};
-use remote_ui::kumo::node::{div, el, icon, span, Component, El, Node, States};
+use remote_ui::kumo::node::{div, el, icon, span, Component, El, Node};
 use remote_ui::kumo_native::ui::{keyed, Cx};
 use remote_ui::{
     banner, banner_action, banner_btn, btn, button, destructive, dialog, dialog_actions, dialog_heading, ghost_icon, icon_button, primary,
@@ -14,8 +14,6 @@ const DIALOG: &str = "max-h-[calc(100dvh-2rem)] overflow-y-auto grid gap-6 p-8";
 const MAIN: &str = "grid min-h-0 flex-1 content-start gap-6 overflow-y-auto px-8 pt-6 pb-8";
 /// `.settings-width`: one column of at most 800px, centered, with the scrollbar's room on both sides.
 const NARROW: &str = "grid-cols-[minmax(0,800px)] justify-center";
-
-const AREAS: [(&str, &str); 4] = [("server", "Server"), ("network", "Network"), ("data", "Data"), ("security", "Security")];
 
 fn text(t: impl Into<String>) -> Node {
     Node::Text(t.into())
@@ -153,21 +151,6 @@ fn mode_choice(cx: &mut Cx<Msg>, key: &str, value: &str, pick: impl Fn(&str) -> 
     remote_ui::radio(cx, key, r, |i| pick(MODES[i].0))
 }
 
-/// Kumo's default Banner: informational, no icon.
-fn info_banner(title: &str, description: &str) -> Node {
-    div()
-        .class("flex w-full bg-kumo-info-tint text-kumo-info items-start gap-3 rounded-lg px-4 py-3 text-base")
-        .child(
-            div().class("flex min-w-0 flex-1 items-center justify-between gap-3").child(
-                div()
-                    .class("flex flex-col gap-0.5")
-                    .child(el("p").class("leading-snug font-medium").text(title))
-                    .child(div().class("text-sm leading-snug").child(el("p").text(description))),
-            ),
-        )
-        .into()
-}
-
 fn confirm_dialog(cx: &mut Cx<Msg>, key: &str, title: &str, description: Option<String>, confirm: &str, destructive_: bool, ok: Msg, cancel: Msg, body: Option<Node>) -> Node {
     let (c, o) = (format!("{key}-cancel"), format!("{key}-ok"));
     cx.on_click(&c, cancel.clone());
@@ -239,10 +222,8 @@ pub fn root(v: &ServerView, cx: &mut Cx<Msg>) -> Node {
                 cx.scroll(&key);
                 let items = match v.page {
                     Page::Overview => overview(v, cx, s),
-                    Page::Diagnostics => diagnostics(v, cx),
-                    Page::Logs => logs(v, cx),
-                    Page::Database => database(v, cx),
-                    Page::Backups => backups(v, cx, c),
+                    Page::Help => help(v, cx),
+                    Page::Backups => backups(v, cx, s),
                     Page::Settings => vec![],
                 };
                 body = body.child(main_el(&key, false).children(items));
@@ -255,7 +236,7 @@ pub fn root(v: &ServerView, cx: &mut Cx<Msg>) -> Node {
                     "Stop the server?",
                     Some(format!(
                         "{} and the dashboard goes offline until you start the server again.",
-                        if n == 1 { "1 computer disconnects".to_string() } else { format!("{n} computers disconnect") }
+                        if n == 1 { "1 device disconnects".to_string() } else { format!("{n} devices disconnect") }
                     )),
                     "Stop",
                     true,
@@ -263,6 +244,9 @@ pub fn root(v: &ServerView, cx: &mut Cx<Msg>) -> Node {
                     Msg::StopCancel,
                     None,
                 ));
+            }
+            if let Some(report) = &v.report {
+                overlays.push(report_dialog(cx, report));
             }
             if let Some(list) = &v.confirm {
                 overlays.push(fix_dialog(cx, list));
@@ -274,7 +258,7 @@ pub fn root(v: &ServerView, cx: &mut Cx<Msg>) -> Node {
                     "Restore this backup?",
                     Some(format!(
                         "The server's data is replaced with {label}. The current data is backed up first, so you can undo this.{}",
-                        if v.running() { " The server stops and starts again, and computers reconnect." } else { "" }
+                        if v.running() { " The server stops and starts again, and devices reconnect." } else { "" }
                     )),
                     "Restore",
                     true,
@@ -329,13 +313,13 @@ fn overview(v: &ServerView, cx: &mut Cx<Msg>, s: &Status) -> Vec<Node> {
     cx.tooltip("open-settings", "Settings");
     let mut out = vec![page_heading(cx, &s.name, None, false, vec![start_stop, btn("open-settings", icon_button("gear-six", "Settings"))])];
     if let Some(e) = &s.settings_error {
-        cx.on_click("open-diagnostics", Msg::Go(Page::Diagnostics));
+        cx.on_click("open-help", Msg::Go(Page::Help));
         out.push(banner(
             Tone::Error,
             "warning-circle",
             "The settings file has a problem",
             Some(text(e.clone())),
-            vec![banner_btn("open-diagnostics", Tone::Error, banner_action(Tone::Error, false, "Open diagnostics", None, false, false))],
+            vec![banner_btn("open-help", Tone::Error, banner_action(Tone::Error, false, "Something wrong?", None, false, false))],
         ));
     }
     out.extend(restart_banner(v, cx));
@@ -362,13 +346,13 @@ fn overview(v: &ServerView, cx: &mut Cx<Msg>, s: &Status) -> Vec<Node> {
     } else if v.recovery.retrying && !running {
         out.push(banner(Tone::Alert, "warning-circle", "The server didn't start. Trying again", None, vec![]));
     } else if s.stopped_unexpectedly {
-        cx.on_click("open-logs", Msg::Go(Page::Logs));
+        cx.on_click("crash-help", Msg::Go(Page::Help));
         out.push(banner(
             Tone::Error,
             "warning-circle",
             "The server stopped unexpectedly",
             None,
-            vec![banner_btn("open-logs", Tone::Error, banner_action(Tone::Error, false, "Open logs", None, false, false))],
+            vec![banner_btn("crash-help", Tone::Error, banner_action(Tone::Error, false, "Something wrong?", None, false, false))],
         ));
     }
     if s.address_changed_from.is_some() {
@@ -403,19 +387,12 @@ fn overview(v: &ServerView, cx: &mut Cx<Msg>, s: &Status) -> Vec<Node> {
     if let Some(code) = &s.setup_code {
         dash.push(setup_code(v, cx, code));
     }
-    cx.on_click("change-mode", Msg::Go(Page::Settings));
-    dash.push(fact("Reached from", vec![span().text(mode_short(&s.mode)).into()], Some(btn("change-mode", sm(button("Change"))))));
-    let quiet = if running { "tabular-nums" } else { "tabular-nums text-kumo-subtle" };
-    let uptime = match (running, s.uptime_seconds) {
-        (true, Some(u)) => fmt::duration(u),
-        _ => "Stopped".into(),
-    };
-    dash.push(fact("Uptime", vec![span().class(quiet).text(uptime).into()], None));
-    dash.push(fact("Connected computers", vec![span().class(quiet).text(if running { s.connected.to_string() } else { "0".into() }).into()], None));
+    let connected = if running { s.connected.to_string() } else { "0".into() };
+    dash.push(fact("Connected devices", vec![span().class(if running { "tabular-nums" } else { "tabular-nums text-kumo-subtle" }).text(connected).into()], None));
     out.push(section("Dashboard", None, dash));
 
     out.push(section(
-        "Resources",
+        "This computer",
         None,
         vec![row(vec![div()
             .class("grid flex-1 grid-cols-3 gap-6 py-1")
@@ -425,24 +402,19 @@ fn overview(v: &ServerView, cx: &mut Cx<Msg>, s: &Status) -> Vec<Node> {
             .into()])],
     ));
 
-    let problems = v.checks.as_ref().map(|c| c.iter().filter(|c| c.status == "warn" || c.status == "fail").count());
-    let diag = match problems {
+    let problems = v.checks.as_ref().map(|c| c.iter().filter(|c| problem(c)).count());
+    let help = match problems {
         None => "Checking…".to_string(),
-        Some(0) => "All checks passed".into(),
+        Some(0) => "All tests passed".into(),
         Some(1) => "1 issue".into(),
         Some(n) => format!("{n} issues"),
     };
-    let db = if s.database.bytes > 0.0 { fmt::size(s.database.bytes) } else { "Not created yet".into() };
-    let last_log = v.logs.last().map_or_else(|| "No entries".to_string(), |l| l.text.split('\n').next().unwrap_or_default().to_string());
     let last_backup = v.backups.first().map_or_else(|| "No backups yet".to_string(), |b| format!("Last backup {}", fmt::lower_first(&v.day(&b.created_at))));
-    out.push(section(
-        "Maintenance",
-        None,
+    out.push(layer(
+        "overflow-hidden p-0",
         vec![
-            nav_row(cx, "nav-diagnostics", "Diagnostics", &diag, problems.map(|n| n == 0), Page::Diagnostics),
-            nav_row(cx, "nav-database", "Database", &db, None, Page::Database),
-            nav_row(cx, "nav-logs", "Logs", &last_log, None, Page::Logs),
             nav_row(cx, "nav-backups", "Backups", &last_backup, None, Page::Backups),
+            nav_row(cx, "nav-help", "Something wrong?", &help, problems.map(|n| n == 0), Page::Help),
         ],
     ));
     out
@@ -467,7 +439,7 @@ fn setup(v: &ServerView, cx: &mut Cx<Msg>, c: &ConfigInfo) -> Node {
         if let Some(code) = &r.setup_code {
             rows.push(setup_code(v, cx, code));
         }
-        rows.push(action_row(cx, "Create the owner account in the dashboard, then add your computers there.", None, vec![btn("setup-done", button("Done"))]));
+        rows.push(action_row(cx, "Create the owner account in the dashboard, then add your devices there.", None, vec![btn("setup-done", button("Done"))]));
         if r.firewall.as_ref().is_some_and(|f| f.state == "blocked") {
             items.push(banner(
                 Tone::Alert,
@@ -508,96 +480,100 @@ fn setup(v: &ServerView, cx: &mut Cx<Msg>, c: &ConfigInfo) -> Node {
     main_el("main-setup", true).children(items).into()
 }
 
-// ------------------------------------------------------------------ diagnostics
+// ------------------------------------------------------------------ something wrong
 
-fn check_badge(state: &str) -> (BadgeVariant, &'static str) {
-    match state {
-        "pass" => (BadgeVariant::Success, "Passed"),
-        "warn" => (BadgeVariant::Warning, "Warning"),
-        "fail" => (BadgeVariant::Error, "Failed"),
-        "running" => (BadgeVariant::Neutral, "Checking"),
-        _ => (BadgeVariant::Neutral, "Skipped"),
-    }
-}
-
-fn check_row(cx: &mut Cx<Msg>, c: &Check, running: bool, actions: Vec<Node>) -> Node {
-    let key = format!("detail-{}", c.id);
-    if !running && !c.detail.is_empty() {
-        cx.tooltip(&key, &c.detail);
-    }
-    let (variant, label) = check_badge(if running { "running" } else { &c.status });
-    let mut kids = vec![span()
-        .class("grid min-w-0 flex-1 gap-0.5 text-sm")
-        .child(span().text(c.title.clone()))
-        .child(span().attr("data-key", key).class("block truncate text-kumo-subtle tabular-nums").text(if running { "Checking…".to_string() } else { c.detail.clone() }))
-        .into()];
-    kids.extend(actions);
-    kids.push(Badge::new(label).variant(variant).dot().render());
-    row(kids)
+fn problem(c: &Check) -> bool {
+    c.status == "warn" || c.status == "fail"
 }
 
 fn fixable(c: &Check) -> bool {
-    c.fix.is_some() && (c.status == "warn" || c.status == "fail")
+    c.fix.is_some() && problem(c)
 }
 
-fn diagnostics(v: &ServerView, cx: &mut Cx<Msg>) -> Vec<Node> {
+/// Only what needs attention, each with its full explanation.
+fn help(v: &ServerView, cx: &mut Cx<Msg>) -> Vec<Node> {
     let checks = v.checks.as_deref();
     let fixes: Vec<Check> = checks.unwrap_or_default().iter().filter(|c| fixable(c)).cloned().collect();
     let fixing = v.fixing.is_some();
-    cx.on_click("diag-export", Msg::ExportDiagnostics);
+    cx.on_click("copy-report", Msg::CopyReport);
     if !fixes.is_empty() && !v.checking && !fixing {
         cx.on_click("fix-all", Msg::FixAsk(fixes.clone()));
     }
     cx.on_click("run-checks", Msg::RunChecks);
-    let meta = v.checked_at.map(|t| format!("Last run at {}", fmt::time(v.local(t))));
+    let meta = v.checked_at.map(|t| format!("Tested at {}", fmt::time(v.local(t))));
     let mut out = vec![page_heading(
         cx,
-        "Diagnostics",
+        "Something wrong?",
         meta,
         true,
         vec![
-            btn("diag-export", button("Export").icon("download-simple")),
+            btn("copy-report", button("Copy report").icon("copy").loading(v.reporting)),
             btn("fix-all", button("Fix issues").icon("wrench").disabled(fixes.is_empty() || v.checking || fixing).loading(fixing)),
             btn("run-checks", primary("Run tests").icon("arrow-clockwise").loading(v.checking)),
         ],
     )];
-    for (area, title) in AREAS {
-        let list: Vec<&Check> = checks.unwrap_or_default().iter().filter(|c| c.area == area).collect();
-        if checks.is_some() && list.is_empty() {
-            continue;
-        }
-        let action = (area == "server").then(|| {
-            cx.on_click("view-logs", Msg::Go(Page::Logs));
-            btn("view-logs", sm(button("View logs").variant(ButtonVariant::Ghost)))
-        });
-        let rows = if checks.is_none() {
-            vec![row(vec![span().class("text-sm text-kumo-subtle").text("Checking…").into()])]
-        } else {
-            list.iter()
-                .map(|c| {
-                    let mut actions = vec![];
-                    if c.id == "database" {
-                        cx.on_click("manage-db", Msg::Go(Page::Database));
-                        actions.push(btn("manage-db", sm(button("Manage"))));
+    let Some(checks) = checks else {
+        out.push(layer("p-4", vec![span().class("text-sm text-kumo-subtle").text("Testing…").into()]));
+        return out;
+    };
+    let found: Vec<&Check> = checks.iter().filter(|c| problem(c)).collect();
+    if !found.is_empty() {
+        let rows = found
+            .iter()
+            .map(|c| {
+                let mut kids = vec![span()
+                    .class("grid min-w-0 flex-1 gap-0.5 text-sm")
+                    .child(span().text(c.title.clone()))
+                    .child(span().class("text-kumo-subtle").text(c.detail.clone()))
+                    .into()];
+                if let (true, Some(f)) = (fixable(c), &c.fix) {
+                    let k = format!("fix-{}", c.id);
+                    if !v.checking && !fixing {
+                        cx.on_click(&k, Msg::FixAsk(vec![(*c).clone()]));
                     }
-                    if let (true, Some(f)) = (fixable(c), &c.fix) {
-                        let k = format!("fix-{}", c.id);
-                        if !v.checking && !fixing {
-                            cx.on_click(&k, Msg::FixAsk(vec![(*c).clone()]));
-                        }
-                        actions.push(btn(&k, sm(button(&f.label)).icon("wrench").disabled(v.checking || fixing)));
-                    }
-                    let running = v.checking || (v.fixing.is_some() && v.fixing.as_deref() == c.fix.as_ref().map(|f| f.id.as_str()));
-                    check_row(cx, c, running, actions)
-                })
-                .collect()
-        };
-        out.push(section(title, action, rows));
+                    let busy = v.fixing.as_deref() == Some(f.id.as_str());
+                    kids.push(btn(&k, sm(button(&f.label)).icon("wrench").loading(busy).disabled(v.checking || fixing)));
+                }
+                let (variant, label) = if c.status == "fail" { (BadgeVariant::Error, "Failed") } else { (BadgeVariant::Warning, "Warning") };
+                kids.push(Badge::new(label).variant(variant).dot().render());
+                row(kids)
+            })
+            .collect();
+        out.push(section("Needs attention", None, rows));
     }
+    let passed = checks.iter().filter(|c| c.status == "pass").count();
+    let summary = match (found.is_empty(), passed) {
+        (true, _) => format!("No problems found. {passed} tests passed."),
+        (false, 1) => "1 other test passed.".into(),
+        (false, n) => format!("{n} other tests passed."),
+    };
+    out.push(el("p").class("m-0 text-sm text-kumo-subtle").text(summary).into());
     out
 }
 
+/// The report as it will be copied, so nothing leaves the computer unseen.
+fn report_dialog(cx: &mut Cx<Msg>, report: &str) -> Node {
+    cx.scroll("report-text");
+    let lines: Vec<Node> = report.lines().map(|l| el("p").class("m-0 min-h-4 break-all").text(l).into()).collect();
+    let body = el("div").attr("data-key", "report-text").class("max-h-72 overflow-y-auto rounded-lg bg-kumo-elevated p-3 font-mono text-xs").children(lines);
+    confirm_dialog(
+        cx,
+        "report-dialog",
+        "Copy report",
+        Some("Passwords, keys, names and addresses are replaced. Read it before you send it.".into()),
+        "Copy",
+        false,
+        Msg::ReportCopy,
+        Msg::ReportClose,
+        Some(body.into()),
+    )
+}
+
 fn fix_dialog(cx: &mut Cx<Msg>, list: &[Check]) -> Node {
+    if list.len() == 1 && list[0].id == "firewall" {
+        let why = Some(FIREWALL_NOTE.to_string());
+        return confirm_dialog(cx, "fix-dialog", "Let your other devices in?", why, "Continue", false, Msg::FixConfirm, Msg::FixCancel, None);
+    }
     let title = if list.len() == 1 { format!("{}?", list[0].fix.as_ref().map_or("", |f| f.label.as_str())) } else { "Fix these issues?".into() };
     let admin = list.iter().any(|c| c.fix.as_ref().is_some_and(|f| f.needs_admin));
     let ul = el("ul").class("m-0 grid list-none gap-1 p-0 text-sm").children(
@@ -618,143 +594,12 @@ fn fix_dialog(cx: &mut Cx<Msg>, list: &[Check]) -> Node {
     )
 }
 
-// ------------------------------------------------------------------ logs
-
-fn logs(v: &ServerView, cx: &mut Cx<Msg>) -> Vec<Node> {
-    cx.on_click("logs-export", Msg::ExportLogs);
-    cx.on_click("logs-console", Msg::OpenConsole);
-    let head = page_heading(
-        cx,
-        "Logs",
-        None,
-        true,
-        vec![btn("logs-export", button("Export").icon("download-simple")), btn("logs-console", button("Follow in console").icon("terminal-window"))],
-    );
-    cx.on_input("log-search", &v.log_query, Msg::LogQuery);
-    let mut search = el("input")
-        .attr("type", "text")
-        .attr("value", v.log_query.as_str())
-        .attr("data-key", "log-search")
-        .attr("placeholder", "Search logs")
-        .attr("aria-label", "Search logs")
-        .class(input_classes(Size::Base, false));
-    search = search.state_if(false, States::DISABLED);
-    let levels = [("all", "All"), ("warn", "Warnings"), ("error", "Errors")];
-    let opts: Vec<(String, String)> = levels.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
-    let level = segmented(cx, "log-level", None, &opts, v.log_level, |l| {
-        Msg::LogLevel(match l {
-            "warn" => "warn",
-            "error" => "error",
-            _ => "all",
-        })
-    });
-    let bar = div().class("flex flex-wrap items-center gap-2").child(div().class("min-w-48 flex-1").child(search)).child(level);
-
-    let q = v.log_query.to_lowercase();
-    let shown: Vec<&LogEntry> =
-        v.logs.iter().rev().filter(|l| (v.log_level == "all" || l.level == v.log_level) && l.text.to_lowercase().contains(&q)).take(500).collect();
-    let content: Node = if shown.is_empty() {
-        el("p").class("m-0 px-4 py-8 text-center text-sm text-kumo-subtle").text(if v.logs.is_empty() { "No entries yet." } else { "No entries match." }).into()
-    } else {
-        let row_class = "even:bg-kumo-elevated [--kumo-table-row-bg:var(--color-kumo-base)] even:[--kumo-table-row-bg:var(--color-kumo-elevated)]";
-        let mut body = el("tbody");
-        for (i, l) in shown.iter().enumerate() {
-            let key = format!("log-message-{i}");
-            cx.tooltip(&key, &l.text);
-            let bg = if i % 2 == 1 { "bg-kumo-elevated" } else { "bg-kumo-base" };
-            let at = fmt::parse_iso(&l.at).map_or_else(String::new, |t| fmt::clock(v.local(t)));
-            let (label, class) = match l.level.as_str() {
-                "warn" => ("Warning", "text-kumo-warning"),
-                "error" => ("Error", "text-kumo-danger"),
-                _ => ("Info", "text-kumo-subtle"),
-            };
-            body = body.child(
-                el("tr")
-                    .class(row_class)
-                    .child(el("td").class(bg).class("tabular-nums text-kumo-subtle").text(at))
-                    .child(el("td").class(bg).class(class).text(label))
-                    .child(el("td").attr("data-key", key).class(bg).class("truncate").text(l.text.split('\n').next().unwrap_or_default())),
-            );
-        }
-        el("table")
-            .attr("data-kumo-component", "Table")
-            .class("isolate w-full table-fixed [&_td]:p-3 [&_th]:border-b [&_th]:border-kumo-fill [&_th]:p-3 [&_th]:text-base [&_th]:font-semibold [&_th]:bg-kumo-base text-left text-base text-kumo-default")
-            .child(
-                el("thead").class("group/header").child(
-                    el("tr")
-                        .child(el("th").class("group relative w-24").text("Time"))
-                        .child(el("th").class("group relative w-24").text("Level"))
-                        .child(el("th").class("group relative").text("Message")),
-                ),
-            )
-            .child(body)
-            .into()
-    };
-    vec![head, bar.into(), layer("overflow-hidden p-0", vec![content])]
-}
-
-// ------------------------------------------------------------------ database
-
-fn database(v: &ServerView, cx: &mut Cx<Msg>) -> Vec<Node> {
-    let mut out = vec![page_heading(cx, "Database", None, true, vec![])];
-    let db = v.db.db.as_ref();
-    if !v.db.missing.is_empty() && db.is_none() {
-        out.push(info_banner("No database yet", &v.db.missing));
-        return out;
-    }
-    cx.on_click("db-backups", Msg::Go(Page::Backups));
-    let busy = v.db.busy;
-    if let Some(d) = db {
-        cx.tooltip("db-path", &d.path);
-        cx.on_click("db-show", Msg::DbShow);
-        cx.on_click("db-open", Msg::DbOpen);
-        if busy.is_none() {
-            cx.on_click("db-check", Msg::DbCheck);
-            cx.on_click("db-compact", Msg::DbCompact);
-        }
-    }
-    let integrity = if busy == Some("check") {
-        "Checking…".to_string()
-    } else if let Some(c) = db.and_then(|d| d.last_check.as_ref()) {
-        format!("{} {}", if c.ok { "No problems found" } else { "Problems found" }, fmt::lower_first(&v.day(&c.at)))
-    } else {
-        "Not checked yet".into()
-    };
-    let compact = if busy == Some("compact") {
-        "Compacting…".to_string()
-    } else if let Some(c) = db.and_then(|d| d.last_compact.as_ref()) {
-        format!("Last compacted {}, {} to {}", fmt::lower_first(&v.day(&c.at)), fmt::size(c.before), fmt::size(c.after))
-    } else {
-        "Never compacted".into()
-    };
-    out.push(section(
-        "File",
-        Some(btn("db-backups", sm(button("Backups").variant(ButtonVariant::Ghost)))),
-        vec![
-            fact("Size", vec![span().class("tabular-nums").text(db.map_or_else(String::new, |d| fmt::size(d.bytes))).into()], None),
-            fact(
-                "Location",
-                vec![span().attr("data-key", "db-path").class("block truncate").text(db.map_or_else(String::new, |d| d.path.clone())).into()],
-                Some(
-                    span()
-                        .class("flex gap-2")
-                        .child(btn("db-show", sm(button("Show in folder")).icon("folder-open").disabled(db.is_none())))
-                        .child(btn("db-open", sm(button("Open file")).icon("arrow-square-out").disabled(db.is_none())))
-                        .into(),
-                ),
-            ),
-            action_row(cx, "Integrity", Some(integrity), vec![btn("db-check", button("Check now").loading(busy == Some("check")).disabled(busy.is_some() || db.is_none()))]),
-            action_row(cx, "Compact", Some(compact), vec![btn("db-compact", button("Compact").loading(busy == Some("compact")).disabled(busy.is_some() || db.is_none()))]),
-        ],
-    ));
-    out
-}
-
 // ------------------------------------------------------------------ backups
 
-fn backups(v: &ServerView, cx: &mut Cx<Msg>, c: &ConfigInfo) -> Vec<Node> {
+fn backups(v: &ServerView, cx: &mut Cx<Msg>, s: &Status) -> Vec<Node> {
     let busy = v.busy();
-    let b = &c.settings.backups;
+    let daily = v.config.as_ref().is_some_and(|c| c.settings.backups.daily);
+    let hour = v.config.as_ref().map_or(3, |c| c.settings.backups.hour);
     if !busy {
         cx.on_click("restore-file", Msg::RestoreAsk(None, "the backup file you choose next".into()));
     }
@@ -765,34 +610,12 @@ fn backups(v: &ServerView, cx: &mut Cx<Msg>, c: &ConfigInfo) -> Vec<Node> {
         None,
         true,
         vec![
-            btn("restore-file", button("Restore from file").icon("file-arrow-up").disabled(busy)),
-            btn("backup-create", primary("Create backup").icon("download-simple").loading(v.bk.creating)),
+            btn("restore-file", button("Open a backup").icon("file-arrow-up").disabled(busy)),
+            btn("backup-create", primary("Back up now").icon("download-simple").loading(v.bk.creating)),
         ],
     )];
 
-    let keep_opts: Vec<(String, String)> =
-        [("7", "7 days"), ("14", "14 days"), ("30", "30 days"), ("custom", "Custom")].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
-    let keep = segmented(cx, "keep", None, &keep_opts, &v.bk.keep, |k| {
-        Msg::Keep(match k {
-            "7" => "7",
-            "30" => "30",
-            "custom" => "custom",
-            _ => "14",
-        })
-    });
-    let mut schedule = vec![
-        setting_row(cx, "daily", &format!("Back up every day at {}", fmt::hour_minute(b.hour, 0)), b.daily, Msg::Daily),
-        row(vec![span().class("min-w-0 flex-1 text-sm").text("Keep automatic backups for").into(), keep]),
-    ];
-    if v.bk.keep == "custom" {
-        cx.on_blur("keep-days", Msg::CustomBlur);
-        cx.on_submit("keep-days", Msg::CustomBlur);
-        schedule.push(row(vec![
-            span().class("min-w-0 flex-1 text-sm").text("Days to keep").into(),
-            div().class("w-28").child(field(cx, "keep-days", None, &v.bk.custom, None, &v.bk.custom_error, Msg::CustomInput)).into(),
-        ]));
-    }
-    out.push(section("Schedule", None, schedule));
+    out.push(layer("p-0", vec![setting_row(cx, "daily", &format!("Back up every day at {}", fmt::hour_minute(hour, 0)), daily, Msg::Daily)]));
 
     cx.on_click("backups-folder", Msg::OpenBackupsFolder);
     let rows = if v.backups.is_empty() {
@@ -813,13 +636,32 @@ fn backups(v: &ServerView, cx: &mut Cx<Msg>, c: &ConfigInfo) -> Vec<Node> {
                         .child(span().text(day.clone()))
                         .child(span().class("text-kumo-subtle tabular-nums").text(format!("{}, {}", kind_label(&bk.kind), fmt::size(bk.size))))
                         .into(),
-                    btn(&ek, button("Export").icon("download-simple")),
+                    btn(&ek, button("Save a copy").icon("download-simple")),
                     btn(&rk, button("Restore").icon("arrow-counter-clockwise").disabled(busy)),
                 ])
             })
             .collect()
     };
     out.push(section("Saved backups", Some(btn("backups-folder", sm(button("Open folder").variant(ButtonVariant::Ghost)).icon("folder-open"))), rows));
+
+    let none = s.database.bytes <= 0.0;
+    if !none {
+        cx.on_click("db-show", Msg::DbShow);
+        cx.on_click("db-open", Msg::DbOpen);
+    }
+    let size = if none { "Not created yet".to_string() } else { fmt::size(s.database.bytes) };
+    out.push(layer(
+        "p-0",
+        vec![row(vec![
+            span()
+                .class("grid min-w-0 flex-1 gap-0.5 text-sm")
+                .child(span().text("Activity database"))
+                .child(span().class("text-kumo-subtle tabular-nums").text(size))
+                .into(),
+            btn("db-show", button("Show in folder").icon("folder-open").disabled(none)),
+            btn("db-open", button("Open file").icon("arrow-square-out").disabled(none)),
+        ])],
+    ));
     out
 }
 
@@ -831,27 +673,16 @@ fn settings(v: &ServerView, cx: &mut Cx<Msg>, s: &Status, c: &ConfigInfo) -> Vec
     let mut items = vec![page_heading(cx, "Settings", None, true, vec![])];
     items.extend(restart_banner(v, cx));
 
-    let port = div().class("min-w-0").child(field(cx, "port", Some("Port"), &d.port, None, &v.st.port_error, Msg::DraftPort));
-    let addresses: Vec<String> = if !c.addresses.is_empty() {
-        c.addresses.clone()
-    } else if !d.lan_address.is_empty() {
-        vec![d.lan_address.clone()]
-    } else {
-        vec![]
-    };
-    let left: Option<Node> = if d.mode == "proxy" {
-        Some(div().class("min-w-0").child(field(cx, "public-url", Some("Your address"), &d.public_url, Some("https://remote.example.com"), &v.st.url_error, Msg::DraftUrl)).into())
-    } else if d.mode == "lan" && (addresses.len() > 1 || !d.lan_address.is_empty()) {
+    let port: Node = div().class("w-32").child(field(cx, "port", Some("Port"), &d.port, None, &v.st.port_error, Msg::DraftPort)).into();
+    let url = (d.mode == "proxy").then(|| field(cx, "public-url", Some("Your address"), &d.public_url, Some("https://remote.example.com"), &v.st.url_error, Msg::DraftUrl));
+    let mut fields = vec![port];
+    // Automatic unless there is more than one network to choose from, or one was chosen before.
+    if d.mode == "lan" && (c.addresses.len() > 1 || !d.lan_address.is_empty()) {
         let automatic = [(String::new(), "Automatic".to_string())];
-        let opts: Vec<(String, String)> = automatic.into_iter().chain(addresses.iter().map(|a| (a.clone(), a.clone()))).collect();
-        Some(segmented(cx, "lan", Some("This computer's address"), &opts, &d.lan_address, |a| Msg::DraftLan(a.into())))
-    } else {
-        None
-    };
-    let fields: Node = match left {
-        Some(l) => div().class("grid grid-cols-[minmax(0,1fr)_8rem] items-start gap-3").child(l).child(port).into(),
-        None => div().class("w-32").child(port).into(),
-    };
+        let chosen = (!d.lan_address.is_empty() && !c.addresses.contains(&d.lan_address)).then(|| d.lan_address.clone());
+        let opts: Vec<(String, String)> = automatic.into_iter().chain(c.addresses.iter().cloned().chain(chosen).map(|a| (a.clone(), a))).collect();
+        fields.push(segmented(cx, "lan", Some("This computer's address"), &opts, &d.lan_address, |a| Msg::DraftLan(a.into())));
+    }
     let mode = mode_choice(cx, "mode", &d.mode, |m| {
         Msg::DraftMode(match m {
             "local" => "local",
@@ -859,55 +690,64 @@ fn settings(v: &ServerView, cx: &mut Cx<Msg>, s: &Status, c: &ConfigInfo) -> Vec
             _ => "lan",
         })
     });
-    let mut network = vec![div().class("grid gap-4 px-4 py-4").child(mode).child(fields).into()];
-    if d.mode == "lan" {
-        network.push(setting_row(cx, "discovery", "Let Remote Host find this server on the network", d.discovery, Msg::DraftDiscovery));
-    }
-    items.push(section("Network", None, network));
+    let mut network = vec![mode];
+    network.extend(url);
+    items.push(layer("grid gap-4 p-4", network));
 
-    let mut startup = vec![setting_row(cx, "startup", if v.windows() { "Start with Windows" } else { "Start when I sign in" }, d.at_sign_in, Msg::DraftAtSignIn)];
-    if d.at_sign_in {
-        startup.push(setting_row(cx, "start-minimized", "Start in the notification area", d.minimized, Msg::DraftMinimized));
-    }
-    startup.push(setting_row(cx, "keep-in-tray", "Keep running when closed", d.keep, Msg::DraftKeep));
-    items.push(section("Startup", None, startup));
+    let at_sign_in = c.settings.startup.at_sign_in;
+    let sign_in = if v.windows() { "Start with Windows" } else { "Start when I sign in" };
+    items.push(layer("p-0", vec![setting_row(cx, "startup", sign_in, at_sign_in, Msg::SignIn)]));
 
+    let keep_opts: Vec<(String, String)> =
+        [("7", "7 days"), ("14", "14 days"), ("30", "30 days"), ("custom", "Custom")].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+    let keep = segmented(cx, "keep", None, &keep_opts, &v.bk.keep, |k| {
+        Msg::Keep(match k {
+            "7" => "7",
+            "30" => "30",
+            "custom" => "custom",
+            _ => "14",
+        })
+    });
     cx.on_click("data-folder", Msg::OpenDataFolder);
     cx.tooltip("data-folder", "Open folder");
-    items.push(section(
-        "Storage",
-        None,
-        vec![action_row(
-            cx,
-            "Data folder",
-            Some(s.data_dir.clone()),
-            vec![btn(
-                "data-folder",
-                Button::icon_only("folder-open", "Open folder").variant(ButtonVariant::Ghost).icon_el(icon("folder-open").class("size-4")),
-            )],
+    let mut advanced = vec![div().class("grid gap-4 px-4 py-4").children(fields).into()];
+    advanced.push(row(vec![span().class("min-w-0 flex-1 text-sm").text("Keep automatic backups for").into(), keep]));
+    if v.bk.keep == "custom" {
+        cx.on_blur("keep-days", Msg::CustomBlur);
+        cx.on_submit("keep-days", Msg::CustomBlur);
+        advanced.push(row(vec![
+            span().class("min-w-0 flex-1 text-sm").text("Days to keep").into(),
+            div().class("w-28").child(field(cx, "keep-days", None, &v.bk.custom, None, &v.bk.custom_error, Msg::CustomInput)).into(),
+        ]));
+    }
+    advanced.push(action_row(
+        cx,
+        "Data folder",
+        Some(s.data_dir.clone()),
+        vec![btn(
+            "data-folder",
+            Button::icon_only("folder-open", "Open folder").variant(ButtonVariant::Ghost).icon_el(icon("folder-open").class("size-4")),
         )],
     ));
+    items.push(section("Advanced", None, advanced));
 
-    let mut about = vec![fact("Remote Server", vec![span().class("tabular-nums").text(s.version.clone()).into()], None)];
-    if let Some(pin) = s.pin.as_ref().filter(|p| !p.is_empty()) {
-        cx.tooltip("certificate-pin", pin);
-        about.push(fact("Certificate pin", vec![span().attr("data-key", "certificate-pin").class("block truncate font-mono text-xs").text(pin.clone()).into()], None));
-    }
-    items.push(section("About", None, about));
+    items.push(section("About", None, vec![fact("Remote Server", vec![span().class("tabular-nums").text(s.version.clone()).into()], None)]));
 
     let dirty = v.dirty();
-    if dirty && !v.st.saving {
-        cx.on_click("discard", Msg::Discard);
-    }
-    if dirty {
+    let footer = dirty.then(|| {
+        if !v.st.saving {
+            cx.on_click("discard", Msg::Discard);
+        }
         cx.on_click("save", Msg::SaveSettings);
-    }
-    let footer = el("footer").attr("data-kumo-scrollbar", "stable-both").class("grid shrink-0 overflow-hidden px-8").class(NARROW).child(
-        div()
-            .class("flex flex-wrap items-center justify-end gap-2 border-t border-kumo-line py-3")
-            .child(span().attr("role", "status").class("mr-auto text-sm text-kumo-subtle").text(if dirty { "Unsaved changes" } else { "All changes saved" }))
-            .child(btn("discard", button("Discard").disabled(!dirty || v.st.saving)))
-            .child(btn("save", primary("Save changes").disabled(!dirty).loading(v.st.saving))),
-    );
-    vec![main_el("main-settings", true).children(items).into(), footer.into()]
+        el("footer").attr("data-kumo-scrollbar", "stable-both").class("grid shrink-0 overflow-hidden px-8").class(NARROW).child(
+            div()
+                .class("flex flex-wrap items-center justify-end gap-2 border-t border-kumo-line py-3")
+                .child(span().attr("role", "status").class("mr-auto text-sm text-kumo-subtle").text("Unsaved changes"))
+                .child(btn("discard", button("Discard").disabled(v.st.saving)))
+                .child(btn("save", primary("Save changes").loading(v.st.saving))),
+        )
+    });
+    let mut out: Vec<Node> = vec![main_el("main-settings", true).children(items).into()];
+    out.extend(footer.map(Node::from));
+    out
 }

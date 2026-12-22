@@ -2,8 +2,8 @@
 //! through [`Server`]; the app adds file dialogs, folders, the browser and a status it reads without Node. Calls run off the window thread through
 //! [`Spawn`], so the same views run in the app and in tests with fixtures.
 //!
-//! The behavior follows the earlier web window step for step: status every 3 seconds, logs every 3 seconds while
-//! the Logs page shows, diagnostics at start, settings saved together, and toasts for what happened.
+//! Four pages: Home, Backups, Settings and "Something wrong?". Status every 3 seconds while the window shows,
+//! diagnostics at start, switches applied at once, network settings saved together, and toasts for what happened.
 
 pub mod fmt;
 pub mod types;
@@ -47,9 +47,8 @@ const COPIED_TIME: Duration = Duration::from_secs(2);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
     Overview,
-    Diagnostics,
-    Logs,
-    Database,
+    /// "Something wrong?"
+    Help,
     Settings,
     Backups,
 }
@@ -57,9 +56,7 @@ pub enum Page {
 impl Page {
     pub fn parse(s: &str) -> Page {
         match s {
-            "diagnostics" => Page::Diagnostics,
-            "logs" => Page::Logs,
-            "database" => Page::Database,
+            "help" => Page::Help,
             "settings" => Page::Settings,
             "backups" => Page::Backups,
             _ => Page::Overview,
@@ -112,20 +109,16 @@ pub enum Op {
     Recovery,
     Config,
     Backups,
-    Logs,
     Checks,
+    Report,
     Act(Power, &'static str, &'static str),
     Setup,
     Fix(Check, Vec<Check>),
-    Db,
-    DbRun(&'static str),
     Schedule(String),
     SaveSettings,
     BackupCreate,
     Restore(String),
     ExportBackup,
-    ExportDiagnostics,
-    SaveLogs,
     OpenDatabase,
     /// Opening something: only a failure is said, with this title.
     Open(&'static str),
@@ -166,13 +159,9 @@ pub enum Msg {
     FixAsk(Vec<Check>),
     FixConfirm,
     FixCancel,
-    ExportDiagnostics,
-    LogQuery(String),
-    LogLevel(&'static str),
-    ExportLogs,
-    OpenConsole,
-    DbCheck,
-    DbCompact,
+    CopyReport,
+    ReportCopy,
+    ReportClose,
     DbShow,
     DbOpen,
     BackupCreate,
@@ -189,10 +178,7 @@ pub enum Msg {
     DraftPort(String),
     DraftUrl(String),
     DraftLan(String),
-    DraftDiscovery,
-    DraftAtSignIn,
-    DraftMinimized,
-    DraftKeep,
+    SignIn,
     Discard,
     SaveSettings,
     OpenDataFolder,
@@ -204,10 +190,6 @@ pub struct Draft {
     pub port: String,
     pub public_url: String,
     pub lan_address: String,
-    pub discovery: bool,
-    pub at_sign_in: bool,
-    pub minimized: bool,
-    pub keep: bool,
 }
 
 impl Draft {
@@ -217,10 +199,6 @@ impl Draft {
             port: s.port.to_string(),
             public_url: s.public_url.clone(),
             lan_address: s.lan_address.clone(),
-            discovery: s.discovery,
-            at_sign_in: s.startup.at_sign_in,
-            minimized: s.startup.minimized,
-            keep: s.startup.keep_running_when_closed,
         }
     }
 }
@@ -235,13 +213,6 @@ pub struct SetupState {
     pub error: String,
     pub working: bool,
     pub result: Option<SetupResult>,
-}
-
-#[derive(Default)]
-pub struct DbState {
-    pub db: Option<DbInfo>,
-    pub missing: String,
-    pub busy: Option<&'static str>,
 }
 
 #[derive(Default)]
@@ -288,7 +259,9 @@ pub struct ServerView {
     pub checked_at: Option<f64>,
     pub checking: bool,
     pub backups: Vec<Backup>,
-    pub logs: Vec<LogEntry>,
+    /// The report shown before copying it.
+    pub report: Option<String>,
+    pub reporting: bool,
     pub restart_needed: bool,
     pub stop_open: bool,
     pub recovery: Recovery,
@@ -297,9 +270,6 @@ pub struct ServerView {
     pub setup: SetupState,
     pub fixing: Option<String>,
     pub confirm: Option<Vec<Check>>,
-    pub log_query: String,
-    pub log_level: &'static str,
-    pub db: DbState,
     pub bk: BackupState,
     pub st: SettingsState,
     pub copied: Option<String>,
@@ -344,7 +314,8 @@ impl ServerView {
             checked_at: None,
             checking: false,
             backups: vec![],
-            logs: vec![],
+            report: None,
+            reporting: false,
             restart_needed: false,
             stop_open: false,
             recovery: Recovery::default(),
@@ -352,9 +323,6 @@ impl ServerView {
             setup: SetupState::default(),
             fixing: None,
             confirm: None,
-            log_query: String::new(),
-            log_level: "all",
-            db: DbState::default(),
             bk: BackupState { keep: "14".into(), custom: "14".into(), ..Default::default() },
             st: SettingsState::default(),
             copied: None,
@@ -455,26 +423,15 @@ impl ServerView {
     fn refresh_backups(&self) {
         self.cli(Op::Backups, &["backup", "list"]);
     }
-    fn refresh_logs(&self) {
-        self.cli(Op::Logs, &["logs", "500"]);
-    }
     fn run_checks(&mut self) {
         self.checking = true;
         self.cli(Op::Checks, &["diagnose"]);
     }
-    fn load_db(&self) {
-        self.cli(Op::Db, &["db"]);
-    }
-
     fn start(&mut self, ctl: &mut Ctl<Msg>) {
         self.refresh_status();
         self.refresh_config();
         self.refresh_backups();
-        self.refresh_logs();
         self.run_checks();
-        if self.page == Page::Database {
-            self.load_db();
-        }
         ctl.after(POLL, Msg::Tick);
     }
 
@@ -493,25 +450,20 @@ impl ServerView {
         self.page = next;
         // Each page starts fresh, as the web window remounted it.
         if next != before {
-            self.log_query.clear();
-            self.log_level = "all";
             self.confirm = None;
+            self.report = None;
             self.bk.restoring = None;
             self.bk.creating = false;
-            if next == Page::Backups {
+            if next == Page::Settings {
                 if let Some(c) = &self.config {
                     self.bk.reset_retention(c.settings.backups.keep_days);
                 }
             }
+            if next == Page::Help && !self.checking {
+                self.run_checks();
+            }
             self.st.draft = self.st.saved.clone();
             self.clear_errors();
-        }
-        if next == Page::Database && before != Page::Database {
-            self.db = DbState::default();
-            self.load_db();
-        }
-        if next == Page::Logs && before != Page::Logs {
-            self.refresh_logs();
         }
     }
 
@@ -529,7 +481,7 @@ impl ServerView {
         self.config = Some(c);
     }
 
-    fn save_schedule(&mut self, pairs: Vec<(&str, String)>, message: String) {
+    fn save_now(&mut self, pairs: Vec<(&str, String)>, message: String) {
         let mut args = vec!["config".to_string(), "set".into()];
         for (k, v) in pairs {
             args.push(k.into());
@@ -572,12 +524,6 @@ impl ServerView {
             pair("lanAddress", d.lan_address.clone());
         }
         pair("port", port.to_string());
-        if d.mode == "lan" {
-            pair("discovery", d.discovery.to_string());
-        }
-        pair("startup.atSignIn", d.at_sign_in.to_string());
-        pair("startup.minimized", d.minimized.to_string());
-        pair("startup.keepRunningWhenClosed", d.keep.to_string());
         self.st.saving = true;
         self.cli_owned(Op::SaveSettings, args);
     }
@@ -623,11 +569,6 @@ impl ServerView {
                     self.backups = serde_json::from_value(v["backups"].clone()).unwrap_or_default();
                 }
             }
-            Op::Logs => {
-                if let Ok(v) = r {
-                    self.logs = serde_json::from_value(v["entries"].clone()).unwrap_or_default();
-                }
-            }
             Op::Checks => {
                 self.checking = false;
                 match r {
@@ -635,7 +576,15 @@ impl ServerView {
                         self.checks = Some(serde_json::from_value(v["checks"].clone()).unwrap_or_default());
                         self.checked_at = Some(self.server.now());
                     }
-                    Err(e) => self.fail("Diagnostics didn't run", e),
+                    Err(e) => self.fail("The tests didn't run", e),
+                }
+            }
+            Op::Report => {
+                self.reporting = false;
+                match r.map(|v| v["markdown"].as_str().map(String::from)) {
+                    Ok(Some(text)) => self.report = Some(text),
+                    Ok(None) => self.fail("The report wasn't made", "The answer had no report."),
+                    Err(e) => self.fail("The report wasn't made", e),
                 }
             }
             Op::Act(kind, done, failed) => {
@@ -650,7 +599,6 @@ impl ServerView {
                 }
                 self.power = None;
                 self.refresh_status();
-                self.refresh_logs();
             }
             Op::Setup => {
                 self.setup.working = false;
@@ -669,28 +617,11 @@ impl ServerView {
                 }
                 self.fix_next(rest);
             }
-            Op::Db => match r {
-                Ok(v) => self.db.db = parse(v).ok(),
-                Err(e) => self.db.missing = e,
-            },
-            Op::DbRun(kind) => {
-                match (kind, r) {
-                    ("check", Ok(_)) => self.tell("No problems found", None),
-                    ("check", Err(e)) => self.fail("The check found a problem", e),
-                    (_, Ok(v)) => {
-                        let (b, a) = (v["before"].as_f64().unwrap_or(0.0), v["after"].as_f64().unwrap_or(0.0));
-                        self.tell("Database compacted", Some(format!("{} to {}", fmt::size(b), fmt::size(a))));
-                    }
-                    (_, Err(e)) => self.fail("The database wasn't compacted", e),
-                }
-                self.db.busy = None;
-                self.load_db();
-            }
             Op::Schedule(message) => {
                 self.bk.pending_schedules -= 1;
                 match r {
                     Ok(_) => self.tell(message, None),
-                    Err(e) => self.fail("The schedule wasn't saved", e),
+                    Err(e) => self.fail("The setting wasn't saved", e),
                 }
                 self.refresh_backups();
                 self.refresh_config();
@@ -744,16 +675,6 @@ impl ServerView {
                 Ok(_) => self.tell("Backup exported", Some("It holds passwords and keys, so keep it private.".into())),
                 Err(e) => self.fail("The backup wasn't exported", e),
             },
-            Op::ExportDiagnostics => match r {
-                Ok(Value::Null) => {}
-                Ok(_) => self.tell("Diagnostics exported", Some("Passwords, keys and sessions are left out.".into())),
-                Err(e) => self.fail("Diagnostics weren't exported", e),
-            },
-            Op::SaveLogs => match r {
-                Ok(Value::Null) => {}
-                Ok(_) => self.tell("Logs exported", None),
-                Err(e) => self.fail("Logs weren't exported", e),
-            },
             Op::OpenDatabase => match r {
                 Ok(v) if v.as_str() == Some("open-with") => {
                     self.tell("Choose an app", Some("No app opens .sqlite files yet. Pick one, such as DB Browser for SQLite.".into()))
@@ -792,9 +713,6 @@ impl ServerView {
             }
             Msg::Tick => {
                 self.refresh_status();
-                if self.page == Page::Logs {
-                    self.refresh_logs();
-                }
                 ctl.after(POLL, Msg::Tick);
             }
             Msg::Reply(op, r) => self.reply(op, r, ctl),
@@ -897,26 +815,19 @@ impl ServerView {
                 }
             }
             Msg::FixCancel => self.confirm = None,
-            Msg::ExportDiagnostics => self.call(Op::ExportDiagnostics, "export_diagnostics", json!({})),
-            Msg::LogQuery(q) => self.log_query = q,
-            Msg::LogLevel(l) => {
-                self.log_level = l;
-                ctl.focus(Some(&format!("log-level-{l}")));
-            }
-            Msg::ExportLogs => {
-                let mut text: String = self.logs.iter().map(|l| format!("{} {} {}", l.at, l.level.to_uppercase(), l.text)).collect::<Vec<_>>().join("\n");
-                text.push('\n');
-                self.call(Op::SaveLogs, "save_logs", json!({ "text": text }));
-            }
-            Msg::OpenConsole => self.call(Op::Open("The console didn't open"), "open_console", json!({})),
-            Msg::DbCheck | Msg::DbCompact => {
-                if self.db.busy.is_some() || self.db.db.is_none() {
-                    return;
+            Msg::CopyReport => {
+                if !self.reporting {
+                    self.reporting = true;
+                    self.cli(Op::Report, &["diagnose", "report"]);
                 }
-                let kind = if matches!(msg, Msg::DbCheck) { "check" } else { "compact" };
-                self.db.busy = Some(kind);
-                self.cli(Op::DbRun(kind), &["db", kind]);
             }
+            Msg::ReportCopy => {
+                if let Some(text) = self.report.take() {
+                    ctl.copy(text);
+                    self.tell("Report copied", None);
+                }
+            }
+            Msg::ReportClose => self.report = None,
             Msg::DbShow => self.call(Op::Open("The folder didn't open"), "show_database", json!({})),
             Msg::DbOpen => self.call(Op::OpenDatabase, "open_database", json!({})),
             Msg::BackupCreate => {
@@ -939,13 +850,13 @@ impl ServerView {
             Msg::OpenBackupsFolder => self.call(Op::Open("The folder didn't open"), "open_backups_folder", json!({})),
             Msg::Daily => {
                 let on = !self.config.as_ref().is_some_and(|c| c.settings.backups.daily);
-                self.save_schedule(vec![("backups.daily", on.to_string())], if on { "Daily backups on".into() } else { "Daily backups off".into() });
+                self.save_now(vec![("backups.daily", on.to_string())], if on { "Daily backups on".into() } else { "Daily backups off".into() });
             }
             Msg::Keep(v) => {
                 ctl.focus(Some(&format!("keep-{v}")));
                 self.bk.keep = v.into();
                 if v != "custom" {
-                    self.save_schedule(vec![("backups.keepDays", v.to_string())], format!("Automatic backups are kept for {v} days"));
+                    self.save_now(vec![("backups.keepDays", v.to_string())], format!("Automatic backups are kept for {v} days"));
                 }
             }
             Msg::CustomInput(v) => {
@@ -960,7 +871,7 @@ impl ServerView {
                 let n = self.bk.custom.trim().parse::<u32>().ok().filter(|n| (1..=365).contains(n) && self.bk.custom.trim() == n.to_string());
                 match n {
                     None => self.bk.custom_error = "Enter 1 to 365 days.".into(),
-                    Some(n) if n != self.bk.keep_days => self.save_schedule(vec![("backups.keepDays", n.to_string())], format!("Automatic backups are kept for {n} days")),
+                    Some(n) if n != self.bk.keep_days => self.save_now(vec![("backups.keepDays", n.to_string())], format!("Automatic backups are kept for {n} days")),
                     Some(_) => {}
                 }
             }
@@ -982,21 +893,13 @@ impl ServerView {
                 self.st.draft.lan_address = v;
                 self.clear_errors();
             }
-            Msg::DraftDiscovery => {
-                self.st.draft.discovery = !self.st.draft.discovery;
-                self.clear_errors();
-            }
-            Msg::DraftAtSignIn => {
-                self.st.draft.at_sign_in = !self.st.draft.at_sign_in;
-                self.clear_errors();
-            }
-            Msg::DraftMinimized => {
-                self.st.draft.minimized = !self.st.draft.minimized;
-                self.clear_errors();
-            }
-            Msg::DraftKeep => {
-                self.st.draft.keep = !self.st.draft.keep;
-                self.clear_errors();
+            Msg::SignIn => {
+                let on = !self.config.as_ref().is_some_and(|c| c.settings.startup.at_sign_in);
+                let yes = "true".to_string();
+                self.save_now(
+                    vec![("startup.atSignIn", on.to_string()), ("startup.minimized", yes.clone()), ("startup.keepRunningWhenClosed", yes)],
+                    if on { "Starts with Windows".into() } else { "No longer starts with Windows".into() },
+                );
             }
             Msg::Discard => {
                 self.st.draft = self.st.saved.clone();

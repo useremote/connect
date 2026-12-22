@@ -15,8 +15,9 @@ import { ensureSetupSecret } from "../../dashboard/server/setup-secret.ts";
 import { holdMaintenance, MaintenanceError } from "../../dashboard/server/maintenance.ts";
 import { PrivateFileError, writePrivateFile } from "../../dashboard/server/private-files.ts";
 import { applyFix, FIXES, FixError, redact, redactText, runDiagnostics, type Check, type Context } from "../../dashboard/server/diagnostics.ts";
-import { LOG_FILE } from "../../dashboard/server/managed.ts";
+import { LOG_FILE, START_LOG } from "../../dashboard/server/managed.ts";
 import { ADDRESS_FILE, CliError, currentCrash, freePort, lastCrash, readAddress, serverState, startServer, stopServer, type Paths } from "./lifecycle.ts";
+import { markdown, privateHere, scrub } from "./report.ts";
 import { applyAutostart, launch, openFolderCommand, resources, revealCommand, signInCommand } from "./system.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -222,6 +223,7 @@ const HELP = `Usage: remote-server <command> [--json] [--data-dir <folder>]
   address seen                    Stop saying that the address changed
   diagnose [--fix] [--yes]        Check the server, network and data; --fix repairs what it can
   diagnose export [file]          Save a diagnostics report with secrets removed
+  diagnose report                 Print a short report to share, with names and addresses replaced
   fix <id> [--yes]                Run one repair from diagnose
   logs [count] [--follow]         Show recent log lines, or keep showing new ones
   backup create | list            Make a backup now, or list them
@@ -287,11 +289,11 @@ async function setup(paths: Paths, flags: Flags) {
   if (!MODES.includes(mode)) throw new CliError(`mode must be one of ${MODES.join(", ")}.`);
   const atSignIn = flags.values["at-sign-in"];
   if (atSignIn !== undefined && atSignIn !== "on" && atSignIn !== "off") throw new CliError("--at-sign-in is on or off.");
-  const before = settingsOrDefaults(paths).settings;
+  const { settings: before, exists } = settingsOrDefaults(paths);
   let next: ServerSettings = {
     ...defaultSettings(mode),
     startup: atSignIn ? { ...before.startup, atSignIn: atSignIn === "on" } : before.startup,
-    backups: before.backups,
+    backups: exists ? before.backups : { ...before.backups, keepDays: 30 },
     port: flags.values.port ? Number(flags.values.port) : before.port,
     publicUrl: mode === "proxy" ? flags.values["public-url"] ?? before.publicUrl : "",
     // Empty follows the router: the address is picked at each start.
@@ -407,6 +409,22 @@ function checkLines(checks: Check[]) {
   return checks.map((c) => `${label[c.status].padEnd(6)}${c.title.padEnd(20)}${c.detail}${c.fix ? `  [fix: remote-server fix ${c.fix.id}]` : ""}`);
 }
 
+async function report(paths: Paths): Promise<string> {
+  const { settings, error } = settingsOrDefaults(paths);
+  const status = statusData(paths);
+  const crash = status.stoppedUnexpectedly ? status.lastCrash : null;
+  let startLog: string[] = [];
+  if (status.state !== "running") try { startLog = readFileSync(join(paths.dataDir, START_LOG), "utf8").trim().split(/\r?\n/).filter(Boolean).slice(-20); } catch {}
+  let checks: Check[] | null = null;
+  try { checks = await runDiagnostics(context(paths)); } catch {}
+  return scrub(markdown({
+    ...versionInfo(), state: crash ? "stopped unexpectedly" : status.state, mode: settings.mode, port: settings.port, origin: status.origin,
+    atSignIn: settings.startup.atSignIn, daily: settings.backups.daily,
+    problems: [...(error ? [error] : []), ...(crash ? [`It stopped on its own at ${crash.at}.`] : []), ...(startLog.length ? ["The last start said:", "```text", ...startLog, "```"] : [])],
+    checks, log: readLogs(paths.dataDir, 50).map((e) => `${e.at.slice(0, 19)} ${e.level.toUpperCase()} ${e.text}`),
+  }), privateHere(paths.authFile));
+}
+
 async function fix(paths: Paths, id: string, flags: Flags): Promise<string> {
   const known = FIXES[id];
   if (!known) throw new CliError(`No fix called ${id}. Run "remote-server diagnose" to see them.`);
@@ -492,6 +510,10 @@ async function main(argv: string[]) {
       return done({}, []);
     }
     case "diagnose": {
+      if (sub === "report") {
+        const text = await report(paths);
+        return done({ markdown: text }, text);
+      }
       if (sub === "export") {
         const ctx = context(paths);
         const report = redact({ // The setup code is a secret too.

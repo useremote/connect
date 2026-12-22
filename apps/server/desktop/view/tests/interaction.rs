@@ -10,7 +10,7 @@ fn press(h: &mut Harness, key: Key) {
 #[test]
 fn backups_reopens_with_the_saved_retention() {
     for (flags, keep, days) in [("", "14", "14"), ("custom", "custom", "21")] {
-        let mut h = Harness::new("backups", flags);
+        let mut h = Harness::new("settings", flags);
         h.send(Msg::Keep("custom"));
         h.send(Msg::CustomInput("invalid".into()));
         h.send(Msg::CustomBlur);
@@ -24,7 +24,7 @@ fn backups_reopens_with_the_saved_retention() {
 
 #[test]
 fn custom_enter_then_blur_saves_only_once() {
-    let mut h = Harness::new("backups", "custom");
+    let mut h = Harness::new("settings", "custom");
     h.send(Msg::CustomInput("22".into()));
     h.send(Msg::Keep("custom"));
     press(&mut h, Key::Tab); // custom days
@@ -49,26 +49,29 @@ fn successful_save_resets_a_draft_even_if_config_is_unchanged() {
 }
 
 #[test]
-fn log_filter_arrows_follow_selection_and_wrap() {
-    let mut h = Harness::new("logs", "");
-    h.send(Msg::LogLevel("warn"));
-    press(&mut h, Key::Right);
-    assert_eq!(h.ui.app.log_level, "error");
-    press(&mut h, Key::Down);
-    assert_eq!(h.ui.app.log_level, "all");
-    press(&mut h, Key::Left);
-    assert_eq!(h.ui.app.log_level, "error");
-    press(&mut h, Key::Up);
-    assert_eq!(h.ui.app.log_level, "warn");
-    press(&mut h, Key::Tab);
-    press(&mut h, Key::Right);
-    assert_eq!(h.ui.app.log_level, "warn");
+fn start_with_windows_applies_at_once() {
+    let mut h = Harness::new("settings", "");
+    h.send(Msg::SignIn);
+    let calls = h.server.calls.lock().unwrap();
+    let sent = calls.iter().find(|(_, a)| a["args"][1] == "set").expect("a config set");
+    assert_eq!(sent.1["args"], serde_json::json!(["config", "set", "startup.atSignIn", "false", "startup.minimized", "true", "startup.keepRunningWhenClosed", "true"]));
+    assert!(!h.ui.app.dirty(), "nothing left to save");
+}
+
+#[test]
+fn the_report_is_shown_before_it_is_copied() {
+    let mut h = Harness::new("help", "");
+    h.send(Msg::CopyReport);
+    assert!(h.ui.app.report.as_deref().is_some_and(|r| r.starts_with("# Remote Server report")));
+    h.send(Msg::ReportCopy);
+    assert!(h.ui.app.report.is_none());
+    assert_eq!(h.ui.app.toasts.last().unwrap().title, "Report copied");
 }
 
 #[test]
 fn unrelated_messages_do_not_rearm_toast_timers() {
-    let mut h = Harness::new("logs", "");
-    h.send(Msg::Reply(remote_server_view::Op::SaveLogs, Ok(serde_json::json!(true))));
+    let mut h = Harness::new("overview", "");
+    h.send(Msg::Reply(remote_server_view::Op::ExportBackup, Ok(serde_json::json!(true))));
     let wake = h.ui.next_wake();
     // Make a duplicate timer observable before the existing polling timers.
     h.ui.app.toasts.last_mut().unwrap().until = Some(std::time::Instant::now());
@@ -88,19 +91,12 @@ fn truncated_values_are_hover_targets_at_both_window_sizes() {
         node.children.iter().find_map(|child| center(child, key))
     }
 
-    for (page, key) in [
-        ("logs", "log-message-0"),
-        ("diagnostics", "detail-settings"),
-        ("database", "db-path"),
-        ("settings", "status-Data folder"),
-        ("settings", "certificate-pin"),
-    ] {
+    {
+        let (page, key) = ("settings", "status-Data folder");
         for (width, height) in [(960.0, 680.0), (560.0, 420.0)] {
             let mut h = Harness::new(page, "");
             h.ui.resize((width, height), 1.0);
-            if page == "settings" {
-                h.ui.scroll_to("main-settings", 5000.0);
-            }
+            h.ui.scroll_to("main-settings", 5000.0);
             let (x, y) = center(h.ui.laid().unwrap(), key).unwrap_or_else(|| panic!("Missing {key}"));
             let poll = h.ui.next_wake().unwrap();
             h.ui.input(Input::Move(x, y));

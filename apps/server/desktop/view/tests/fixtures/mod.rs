@@ -61,10 +61,10 @@ impl Fixture {
             { "id": "disk", "area": "server", "title": "Disk space", "status": "pass", "detail": "182.4 GB free" },
             { "id": "port", "area": "network", "title": "Port 5173", "status": "pass", "detail": "Remote Server is listening on 192.168.1.20:5173" },
             { "id": "origin", "area": "network", "title": "Dashboard address", "status": "pass", "detail": "https://192.168.1.20:5173" },
-            { "id": "firewall", "area": "network", "title": "Windows Firewall", "status": "warn", "detail": "Other computers may be blocked from port 5173",
+            { "id": "firewall", "area": "network", "title": "Windows Firewall", "status": if self.has("passed") { "pass" } else { "warn" }, "detail": "Other devices may be blocked from port 5173",
               "fix": { "id": "allow-firewall", "label": "Allow", "needsConfirmation": true, "needsAdmin": true } },
             { "id": "public-url", "area": "network", "title": "Public address", "status": "skip", "detail": "Not used" },
-            { "id": "certificate", "area": "security", "title": "HTTPS certificate", "status": "pass", "detail": "Valid until 12/17/2028, self-signed, pinned by paired hosts" },
+            { "id": "certificate", "area": "security", "title": "HTTPS certificate", "status": "pass", "detail": "Valid until 12/17/2028, self-signed, pinned by paired devices" },
             { "id": "data-folder", "area": "data", "title": "Data folder", "status": "pass", "detail": "C:\\Users\\you\\AppData\\Local\\Remote\\dashboard" },
             { "id": "auth-file", "area": "data", "title": "Account data", "status": "pass", "detail": "auth.json, data schema 4 of 4" },
             { "id": "database", "area": "data", "title": "Database", "status": if self.has("dbfail") { "fail" } else { "pass" }, "detail": "1.2 MB, no problems found" },
@@ -72,35 +72,19 @@ impl Fixture {
             { "id": "owner", "area": "security", "title": "Owner account", "status": "pass", "detail": "Created" },
         ])
     }
-    fn logs(&self) -> Value {
-        if self.has("nologs") {
-            return json!([]);
-        }
-        let lines = [
-            ("info", "Remote 0.1.0 (Development) on https://192.168.1.20:5173 (listening on 192.168.1.20 and 127.0.0.1 port 5173, lan mode)"),
-            ("info", "Certificate pin _2GbcZKenzrO41npT6fg0QiwldgNvZx_4-hK4sqIi_o, valid until 2028-12-17."),
-            ("info", "LAN discovery is on: answering Remote Host on UDP port 47652 with https://192.168.1.20:5173."),
-            ("warn", "Update check failed: no release signing key is configured"),
-            ("error", "Backup failed: the disk is full"),
-            ("info", "Automatic backup remote-20261218-030012-automatic created."),
-        ];
-        Value::Array(
-            lines.iter().enumerate().map(|(i, (level, text))| json!({ "at": iso((48.0 - i as f64 * 8.0) * 60.0), "level": level, "text": text })).collect(),
-        )
-    }
     fn status(&self) -> Value {
         let stopped = self.has("stopped");
         let owner = self.has("owner");
         let code = "7K2M-QX4T-9RHV-B3NP-W8CJ-5FZD-YA6G-1EKS";
         json!({
             "name": "LIVING-ROOM-PC", "state": if stopped { "stopped" } else { "running" },
-            "uptimeSeconds": if stopped { Value::Null } else { json!(2 * 86400 + 14 * 3600 + 7 * 60) },
+            
             "mode": self.settings()["mode"], "origin": if self.has("proxy") { "https://remote.example.com" } else { "https://192.168.1.20:5173" },
-            "pin": "_2GbcZKenzrO41npT6fg0QiwldgNvZx_4-hK4sqIi_o", "connected": if self.has("one") { 1 } else { 3 },
+            "connected": if self.has("one") { 1 } else { 3 },
             "stoppedUnexpectedly": self.has("crash"), "addressChangedFrom": self.has("moved").then_some("192.168.1.9"), "cpuPercent": if stopped { Value::Null } else { json!(12) },
             "memoryPercent": if stopped { Value::Null } else { json!(34) }, "diskPercent": 58, "version": "0.1.0",
             "dataDir": "C:\\Users\\you\\AppData\\Local\\Remote\\dashboard",
-            "database": { "path": "C:\\Users\\you\\AppData\\Local\\Remote\\dashboard\\auth.json.activity.sqlite", "bytes": 1_245_184 },
+            "database": { "path": "C:\\Users\\you\\AppData\\Local\\Remote\\dashboard\\auth.json.activity.sqlite", "bytes": if self.has("nodb") { 0 } else { 1_245_184 } },
             "settingsError": if self.has("settingserror") { json!("server.json line 4: port must be a number") } else { Value::Null },
             "setupCode": if owner { json!(code) } else { Value::Null },
             "setupUrl": if owner { json!(format!("https://192.168.1.20:5173/#setup={code}")) } else { Value::Null },
@@ -129,13 +113,8 @@ impl Server for Fixture {
                 "primaryAddress": if self.has("nonet") { Value::Null } else { json!("192.168.1.20") },
             }),
             "diagnose" => json!({ "checks": self.checks() }),
+            "diagnose report" => json!({ "markdown": "# Remote Server report\n\nWhat I was trying to do: \n\n- Version: 0.1.0 (stable)\n- Server: running\n- Reached by: other devices at home, port 5173, https://[address]:5173\n\n## Tests that didn't pass\n\n- Windows Firewall (warn): Other devices may be blocked from port 5173\n" }),
             "backup list" => json!({ "backups": self.backups(), "dir": "backups" }),
-            "db" if self.has("nodb") => return Err("There is no database yet.".into()),
-            "db" => json!({
-                "path": "C:\\Users\\you\\AppData\\Local\\Remote\\dashboard\\auth.json.activity.sqlite", "bytes": 1_245_184,
-                "lastCheck": { "at": iso(41.0 * 60.0), "ok": true }, "lastCompact": { "at": iso(6.0 * 86400.0), "before": 1_512_000, "after": 1_245_184 },
-            }),
-            s if s.starts_with("logs") => json!({ "entries": self.logs() }),
             s if s.starts_with("setup") => json!({ "origin": "https://192.168.1.20:5173", "pin": null, "setupCode": "7K2M-QX4T-9RHV-B3NP-W8CJ-5FZD-YA6G-1EKS", "setupUrl": null }),
             _ => json!({ "ok": true }),
         })

@@ -6,31 +6,29 @@ mod fixtures;
 use fixtures::Harness;
 use remote_server_view::{Check, Msg};
 
-const SCENARIOS: [(&str, &str); 25] = [
+const SCENARIOS: [(&str, &str); 23] = [
     ("overview", "overview"),
     ("overview-owner", "overview+owner"),
     ("overview-stopped", "overview+stopped+crash+gaveup"),
     ("overview-banners", "overview+settingserror+crash"),
+    ("overview-moved", "overview+moved"),
     ("setup", "overview+setup"),
     ("setup-proxy", "overview+setup"),
     ("setup-nonet", "overview+setup+nonet"),
-    ("diagnostics", "diagnostics"),
-    ("diagnostics-bottom", "diagnostics"),
-    ("logs", "logs"),
-    ("logs-errors", "logs"),
-    ("logs-empty", "logs+nologs"),
-    ("database", "database"),
-    ("database-missing", "database+nodb"),
+    ("setup-done", "overview+setup"),
+    ("help", "help"),
+    ("help-passed", "help+passed"),
     ("backups", "backups"),
-    ("backups-custom", "backups+custom"),
-    ("backups-empty", "backups+nobackups"),
+    ("backups-empty", "backups+nobackups+nodb"),
     ("settings", "settings"),
-    ("settings-bottom", "settings"),
+    ("settings-bottom", "settings+custom"),
     ("settings-proxy", "settings+proxy"),
     ("settings-local", "settings+local"),
     ("settings-two", "settings+two"),
+    ("settings-unsaved", "settings"),
     ("dialog-stop", "overview"),
-    ("dialog-fix", "diagnostics"),
+    ("dialog-fix", "help"),
+    ("dialog-report", "help"),
     ("dialog-restore", "backups"),
 ];
 
@@ -47,7 +45,9 @@ fn harness(name: &str, hash: &str) -> Harness {
     let steps: Vec<Msg> = match name {
         "setup-proxy" => vec![Msg::SetupMode("proxy".into())],
         "setup-nonet" => vec![Msg::SetupMode("lan".into())],
-        "logs-errors" => vec![Msg::LogLevel("error")],
+        "setup-done" => vec![Msg::SetupGo],
+        "settings-unsaved" => vec![Msg::DraftPort("5200".into())],
+        "dialog-report" => vec![Msg::CopyReport],
         "dialog-stop" => vec![Msg::StopAsk],
         "dialog-fix" => vec![Msg::FixAsk(vec![firewall()])],
         "dialog-restore" => vec![Msg::RestoreAsk(Some("remote-20261218-030012-automatic".into()), "the backup from today at 11:24 AM".into())],
@@ -60,7 +60,6 @@ fn harness(name: &str, hash: &str) -> Harness {
         h.send(m);
     }
     match name {
-        "diagnostics-bottom" => h.ui.scroll_to("main-diagnostics", 5000.0),
         "settings-bottom" => h.ui.scroll_to("main-settings", 5000.0),
         _ => {}
     }

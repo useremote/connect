@@ -28,7 +28,7 @@ pub static QUITTING: AtomicBool = AtomicBool::new(false);
 pub const APP_ID: &str = env!("REMOTE_APP_ID");
 
 /// The CLI commands the window may run. `open` is left out: the app shows files itself.
-const ALLOWED: &[&str] = &["start", "stop", "restart", "status", "setup", "diagnose", "fix", "logs", "backup", "db", "config", "version", "address"];
+const ALLOWED: &[&str] = &["start", "stop", "restart", "status", "setup", "diagnose", "fix", "backup", "db", "config", "version", "address"];
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -155,15 +155,12 @@ fn cli_args(args: &[String]) -> Result<Vec<String>, String> {
     if !ALLOWED.contains(&first.as_str()) {
         return Err(format!("Not a Remote Server command: {first}"));
     }
-    if args.iter().any(|a| a == "--follow" || a == "-f") {
-        return Err("Follow logs in the console instead.".into());
-    }
     if args.iter().any(|a| a == "--data-dir" || a.starts_with("--data-dir=")) {
         return Err("The app always uses its own data folder.".into());
     }
     let words: Vec<&str> = args.iter().map(String::as_str).filter(|a| !a.starts_with("--")).collect();
     match words.as_slice() {
-        ["backup", "export", ..] | ["diagnose", "export", ..] => return Err("Use the app's Export button.".into()),
+        ["backup", "export", ..] | ["diagnose", "export", ..] => return Err("The app doesn't write to a path from the window.".into()),
         ["backup", "restore", id, ..] if !is_backup_id(id) => return Err("Restore from a file with the app's Restore from file button.".into()),
         _ => {}
     }
@@ -287,42 +284,11 @@ fn export_backup(id: String) -> Result<Option<String>, String> {
     run_cli_unchecked(args).map(|v| v.get("file").and_then(Value::as_str).map(str::to_string))
 }
 
-/// Saves a diagnostics report, secrets removed by the CLI, where the person chooses.
-fn export_diagnostics() -> Result<Option<String>, String> {
-    let name = format!("remote-server-diagnostics-{}.json", today());
-    let Some(path) = shell::save_dialog(&name, "Diagnostics report")? else { return Ok(None) };
-    let args = vec!["diagnose".to_string(), "export".into(), path.to_string_lossy().into_owned(), "--json".into()];
-    run_cli_unchecked(args).map(|v| v.get("file").and_then(Value::as_str).map(str::to_string))
-}
-
-/// Saves the log lines the window shows, where the person chooses.
-fn save_logs(text: String) -> Result<Option<String>, String> {
-    let Some(path) = shell::save_dialog("remote-server-logs.txt", "Text")? else { return Ok(None) };
-    std::fs::write(&path, text).map_err(|e| format!("Couldn't save {}: {e}", path.display()))?;
-    Ok(Some(path.to_string_lossy().into_owned()))
-}
-
 /// Restores a backup file the person picks. Answers the CLI's result, or None when they cancel.
 fn restore_backup_file() -> Result<Option<Value>, String> {
     let Some(path) = shell::open_dialog("Remote Server backup", "rsbak")? else { return Ok(None) };
     let args = vec!["backup".to_string(), "restore".into(), path.to_string_lossy().into_owned(), "--yes".into(), "--json".into()];
     run_cli_unchecked(args).map(Some)
-}
-
-/// Today's date as YYYY-MM-DD, in UTC, for file names.
-fn today() -> String {
-    let days = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() / 86400).unwrap_or(0) as i64;
-    // Civil from days (Howard Hinnant's algorithm).
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + i64::from(m <= 2);
-    format!("{y:04}-{m:02}-{d:02}")
 }
 
 /// Whether the window may open this address: an https page, or the dashboard on this computer over http.
@@ -351,43 +317,6 @@ fn open_url(url: String) -> Result<(), String> {
     }
 }
 
-/// The terminal that runs `remote-server logs --follow`: Windows Terminal, then PowerShell; Terminal.app; $TERMINAL
-/// or x-terminal-emulator. Paths are passed as arguments, never pasted into a script: AppleScript gets them as `argv`
-/// and quotes them itself (`quoted form of`), and PowerShell gets them single-quoted with quotes doubled.
-fn console_command(node: &str, cli: &str, wt: Option<&str>) -> (String, Vec<String>) {
-    if cfg!(windows) {
-        if let Some(wt) = wt {
-            (wt.into(), vec!["--title".into(), "Remote Server".into(), node.into(), cli.into(), "logs".into(), "--follow".into()])
-        } else {
-            (system_program(r"WindowsPowerShell\v1.0\powershell.exe"), vec!["-NoExit".into(), "-Command".into(), format!("& '{}' '{}' logs --follow", node.replace('\'', "''"), cli.replace('\'', "''"))])
-        }
-    } else if cfg!(target_os = "macos") {
-        let script = [
-            "on run argv",
-            "tell application \"Terminal\" to do script (quoted form of (item 1 of argv)) & \" \" & (quoted form of (item 2 of argv)) & \" logs --follow\"",
-            "end run",
-        ];
-        let mut args: Vec<String> = script.iter().flat_map(|line| ["-e".to_string(), line.to_string()]).collect();
-        args.push(node.into());
-        args.push(cli.into());
-        ("osascript".into(), args)
-    } else {
-        let term = std::env::var("TERMINAL").unwrap_or_else(|_| "x-terminal-emulator".into());
-        (term, vec!["-e".into(), node.into(), cli.into(), "logs".into(), "--follow".into()])
-    }
-}
-
-fn open_console() -> Result<(), String> {
-    let node = node_path()?.to_string_lossy().into_owned();
-    let cli = cli_path()?.to_string_lossy().into_owned();
-    // Windows Terminal is an app alias in this user's folder: where.exe (from System32) gives its full path.
-    let wt = if cfg!(windows) {
-        Command::new(system_program("where.exe")).arg("wt.exe").output().ok().filter(|o| o.status.success())
-            .and_then(|o| String::from_utf8_lossy(&o.stdout).lines().next().map(|l| l.trim().to_string())).filter(|p| Path::new(p).is_absolute())
-    } else { None };
-    spawn_detached(console_command(&node, &cli, wt.as_deref()))
-}
-
 fn set_keep_running(on: bool) {
     KEEP_RUNNING.store(on, Ordering::SeqCst);
 }
@@ -403,11 +332,8 @@ pub fn dispatch(cmd: &str, args: Value) -> Result<Value, String> {
         "open_data_folder" => open_data_folder().map(|_| Value::Null),
         "open_backups_folder" => open_backups_folder().map(|_| Value::Null),
         "export_backup" => to(export_backup(text("id")?)),
-        "export_diagnostics" => to(export_diagnostics()),
-        "save_logs" => to(save_logs(text("text")?)),
         "restore_backup_file" => restore_backup_file().map(|v| v.unwrap_or(Value::Null)),
         "open_url" => open_url(text("url")?).map(|_| Value::Null),
-        "open_console" => open_console().map(|_| Value::Null),
         "set_keep_running" => {
             set_keep_running(args.get("on").and_then(Value::as_bool).unwrap_or(true));
             Ok(Value::Null)
@@ -547,30 +473,13 @@ mod tests {
     }
 
     #[test]
-    fn macos_console_passes_paths_as_arguments() {
-        if cfg!(target_os = "macos") {
-            let (program, args) = console_command("/n\"ode", "/a b/it's\"; do shell script \"x", None);
-            assert_eq!(program, "osascript");
-            assert!(args.iter().filter(|a| a.as_str() != "-e").take(3).all(|a| !a.contains("it's")), "no path inside the script");
-            assert_eq!(&args[args.len() - 2..], &["/n\"ode".to_string(), "/a b/it's\"; do shell script \"x".to_string()]);
-        }
-    }
-
-    #[test]
-    fn today_is_a_date() {
-        let t = today();
-        assert_eq!(t.len(), 10);
-        assert!(t.starts_with("20"));
-    }
-
-    #[test]
     fn only_known_commands_run_and_json_is_added_here() {
         assert_eq!(cli_args(&["status".into()]).unwrap(), vec!["status", "--json"]);
         assert_eq!(cli_args(&["backup".into(), "list".into(), "--json".into()]).unwrap(), vec!["backup", "list", "--json"]);
         assert!(cli_args(&["open".into(), "data".into()]).is_err());
         assert!(cli_args(&["node".into()]).is_err());
         assert!(cli_args(&[]).is_err());
-        assert!(cli_args(&["logs".into(), "--follow".into()]).is_err());
+        assert!(cli_args(&["logs".into()]).is_err());
     }
 
     #[test]
@@ -582,10 +491,6 @@ mod tests {
             assert_eq!(open_file_plan(db, true).unwrap(), (system_program("explorer.exe"), vec![db.to_string()]));
             assert_eq!(open_file_plan(db, false).unwrap(), (system_program("rundll32.exe"), vec!["shell32.dll,OpenAs_RunDLL".to_string(), db.to_string()]));
             assert_eq!(folder_command(r"C:\Data").0, system_program("explorer.exe"));
-            let (program, args) = console_command(r"C:\node\node.exe", r"C:\it's\main.ts", None);
-            assert!(program.to_lowercase().ends_with(r"system32\windowspowershell\v1.0\powershell.exe") && Path::new(&program).is_file(), "{program}");
-            assert!(args[2].contains("'C:\\it''s\\main.ts' logs --follow"));
-            assert_eq!(console_command("node", "cli", Some(r"C:\Users\x\wt.exe")).0, r"C:\Users\x\wt.exe");
         }
     }
 

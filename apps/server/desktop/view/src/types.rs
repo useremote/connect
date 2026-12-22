@@ -26,7 +26,6 @@ pub struct Settings {
     pub port: u32,
     pub public_url: String,
     pub lan_address: String,
-    pub discovery: bool,
     pub startup: Startup,
     pub backups: BackupSettings,
 }
@@ -52,10 +51,8 @@ pub struct Database {
 pub struct Status {
     pub name: String,
     pub state: String,
-    pub uptime_seconds: Option<f64>,
     pub mode: String,
     pub origin: String,
-    pub pin: Option<String>,
     pub connected: u32,
     pub address_changed_from: Option<String>,
     pub stopped_unexpectedly: bool,
@@ -97,38 +94,6 @@ pub struct Check {
     pub status: String,
     pub detail: String,
     pub fix: Option<Fix>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct LogEntry {
-    pub at: String,
-    pub level: String,
-    pub text: String,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct DbCheck {
-    pub at: String,
-    pub ok: bool,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct DbCompact {
-    pub at: String,
-    pub before: f64,
-    pub after: f64,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct DbInfo {
-    pub path: String,
-    pub bytes: f64,
-    pub last_check: Option<DbCheck>,
-    pub last_compact: Option<DbCompact>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
