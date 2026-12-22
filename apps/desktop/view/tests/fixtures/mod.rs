@@ -1,4 +1,5 @@
-//! A host with fixed answers, one scenario per set of flags, the same as the reference harness for the web window.
+#![allow(dead_code)]
+//! A host with fixed answers, one scenario per set of flags. Switches a test uses are kept, as the real host does.
 
 use remote_host_view::{Host, HostView, Msg, Spawn};
 use remote_ui::kumo::theme::Mode;
@@ -8,21 +9,51 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
+const REPORT: &str = "# Remote Host report
+
+What I was trying to do:
+
+## Problem
+
+This computer couldn't share its screen: The display was turned off or removed.
+
+## Checks
+
+- Failed: Find the dashboard. <address> can't be found.
+- Passed: Streaming engine. Installed.
+
+## Versions
+
+- Remote Host 0.4.2 (stable)
+- Engine 0123456789ab
+- Windows 11 Home 10.0.26200
+
+## Last 3 log lines
+
+- 18:20:04 stream started
+- 18:24:11 stream ended: The display was turned off or removed.
+- 18:24:12 dashboard connected";
+
 pub struct Fixture {
     flags: Vec<String>,
     pub calls: Mutex<Vec<(String, Value)>>,
+    /// What the window changed, laid over the status.
+    changed: Mutex<Value>,
+    /// The next change fails with this.
+    pub refuse: Mutex<Option<String>>,
 }
 
 impl Fixture {
     pub fn new(scenario: &str) -> Self {
-        Fixture { flags: scenario.split('+').map(String::from).collect(), calls: Mutex::new(vec![]) }
+        Fixture { flags: scenario.split('+').map(String::from).collect(), calls: Mutex::new(vec![]), changed: Mutex::new(json!({})), refuse: Mutex::new(None) }
     }
     fn has(&self, f: &str) -> bool {
         self.flags.iter().any(|x| x == f)
     }
     pub fn status(&self) -> Value {
         let has = |f| self.has(f);
-        json!({
+        let level = if has("admin") || has("elevated") { "administrative" } else if has("view") { "view" } else { "control" };
+        let mut status = json!({
             "device": { "name": "LIVING-ROOM-PC", "type": "desktop", "synced": true },
             "systemName": "LIVING-ROOM-PC",
             "running": has("running"),
@@ -32,53 +63,66 @@ impl Fixture {
             "streaming": has("streaming"),
             "viewer": if has("streaming") { json!("Ada Lovelace") } else { Value::Null },
             "participants": if has("participants") { json!([{ "id": "p1", "name": "Ada Lovelace", "seat": "control" }, { "id": "p2", "name": "Grace Hopper", "seat": "view" }]) } else { json!([]) },
-            "startup": true,
-            "startupMinimized": true,
+            "startup": !has("setup"),
             "locked": has("locked"),
-            "held": has("locked"),
+            "held": has("locked") || has("held"),
+            "occupied": has("streaming") || has("consent"),
+            "prompt": if has("consent") { json!({ "id": "c1", "viewer": "Ada Lovelace", "access": "control", "clipboard": true, "elevated": true, "expiresAt": self.unix_time() + 28.0 }) } else { Value::Null },
+            "elevated": has("elevated"),
             "settings": {
-                "lockShortcut": "Ctrl+Alt+Shift+L", "autoEngine": false, "keepInTray": true, "notifyViewers": true, "askBeforeConnect": false, "shareHealth": true,
+                "lockShortcut": if has("bare") { Value::Null } else { json!("Ctrl+Alt+Shift+L") }, "allowConnections": !has("closed"), "keepAwake": false, "notifyViewers": true, "askBeforeConnect": false, "shareHealth": true,
                 "wakeOthers": true, "allow": { "input": true, "elevated": true, "displays": true, "clipboard": true, "files": true, "audio": true }, "updateChannel": "stable"
             },
             "settingsProblem": null,
             "buildChannel": "stable",
             "powerSettings": { "editable": true, "allowed": ["restart"], "supported": ["restart", "sleep", "shutdown"] },
-            "terminal": { "editable": true, "allowed": false, "supported": true, "elevated": false, "active": if has("terminal") { json!({ "owner": "Ada Lovelace", "since": 0 }) } else { Value::Null } },
+            "transfer": { "clipboardIn": true, "clipboardOut": true, "filesIn": false, "filesOut": true },
+            "terminal": { "editable": true, "allowed": false, "supported": true, "elevated": has("elevated"), "active": if has("terminal") { json!({ "owner": "Ada Lovelace", "since": 0 }) } else { Value::Null } },
             "wake": { "adapters": [{ "mac": "3C:7C:3F:1A:2B:4D", "media": "wired", "ipv4": "192.168.1.20", "prefix": 24, "magic": "enabled", "armed": true }], "fastStartup": true },
-            "engineVersion": "af3791dc4e2b9a7c1d0e",
+            "engineProblem": if has("engine") { json!("The display was turned off or removed.") } else { Value::Null },
             "problem": if has("problem") { json!("Can't reach the dashboard. Remote Host keeps trying every few seconds.") } else { Value::Null },
             "dashboard": if has("unpaired") { Value::Null } else { json!("https://remote.example.com") },
             "dashboardFixed": false,
-            "level": "control",
-            "levelSaved": "control",
+            "level": level,
+            "levelSaved": if has("raised") { "administrative" } else { level },
             "levelUnlocked": has("unlocked"),
             "levelOffer": if has("offer") { json!("administrative") } else { Value::Null },
             "pendingLink": false,
             "askFirst": has("ask"),
             "temporary": has("temporary"),
             "levelNotice": if has("notice") { json!(["the remote terminal", "administrator windows"]) } else { json!([]) },
-        })
+        });
+        for (key, value) in self.changed.lock().unwrap().as_object().unwrap() {
+            status[key] = value.clone();
+        }
+        status
     }
 }
 
 impl Host for Fixture {
     fn invoke(&self, cmd: &str, args: Value) -> Result<Value, String> {
-        self.calls.lock().unwrap().push((cmd.to_string(), args));
-        Ok(match cmd {
-            "status" | "finish_setup" | "edit_device" | "save_settings" | "set_startup" => self.status(),
-            "consent_status" => {
-                if self.has("consent") {
-                    json!({ "id": "c1", "viewer": "Ada Lovelace", "access": "control", "clipboard": true, "elevated": true, "expiresAt": self.unix_time() + 28.0 })
-                } else {
-                    Value::Null
-                }
+        self.calls.lock().unwrap().push((cmd.to_string(), args.clone()));
+        let change = match cmd {
+            "save_settings" => Some(("settings", args["settings"].clone())),
+            "set_transfer_policy" => Some(("transfer", args["policy"].clone())),
+            "set_startup" => Some(("startup", args["enabled"].clone())),
+            "finish_setup" => Some(("setupComplete", json!(true))),
+            _ => None,
+        };
+        if let Some((key, value)) = change {
+            if let Some(e) = self.refuse.lock().unwrap().take() {
+                return Err(e);
             }
+            self.changed.lock().unwrap()[key] = value;
+        }
+        Ok(match cmd {
+            "status" | "finish_setup" | "edit_device" | "save_settings" | "set_startup" | "set_transfer_policy" | "set_connections" | "set_power_permission" | "set_terminal_permission" => self.status(),
+            "report" => json!(REPORT),
             "check_update" => json!({
                 "current": "0.4.2", "buildChannel": "stable", "installable": true, "check": 1,
                 "releases": if self.has("update") { json!([{ "version": "0.5.0", "name": "Remote 0.5.0", "url": "https://example.com", "publishedAt": "2026-12-10T10:00:00Z",
                     "notes": "## Changes\n\n- Faster pairing\n- Clearer `consent` prompts\n\nFixes a crash when the display changes." }]) } else { json!([]) },
             }),
-            "transfer_status" | "set_transfer_policy" => json!({ "policy": { "clipboardIn": true, "clipboardOut": true, "filesIn": false, "filesOut": true } }),
             "virtual_display_status" | "set_virtual_display_dashboard" => json!({ "dashboard": true, "supported": true }),
             "vdd_status" => json!("installed"),
             "take_settings_request" => json!(self.has("settings")),

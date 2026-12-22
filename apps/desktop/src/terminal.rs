@@ -175,11 +175,11 @@ pub fn save_permission(dir: Option<&Path>, enabled: bool) -> Result<(), String> 
 #[serde(rename_all = "camelCase")]
 pub struct LocalSettings {
     editable: bool,
-    allowed: bool,
+    pub allowed: bool,
     supported: bool,
     /// Remote runs as administrator, so the terminal is refused.
     elevated: bool,
-    active: Option<ActiveView>,
+    pub active: Option<ActiveView>,
 }
 
 pub fn local_settings(dir: Option<&Path>) -> LocalSettings {
@@ -513,6 +513,7 @@ impl Terminals {
         let mut s = shared();
         if s.generation == self.generation {
             s.active = view;
+            crate::changed();
         }
     }
 
@@ -684,6 +685,7 @@ impl Drop for Terminals {
         if s.generation == self.generation {
             s.active = None;
             s.control = None;
+            crate::changed();
         }
     }
 }

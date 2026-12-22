@@ -68,6 +68,7 @@ pub fn request(id: &str, data: &serde_json::Value, local: Permissions) -> onesho
     let (prompt, allowed) = offer(id, viewer, data, local);
     *slot = Some(Waiting { prompt, allowed, deadline: Instant::now() + WAIT, send });
     drop(slot);
+    crate::changed();
     crate::shell::show_main();
     recv
 }
@@ -77,6 +78,7 @@ pub fn withdraw(id: &str) {
     let mut slot = WAITING.lock().unwrap_or_else(|e| e.into_inner());
     if slot.as_ref().is_some_and(|w| w.prompt.id == id) {
         if let Some(w) = slot.take() { let _ = w.send.send(None); }
+        crate::changed();
     }
 }
 
@@ -85,6 +87,7 @@ pub fn consent_answer(id: String, allow: bool, clipboard: bool, elevated: bool) 
     let waiting = {
         let mut slot = WAITING.lock().unwrap_or_else(|e| e.into_inner());
         if slot.as_ref().is_none_or(|w| w.prompt.id != id) { return Err("This request ended.".into()); }
+        crate::changed();
         slot.take().unwrap()
     };
     let valid = Instant::now() < waiting.deadline && !settings::locked();

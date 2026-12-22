@@ -2,15 +2,16 @@
 //! host's commands sit behind [`Host`], called off the window thread through [`Spawn`], so the same views run in
 //! the app and in tests with fixtures.
 //!
-//! The behavior follows the earlier web window step for step: status every second, the consent prompt every half
-//! second, an update check every 30 minutes, a draft of settings saved together, and toasts for what happened.
+//! The host says when something changed and the window then reads its status, so nothing runs on a timer except the
+//! countdown of a consent prompt and an update check every 30 minutes, both only while the window is shown. Settings
+//! apply as they are switched, one after another.
 
 pub mod notes;
 pub mod types;
 mod view;
 
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 pub use types::*;
@@ -47,9 +48,9 @@ const CHECK_EVERY: Duration = Duration::from_secs(30 * 60);
 const TOAST_TIME: Duration = Duration::from_secs(5);
 
 pub const LEVELS: [(&str, &str, &str); 3] = [
-    ("view", "View only", "People can watch the screen. No keyboard, mouse, file changes, terminal or power actions."),
-    ("control", "Control", "Keyboard, mouse, clipboard and files as allowed in Settings. No administrator windows or terminal."),
-    ("administrative", "Administrative", "Also administrator windows, Ctrl+Alt+Del and the remote terminal, when allowed in Settings."),
+    ("view", "View only", "People can watch the screen. No keyboard, mouse, files, commands or power."),
+    ("control", "Control", "Keyboard, mouse, copy and paste, and files. No programs that run as administrator, and no commands."),
+    ("administrative", "Administrative", "Also commands in the remote terminal, and programs that run as administrator while Remote Host does too."),
 ];
 
 pub fn level_label(level: &str) -> &'static str {
@@ -62,31 +63,7 @@ fn level_rank(level: &str) -> usize {
     LEVELS.iter().position(|l| l.0 == level).unwrap_or(1)
 }
 
-pub const POWER_ACTIONS: [(&str, &str); 3] = [("restart", "Allow restart"), ("sleep", "Allow sleep"), ("shutdown", "Allow shut down")];
-pub const TRANSFER_ROWS: [(&str, &str); 4] = [
-    ("clipboardIn", "Let viewers change the clipboard"),
-    ("clipboardOut", "Let viewers read the clipboard"),
-    ("filesOut", "Let the dashboard browse and download files"),
-    ("filesIn", "Let the dashboard add and change files"),
-];
-pub const SETUP_STEPS: [&str; 5] = ["Set up Remote Host", "Choose permissions", "Virtual display driver", "Pair with a dashboard", "Setup complete"];
-pub const SETUP_PERMISSIONS: [(&str, &str); 6] = [
-    ("terminal", "Remote terminal"),
-    ("clipboard", "Clipboard sharing"),
-    ("files", "Dashboard file manager"),
-    ("power", "Remote power controls"),
-    ("wake", "Wake on LAN"),
-    ("displays", "Virtual displays"),
-];
-pub const TERMINAL_HINT: &str = "The dashboard owner can run commands as your Windows account.";
-
-fn preset(name: &str) -> &'static [&'static str] {
-    match name {
-        "full" => &["terminal", "clipboard", "files", "power", "wake", "displays"],
-        "balanced" => &["clipboard", "files", "wake"],
-        _ => &[],
-    }
-}
+pub const SETUP_STEPS: [&str; 3] = ["Name this computer", "Pair with your dashboard", "Keep it reachable"];
 
 pub fn channel_label(c: &str) -> &'static str {
     match c {
@@ -99,39 +76,35 @@ pub fn channel_label(c: &str) -> &'static str {
 /// What a background call was for, so its answer lands in the right place.
 #[derive(Clone, Debug)]
 pub enum Op {
-    /// A status read; dropped when a save started since (`version` is older).
+    /// A status read; dropped when a settings change started since (`version` is older).
     Status(u64),
     /// The first status read: a failure is reported.
     FirstStatus,
-    /// A command that answers with the status, with its busy state and failure notice.
-    Act { kind: Busy, failure: String, success: Option<String> },
+    /// A command that answers with the status, with its failure notice.
+    Act { failure: &'static str, success: Option<&'static str> },
     Lock,
-    Unlock,
-    Power { stopping: bool },
     Unpair,
-    Export,
     EndParticipant(String),
     EndTerminal,
     SettingsTab(bool, u64),
     SettingsRequest,
     PairLink,
-    Transfer(u64),
-    Save,
+    Change,
     UpdateCheck { id: u64, manual: bool },
     Install,
     OpenRelease,
     PairCheck,
     Pair,
     EditDevice,
-    Consent,
     ConsentAnswer,
     VdPolicy,
     VdSet,
     Driver,
     DriverChange { installed: bool },
     DriverRestart,
-    SetupAdvance(usize),
-    LevelNotice { allow: bool },
+    SetupAdvance,
+    SetupFinish,
+    LevelNotice,
     LevelOffer { apply: bool },
     LevelChange { raising: bool },
     LevelDriver,
@@ -139,23 +112,25 @@ pub enum Op {
     LevelRemoveDriver,
     Checks,
     Fix,
+    Report,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Busy {
-    Power,
-    Pair,
+    Connections,
+    Reconnect,
     Unpair,
-    Export,
     Lock,
+    Admin,
 }
 
 #[derive(Clone, Debug)]
 pub enum Msg {
     /// Send once when the window opens: the first reads and the timers.
     Start,
+    /// The host has something new to show, or the window came back.
+    Changed,
     // Timers and the window.
-    Tick,
     ConsentTick,
     UpdateTick,
     ToastTick,
@@ -171,7 +146,8 @@ pub enum Msg {
     OpenSettings,
     BackHome,
     // Home.
-    Power,
+    Connections,
+    Reconnect,
     EditOpen(bool),
     PairOpen(bool),
     UnpairOpen(bool),
@@ -181,28 +157,28 @@ pub enum Msg {
     UnlockConfirm,
     EndParticipant(String, String),
     EndTerminal,
-    VdToggle,
-    // Settings draft.
+    // Settings, each applied at once.
     Startup,
-    Minimized,
-    AutoEngine,
-    KeepInTray,
+    KeepAwake,
     Notify,
     Channel(String),
     AskFirst,
-    Allow(&'static str),
+    Sound,
+    Displays,
+    VdToggle,
     ShareHealth,
-    TransferToggle(&'static str),
-    TerminalToggle,
-    PowerToggle(&'static str),
+    /// Copy and paste, and which way it goes: "both", "in" (to this computer), "out" or "off".
+    Clipboard(&'static str),
+    /// The same for files.
+    Files(&'static str),
+    Terminal,
+    Power,
     WakeOthers,
-    LockShortcut(String),
-    ResetOpen(bool),
-    ResetConfirm,
-    Discard,
-    SaveChanges,
-    Export,
-    OpenSetup,
+    /// Start or stop waiting for the keys of the lock shortcut.
+    ShortcutRecord(bool),
+    Shortcut(Option<String>),
+    Advanced,
+    RunAsAdmin,
     // Updates.
     CheckNow,
     LogOpen(bool),
@@ -230,11 +206,10 @@ pub enum Msg {
     DriverRestart,
     // Setup.
     SetupName(String),
-    SetupPreset(&'static str),
-    SetupToggle(&'static str),
+    SetupStartup,
+    SetupAwake,
     SetupBack,
     SetupNext,
-    SetupCancel,
     // Level.
     LevelNotice(bool),
     LevelOffer(bool),
@@ -244,7 +219,10 @@ pub enum Msg {
     LevelLock,
     OfferRemoval(bool),
     RemoveDriver,
-    // Tests.
+    // Tests and the report.
+    ChecksOpen(bool),
+    ReportOpen(bool),
+    ReportCopy,
     RunChecks,
     FixQuick,
     FixOne(String),
@@ -252,30 +230,6 @@ pub enum Msg {
     AskConfirm,
     /// Nothing to do (a disabled control).
     None,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct LocalDraft {
-    pub lock_shortcut: Option<Option<String>>,
-    pub auto_engine: Option<bool>,
-    pub keep_in_tray: Option<bool>,
-    pub notify_viewers: Option<bool>,
-    pub ask_before_connect: Option<bool>,
-    pub share_health: Option<bool>,
-    pub wake_others: Option<bool>,
-    pub update_channel: Option<String>,
-}
-
-/// Unsaved settings changes.
-#[derive(Clone, Debug, Default)]
-pub struct Draft {
-    pub local: LocalDraft,
-    pub allow: HashMap<&'static str, bool>,
-    pub transfer: HashMap<&'static str, bool>,
-    pub power: HashMap<&'static str, bool>,
-    pub terminal: Option<bool>,
-    pub startup: Option<bool>,
-    pub minimized: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -306,6 +260,10 @@ pub struct Updates {
     pub installing: bool,
     pub downgrade_open: bool,
     pub runs: u64,
+    /// When the last check started, to repeat it only once it is old.
+    started: Option<Instant>,
+    /// UpdateTick is on its way.
+    timer: bool,
     pub channel: Option<Option<String>>,
 }
 
@@ -323,10 +281,8 @@ pub struct Setup {
     pub name: String,
     pub busy: bool,
     pub error: String,
-    pub preset: String,
-    pub choices: HashMap<&'static str, bool>,
-    pub transfer: Option<TransferPolicy>,
-    pub displays: Option<VirtualDisplayPolicy>,
+    pub startup: Option<bool>,
+    pub keep_awake: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -345,6 +301,7 @@ pub struct Level {
 
 #[derive(Clone, Debug, Default)]
 pub struct Checks {
+    pub open: bool,
     pub results: Option<Vec<TestResult>>,
     pub busy: Option<&'static str>,
     pub asking: Option<Fix>,
@@ -359,6 +316,21 @@ pub struct Consent {
     pub now: f64,
 }
 
+/// Copy report: the text is shown before it can be copied.
+#[derive(Clone, Debug, Default)]
+pub struct Report {
+    pub open: bool,
+    pub text: Option<String>,
+}
+
+/// What the banner on Home says, and what helps.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Problem {
+    pub title: &'static str,
+    pub detail: String,
+    pub reconnect: bool,
+}
+
 /// The whole window's state.
 pub struct HostView {
     host: Arc<dyn Host>,
@@ -367,20 +339,21 @@ pub struct HostView {
     pub status: Option<Status>,
     pub settings_open: bool,
     view_change: u64,
-    pub draft: Draft,
-    pub saving_settings: bool,
-    pub save_problem: String,
-    pub transfer: Option<TransferPolicy>,
+    /// Settings changes waiting their turn, and whether one is being made.
+    changes: VecDeque<(&'static str, Value)>,
     saving: bool,
     status_version: u64,
+    /// A status read is on its way, and whether something changed since it started.
+    reading: bool,
+    read_again: bool,
+    /// The next keys pressed become the lock shortcut.
+    pub recording: bool,
+    pub advanced: bool,
     pub busy: Option<Busy>,
     pub unlock_open: bool,
-    pub reset_open: bool,
     pub edit_open: bool,
     pub pair_open: bool,
-    pub setup_open: bool,
     pub unpair_open: bool,
-    pub exported: Option<String>,
     pub pair_link: Option<PairLink>,
     taking_link: bool,
     streaming_before: Option<bool>,
@@ -393,6 +366,7 @@ pub struct HostView {
     pub setup: Option<Setup>,
     pub level: Level,
     pub checks: Checks,
+    pub report: Report,
     pub consent: Consent,
     pub toasts: Vec<Toast>,
     next_toast: u64,
@@ -403,6 +377,8 @@ pub struct HostView {
     seen_pair_open: bool,
     seen_edit_open: bool,
     focus_next: Option<&'static str>,
+    /// A prompt just appeared: bring the window up and start its countdown.
+    consent_new: bool,
     on_close: Option<CloseHook>,
 }
 
@@ -427,20 +403,18 @@ impl HostView {
             status: None,
             settings_open: false,
             view_change: 0,
-            draft: Draft::default(),
-            saving_settings: false,
-            save_problem: String::new(),
-            transfer: None,
+            changes: VecDeque::new(),
             saving: false,
             status_version: 0,
+            reading: false,
+            read_again: false,
+            recording: false,
+            advanced: false,
             busy: None,
             unlock_open: false,
-            reset_open: false,
             edit_open: false,
             pair_open: false,
-            setup_open: false,
             unpair_open: false,
-            exported: None,
             pair_link: None,
             taking_link: false,
             streaming_before: None,
@@ -453,6 +427,7 @@ impl HostView {
             setup: None,
             level: Level::default(),
             checks: Checks::default(),
+            report: Report::default(),
             consent: Consent { now, ..Default::default() },
             toasts: vec![],
             next_toast: 0,
@@ -462,6 +437,7 @@ impl HostView {
             seen_pair_open: false,
             seen_edit_open: false,
             focus_next: None,
+            consent_new: false,
             on_close: None,
         }
     }
@@ -469,12 +445,22 @@ impl HostView {
     fn start(&mut self, ctl: &mut Ctl<Msg>) {
         self.call(Op::FirstStatus, "status", json!({}), false);
         self.call(Op::SettingsRequest, "take_settings_request", json!({}), false);
-        self.call(Op::Consent, "consent_status", json!({}), false);
-        self.run_update_check(false);
-        ctl.after(Duration::from_secs(1), Msg::Tick);
-        ctl.after(Duration::from_millis(500), Msg::ConsentTick);
-        ctl.after(CHECK_EVERY, Msg::UpdateTick);
+        self.keep_checking(ctl);
         self.reconcile();
+    }
+
+    /// An update check when the last one is 30 minutes old, repeated while the window is shown.
+    fn keep_checking(&mut self, ctl: &mut Ctl<Msg>) {
+        if self.updates.timer || !ctl.is_visible() {
+            return;
+        }
+        let mut age = self.updates.started.map_or(CHECK_EVERY, |at| at.elapsed());
+        if age >= CHECK_EVERY {
+            self.run_update_check(false);
+            age = Duration::ZERO;
+        }
+        self.updates.timer = true;
+        ctl.after((CHECK_EVERY - age).max(Duration::from_secs(1)), Msg::UpdateTick);
     }
 
     // ------------------------------------------------------------ calls
@@ -508,10 +494,48 @@ impl HostView {
         self.toasts.push(Toast { id: self.next_toast, title: title.into(), description: Some(error.into()), error: true, until: None });
     }
 
-    fn refresh(&self) {
-        if !self.saving {
-            self.call(Op::Status(self.status_version), "status", json!({}), false);
+    /// Reads the status, one read at a time, so an older answer never lands after a newer one.
+    fn refresh(&mut self) {
+        if self.saving {
+            return;
         }
+        if self.reading {
+            self.read_again = true;
+            return;
+        }
+        self.reading = true;
+        self.call(Op::Status(self.status_version), "status", json!({}), false);
+    }
+
+    /// Applies one setting: shown at once, made on the host after the ones before it.
+    fn change(&mut self, cmd: &'static str, args: Value) {
+        self.status_version += 1;
+        self.changes.push_back((cmd, args));
+        self.next_change();
+    }
+
+    fn next_change(&mut self) {
+        if self.saving {
+            return;
+        }
+        if let Some((cmd, args)) = self.changes.pop_front() {
+            self.saving = true;
+            self.call(Op::Change, cmd, args, false);
+        }
+    }
+
+    fn change_settings(&mut self, change: impl FnOnce(&mut Settings)) {
+        let Some(s) = &mut self.status else { return };
+        change(&mut s.settings);
+        let settings = json!({ "settings": s.settings });
+        self.change("save_settings", settings);
+    }
+
+    fn change_transfer(&mut self, change: impl FnOnce(&mut TransferPolicy)) {
+        let Some(s) = &mut self.status else { return };
+        change(&mut s.transfer);
+        let policy = json!({ "policy": s.transfer });
+        self.change("set_transfer_policy", policy);
     }
 
     fn navigate(&mut self, open: bool) {
@@ -535,6 +559,11 @@ impl HostView {
             self.taking_link = true;
             self.call(Op::PairLink, "take_pair_link", json!({}), false);
         }
+        let asked = |p: &Option<Prompt>| p.as_ref().map(|p| p.id.clone());
+        if asked(&s.prompt) != asked(&self.consent.prompt) {
+            self.consent = Consent { prompt: s.prompt.clone(), now: self.host.unix_time(), ..Default::default() };
+            self.consent_new = s.prompt.is_some();
+        }
         self.status = Some(s);
     }
 
@@ -546,93 +575,38 @@ impl HostView {
 
     // ------------------------------------------------------------ derived
 
-    pub fn running(&self) -> bool {
-        self.status.as_ref().is_some_and(|s| s.running)
-    }
-
-    pub fn settings_busy(&self) -> bool {
-        self.status.is_none() || self.running() || self.saving_settings
-    }
-
-    /// Saved settings with the draft over them.
-    pub fn settings(&self) -> Option<Settings> {
-        let saved = &self.status.as_ref()?.settings;
-        let mut s = saved.clone();
-        let d = &self.draft.local;
-        if let Some(v) = &d.lock_shortcut {
-            s.lock_shortcut = v.clone();
-        }
-        macro_rules! over {
-            ($($f:ident),*) => { $(if let Some(v) = d.$f { s.$f = v; })* };
-        }
-        over!(auto_engine, keep_in_tray, notify_viewers, ask_before_connect, share_health, wake_others);
-        if let Some(c) = &d.update_channel {
-            s.update_channel = c.clone();
-        }
-        for (k, v) in &self.draft.allow {
-            match *k {
-                "input" => s.allow.input = *v,
-                "elevated" => s.allow.elevated = *v,
-                "displays" => s.allow.displays = *v,
-                "clipboard" => s.allow.clipboard = *v,
-                "files" => s.allow.files = *v,
-                _ => s.allow.audio = *v,
-            }
-        }
-        Some(s)
-    }
-
-    pub fn startup(&self) -> bool {
-        self.draft.startup.or(self.status.as_ref().map(|s| s.startup)).unwrap_or(false)
-    }
-    pub fn minimized(&self) -> bool {
-        self.draft.minimized.or(self.status.as_ref().map(|s| s.startup_minimized)).unwrap_or(false)
-    }
-    pub fn terminal_allowed(&self) -> bool {
-        self.draft.terminal.or(self.status.as_ref().and_then(|s| s.terminal.as_ref().map(|t| t.allowed))).unwrap_or(false)
-    }
-    pub fn transfer_policy(&self) -> Option<TransferPolicy> {
-        let mut t = self.transfer?;
-        for (k, v) in &self.draft.transfer {
-            t.set(k, *v);
-        }
-        Some(t)
-    }
-
-    fn local_changed(&self) -> bool {
-        let (Some(s), Some(saved)) = (self.settings(), self.status.as_ref().map(|s| &s.settings)) else { return false };
-        let mut a = s;
-        a.lock_shortcut = a.lock_shortcut.map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
-        a != *saved
-    }
-    fn startup_changed(&self) -> bool {
-        self.status.as_ref().is_some_and(|s| self.startup() != s.startup || (self.startup() && self.minimized() != s.startup_minimized))
-    }
-    fn terminal_changed(&self) -> bool {
-        self.status.as_ref().and_then(|s| s.terminal.as_ref()).is_some_and(|t| self.terminal_allowed() != t.allowed)
-    }
-    fn transfer_changed(&self) -> bool {
-        match (self.transfer, self.transfer_policy()) {
-            (Some(t), Some(p)) => TRANSFER_ROWS.iter().any(|(k, _)| p.get(k) != t.get(k)),
-            _ => false,
-        }
-    }
-    fn power_changes(&self) -> Vec<(&'static str, bool)> {
-        POWER_ACTIONS
-            .iter()
-            .filter_map(|(a, _)| {
-                let v = *self.draft.power.get(a)?;
-                let allowed = self.status.as_ref().is_some_and(|s| s.power_settings.allowed.iter().any(|x| x == a));
-                (v != allowed).then_some((*a, v))
-            })
-            .collect()
-    }
-    pub fn dirty(&self) -> bool {
-        self.local_changed() || self.startup_changed() || self.terminal_changed() || self.transfer_changed() || !self.power_changes().is_empty()
+    /// Whether a switch can't be used now: the status isn't read yet, or it would allow more while someone is connected
+    /// (the host refuses that too). `allows` is what the switch does when used.
+    pub fn held_back(&self, allows: bool) -> bool {
+        self.status.as_ref().is_none_or(|s| s.occupied && allows)
     }
 
     pub fn show_setup(&self) -> bool {
-        self.status.as_ref().is_some_and(|s| if self.settings_open { self.setup_open } else { !s.setup_complete })
+        !self.settings_open && self.status.as_ref().is_some_and(|s| !s.setup_complete)
+    }
+
+    /// Setup's switches as they will be saved. A paired computer starts with Windows unless the person says no.
+    pub fn setup_startup(&self) -> bool {
+        self.setup.as_ref().and_then(|s| s.startup).unwrap_or_else(|| self.status.as_ref().is_some_and(|s| s.startup || s.paired))
+    }
+    pub fn setup_awake(&self) -> bool {
+        self.setup.as_ref().and_then(|s| s.keep_awake).unwrap_or_else(|| self.status.as_ref().is_some_and(|s| s.settings.keep_awake))
+    }
+
+    /// What stands in the way right now, the most urgent first. The emergency lock has its own banner.
+    pub fn problem(&self) -> Option<Problem> {
+        let s = self.status.as_ref().filter(|s| !s.locked)?;
+        let problem = |title, detail: &str| Some(Problem { title, detail: detail.into(), reconnect: false });
+        if s.held {
+            return Some(Problem { title: "Disconnected on this computer", detail: "Nobody can connect until you reconnect.".into(), reconnect: true });
+        }
+        if let Some(e) = &s.engine_problem {
+            return problem("This computer couldn't share its screen", e);
+        }
+        if let Some(e) = &s.problem {
+            return problem(if s.paired { "Not connected to your dashboard" } else { "This computer isn't paired any more" }, e);
+        }
+        s.settings_problem.as_ref().and_then(|e| problem("Settings need a look", e))
     }
 
     /// Releases offered for install by the last check.
@@ -650,13 +624,9 @@ impl HostView {
         matches!(self.driver.status.as_deref(), Some(s) if !matches!(s, "unavailable" | "not_installed" | "not_supported"))
     }
 
-    /// Whether the driver row is on screen (settings, or setup's driver step).
+    /// Whether the driver row is on screen.
     fn driver_visible(&self) -> bool {
-        if self.show_setup() {
-            self.setup.as_ref().is_some_and(|s| s.step == 2)
-        } else {
-            self.settings_open
-        }
+        self.settings_open && self.advanced
     }
 
     /// Start and reset what appears, as the web window's components did when they mounted.
@@ -665,14 +635,11 @@ impl HostView {
         if self.seen_main != Some(main) {
             self.seen_main = Some(main);
             self.level = Level::default();
-            self.checks = Checks::default();
             self.vd = None;
-            self.call(Op::VdPolicy, "virtual_display_status", json!({}), false);
+            self.recording = false;
             if main {
+                self.call(Op::VdPolicy, "virtual_display_status", json!({}), false);
                 self.focus_next = Some("settings-heading");
-                if !self.saving {
-                    self.call(Op::Transfer(self.status_version), "transfer_status", json!({}), false);
-                }
             } else if self.status.is_some() {
                 self.focus_next = Some("open-settings");
             }
@@ -738,68 +705,14 @@ impl HostView {
 
     fn run_update_check(&mut self, manual: bool) {
         self.updates.runs += 1;
+        self.updates.started = Some(Instant::now());
         self.updates.checking = true;
         self.call(Op::UpdateCheck { id: self.updates.runs, manual }, "check_update", json!({}), manual);
     }
 
-    fn act(&mut self, kind: Busy, cmd: &'static str, failure: &str, args: Value, success: Option<&str>) {
+    fn act(&mut self, kind: Busy, cmd: &'static str, failure: &'static str, args: Value, success: Option<&'static str>) {
         self.busy = Some(kind);
-        self.call(Op::Act { kind, failure: failure.into(), success: success.map(String::from) }, cmd, args, true);
-    }
-
-    fn save_changes(&mut self) {
-        if self.status.is_none() || self.settings_busy() || self.saving || !self.dirty() {
-            return;
-        }
-        self.saving = true;
-        self.status_version += 1;
-        self.saving_settings = true;
-        self.save_problem.clear();
-        let settings = self.settings().map(|mut s| {
-            s.lock_shortcut = s.lock_shortcut.map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
-            s
-        });
-        let local = self.local_changed();
-        let startup = self.startup_changed().then(|| (self.startup(), self.minimized()));
-        let terminal = self.terminal_changed().then(|| self.terminal_allowed());
-        let power = self.power_changes();
-        let transfer = self.transfer_changed().then(|| self.draft.transfer.clone());
-        self.job(move |h| {
-            // Each step answers with the status; a failure stops here and says which parts were saved.
-            let mut done: Vec<&'static str> = vec![];
-            let mut last: Option<Value> = None;
-            let mut transfer_out = None;
-            let mut run = || -> Result<(), String> {
-                if local {
-                    last = Some(h.invoke("save_settings", json!({ "settings": settings }))?);
-                    done.push("local");
-                }
-                if let Some((enabled, minimized)) = startup {
-                    last = Some(h.invoke("set_startup", json!({ "enabled": enabled, "minimized": minimized }))?);
-                    done.push("startup");
-                }
-                if let Some(enabled) = terminal {
-                    last = Some(h.invoke("set_terminal_permission", json!({ "enabled": enabled }))?);
-                    done.push("terminal");
-                }
-                for (action, enabled) in &power {
-                    last = Some(h.invoke("set_power_permission", json!({ "action": action, "enabled": enabled }))?);
-                    done.push(action);
-                }
-                if let Some(t) = &transfer {
-                    let current: TransferStatus = serde_json::from_value(h.invoke("transfer_status", json!({}))?).unwrap_or_default();
-                    let mut p = current.policy;
-                    for (k, v) in t {
-                        p.set(k, *v);
-                    }
-                    transfer_out = Some(h.invoke("set_transfer_policy", json!({ "policy": p }))?);
-                    done.push("transfer");
-                }
-                Ok(())
-            };
-            let r = run();
-            Msg::Reply(Op::Save, Ok(json!({ "done": done, "status": last, "transfer": transfer_out, "error": r.err() })))
-        });
+        self.call(Op::Act { failure, success }, cmd, args, true);
     }
 
     fn take_focus(&mut self, ctl: &mut Ctl<Msg>) {
@@ -813,26 +726,28 @@ impl HostView {
     fn reply(&mut self, op: Op, r: Result<Value, String>, ctl: &mut Ctl<Msg>) {
         match op {
             Op::Status(version) => {
+                self.reading = false;
                 if let Ok(v) = r {
                     if version == self.status_version && !self.saving {
                         self.status_from(v);
                     }
+                }
+                if std::mem::take(&mut self.read_again) || version != self.status_version {
+                    self.refresh();
                 }
             }
             Op::FirstStatus => match r {
                 Ok(v) => self.status_from(v),
                 Err(e) => self.fail("Couldn't read this computer's status", e),
             },
-            Op::Act { kind, failure, success } => {
+            Op::Act { failure, success } => {
                 self.busy = None;
+                self.unlock_open = false;
                 match r {
                     Ok(v) => {
                         self.status_from(v);
                         if let Some(s) = success {
                             self.tell(s, None);
-                        }
-                        if kind == Busy::Lock {
-                            self.unlock_open = false;
                         }
                     }
                     Err(e) => {
@@ -846,20 +761,12 @@ impl HostView {
                 match r {
                     Ok(v) => {
                         self.status_from(v);
-                        self.tell("Emergency lock is on", Some("Remote Host disconnected and won't connect again until you unlock it here.".into()));
+                        self.tell("All connections are blocked", Some("Nobody can connect until you unlock this computer here.".into()));
                     }
                     Err(e) => {
-                        self.fail("The lock is on, but wasn't saved", e);
+                        self.fail("Connections are blocked for now, but that wasn't saved", e);
                         self.refresh();
                     }
-                }
-            }
-            Op::Unlock => {}
-            Op::Power { stopping } => {
-                self.busy = None;
-                match r {
-                    Ok(v) => self.status_from(v),
-                    Err(e) => self.fail(if stopping { "Couldn't stop" } else { "Couldn't start" }, e),
                 }
             }
             Op::Unpair => {
@@ -871,17 +778,6 @@ impl HostView {
                         self.tell("Unpaired", None);
                     }
                     Err(e) => self.fail("Couldn't unpair", e),
-                }
-            }
-            Op::Export => {
-                self.busy = None;
-                match r {
-                    Ok(v) => {
-                        let path = v.as_str().unwrap_or_default().to_string();
-                        self.exported = Some(path.clone());
-                        self.tell("Diagnostics exported", Some(path));
-                    }
-                    Err(e) => self.fail("Couldn't export diagnostics", e),
                 }
             }
             Op::EndParticipant(name) => match r {
@@ -928,53 +824,18 @@ impl HostView {
                     Err(e) => self.fail("Couldn't use that link", e),
                 }
             }
-            Op::Transfer(version) => match r {
-                Ok(v) => {
-                    if self.settings_open && version == self.status_version && !self.saving {
-                        self.transfer = serde_json::from_value::<TransferStatus>(v).ok().map(|t| t.policy);
-                    }
-                }
-                Err(e) => {
-                    if self.settings_open {
-                        self.fail("Couldn't read transfer settings", e)
-                    }
-                }
-            },
-            Op::Save => {
-                let v = r.unwrap_or_default();
-                let done: Vec<String> = serde_json::from_value(v["done"].clone()).unwrap_or_default();
-                if let Some(s) = v.get("status").filter(|s| !s.is_null()) {
-                    self.status_from(s.clone());
-                }
-                if let Ok(t) = serde_json::from_value::<TransferStatus>(v["transfer"].clone()) {
-                    self.transfer = Some(t.policy);
-                }
-                match v["error"].as_str() {
-                    None => self.draft = Draft::default(),
-                    Some(e) => {
-                        for d in &done {
-                            match d.as_str() {
-                                "local" => {
-                                    self.draft.local = LocalDraft::default();
-                                    self.draft.allow.clear();
-                                }
-                                "startup" => {
-                                    self.draft.startup = None;
-                                    self.draft.minimized = None;
-                                }
-                                "terminal" => self.draft.terminal = None,
-                                "transfer" => self.draft.transfer.clear(),
-                                a => {
-                                    self.draft.power.retain(|k, _| *k != a);
-                                }
-                            }
-                        }
-                        self.save_problem = e.to_string();
-                    }
-                }
+            Op::Change => {
                 self.saving = false;
-                self.saving_settings = false;
-                self.refresh();
+                match r {
+                    Ok(v) if self.changes.is_empty() => self.status_from(v),
+                    Ok(_) => self.next_change(),
+                    Err(e) => {
+                        // The rest were made on top of this one.
+                        self.changes.clear();
+                        self.fail("Couldn't change that", e);
+                        self.refresh();
+                    }
+                }
             }
             Op::UpdateCheck { id, manual } => {
                 if id != self.updates.runs {
@@ -1048,22 +909,6 @@ impl HostView {
                     Err(e) => self.edit.error = e,
                 }
             }
-            Op::Consent => {
-                if let Ok(v) = r {
-                    let next: Option<Prompt> = serde_json::from_value(v).unwrap_or(None);
-                    if next.as_ref().map(|p| &p.id) != self.consent.prompt.as_ref().map(|p| &p.id) {
-                        self.consent.clipboard = false;
-                        self.consent.elevated = false;
-                        self.consent.error.clear();
-                        if next.is_some() {
-                            ctl.effect(Effect::Show);
-                            self.focus_next = Some("consent-refuse");
-                        }
-                    }
-                    self.consent.prompt = next;
-                    self.consent.now = self.host.unix_time();
-                }
-            }
             Op::ConsentAnswer => match r {
                 Ok(_) => self.consent.prompt = None,
                 Err(e) => self.consent.error = e,
@@ -1113,41 +958,35 @@ impl HostView {
                 }
                 self.call(Op::Driver, "vdd_status", json!({}), false);
             }
-            Op::SetupAdvance(step) => {
+            Op::SetupAdvance => {
                 let Some(setup) = &mut self.setup else { return };
                 setup.busy = false;
                 match r {
                     Ok(v) => {
-                        if let Some(s) = v.get("status").filter(|s| !s.is_null()) {
-                            let s = s.clone();
-                            if let Some(t) = v.get("transfer").and_then(|t| serde_json::from_value::<TransferStatus>(t.clone()).ok()) {
-                                setup.transfer = Some(t.policy);
-                            }
-                            if let Some(d) = v.get("displays").and_then(|d| serde_json::from_value(d.clone()).ok()) {
-                                setup.displays = Some(d);
-                            }
-                            self.status_from(s);
-                        } else {
-                            if let Some(t) = v.get("transfer").and_then(|t| serde_json::from_value::<TransferStatus>(t.clone()).ok()) {
-                                setup.transfer = Some(t.policy);
-                            }
-                            if let Some(d) = v.get("displays").and_then(|d| serde_json::from_value(d.clone()).ok()) {
-                                setup.displays = Some(d);
-                            }
-                        }
-                        let setup = self.setup.as_mut().unwrap();
-                        if step == SETUP_STEPS.len() - 1 {
-                            self.setup_open = false;
-                        } else {
-                            setup.error.clear();
-                            setup.step = step + 1;
-                            self.focus_next = Some("setup-heading");
+                        setup.step += 1;
+                        self.focus_next = Some("setup-heading");
+                        if !v.is_null() {
+                            self.status_from(v);
                         }
                     }
                     Err(e) => setup.error = e,
                 }
             }
-            Op::LevelNotice { .. } => {
+            Op::SetupFinish => {
+                if let Some(setup) = &mut self.setup {
+                    setup.busy = false;
+                }
+                match r {
+                    Ok(v) => self.status_from(v),
+                    Err(e) => {
+                        if let Some(setup) = &mut self.setup {
+                            setup.error = e;
+                        }
+                        self.refresh();
+                    }
+                }
+            }
+            Op::LevelNotice => {
                 self.level.notice_busy = None;
                 match r {
                     Ok(v) => self.status_from(v),
@@ -1175,7 +1014,7 @@ impl HostView {
                         if raising {
                             self.tell("Saved", Some("Restart Remote Host to apply it.".into()));
                         } else {
-                            self.tell("Saved", Some("Sessions that need more than this have ended.".into()));
+                            self.tell("Saved", Some("It applies now, also to people who are connected.".into()));
                             // A lower level is a good moment to take the driver away again, when one is installed.
                             self.call(Op::LevelDriver, "vdd_status", json!({}), false);
                         }
@@ -1218,6 +1057,13 @@ impl HostView {
                     Err(e) => self.fail("Couldn't run the tests", e),
                 }
             }
+            Op::Report => match r {
+                Ok(v) => self.report.text = v.as_str().map(String::from),
+                Err(e) => {
+                    self.report.open = false;
+                    self.fail("Couldn't write the report", e);
+                }
+            },
             Op::Fix => {
                 self.checks.busy = None;
                 match r {
@@ -1239,81 +1085,43 @@ impl HostView {
     }
 
     fn setup_advance(&mut self) {
-        let Some(setup) = &mut self.setup else { return };
-        let Some(status) = self.status.clone() else { return };
-        setup.busy = true;
+        let (startup, awake) = (self.setup_startup(), self.setup_awake());
+        let (Some(setup), Some(status)) = (&mut self.setup, &self.status) else { return };
         setup.error.clear();
-        let step = setup.step;
-        let name = setup.name.trim().to_string();
-        let choices = setup.choices.clone();
-        self.job(move |h| {
-            let r = (|| -> Result<Value, String> {
-                let mut status_out = Value::Null;
-                let read = |h: &dyn Host| -> Result<(Value, Value), String> {
-                    Ok((h.invoke("transfer_status", json!({}))?, h.invoke("virtual_display_status", json!({}))?))
-                };
-                match step {
-                    0 => {
-                        if name != status.device.name {
-                            status_out = h.invoke("edit_device", json!({ "name": name, "kind": status.device.kind }))?;
+        match setup.step {
+            0 => {
+                setup.busy = true;
+                let name = setup.name.trim().to_string();
+                let changed = name != status.device.name;
+                let args = json!({ "name": name, "kind": status.device.kind });
+                self.job(move |h| Msg::Reply(Op::SetupAdvance, if changed { h.invoke("edit_device", args) } else { Ok(Value::Null) }));
+            }
+            1 => {
+                setup.step = 2;
+                self.focus_next = Some("setup-heading");
+            }
+            _ => {
+                setup.busy = true;
+                let startup = (startup != status.startup).then_some(startup);
+                let settings = (awake != status.settings.keep_awake).then(|| Settings { keep_awake: awake, ..status.settings.clone() });
+                self.job(move |h| {
+                    let r = (|| {
+                        if let Some(enabled) = startup {
+                            h.invoke("set_startup", json!({ "enabled": enabled }))?;
                         }
-                        let (t, d) = read(h)?;
-                        Ok(json!({ "status": status_out, "transfer": t, "displays": d }))
-                    }
-                    1 => {
-                        let now: Status = serde_json::from_value(h.invoke("status", json!({}))?).unwrap_or_default();
-                        status_out = save_setup_permissions(h, &now, &choices)?.unwrap_or(Value::Null);
-                        let (t, d) = read(h)?;
-                        Ok(json!({ "status": status_out, "transfer": t, "displays": d }))
-                    }
-                    s if s == SETUP_STEPS.len() - 1 => Ok(json!({ "status": h.invoke("finish_setup", json!({}))? })),
-                    _ => Ok(json!({})),
-                }
-            })();
-            Msg::Reply(Op::SetupAdvance(step), r)
-        });
+                        if let Some(settings) = settings {
+                            h.invoke("save_settings", json!({ "settings": settings }))?;
+                        }
+                        h.invoke("finish_setup", json!({}))
+                    })();
+                    Msg::Reply(Op::SetupFinish, r)
+                });
+            }
+        }
     }
 
-    /// What each setup permission is now, with the setup's own reads.
-    pub fn setup_current(&self, key: &str) -> bool {
-        let (Some(s), Some(setup)) = (&self.status, &self.setup) else { return false };
-        let allowed_power = s.power_settings.supported.iter().filter(|a| s.power_settings.allowed.contains(a)).count();
-        match key {
-            "terminal" => s.terminal.as_ref().is_some_and(|t| t.allowed),
-            "clipboard" => setup.transfer.is_some_and(|t| t.clipboard_in || t.clipboard_out),
-            "files" => setup.transfer.is_some_and(|t| t.files_in || t.files_out),
-            "power" => allowed_power > 0,
-            "wake" => s.settings.wake_others,
-            _ => setup.displays.is_some_and(|d| d.dashboard),
-        }
-    }
-    pub fn setup_hint(&self, key: &str) -> Option<&'static str> {
-        let (s, setup) = (self.status.as_ref()?, self.setup.as_ref()?);
-        let allowed_power = s.power_settings.supported.iter().filter(|a| s.power_settings.allowed.contains(a)).count();
-        match key {
-            "terminal" => Some(TERMINAL_HINT),
-            "clipboard" => setup.transfer.filter(|t| t.clipboard_in != t.clipboard_out).map(|_| "Allowed in one direction."),
-            "files" => setup.transfer.filter(|t| t.files_in != t.files_out).map(|_| "Allowed in one direction."),
-            "power" => (allowed_power > 0 && allowed_power < s.power_settings.supported.len()).then_some("Some power actions are allowed."),
-            _ => None,
-        }
-    }
-    pub fn setup_unavailable(&self, key: &str) -> bool {
-        let (Some(s), Some(setup)) = (&self.status, &self.setup) else { return true };
-        match key {
-            "terminal" => s.terminal.as_ref().is_none_or(|t| !t.editable || (!t.supported && !t.allowed)),
-            "clipboard" | "files" => setup.transfer.is_none(),
-            "power" => !s.power_settings.editable || s.power_settings.supported.is_empty(),
-            "displays" => !setup.displays.is_some_and(|d| d.supported),
-            _ => false,
-        }
-    }
-    pub fn setup_needs_stop(&self) -> bool {
-        self.running() && self.setup.as_ref().is_some_and(|s| s.step < 3)
-    }
     pub fn setup_blocked(&self) -> bool {
-        let Some(s) = &self.setup else { return true };
-        s.busy || self.driver.busy.is_some() || (self.setup_needs_stop() && s.step != 2) || (s.step == 0 && s.name.trim().is_empty())
+        self.setup.as_ref().is_none_or(|s| s.busy || (s.step == 0 && s.name.trim().is_empty()))
     }
 
     fn apply_fixes(&mut self, ids: Vec<String>) {
@@ -1350,47 +1158,6 @@ impl HostView {
     }
 }
 
-/// Setup's permission choices, saved where each lives (`saveSetupPermissions` in the web window).
-fn save_setup_permissions(h: &dyn Host, status: &Status, choices: &HashMap<&'static str, bool>) -> Result<Option<Value>, String> {
-    let mut out = None;
-    if let Some(&wake) = choices.get("wake") {
-        if wake != status.settings.wake_others {
-            let mut s = status.settings.clone();
-            s.wake_others = wake;
-            out = Some(h.invoke("save_settings", json!({ "settings": s }))?);
-        }
-    }
-    let clipboard = choices.get("clipboard").copied();
-    let files = choices.get("files").copied();
-    if clipboard.is_some() || files.is_some() {
-        let current: TransferStatus = serde_json::from_value(h.invoke("transfer_status", json!({}))?).unwrap_or_default();
-        let p = current.policy;
-        h.invoke(
-            "set_transfer_policy",
-            json!({ "policy": TransferPolicy {
-                clipboard_in: clipboard.unwrap_or(p.clipboard_in), clipboard_out: clipboard.unwrap_or(p.clipboard_out),
-                files_in: files.unwrap_or(p.files_in), files_out: files.unwrap_or(p.files_out),
-            } }),
-        )?;
-    }
-    if let Some(&terminal) = choices.get("terminal") {
-        if Some(terminal) != status.terminal.as_ref().map(|t| t.allowed) {
-            out = Some(h.invoke("set_terminal_permission", json!({ "enabled": terminal }))?);
-        }
-    }
-    if let Some(&power) = choices.get("power") {
-        for action in &status.power_settings.supported {
-            if status.power_settings.allowed.contains(action) != power {
-                out = Some(h.invoke("set_power_permission", json!({ "action": action, "enabled": power }))?);
-            }
-        }
-    }
-    if let Some(&displays) = choices.get("displays") {
-        h.invoke("set_virtual_display_dashboard", json!({ "enabled": displays }))?;
-    }
-    Ok(out)
-}
-
 impl App for HostView {
     type Msg = Msg;
 
@@ -1403,6 +1170,10 @@ impl App for HostView {
         let previous_toast = self.next_toast;
         self.handle(msg, ctl);
         self.reconcile();
+        if std::mem::take(&mut self.consent_new) {
+            ctl.effect(Effect::Show);
+            ctl.after(Duration::from_secs(1), Msg::ConsentTick);
+        }
         self.take_focus(ctl);
         for next in self.toasts.iter().rev().take_while(|t| t.id > previous_toast).filter_map(|t| t.until) {
             ctl.after(next.saturating_duration_since(Instant::now()), Msg::ToastTick);
@@ -1416,10 +1187,8 @@ impl App for HostView {
 
     fn focus_changed(&mut self, focused: bool, _ctl: &mut Ctl<Msg>) {
         // Windows can stop the driver at any time, so the rows follow it while the window is in use.
-        if focused {
-            if self.driver_visible() {
-                self.call(Op::Driver, "vdd_status", json!({}), false);
-            }
+        if focused && self.driver_visible() {
+            self.call(Op::Driver, "vdd_status", json!({}), false);
             self.call(Op::VdPolicy, "virtual_display_status", json!({}), false);
         }
     }
@@ -1427,22 +1196,22 @@ impl App for HostView {
 
 impl HostView {
     fn handle(&mut self, msg: Msg, ctl: &mut Ctl<Msg>) {
-        let busy = self.settings_busy();
         match msg {
             Msg::None => {}
             Msg::Start => self.start(ctl),
-            Msg::Tick => {
+            Msg::Changed => {
                 self.refresh();
-                ctl.after(Duration::from_secs(1), Msg::Tick);
+                self.keep_checking(ctl);
             }
             Msg::ConsentTick => {
-                self.call(Op::Consent, "consent_status", json!({}), false);
-                self.consent.now = self.host.unix_time();
-                ctl.after(Duration::from_millis(500), Msg::ConsentTick);
+                if self.consent.prompt.is_some() {
+                    self.consent.now = self.host.unix_time();
+                    ctl.after(Duration::from_secs(1), Msg::ConsentTick);
+                }
             }
             Msg::UpdateTick => {
-                self.run_update_check(false);
-                ctl.after(CHECK_EVERY, Msg::UpdateTick);
+                self.updates.timer = false;
+                self.keep_checking(ctl);
             }
             Msg::ToastTick => {
                 let now = Instant::now();
@@ -1456,11 +1225,11 @@ impl HostView {
             Msg::Reply(op, r) => self.reply(op, r, ctl),
             Msg::OpenSettings => self.navigate(true),
             Msg::BackHome => self.navigate(false),
-            Msg::Power => {
-                let stopping = self.running();
-                self.busy = Some(Busy::Power);
-                self.call(Op::Power { stopping }, if stopping { "stop" } else { "start" }, json!({}), true);
+            Msg::Connections => {
+                let on = !self.status.as_ref().is_some_and(|s| s.settings.allow_connections);
+                self.act(Busy::Connections, "set_connections", if on { "Couldn't allow connections" } else { "Couldn't turn connections off" }, json!({ "enabled": on }), None);
             }
+            Msg::Reconnect => self.act(Busy::Reconnect, "reconnect", "Couldn't reconnect", json!({}), None),
             Msg::EditOpen(o) => self.edit_open = o,
             Msg::PairOpen(o) => {
                 if !o && self.pair.busy {
@@ -1481,7 +1250,7 @@ impl HostView {
                 self.call(Op::Lock, "lock", json!({}), false);
             }
             Msg::UnlockOpen(o) => self.unlock_open = o,
-            Msg::UnlockConfirm => self.act(Busy::Lock, "unlock", "Couldn't unlock", json!({}), Some("Emergency lock is off")),
+            Msg::UnlockConfirm => self.act(Busy::Lock, "unlock", "Couldn't unlock", json!({}), Some("This computer is unlocked")),
             Msg::EndParticipant(id, name) => self.call(Op::EndParticipant(name), "end_participant", json!({ "id": id }), false),
             Msg::EndTerminal => self.call(Op::EndTerminal, "end_terminal", json!({}), false),
             Msg::VdToggle => {
@@ -1489,62 +1258,44 @@ impl HostView {
                 self.vd_busy = true;
                 self.call(Op::VdSet, "set_virtual_display_dashboard", json!({ "enabled": enabled }), false);
             }
-            Msg::Startup if !busy => self.draft.startup = Some(!self.startup()),
-            Msg::Minimized if !busy => self.draft.minimized = Some(!self.minimized()),
-            Msg::AutoEngine if !busy => self.draft.local.auto_engine = self.settings().map(|s| !s.auto_engine),
-            Msg::KeepInTray if !busy => self.draft.local.keep_in_tray = self.settings().map(|s| !s.keep_in_tray),
-            Msg::Notify if !busy => self.draft.local.notify_viewers = self.settings().map(|s| !s.notify_viewers),
-            Msg::Channel(c) if !busy => {
+            Msg::Startup => {
+                let Some(s) = &mut self.status else { return };
+                s.startup = !s.startup;
+                let args = json!({ "enabled": s.startup });
+                self.change("set_startup", args);
+            }
+            Msg::KeepAwake => self.change_settings(|s| s.keep_awake = !s.keep_awake),
+            Msg::Notify => self.change_settings(|s| s.notify_viewers = !s.notify_viewers),
+            Msg::Channel(c) => {
                 ctl.focus(Some(&format!("channel-{c}")));
-                self.draft.local.update_channel = Some(c);
+                self.change_settings(|s| s.update_channel = c);
             }
-            Msg::AskFirst if !busy => self.draft.local.ask_before_connect = self.settings().map(|s| !s.ask_before_connect),
-            Msg::ShareHealth if !busy => self.draft.local.share_health = self.settings().map(|s| !s.share_health),
-            Msg::WakeOthers if !busy => self.draft.local.wake_others = self.settings().map(|s| !s.wake_others),
-            Msg::Allow(k) if !busy => {
-                if let Some(s) = self.settings() {
-                    let a = &s.allow;
-                    let v = match k {
-                        "input" => a.input,
-                        "elevated" => a.elevated && a.input,
-                        "displays" => a.displays,
-                        "clipboard" => a.clipboard,
-                        "files" => a.files,
-                        _ => a.audio,
-                    };
-                    self.draft.allow.insert(k, !v);
-                }
+            Msg::AskFirst => self.change_settings(|s| s.ask_before_connect = !s.ask_before_connect),
+            Msg::Sound => self.change_settings(|s| s.allow.audio = !s.allow.audio),
+            Msg::Displays => self.change_settings(|s| s.allow.displays = !s.allow.displays),
+            Msg::ShareHealth => self.change_settings(|s| s.share_health = !s.share_health),
+            Msg::WakeOthers => self.change_settings(|s| s.wake_others = !s.wake_others),
+            Msg::Clipboard(way) => self.change_transfer(|t| (t.clipboard_in, t.clipboard_out) = ways(way)),
+            Msg::Files(way) => self.change_transfer(|t| (t.files_in, t.files_out) = ways(way)),
+            Msg::Terminal => {
+                let Some(t) = self.status.as_mut().and_then(|s| s.terminal.as_mut()) else { return };
+                t.allowed = !t.allowed;
+                let args = json!({ "enabled": t.allowed });
+                self.change("set_terminal_permission", args);
             }
-            Msg::TransferToggle(k) if !busy => {
-                if let Some(p) = self.transfer_policy() {
-                    self.draft.transfer.insert(k, !p.get(k));
-                }
+            Msg::Power => {
+                let Some(p) = self.status.as_mut().map(|s| &mut s.power_settings) else { return };
+                let on = p.allowed.is_empty();
+                p.allowed = if on { p.supported.clone() } else { vec![] };
+                self.change("set_power_permission", json!({ "enabled": on }));
             }
-            Msg::TerminalToggle if !busy => self.draft.terminal = Some(!self.terminal_allowed()),
-            Msg::PowerToggle(a) if !busy => {
-                let allowed = self.status.as_ref().is_some_and(|s| s.power_settings.allowed.iter().any(|x| x == a));
-                let cur = self.draft.power.get(a).copied().unwrap_or(allowed);
-                self.draft.power.insert(a, !cur);
+            Msg::ShortcutRecord(on) => self.recording = on,
+            Msg::Shortcut(keys) => {
+                self.recording = false;
+                self.change_settings(|s| s.lock_shortcut = keys);
             }
-            Msg::LockShortcut(v) if !busy => self.draft.local.lock_shortcut = Some((!v.is_empty()).then_some(v)),
-            Msg::ResetOpen(o) => self.reset_open = o,
-            Msg::ResetConfirm => {
-                self.draft.local.share_health = Some(true);
-                for k in ["input", "elevated", "displays", "clipboard", "files", "audio"] {
-                    self.draft.allow.insert(k, true);
-                }
-                self.reset_open = false;
-            }
-            Msg::Discard => {
-                self.draft = Draft::default();
-                self.save_problem.clear();
-            }
-            Msg::SaveChanges => self.save_changes(),
-            Msg::Export => {
-                self.busy = Some(Busy::Export);
-                self.call(Op::Export, "export_diagnostics", json!({}), true);
-            }
-            Msg::OpenSetup => self.setup_open = true,
+            Msg::Advanced => self.advanced = !self.advanced,
+            Msg::RunAsAdmin => self.act(Busy::Admin, "run_as_admin", "Remote Host still runs without administrator rights", json!({}), None),
             Msg::CheckNow => self.run_update_check(true),
             Msg::LogOpen(o) => self.updates.log_open = o,
             Msg::ConfirmOpen(o) => {
@@ -1638,19 +1389,16 @@ impl HostView {
                     s.name = n.chars().take(NAME_LIMIT).collect();
                 }
             }
-            Msg::SetupPreset(p) => {
-                ctl.focus(Some(&format!("preset-{p}")));
-                let available: Vec<&'static str> = SETUP_PERMISSIONS.iter().map(|(k, _)| *k).filter(|k| !self.setup_unavailable(k)).collect();
+            Msg::SetupStartup => {
+                let on = !self.setup_startup();
                 if let Some(s) = &mut self.setup {
-                    s.preset = p.to_string();
-                    s.choices = available.into_iter().map(|k| (k, preset(p).contains(&k))).collect();
+                    s.startup = Some(on);
                 }
             }
-            Msg::SetupToggle(k) => {
-                let cur = self.setup.as_ref().and_then(|s| s.choices.get(k).copied()).unwrap_or_else(|| self.setup_current(k));
+            Msg::SetupAwake => {
+                let on = !self.setup_awake();
                 if let Some(s) = &mut self.setup {
-                    s.preset.clear();
-                    s.choices.insert(k, !cur);
+                    s.keep_awake = Some(on);
                 }
             }
             Msg::SetupBack => {
@@ -1665,7 +1413,6 @@ impl HostView {
                     self.setup_advance();
                 }
             }
-            Msg::SetupCancel => self.setup_open = false,
             Msg::LevelNotice(allow) => {
                 self.level.notice_busy = Some(allow);
                 self.level.notice_error.clear();
@@ -1676,7 +1423,7 @@ impl HostView {
                         }
                         h.invoke("dismiss_level_notice", json!({}))
                     })();
-                    Msg::Reply(Op::LevelNotice { allow }, r)
+                    Msg::Reply(Op::LevelNotice, r)
                 });
             }
             Msg::LevelOffer(apply) => {
@@ -1712,6 +1459,25 @@ impl HostView {
                 self.level.removing = true;
                 self.call(Op::LevelRemoveDriver, "vdd_uninstall", json!({}), false);
             }
+            Msg::ChecksOpen(o) => {
+                self.checks.open = o;
+                if o && self.checks.busy.is_none() {
+                    self.handle(Msg::RunChecks, ctl);
+                }
+            }
+            Msg::ReportOpen(o) => {
+                self.report = Report { open: o, text: None };
+                if o {
+                    self.call(Op::Report, "report", json!({}), false);
+                }
+            }
+            Msg::ReportCopy => {
+                if let Some(text) = self.report.text.take() {
+                    ctl.effect(Effect::Copy(text));
+                    self.report.open = false;
+                    self.tell("Report copied", None);
+                }
+            }
             Msg::RunChecks => {
                 self.checks.busy = Some("run");
                 self.call(Op::Checks, "run_checks", json!({}), true);
@@ -1729,8 +1495,11 @@ impl HostView {
                     self.apply_fixes(vec![f.id]);
                 }
             }
-            // A settings change while settings are busy (disabled controls).
-            _ => {}
         }
     }
+}
+
+/// The two directions of copy and paste, or of files: to this computer, from it.
+fn ways(way: &str) -> (bool, bool) {
+    (matches!(way, "both" | "in"), matches!(way, "both" | "out"))
 }

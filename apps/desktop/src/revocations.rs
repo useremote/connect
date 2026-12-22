@@ -127,6 +127,11 @@ impl Queue {
         }
     }
 
+    /// Every request reached its dashboard.
+    pub fn delivered(&self) -> bool {
+        self.pending.lock().unwrap().is_empty()
+    }
+
     pub fn resume(&self) {
         for entry in self.pending.lock().unwrap().values() {
             entry.contact.notify_one();
@@ -216,7 +221,7 @@ mod tests {
             let key = revocation_key(&credential.credential);
             let queue = Queue::load(Some(dir.path()));
             queue.save_active(&origin, &credential).unwrap();
-            let bridge = bridge::Bridge::start(&origin, bridge::Policy::default(), true, false, queue.clone()).unwrap();
+            let bridge = bridge::Bridge::start(&origin, bridge::Policy::default(), true, queue.clone()).unwrap();
 
             // No host link exists, and the first server that responds at the saved origin has the wrong key.
             bridge.unpair().unwrap();

@@ -24,20 +24,13 @@ pub struct Permissions {
     pub audio: bool,
 }
 
-impl Permissions {
-    /// What src/settings.rs `Settings::default()` holds.
-    pub fn defaults() -> Self {
-        Permissions { input: true, elevated: true, displays: true, clipboard: true, files: true, audio: true }
-    }
-}
-
 /// This computer's own choices (src/settings.rs). Unknown fields are kept and sent back on save.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
     pub lock_shortcut: Option<String>,
-    pub auto_engine: bool,
-    pub keep_in_tray: bool,
+    pub allow_connections: bool,
+    pub keep_awake: bool,
     pub notify_viewers: bool,
     pub ask_before_connect: bool,
     pub share_health: bool,
@@ -51,10 +44,6 @@ pub struct Settings {
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Adapter {
-    pub mac: String,
-    pub media: String,
-    pub ipv4: String,
-    pub prefix: u32,
     pub magic: String,
     pub armed: Option<bool>,
 }
@@ -113,19 +102,27 @@ pub struct Status {
     pub viewer: Option<String>,
     pub participants: Vec<Participant>,
     pub startup: bool,
-    pub startup_minimized: bool,
     pub locked: bool,
     pub held: bool,
+    /// Someone is connected or asking to: the host takes only changes that allow less.
+    pub occupied: bool,
+    /// The connection waiting for the person here.
+    pub prompt: Option<Prompt>,
     pub settings: Settings,
     pub settings_problem: Option<String>,
     pub build_channel: String,
     pub power_settings: PowerSettings,
+    pub transfer: TransferPolicy,
     pub terminal: Option<TerminalSettings>,
     pub wake: Option<WakeStatus>,
-    pub engine_version: Option<String>,
+    /// Why the dashboard can't be reached.
     pub problem: Option<String>,
+    /// Why this computer couldn't share its screen.
+    pub engine_problem: Option<String>,
     pub dashboard: Option<String>,
     pub dashboard_fixed: bool,
+    /// This copy runs as administrator.
+    pub elevated: bool,
     pub level: String,
     pub level_saved: String,
     pub level_unlocked: bool,
@@ -174,31 +171,6 @@ pub struct TransferPolicy {
     pub clipboard_out: bool,
     pub files_in: bool,
     pub files_out: bool,
-}
-
-impl TransferPolicy {
-    pub fn get(&self, key: &str) -> bool {
-        match key {
-            "clipboardIn" => self.clipboard_in,
-            "clipboardOut" => self.clipboard_out,
-            "filesIn" => self.files_in,
-            _ => self.files_out,
-        }
-    }
-    pub fn set(&mut self, key: &str, v: bool) {
-        match key {
-            "clipboardIn" => self.clipboard_in = v,
-            "clipboardOut" => self.clipboard_out = v,
-            "filesIn" => self.files_in = v,
-            _ => self.files_out = v,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase", default)]
-pub struct TransferStatus {
-    pub policy: TransferPolicy,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq)]

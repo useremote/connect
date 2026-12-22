@@ -130,13 +130,18 @@ pub struct LocalSettings {
     supported: Vec<&'static str>,
 }
 
+/// Whether this computer can do it at all.
+pub fn supported(action: Action) -> bool {
+    executor().supports(action)
+}
+
 pub fn local_settings(dir: Option<&Path>) -> LocalSettings {
     LocalSettings {
         editable: dir.is_some(),
         allowed: opted_in(dir).into_iter().map(Action::name).collect(),
         supported: Action::ALL
             .into_iter()
-            .filter(|&a| executor().supports(a))
+            .filter(|&a| supported(a))
             .map(Action::name)
             .collect(),
     }

@@ -27,7 +27,7 @@ pub fn present() -> bool {
     PRESENT.load(Ordering::SeqCst)
 }
 
-/// The facts the icon shows. Compared each second; the icon changes only when they do.
+/// The facts the icon shows. The icon changes only when they do.
 #[derive(Clone, Default, PartialEq, Debug)]
 pub struct Shown {
     pub locked: bool,
@@ -51,7 +51,7 @@ impl Shown {
     /// One line for the tooltip.
     pub fn line(&self) -> String {
         if self.locked {
-            return "Emergency lock is on".into();
+            return "All connections are blocked".into();
         }
         if self.asking { return "Someone is asking to connect".into(); }
         if let Some(who) = &self.terminal {
@@ -66,7 +66,7 @@ impl Shown {
             };
         }
         if self.held {
-            return "Disconnected on this computer".into();
+            return "Disconnected here. Open to reconnect".into();
         }
         if !self.paired {
             return "Not paired".into();
@@ -77,7 +77,7 @@ impl Shown {
         match (self.running, self.ask_first) {
             (true, true) => "Ready, asks before each connection".into(),
             (true, false) => "Ready for viewers".into(),
-            (false, _) => "Connected, not accepting viewers".into(),
+            (false, _) => "Connections are off".into(),
         }
     }
 
@@ -95,7 +95,7 @@ const ASK_OFF: &str = "Connects without asking";
 pub fn build() -> Result<(), String> {
     let open = MenuItem::with_id("open", "Open", true, None);
     let settings = MenuItem::with_id("settings", "Settings", true, None);
-    let lock = MenuItem::with_id("lock", "Emergency lock", true, None);
+    let lock = MenuItem::with_id("lock", "Block all connections", true, None);
     let force_quit = MenuItem::with_id("force-quit", format!("Force quit {}", crate::channel::display_name()), true, None);
     let ask_first = MenuItem::with_id("ask-first", ASK_OFF, false, None);
     let menu = Menu::with_items(&[&open, &settings, &ask_first, &lock, &force_quit]).map_err(|e| e.to_string())?;
@@ -471,9 +471,9 @@ mod tests {
         s.watching.push("Bo".into());
         assert_eq!(s.line(), "Sam and 2 others are viewing this computer");
         s.locked = true;
-        assert_eq!(s.line(), "Emergency lock is on");
+        assert_eq!(s.line(), "All connections are blocked");
         let held = Shown { held: true, paired: true, ..Default::default() };
-        assert_eq!(held.line(), "Disconnected on this computer");
+        assert_eq!(held.line(), "Disconnected here. Open to reconnect");
         assert_eq!(Shown::default().line(), "Not paired");
         let terminal = Shown { paired: true, connected: true, streaming: true, viewer: Some("Sam".into()), terminal: Some("Owner".into()), ..Default::default() };
         assert_eq!(terminal.line(), "Owner has a terminal open here", "a terminal is said before a stream");

@@ -239,17 +239,17 @@ pub fn local(f: &Facts, reach: Reach) -> Vec<Check> {
         if let Some(c) = out.last_mut() { c.fix = Some(CLEAR_PAIRING); }
     }
     out.push(if f.locked {
-        Check { fix: Some(UNLOCK), ..check("emergency-lock", "Access", "Emergency lock", Outcome::Warn, "The emergency lock is on: no one can connect until you unlock it.") }
+        Check { fix: Some(UNLOCK), ..check("emergency-lock", "Access", "Block all connections", Outcome::Warn, "On. Nobody can connect until you unlock this computer.") }
     } else {
-        check("emergency-lock", "Access", "Emergency lock", Outcome::Pass, "Off.")
+        check("emergency-lock", "Access", "Block all connections", Outcome::Pass, "Off.")
     });
     out.push(if !f.paired {
         check("link", "Dashboard", "Link to the dashboard", Outcome::Skip, "Not paired.")
     } else if f.locked {
-        check("link", "Dashboard", "Link to the dashboard", Outcome::Skip, "Down while the emergency lock is on.")
+        check("link", "Dashboard", "Link to the dashboard", Outcome::Skip, "Off while all connections are blocked.")
     } else if f.held {
         // Someone here chose Disconnect: no fix, so Fix issues never undoes it.
-        check("link", "Dashboard", "Link to the dashboard", Outcome::Warn, "Disconnected on this computer. Choose Reconnect under Access to link again.")
+        check("link", "Dashboard", "Link to the dashboard", Outcome::Warn, "Disconnected on this computer. Choose Reconnect in Remote Host.")
     } else if f.connected {
         check("link", "Dashboard", "Link to the dashboard", Outcome::Pass, "Connected.")
     } else {
@@ -292,11 +292,6 @@ pub fn local(f: &Facts, reach: Reach) -> Vec<Check> {
     out.push(check("outbound", "Network", "Incoming connections", Outcome::Pass,
         "None needed. This computer only connects out to the dashboard and opens no port."));
     out
-}
-
-/// What an export keeps of the last run: each check's id and status, never the details (they name addresses).
-pub fn summary(checks: &[Check]) -> serde_json::Value {
-    serde_json::Value::Object(checks.iter().map(|c| (c.id.to_owned(), serde_json::json!(c.status))).collect())
 }
 
 #[cfg(test)]
@@ -362,11 +357,8 @@ mod tests {
     }
 
     #[test]
-    fn exports_keep_only_ids_and_statuses() {
-        let checks = local(&Facts { connected: false, problem: Some("private-problem https://private-host".into()), ..facts() }, Reach::Unreachable);
-        let summary = summary(&checks);
-        assert!(!summary.to_string().contains("private"));
-        assert_eq!(summary["link"], "fail");
+    fn checks_have_the_shape_the_window_reads() {
+        let checks = local(&facts(), Reach::Unreachable);
         let shape = serde_json::to_value(find(&checks, "credential")).unwrap();
         assert_eq!(shape["fix"]["needsConfirmation"], true);
         assert_eq!(shape["status"], "pass");

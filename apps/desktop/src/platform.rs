@@ -225,7 +225,8 @@ mod win {
         "Remote".encode_utf16().chain([0]).collect()
     }
 
-    /// The Run value: the quoted path, and MINIMIZED_ARG when Remote should start in the notification area.
+    /// The Run value: the quoted path and MINIMIZED_ARG, so Remote starts in the notification area. Earlier versions
+    /// could leave the argument out.
     fn run_value(path: &std::ffi::OsStr, minimized: bool) -> Vec<u16> {
         use std::os::windows::ffi::OsStrExt;
         let arg = format!(" {}", crate::MINIMIZED_ARG);
@@ -237,9 +238,9 @@ mod win {
             .collect()
     }
 
-    fn command(minimized: bool) -> Result<Vec<u16>, String> {
+    fn command() -> Result<Vec<u16>, String> {
         let path = std::env::current_exe().map_err(|_| "Cannot locate Remote Host.")?;
-        let command = run_value(path.as_os_str(), minimized);
+        let command = run_value(path.as_os_str(), true);
         if command.len() > 260 {
             return Err("The path to Remote Host is too long for Windows startup.".into());
         }
@@ -274,12 +275,12 @@ mod win {
         mode_of(actual.get(..bytes as usize / 2)?, path.as_os_str())
     }
 
-    pub fn set_startup(enabled: bool, minimized: bool) -> Result<(), String> {
+    pub fn set_startup(enabled: bool) -> Result<(), String> {
         // SAFETY: key names and the quoted path are NUL-terminated. Registry
         // APIs copy the value before returning.
         let error = unsafe {
             if enabled {
-                let value = command(minimized)?;
+                let value = command()?;
                 RegSetKeyValueW(
                     HKEY_CURRENT_USER,
                     RUN,
@@ -338,7 +339,7 @@ pub fn startup_mode() -> Option<bool> {
     None
 }
 #[cfg(not(windows))]
-pub fn set_startup(_: bool, _: bool) -> Result<(), String> {
+pub fn set_startup(_: bool) -> Result<(), String> {
     Err("Startup is available on Windows only.".into())
 }
 #[cfg(not(windows))]

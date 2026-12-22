@@ -46,7 +46,7 @@ pub async fn vdd_uninstall(host: &crate::Host) -> Result<Value, String> {
 }
 
 async fn change(host: &crate::Host, install: bool) -> Result<Value, String> {
-    host.require_stopped()?;
+    host.require_nobody()?;
     if vdd_status() == "not_supported" { return Ok(json!({"status":"not_supported"})); }
     crate::rt::spawn_blocking(move || {
         let Ok(_guard) = BUSY.try_lock() else { return result(170, install); };

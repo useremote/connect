@@ -38,6 +38,7 @@ pub fn load_lock(path: Option<&Path>) -> bool {
 /// Turns the lock on at once, then records it. A failed write still leaves it on for this run.
 pub fn engage(path: Option<&Path>) -> Result<(), String> {
     LOCKED.store(true, Ordering::SeqCst);
+    crate::changed();
     let path = path.ok_or("The lock is on for now, but Remote Host cannot locate its settings to keep it on after a restart.")?;
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).map_err(|e| format!("The lock is on for now, but couldn't be saved: {e}"))?;
@@ -55,6 +56,7 @@ pub fn release(path: Option<&Path>) -> Result<(), String> {
         Err(e) => return Err(format!("Couldn't remove the lock, so it stays on: {e}")),
     }
     LOCKED.store(false, Ordering::SeqCst);
+    crate::changed();
     Ok(())
 }
 
@@ -104,11 +106,12 @@ pub fn finish_setup(dir: Option<&Path>) -> Result<(), String> {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
-    /// Accept streams as soon as the dashboard confirms this computer after launch.
-    pub auto_engine: bool,
+    /// Allow connections: people the dashboard lets in can start a stream. Kept after a restart.
+    #[serde(alias = "autoEngine")]
+    pub allow_connections: bool,
     pub lock_shortcut: Option<String>,
-    /// Closing the window keeps Remote running in the notification area.
-    pub keep_in_tray: bool,
+    /// Keep this computer from sleeping while it is plugged in and takes connections (awake.rs).
+    pub keep_awake: bool,
     /// A Windows notification when someone starts or ends a stream.
     pub notify_viewers: bool,
     /// CPU, memory, uptimes and the Windows edition in the dashboard's health reports.
@@ -138,9 +141,9 @@ fn lenient_channel<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Channel, D:
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            auto_engine: true,
+            allow_connections: true,
             lock_shortcut: None,
-            keep_in_tray: true,
+            keep_awake: false,
             notify_viewers: true,
             share_health: true,
             wake_others: true,
@@ -154,9 +157,9 @@ impl Default for Settings {
 impl Settings {
     /// What an unreadable settings file means: nothing starts by itself and a viewer may only watch.
     pub const RESTRICTED: Self = Self {
-        auto_engine: false,
+        allow_connections: false,
         lock_shortcut: None,
-        keep_in_tray: true,
+        keep_awake: false,
         notify_viewers: true,
         share_health: false,
         wake_others: false,
@@ -167,6 +170,18 @@ impl Settings {
 
     pub fn path(dir: Option<&Path>) -> Option<PathBuf> {
         dir.map(|d| d.join("settings.json"))
+    }
+
+    /// Whether `next` gives nobody more than these settings do, hides nothing and leaves the lock shortcut and the
+    /// source of updates alone. Such a change may be made while someone is connected; any other one could be theirs.
+    pub fn narrows_to(&self, next: &Self) -> bool {
+        self.allow.intersect(next.allow) == next.allow
+            && next.ask_before_connect >= self.ask_before_connect
+            && next.notify_viewers >= self.notify_viewers
+            && next.share_health <= self.share_health
+            && next.wake_others <= self.wake_others
+            && next.lock_shortcut == self.lock_shortcut
+            && next.update_channel == self.update_channel
     }
 
     /// Defaults when there is no file. RESTRICTED, and a problem to show, when one exists but can't be read.
@@ -239,18 +254,34 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = Settings::path(Some(dir.path()));
         assert_eq!(Settings::load(path.as_deref()), (Settings::default(), None));
-        assert!(Settings::default().wake_others && Settings::default().auto_engine);
-        let mine = Settings { auto_engine: false, wake_others: false, lock_shortcut: Some("Ctrl+Alt+Shift+L".into()), share_health: false, allow: Permissions { audio: false, ..Permissions::ALL }, ..Settings::default() };
+        assert!(Settings::default().wake_others && Settings::default().allow_connections);
+        let mine = Settings { allow_connections: false, wake_others: false, lock_shortcut: Some("Ctrl+Alt+Shift+L".into()), share_health: false, allow: Permissions { audio: false, ..Permissions::ALL }, ..Settings::default() };
         mine.save(path.as_deref()).unwrap();
         assert_eq!(Settings::load(path.as_deref()).0, mine);
-        fs::write(path.as_ref().unwrap(), r#"{"autoEngine":true}"#).unwrap();
+        fs::write(path.as_ref().unwrap(), r#"{"autoEngine":false,"keepInTray":false}"#).unwrap();
         let older = Settings::load(path.as_deref()).0;
-        assert!(older.auto_engine && older.keep_in_tray && older.allow == Permissions::ALL, "missing fields take defaults");
+        assert!(!older.allow_connections && older.notify_viewers && older.allow == Permissions::ALL, "missing fields take defaults");
         fs::write(path.as_ref().unwrap(), "{not json").unwrap();
         let (damaged, problem) = Settings::load(path.as_deref());
         assert_eq!(damaged, Settings::RESTRICTED);
-        assert!(problem.is_some() && !damaged.auto_engine && !damaged.allow.input);
+        assert!(problem.is_some() && !damaged.allow_connections && !damaged.allow.input);
         assert_eq!(Settings::load(None).0, Settings::RESTRICTED);
+    }
+
+    #[test]
+    fn only_narrowing_changes_are_safe_while_someone_is_connected() {
+        let now = Settings { update_channel: Channel::Stable, ..Settings::default() };
+        let off = |change: fn(&mut Settings)| { let mut s = now.clone(); change(&mut s); s };
+        let narrower: [fn(&mut Settings); 6] = [|s| s.allow.audio = false, |s| s.allow.input = false, |s| s.ask_before_connect = true,
+            |s| s.share_health = false, |s| s.wake_others = false, |s| s.keep_awake = true];
+        for change in narrower {
+            let next = off(change);
+            assert!(now.narrows_to(&next), "{next:?}");
+            if next.keep_awake == now.keep_awake { assert!(!next.narrows_to(&now), "and back again gives more: {next:?}"); }
+        }
+        let others: [fn(&mut Settings); 3] = [|s| s.notify_viewers = false, |s| s.lock_shortcut = Some("Ctrl+Alt+L".into()), |s| s.update_channel = Channel::Dev];
+        for change in others { assert!(!now.narrows_to(&off(change))); }
+        assert!(!now.narrows_to(&off(|s| { s.allow.audio = false; s.notify_viewers = false; })), "one narrower choice doesn't carry another");
     }
 
     #[test]
@@ -269,7 +300,7 @@ mod tests {
         }
         fs::write(path.as_ref().unwrap(), r#"{"autoEngine":true,"updateChannel":"nightly"}"#).unwrap();
         let (odd, problem) = Settings::load(path.as_deref());
-        assert!(problem.is_none() && odd.auto_engine);
+        assert!(problem.is_none() && odd.allow_connections);
         assert_eq!(odd.update_channel, crate::channel::default_channel());
     }
 }

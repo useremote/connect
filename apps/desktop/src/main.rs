@@ -2,6 +2,7 @@
 
 //! Remote host app. The window is the native Kumo view in `view/`, shown by `shell.rs`; this side owns state.
 //!
+mod awake;
 mod bridge;
 mod channel;
 mod checks;
@@ -17,6 +18,7 @@ mod platform;
 mod policy;
 mod power;
 mod redact;
+mod report;
 mod revocations;
 mod secure_desktop;
 mod settings;
@@ -109,6 +111,7 @@ static LEVEL_OFFER: Mutex<Option<level::Level>> = Mutex::new(None);
 pub fn receive_link(link: String) {
     if deeplink::is_link(&link) {
         *PENDING_LINK.lock().unwrap_or_else(|e| e.into_inner()) = Some(link);
+        changed();
     }
 }
 
@@ -135,10 +138,6 @@ struct Status {
     device: Device,
     /// The name Windows uses, which Restore in the edit dialog puts back.
     system_name: String,
-    #[serde(flatten)]
-    stats: platform::Stats,
-    /// Seconds since this app started. `uptime` (in stats) is the computer's; the engine's is in link.
-    app_uptime: u64,
     startup: bool,
     engine_version: Option<String>,
     #[serde(flatten)]
@@ -151,12 +150,16 @@ struct Status {
     locked: bool,
     /// The link is down on purpose: Disconnect or the lock.
     held: bool,
-    /// Starts with Windows in the notification area, without the window.
-    startup_minimized: bool,
+    /// Someone is connected or asking to, so only changes that allow less are taken (check_local_edit).
+    occupied: bool,
+    /// The request waiting for the person here (consent.rs).
+    prompt: Option<consent::Prompt>,
     setup_complete: bool,
     settings: Settings,
     settings_problem: Option<String>,
     power_settings: power::LocalSettings,
+    /// Which way clipboard text and files may go (transfer.rs).
+    transfer: transfer::Policy,
     /// The owner's terminal: this computer's switch for it and the one open now.
     terminal: terminal::LocalSettings,
     /// This computer's network adapters and Windows' wake settings, as last read (wake.rs).
@@ -196,12 +199,18 @@ pub(crate) fn engine_version() -> Option<String> {
     (commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit())).then(|| commit.to_owned())
 }
 
-/// Remote input can reach the window while the host is running.
-fn check_local_edit(state: Option<bridge::LinkState>) -> Result<(), String> {
-    if state.is_some_and(|s| s.running || s.streaming) {
-        return Err("Click Stop to change settings.".into());
-    }
-    Ok(())
+/// Something the window, the notification area icon or the power request show may have changed. `watch` looks.
+static CHANGED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+pub(crate) fn changed() {
+    CHANGED.notify_one();
+}
+
+const OCCUPIED: &str = "Someone is connected. While they are, you can only allow less here, so a remote person can't give themselves more access.";
+
+/// Remote input can reach the window while someone is connected, so only changes that allow less are taken then.
+fn check_local_edit(narrows: bool, occupied: bool) -> Result<(), String> {
+    if occupied && !narrows { Err(OCCUPIED.into()) } else { Ok(()) }
 }
 
 impl Host {
@@ -278,8 +287,35 @@ impl Host {
         self.file.as_ref().and_then(|f| f.parent())
     }
 
-    pub(crate) fn require_stopped(&self) -> Result<(), String> {
-        check_local_edit(self.current().map(|bridge| bridge.state()))
+    /// Whether someone could be acting on this computer from elsewhere: a stream, a terminal, or a request to start one.
+    fn occupied(&self) -> bool {
+        self.current().is_some_and(|b| b.state().streaming) || terminal::active().is_some() || consent::consent_status().is_some()
+    }
+
+    pub(crate) fn require_nobody(&self) -> Result<(), String> {
+        check_local_edit(false, self.occupied())
+    }
+
+    /// Changes the saved settings, then what is in force. The lock shortcut is swapped first, so a taken one leaves
+    /// everything as it was.
+    fn save(&self, settings: Settings) -> Result<(), String> {
+        let old = shortcut(self.settings.lock().unwrap().lock_shortcut.as_deref()).unwrap_or(None);
+        let next = shortcut(settings.lock_shortcut.as_deref())?;
+        shell::register_shortcut(None, next.filter(|_| next != old))?;
+        if let Err(error) = settings.save(Settings::path(self.dir()).as_deref()) {
+            if next != old { let _ = shell::register_shortcut(next, None); }
+            return Err(error);
+        }
+        if next != old { let _ = shell::register_shortcut(old, None); }
+        // A new channel voids what the last check offered: an offer belongs to the channel it was made for (review A-2).
+        if std::mem::replace(&mut *self.settings.lock().unwrap(), settings.clone()).update_channel != settings.update_channel {
+            self.verified.lock().unwrap().withdraw();
+        }
+        wake::set_opt_in(settings.wake_others);
+        *self.settings_problem.lock().unwrap() = None;
+        if let Some(b) = self.current() { b.set_policy(self.policy()); }
+        changed();
+        Ok(())
     }
 
     /// This computer's allow list, narrowed to the machine-wide level (level.rs), and whether it asks first.
@@ -289,7 +325,7 @@ impl Host {
         let mut allow = level::current().clamp(s.allow);
         // Windows ignores input in administrator windows from a program that isn't one itself.
         allow.elevated &= elevation::is_elevated();
-        Policy { allow, share_health: s.share_health, ask_first: s.ask_before_connect || temporary }
+        Policy { allow, share_health: s.share_health, ask_first: s.ask_before_connect || temporary, accept: s.allow_connections }
     }
 
     /// A temporary pairing (Connection::temporary), which always asks before each connection.
@@ -297,10 +333,10 @@ impl Host {
         self.connection.lock().unwrap().as_ref().is_some_and(|c| c.temporary)
     }
 
-    /// A bridge that keeps this computer's lock, disconnect and settings. Start automatically applies to it.
+    /// A bridge that keeps this computer's lock, disconnect and settings.
     fn new_bridge(&self, origin: &str) -> Result<Bridge, String> {
         let held = settings::locked() || self.paused.load(Ordering::SeqCst);
-        Bridge::start(origin, self.policy(), held, self.settings.lock().unwrap().auto_engine, self.revocations.clone())
+        Bridge::start(origin, self.policy(), held, self.revocations.clone())
     }
 
     fn link(&self) -> bridge::LinkState {
@@ -321,16 +357,17 @@ impl Host {
     fn disconnect(&self) {
         self.paused.store(true, Ordering::SeqCst);
         if let Some(b) = self.current() {
-            let _ = b.enable(false);
             b.hold(true);
         }
+        changed();
     }
 
     fn reconnect(&self) -> Result<(), String> {
         if settings::locked() {
-            return Err("The emergency lock is on. Unlock it first.".into());
+            return Err("All connections are blocked. Unlock this computer first.".into());
         }
         self.paused.store(false, Ordering::SeqCst);
+        changed();
         if let Some(b) = self.current() {
             b.hold(false);
         }
@@ -343,7 +380,6 @@ impl Host {
         let changed = !settings::locked();
         let saved = settings::engage(settings::lock_path(self.dir()).as_deref());
         if let Some(b) = self.current() {
-            let _ = b.enable(false);
             b.hold(true);
         }
         let reported = if changed { self.report_lock(true) } else { Ok(()) };
@@ -378,13 +414,10 @@ impl Host {
         let ask_first = self.policy().ask_first;
         let held = host.as_ref().is_some_and(|b| b.held()) || self.paused.load(Ordering::SeqCst) || settings::locked();
         drop(host);
-        let startup = platform::startup_mode();
         Status {
             device: self.device.lock().unwrap().clone(),
             system_name: computer_name(),
-            stats: platform::stats(),
-            app_uptime: platform::app_uptime(),
-            startup: startup.is_some(),
+            startup: platform::startup_mode().is_some(),
             engine_version: engine_version(),
             link: self.link(),
             ask_first,
@@ -393,11 +426,13 @@ impl Host {
             dashboard_fixed: fixed_origin().is_some(),
             locked: settings::locked(),
             held,
-            startup_minimized: startup == Some(true),
+            occupied: self.occupied(),
+            prompt: consent::consent_status(),
             setup_complete: settings::setup_complete(self.dir()),
             settings: self.settings.lock().unwrap().clone(),
             settings_problem: self.settings_problem.lock().unwrap().clone(),
             power_settings: power::local_settings(self.dir()),
+            transfer: transfer::status().policy,
             terminal: terminal::local_settings(self.dir()),
             wake: wake::local_status(),
             build_channel: channel::build_id(),
@@ -475,21 +510,13 @@ fn finish_setup(host: &Host) -> Result<Status, String> {
     Ok(host.status())
 }
 
-async fn start(host: &Host) -> Result<Status, String> {
-    if settings::locked() {
-        return Err("The emergency lock is on. Unlock it first.".into());
+/// Allow connections, on or off. Turning them off ends the session at once.
+fn set_connections(host: &Host, enabled: bool) -> Result<Status, String> {
+    if let Some(bridge) = host.current() {
+        bridge.enable(enabled)?;
     }
-    if host.paused.load(Ordering::SeqCst) {
-        return Err("Reconnect to the dashboard first.".into());
-    }
-    host.bridge.lock().unwrap().as_ref().ok_or("Pair this computer first.")?.enable(true)?;
-    Ok(host.status())
-}
-
-fn stop(host: &Host) -> Result<Status, String> {
-    if let Some(bridge) = host.bridge.lock().unwrap().as_ref() {
-        bridge.enable(false)?;
-    }
+    let settings = Settings { allow_connections: enabled, ..host.settings.lock().unwrap().clone() };
+    host.save(settings)?;
     Ok(host.status())
 }
 
@@ -508,12 +535,10 @@ fn unpair(host: &Host) -> Result<Status, String> {
     Ok(host.status())
 }
 
-/// `minimized` defaults to the current choice, so turning startup on or off keeps it.
-fn set_startup(host: &Host, enabled: bool, minimized: Option<bool>) -> Result<Status, String> {
-    let now = platform::startup_mode();
-    let minimized = minimized.unwrap_or(now == Some(true));
-    host.require_stopped()?;
-    platform::set_startup(enabled, minimized)?;
+/// Start with Windows, in the notification area.
+fn set_startup(host: &Host, enabled: bool) -> Result<Status, String> {
+    check_local_edit(!enabled, host.occupied())?;
+    platform::set_startup(enabled)?;
     Ok(host.status())
 }
 
@@ -546,35 +571,23 @@ fn unlock(host: &Host) -> Result<Status, String> {
     Ok(host.status())
 }
 
-/// Saves all of this computer's choices at once. New limits apply to the next stream and health report.
+/// Saves this computer's choices. They apply at once, to someone connected too.
 fn save_settings(host: &Host, settings: Settings) -> Result<Status, String> {
-    host.require_stopped()?;
-    let old = shortcut(host.settings.lock().unwrap().lock_shortcut.as_deref()).unwrap_or(None);
-    let next = shortcut(settings.lock_shortcut.as_deref())?;
-    // The new shortcut first, so a taken one leaves the saved settings as they were.
-    shell::register_shortcut(None, next.filter(|_| next != old))?;
-    if let Err(error) = settings.save(Settings::path(host.dir()).as_deref()) {
-        if next != old { let _ = shell::register_shortcut(next, None); }
-        return Err(error);
-    }
-    if next != old { let _ = shell::register_shortcut(old, None); }
-    // A new channel voids what the last check offered: an offer belongs to the channel it was made for (review A-2).
-    if std::mem::replace(&mut *host.settings.lock().unwrap(), settings.clone()).update_channel != settings.update_channel {
-        host.verified.lock().unwrap().withdraw();
-    }
-    wake::set_opt_in(settings.wake_others);
-    *host.settings_problem.lock().unwrap() = None;
-    if let Some(b) = host.current() {
-        b.set_policy(host.policy());
-    }
+    let now = host.settings.lock().unwrap().clone();
+    // Allow connections has its own command, which also starts and stops them.
+    let settings = Settings { allow_connections: now.allow_connections, ..settings };
+    check_local_edit(now.narrows_to(&settings), host.occupied())?;
+    host.save(settings)?;
     Ok(host.status())
 }
 
-/// Grants one action from the local window while the host is stopped.
-fn set_power_permission(host: &Host, action: String, enabled: bool) -> Result<Status, String> {
-    let action = power::Action::parse(&action).ok_or("Unknown power action.")?;
-    host.require_stopped()?;
-    power::save_permission(host.dir(), action, enabled)?;
+/// Lets the dashboard restart, sleep and shut down this computer, as far as it can, or none of it.
+fn set_power_permission(host: &Host, enabled: bool) -> Result<Status, String> {
+    check_local_edit(!enabled, host.occupied())?;
+    for action in power::Action::ALL {
+        if !enabled || power::supported(action) { power::save_permission(host.dir(), action, enabled)?; }
+    }
+    if let Some(b) = host.current() { b.refresh(); }
     Ok(host.status())
 }
 
@@ -584,7 +597,7 @@ fn virtual_display_status() -> virtual_display::Status {
 }
 
 async fn edit_displays(host: &Host, change: String) -> Result<virtual_display::Status, String> {
-    host.require_stopped()?;
+    host.require_nobody()?;
     rt::spawn_blocking(move || virtual_display::edit_local(&change))
         .await.map_err(|e| e.to_string())??;
     Ok(virtual_display::status())
@@ -592,7 +605,7 @@ async fn edit_displays(host: &Host, change: String) -> Result<virtual_display::S
 
 /// Turns the virtual display on at a mode from the list, or off. Never installs.
 async fn set_virtual_display(host: &Host, on: bool, mode: Option<String>) -> Result<virtual_display::Status, String> {
-    host.require_stopped()?;
+    host.require_nobody()?;
     rt::spawn_blocking(move || virtual_display::set_local(on, mode.as_deref()))
         .await
         .map_err(|e| e.to_string())??;
@@ -601,7 +614,7 @@ async fn set_virtual_display(host: &Host, on: bool, mode: Option<String>) -> Res
 
 /// Sets whether the dashboard owner can manage virtual displays during a session.
 fn set_virtual_display_dashboard(host: &Host, enabled: bool) -> Result<virtual_display::Status, String> {
-    host.require_stopped()?;
+    check_local_edit(!enabled, host.occupied())?;
     let mut choices = virtual_display::choices(host.dir());
     choices.dashboard = enabled;
     virtual_display::save(host.dir(), choices)?;
@@ -610,7 +623,7 @@ fn set_virtual_display_dashboard(host: &Host, enabled: bool) -> Result<virtual_d
 
 /// Sets whether the dashboard owner can open a terminal on this computer.
 fn set_terminal_permission(host: &Host, enabled: bool) -> Result<Status, String> {
-    host.require_stopped()?;
+    check_local_edit(!enabled, host.occupied())?;
     if !enabled {
         terminal::end_local(terminal::Reason::Disabled);
     }
@@ -628,15 +641,14 @@ pub fn tray_end_terminal() {
     terminal::end_local(terminal::Reason::Local);
 }
 
-/// What clipboard and file transfer may do now, and the local switches. Never contains clipboard text.
-fn transfer_status() -> transfer::Status {
-    transfer::status()
-}
-
 /// The person at this computer turns clipboard and file transfer on or off. The dashboard cannot reach this.
-fn set_transfer_policy(host: &Host, policy: transfer::Policy) -> Result<transfer::Status, String> {
-    host.require_stopped()?;
-    transfer::set_policy(policy)
+fn set_transfer_policy(host: &Host, policy: transfer::Policy) -> Result<Status, String> {
+    let now = transfer::status().policy;
+    let narrows = policy.clipboard_in <= now.clipboard_in && policy.clipboard_out <= now.clipboard_out
+        && policy.files_in <= now.files_in && policy.files_out <= now.files_out;
+    check_local_edit(narrows, host.occupied())?;
+    transfer::set_policy(policy)?;
+    Ok(host.status())
 }
 
 /// Stops the running transfer.
@@ -672,43 +684,14 @@ pub fn tray_lock() {
     }
 }
 
-// Deliberately allowlist scalar fields. Never include dashboard, device or viewer
-// identities, codes, raw error messages, environment variables or credentials.
-fn diagnostics(s: &Status) -> serde_json::Value {
-    let set = &s.settings;
-    serde_json::json!({
-        "version": env!("CARGO_PKG_VERSION"), "engineVersion": s.engine_version,
-        "os": std::env::consts::OS, "architecture": std::env::consts::ARCH,
-        "startup": s.startup, "startupMinimized": s.startup_minimized, "running": s.link.running, "paired": s.link.paired,
-        "connected": s.link.connected, "streaming": s.link.streaming, "health": s.stats,
-        "appUptime": s.app_uptime, "engineUptime": s.link.engine_uptime,
-        "locked": s.locked, "held": s.held, "settingsReadable": s.settings_problem.is_none(),
-        "settings": { "autoEngine": set.auto_engine, "keepInTray": set.keep_in_tray, "notifyViewers": set.notify_viewers,
-            "shareHealth": set.share_health, "allow": set.allow, "updateChannel": set.update_channel },
-        "buildChannel": s.build_channel, "dataSchema": datadir::DATA_SCHEMA,
-        "streamAccess": s.link.access, "streamPermissions": s.link.permissions,
-        "level": s.level, "levelSaved": s.level_saved,
-        "checks": checks::summary(&LAST_CHECKS.lock().unwrap_or_else(|e| e.into_inner())),
-        "events": s.link.events,
-    })
-}
-
-/// The last Run tests, for the export, which keeps only ids and statuses.
-static LAST_CHECKS: Mutex<Vec<checks::Check>> = Mutex::new(Vec::new());
-
-fn export_diagnostics(host: &Host) -> Result<String, String> {
-    use std::io::Write;
-    let dir = host.file.as_ref().and_then(|p| p.parent()).ok_or("Cannot locate host settings.")?;
-    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
-    let path = dir.join(format!("Remote-diagnostics-{stamp}.json"));
-    let data = serde_json::to_vec_pretty(&diagnostics(&host.status())).map_err(|e| e.to_string())?;
-    fs::File::create_new(&path).and_then(|mut f| f.write_all(&data)).map_err(|e| e.to_string())?;
-    Ok(path.display().to_string())
+/// Everything Copy report copies, as the window shows it first.
+async fn report(host: &Host) -> Result<String, String> {
+    let checks = run_checks(host).await?;
+    Ok(report::build(&host.status(), &checks))
 }
 
 fn edit_device(host: &Host, name: String, kind: String) -> Result<Status, String> {
-    host.require_stopped()?;
+    host.require_nobody()?;
     let name = name.trim().to_string();
     if !valid_name(&name) {
         return Err(format!("Enter a name of 1 to {NAME_LIMIT} characters."));
@@ -752,7 +735,10 @@ fn sync_identity(data: &serde_json::Value) {
     let Some(host) = host() else { return };
     let mut current = host.device.lock().unwrap();
     if let Some(next) = accepted_identity(&current, data) {
-        if persist_device(host, &next).is_ok() { *current = next; }
+        if persist_device(host, &next).is_ok() {
+            *current = next;
+            changed();
+        }
     }
 }
 
@@ -798,7 +784,7 @@ fn check_pairing_code(code: String) -> Result<serde_json::Value, String> {
 /// it and saves it only once pairing succeeded, so a wrong code leaves the previous dashboard as it was.
 async fn pair_with_code(host: &Host, confirmation: String) -> Result<Status, String> {
     if settings::locked() {
-        return Err("The emergency lock is on. Unlock it before pairing.".into());
+        return Err("All connections are blocked. Unlock this computer before pairing.".into());
     }
     let code = dashboard::confirmed(&confirmation).ok_or("This confirmation has expired. Paste the code again.")?;
     let device = host.device.lock().unwrap().clone();
@@ -843,9 +829,7 @@ fn run_as_admin(host: &Host) -> Result<Status, String> {
     if elevation::is_elevated() {
         return Err("Remote Host already runs as administrator.".into());
     }
-    if host.link().streaming {
-        return Err("End the session first. Remote Host has to restart.".into());
-    }
+    host.require_nobody()?;
     elevation::relaunch()?;
     shell::exit();
     Ok(host.status())
@@ -870,6 +854,8 @@ async fn set_level(host: &Host, level: String) -> Result<Status, String> {
 async fn change_level(host: &Host, target: level::Level) -> Result<(), String> {
     let dir = host.dir().ok_or("Cannot locate host settings.")?.to_path_buf();
     let lowering = target < level::saved();
+    let occupied = host.occupied();
+    check_local_edit(lowering, occupied)?;
     let plan = level::plan(level::machine_file(), level::user(), target);
     level::apply_user(&dir, plan.user)?;
     apply_level(host);
@@ -882,6 +868,10 @@ async fn change_level(host: &Host, target: level::Level) -> Result<(), String> {
         }
         apply_level(host);
     }
+    // The level is the one switch for these two. An earlier version could turn them off beside it.
+    let settings = host.settings.lock().unwrap().clone();
+    let allow = policy::Permissions { input: true, elevated: true, ..settings.allow };
+    if !occupied && settings.allow != allow { host.save(Settings { allow, ..settings })?; }
     Ok(())
 }
 
@@ -955,7 +945,6 @@ async fn run_checks(host: &Host) -> Result<Vec<checks::Check>, String> {
         driver: vdd::vdd_status(), level: status.level, level_saved: status.level_saved, update,
     };
     found.extend(checks::local(&facts, reach));
-    *LAST_CHECKS.lock().unwrap_or_else(|e| e.into_inner()) = found.clone();
     Ok(found)
 }
 
@@ -966,7 +955,7 @@ async fn apply_fix(host: &Host, id: String) -> Result<Status, String> {
         "reconnect" => {
             // Never undoes Disconnect: only Reconnect under Access does.
             if host.paused.load(Ordering::SeqCst) {
-                return Err("Disconnected on this computer. Choose Reconnect under Access to link again.".into());
+                return Err("Disconnected on this computer. Choose Reconnect in Remote Host first.".into());
             }
             host.reconnect()?;
             if let Some(bridge) = host.current() { bridge.hold(false); }
@@ -1398,7 +1387,8 @@ async fn install_update(host: &Host, version: String, downgrade: Option<bool>, c
     if installer.protocol != link.dashboard_protocol.unwrap_or(bridge::BRIDGE_PROTOCOL) {
         return Err("Dashboard compatibility changed. Check for updates again.".into());
     }
-    std::process::Command::new(&file).current_dir(dir.path())
+    // The person already confirmed it here: progress only, as an update, then Remote Host again.
+    std::process::Command::new(&file).args(["/P", "/UPDATE", "/R"]).current_dir(dir.path())
         .env_remove("REMOTE_UPDATE_TOKEN").env_remove("GITHUB_TOKEN")
         .spawn().map_err(|_| "Windows could not launch the verified installer.")?;
     // The installer needs the application closed. Keep its verified executable available after exit.
@@ -1441,7 +1431,7 @@ fn launch_notice(terminal: bool, power: &[power::Action]) -> Option<(String, Str
     if !body.is_empty() {
         body.push(' ');
     }
-    body.push_str(&format!("To turn it off, disconnect in {} and open Settings.", channel::display_name()));
+    body.push_str(&format!("To turn it off, open Settings in {}.", channel::display_name()));
     Some((title.into(), body))
 }
 
@@ -1454,13 +1444,19 @@ fn access_words(access: Option<&str>) -> &'static str {
     }
 }
 
-/// Keeps the tray icon in step with the link and tells the person here when someone starts or stops viewing.
+/// Keeps the window, the tray icon and the power request in step with what changes, and tells the person here when
+/// someone starts or stops viewing. Waits for `changed`: nothing runs on a timer.
 fn watch() {
     rt::spawn(async move {
         let mut last: Option<tray::Shown> = None;
         let mut problem = None;
         loop {
             if let Some(host) = host() {
+                shell::status_changed();
+                {
+                    let settings = host.settings.lock().unwrap();
+                    awake::keep(settings.keep_awake && settings.allow_connections && host.link().paired && !settings::locked() && awake::plugged_in());
+                }
                 let link = host.link();
                 if problem != link.engine_problem {
                     problem = link.engine_problem.clone();
@@ -1510,7 +1506,9 @@ fn watch() {
                     last = Some(shown);
                 }
             }
-            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            CHANGED.notified().await;
+            // Changes come in groups: one look is enough for all of them.
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
     });
 }
@@ -1531,28 +1529,26 @@ fn dispatch(host: &'static Host, cmd: &str, a: Value) -> Result<Value, String> {
     match cmd {
         "status" => reply(Ok(status(host))),
         "finish_setup" => reply(finish_setup(host)),
-        "start" => reply(rt::block_on(start(host))),
-        "stop" => reply(stop(host)),
+        "set_connections" => reply(set_connections(host, arg(&a, "enabled")?)),
         "unpair" => reply(unpair(host)),
-        "set_startup" => reply(set_startup(host, arg(&a, "enabled")?, arg(&a, "minimized")?)),
+        "set_startup" => reply(set_startup(host, arg(&a, "enabled")?)),
         "end_participant" => reply(end_participant(host, arg(&a, "id")?)),
         "disconnect" => reply(Ok(disconnect(host))),
         "reconnect" => reply(reconnect(host)),
         "lock" => reply(lock(host)),
         "unlock" => reply(unlock(host)),
         "save_settings" => reply(save_settings(host, arg(&a, "settings")?)),
-        "set_power_permission" => reply(set_power_permission(host, arg(&a, "action")?, arg(&a, "enabled")?)),
+        "set_power_permission" => reply(set_power_permission(host, arg(&a, "enabled")?)),
         "virtual_display_status" => reply(Ok(virtual_display_status())),
         "edit_displays" => reply(rt::block_on(edit_displays(host, arg(&a, "change")?))),
         "set_virtual_display" => reply(rt::block_on(set_virtual_display(host, arg(&a, "on")?, arg(&a, "mode")?))),
         "set_virtual_display_dashboard" => reply(set_virtual_display_dashboard(host, arg(&a, "enabled")?)),
         "set_terminal_permission" => reply(set_terminal_permission(host, arg(&a, "enabled")?)),
         "end_terminal" => reply(Ok(end_terminal(host))),
-        "transfer_status" => reply(Ok(transfer_status())),
         "set_transfer_policy" => reply(set_transfer_policy(host, arg(&a, "policy")?)),
         "cancel_transfer" => reply(cancel_transfer()),
         "send_file" => reply(rt::block_on(send_file())),
-        "export_diagnostics" => reply(export_diagnostics(host)),
+        "report" => reply(rt::block_on(report(host))),
         "edit_device" => reply(edit_device(host, arg(&a, "name")?, arg(&a, "kind")?)),
         "check_pairing_code" => reply(check_pairing_code(arg(&a, "code")?)),
         "pair_with_code" => reply(rt::block_on(pair_with_code(host, arg(&a, "confirmation")?))),
@@ -1566,7 +1562,6 @@ fn dispatch(host: &'static Host, cmd: &str, a: Value) -> Result<Value, String> {
         "check_update" => reply(rt::block_on(check_update(host))),
         "install_update" => reply(rt::block_on(install_update(host, arg(&a, "version")?, arg(&a, "downgrade")?, arg(&a, "check")?))),
         "open_release" => reply(open_release(host, arg(&a, "url")?)),
-        "consent_status" => reply(Ok(consent::consent_status())),
         "consent_answer" => reply(consent::consent_answer(arg(&a, "id")?, arg(&a, "allow")?, arg(&a, "clipboard")?, arg(&a, "elevated")?)),
         "vdd_status" => ok(json!(vdd::vdd_status())),
         "vdd_install" => rt::block_on(vdd::vdd_install(host)),
@@ -1589,9 +1584,27 @@ fn obsolete_install_request(mut args: impl Iterator<Item = std::ffi::OsString>) 
     args.any(|arg| arg == "--install-virtual-display")
 }
 
+/// The uninstaller's argument when it deletes this user's data (installer.nsi).
+const UNPAIR_ARG: &str = "--unpair";
+
+/// Unpairs with no window and tells the dashboard, so it doesn't keep a computer that is gone. Waits up to 10 seconds
+/// for the answer. A dashboard that can't be reached keeps the entry until someone removes it there.
+fn unpair_for_uninstall() {
+    let Some(dir) = config_dir().filter(|d| datadir::prepare(d).is_ok()) else { return };
+    let host = Host::load(Some(dir.join("device.json")));
+    let _ = unpair(&host);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !host.revocations.delivered() && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
 fn main() {
     if obsolete_install_request(std::env::args_os().skip(1)) {
         std::process::exit(2);
+    }
+    if std::env::args().skip(1).eq([UNPAIR_ARG.to_string()]) {
+        return unpair_for_uninstall();
     }
     let minimized = std::env::args().any(|a| a == MINIMIZED_ARG);
     if let Some(pid) = elevation::replaced(std::env::args().skip(1)) {
@@ -1655,12 +1668,19 @@ fn main() {
     }
     let file = dir.map(|d| d.join("device.json"));
     let host = HOST.get_or_init(|| Host::load(file));
+    // Before anything about them can be logged or reported (redact.rs).
+    redact::remember(&std::env::var("USERNAME").unwrap_or_default(), redact::USER);
+    redact::remember(&std::env::var("COMPUTERNAME").unwrap_or_default(), redact::DEVICE);
+    report::remember(&host.status());
     // Asks the engine now what it can encode, so a computer that can't share its screen says so before anyone connects.
     bridge::encoders_found();
     let saved = host.settings.lock().unwrap().lock_shortcut.clone();
     if let Err(error) = shell::start_shortcuts(saved.as_deref()) {
         *host.settings_problem.lock().unwrap() = Some(format!("Lock shortcut unavailable: {error}"));
     }
+    awake::watch_power();
+    // Earlier versions could start with their window open.
+    if platform::startup_mode() == Some(false) { let _ = platform::set_startup(true); }
     // Without a tray icon there is nowhere to come back from, so the window always shows then.
     let has_tray = !test_run && tray::build().is_ok();
     let visible = !test_run && !(minimized && has_tray);
@@ -1694,45 +1714,40 @@ mod tests {
     }
 
     #[test]
-    fn diagnostics_exclude_private_fields() {
+    fn a_report_explains_the_problem_and_names_nobody() {
         let mut link = bridge::LinkState::default();
-        link.viewer = Some("private-viewer".into());
-        link.problem = Some("private-problem".into());
+        link.viewer = Some("Zelda Vyewer".into());
+        link.engine_problem = Some("Streaming stopped. The display was removed.".into());
+        link.problem = Some("Nothing answers at https://dash.zelda.example:8443.".into());
+        link.connected = true;
         let status = Status {
-            device: Device { name: "private-device".into(), kind: "desktop".into(), synced: false, changed_at: 0 },
-            system_name: "private-name".into(), stats: platform::Stats::default(), app_uptime: 0,
-            startup: false, engine_version: None, link,
-            dashboard: Some("https://private-host".into()), dashboard_fixed: false,
-            locked: true, held: true, startup_minimized: true, setup_complete: false, settings: Settings::default(),
-            settings_problem: Some("private-settings-problem".into()),
+            device: Device { name: "Zelda's den".into(), kind: "desktop".into(), synced: false, changed_at: 0 },
+            system_name: "ZELDA-PC".into(),
+            startup: false, engine_version: Some("0123456789abcdef0123456789abcdef01234567".into()), link,
+            dashboard: Some("https://zeldahost:8443".into()), dashboard_fixed: false,
+            locked: false, held: false, occupied: true, prompt: None, setup_complete: false, settings: Settings::default(),
+            settings_problem: None,
             power_settings: power::local_settings(None),
+            transfer: transfer::Policy::default(),
             terminal: terminal::local_settings(None),
             wake: wake::local_status(),
             build_channel: "development",
             elevated: false, level: level::Level::Control, level_saved: level::Level::Administrative, level_unlocked: false, level_offer: None, pending_link: false,
             ask_first: false, temporary: false, level_notice: vec![],
         };
-        let report = diagnostics(&status);
-        assert!(!report.to_string().contains("private"));
-        assert_eq!(report["running"], false);
-        assert_eq!((report["locked"].clone(), report["held"].clone(), report["startupMinimized"].clone()), (true.into(), true.into(), true.into()));
-        assert_eq!(report["settingsReadable"], false);
-        assert_eq!(report["settings"]["allow"]["input"], true);
-        // Every value in the report is a scalar, an allowlisted object of scalars, or the event list.
-        fn scalars(v: &serde_json::Value) -> bool {
-            match v {
-                serde_json::Value::Object(m) => m.values().all(scalars),
-                serde_json::Value::Array(_) => false,
-                serde_json::Value::String(s) => s.len() <= 64,
-                _ => true,
-            }
+        report::remember(&status);
+        let check = |id, title, status, detail: &str| checks::Check { id, area: "Dashboard", title, status, detail: detail.into(), fix: None };
+        let found = [
+            check("dashboard-dns", "Find the dashboard", checks::Outcome::Fail, "zeldahost can't be found."),
+            check("engine", "Streaming engine", checks::Outcome::Pass, "Installed."),
+        ];
+        let text = report::markdown(&status, &found, &["2026-12-22 05:37:12 Zelda Vyewer on ZELDA-PC, key 0123456789abcdef0123456789abcdef".into()]);
+        for part in ["What I was trying to do:", "- Streaming stopped. The display was removed.", "- Nothing answers at <address>.",
+            "- Failed: Find the dashboard. <address> can't be found.", "- 1 of 2 passed", "- Connected to the dashboard: yes", "- After a restart: administrative",
+            "- Engine: 0123456789ab\n", "2026-12-22 05:37:12 <person> on <this computer>, key <secret>"] {
+            assert!(text.contains(part), "{part}\n{text}");
         }
-        assert!(report.as_object().unwrap().iter().all(|(k, v)| k == "events" || scalars(v)));
-        let ui = serde_json::to_value(status).unwrap();
-        assert_eq!(ui["viewer"], "private-viewer");
-        assert_eq!(ui["running"], false);
-        assert_eq!(ui["uptime"], 0);
-        assert!(ui.get("engineVersion").is_some());
+        assert!(!text.to_lowercase().contains("zelda"), "{text}");
     }
 
     fn release(tag: &str, draft: bool, prerelease: bool) -> GitHubRelease {
@@ -1879,13 +1894,10 @@ mod tests {
     }
 
     #[test]
-    fn local_edits_require_a_stopped_host() {
-        let mut link = bridge::LinkState::default();
-        assert!(check_local_edit(Some(link.clone())).is_ok());
-        link.connected = true;
-        assert!(check_local_edit(Some(link.clone())).is_ok());
-        link.running = true;
-        assert!(check_local_edit(Some(link)).is_err());
+    fn only_narrowing_edits_are_taken_while_someone_is_connected() {
+        assert!(check_local_edit(false, false).is_ok());
+        assert!(check_local_edit(true, true).is_ok());
+        assert_eq!(check_local_edit(false, true), Err(OCCUPIED.into()));
     }
 
     #[test]

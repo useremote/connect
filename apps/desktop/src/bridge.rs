@@ -172,15 +172,11 @@ pub struct LinkState {
     /// here can disconnect any of them.
     pub participants: Vec<Participant>,
     pub running: bool,
-    /// Seconds since the engine was started here. None while it is stopped.
-    pub engine_uptime: Option<u64>,
     #[serde(skip)]
     running_since: Option<Instant>,
     /// The protocol the dashboard last said it speaks, for the update check. None until it connects.
     #[serde(skip)]
     pub dashboard_protocol: Option<u32>,
-    #[serde(skip)]
-    pub events: std::collections::VecDeque<(u64, &'static str)>,
     #[serde(skip)]
     control: Option<mpsc::UnboundedSender<Control>>,
     pub problem: Option<String>,
@@ -189,8 +185,8 @@ pub struct LinkState {
     pub engine_problem: Option<String>,
     /// Windows shows a screen of its own, so remote input is paused (secure_desktop.rs). None while no stream runs.
     pub secure_desktop: Option<&'static str>,
-    /// Start the engine when the dashboard next confirms this computer. Set at launch when Start
-    /// automatically is on; cleared by Stop, the lock and that first start.
+    /// Take connections once the dashboard next confirms this computer. Set while they are allowed but the link is
+    /// down; cleared by turning them off, the lock and that start.
     #[serde(skip)]
     pub auto_pending: bool,
     #[serde(skip)]
@@ -205,22 +201,17 @@ pub struct Policy {
     pub share_health: bool,
     /// Ask the person here before each stream (consent.rs): their setting, or always for a temporary pairing.
     pub ask_first: bool,
+    /// Allow connections. Starts sharing when the dashboard confirms this computer, after a launch, Reconnect or Unlock.
+    pub accept: bool,
 }
 
 impl Default for Policy {
     fn default() -> Self {
-        Self { allow: Permissions::NONE, share_health: false, ask_first: true }
+        Self { allow: Permissions::NONE, share_health: false, ask_first: true, accept: false }
     }
 }
 
 impl LinkState {
-    fn record(&mut self, event: &'static str) {
-        crate::log::line(event);
-        if self.events.len() >= 128 { self.events.pop_front(); }
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-        self.events.push_back((now.as_secs(), event));
-    }
-
     fn set_running(&mut self, on: bool) {
         self.running = on;
         self.running_since = if on { self.running_since.or_else(|| Some(Instant::now())) } else { None };
@@ -266,6 +257,8 @@ fn read_participants(list: &Value) -> Option<Vec<Participant>> {
 
 enum Control {
     Enabled(bool),
+    /// This computer allows less than before: the running stream keeps only what is still allowed.
+    Narrowed,
     /// The person here disconnects a participant (participant-end).
     EndParticipant(String),
     /// Send a health report now: the displays changed (virtual_display.rs).
@@ -276,20 +269,21 @@ enum Control {
 type Shared = Arc<Mutex<LinkState>>;
 
 fn set(state: &Shared, change: impl FnOnce(&mut LinkState)) {
+    crate::changed();
     let mut s = state.lock().unwrap();
-    let (connected, paired, streaming) = (s.connected, s.paired, s.streaming);
+    let (connected, paired, streaming, problem) = (s.connected, s.paired, s.streaming, s.problem.clone());
     change(&mut s);
     if paired != s.paired {
-        let event = if s.paired { "paired" } else { "unpaired" };
-        s.record(event);
+        crate::log::line(if s.paired { "paired" } else { "unpaired" });
     }
     if connected != s.connected {
-        let event = if s.connected { "dashboard connected" } else { "dashboard disconnected" };
-        s.record(event);
+        crate::log::line(if s.connected { "dashboard connected" } else { "dashboard disconnected" });
     }
     if streaming != s.streaming {
-        let event = if s.streaming { "capture started" } else { "capture ended" };
-        s.record(event);
+        crate::log::line(if s.streaming { "stream started" } else { "stream ended" });
+    }
+    if problem != s.problem {
+        if let Some(problem) = &s.problem { crate::log::line(&format!("problem: {problem}")); }
     }
 }
 
@@ -314,14 +308,14 @@ impl Drop for Bridge {
 }
 
 impl Bridge {
-    /// `held` starts the bridge with the link down (the lock or a disconnect), `auto` arms Start automatically.
-    pub fn start(origin: &str, policy: Policy, held: bool, auto: bool, revocations: Arc<Queue>) -> Result<Self, String> {
+    /// `held` starts the bridge with the link down (the lock or a disconnect).
+    pub fn start(origin: &str, policy: Policy, held: bool, revocations: Arc<Queue>) -> Result<Self, String> {
         endpoint(origin, "/api/host")?;
 
         let state: Shared = Arc::new(Mutex::new(LinkState {
             paired: revocations.active(origin).is_some(),
             policy,
-            auto_pending: auto && !held,
+            auto_pending: policy.accept && !held,
             ..Default::default()
         }));
         let wake = Arc::new(Notify::new());
@@ -340,9 +334,12 @@ impl Bridge {
             });
         }
         if self.hold.send_replace(on) != on {
-            set(&self.state, |s| s.record(if on { "disconnected on this computer" } else { "reconnect requested" }));
+            crate::log::line(if on { "disconnected on this computer" } else { "reconnect requested" });
+            crate::changed();
         }
         if !on {
+            // The person here let the link come back, so connections do too when they are allowed.
+            set(&self.state, |s| s.auto_pending = s.policy.accept && !s.running);
             self.wake.notify_one();
         }
     }
@@ -351,54 +348,45 @@ impl Bridge {
         *self.hold.borrow()
     }
 
-    /// A running engine cannot safely change its input or audio privileges in place.
     pub fn refresh(&self) {
         if let Some(tx) = &self.state.lock().unwrap().control { let _ = tx.send(Control::Refresh); }
     }
 
     pub fn set_policy(&self, policy: Policy) {
-        let mut s = self.state.lock().unwrap();
-        let old = s.policy.allow;
-        let next = policy.allow;
-        let reduced = (old.input && !next.input) || (old.elevated && !next.elevated) ||
-            (old.displays && !next.displays) || (old.audio && !next.audio);
-        s.policy = policy;
-        if reduced && s.running {
-            s.set_running(false);
-            s.clear_stream();
-            if let Some(tx) = &s.control { let _ = tx.send(Control::Enabled(false)); }
-        }
+        set(&self.state, |s| {
+            let narrowed = s.policy.allow.intersect(policy.allow) != s.policy.allow;
+            s.policy = policy;
+            if let (true, Some(tx)) = (narrowed, &s.control) { let _ = tx.send(Control::Narrowed); }
+        });
     }
 
     pub fn state(&self) -> LinkState {
-        let s = self.state.lock().unwrap();
-        let mut view = s.clone();
-        view.engine_uptime = s.engine_seconds();
-        view
+        self.state.lock().unwrap().clone()
     }
 
+    /// Allows connections or ends them. Allowed while the dashboard can't be reached, they start once it can.
     pub fn enable(&self, enabled: bool) -> Result<(), String> {
+        crate::changed();
         let mut s = self.state.lock().unwrap();
         if enabled {
             if crate::settings::locked() {
-                return Err("The emergency lock is on. Unlock it on this computer first.".into());
+                return Err("All connections are blocked. Unlock this computer first.".into());
             }
             if *self.hold.borrow() {
                 return Err("Reconnect to the dashboard first.".into());
             }
-            if !s.connected {
-                return Err("Wait for the dashboard to confirm pairing before starting.".into());
-            }
             engine_path()?;
         }
+        s.policy.accept = enabled;
         if let Some(tx) = &s.control {
             if tx.send(Control::Enabled(enabled)).is_err() && enabled {
                 return Err("Dashboard disconnected.".into());
             }
         }
-        s.record(if enabled { "engine enabled" } else { "engine disabled" });
-        s.auto_pending = false;
-        s.set_running(enabled);
+        crate::log::line(if enabled { "connections allowed" } else { "connections turned off" });
+        let on = enabled && s.connected;
+        s.auto_pending = enabled && !on;
+        s.set_running(on);
         s.engine_problem = None;
         if !enabled { s.clear_stream(); }
         Ok(())
@@ -417,7 +405,7 @@ impl Bridge {
         self.hold(true);
         self.supervisor.abort();
         set(&self.state, |s| {
-            s.record("unpair requested");
+            crate::log::line("unpair requested");
             s.paired = false;
             s.connected = false;
             s.control = None;
@@ -745,6 +733,7 @@ fn encoder_codecs() -> Option<&'static Value> {
         std::thread::spawn(move || {
             if let Some(codecs) = probe_codecs(&path) {
                 let _ = CODECS.set(codecs);
+                crate::changed();
             }
         });
     });
@@ -1020,6 +1009,32 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                         }
                         health(enabled, state)
                     }
+                    Control::Narrowed => {
+                        if !validated { continue; }
+                        let local = state.lock().unwrap().policy.allow;
+                        let next = allowed.and(local);
+                        if let (true, Some(id)) = (next != allowed, process.as_ref().map(|p| p.id.clone())) {
+                            // The engine is given its input and sound rights when it starts, so it is replaced under the
+                            // same stream. Everything else is checked on each message.
+                            let engine = (next.input, next.elevated, next.audio) != (allowed.input, allowed.elevated, allowed.audio);
+                            allowed = next;
+                            transfers.permissions(&id, &json!({ "admin": admin, "clipboard": allowed.clipboard, "files": allowed.files }));
+                            let access = allowed.engine_access_for(&granted_access);
+                            if engine {
+                                let replaced = match privacy.apply(access).await {
+                                    Ok(()) => Engine::replace(process.take(), &id, allowed, &granted_access, &options, out.clone()).await,
+                                    Err(_) => Err(COVER.into()),
+                                };
+                                process = keep(replaced, state);
+                            }
+                            if process.is_none() {
+                                if socket.send(Message::text(format!("ended {id}"))).await.is_err() { return dropped(LOST); }
+                            } else {
+                                set(state, |s| { s.access = Some(access.to_owned()); s.permissions = Some(allowed); });
+                            }
+                        }
+                        health(enabled, state)
+                    }
                     Control::Refresh => {
                         if !validated { continue; }
                         health(enabled, state)
@@ -1043,19 +1058,18 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                 }
                 set(state, |s| {
                     s.secure_desktop = change.map(secure_desktop::Reason::name);
-                    s.record(change.map_or("remote input goes on", secure_desktop::Reason::event));
+                    crate::log::line(change.map_or("remote input goes on", secure_desktop::Reason::event));
                 });
                 secure_desktop_message(change)
             }
             _ = async { tokio::time::sleep_until(pending_power.as_ref().unwrap().ready).await },
                 if pending_power.is_some() => {
                 let request = pending_power.take().unwrap();
-                let state = state.clone();
                 let hold = hold.clone();
                 tokio::task::spawn_blocking(move || {
                     let held = *hold.borrow();
                     if request.run(held).is_err() {
-                        set(&state, |s| s.record("power request canceled or failed"));
+                        crate::log::line("power request canceled or failed");
                     }
                 });
                 continue;
@@ -1157,7 +1171,7 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                                     // Start automatically: once per launch, only for a paired computer the
                                     // dashboard has just confirmed, and never under the lock.
                                     if std::mem::take(&mut s.auto_pending) && !crate::settings::locked() && engine_path().is_ok() {
-                                        s.record("engine started automatically");
+                                        crate::log::line("connections allowed");
                                         s.set_running(true);
                                     }
                                     enabled = s.running && !crate::settings::locked();
@@ -1237,21 +1251,21 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                                 let session = id.to_owned();
                                 let device = options.split_whitespace().nth(6).and_then(|n| n.parse::<usize>().ok())
                                     .map(|index| crate::platform::monitors().get(index).map(|m| m.device.clone()).unwrap_or_default());
-                                set(state, |s| s.record(job.0.event()));
-                                let (state, tx) = (state.clone(), tx.clone());
+                                crate::log::line(job.0.event());
+                                let tx = tx.clone();
                                 tokio::task::spawn_blocking(move || {
                                     if job.run().is_ok() {
                                         let _ = tx.send(Control::DisplaysChanged(session, device));
                                         return;
                                     }
-                                    set(&state, |s| s.record("virtual display change failed"));
+                                    crate::log::line("virtual display change failed");
                                     // The display list changed: the dashboard hears it now, not at the next heartbeat.
                                     let _ = tx.send(Control::Refresh);
                                 });
                             }
                             Err(reason) => {
                                 crate::virtual_display::record_error(Some(reason.into()));
-                                set(state, |s| s.record("virtual display request refused"));
+                                crate::log::line("virtual display request refused");
                                 let _ = tx.send(Control::Refresh);
                             }
                         }
@@ -1370,7 +1384,7 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                                 // A magic packet for another computer on this network, checked by wake.rs against the
                                 // opt-in, the lock, replay, its rate limit and this computer's own networks.
                                 let (answer, event) = crate::wake::handle(&data, validated && !*hold.borrow() && !asks_first(state));
-                                if let Some(event) = event { set(state, |s| s.record(event)); }
+                                if let Some(event) = event { crate::log::line(event); }
                                 Message::text(answer)
                             }
                             Some("power") => {
@@ -1381,7 +1395,7 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                                     return dropped(LOST);
                                 }
                                 if let Some(action) = action {
-                                    set(state, |s| s.record(action.event()));
+                                    crate::log::line(action.event());
                                     pending_power = Some(crate::power::Scheduled::new(action, &data));
                                 }
                                 continue;
@@ -1872,7 +1886,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn pairing_refuses_a_code_for_another_dashboard() {
-        let bridge = Bridge::start("https://remote.example.com", Policy::default(), false, true, Queue::load(None)).unwrap();
+        let bridge = Bridge::start("https://remote.example.com", Policy::default(), false, Queue::load(None)).unwrap();
         let code = crate::pairing_code::parse(crate::pairing_code::tests::LOCAL).unwrap();
         let error = bridge.pair_with_code("Test", "desktop", &code).await.unwrap_err();
         assert!(error.contains("another dashboard"), "{error}");
@@ -2064,7 +2078,7 @@ pub(crate) mod tests {
             ENGINE.with(|e| *e.borrow_mut() = Some(engine));
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let origin = format!("http://{}", listener.local_addr().unwrap());
-            { let mut s = state.lock().unwrap(); s.policy = Policy { allow: Permissions::ALL, share_health: false, ask_first: false }; s.set_running(true); }
+            { let mut s = state.lock().unwrap(); s.policy = Policy { allow: Permissions::ALL, share_health: false, ask_first: false, accept: true }; s.set_running(true); }
             let credential = DeviceCredential { device_id: "a".repeat(32), credential: "b".repeat(43) };
             let (_hold, mut held) = watch::channel(false);
             let dashboard = async {
@@ -2301,7 +2315,7 @@ pub(crate) mod tests {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let origin = format!("http://{}", listener.local_addr().unwrap());
             let state = Shared::default();
-            state.lock().unwrap().policy = Policy { allow: Permissions::ALL, share_health: true, ask_first: false };
+            state.lock().unwrap().policy = Policy { allow: Permissions::ALL, share_health: true, ask_first: false, accept: true };
             let shared = state.clone();
             let task = tokio::spawn(async move {
                 let credential = DeviceCredential {
@@ -2406,18 +2420,19 @@ pub(crate) mod tests {
     async fn a_held_bridge_never_connects_or_pairs() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
-        let bridge = Bridge::start(&origin, Policy::default(), true, true, Queue::load(None)).unwrap();
+        let bridge = Bridge::start(&origin, Policy { accept: true, ..Policy::default() }, true, Queue::load(None)).unwrap();
         assert!(bridge.held());
-        assert!(!bridge.state.lock().unwrap().auto_pending, "a held start never arms Start automatically");
+        assert!(!bridge.state.lock().unwrap().auto_pending, "a held start allows no connections");
         let code = crate::pairing_code::parse(&crate::pairing_code::tests::encode(&origin, [1; 16], None)).unwrap();
         assert!(bridge.pair_with_code("Test", "desktop", &code).await.is_err());
         assert!(bridge.enable(true).is_err());
         assert!(timeout(Duration::from_millis(1500), listener.accept()).await.is_err(), "no connection while held");
         bridge.hold(false);
-        assert!(!bridge.held());
+        assert!(!bridge.held() && bridge.state.lock().unwrap().auto_pending, "released, connections come back with the link");
         bridge.hold(true);
+        assert!(!bridge.state.lock().unwrap().auto_pending);
         bridge.enable(false).unwrap();
-        let events: Vec<_> = bridge.state().events.iter().map(|e| e.1).collect();
-        assert!(events.contains(&"disconnected on this computer") && events.contains(&"reconnect requested"));
+        bridge.hold(false);
+        assert!(!bridge.state.lock().unwrap().auto_pending, "turned off, they stay off");
     }
 }

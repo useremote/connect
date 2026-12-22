@@ -56,6 +56,15 @@ pub fn show_main() {
     if let Some(p) = PROXY.get() {
         MAIN_VISIBLE.store(true, Ordering::SeqCst);
         p.effect(Effect::Show);
+        // Nothing was sent to it while it was hidden.
+        p.send(Msg::Changed);
+    }
+}
+
+/// Something the window shows changed, so it reads it again. Nothing while it is hidden.
+pub fn status_changed() {
+    if let Some(p) = PROXY.get().filter(|_| MAIN_VISIBLE.load(Ordering::SeqCst)) {
+        p.send(Msg::Changed);
     }
 }
 
@@ -74,7 +83,7 @@ pub fn attention(critical: bool) {
     }
 }
 
-/// Closes the window and ends the app, whatever keep in tray says (an update's installer needs it closed).
+/// Closes the window and ends the app (an update's installer needs it closed).
 pub fn exit() {
     crate::QUITTING.store(true, Ordering::SeqCst);
     if let Some(p) = PROXY.get() {
@@ -172,14 +181,13 @@ impl remote_host_view::Spawn for Threads {
     }
 }
 
-/// Closing hides the window to the notification area when keep in tray is on, unless an update is quitting.
+/// Closing hides the window to the notification area, where it can be quit, unless an update is quitting.
 fn close(ctl: &mut remote_ui::kumo_native::ui::Ctl<Msg>) -> bool {
     let quitting = crate::QUITTING.load(Ordering::SeqCst);
     if !quitting && crate::virtual_display::changing() {
         return false;
     }
-    let keep = crate::host().is_some_and(|h| h.settings.lock().unwrap().keep_in_tray);
-    if keep && !quitting && crate::tray::present() {
+    if !quitting && crate::tray::present() {
         ctl.effect(Effect::Hide);
         MAIN_VISIBLE.store(false, Ordering::SeqCst);
         static TOLD: AtomicBool = AtomicBool::new(false);
