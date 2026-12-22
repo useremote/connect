@@ -202,8 +202,8 @@ const enrolling = new Map<string, { secret: Buffer; publicKey: Buffer; helper?: 
 const relay = (entry: Entry, record: Buffer) => {
   if (entry.socket.readyState === WebSocket.OPEN) entry.socket.send(Buffer.concat([TAG, record]));
 };
-const tell = (entry: Entry, message: object) => {
-  if (entry.socket.readyState === WebSocket.OPEN) entry.socket.send(JSON.stringify(message));
+const tell = (entry: Entry, message: string) => {
+  if (entry.socket.readyState === WebSocket.OPEN) entry.socket.send(message);
 };
 const waiting = (deviceId: string) => {
   const mine = enrolling.get(deviceId);
@@ -215,7 +215,7 @@ const waiting = (deviceId: string) => {
 /** Remote Host connected for this device. */
 export function uacHost(deviceId: string, socket: WebSocket, hooks: UacHooks) {
   entries.get(deviceId)?.link?.stop();
-  const entry: Entry = { socket, up: false, hooks: { ...hooks, ready: ready => { tell(entry, { op: "uac-ready", ready }); hooks.ready(ready); } } };
+  const entry: Entry = { socket, up: false, hooks: { ...hooks, ready: ready => { tell(entry, JSON.stringify({ op: "uac-ready", ready })); hooks.ready(ready); } } };
   entries.set(deviceId, entry);
   const timer = setInterval(() => { if (entry.up) entry.link?.tick(); }, 1000).unref();
   socket.on("close", () => {
@@ -249,7 +249,7 @@ export function uacMessage(deviceId: string, socket: WebSocket, message: string)
     connect(deviceId, entry);
   } else if (m.op === "uac-begin") {
     enrolling.set(deviceId, { ...generateUacKeyPair(), tries: 0, until: Date.now() + ENROLL_MS });
-    tell(entry, { op: "uac-key", key: enrolling.get(deviceId)!.publicKey.toString("hex") });
+    tell(entry, JSON.stringify({ op: "uac-key", key: enrolling.get(deviceId)!.publicKey.toString("hex") }));
   }
   return true;
 }

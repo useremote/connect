@@ -91,6 +91,18 @@ fn script_arguments(source: &str, verb: &'static str, src: &std::ffi::OsStr) -> 
     format!("-NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand {encoded}")
 }
 
+/// Installs the helper for Windows permission prompts (uac.rs) with `source`, or removes it with None, through the same
+/// script as the level. Its exit code: 0 done, 4 not this release's helper, 5 the helper failed, 1223 declined. Never
+/// compiled into tests.
+#[cfg(all(windows, not(test)))]
+pub fn set_uac_helper(source: Option<&str>) -> Result<u32, String> {
+    let Ok(_guard) = BUSY.try_lock() else { return Ok(170); };
+    let arguments = script_arguments(include_str!("../installer-level.ps1"), if source.is_some() { "uac-install" } else { "uac-remove" },
+        std::ffi::OsStr::new(source.unwrap_or_default()));
+    elevate(r"\WindowsPowerShell\v1.0\powershell.exe", &arguments)
+        .or_else(|e| e.raw_os_error().map(|code| code as u32).ok_or_else(|| e.to_string()))
+}
+
 /// Writes the machine-wide capability level (level.rs) with installer-level.ps1, run the same way: one UAC prompt for
 /// Windows PowerShell from System32, never a program from this user's folders. Its exit code: 0 done, 3 unsafe folder, 1223
 /// declined. Never compiled into tests, so they never prompt.

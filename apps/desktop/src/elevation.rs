@@ -2,9 +2,10 @@
 //! so anything started there with administrator rights could be replaced first. Someone may still start it that way.
 
 /// Whether remote input reaches administrator windows, as the health report says (`adminInput`) and the permissions
-/// follow (main.rs Host::policy). Only a helper in a folder that administrators alone can write to may provide it.
+/// follow (main.rs Host::policy). Only the helper provides it (uac.rs): installed in a folder that administrators alone
+/// can write to, enrolled by the owner's code, and answering the dashboard now.
 pub fn admin_input() -> bool {
-    false
+    crate::uac::ready() && crate::uac::installed()
 }
 
 /// Whether this process has administrator rights, from its own token. Unknown counts as no.

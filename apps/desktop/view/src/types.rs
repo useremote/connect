@@ -124,6 +124,10 @@ pub struct Status {
     pub level: String,
     pub level_saved: String,
     pub level_unlocked: bool,
+    /// Remote answers to Windows permission prompts: on, working, and whether this build can.
+    pub permission_prompts: bool,
+    pub permission_prompts_ready: bool,
+    pub permission_prompts_available: bool,
     pub level_offer: Option<String>,
     pub pending_link: bool,
     pub ask_first: bool,

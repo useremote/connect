@@ -269,6 +269,8 @@ enum Control {
     EndParticipant(String),
     /// Send a health report now: the displays changed (virtual_display.rs).
     Refresh,
+    /// The person here turns on remote answers to permission prompts: ask the dashboard for its key (uac.rs).
+    UacBegin,
     DisplaysChanged(String, Option<String>),
 }
 
@@ -407,6 +409,11 @@ impl Bridge {
         let s = self.state.lock().unwrap();
         if !s.participants.iter().any(|p| p.id == id) { return Err("That person has already left.".into()); }
         s.control.as_ref().ok_or("Not connected to the dashboard.")?.send(Control::EndParticipant(id.to_owned())).map_err(|_| "Not connected to the dashboard.".to_owned())
+    }
+
+    /// Asks the dashboard for the key a new helper is to trust (uac.rs await_key).
+    pub fn begin_uac(&self) -> Result<(), String> {
+        self.state.lock().unwrap().control.as_ref().ok_or("Not connected to the dashboard.")?.send(Control::UacBegin).map_err(|_| "Not connected to the dashboard.".to_owned())
     }
 
     /// Saves a revocation before bringing down the current host link.
@@ -687,6 +694,7 @@ fn health(enabled: bool, state: &Shared) -> Message {
     report["level"] = json!(crate::level::current().name());
     // Whether input in administrator windows can work here at all, and the Windows screen that pauses input now.
     report["adminInput"] = json!(crate::elevation::admin_input());
+    report["permissionPrompts"] = json!(crate::uac::installed());
     report["secureDesktop"] = json!(state.lock().unwrap().secure_desktop);
     report["version"] = json!(env!("CARGO_PKG_VERSION"));
     if share {
@@ -939,6 +947,9 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
     // already connected could answer for them.
     let mut asking = false;
     let mut quiet_until = None::<Instant>;
+    // The helper for Windows permission prompts (uac.rs). What it lets people do ends with this connection.
+    let mut uac = crate::uac::Relay::start();
+    let _uac = crate::uac::Connection;
     loop {
         if std::mem::replace(&mut asking, consent_request.is_some()) && !asking {
             quiet_until = Some(Instant::now() + CONSENT_QUIET);
@@ -1056,6 +1067,10 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                         if !validated { continue; }
                         health(enabled, state)
                     }
+                    Control::UacBegin => {
+                        if !validated { continue; }
+                        Message::text(json!({ "op": "uac-begin" }).to_string())
+                    }
                     Control::EndParticipant(id) => {
                         // Only someone the dashboard listed: the dashboard ends their connection, whatever their role.
                         if !validated || !state.lock().unwrap().participants.iter().any(|p| p.id == id) { continue; }
@@ -1093,6 +1108,13 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                 });
                 continue;
             }
+            Some(event) = uac.events.recv(), if validated => match event {
+                crate::uac::Event::Record(record) => Message::binary([crate::uac::TAG.as_slice(), &record].concat()),
+                crate::uac::Event::Up(up) => {
+                    if crate::uac::set_ready(false) { crate::apply_policy(); }
+                    Message::text(json!({ "op": "uac-link", "up": up }).to_string())
+                }
+            },
             text = terminals.next(), if validated => Message::text(text),
             frame = files.next(), if validated => match frame {
                 crate::transfer::Out::Text(text) => Message::text(text),
@@ -1172,6 +1194,16 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                                     consent_until = Some(tokio::time::Instant::now() + crate::consent::WAIT);
                                     continue;
                                 }
+                            }
+                            Some("uac-key") if validated => {
+                                crate::uac::key_arrived(data["key"].as_str().unwrap_or_default());
+                                continue;
+                            }
+                            Some("uac-ready") if validated => {
+                                if !crate::uac::set_ready(data["ready"] == true) { continue; }
+                                crate::log::line(if crate::uac::ready() { "the permission helper is connected" } else { "the permission helper is not connected" });
+                                crate::apply_policy();
+                                health(enabled, state)
                             }
                             Some("identity") if validated => {
                                 crate::sync_identity(&data);
@@ -1429,7 +1461,7 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                         }
                     }
                     Message::Binary(frame) => {
-                        if validated {
+                        if validated && !uac.take(&frame) {
                             if frame.get(16) == Some(&0x12) { files.on_binary(&frame); } else { transfers.on_binary(&frame); }
                         }
                         continue;
@@ -1450,7 +1482,7 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
 const DASHBOARD_OPS: &[&str] = &[
     "identity", "paired", "start", "stop", "input", "stats", "tune", "access", "permissions", "transfer", "wake", "power",
     "files-open", "files", "files-close", "terminal-open", "terminal-input", "terminal-resize", "terminal-close", "consent-request",
-    "participants", "keyframe",
+    "participants", "keyframe", "uac-key", "uac-ready",
 ];
 
 /// Tells the dashboard that a Windows screen paused remote input, or with None that input goes on.
@@ -2029,6 +2061,7 @@ pub(crate) mod tests {
             include_str!("../../dashboard/server/transfer.ts"),
             include_str!("../../dashboard/server/power.ts"),
             include_str!("../../dashboard/server/wake.ts"),
+            include_str!("../../dashboard/server/uac.ts"),
         ];
         let mut sent = Vec::new();
         for source in server {

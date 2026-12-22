@@ -9,6 +9,7 @@
 // workflow derives both from the branch (.github/workflows/release.yml). REMOTE_CHANNEL_STAMP and REMOTE_PRERELEASE
 // work too.
 import { execFileSync, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { delimiter, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -115,6 +116,8 @@ console.log(`Engine ${pinnedEngine} built.`);
 const helperTarget = join(desktop, "target", "uac-helper");
 run("cargo", ["build", "--release", "--locked", "--target-dir", helperTarget], join(desktop, "helper"));
 const uacHelper = join(helperTarget, "release", "remote-uac-helper.exe");
+// The Host only installs this exact helper (src/uac.rs, installer-level.ps1).
+process.env.REMOTE_UAC_HELPER_SHA256 = createHash("sha256").update(readFileSync(uacHelper)).digest("hex");
 
 if (installer) {
   // Tauri bundles the engine and this commit file through tauri.installer.conf.json.

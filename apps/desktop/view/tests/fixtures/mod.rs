@@ -85,6 +85,8 @@ impl Fixture {
             "level": level,
             "levelSaved": if has("raised") { "administrative" } else { level },
             "levelUnlocked": has("unlocked"),
+            "permissionPrompts": false,
+            "permissionPromptsAvailable": true,
             "levelOffer": if has("offer") { json!("administrative") } else { Value::Null },
             "pendingLink": false,
             "askFirst": has("ask"),
@@ -104,6 +106,7 @@ impl Host for Fixture {
         let change = match cmd {
             "save_settings" => Some(("settings", args["settings"].clone())),
             "set_transfer_policy" => Some(("transfer", args["policy"].clone())),
+            "set_permission_prompts" => Some(("permissionPrompts", args["enabled"].clone())),
             "set_startup" => Some(("startup", args["enabled"].clone())),
             "finish_setup" => Some(("setupComplete", json!(true))),
             _ => None,
@@ -115,7 +118,7 @@ impl Host for Fixture {
             self.changed.lock().unwrap()[key] = value;
         }
         Ok(match cmd {
-            "status" | "finish_setup" | "edit_device" | "save_settings" | "set_startup" | "set_transfer_policy" | "set_connections" | "set_power_permission" | "set_terminal_permission" => self.status(),
+            "status" | "finish_setup" | "edit_device" | "save_settings" | "set_startup" | "set_permission_prompts" | "set_transfer_policy" | "set_connections" | "set_power_permission" | "set_terminal_permission" => self.status(),
             "report" => json!(REPORT),
             "check_update" => json!({
                 "current": "0.4.2", "buildChannel": "stable", "installable": true, "check": 1,

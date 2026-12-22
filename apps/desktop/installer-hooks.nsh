@@ -178,6 +178,15 @@
       DetailPrint "Virtual Display Driver removal: $R0"
       Pop $R0
     ${EndIf}
+    ; The helper for Windows permission prompts, once Remote Host settings put it there. It runs as SYSTEM and is of no
+    ; use without Remote Host.
+    ${If} ${FileExists} "$PROGRAMFILES64\Remote UAC Helper\*.*"
+      Push $R0
+      DetailPrint "Removing the helper for Windows permission prompts (Windows asks for permission)..."
+      !insertmacro RemoteElevatedRun RemoteLevelScript uac-remove ""
+      DetailPrint "Helper removal: $R0"
+      Pop $R0
+    ${EndIf}
     DeleteRegKey HKCU "Software\Classes\remote-host"
     Delete "$INSTDIR\host-level.pending"
     ; Forget the remembered install folder, so a later install does not default to a folder that is gone.

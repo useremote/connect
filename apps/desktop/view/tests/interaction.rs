@@ -190,6 +190,28 @@ fn setup_starts_a_paired_computer_with_windows_and_leaves_awake_to_the_person() 
 }
 
 #[test]
+fn permission_prompts_are_offered_only_at_the_administrative_level() {
+    let shown = |h: &mut Harness| h.ui.laid().is_some_and(|l| format!("{l:?}").contains("Answer Windows permission prompts remotely"));
+    let mut h = Harness::new("settings");
+    h.settle();
+    assert!(!shown(&mut h));
+    let mut h = Harness::new("settings+admin");
+    h.settle();
+    assert!(shown(&mut h));
+    click(&mut h, "prompts");
+    h.settle();
+    assert_eq!(calls(&h, "set_permission_prompts")[0]["enabled"], true);
+    click(&mut h, "prompts");
+    h.settle();
+    assert_eq!(calls(&h, "set_permission_prompts")[1]["enabled"], false);
+    // Someone connected can't turn it on for themselves.
+    let mut h = Harness::new("settings+admin+streaming");
+    h.settle();
+    click(&mut h, "prompts");
+    assert!(calls(&h, "set_permission_prompts").is_empty());
+}
+
+#[test]
 fn the_report_is_shown_before_it_is_copied() {
     let mut h = Harness::new("home");
     h.send(Msg::ReportOpen(true));

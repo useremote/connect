@@ -1,11 +1,15 @@
 # Writes what people may do on this computer at most (src/level.rs): %ProgramData%\Remote\host-policy.json, or
-# removes it for Control, the level without one.
+# removes it for Control, the level without one. Also installs and removes the helper that answers Windows permission
+# prompts remotely (helper/, docs/uac.md), which goes with any level below Administrative.
 # Runs from Remote or its installer, elevated, as an inline -EncodedCommand of Windows PowerShell from System32, like
-# installer-vdd.ps1. Never saved to disk. A line in front sets $verb ('level') and $src (view, control or
-# administrative, as base64 of UTF-16 like a path). Only built-in language and .NET calls.
+# installer-vdd.ps1. Never saved to disk. A line in front sets $verb and $src, as base64 of UTF-16 like a path:
+#   level         view, control or administrative
+#   uac-install   four lines: the bundled helper's path, its SHA-256, the device's id and the server's public key
+#   uac-remove    nothing
+# Only built-in language and .NET calls.
 # installer-level.nsh is generated from this file: `cargo test installer_script` checks it, and
 # REMOTE_WRITE_INSTALLER_SCRIPT=1 rewrites it.
-# Exit codes: 0 done, 3 unsafe folder, 1 anything else.
+# Exit codes: 0 done, 3 unsafe folder, 4 not the helper of this release, 5 the helper failed, 1 anything else.
 $PSModuleAutoloadingPreference = 'None'
 $ErrorActionPreference = 'Stop'
 try {
@@ -48,7 +52,49 @@ function Set-Level($l) {
   } finally { $stream.Dispose() }
   if (-not (Test-AdminOwned $dir) -or -not (Test-AdminOwned $file)) { Remove-Tree $file; exit 3 }
 }
-if ($verb -ne 'level') { exit 1 }
-Set-Level $src
+# The 64-bit Program Files, also from the installer's 32-bit PowerShell. Never from the environment, which the user sets.
+$programs = [Microsoft.Win32.Registry]::GetValue('HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion', 'ProgramW6432Dir', $null)
+if (-not $programs) { exit 1 }
+$helper = [IO.Path]::Combine($programs, 'Remote UAC Helper\remote-uac-helper.exe')
+function Start-Helper($exe, $words) {
+  $info = [Diagnostics.ProcessStartInfo]::new($exe, $words)
+  $info.UseShellExecute = $false
+  $info.CreateNoWindow = $true
+  $info.WorkingDirectory = [Environment]::SystemDirectory
+  [Diagnostics.Process]::Start($info)
+}
+# Runs a copy of the helper from a folder only administrators can change. What was checked is what runs, and the
+# installed copy can be deleted.
+function Invoke-Helper($from, $hash, $words) {
+  $bytes = [IO.File]::ReadAllBytes($from)
+  if ($hash -and [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($bytes)).Replace('-', '') -ne $hash) { exit 4 }
+  $dir = [IO.Path]::Combine($programs, 'Remote UAC Setup')
+  Remove-Tree $dir
+  $sec = [System.Security.AccessControl.DirectorySecurity]::new()
+  $sec.SetSecurityDescriptorSddlForm('O:BAG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)')
+  $null = [IO.Directory]::CreateDirectory($dir, $sec)
+  if (-not (Test-AdminOwned $dir)) { exit 3 }
+  try {
+    $exe = [IO.Path]::Combine($dir, 'remote-uac-helper.exe')
+    [IO.File]::WriteAllBytes($exe, $bytes)
+    $run = Start-Helper $exe $words
+    if (-not $run.WaitForExit(60000)) { $run.Kill(); $run.WaitForExit(); exit 5 }
+    if ($run.ExitCode -ne 0) { exit 5 }
+  } finally {
+    # Windows can hold a program for a moment after it ended.
+    for ($i = 0; $i -lt 30; $i++) { try { Remove-Tree $dir; break } catch { [Threading.Thread]::Sleep(100) } }
+  }
+}
+function Remove-Helper { if (Test-Exists $helper) { Invoke-Helper $helper '' 'uninstall' } }
+if ($verb -eq 'level') {
+  Set-Level $src
+  if ($src -ne 'administrative') { Remove-Helper }
+} elseif ($verb -eq 'uac-install') {
+  $path, $hash, $device, $key = $src -split "`n"
+  if ($hash -notmatch '^[0-9a-f]{64}\z' -or $device -notmatch '^[0-9a-f]{32}\z' -or $key -notmatch '^[0-9a-f]{64}\z') { exit 1 }
+  Remove-Helper
+  Invoke-Helper $path $hash "install $device $key $hash"
+  $null = Start-Helper $helper 'code'
+} elseif ($verb -eq 'uac-remove') { Remove-Helper } else { exit 1 }
 exit 0
 } catch { exit 1 }

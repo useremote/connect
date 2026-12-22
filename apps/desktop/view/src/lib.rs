@@ -50,7 +50,7 @@ const TOAST_TIME: Duration = Duration::from_secs(5);
 pub const LEVELS: [(&str, &str, &str); 3] = [
     ("view", "View only", "People can watch the screen. No keyboard, mouse, files, commands or power."),
     ("control", "Control", "Keyboard, mouse, copy and paste, and files. No commands in the remote terminal."),
-    ("administrative", "Administrative", "Also commands in the remote terminal."),
+    ("administrative", "Administrative", "Also commands in the remote terminal, and Windows permission prompts once you allow that."),
 ];
 
 pub fn level_label(level: &str) -> &'static str {
@@ -121,6 +121,7 @@ pub enum Busy {
     Reconnect,
     Unpair,
     Lock,
+    Prompts,
 }
 
 #[derive(Clone, Debug)]
@@ -215,6 +216,7 @@ pub enum Msg {
     LevelChoice(&'static str),
     LevelChange,
     LevelLock,
+    Prompts,
     OfferRemoval(bool),
     RemoveDriver,
     // Tests and the report.
@@ -1447,6 +1449,11 @@ impl HostView {
                 let raising = level_rank(&self.level.choice) > level_rank(waiting);
                 self.level.busy = true;
                 self.call(Op::LevelChange { raising }, "set_level", json!({ "level": self.level.choice }), false);
+            }
+            Msg::Prompts => {
+                let on = !self.status.as_ref().is_some_and(|s| s.permission_prompts);
+                self.act(Busy::Prompts, "set_permission_prompts", if on { "Couldn't turn on permission prompts" } else { "Couldn't turn off permission prompts" },
+                    json!({ "enabled": on }), Some(if on { "Enter the code from the other window in the dashboard" } else { "Permission prompts are answered here again" }));
             }
             Msg::LevelLock => {
                 self.level.locking = true;

@@ -648,6 +648,17 @@ fn level_rows(v: &HostView, cx: &mut Cx<Msg>, s: &Status) -> Vec<Node> {
             vec![btn("level-lock", button("Lock").loading(v.level.locking))],
         ));
     }
+    if s.level == "administrative" && (s.permission_prompts || s.permission_prompts_available) {
+        let on = s.permission_prompts;
+        let hint = match (on, s.permission_prompts_ready) {
+            (true, true) => "The owner can approve or deny them, and people with Administrative access can use them.",
+            (true, false) if s.connected => "Waiting for the owner to enter the code in the dashboard. Lost the code? Turn this off and on again.",
+            (true, false) => "Works again once this computer is connected to the dashboard.",
+            _ => "When an app asks to make changes to this computer. Needs an administrator's permission once.",
+        };
+        let usable = (on || s.connected) && v.busy != Some(Busy::Prompts);
+        rows.push(toggle(v, cx, "prompts", "Answer Windows permission prompts remotely", Some(hint), on, true, usable, Msg::Prompts));
+    }
     if narrowed(s) {
         rows.push(row(vec![warning_line("An earlier version turned some control off here. Choose the level again to turn it on.")]));
     }

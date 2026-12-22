@@ -1059,6 +1059,8 @@ pub(crate) mod tests {
         }
         assert_eq!(fs::read_to_string(root.join("installer-level.nsh")).unwrap().replace("\r\n", "\n"), nsh,
             "installer-level.nsh is stale: run with REMOTE_WRITE_INSTALLER_SCRIPT=1");
+        let script: usize = ps1.lines().map(str::trim).filter(|l| !l.starts_with('#')).map(|l| l.len() + 1).sum::<usize>();
+        assert!((script + 1200) * 8 / 3 + 200 < 32767, "the script and the helper's path are too long for one command line");
         // Only the three levels, and nothing that loads modules or follows a link.
         assert!(ps1.contains("$l -notin 'view','control','administrative'") && ps1.contains("$PSModuleAutoloadingPreference = 'None'"));
         assert!(ps1.contains("O:BAG:SYD:PAI(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;BU)"), "users may only read the policy");
