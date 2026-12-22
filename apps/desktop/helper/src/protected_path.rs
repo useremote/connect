@@ -2,7 +2,7 @@
 
 use std::{
     ffi::{OsStr, OsString},
-    fs::File,
+    fs::{self, File},
     io,
     os::windows::{
         ffi::{OsStrExt, OsStringExt},
@@ -26,8 +26,9 @@ use windows_sys::Win32::{
     Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ALL_ACCESS,
         FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_READ,
-        FILE_TYPE_DISK, GetFileInformationByHandle, GetFileType, OPEN_EXISTING, READ_CONTROL,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ, FILE_TYPE_DISK, GetFileInformationByHandle, GetFileType, OPEN_EXISTING,
+        READ_CONTROL,
     },
     System::Com::CoTaskMemFree,
     UI::Shell::{FOLDERID_ProgramFiles, SHGetKnownFolderPath},
@@ -58,6 +59,10 @@ pub struct ProtectedDir {
 }
 
 impl ProtectedDir {
+    pub fn destination() -> io::Result<PathBuf> {
+        Ok(program_files()?.join(DIRECTORY_NAME))
+    }
+
     /// Creates the directory with its restricted DACL from the first instant. An existing
     /// directory is refused; callers must verify an existing installation separately.
     pub fn create() -> io::Result<Self> {
@@ -120,6 +125,32 @@ impl ProtectedDir {
             Ok(File::from(file))
         })
     }
+
+    pub fn path(&self, name: Name) -> PathBuf {
+        self.path.join(name.as_str())
+    }
+
+    /// Uninstallation verifies both entries before deleting either one. This never walks or
+    /// recursively removes a directory. Unknown or untrusted entries make deletion fail closed.
+    pub fn remove(self) -> io::Result<()> {
+        let entries: Vec<_> = [Name::Enrollment, Name::Executable]
+            .into_iter()
+            .map(|name| match self.read(name) {
+                Ok(_) => Ok(Some(self.path(name))),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(error),
+            })
+            .collect::<io::Result<_>>()?;
+        if fs::read_dir(&self.path)?.count() != entries.iter().flatten().count() {
+            return Err(unsafe_path());
+        }
+        for entry in entries.into_iter().flatten() {
+            fs::remove_file(entry)?;
+        }
+        let path = self.path.clone();
+        drop(self);
+        fs::remove_dir(path)
+    }
 }
 
 fn wide(value: &OsStr) -> Vec<u16> {
@@ -173,7 +204,7 @@ fn program_files() -> io::Result<PathBuf> {
 fn open_plain(path: &Path, directory: bool) -> io::Result<OwnedHandle> {
     let path = wide(path.as_os_str());
     let access = if directory {
-        READ_CONTROL
+        READ_CONTROL | FILE_READ_ATTRIBUTES
     } else {
         FILE_GENERIC_READ
     };

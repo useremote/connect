@@ -1,5 +1,7 @@
 pub mod channel;
+pub mod enrollment;
 pub mod guard;
+pub mod health;
 #[cfg(windows)]
 pub mod observation;
 #[cfg(windows)]

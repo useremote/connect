@@ -1,0 +1,35 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { createUacPeer, generateUacKeyPair, newUacContextId } from './uac-channel.ts';
+import { createUacHealthProbe } from './uac-health.ts';
+
+test('authenticated helper health is single-use and grants no administrative input', () => {
+  const device = Buffer.from('00112233445566778899aabbccddeeff', 'ascii');
+  const server = generateUacKeyPair();
+  const helper = generateUacKeyPair();
+  const peer = createUacPeer('helper', device, helper.secret, server.publicKey);
+  let now = 5000n;
+  const probe = createUacHealthProbe(device, server.secret, helper.publicKey, () => now);
+  const id = newUacContextId();
+  const body = Buffer.alloc(33);
+  body[0] = 1;
+  id.copy(body, 1);
+  body.writeBigUInt64BE(50_000n, 17);
+  body.writeBigUInt64BE(55_000n, 25);
+  const hello = peer.context(probe.challenge.subarray(4), 55_000n).seal(body, 55_000n);
+  const wrong = createUacHealthProbe(device, server.secret, helper.publicKey, () => now);
+  assert.throws(() => wrong.ping(hello), /context/);
+  const ping = probe.ping(hello);
+  assert.throws(() => probe.ping(hello), /already accepted/);
+  const channel = peer.context(id, 55_000n);
+  assert.deepEqual(channel.open(ping, 50_002n), Buffer.from([2]));
+  const pong = channel.seal(Buffer.from([3, 0]), 55_000n);
+  const changed = Buffer.from(pong);
+  changed[changed.length - 1] ^= 1;
+  assert.throws(() => probe.verify(changed));
+  now += 53n;
+  assert.deepEqual(probe.verify(pong), { connected: true, adminInput: false });
+  assert.throws(() => probe.verify(pong), /Unexpected/);
+  now += 5_000n;
+  assert.throws(() => wrong.ping(hello), /expired/);
+});

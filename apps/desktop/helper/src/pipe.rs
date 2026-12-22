@@ -71,9 +71,9 @@ impl Pipe {
         let session = unsafe { WTSGetActiveConsoleSessionId() };
         let sid = logon_sid(session)?;
         let name = wide(PIPE_NAME);
-        // Read/write data, write attributes (to select message-read mode), and synchronize.
+        // Read/write data and attributes (mode queries and selection), and synchronize.
         // Generic write includes FILE_APPEND_DATA, an alias for FILE_CREATE_PIPE_INSTANCE.
-        let sddl = wide(&format!("O:SYG:SYD:P(A;;GA;;;SY)(A;;0x00100103;;;{sid})"));
+        let sddl = wide(&format!("O:SYG:SYD:P(A;;GA;;;SY)(A;;0x00100183;;;{sid})"));
         let mut descriptor = null_mut();
         // SAFETY: SDDL is NUL terminated. Windows allocates the descriptor and LocalFree owns it.
         let raw = unsafe {
