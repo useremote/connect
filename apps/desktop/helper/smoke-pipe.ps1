@@ -1,4 +1,6 @@
 # Used by smoke-service.mts on an isolated Windows runner. No UI or elevation requests.
+# Each input line is a record in base64, answered with the helper's next record or "closed". With "tell " in front it
+# has no answer, and "cursor" asks where the mouse pointer is.
 param([switch] $CheckAcl)
 $ErrorActionPreference = 'Stop'
 
@@ -11,6 +13,14 @@ public static class RemotePipeSmoke {
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern SafePipeHandle CreateFile(
          string path, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
+
+    [DllImport("user32.dll")]
+    private static extern bool GetCursorPos(out long point);
+
+    public static string Cursor() {
+        long point;
+        return GetCursorPos(out point) ? (int)(point & 0xffffffff) + " " + (int)(point >> 32) : "unknown";
+    }
 
     public static SafePipeHandle Open(string path, uint access, out int error) {
         // SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION permits identification only.
@@ -48,9 +58,12 @@ try {
     [Console]::WriteLine('ready')
     $buffer = [byte[]]::new(524389)
     while ($null -ne ($line = [Console]::ReadLine())) {
-        $data = [Convert]::FromBase64String($line)
+        if ($line -eq 'cursor') { [Console]::WriteLine([RemotePipeSmoke]::Cursor()); continue }
+        $quiet = $line.StartsWith('tell ')
+        $data = [Convert]::FromBase64String($line.Substring($(if ($quiet) { 5 } else { 0 })))
         try {
             $pipe.Write($data, 0, $data.Length)
+            if ($quiet) { continue }
             $len = $pipe.Read($buffer, 0, $buffer.Length)
             if ($len -eq 0) { [Console]::WriteLine('closed'); break }
             if (-not $pipe.IsMessageComplete) { throw 'fragmented helper reply' }

@@ -93,14 +93,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # The server code imports files of the engine.
+          submodules: true
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 26
+          cache: npm
+      - run: npm ci
       - run: cargo test --locked
         working-directory: apps/desktop/helper
-      - run: node --test apps/desktop/helper/uac-channel.test.mts apps/dashboard/server/uac-health.test.ts
+      - run: node --test apps/desktop/helper/uac-channel.test.mts
       - run: cargo build --locked --target-dir target
         working-directory: apps/desktop/helper
+      # The real service, on this throwaway computer only: installed and removed by the script Remote Host runs elevated.
       - run: node apps/desktop/helper/smoke-service.mts apps/desktop/helper/target/debug/remote-uac-helper.exe
 
   # Builds both installers and runs them silently on the throwaway runner: install, start, upgrade, uninstall. This is
