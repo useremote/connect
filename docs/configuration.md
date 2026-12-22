@@ -35,15 +35,15 @@ Beside `auth.json`. Validated strictly: an unknown key or a wrong value stops th
 | `mode` | `local` | `local` (this computer, http on 127.0.0.1), `lan` (built-in HTTPS on the LAN address and 127.0.0.1 with a self-signed certificate), `proxy` (behind your proxy or tunnel on 127.0.0.1). See [Remote Server](server.md#choosing-how-it-is-reached) |
 | `port` | `5173` | Port to listen on |
 | `publicUrl` | empty | `proxy` mode, required: the https address people open, with no path |
-| `lanAddress` | empty | `lan` mode: the IPv4 address in the dashboard address and the one the server listens on (with 127.0.0.1). Empty uses this computer's main LAN address at each start; setup fills it in |
+| `lanAddress` | empty | `lan` mode: the IPv4 address in the dashboard address and the one the server listens on (with 127.0.0.1). Empty (automatic) follows this computer's main LAN address |
 | `trustProxy` | `true` in `proxy` mode | Client addresses from `X-Forwarded-For`. Refused outside `proxy` mode |
 | `discovery` | `true` in `lan` mode | No longer used: pairing codes carry the address. Kept so older files still load |
-| `startup.atSignIn` | `false` | Start Remote Server when the user signs in |
+| `startup.atSignIn` | `false` | Start Remote Server when the user signs in. The app's first setup turns it on unless switched off |
 | `startup.minimized` | `true` | At sign-in, start the app in the notification area |
 | `startup.keepRunningWhenClosed` | `true` | Closing the app's window keeps it in the notification area |
 | `backups.daily` | `true` | One automatic backup a day while the server runs |
 | `backups.hour` | `3` | Hour (0 to 23, local time) after which the day's backup runs |
-| `backups.keepDays` | `14` | Automatic backups older than this are deleted (1 to 365) |
+| `backups.keepDays` | `14`, `30` for a new setup | Automatic backups older than this are deleted (1 to 365) |
 
 The dashboard server caches successful checks for 30 minutes and failed checks for 5 minutes. The next request after the cache expires checks GitHub again. It compares the dashboard's version (from `dist/build-info.json`, see [release channels](development.md#release-channels)) with published releases of the configured channels. A development build, one not made from a release tag or stamped with `--channel-stamp`, is never offered updates. For a private repository, the check needs a token with read access. Without one, the dashboard displays an update warning. Set `REMOTE_UPDATE_REPO` to check another repository. There is no install route. Only the Owner and Admins can see update status, check for updates and change the server's update channel. See [update checks](security.md#update-checks).
 
@@ -60,7 +60,7 @@ Serve a built dashboard behind a reverse proxy with `proxy` mode in `server.json
 | `REMOTE_POWER_DRY_RUN` | off | Development only. `1` logs accepted restart, sleep and shut down requests without performing them |
 | `REMOTE_RELEASE_PUBLIC_KEY` | none | Read when building the app (`option_env!`), not at run time. The same key as the dashboard's. Without it the app offers no updates |
 
-The release workflow signs `remote-release.json` with both Ed25519 and ML-DSA-65 in protected environments. Stable uses `release` on `main`, and Dev uses `release-prerelease` on `dev`. Set both public variables for desktop builds and dashboard deployments. Keep private keys exclusively in the signing environment. See [release signing](security.md#release-signing).
+The release workflow signs `remote-release.json` (Remote Host) and `remote-server-release.json` (Remote Server) with both Ed25519 and ML-DSA-65 in protected environments. Stable uses `release` on `main`, and Dev uses `release-prerelease` on `dev`. Set both public variables for desktop builds (both apps embed them) and dashboard deployments. Keep private keys exclusively in the signing environment. See [release signing](security.md#release-signing).
 
 No dashboard address is built into Remote Host, since each self-hoster runs their own. In the dashboard choose **Add device**. On the computer you're adding, choose **Pair on this device** there, which opens Remote Host with the code, or copy the pairing code and paste it under **Pair** in Remote Host. The code (`RMT1-...`) carries the dashboard's address, a one-time secret and, for a dashboard on this network with its own certificate, that certificate's key. Remote Host asks "Pair with <host>?" before it connects. The code works once, for 10 minutes, and a new one or closing Add device withdraws it. `REMOTE_ORIGIN` fixes the address for one run, and a code for another dashboard is then refused. The host accepts HTTPS and loopback HTTP, pins localhost to 127.0.0.1 and saves the origin in connection.json.
 

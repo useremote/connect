@@ -3,29 +3,15 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/useremote/remote/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/useremote/remote/ci.yml?branch=dev&label=ci&style=flat-square"></a>
-  <a href="https://github.com/useremote/remote/actions/workflows/security.yml"><img alt="Security scans" src="https://img.shields.io/github/actions/workflow/status/useremote/remote/security.yml?branch=dev&label=security&style=flat-square"></a>
-  <a href="https://github.com/useremote/remote/actions/workflows/release.yml"><img alt="Release build" src="https://img.shields.io/github/actions/workflow/status/useremote/remote/release.yml?label=release%20build&style=flat-square"></a>
-  <a href="https://github.com/useremote/remote/commits/dev"><img alt="Last commit" src="https://img.shields.io/github/last-commit/useremote/remote/dev?style=flat-square"></a>
-  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue?style=flat-square"></a>
-  <br>
-  <img alt="Top language" src="https://img.shields.io/github/languages/top/useremote/remote?style=flat-square">
-  <img alt="TypeScript" src="https://img.shields.io/badge/typescript-dashboard-3178C6?style=flat-square&logo=typescript&logoColor=white">
-  <img alt="Rust" src="https://img.shields.io/badge/rust-host%20app-DEA584?style=flat-square&logo=rust&logoColor=black">
-  <img alt="C++" src="https://img.shields.io/badge/c%2B%2B-engine-00599C?style=flat-square&logo=cplusplus&logoColor=white">
-  <img alt="Node 26" src="https://img.shields.io/badge/node-26-5FA04E?style=flat-square&logo=nodedotjs&logoColor=white">
-  <img alt="Host platform: Windows" src="https://img.shields.io/badge/host-windows-0078D4?style=flat-square">
-</p>
-
-<p align="center">
   <b>Self-hosted remote desktop</b>
 </p>
 
 <p align="center">
   <a href="#what-it-is">What it is</a> |
+  <a href="#install">Install</a> |
   <a href="#features">Features</a> |
   <a href="#architecture">Architecture</a> |
-  <a href="#quick-start">Quick start</a> |
+  <a href="#build-from-source">Build from source</a> |
   <a href="#documentation">Documentation</a> |
   <a href="#streaming-engine-and-attribution">Engine</a> |
   <a href="#license">License</a>
@@ -43,24 +29,27 @@
 
 The host app connects **out** to the dashboard over an authenticated WebSocket, so the computers need no inbound ports. The dashboard relays video, audio and checked input between the host and the viewer's browser.
 
+## Install
+
+Two kinds of computer: **the server**, one that stays on (usually at home), and **each Windows computer you want to control**. Both downloads are on the [releases page](https://github.com/useremote/remote/releases).
+
+1. On the server, install **Remote Server** (`Remote-Server_<version>_x64-setup.exe`), open it, keep "Other devices at home" and choose **Start Remote Server**.
+2. Choose **Open dashboard** and create the owner account. At home the browser warns once about the server's own certificate.
+3. On each computer you want to control, install **Remote Host** (`Remote_<version>_x64-setup.exe`).
+4. In the dashboard choose **Add device**. Choose **Pair on this device**, or copy the pairing code and paste it under **Pair** in Remote Host.
+
+Both apps check for signed updates. Details are in [docs/server.md](docs/server.md).
+
 ## Features
 
-- Set up the Owner on first run. Sign in with a username and a password, passkey or security key. Enter an authenticator code when configured.
-- Add a computer from **Computers** and follow its pairing progress. Open that computer's settings to share it. See [add and share computers](docs/settings.md#add-and-share-computers).
-- Invite people from **People** and approve them after they claim the link. Choose their computers and access; role, extra permissions, computers added later and an end time are under Advanced. See [accounts and invitations](docs/settings.md#accounts-roles-and-invitations).
-- Choose **Administrative**, **Control** or **View only** when connecting. Switch displays and adjust stream quality from the toolbar. See [streaming settings](docs/settings.md#streaming).
-- Open a device's **Files** tab to browse, upload or download files. Open **Terminal** to start a PowerShell session when permitted. Both use the host link and work without a stream. See [host controls](docs/security.md#host-controls).
-- The Owner can restart, sleep, shut down or wake a device when its settings allow it.
-- Use **Active connections** to see who is connected now and end your own connection. Use **History** to review past connections and audit events.
-- As the Owner, run **Settings > Server > Diagnostics** to test the server and fix what can be fixed from the dashboard. See [diagnostics](docs/settings.md#diagnostics).
-- Use the host app's notification area menu to lock or disconnect the computer. Both apps check for signed releases.
+- Sign in with a username and password, passkey or security key, with an optional authenticator code.
+- Invite users, approve them and choose which devices they may use. See [accounts and invitations](docs/settings.md#accounts-roles-and-invitations).
+- Connect to control or only view, switch displays and adjust stream quality. See [streaming settings](docs/settings.md#streaming).
+- Browse, upload and download files, and open a PowerShell terminal when permitted. See [host controls](docs/security.md#host-controls).
+- Restart, sleep, shut down or wake a device when its settings allow it.
+- See who is connected, end connections and review history.
 
-## Changes
-
-- Added permanent account IDs, username changes, account deletion and ownership transfer. Existing account data upgrades to schema 4.
-- Updated dashboard settings, per-person permissions and the Windows setup walkthrough. Added a Files tab and extended Terminal access to accounts with permission.
-- Added automatic reconnection, live quality tuning, hidden-tab handling, color reporting and virtual display controls.
-- Archived OIDC/SSO, gaming mode, guest links, Moonlight Web settings, privacy mode, monitor arrangement and the multiple-monitors view on [the scrapped branch](https://github.com/useremote/remote/tree/scrapped). The branch also holds ideas for organizations with multiple owners and multi-use View only invites.
+Features set aside for now, such as guest links and single sign-on, are on [the scrapped branch](https://github.com/useremote/remote/tree/scrapped).
 
 ## Architecture
 
@@ -77,50 +66,35 @@ Browser (Preact + Kumo)  --HTTPS-->  Reverse proxy  --HTTP-->  Dashboard server 
 | Dashboard page | `apps/dashboard/src` | Preact app using `@cloudflare/kumo` |
 | Dashboard server | `apps/dashboard/server` | Sign-in, devices, permissions, invitations, relay, history and update API on one origin |
 | Host app | `apps/desktop` | Rust app: state and commands in `src/`, the native window in `view/` |
-| Shared packages | `packages/ui`, `packages/shared`, `packages/engine-client` | Theme and list motion, release and wire-format logic, engine protocol helpers |
+| Server app | `apps/server` | The `remote-server` CLI and the native Remote Server app |
+| Shared packages | `packages/ui`, `packages/shared`, `packages/engine-client`, `packages/update` | Theme and list motion, release and wire-format logic, engine protocol helpers, the verified updater |
 | Native windows | `packages/remote-ui`, `kumo/` | Kumo components in Rust and the pieces both desktop windows share |
 | Engine | `engine/` | Git submodule of [useremote/remote-engine](https://github.com/useremote/remote-engine) |
 | Deployment examples | `deploy/` | Caddyfile, loopback patch and settings example for a stock Moonlight Web instance |
 
 More in [docs/architecture.md](docs/architecture.md).
 
-## Quick start
+## Build from source
 
-Two kinds of computer:
-
-- **The server**: one computer that stays on, usually at home. It runs Remote Server, which serves the dashboard.
-- **Each computer you want to control**: runs Remote Host (Windows).
-
-On the server, with **Node 26** installed (the engine has nested submodules, so clone recursively):
+With **Node 26** (the engine has nested submodules, so clone recursively):
 
 ```sh
 git clone --recurse-submodules https://github.com/useremote/remote.git
 cd remote
 npm ci
 npm run build
-npm run server -- setup    # choose: this computer only, your home network, or your own address
-npm run server -- start    # prints the dashboard address
+npm run server -- setup
+npm run server -- start
 ```
 
-Open the address it prints and create the owner account. "Your home network" serves HTTPS with its own certificate, so browsers warn once. The Remote Server app (`apps/server/desktop`) does the same with buttons, see [docs/server.md](docs/server.md).
-
-To build Remote Host, use **Windows** with Visual Studio Build Tools (C++ workload), CMake and rustup, then:
+Remote Host needs Windows with Visual Studio Build Tools (C++ workload), CMake and rustup:
 
 ```sh
-npm run host               # builds the engine and the host app
-npm run host -- --installer   # per-user NSIS installer
+npm run host                  # builds the engine and the app
+npm run host -- --installer   # per-user installer
 ```
 
-In the dashboard choose **Add device**, then **Pair on this device** on the computer you're adding, or copy the pairing code and paste it under **Pair** in the host app. Full commands, tests and CI are in [docs/development.md](docs/development.md).
-
-| Command | Purpose |
-| --- | --- |
-| `npm ci` | Install all workspaces |
-| `npm run check` | Type-check the dashboard page and server and the desktop UI |
-| `npm run build` | Build both UIs |
-| `npm run dashboard` | Dashboard dev server with rebuild on change |
-| `npm run server -- <command>` | The `remote-server` CLI: start, stop, status, setup, diagnose, backups, logs |
-| `node --test apps/dashboard/server/*.test.ts` | Dashboard server tests |
+Commands, tests and CI are in [docs/development.md](docs/development.md).
 
 ## Configuration
 

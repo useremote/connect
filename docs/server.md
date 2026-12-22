@@ -12,6 +12,8 @@ People, devices, invitations and sessions are managed in the dashboard. The app 
 
 Which computer: one that stays on while you want to connect, usually a desktop at home. It can also be one of the computers you control.
 
+Download `Remote-Server_<version>_x64-setup.exe` from the [releases](https://github.com/useremote/remote/releases), run it and open Remote Server. Its first page offers the home network when this computer has one, picks a free port, asks Windows once to let other devices in (it still works if declined, and says so) and starts with Windows unless switched off. It has four pages: Home, Backups, Settings and "Something wrong?" (Run tests, Fix issues, and Copy report, which shows a report with secrets, names and addresses replaced before copying it).
+
 From a checkout (Node 26):
 
 ```sh
@@ -38,18 +40,26 @@ The installer carries everything the server needs, so a fresh computer needs not
 ```sh
 npm ci
 npm run build -w apps/dashboard
-node apps/server/desktop/scripts/bundle.mjs --installer   # target/release/bundle/nsis/Remote Server_<version>_x64-setup.exe
+node apps/server/desktop/scripts/bundle.mjs --installer   # target/release/bundle/nsis/Remote-Server_<version>_x64-setup.exe
 ```
+
+The version and channel come from `dist/build-info.json` (see [release channels](development.md#release-channels)). CI installs, starts, upgrades and uninstalls both installers silently (`.github/scripts/installer-test.mjs`).
 
 `bundle.mjs` stages `apps/server/desktop/bundle/` (never committed) and `--installer` then builds the app with cargo and runs Tauri's bundler (`tauri bundle`) with `tauri.installer.conf.json`, which adds the staged folders as resources. Without `--installer` it only stages.
 
 - `node/`: `node.exe` and its license from a pinned Node 26 release (`NODE` in the script). The zip is downloaded from nodejs.org once into `bundle/cache`. A download must match both the SHA-256 pinned in the script and the release's `SHASUMS256.txt`, and a cached zip is checked against the pin on every run. To move to a newer Node 26, change the version and hash together from that release's `SHASUMS256.txt`.
 - `server/`: in the repository's layout, the dashboard server and the CLI, every repository file they load by a relative path, `apps/dashboard/dist`, and in `node_modules` only the packages the server code imports and their dependencies, copied from this checkout's `npm ci` install. Source files come only from what git tracks (their working copies), never tests, test helpers (`*-for-tests.ts`), end-to-end or demo scripts; a runtime import of an untracked or test file fails the build. Each package must match `package-lock.json` (path, version, not a development dependency), or the build fails and says to run `npm ci`. The workspace packages `@remote/shared` and `@remote/engine-client` are copied with their types stripped, since Node doesn't strip types inside `node_modules`, and the engine's JavaScript they import comes along with the engine's GPL notices.
-- `remote-server.cmd`: runs the bundled CLI with the bundled Node, for the same commands from a console: `"%LOCALAPPDATA%\Programs\Remote Server\remote-server.cmd" status`.
+- `remote-server.cmd`: runs the bundled CLI with the bundled Node, for the same commands from a console: `"%LOCALAPPDATA%\Remote Server\remote-server.cmd" status`.
 
 Before building, the script runs the bundled CLI (`version`) and loads the server's modules with the bundled Node, so a missing file or package fails the build rather than the installed app. The app finds `node\node.exe` and `server\apps\server\cli\main.ts` beside itself; the CLI starts the server with the Node that runs it, so the bundled one throughout.
 
 The app runs as one copy per Windows user. Opening it again shows the running copy's window; a launch at sign-in while it runs does nothing. If the running copy doesn't answer within 5 seconds, the new one says so and suggests ending it in Task Manager.
+
+It installs to `%LOCALAPPDATA%\Remote Server`; data is in `%LOCALAPPDATA%\Remote\dashboard`. Upgrading and uninstalling stop the server first, and an upgrade starts it again. Uninstalling removes the firewall rule (one Windows prompt) and asks whether to keep accounts and backups. A silent uninstall keeps them.
+
+### Updates
+
+Settings > About > Check for updates looks for a newer release on the build's channel. Install update downloads it, checks its signed manifest (`remote-server-release.json`, the same keys and checks as Remote Host's, `packages/update`), stops the server, backs up, and runs the installer, which starts the server again. If anything fails, nothing is installed and the server starts again. A build not made by a release, or without release keys, doesn't update itself.
 
 ## Choosing how it is reached
 
@@ -63,9 +73,9 @@ The app runs as one copy per Windows user. Opening it again shows the running co
 
 `lan` mode:
 
-- It listens only on the chosen LAN address (`lanAddress`, or the computer's main private address) and on `127.0.0.1`, never on every interface, so a VPN or a second network can't reach it. If that address is no longer the computer's, the server doesn't start and says to run `remote-server fix use-current-address`.
+- It listens only on one LAN address and on `127.0.0.1`, never on every interface, so a VPN or a second network can't reach it. With `lanAddress` empty (automatic, the default) that is the computer's main private address. If a saved address is no longer the computer's and it has another private one, the server uses that.
 - Remote Server makes a self-signed certificate (ECDSA P-256) in `<data>/tls` the first time. It names the computer's hostname, `hostname.local`, `localhost`, every LAN IPv4 address and `127.0.0.1`, and the address's host (a DNS name if `REMOTE_ORIGIN` gives one), for two years. It is reissued with the same key when it expires within 30 days or stops naming one of the computer's addresses, at start and every 10 minutes while running. Hosts pin that key when they pair, so reissuing never breaks a paired computer. Deleting `tls/server.key` does: every computer then has to pair again.
-- The address uses the LAN address chosen at setup (`lanAddress`). If the router gives the computer another address, the Dashboard address check says so and offers the new one; paired computers then need pairing again. Reserve the address in your router to avoid this.
+- If the router gives the computer another address, the running app restarts the server on it and says so; devices that paired with the old address need pairing again. Reserve the address in your router to avoid this.
 - Browsers show a certificate warning once per device. Passkeys need a trusted certificate, so in `lan` mode people sign in with a password and an authenticator app.
 - On Windows the Windows Firewall check offers to allow the port on private networks, from the local subnet only (one UAC prompt). It also flags an older rule that lets in any address. A network Windows treats as public stays blocked; set it to private in Windows settings.
 
@@ -100,6 +110,8 @@ Everything is in the data folder, beside `auth.json` (see `REMOTE_AUTH_FILE` in 
 | `dashboard.lock` | Held by the running server, private to this account: its process id, when that process started, its entry file and a random nonce |
 | `maintenance.lock` | Held by `backup restore` while it replaces files; nothing starts the server meanwhile |
 | `maintenance.json` | When the database was last checked and compacted |
+| `address.json` | The current and previous LAN address, for the address changed notice |
+| `resume.json` | Left by `stop --remember` until `resume` |
 
 ## CLI reference
 
@@ -111,9 +123,13 @@ Every command takes `--json` (one JSON object, `{ "ok": true, ... }` or `{ "ok":
 | `stop` | Asks the server to stop, then ends it by force after 10 seconds, but only if that process is still the server (see below) |
 | `restart` | `stop`, then `start` |
 | `status` | State, address, mode, uptime, connected computers, resources (the server's CPU and memory and the data drive's use, each a percentage of this computer), certificate pin, version, data folder, and the setup code while there is no Owner |
-| `setup [--mode local\|lan\|proxy] [--port n] [--public-url url] [--lan-address ip] [--start]` | Writes `server.json` for a mode; asks when run in a terminal without `--mode` |
+| `stop --remember`, `resume` | For the installer: stop for an upgrade, then start again only if it was running |
+| `restart --firewall` | Restart and also allow the home network through Windows Firewall |
+| `address seen` | Stop saying that the address changed |
+| `setup [--mode local\|lan\|proxy] [--port n] [--public-url url] [--lan-address ip] [--start] [--firewall] [--at-sign-in on\|off]` | Writes `server.json` for a mode; asks when run in a terminal without `--mode`. With `--start` and no `--port` it picks a free port |
 | `diagnose [--fix] [--yes]` | Runs the checks below. `--fix` applies fixes that need no confirmation; with `--yes`, all of them |
 | `diagnose export [file]` | Saves a JSON report with checks, settings, status and the last 300 log lines, secrets removed |
+| `diagnose report` | Prints a short Markdown report to share, with secrets, names and addresses replaced |
 | `fix <id> [--yes]` | Runs one fix |
 | `logs [count] [--follow]` | The last lines of `server.log` (50 by default), or keeps printing new ones |
 | `backup create` | A manual backup |
@@ -173,7 +189,7 @@ The dashboard's own `auth.json.backup-*` copies, made before a data migration, a
 
 ## Recovery
 
-- The server crashed: `remote-server status` and `diagnose` say it stopped unexpectedly when it exited without being asked, whatever the exit code, or was ended from outside, which leaves `server-status.json` behind. A stop someone asked for is never a crash, and nothing from before the computer last started counts, so a restart or sign-out isn't one. While the app runs, it starts the server again only when it saw it running in this session, at most three times in ten minutes; after that it stops trying and its Overview says so. Without the app, run `remote-server start`; `remote-server logs` shows why it stopped, and `status` keeps the last crash as `lastCrash`.
+- The server crashed: `remote-server status` and `diagnose` say it stopped unexpectedly when it exited without being asked, whatever the exit code, or was ended from outside, which leaves `server-status.json` behind. A stop someone asked for is never a crash, and nothing from before the computer last started counts, so a restart or sign-out isn't one. While the app runs, it starts the server again when it saw it running or started it at sign-in, at most three crashes in ten minutes. A start that fails is retried after 5, 15, 45 and 120 seconds, then shown in a Windows notification and on Home with Try again. Without the app, run `remote-server start`; `remote-server logs` shows why it stopped, and `status` keeps the last crash as `lastCrash`.
 - The server won't start: `remote-server start` prints why. `remote-server diagnose` names port conflicts, a bad `server.json` and stale locks, and `remote-server diagnose --fix --yes` repairs what it can. `server-start.log` has errors from before logging began.
 - It won't stop: `stop` ends it by force after 10 seconds. A server ended by force leaves its lock; the next start takes it over once the process is gone. If `stop` says it can't confirm the process is still Remote Server, check Task Manager; the lock is released a minute after it was last active.
 - The setup code is lost or the page says it isn't right: open the dashboard from the app, or run `remote-server status` for the current code. Deleting `setup-secret` while there is no Owner makes a new one.
