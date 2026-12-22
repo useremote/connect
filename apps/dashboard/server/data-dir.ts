@@ -328,7 +328,7 @@ function withTakeover<T>(path: string, work: () => T, waitMs = 5000): T {
       if (age > LOCK_STALE_MS)
         throw new LockHeld(
           `${guard} was left by a Remote dashboard that stopped while taking over ${path}. ` +
-            `If no dashboard is running or starting on this folder, delete ${guard}, then start again.`,
+            `If no dashboard is running or starting on this folder, open Remote Server, choose Run tests, then Clear.`,
         );
       if (Date.now() >= deadline) throw new LockHeld(`Another Remote dashboard is starting on ${dirname(path)}. Try again in a moment.`);
       pause(20);
@@ -357,7 +357,7 @@ function refusal(dir: string, path: string, found: Found, isAlive: (pid: number)
     );
   // Not touched for a while: its process has gone, even if another process now has the same id.
   if (found.age > LOCK_STALE_MS) return "";
-  const release = `If none is running, the lock is released ${LOCK_STALE_MS / 1000} seconds after it was last active, or delete ${path}.`;
+  const release = `If none is running, the lock is released ${LOCK_STALE_MS / 1000} seconds after it was last active.`;
   // Recent but not readable yet: a dashboard is still writing it.
   if (!h) return `Another Remote dashboard is starting on ${dir}. ${release}`;
   if (pid > 0 && pid !== process.pid && isAlive(pid))

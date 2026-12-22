@@ -113,7 +113,7 @@ export function pack(authFile: string, kind: Kind, version: string, now = new Da
     refuseLink(path);
     const body = name === "activity.sqlite" ? snapshot(path, scratch) : readFileSync(path);
     if (body.length > LIMITS[name]!)
-      throw new BackupError(`${name} is too large to back up (${Math.round(body.length / MiB)} MB; at most ${LIMITS[name]! / MiB} MB). ${name === "activity.sqlite" ? 'Run "remote-server db compact" first.' : ""}`.trim());
+      throw new BackupError(`${name} is too large to back up (${Math.round(body.length / MiB)} MB; at most ${LIMITS[name]! / MiB} MB). ${name === "activity.sqlite" ? "Clear old activity in the dashboard, then try again." : ""}`.trim());
     files.push({ name, size: body.length, sha256: sha(body) });
     bodies.push(body);
   }
@@ -206,10 +206,10 @@ export function listBackups(authFile: string): Backup[] {
   return out.sort((a, b) => (a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : a.id < b.id ? 1 : -1));
 }
 
-/** The backup with this id, or a BackupError naming how to list them. */
+/** The backup with this id, or a BackupError. */
 export function findBackup(authFile: string, id: string): Backup {
   const found = listBackups(authFile).find((b) => b.id === id);
-  if (!found) throw new BackupError(`No backup ${id}. Run "remote-server backup list" to see them.`);
+  if (!found) throw new BackupError(`No backup ${id}. Choose one from the list of backups.`);
   return found;
 }
 

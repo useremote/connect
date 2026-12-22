@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { applyFix, firewallFixCommand, FIXES, redact, redactText, runDiagnostics, SAFE_FIXES, type Context } from "./diagnostics.ts";
+import { allowFirewall, applyFix, firewallFixCommand, FIXES, judgeFirewall, redact, redactText, runDiagnostics, SAFE_FIXES, type Context } from "./diagnostics.ts";
 import { listBackups } from "./backup.ts";
 import { writeSettings, defaultSettings } from "./server-config.ts";
 
@@ -43,7 +43,7 @@ test("a broken server.json fails its check and the reset fix recovers it", async
 
 test("certificate and backup fixes", async () => {
   const dir = mkdtempSync(join(tmpdir(), "remote-diag-"));
-  writeSettings(dir, { ...defaultSettings("lan"), lanAddress: "192.0.2.10", port: 5399 });
+  writeSettings(dir, { ...defaultSettings("lan"), lanAddress: "10.255.255.10", port: 5399 });
   writeFileSync(join(dir, "auth.json"), JSON.stringify({ schema: 4 }));
   let checks = await runDiagnostics(ctx(dir));
   assert.equal(checks.find((c) => c.id === "certificate")!.fix!.id, "reissue-certificate");
@@ -72,16 +72,56 @@ test("the dashboard may only run fixes that need no administrator, restart or ne
 });
 
 test("the firewall fix asks Windows for elevation and allows only private networks", () => {
-  const { cmd, args } = firewallFixCommand(8443);
+  const { cmd, args } = firewallFixCommand(8443, "C:\\Users\\O'Neil\\node.exe");
   assert.equal(cmd, "powershell.exe");
   const outer = args.join(" ");
   assert.match(outer, /Start-Process -FilePath powershell\.exe -Verb RunAs -Wait -PassThru -WindowStyle Hidden/);
   const encoded = /'-EncodedCommand','([^']+)'/.exec(outer)![1]!;
   const inner = Buffer.from(encoded, "base64").toString("utf16le");
-  assert.match(inner, /New-NetFirewallRule -DisplayName 'Remote Server' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 8443 -Profile Private/);
+  assert.match(inner, /New-NetFirewallRule -DisplayName 'Remote Server' -Direction Inbound -Action Allow -Program 'C:\\Users\\O''Neil\\node\.exe' -Protocol TCP -LocalPort 8443 -Profile Private -RemoteAddress LocalSubnet/);
   // LAN discovery was removed: its old UDP rule goes, and none is added.
   assert.match(inner, /Remove-NetFirewallRule -DisplayName 'Remote Server discovery'/);
   assert.doesNotMatch(inner, /UDP/);
+});
+
+test("the firewall check wants one rule for this program, port and private networks", () => {
+  const good = { ports: ["8443"], remote: ["LocalSubnet"], program: process.execPath.toUpperCase(), profile: "Private" };
+  const judge = (rules: unknown, categories: unknown = ["Private"]) => judgeFirewall(JSON.stringify({ rules, categories }), 8443);
+  assert.equal(judge([good])!.status, "pass");
+  assert.equal(judge(good)!.status, "pass", "PowerShell may unwrap a list of one");
+  const wants = (rules: unknown, detail: RegExp) => {
+    const r = judge(rules)!;
+    assert.deepEqual([r.status, r.fix?.id], ["warn", "allow-firewall"], JSON.stringify(rules));
+    assert.match(r.detail, detail);
+  };
+  wants([], /blocked from port 8443/);
+  wants([{ ...good, ports: ["9000"] }], /blocked/);
+  wants([{ ...good, program: "C:\\other.exe" }], /blocked/);
+  wants([{ ...good, remote: ["Any"] }], /any address/);
+  wants([{ ...good, program: "Any" }], /more than/);
+  wants([{ ...good, profile: "Any" }], /more than/);
+  wants([{ ...good, ports: ["Any"] }], /more than/);
+  wants([good, { ...good, program: "Any" }], /more than/);
+  const pub = judge([good], ["Public"])!;
+  assert.deepEqual([pub.status, pub.fix], ["warn", undefined]);
+  assert.equal(judgeFirewall("", 8443), null);
+});
+
+test("the firewall fix reports what the rules say afterwards, not the exit code", async () => {
+  const good = { ports: ["8443"], remote: ["LocalSubnet"], program: process.execPath, profile: "Private" };
+  const fix = (stdout: string, code = 0) => {
+    const calls: string[] = [];
+    const done = allowFirewall(8443, async (_cmd, args) => (calls.push(args.join(" ")), calls.length === 1 ? { code, stdout: "", stderr: "" } : { code: 0, stdout, stderr: "" }));
+    return { done, calls };
+  };
+  // Declined, yet Start-Process ended with 0.
+  await assert.rejects(fix(JSON.stringify({ rules: [], categories: ["Private"] })).done, /wasn't added/);
+  await assert.rejects(fix("").done, /isn't known/);
+  const ok = fix(JSON.stringify({ rules: [good], categories: ["Private"] }), 1);
+  assert.match(await ok.done, /now allowed/);
+  assert.match(ok.calls[0]!, /RunAs/);
+  assert.match(ok.calls[1]!, /Get-NetFirewallRule/);
+  assert.match(await fix(JSON.stringify({ rules: [good], categories: ["Public"] })).done, /rule was added.*public/);
 });
 
 test("exports remove secrets and keep what helps", () => {

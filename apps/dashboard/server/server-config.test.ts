@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { defaultSettings, readSettings, resolveNetwork, SettingsError, validateSettings, writeSettings } from "./server-config.ts";
+import { defaultSettings, lanAddresses, primaryLanAddress, readSettings, resolveNetwork, SettingsError, validateSettings, writeSettings } from "./server-config.ts";
 
 test("missing keys take the mode's defaults", () => {
   const s = validateSettings({ mode: "lan" });
@@ -34,6 +34,10 @@ test("proxy mode needs an https origin as its public URL, and only proxy mode tr
   assert.throws(() => validateSettings({ mode: "lan", trustProxy: true }), /trustProxy only applies in proxy mode/);
   assert.throws(() => validateSettings({ mode: "local", lanAddress: "10.0.0.2" }), /lanAddress only applies in lan mode/);
   assert.throws(() => validateSettings({ mode: "lan", lanAddress: "10.0.0" }), /IPv4/);
+  for (const address of ["203.0.113.5", "8.8.8.8", "172.32.0.1", "0.0.0.0", "100.128.0.1"])
+    assert.throws(() => validateSettings({ mode: "lan", lanAddress: address }), /public address/, address);
+  for (const address of ["10.0.0.2", "172.16.0.1", "192.168.1.20", "100.64.0.7", ""])
+    assert.equal(validateSettings({ mode: "lan", lanAddress: address }).lanAddress, address);
 });
 
 test("readSettings gives defaults without a file and refuses a bad one; writeSettings round-trips", () => {
@@ -45,6 +49,16 @@ test("readSettings gives defaults without a file and refuses a bad one; writeSet
   writeFileSync(join(dir, "server.json"), "{ nope");
   assert.throws(() => readSettings(dir), /isn't valid JSON/);
   assert.throws(() => writeSettings(dir, { ...defaultSettings(), port: -1 }), SettingsError);
+});
+
+test("the home network address is never a public one", () => {
+  const at = (address: string, internal = false) => ({ address, internal, family: "IPv4" as const, netmask: "", mac: "", cidr: null });
+  assert.equal(primaryLanAddress({ Ethernet: [at("203.0.113.5")] }), null);
+  assert.deepEqual(lanAddresses({ Ethernet: [at("203.0.113.5"), at("169.254.3.4")], lo: [at("127.0.0.1", true)] }), []);
+  const mixed = { Ethernet: [at("203.0.113.5"), at("10.0.0.4")], "Wi-Fi": [at("192.168.1.20")], "vEthernet (WSL)": [at("192.168.99.1")], Tailscale: [at("100.101.1.1")] };
+  assert.equal(primaryLanAddress(mixed), "192.168.1.20");
+  assert.deepEqual(lanAddresses(mixed), ["10.0.0.4", "192.168.1.20", "192.168.99.1", "100.101.1.1"]);
+  assert.equal(primaryLanAddress({ Tailscale: [at("100.101.1.1")] }), null);
 });
 
 test("resolveNetwork: each mode's origin and listener, with environment variables on top", () => {

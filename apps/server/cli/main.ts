@@ -401,7 +401,7 @@ async function restore(paths: Paths, arg: string, flags: Flags, version: string)
     try {
       started = (await startServer(paths)).status;
     } catch (e) {
-      throw new CliError(`The backup from ${new Date(header.createdAt).toLocaleString()} was restored, but Remote Server didn't start again: ${(e as Error).message}${before ? ` The data from before is backup ${before.id}.` : ""} Run "remote-server diagnose" to see what is wrong.`);
+      throw new CliError(`The backup from ${new Date(header.createdAt).toLocaleString()} was restored, but Remote Server didn't start again: ${(e as Error).message}${before ? ` The data from before is backup ${before.id}.` : ""} ${jsonMode ? "Choose Run tests" : 'Run "remote-server diagnose"'} to see what is wrong.`);
     }
   }
   return done({ restored: header, before, restarted: !!started },
@@ -657,7 +657,7 @@ async function main(argv: string[]) {
         const pairs = words.slice(2);
         const keys = pairs.filter((_, i) => i % 2 === 0);
         const current = settingsOrDefaults(paths);
-        if (current.error) throw new CliError(`${current.error} Run "remote-server fix reset-settings" to start again from the defaults.`);
+        if (current.error) throw new CliError(`${current.error} ${jsonMode ? "Choose Run tests, then Reset settings" : 'Run "remote-server fix reset-settings"'} to start again from the defaults.`);
         const next = setSettings(current.settings, pairs);
         if (next.mode === "lan" && !next.lanAddress && !primaryLanAddress()) throw new CliError("This computer isn't connected to a network, so lan mode has no address to use.");
         writeSettings(paths.dataDir, next);

@@ -54,7 +54,7 @@ try {
   const code = (e as NodeJS.ErrnoException).code;
   console.error(code === "EADDRINUSE" ? `Port ${config.port} is already in use on ${config.host}. Stop the program using it, or choose another port.`
     : code === "EACCES" ? `Not allowed to listen on ${config.host}:${config.port}. Choose a port above 1024.`
-    : code === "EADDRNOTAVAIL" ? `${config.host} isn't one of this computer's addresses any more. Run "remote-server fix use-current-address", or choose the address again in the Remote Server app.`
+    : code === "EADDRNOTAVAIL" ? `${config.host} isn't one of this computer's addresses any more. Choose the address again in Remote Server.`
     : `Can't listen on ${config.host}:${config.port}: ${(e as Error).message}`);
   process.exit(1);
 }
@@ -79,5 +79,5 @@ if (certificate) console.log(`Certificate pin ${certificate.pin}, valid until ${
 if (load().owner) clearSetupSecret(dataDir);
 else {
   ensureSetupSecret(dataDir);
-  console.log(`No owner yet. Open the dashboard from the Remote Server app to create the owner account, or use the setup code in ${setupSecretPath(dataDir)} ("remote-server status" shows it).`);
+  console.log(`No owner yet. Open the dashboard from the Remote Server app to create the owner account, or use the setup code in ${setupSecretPath(dataDir)}.`);
 }

@@ -242,23 +242,25 @@ function certificateNames(ctx: Context, settings: ServerSettings): string[] {
 /** The firewall rule names the fix creates. */
 export const FIREWALL_RULE = "Remote Server";
 
-/** The PowerShell that reports Remote Server's enabled inbound ports and the network profiles in use. */
-export const firewallQuery = `$ErrorActionPreference='SilentlyContinue'; ` +
-  `$r = @(Get-NetFirewallRule -DisplayName '${FIREWALL_RULE}' | Where-Object { $_.Enabled -eq 'True' -and $_.Direction -eq 'Inbound' }); ` +
-  `$p = @($r | Get-NetFirewallPortFilter | ForEach-Object { $_.LocalPort }); ` +
-  `$a = @($r | Get-NetFirewallAddressFilter | ForEach-Object { $_.RemoteAddress }); ` +
+/** The PowerShell that reports each of Remote Server's enabled inbound rules and the network profiles in use. */
+export const firewallQuery = (name = FIREWALL_RULE) => `$ErrorActionPreference='SilentlyContinue'; ` +
+  `$r = @(Get-NetFirewallRule -DisplayName '${name}' | Where-Object { $_.Enabled -eq 'True' -and $_.Direction -eq 'Inbound' -and $_.Action -eq 'Allow' } | ForEach-Object { ` +
+  `$p = $_ | Get-NetFirewallPortFilter; $a = $_ | Get-NetFirewallAddressFilter; $g = $_ | Get-NetFirewallApplicationFilter; ` +
+  `@{ ports = @($p.LocalPort | ForEach-Object { [string]$_ }); remote = @($a.RemoteAddress | ForEach-Object { [string]$_ }); ` +
+  `program = [Environment]::ExpandEnvironmentVariables([string]$g.Program); profile = [string]$_.Profile } }); ` +
   `$c = @(Get-NetConnectionProfile | ForEach-Object { [string]$_.NetworkCategory }); ` +
-  `ConvertTo-Json -Compress @{ ports = $p; remote = $a; categories = $c }`;
+  `ConvertTo-Json -Compress -Depth 4 @{ rules = $r; categories = $c }`;
 
 /**
- * The elevated command that adds the inbound rules: private networks only, and only from computers on the same local
- * subnet (RemoteAddress LocalSubnet), TCP for the dashboard. It also removes the UDP rule of the LAN discovery that
- * Remote Server once had.
+ * The elevated command that adds the inbound rule: only this server's own program and port, only on private networks,
+ * and only from computers on the same local subnet. It also removes the UDP rule of the LAN discovery that Remote
+ * Server once had.
  */
-export function firewallFixCommand(port: number): { cmd: string; args: string[] } {
+export function firewallFixCommand(port: number, program = process.execPath): { cmd: string; args: string[] } {
   const rules = [
+    `$ErrorActionPreference='Stop'`,
     `Remove-NetFirewallRule -DisplayName '${FIREWALL_RULE}' -ErrorAction SilentlyContinue`,
-    `New-NetFirewallRule -DisplayName '${FIREWALL_RULE}' -Direction Inbound -Action Allow -Protocol TCP -LocalPort ${port} -Profile Private -RemoteAddress LocalSubnet | Out-Null`,
+    `New-NetFirewallRule -DisplayName '${FIREWALL_RULE}' -Direction Inbound -Action Allow -Program '${program.replaceAll("'", "''")}' -Protocol TCP -LocalPort ${port} -Profile Private -RemoteAddress LocalSubnet | Out-Null`,
     `Remove-NetFirewallRule -DisplayName 'Remote Server discovery' -ErrorAction SilentlyContinue`,
   ].join("; ");
   const encoded = Buffer.from(rules, "utf16le").toString("base64");
@@ -266,9 +268,42 @@ export function firewallFixCommand(port: number): { cmd: string; args: string[] 
   return {
     cmd: "powershell.exe",
     args: ["-NoProfile", "-NonInteractive", "-Command",
-      `$p = Start-Process -FilePath powershell.exe -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList '-NoProfile','-NonInteractive','-EncodedCommand','${encoded}'; exit $p.ExitCode`],
+      `$ErrorActionPreference='Stop'; $p = Start-Process -FilePath powershell.exe -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList '-NoProfile','-NonInteractive','-EncodedCommand','${encoded}'; exit $p.ExitCode`],
   };
 }
+
+/** What the rules in Windows mean for this server's port. Null when they can't be read. */
+export function judgeFirewall(stdout: string, port: number, program = process.execPath): Pick<Check, "status" | "detail" | "fix"> | null {
+  let parsed: { rules?: unknown; categories?: unknown };
+  try {
+    parsed = JSON.parse(stdout) as typeof parsed;
+  } catch {
+    return null;
+  }
+  const list = (v: unknown): unknown[] => (Array.isArray(v) ? v : v == null ? [] : [v]);
+  const fix = FIXES["allow-firewall"];
+  const rules = (list(parsed.rules) as { ports?: unknown; remote?: unknown; program?: unknown; profile?: unknown }[]).map((r) => ({
+    ports: list(r.ports).map(String),
+    remote: list(r.remote).map((a) => String(a).toLowerCase()),
+    ours: String(r.program ?? "").toLowerCase() === program.toLowerCase(),
+    anyProgram: ["", "any"].includes(String(r.program ?? "").toLowerCase()),
+    private: r.profile === "Private",
+  }));
+  const open = rules.filter((r) => (r.ours || r.anyProgram) && r.ports.some((p) => p === String(port) || p === "Any"));
+  if (!open.length) return { status: "warn", detail: `Other computers may be blocked from port ${port}`, fix };
+  // A rule from an older version, or made by hand, that allows more than this server needs.
+  if (rules.some((r) => !r.remote.length || r.remote.some((a) => a !== "localsubnet")))
+    return { status: "warn", detail: `The rule for port ${port} lets in any address, not just your local network`, fix };
+  if (rules.some((r) => !r.ours || !r.private || r.ports.join() !== String(port)))
+    return { status: "warn", detail: "The rule allows more than Remote Server on private networks", fix };
+  const categories = list(parsed.categories);
+  if (categories.length && categories.every((c) => c === "Public"))
+    return { status: "warn", detail: "Windows treats this network as public, so other computers are blocked. Set it to private in Windows network settings" };
+  return { status: "pass", detail: `Port ${port} is allowed from your local network on private networks` };
+}
+
+const readFirewall = async (port: number, exec: typeof run) =>
+  judgeFirewall((await exec("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", firewallQuery()], 15000)).stdout, port);
 
 async function checkFirewall(ctx: Context): Promise<Check> {
   const { settings } = settingsOf(ctx);
@@ -276,24 +311,20 @@ async function checkFirewall(ctx: Context): Promise<Check> {
   const base = { id: "firewall", area: "network" as const, title: "Windows Firewall" };
   if (process.platform !== "win32") return { ...base, status: "skip", detail: "Not Windows" };
   if (settings.mode !== "lan") return { ...base, status: "skip", detail: "Only other computers on your network need it" };
-  const out = await run("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", firewallQuery], 15000);
-  let parsed: { ports?: unknown; remote?: unknown; categories?: unknown };
-  try {
-    parsed = JSON.parse(out.stdout.trim() || "{}") as typeof parsed;
-  } catch {
-    return { ...base, status: "skip", detail: "Can't read the firewall rules" };
-  }
-  const list = (v: unknown) => (Array.isArray(v) ? v : v == null ? [] : [v]).map(String);
-  const ports = list(parsed.ports);
-  const categories = list(parsed.categories);
-  const open = ports.some((p) => p === String(net.port) || p === "Any");
-  if (!open) return { ...base, status: "warn", detail: `Other computers may be blocked from port ${net.port}`, fix: FIXES["allow-firewall"] };
-  // A rule from an older version, or made by hand, that lets in any address rather than only the local subnet.
-  if (list(parsed.remote).some((a) => a.toLowerCase() !== "localsubnet"))
-    return { ...base, status: "warn", detail: `The rule for port ${net.port} lets in any address, not just your local network`, fix: FIXES["allow-firewall"] };
-  if (categories.length && categories.every((c) => c === "Public"))
-    return { ...base, status: "warn", detail: "Windows treats this network as public, so other computers are blocked. Set it to private in Windows network settings" };
-  return { ...base, status: "pass", detail: `Port ${net.port} is allowed from your local network on private networks` };
+  return { ...base, ...(await readFirewall(net.port, run) ?? { status: "skip", detail: "Can't read the firewall rules" }) };
+}
+
+/**
+ * Adds the rule, then reads it back: Windows' prompt can be declined, and the exit code doesn't always say so. Returns
+ * what is true afterwards, or throws.
+ */
+export async function allowFirewall(port: number, exec: typeof run = run): Promise<string> {
+  const { cmd, args } = firewallFixCommand(port);
+  await exec(cmd, args, 120_000);
+  const now = await readFirewall(port, exec);
+  if (!now) throw new FixError("Can't read the firewall rules, so it isn't known whether the rule was added.");
+  if (now.fix) throw new FixError("The firewall rule wasn't added. Windows asks for administrator approval; choose Yes to allow it.");
+  return now.status === "pass" ? `Port ${port} is now allowed on private networks.` : `The rule was added. ${now.detail}.`;
 }
 
 async function checkPublicUrl(ctx: Context): Promise<Check> {
@@ -427,13 +458,9 @@ export async function applyFix(ctx: Context, id: string, onCertificate?: (cert: 
     }
     case "allow-firewall": {
       if (process.platform !== "win32") throw new FixError("Only on Windows.");
-      if (ctx.inServer) throw new FixError("Run this from Remote Server on the server computer: it needs administrator rights.");
+      if (ctx.inServer) throw new FixError("Open Remote Server on the server computer and choose Allow there. Windows asks for administrator approval.");
       const { settings } = settingsOf(ctx);
-      const net = resolveNetwork(settings, ctx.env);
-      const { cmd, args } = firewallFixCommand(net.port);
-      const out = await run(cmd, args, 120_000);
-      if (out.code !== 0) throw new FixError("The firewall rule wasn't added. Windows asks for administrator approval; choose Yes to allow it.");
-      return `Port ${net.port} is now allowed on private networks.`;
+      return allowFirewall(resolveNetwork(settings, ctx.env).port);
     }
     default:
       throw new FixError(`No fix called ${id}.`);

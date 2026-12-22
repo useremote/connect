@@ -131,6 +131,7 @@ export function validateSettings(raw: unknown): ServerSettings {
   }
   if (raw.lanAddress !== undefined) {
     if (typeof raw.lanAddress !== "string" || (raw.lanAddress && !isIPv4(raw.lanAddress))) problems.push("lanAddress must be an IPv4 address such as 192.168.1.20, or empty");
+    else if (raw.lanAddress && !isPrivateAddress(raw.lanAddress)) problems.push(`lanAddress can't be the public address ${raw.lanAddress}: choose one from your home network, or leave it empty`);
     else s.lanAddress = raw.lanAddress;
   }
   s.trustProxy = bool(raw.trustProxy, "trustProxy", s.trustProxy);
@@ -208,26 +209,28 @@ export function writeSettings(dataDir: string, settings: ServerSettings) {
 
 const VIRTUAL = /vEthernet|VirtualBox|VMware|Hyper-V|WSL|docker|^br-|^veth|^virbr|tailscale|ZeroTier|utun|Loopback/i;
 
-/** This computer's IPv4 addresses other computers can reach: not loopback, not link-local. */
-export function lanAddresses(): string[] {
-  const out: string[] = [];
-  for (const list of Object.values(networkInterfaces())) {
-    for (const a of list ?? []) {
-      if (a.family === "IPv4" && !a.internal && !a.address.startsWith("169.254.") && !out.includes(a.address)) out.push(a.address);
-    }
-  }
-  return out;
+/** An IPv4 address only a home network uses: 192.168, 10 or 172.16 to 172.31. */
+export const isHomeAddress = (address: string) => /^(192\.168|10\.\d+|172\.(1[6-9]|2\d|3[01]))\.\d+\.\d+$/.test(address);
+
+/** An IPv4 address the internet can't reach: a home address, or 100.64 to 100.127, which private VPNs such as Tailscale use. */
+export const isPrivateAddress = (address: string) => isHomeAddress(address) || /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+$/.test(address);
+
+type Interfaces = ReturnType<typeof networkInterfaces>;
+
+/** This computer's private IPv4 addresses other computers can reach. A public one is never offered: that would put the server on the internet. */
+export function lanAddresses(interfaces: Interfaces = networkInterfaces()): string[] {
+  const all = Object.values(interfaces).flatMap((list) => list ?? []);
+  return [...new Set(all.filter((a) => a.family === "IPv4" && !a.internal && isPrivateAddress(a.address)).map((a) => a.address))];
 }
 
-/** The address a home network most likely uses: a private address on a physical adapter, 192.168 first. */
-export function primaryLanAddress(): string | null {
+/** The address a home network most likely uses: a home address on a physical adapter, 192.168 first. Null when there is none. */
+export function primaryLanAddress(interfaces: Interfaces = networkInterfaces()): string | null {
   const candidates: { address: string; score: number }[] = [];
-  for (const [name, list] of Object.entries(networkInterfaces())) {
+  for (const [name, list] of Object.entries(interfaces)) {
     for (const a of list ?? []) {
-      if (a.family !== "IPv4" || a.internal || a.address.startsWith("169.254.")) continue;
-      const [x, y] = a.address.split(".").map(Number) as [number, number];
-      const priv = x === 192 && y === 168 ? 3 : x === 10 ? 2 : x === 172 && y >= 16 && y <= 31 ? 1 : 0;
-      candidates.push({ address: a.address, score: priv * 2 + (VIRTUAL.test(name) ? 0 : 1) + (VIRTUAL.test(name) ? -10 : 0) });
+      if (a.family !== "IPv4" || a.internal || !isHomeAddress(a.address)) continue;
+      const kind = a.address.startsWith("192.") ? 3 : a.address.startsWith("10.") ? 2 : 1;
+      candidates.push({ address: a.address, score: kind - (VIRTUAL.test(name) ? 10 : 0) });
     }
   }
   candidates.sort((a, b) => b.score - a.score);

@@ -16,7 +16,7 @@ import { fileURLToPath } from "node:url";
 import { LOCK_FILE, LOCK_STALE_MS } from "../../dashboard/server/data-dir.ts";
 import { EXIT_FILE, LOG_FILE, START_LOG, STATUS_FILE, STOP_FILE, type Exit, type Status } from "../../dashboard/server/managed.ts";
 import { tryListen, portOwner } from "../../dashboard/server/diagnostics.ts";
-import { lanAddresses, primaryLanAddress, readSettings, resolveNetwork, writeSettings } from "../../dashboard/server/server-config.ts";
+import { isHomeAddress, lanAddresses, primaryLanAddress, readSettings, resolveNetwork, writeSettings } from "../../dashboard/server/server-config.ts";
 import { maintenanceHolder } from "../../dashboard/server/maintenance.ts";
 import { writePrivateFile } from "../../dashboard/server/private-files.ts";
 
@@ -211,14 +211,12 @@ export async function freePort(from: number, hosts: string[]): Promise<number> {
   return from;
 }
 
-const PRIVATE = /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/;
-
 /**
  * The saved home network address, or "" (pick at start) when this computer no longer has it and has another private
  * one, so a new address from the router doesn't keep the server from starting.
  */
 export function followedAddress(saved: string, here: string[], primary: string | null): string {
-  return saved && !here.includes(saved) && primary && PRIVATE.test(primary) ? "" : saved;
+  return saved && !here.includes(saved) && primary && isHomeAddress(primary) ? "" : saved;
 }
 
 export const ADDRESS_FILE = "address.json";
