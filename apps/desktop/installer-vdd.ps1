@@ -162,6 +162,15 @@ if ($verb -eq 'uninstall') {
   } else { $names = @(Find-Published) }
   foreach ($n in $names) { $null = & $pnputil /delete-driver $n /uninstall /force; if ($LASTEXITCODE -notin 0,3010) { exit 5 } }
   Remove-Tree $dst
+  # The driver's settings, when an administrator owns the folder. Only the file made here: anything else in it stays.
+  $configDir = 'C:\VirtualDisplayDriver'
+  try {
+    if ([IO.Directory]::Exists($configDir) -and -not (Test-Link $configDir) -and
+      [IO.Directory]::GetAccessControl($configDir).GetOwner([Security.Principal.SecurityIdentifier]).Value -in 'S-1-5-32-544','S-1-5-18') {
+      [IO.File]::Delete([IO.Path]::Combine($configDir, 'vdd_settings.xml'))
+      [IO.Directory]::Delete($configDir)
+    }
+  } catch {}
   exit 0
 }
 if ($verb -notin 'install','settings') { exit 1 }

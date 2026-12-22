@@ -2,8 +2,10 @@
 ;
 ; Uninstalling keeps Remote's data by default: %APPDATA%\dev.remote.host (settings, dashboard address, device name,
 ; backups) and the pairing credential in Credential Manager, so a reinstall reconnects without pairing again.
-; Ticking "Delete the application data" (or passing /DELETEAPPDATA) removes the folders, which Tauri does, and the
-; credential, which POSTUNINSTALL does. An update never deletes anything.
+; Ticking "Delete the application data" (or passing /DELETEAPPDATA) unpairs first, which tells the dashboard, then
+; removes the folders, which Tauri does, and the credential, which POSTUNINSTALL does. An update never deletes anything.
+; %ProgramData%\Remote\host-policy.json always stays: an administrator set it for everyone on the computer, and
+; without it a reinstall would allow more than they chose.
 ;
 ; Nothing here asks for an administrator unless the level page chose Administrative, which installer-level.ps1 saves
 ; in the machine file after one UAC prompt. Nothing is written into a profile either, since the installer may run as
@@ -15,7 +17,7 @@
 ; with its own UAC prompt: Windows PowerShell from System32 runs installer-vdd.ps1 inline as an -EncodedCommand built
 ; in memory, so no script file is read from a folder the user can write. The script copies the bundled files into an
 ; admin-only folder, checks their SHA-256 there against hashes fixed at build time and installs them with pnputil, or
-; stops at the first mismatch. Uninstalling removes the driver the same way, once Remote put it there. /NOVDD is still
+; stops at the first mismatch. Uninstalling removes the driver and its settings folder the same way, once Remote put it there. /NOVDD is still
 ; accepted and does nothing.
 
 !include "${TAURIDIR}\installer-vdd.nsh"

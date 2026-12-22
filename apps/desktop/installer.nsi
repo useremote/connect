@@ -279,7 +279,9 @@ Function PageRemoteReinstall
   ; Tauri's interactive upgrade defaults to uninstalling first. A branding upgrade
   ; of the registered NSIS install must keep its startup entry and shortcuts.
   ReadRegStr $0 SHCTX "${UNINSTKEY}" "DisplayName"
-  ${If} $0 == "Remote"
+  ${If} $0 == "Remote Host"
+  ${OrIf} $0 == "Remote Host (Dev)"
+  ${OrIf} $0 == "Remote"
   ${OrIf} $0 == "Remote (Dev)"
     Call GetPreviousInstallLocation
     ${If} $PreviousInstallDir == $INSTDIR
@@ -312,6 +314,7 @@ Page custom PageRemoteLevel PageLeaveRemoteLevel
 Function PageRemoteLevel
   StrCpy $RemoteLevel ""
   ${IfThen} $PassiveMode = 1 ${|} Abort ${|}
+  ${IfThen} $UpdateMode = 1 ${|} Abort ${|}
   ReadEnvStr $0 ProgramData
   ${If} $0 != ""
   ${AndIf} ${FileExists} "$0\Remote\host-policy.json"
@@ -331,7 +334,7 @@ Function PageRemoteLevel
   Pop $0
   ${NSD_CreateRadioButton} 0 68u 100% 12u "Administrative"
   Pop $RemoteLevelAdmin
-  ${NSD_CreateLabel} 12u 81u -12u 18u "Also administrator windows, Ctrl+Alt+Del and the remote terminal."
+  ${NSD_CreateLabel} 12u 81u -12u 18u "Also the remote terminal, and administrator windows while Remote Host runs as administrator."
   Pop $0
   ${NSD_CreateLabel} 0 104u 100% 26u "Remote Host applies this when it opens, and asks you first if it is higher than before. Administrative is saved for the whole computer, so Windows asks for an administrator's permission."
   Pop $0
@@ -358,7 +361,7 @@ Function PageLeaveRemoteLevel
   ${IfThen} $0 == ${BST_CHECKED} ${|} StrCpy $RemoteLevel "view" ${|}
   ${NSD_GetState} $RemoteLevelAdmin $0
   ${If} $0 == ${BST_CHECKED}
-    MessageBox MB_OKCANCEL|MB_ICONINFORMATION "People who connect will be able to use administrator windows, Ctrl+Alt+Del and the remote terminal, when Remote Host settings allow them.$\n$\nWindows asks for an administrator's permission to save this for the whole computer. Without it, nothing changes." IDOK +2
+    MessageBox MB_OKCANCEL|MB_ICONINFORMATION "People who connect will be able to use the remote terminal when Remote Host settings allow it, and administrator windows while Remote Host runs as administrator.$\n$\nWindows asks for an administrator's permission to save this for the whole computer. Without it, nothing changes." IDOK +2
     Abort
     StrCpy $RemoteLevel "administrative"
   ${EndIf}
@@ -405,6 +408,7 @@ FunctionEnd
 !define MUI_PAGE_CUSTOMFUNCTION_SHOW un.ConfirmShow
 !define MUI_PAGE_CUSTOMFUNCTION_LEAVE un.ConfirmLeave
 !define MUI_PAGE_CUSTOMFUNCTION_PRE un.SkipIfPassive
+!define MUI_UNCONFIRMPAGE_TEXT_TOP "Your settings and the pairing stay, so installing Remote Host again reconnects this computer. Tick the box below to delete them and unpair it. What an administrator allowed people to do on this computer always stays, so installing again can't allow more."
 !insertmacro MUI_UNPAGE_CONFIRM
 
 ; 2. Uninstalling Page
@@ -689,6 +693,14 @@ Section Uninstall
   !endif
 
   !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
+
+  ; Deleting the data ends the pairing: Remote Host tells the dashboard while it is still here (src/main.rs --unpair).
+  ${If} $DeleteAppDataCheckboxState = 1
+  ${AndIf} $UpdateMode <> 1
+    DetailPrint "Unpairing this computer..."
+    nsExec::Exec /TIMEOUT=20000 '"$INSTDIR\${MAINBINARYNAME}.exe" --unpair'
+    Pop $0
+  ${EndIf}
 
   ; Delete the app directory and its content from disk
   ; Copy main executable
