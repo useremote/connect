@@ -11,7 +11,7 @@ import type { Grant } from "./store.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "remote-permissions-"));
 const origin = "http://localhost:5173";
-Object.assign(process.env, { REMOTE_ORIGIN: origin, REMOTE_AUTH_FILE: join(dir, "auth.json"), REMOTE_TEST_HEARTBEAT_MS: "100000", REMOTE_TEST_APPROVAL_MS: "2400", REMOTE_TEST_DENIAL_MS: "1500" });
+Object.assign(process.env, { REMOTE_ORIGIN: origin, REMOTE_TEST_ADMIN_INPUT: "1", REMOTE_AUTH_FILE: join(dir, "auth.json"), REMOTE_TEST_HEARTBEAT_MS: "100000", REMOTE_TEST_APPROVAL_MS: "2400", REMOTE_TEST_DENIAL_MS: "1500" });
 const { createApp } = await import("./app.ts");
 const { pairDevice } = await import("./pair-for-tests.ts");
 const { load, update, createSession, memberSession } = await import("./store.ts");

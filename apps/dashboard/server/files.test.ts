@@ -10,7 +10,7 @@ import { WebSocket } from "ws";
 
 const dir = mkdtempSync(join(tmpdir(), "remote-files-"));
 const origin = "http://localhost:5173";
-Object.assign(process.env, { REMOTE_ORIGIN: origin, REMOTE_AUTH_FILE: join(dir, "auth.json"), REMOTE_DATA_DIR: dir, REMOTE_TEST_HEARTBEAT_MS: "100000",
+Object.assign(process.env, { REMOTE_ORIGIN: origin, REMOTE_TEST_ADMIN_INPUT: "1", REMOTE_AUTH_FILE: join(dir, "auth.json"), REMOTE_DATA_DIR: dir, REMOTE_TEST_HEARTBEAT_MS: "100000",
   REMOTE_TEST_FILES_ANSWER_MS: "400" });
 const { createApp } = await import("./app.ts");
 const { pairDevice } = await import("./pair-for-tests.ts");

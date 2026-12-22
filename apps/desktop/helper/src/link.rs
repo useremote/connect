@@ -171,7 +171,8 @@ impl<'a, D: Desktop> Link<'a, D> {
                 self.alive_until = now + ALIVE_MS;
                 self.lease_until = if *lease == 1 { self.alive_until } else { 0 };
                 self.follow_lease(now);
-                let mut frames = vec![self.seal(&[PONG], now)?];
+                let pong = [&[PONG][..], &now.to_be_bytes()].concat();
+                let mut frames = vec![self.seal(&pong, now)?];
                 if fresh && self.prompt.is_some() {
                     frames.push(self.prompt_message(now)?);
                 }
@@ -474,7 +475,7 @@ mod tests {
         let context = hello(link, server, [9; 16], now);
         let mut server = Server(server.context(context, u64::MAX));
         let mut read = server.send(link, vec![PING, lease], now);
-        assert_eq!(read.remove(0), [PONG]);
+        assert_eq!(read.remove(0), [&[PONG][..], &now.to_be_bytes()].concat());
         (server, read)
     }
 

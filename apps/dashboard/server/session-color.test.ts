@@ -30,7 +30,7 @@ test("color negotiation only requests a profile both sides support", () => {
 test("the relay forwards the actual color format", async () => {
   const path = mkdtempSync(join(tmpdir(), "remote-session-color-"));
   const origin = "http://localhost:5173";
-  Object.assign(process.env, { REMOTE_ORIGIN: origin, REMOTE_AUTH_FILE: join(path, "auth.json") });
+  Object.assign(process.env, { REMOTE_ORIGIN: origin, REMOTE_TEST_ADMIN_INPUT: "1", REMOTE_AUTH_FILE: join(path, "auth.json") });
   const { createApp } = await import("./app.ts");
   const { hashToken, update } = await import("./store.ts");
   const owner = "o".repeat(43), credential = "c".repeat(43), device = "d".repeat(32);

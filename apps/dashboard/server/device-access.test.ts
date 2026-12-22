@@ -12,7 +12,7 @@ import type { AuthData, Grant } from "./store.ts";
 const dir = mkdtempSync(join(tmpdir(), "remote-device-access-"));
 const file = join(dir, "auth.json");
 const origin = "http://localhost:5173";
-Object.assign(process.env, { REMOTE_ORIGIN: origin, REMOTE_AUTH_FILE: file, REMOTE_TEST_HEARTBEAT_MS: "100000" });
+Object.assign(process.env, { REMOTE_ORIGIN: origin, REMOTE_TEST_ADMIN_INPUT: "1", REMOTE_AUTH_FILE: file, REMOTE_TEST_HEARTBEAT_MS: "100000" });
 const { createApp } = await import("./app.ts");
 const { load, update, createSession, memberSession, hashToken } = await import("./store.ts");
 const { held, manages, mayShare, owns, rank } = await import("./access.ts");

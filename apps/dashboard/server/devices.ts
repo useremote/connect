@@ -24,6 +24,7 @@ import { notify, pending, resolve } from "./notifications.ts";
 import { blocks, mayAskKeyframe, mayTakeIdleSeat, watcherFrame, type Media, type Seat, type Watching } from "./sessions.ts";
 import { accessUntil, capabilities, devicePermissionRoutes, fullAccess, managesDevice, maxAccess, mayTerminal, permissionsFor, permitsLine, policy, type Capabilities } from "./permissions.ts";
 import { testValue } from "./testing.ts";
+import { readCode, uacEnroll, uacFrame, uacHost, uacLink, uacMessage, uacRemoved, uacState, type Outcome, type Prompt } from "./uac.ts";
 
 // Close codes a viewer acts on. Only "host offline" and "access changed" are worth reconnecting after.
 export const Close = {
@@ -68,8 +69,10 @@ export type HostLevel = "view" | "control" | "administrative";
 type Health = { /** The computer asks its person before each connection (apps/desktop/src/consent.rs). */ askFirst?: boolean; level?: HostLevel; restrictedFiles?: boolean; liveAccess?: boolean; localAllow?: LocalAllow; enabled: boolean; uptime: number; engineUptime?: number; appUptime?: number; cpu?: number; memory?: number; monitors: { id: number; name: string; hdr?: boolean; primary?: boolean }[]; codecs?: EncoderReport; /** The host takes `tune` lines: bitrate, frame rate and picture size on a running stream. */ liveTune?: boolean;
   /** The virtual display the owner may switch, from hosts that offer it (apps/desktop/src/virtual_display.rs). */
   virtualDisplay?: VirtualDisplay;
-  /** Remote Host runs with administrator rights, so Administrative sessions work (apps/desktop/src/elevation.rs). */
+  /** Administrative sessions work: Remote Host allows them, and the helper that takes their input can be reached (uac.ts). */
   adminInput?: boolean;
+  /** The helper for Windows permission prompts is installed there. */
+  permissionPrompts?: boolean;
   /** The Windows screen that takes no remote input now. The host pauses it, and so does this server (setSecure). */
   secureDesktop?: SecureDesktop | null };
 const SECURE_DESKTOPS = ["uac", "locked", "other"] as const;
@@ -147,7 +150,9 @@ function probeHost(socket: WebSocket) {
  * `restrict` is set while the controller keeps more viewers out (sessions.ts blocks).
  */
 type Host = { socket: WebSocket; identity?: DeviceIdentity; viewer?: Viewer; watchers: Viewer[]; media?: Media; askedKeyframe?: number; restrict?: { standing: Standing; person: string };
-  health?: Health; seen: number; credentialHash: string };
+  health?: Health; seen: number; credentialHash: string;
+  /** No input for the helper until then: the person at the computer just answered whether a connection may start. */
+  quietUntil?: number };
 const participantsOf = (host: Host) => host.viewer ? [host.viewer, ...host.watchers] : [...host.watchers];
 /** Whether `v` is still one of the host's participants (the holder or a watcher). */
 const live = (host: Host, v: Viewer) => host.viewer === v || host.watchers.includes(v);
@@ -186,7 +191,7 @@ function healthReport(raw: string): (Health & System) | undefined {
     liveAccess: h.liveAccess === true,
     askFirst: (h as { askFirst?: unknown }).askFirst === true,
     liveTune: (h as { liveTune?: unknown }).liveTune === true,
-    adminInput: h.adminInput === true, secureDesktop: readSecure(h.secureDesktop),
+    adminInput: h.adminInput === true, permissionPrompts: (h as { permissionPrompts?: unknown }).permissionPrompts === true, secureDesktop: readSecure(h.secureDesktop),
     virtualDisplay: readVirtualDisplay((h as { virtualDisplay?: unknown }).virtualDisplay) };
 }
 const hosts = new Map<string, Host>(); // by device id
@@ -194,6 +199,9 @@ const systems = new Map<string, System>(); // by device id
 const denied = () => new HttpError(403, "You don't have access to this device.");
 const session = (req: IncomingMessage) => cookies(req)[config.sessionCookie];
 const DEVICE_TYPES = ["desktop", "laptop", "server", "mini-pc", "monitor", "tv", "console", "tablet", "phone", "vm"];
+/** Lets the tests of other features run Administrative sessions without a helper. */
+const withoutHelper = () => testValue("ADMIN_INPUT") === "1";
+const CONSENT_QUIET_MS = 500;
 /** How long the person at the computer has to answer before a connection is refused. Remote Host gives up first. */
 const CONSENT_MS = Number(testValue("CONSENT_MS")) || 65_000;
 
@@ -279,6 +287,8 @@ function stop(host: Host, code: number = Close.ended, reason = code === Close.ho
   endApproval(viewer, code);
   endAssistance(viewer, "expired");
   delete host.viewer;
+  // The helper lets go of everything this session held.
+  uacLink(viewer.deviceId)?.tick();
   delete host.media;
   delete host.restrict;
   closeRelay(viewer);
@@ -327,12 +337,58 @@ function setSecure(host: Host, deviceId: string, name: string, reason: SecureDes
   const was = host.health?.secureDesktop ?? null;
   if (!host.health || reason === was) return;
   host.health.secureDesktop = reason;
-  for (const v of participantsOf(host)) if (!v.pending && v.socket.readyState === WebSocket.OPEN) v.socket.send(JSON.stringify({ secureDesktop: reason }));
+  for (const v of participantsOf(host)) if (!v.pending && v.socket.readyState === WebSocket.OPEN) v.socket.send(JSON.stringify({ secureDesktop: reason, permissionPrompts: promptsWork(deviceId) }));
   const viewer = host.viewer;
   if (!reason && viewer) endAssistance(viewer, "completed");
+  // An Administrative session goes on through a prompt. The prompt itself is in the journal.
+  if (viewer && administrative(viewer) && promptsWork(deviceId) && (reason ?? was) === "uac") return;
   if (viewer && !viewer.pending) activity(viewer.owner, "Remote", "Session", reason === "uac" ? "Remote input paused by a Windows permission prompt" : reason === "locked" ? "Remote input paused by the lock screen"
     : reason ? "Remote input paused by a secure Windows screen" : "Remote input resumed", name, deviceId);
 }
+
+/** Whether this session may use what the helper offers: prompts and elevated windows. Withdrawn elevated keys withdraw it too. */
+const administrative = (v: Viewer) => v.access === "full" && !v.watcher && v.caps.input && v.caps.elevated;
+const promptsWork = (deviceId: string) => uacLink(deviceId)?.ready === true;
+/** Input the helper takes, rather than the engine. */
+const HELPER_LINE = /^(move|relative|down|up|press|release|wheel) /;
+
+/** Tells these participants about the prompt that is open: all of it in an Administrative session, only that it waits in others. */
+function showPrompt(deviceId: string, to = hosts.has(deviceId) ? participantsOf(hosts.get(deviceId)!) : []) {
+  const prompt = uacLink(deviceId)?.prompt;
+  for (const v of to) {
+    if (v.pending || v.socket.readyState !== WebSocket.OPEN) continue;
+    const uacPrompt = !prompt ? null : administrative(v)
+      ? { id: prompt.id, kind: prompt.kind, version: prompt.version, expires: prompt.expires } : { kind: prompt.kind };
+    v.socket.send(JSON.stringify({ uacPrompt }));
+  }
+}
+
+const promptKey = (id: string) => "uac:" + id;
+/** A prompt opened on the device or changed. Its owner is asked, and it is journaled once. */
+function promptOpened(deviceId: string, name: string, prompt: Prompt, isNew: boolean) {
+  const d = load();
+  if (isNew && d.owner) activity(d.owner.id, "Remote", "Device", prompt.kind === "consent" ? "Windows asked for permission" : "Windows asked for permission in a way only an Administrative session can answer", name, deviceId);
+  const kind = prompt.kind === "consent" ? "approval" : "assistance";
+  // A new picture is no news. One that can't be approved any more is.
+  const known = pending(promptKey(prompt.id)) && promptKinds.get(deviceId) === kind;
+  promptKinds.set(deviceId, kind);
+  if (!known) notify([deviceOwner(d, deviceId)], { kind, key: promptKey(prompt.id), ref: prompt.id, deviceId, state: "pending", title: `Windows asks for permission on ${name}`,
+    body: kind === "approval" ? "A program wants to make changes to this device." : "This prompt needs a password or can't be read. Answer it in an Administrative session." });
+  showPrompt(deviceId);
+}
+/** What the owner was last asked for, by device. */
+const promptKinds = new Map<string, "approval" | "assistance">();
+function promptClosed(deviceId: string, name: string, prompt: Prompt, outcome: Outcome) {
+  // An answer from the dashboard is journaled with who gave it (POST /api/devices/:id/prompt).
+  const by = answering.get(prompt.id);
+  resolve(promptKey(prompt.id), outcome === "yes" ? "completed" : outcome === "no" ? "denied" : outcome === "gone" ? "completed" : "expired", outcome === "yes" || outcome === "no" ? by : undefined);
+  const owner = load().owner?.id;
+  if (owner && outcome !== "lost" && !(by && (outcome === "yes" || outcome === "no")))
+    activity(owner, "Remote", "Device", outcome === "expired" ? "Windows permission prompt not answered in time" : "Windows permission prompt closed", name, deviceId);
+  showPrompt(deviceId);
+}
+/** Who answers a prompt right now, by prompt. */
+const answering = new Map<string, string>();
 
 /** The account that owns a device. */
 const deviceOwner = (d: AuthData, deviceId: string) => d.devices.find(x => x.id === deviceId)?.ownerId ?? "";
@@ -444,6 +500,8 @@ function check(d: AuthData, host: Host, v: Viewer, idle: number) {
     Object.assign(v, { admin: false, access, caps, engine, inputGraceUntil: now + 1500 });
     host.socket.send(JSON.stringify({ op: "access", id: v.id, admin: false, access: engine, permissions: caps }));
     v.socket.send(JSON.stringify({ access, permissions: caps }));
+    showPrompt(v.deviceId, [v]);
+    uacLink(v.deviceId)?.tick();
   }
   // Policy changes still revoke the old mode immediately.
   if (rank(v.access) > rank(localMode(max, host.health))) return end(Close.accessChanged, "Access level lowered");
@@ -467,6 +525,7 @@ function check(d: AuthData, host: Host, v: Viewer, idle: number) {
   if (!sameCaps(caps, v.caps)) {
     v.caps = caps;
     if (v.socket.readyState === WebSocket.OPEN) v.socket.send(JSON.stringify({ permissions: caps }));
+    showPrompt(v.deviceId, [v]);
     if (!v.watcher && host.socket.readyState === WebSocket.OPEN) host.socket.send(JSON.stringify({ op: "permissions", id: v.id, permissions: caps }));
   }
 }
@@ -575,6 +634,20 @@ function register(socket: WebSocket, deviceId: string, owner: string, name: stri
   powerHost(deviceId, socket, credentialHash);
   wakeHost(deviceId, socket, credentialHash);
   terminalHost(deviceId, socket, credentialHash);
+  uacHost(deviceId, socket, {
+    lease: () => {
+      const viewer = host.viewer;
+      return !!viewer && administrative(viewer) && Date.now() >= (host.quietUntil ?? 0) && !participantsOf(host).some(v => v.pending?.local) &&
+        !!permitted(host, viewer) && host.viewer === viewer && administrative(viewer);
+    },
+    ready: ready => {
+      if (ready || !host.health) return;
+      host.health.adminInput = withoutHelper();
+      if (host.viewer) recheck(host, host.viewer);
+    },
+    prompt: (prompt, isNew) => promptOpened(deviceId, name, prompt, isNew),
+    closed: (prompt, outcome) => promptClosed(deviceId, name, prompt, outcome),
+  });
   filesHost(deviceId, socket, credentialHash, () => hosts.get(deviceId)?.health?.localAllow?.input);
   // The protocol lets the host app offer only updates this dashboard can serve.
   socket.send(JSON.stringify({ op: "paired", protocol: BRIDGE_PROTOCOL }));
@@ -590,6 +663,7 @@ function register(socket: WebSocket, deviceId: string, owner: string, name: stri
   socket.on("message", (data, binary) => {
     if (hosts.get(deviceId) !== host || socket.readyState !== WebSocket.OPEN) return;
     if (binary && Buffer.isBuffer(data)) {
+      if (uacFrame(deviceId, socket, data)) return;
       // File manager downloads (files.ts) carry their own session id and need no stream.
       if (filesFrame(deviceId, socket, data)) return;
       const viewer = host.viewer;
@@ -657,6 +731,7 @@ function register(socket: WebSocket, deviceId: string, owner: string, name: stri
       } catch { socket.close(1011, "Unpair failed"); }
       return;
     }
+    if (uacMessage(deviceId, socket, message)) return;
     // Power answers, and the actions a health report offers (power.ts). Terminal messages (terminal.ts).
     if (powerMessage(deviceId, socket, message)) return;
     if (wakeMessage(deviceId, socket, message)) return; // relay answers, and network details in health reports (wake.ts)
@@ -671,6 +746,8 @@ function register(socket: WebSocket, deviceId: string, owner: string, name: stri
       const { os, version, hardware, ...health } = report;
       if (os || version) systems.set(deviceId, { os, version, hardware });
       const { secureDesktop = null } = health;
+      if (!health.permissionPrompts) uacRemoved(deviceId);
+      health.adminInput &&= withoutHelper() || promptsWork(deviceId);
       host.health = { ...health, secureDesktop: host.health?.secureDesktop ?? null };
       setSecure(host, deviceId, name, secureDesktop);
       host.seen = Date.now();
@@ -685,6 +762,7 @@ function register(socket: WebSocket, deviceId: string, owner: string, name: stri
           // Each participant's connection is asked about on its own: the controller's stream, or a viewer joining it.
           const viewer = participantsOf(host).find(v => v.id === reply.id);
           if (!viewer?.pending?.local) return;
+          host.quietUntil = Date.now() + CONSENT_QUIET_MS;
           if (reply.allow !== true) return stop(host, Close.denied, "Refused on the computer", viewer);
           const d = load();
           viewer.consent = { clipboard: reply.clipboard === true, elevated: reply.elevated === true };
@@ -870,6 +948,19 @@ function attach(socket: WebSocket, token: string, deviceId: string, client: stri
         viewer.lastStats = now;
         return host.socket.send(JSON.stringify({ op: "stats", id }));
       }
+      // Input for a permission prompt names it, so nothing meant for the desktop or an earlier prompt lands on it. What
+      // comes too late is dropped. Access is checked again for every line.
+      const forPrompt = /^uac ([0-9a-f]{32}) (.+)$/.exec(line);
+      if (forPrompt || (administrative(viewer) && !withoutHelper() && HELPER_LINE.test(line))) {
+        const [, prompt, action = line] = forPrompt ?? [];
+        if (!allowedInput("full", action) || !HELPER_LINE.test(action) || (prompt && action.startsWith("relative")))
+          return stop(host, Close.ended, "Input denied");
+        if (!permitted(host, viewer) || !administrative(viewer)) return;
+        if (!prompt && host.health?.secureDesktop) return;
+        viewer.lastInput = now;
+        const shown = host.media?.display;
+        return uacLink(deviceId)?.input(action, prompt, shown?.length === 5 ? shown.readInt32BE(1) : undefined);
+      }
       // A secure screen takes no remote input. The host drops it too; nothing typed for it leaves this server, and it
       // is not activity. Choosing which display to watch still works.
       if (host.health?.secureDesktop && !line.startsWith("display ")) return;
@@ -956,7 +1047,8 @@ function watch(host: Host, viewer: Viewer) {
   const display = media?.display?.length === 5 ? media.display.readInt32BE(1) : undefined;
   // liveTune: true keeps the page from reconnecting to change quality; its tune lines go nowhere (the controller's settings apply).
   viewer.socket.send(JSON.stringify({ codec: holder.codec, sessionId: viewer.id, access: viewer.access, displayId: display ?? -1,
-    permissions: viewer.caps, liveTune: true, shared: true, secureDesktop: host.health?.secureDesktop ?? null }));
+    permissions: viewer.caps, liveTune: true, shared: true, secureDesktop: host.health?.secureDesktop ?? null, permissionPrompts: promptsWork(viewer.deviceId) }));
+  if (uacLink(viewer.deviceId)?.prompt) showPrompt(viewer.deviceId, [viewer]);
   if (media?.color) viewer.socket.send(JSON.stringify({ colorFormat: media.color[1] === 1 ? "hdr" : media.color[1] === 2 ? "444" : "sdr" }));
   viewer.skipping = true;
   askKeyframe(host, holder);
@@ -988,7 +1080,8 @@ function begin(host: Host, viewer: Viewer, codec: string, options: string, displ
   activity(viewer.owner, viewer.user, "Session", viewer.access === "full" ? "Session started" : `Session started with ${viewer.access} access`, viewer.device, viewer.deviceId, viewer.ip);
   viewer.codec = codec;
   host.media = {};
-  viewer.socket.send(JSON.stringify({ codec, sessionId: viewer.id, access: viewer.access, displayId, permissions: viewer.caps, liveTune: host.health?.liveTune === true, secureDesktop: host.health?.secureDesktop ?? null }));
+  viewer.socket.send(JSON.stringify({ codec, sessionId: viewer.id, access: viewer.access, displayId, permissions: viewer.caps, liveTune: host.health?.liveTune === true, secureDesktop: host.health?.secureDesktop ?? null, permissionPrompts: promptsWork(viewer.deviceId) }));
+  if (uacLink(viewer.deviceId)?.prompt) showPrompt(viewer.deviceId, [viewer]);
   host.socket.send(JSON.stringify({ op: "start", id: viewer.id, admin: viewer.admin, access: viewer.engine, options, viewer: viewer.user, permissions: viewer.caps }));
   openRelay(viewer, { id: viewer.id, viewer: viewer.socket, host: host.socket,
     // Asked for every clipboard message and file chunk: a revocation applies to the very next one, not at the next timer pass.
@@ -1342,6 +1435,7 @@ export const deviceRoutes: Routes = {
         fileTransfer: permissionsFor(d, token, dev.id).files,
         // Someone the device is shared with gets the display and codec their page starts from, and whether files are off.
         policy: manager ? policy(d, dev.id) : { privacy: { files: policy(d, dev.id).privacy.files } },
+        permissionPrompts: dev.ownerId === account.id && online ? uacState(dev.id, dev.uac) : undefined,
         settings: manager ? dev.settings : { displayId: dev.settings.displayId, video_codec: dev.settings.video_codec },
         status: !online ? "offline" : host.viewer || holds.get(dev.id, Date.now()) ? "connected" : "online", needsPairing: !dev.credentialHash, health,
         // Every viewer sees what kind each display is and where it sits, so they can group and arrange them. The
@@ -1580,12 +1674,69 @@ export const deviceRoutes: Routes = {
       const others = managersOf(d, v.deviceId).filter(id => id !== person.id);
       if (!others.length) throw new HttpError(409, "Nobody else manages this device. Someone at the computer has to answer the screen.");
       notify(others, { kind: "assistance", key: "assistance:" + v.id, ref: v.id, deviceId: v.deviceId, state: "pending", title: `${memberLabel(d, person.id)} needs help at ${v.device}`,
-        body: reason === "uac" ? "A Windows permission prompt is open. Someone at the computer has to answer it."
+        body: reason === "uac" ? promptsWork(v.deviceId) ? "A Windows permission prompt is open. The owner of the device can answer it from their notifications, or anyone in an Administrative session."
+          : "A Windows permission prompt is open. Someone at the computer has to answer it."
           : reason === "locked" ? "The computer is locked. Someone there has to unlock it." : "A secure Windows screen is open. Someone at the computer has to answer it." });
       clearTimeout(assistance.get(v.id));
       assistance.set(v.id, setTimeout(() => endAssistance(v, "expired"), ASSISTANCE_MS).unref());
       activity(v.owner, v.user, "Session", "Asked for help with a secure screen", v.device, v.deviceId, clientAddress(req));
     }
+    send(res, 204);
+  },
+  // The picture of a permission prompt, from memory: for the device's owner while they can approve it, and for the
+  // Administrative session in control. Nobody else, whoever manages the device.
+  "GET /api/devices/:id/prompt/:prompt": async (req, res, params) => {
+    const d = load();
+    const token = session(req);
+    const you = identity(token, d);
+    const prompt = uacLink(params.id!)?.prompt;
+    const host = hosts.get(params.id!), viewer = host?.viewer;
+    const inSession = !!host && !!viewer && !!token && viewer.token === token && !!permitted(host, viewer) && administrative(viewer);
+    if (!you || (!inSession && !owns(d, you.id, params.id!))) throw denied();
+    if (!prompt || prompt.id !== params.prompt || !prompt.picture.length || (!inSession && prompt.kind !== "consent")) throw new HttpError(404, "That prompt is no longer open.");
+    res.writeHead(200, { "Content-Type": "image/jpeg", "Content-Length": prompt.picture.length, "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" });
+    res.end(prompt.picture);
+  },
+  // The owner's Yes or No to a permission prompt. The helper presses the button itself and says what came of it.
+  "POST /api/devices/:id/prompt": async (req, res, params) => {
+    const body = await jsonBody<{ id?: unknown; approve?: unknown }>(req);
+    const d = load();
+    const token = session(req);
+    const you = identity(token, d);
+    const device = d.devices.find(x => x.id === params.id);
+    if (!d.owner || !you || !device || !owns(d, you.id, device.id)) throw denied();
+    requireStepUp(d, token);
+    if (typeof body?.id !== "string" || !/^[0-9a-f]{32}$/.test(body.id) || typeof body.approve !== "boolean") throw new HttpError(400, "Say which prompt to answer, and how.");
+    const link = uacLink(device.id);
+    if (link?.prompt?.id === body.id && link.prompt.kind !== "consent") throw new HttpError(409, "This prompt can only be answered in an Administrative session.");
+    const answer = link?.answer(body.id, body.approve);
+    if (!answer) throw new HttpError(409, answering.has(body.id) ? "Someone is already answering this prompt." : "That prompt is no longer open.");
+    answering.set(body.id, you.name);
+    const log = (text: string) => activity(d.owner!.id, you.name, "Device", text, device.name, device.id, clientAddress(req));
+    try {
+      const outcome = await answer;
+      if (outcome === (body.approve ? "yes" : "no")) {
+        log(body.approve ? "Approved a Windows permission prompt" : "Denied a Windows permission prompt");
+        return send(res, 204);
+      }
+      log(`Tried to ${body.approve ? "approve" : "deny"} a Windows permission prompt`);
+      throw new HttpError(409, outcome === "refused" ? "Remote couldn't press the button. Answer the prompt in an Administrative session."
+        : outcome === "lost" ? "The device didn't confirm the answer. Check whether the prompt is still open." : "The prompt closed before it was answered.");
+    } finally { answering.delete(body.id); }
+  },
+  // The owner enters the code the helper showed on the computer, so this server knows it talks to that helper.
+  "POST /api/devices/:id/permission-prompts": async (req, res, params) => {
+    const body = await jsonBody<{ code?: unknown }>(req);
+    const d = load();
+    const token = session(req);
+    const you = identity(token, d);
+    const device = d.devices.find(x => x.id === params.id);
+    if (!d.owner || !you || !device || !owns(d, you.id, device.id)) throw denied();
+    requireStepUp(d, token);
+    const result = uacEnroll(device.id, readCode(body?.code));
+    if (result === "none") throw new HttpError(409, "This device isn't waiting for a code. Turn the setting off and on again in Remote Host.");
+    if (result === "wrong") throw new HttpError(400, "That code doesn't match. Check it on the computer.");
+    activity(d.owner.id, you.name, "Device", "Turned on remote answers to Windows permission prompts", device.name, device.id, clientAddress(req));
     send(res, 204);
   },
   "POST /api/sessions/:id/approve": async (req, res, params) => {

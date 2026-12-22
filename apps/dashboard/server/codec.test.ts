@@ -11,7 +11,7 @@ import { chooseCodec, readDecoders, readEncoders, streamConfig, type EncoderRepo
 
 const dir = mkdtempSync(join(tmpdir(), "remote-codec-"));
 const origin = "http://localhost:5173";
-Object.assign(process.env, { REMOTE_ORIGIN: origin, REMOTE_AUTH_FILE: join(dir, "auth.json"), REMOTE_TEST_HEARTBEAT_MS: "1000" });
+Object.assign(process.env, { REMOTE_ORIGIN: origin, REMOTE_TEST_ADMIN_INPUT: "1", REMOTE_AUTH_FILE: join(dir, "auth.json"), REMOTE_TEST_HEARTBEAT_MS: "1000" });
 // Imported only after REMOTE_AUTH_FILE is set: settings.ts loads the server config, which fixes the data file.
 const { viewerSettings } = await import("./settings.ts");
 const { createApp } = await import("./app.ts");

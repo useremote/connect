@@ -74,6 +74,8 @@ export interface PairedDevice {
   settings: Record<string, unknown>;
   /** Network details for Wake-on-LAN, as the computer last reported them (server/wake.ts). Owner-only. */
   wake?: WakeInfo;
+  /** This server's secret and the installed helper's public key (hex), once its owner entered the helper's code (server/uac.ts). Never sent anywhere. */
+  uac?: { secret: string; helper: string };
   /** The account that paired it (whoever issued the pairing code), or that its owner handed it to. See access.ts. */
   ownerId: string;
   /** A temporary pairing: when the device is removed and its credential revoked (ms). Absent: permanent. */

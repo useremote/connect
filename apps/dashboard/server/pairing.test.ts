@@ -11,7 +11,7 @@ import { WebSocket } from "ws";
 const dir = mkdtempSync(join(tmpdir(), "remote-pairing-"));
 const origin = "http://localhost:5173";
 const authFile = join(dir, "auth.json");
-Object.assign(process.env, { REMOTE_ORIGIN: origin, REMOTE_AUTH_FILE: authFile, REMOTE_TEST_CONSENT_MS: "1500" });
+Object.assign(process.env, { REMOTE_ORIGIN: origin, REMOTE_TEST_ADMIN_INPUT: "1", REMOTE_AUTH_FILE: authFile, REMOTE_TEST_CONSENT_MS: "1500" });
 const { createApp } = await import("./app.ts");
 const { load, update, createSession, memberSession } = await import("./store.ts");
 const { decodeCode, encodeCode, pinnable, CODE_PREFIX, MAX_CODE_LENGTH } = await import("./pairing-code.ts");
