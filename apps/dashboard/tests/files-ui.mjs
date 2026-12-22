@@ -23,7 +23,7 @@ const name = "Studio PC";
 const credential = randomBytes(32).toString("base64url");
 update(d => {
   d.owner = { id: "owner", name: "Owner", username: "owner" };
-  d.devices.push({ id, name, type: "desktop", credentialHash: hashToken(credential), settings: {} });
+  d.devices.push({ id, name, type: "desktop", credentialHash: hashToken(credential), ownerId: "owner", settings: {} });
   d.members = [{ id: "member", username: "member", name: "Member", createdAt: new Date().toISOString() }];
   d.grants.push({ id: "member", deviceId: id, userId: "member", access: "full", accepted: true, expiresAt: null, inviteUntil: 0 });
 });
@@ -342,12 +342,16 @@ async function member() {
   // A User without the file-transfer permission has no Files tab: the page falls back to the overview, the server
   // refuses the ticket, and nothing reaches the computer. File transfer needs Control: a View Only account has no Files tab
   // even when the permission is stored, and with Control and the permission the tab is there.
+  // Pages closed earlier tell the computer to close their file sessions a moment later. Count only after those arrive.
+  const count = op => received.filter(m => m.op === op).length;
+  for (let tries = 0; count("files-close") < count("files-open") && tries < 500; tries++) await new Promise(r => setTimeout(r, 20));
+  assert.equal(count("files-close"), count("files-open"), "every earlier file session closed");
   const before = received.length;
   const page = await pageFor(1280, memberToken);
   await page.goto(`${origin}/devices/${id}/files`);
   await page.getByRole("heading", { name: name }).waitFor();
-  assert.deepEqual(await page.getByRole("tab").allTextContents(), ["Overview", "Settings"]);
-  assert.equal(await page.getByRole("tab", { name: "Files" }).count(), 0);
+  await page.getByRole("heading", { name: "Details", exact: true }).waitFor();
+  assert.equal(await page.getByRole("tab").count(), 0, "with only the overview there are no tabs");
   await capture(page, "files-member-refused");
   assert.equal(received.length, before);
   update(d => { d.grants.find(g => g.id === "member").permissions = { files: true }; d.grants.find(g => g.id === "member").access = "view"; });
@@ -358,7 +362,7 @@ async function member() {
   update(d => { d.grants.find(g => g.id === "member").access = "user"; });
   await page.goto(`${origin}/devices/${id}/files`);
   await page.getByRole("tab", { name: "Files" }).waitFor();
-  assert.deepEqual(await page.getByRole("tab").allTextContents(), ["Overview", "Files", "Settings"]);
+  assert.deepEqual(await page.getByRole("tab").allTextContents(), ["Overview", "Files"]);
   await page.close();
 }
 
