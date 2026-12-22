@@ -7,7 +7,7 @@ import { backend, NotConnectedError } from "../lib/backend";
 import { accessAtMost, accessLabel, isOwner } from "../lib/access";
 import type { Access, ConnectPhase, Device } from "../lib/types";
 import { AppLink, navigate } from "../lib/router";
-import { deviceById, getState, useStore } from "../lib/store";
+import { deviceById, useStore } from "../lib/store";
 import { deviceIcon } from "../lib/icons";
 import { BRAND } from "../lib/brand";
 import { PageCenter } from "../components/common";
@@ -51,9 +51,6 @@ export function startConnect(id: string, access: Access, replaceSession?: string
   const device = deviceById(id);
   if (!device || connectModeUnavailable(device, access, !!replaceSession)) return;
   confirmedTakeover = replaceSession ? { deviceId: id, access, sessionId: replaceSession } : undefined;
-  if (getState().personal.fullscreen_on_start && document.fullscreenEnabled) {
-    void document.documentElement.requestFullscreen().catch(() => {});
-  }
   // Switching devices from a session keeps the place the first one was started from.
   if (!/^\/(connect|session)\//.test(window.location.pathname)) cameFrom = window.location.pathname + window.location.search;
   navigate(`/connect/${id}?access=${access}`);
