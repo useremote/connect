@@ -338,6 +338,7 @@ try {
   assert.equal(starts.at(-1).permissions.elevated, false);
   // From Devices the admin can cancel or confirm replacing this exact session.
   await owner.goto(origin + "/devices");
+  await owner.getByRole("button", { name: "Add device", exact: true }).waitFor();
   const connect = owner.getByRole("button", { name: `Connect to ${name} in Control mode` });
   try {
     await connect.focus();

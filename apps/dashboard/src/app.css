@@ -65,8 +65,10 @@ aside[data-state="collapsed"] [data-sidebar="menu-button"] {
   height: 40px;
 }
 @media (prefers-reduced-motion: reduce) {
-  [data-sidebar="menu-button"] {
-    transition: none;
+  [data-sidebar="menu-button"],
+  .kumo-tabs-list > :not([role="tab"]),
+  [data-base-ui-portal] :is([data-starting-style], [data-ending-style]) {
+    transition: none !important;
   }
 }
 /* Kumo nudges the icons 3px left while collapsed. They sit centred in the 40px button instead. */
