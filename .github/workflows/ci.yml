@@ -28,9 +28,9 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run check
-      - run: node --test apps/dashboard/server/*.test.ts
+      - run: node --test --test-reporter=spec --test-reporter-destination=stdout --test-reporter=./.github/scripts/annotate.mjs --test-reporter-destination=stderr apps/dashboard/server/*.test.ts
       # The Remote Server installer bundle's checksum, import and package closure rules.
-      - run: node --test apps/server/desktop/scripts/*.test.mjs
+      - run: node --test --test-reporter=spec --test-reporter-destination=stdout --test-reporter=./.github/scripts/annotate.mjs --test-reporter-destination=stderr apps/server/desktop/scripts/*.test.mjs
       - run: npm run build
 
   desktop:
@@ -69,7 +69,7 @@ jobs:
         shell: bash
         working-directory: apps/desktop
       # Remote Server: the CLI starts and stops a real server and checks Windows file permissions.
-      - run: node --test apps/server/cli/*.test.ts
+      - run: node --test --test-reporter=spec --test-reporter-destination=stdout --test-reporter=./.github/scripts/annotate.mjs --test-reporter-destination=stderr apps/server/cli/*.test.ts
       - run: bash "$GITHUB_WORKSPACE/.github/scripts/cargo-test.sh"
         shell: bash
         working-directory: apps/server/desktop/view
