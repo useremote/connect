@@ -1,4 +1,4 @@
-// "Remove automatically": when a computer paired with a code is removed. Only the account that paired it, or the
+// "Remove automatically": when a computer paired with a code is removed. Only the device's owner, or the
 // Owner, changes it, after confirming it's them. The server checks both and records each change.
 import { useState } from "react";
 import { Select } from "@cloudflare/kumo/components/select";
@@ -15,7 +15,7 @@ export function DeviceExpiry({ device }: { device: Device }) {
   const me = useStore(s => s.me);
   const [saving, setSaving] = useState(false);
   const { dateTime } = useClock();
-  const allowed = !!me && (isOwnerAccount(me) || device.ownerId === me.id);
+  const allowed = !!me && (isOwnerAccount(me) || !!device.owns);
   if (!allowed && !device.expiresAt) return null;
   const help = device.expiresAt
     ? `Paired until ${dateTime(device.expiresAt)}, then removed. Remote Host asks before each connection.`

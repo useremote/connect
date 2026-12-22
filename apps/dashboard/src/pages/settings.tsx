@@ -3,7 +3,7 @@ import { defaultGlobalSettings, defaultSessionSettings, type PersonalSettings, t
 import { actions, toasts, useStore } from "../lib/store";
 import { isAdmin } from "../lib/access";
 import { isOwnerAccount } from "../lib/owner";
-import { automaticReset, changeSetting, connectAccessOptions, globalFields, overrideNotes, personalFields, sessionFields } from "../lib/settings";
+import { automaticReset, changeSetting, globalFields, overrideNotes, personalFields, sessionFields } from "../lib/settings";
 import { focusTimingsProblem } from "../lib/stream-focus";
 import { NoMatches, PageHeader, SaveBar, SearchInput, SettingRow, SettingsGroup, SettingsSearchScope, SettingsSection } from "../components/common";
 import { ScopeSettings } from "../components/scope-settings";
@@ -50,9 +50,7 @@ function General() {
   const savedPreferences = useStore(s => s.personal);
   const [preferences, setPreferences] = useState(savedPreferences);
   const [saving, setSaving] = useState(false);
-  // Users never see Administrative as a default.
-  const levels = connectAccessOptions(admin);
-  const personalForRole = personal.filter(f => admin || f.key !== "check_updates").map(f => f.key === "connect_access" ? { ...f, options: f.options?.filter(([value]) => levels.includes(String(value))) } : f);
+  const personalForRole = personal.filter(f => f.key !== "connect_access" && (admin || f.key !== "check_updates"));
   useEffect(() => setPreferences(savedPreferences), [savedPreferences]);
   useEffect(() => setDraft(saved), [saved]);
   const edits = Object.fromEntries(Object.entries(preferences).filter(([key, value]) => value !== savedPreferences[key as keyof PersonalSettings]));

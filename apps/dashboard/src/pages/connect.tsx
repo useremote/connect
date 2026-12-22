@@ -15,7 +15,7 @@ import { PageCenter } from "../components/common";
 export function connectUnavailable(device: Device, replacing = false) {
   if (device.status === "offline") return "This computer is offline. Open Remote Host on it and check its connection.";
   if (device.health?.enabled === false) return "Open Remote Host on this computer and start sharing.";
-  // A device in use is joined as a viewer, or taken over by an administrator who confirms it (connect-button.tsx).
+  // A device in use is joined as a viewer, or taken over by someone who manages it and confirms (connect-button.tsx).
   void replacing;
   return undefined;
 }

@@ -9,7 +9,7 @@ import { Select } from "@cloudflare/kumo/components/select";
 import { ArrowSquareOutIcon, DownloadSimpleIcon } from "@phosphor-icons/react";
 import { backend, REMOVE_AFTER, type PairingSetup, type RemoveAfter } from "../lib/backend";
 import { call } from "../lib/remote-backend";
-import { accessLabel, connectAccessFor, defaultConnectionAccess, isOwner } from "../lib/access";
+import { accessLabel, isOwner, mainAccess } from "../lib/access";
 import { AppLink } from "../lib/router";
 import { useStore } from "../lib/store";
 import { connectUnavailable, startConnect } from "../pages/connect";
@@ -37,8 +37,7 @@ export function PairingSetupProgress({ open, onClose }: { open: boolean; onClose
   const [notOpened, setNotOpened] = useState(false);
   const device = useStore(s => status?.status === "added" ? s.devices.find(d => d.id === status.deviceId) : undefined);
   const owner = useStore(s => isOwner(s.me));
-  const preferred = useStore(s => defaultConnectionAccess(s.personal));
-  const access = device && connectAccessFor(preferred, device.access);
+  const access = device && mainAccess(device.access);
 
   useEffect(() => {
     if (!open) return;

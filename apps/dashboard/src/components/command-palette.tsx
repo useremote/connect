@@ -12,7 +12,7 @@ import {
   UsersIcon,
 } from "@phosphor-icons/react";
 import { navigate } from "../lib/router";
-import { accessLabel, connectAccessFor, defaultConnectionAccess, isAdmin } from "../lib/access";
+import { accessLabel, isAdmin, mainAccess } from "../lib/access";
 import { getState, openDialog, setState, useStore } from "../lib/store";
 import { connectModeUnavailable, startConnect } from "../pages/connect";
 
@@ -34,7 +34,6 @@ export function AppCommandPalette() {
   const open = useStore((s) => s.paletteOpen);
   const devices = useStore((s) => s.devices);
   const isOwner = useStore((s) => isAdmin(s.me));
-  const preferredAccess = useStore((s) => defaultConnectionAccess(s.personal));
   const [search, setSearch] = useState("");
 
   useEffect(() => {
@@ -53,9 +52,9 @@ export function AppCommandPalette() {
       {
         id: "devices",
         label: "Computers",
-        // One entry per device, at the person's default connection access, and never more than this device gives them.
+        // One entry per device, at what its Connect button asks for.
         items: devices.map((d) => {
-          const access = connectAccessFor(preferredAccess, d.access);
+          const access = mainAccess(d.access);
           return {
             id: d.id,
             title: `Connect to ${d.name}`,
@@ -90,7 +89,7 @@ export function AppCommandPalette() {
     const q = search.trim().toLowerCase();
     if (!q) return all;
     return all.map((g) => ({ ...g, items: g.items.filter((i) => i.title.toLowerCase().includes(q) || i.hint.toLowerCase().includes(q)) })).filter((g) => g.items.length);
-  }, [devices, search, isOwner, preferredAccess]);
+  }, [devices, search, isOwner]);
 
   const close = () => {
     setState({ paletteOpen: false });

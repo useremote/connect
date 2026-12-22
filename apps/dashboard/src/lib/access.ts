@@ -26,16 +26,15 @@ export function accessAtMost(access: Access, maximum: Access) {
   return accessModes.indexOf(access) >= accessModes.indexOf(maximum);
 }
 
-/**
- * The person's default connection access: what a plain "Connect" asks for. It is read from their personal settings
- * (`connect_access`) when they have chosen one, and is View only until then.
- */
-export function defaultConnectionAccess(personal: unknown): Access {
-  const chosen = (personal as { connect_access?: unknown } | null | undefined)?.connect_access;
-  return isAccess(chosen) ? chosen : defaultConnectAccess;
+/** What a plain Connect asks for: Control, or View only where that is all this person has on the device. */
+export function mainAccess(allowed: Access): Access {
+  return allowed === "view" ? "view" : "user";
 }
 
-/** The access to ask for on one device: the default, lowered to what this device allows the person. Never more. */
-export function connectAccessFor(preferred: Access, allowed: Access): Access {
-  return accessAtMost(preferred, allowed) ? preferred : allowed;
+/**
+ * The other modes worth offering beside Connect. Administrative only when the computer says Remote Host runs with
+ * administrator rights, because without them it can't do more than Control.
+ */
+export function otherAccess(device: { access: Access; health?: { adminInput?: boolean } }): Access[] {
+  return accessModes.filter(a => a !== mainAccess(device.access) && accessAtMost(a, device.access) && (a !== "full" || device.health?.adminInput === true));
 }

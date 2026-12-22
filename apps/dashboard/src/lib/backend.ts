@@ -11,9 +11,7 @@ export type SignInResult = Me | "needs-code";
  * permission on every device, so those fields are left out then.
  */
 export interface InviteRequest {
-  /** Include all currently paired devices (now and later) only when explicitly requested. */
-  allDevices: boolean;
-  /** Explicit selections. */
+  /** Devices they get, which may be none. */
   deviceIds: string[];
   /** Control ("user") or View only ("view"). */
   access: "user" | "view";

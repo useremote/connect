@@ -6,6 +6,8 @@ import { migrateStreamSettings } from "./stream-policy.ts";
 export type DeviceType = "desktop" | "laptop" | "server" | "mini-pc" | "monitor" | "tv" | "console" | "tablet" | "phone" | "vm";
 export type DeviceStatus = "online" | "connected" | "offline";
 
+export type SecureDesktop = "uac" | "locked" | "other";
+
 export interface Health {
   enabled: boolean;
   /** What the computer allows at most, set by an administrator there (owner only): View only, Control or Administrative. */
@@ -24,6 +26,10 @@ export interface Health {
   liveTune?: boolean;
   /** The host's virtual display, when the owner may switch it (owner only). Modes are `WIDTHxHEIGHT@HZ`. `driver` is how
    * Windows has the host's driver; `restart` is whether the host restarts its failed driver if asked now. */
+  /** A secure screen (a Windows permission prompt, or the lock screen) is up and remote input is paused. */
+  secureDesktop?: SecureDesktop | null;
+  /** Remote Host runs with administrator rights, so Administrative sessions work. */
+  adminInput?: boolean;
   virtualDisplay?: { state: "on" | "off" | "unavailable"; mode?: string; savedMode?: string; modes: string[]; screens?: import("@remote/shared/displays").Screen[]; reason?: string; error?: string;
     driver?: "ready" | "missing" | "failed" | "disabled" | "restart" };
 }
@@ -50,9 +56,29 @@ export interface Display {
   rotation?: number;
 }
 
+/** Someone who was given access to a device. Sent to people who manage it. */
+export interface Person {
+  accountId: string;
+  name: string;
+  username?: string;
+  role: Role;
+  access: Access;
+  permissions?: GrantPermissions;
+  grantId: string;
+  /** When their access ends (ISO), or null. */
+  expires?: string | null;
+  status: string;
+}
+
 export interface Device {
-  /** The account that issued its pairing code. */
-  ownerId?: string;
+  /** This person paired it, or received it by transfer. */
+  owns?: boolean;
+  /** Owns it, or is an Admin with access to it: may change it, share it and end its sessions. */
+  manages?: boolean;
+  /** Who owns it, when this person manages it or is the server Owner. */
+  owner?: { id: string; name: string };
+  /** Who else has access, sent to people who manage it. */
+  people?: Person[];
   /** When a computer paired for a limited time is removed (ISO), or null. */
   expiresAt?: string | null;
   /** Remote Host asks the person there before each connection. */
