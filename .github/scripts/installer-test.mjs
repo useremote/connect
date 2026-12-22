@@ -63,6 +63,8 @@ const wait = (ms) => new Promise((done) => setTimeout(done, ms));
 step("Install and start Remote Server");
 install(serverSetup);
 assert.ok(existsSync(join(serverDir, "Remote Server.exe")), "the app is installed");
+// What the app asks first, with no data folder yet.
+assert.equal(cli("status").state, "stopped", "a new install answers before it is set up");
 cli("setup", "--mode", "local", "--start");
 let first = await running("after install");
 // The Owner account is made the way the setup page does it, so there is something to back up and to lose.

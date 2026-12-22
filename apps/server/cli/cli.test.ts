@@ -1,10 +1,10 @@
 // Runs the real CLI against a temporary data folder: setup, start, status, backup and restore while running, stop.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { execFile, spawn } from "node:child_process";
+import { execFile, spawn, spawnSync } from "node:child_process";
 import { hostname } from "node:os";
 import { createServer } from "node:net";
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -372,4 +372,16 @@ test("identity checks: elapsed times, matching starts and entries, stop requests
   writeFileSync(file, JSON.stringify({ pid: 123, nonce: "n".repeat(32) }));
   assert.ok(stopRequested(file, 123, "n".repeat(32)));
   assert.ok(!stopRequested(file, 123, null), "a process holding no lock can't be asked");
+});
+
+test("status answers on a new install, before the data folder exists", () => {
+  const root = mkdtempSync(join(tmpdir(), "remote-fresh-"));
+  try {
+    const r = spawnSync(process.execPath, [fileURLToPath(new URL("./main.ts", import.meta.url)), "status", "--json", "--data-dir", join(root, "Remote", "dashboard")], { encoding: "utf8" });
+    const s = JSON.parse(r.stdout);
+    assert.equal(s.state, "stopped", r.stdout);
+    assert.ok(s.setupCode);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

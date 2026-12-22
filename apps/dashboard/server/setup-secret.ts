@@ -10,7 +10,7 @@
 //   on localhost, no proxy trusted and no forwarding header. A proxy or tunnel on this computer also connects from
 //   loopback, which is why any of those turns the exemption off; a forwarded "loopback" is never believed.
 import { randomBytes, timingSafeEqual, createHash } from "node:crypto";
-import { readFileSync, rmSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import type { IncomingMessage } from "node:http";
 import { refuseLink, writePrivateFile } from "./private-files.ts";
@@ -67,6 +67,8 @@ export function ensureSetupSecret(dataDir: string): string {
   // A file that isn't a valid code (damaged, or left half-written) is replaced.
   rmSync(path, { force: true });
   const code = newSetupCode();
+  // The app asks for the status before anything else has made the folder.
+  mkdirSync(dataDir, { recursive: true });
   try {
     writePrivateFile(path, code + "\n", { exclusive: true });
     return code;
