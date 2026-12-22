@@ -40,5 +40,6 @@ test-results/
 .vscode/
 apps/server/desktop/target/
 apps/server/desktop/view/target/
+packages/update/target/
 apps/server/desktop/gen/
 apps/server/desktop/bundle/

@@ -74,8 +74,8 @@ fn signed_release_fixtures() {
         let serve = case.serve.iter().map(|(u, b)| (u.clone(), STANDARD.decode(b).unwrap())).collect();
         reqwest::fake::serve(serve);
         let trust = updates::Trust {
-            stable: Some(updates::KeySet { ed: &f.public_key, ml: (!case.legacy).then_some(f.ml_public_key.as_str()) }),
-            prerelease: (!case.no_prerelease).then_some(updates::KeySet { ed: &f.prerelease_public_key, ml: (!case.legacy).then_some(f.prerelease_ml_public_key.as_str()) }),
+            stable: Some(crate::KeySet { ed: &f.public_key, ml: (!case.legacy).then_some(f.ml_public_key.as_str()) }),
+            prerelease: (!case.no_prerelease).then_some(crate::KeySet { ed: &f.prerelease_public_key, ml: (!case.legacy).then_some(f.prerelease_ml_public_key.as_str()) }),
         };
         let verified = rt.block_on(updates::verify(&f.repo, &release, &case.version, &trust, Some(&f.token)));
         let outcome = match &verified { Ok(_) => "ok".to_owned(), Err(e) => e.clone() };

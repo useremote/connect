@@ -2009,6 +2009,7 @@ dependencies = [
  "global-hotkey",
  "remote-host-view",
  "remote-ui",
+ "remote-update",
  "reqwest",
  "rustls",
  "rustls-platform-verifier",
@@ -2038,6 +2039,22 @@ name = "remote-ui"
 version = "0.1.0"
 dependencies = [
  "kumo-native",
+]
+
+[[package]]
+name = "remote-update"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "base64 0.22.1",
+ "ed25519-dalek",
+ "reqwest",
+ "rustls",
+ "rustls-platform-verifier",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
 ]
 
 [[package]]

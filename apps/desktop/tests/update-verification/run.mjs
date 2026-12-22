@@ -8,7 +8,7 @@
 //   It also has to refuse a signing key that doesn't match the public key of its channel's set and versions that disagree.
 //   Both verifiers must refuse a stable manifest signed by the pre-release keys and a dev manifest signed by the stable
 //   keys, and a client without pre-release keys must refuse every dev.
-// - apps/desktop/src/updates.rs, unchanged, built by ./harness without Tauri: updates::verify, Installer::download
+// - packages/update and apps/desktop/src/updates.rs, unchanged, built by ./harness without Tauri: updates::verify, Installer::download
 //   and updates::clean_stale, over a fake GitHub (./fake-reqwest) that serves the fixture bytes.
 // - apps/dashboard/server/update.ts verifyCandidate on the same releases, to compare the two verifiers.
 //
