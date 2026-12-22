@@ -267,7 +267,8 @@ test("schema 1 is backed up before the migration to the current schema", () => {
   const dir = folder();
   try {
     const file = join(dir, "auth.json");
-    const before = JSON.stringify({ schema: 1, grants: [{ id: "existing" }] });
+    const before = JSON.stringify({ schema: 1, owner: { id: "o", name: "O", email: "o@example.test" }, devices: [{ id: "pc", name: "PC", type: "laptop", settings: {} }],
+      members: [{ email: "a@example.test", name: "A", createdAt: "x" }], grants: [{ id: "existing", email: "a@example.test", deviceId: "pc", access: "user", accepted: true, expiresAt: null, inviteUntil: 0 }] });
     writeFileSync(file, before);
     const backup = prepareAuthFile(file);
     assert.equal(readFileSync(backup, "utf8"), before);

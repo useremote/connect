@@ -44,7 +44,7 @@ test("the relay forwards the actual color format", async () => {
     const now = Date.now();
     update(d => {
       d.owner = { id: "owner", name: "Owner", username: "owner" };
-      d.devices = [{ id: device, name: "Office", type: "desktop", credentialHash: hashToken(credential), settings: {} }];
+      d.devices = [{ id: device, name: "Office", type: "desktop", credentialHash: hashToken(credential), ownerId: "owner", settings: {} }];
       d.sessions[hashToken(owner)] = { createdAt: now, expiresAt: now + 60_000 };
     });
     const receive = async (socket: WebSocket) => {

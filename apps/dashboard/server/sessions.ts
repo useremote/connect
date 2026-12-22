@@ -1,5 +1,5 @@
 // Shared sessions: one controller and any number of View only participants watch one host stream (devices.ts).
-import type { Role } from "./store.ts";
+import type { Standing } from "./access.ts";
 
 /** Whether a participant controls the shared stream or watches it. */
 export type Seat = "control" | "view";
@@ -33,17 +33,16 @@ export function watcherFrame(w: Watching, type: number, backlog: number): { send
 /** Whether the host may be asked for a keyframe again. */
 export const mayAskKeyframe = (asked: number | undefined, now: number) => asked === undefined || now - asked >= KEYFRAME_EVERY_MS;
 
-const ROLE_RANK: Record<Role, number> = { User: 0, Admin: 1, Owner: 2 };
-
 /**
- * Whether a controller who turned off more viewers keeps this person out. A User blocks Users, an Admin blocks Users
- * and Admins, the Owner blocks everyone. A higher rank may still join. It never lets in anyone otherwise refused.
+ * Whether a controller who turned off more viewers keeps this person out: anyone of the same standing on the device or
+ * lower (access.ts). A manager still joins someone who was only given access, and the device's owner joins everyone. It
+ * never lets in anyone otherwise refused.
  */
-export function blocks(blocker: Role, joiner: Role) {
-  return ROLE_RANK[joiner] <= ROLE_RANK[blocker];
+export function blocks(blocker: Standing, joiner: Standing) {
+  return joiner <= blocker;
 }
 
-/** Whether a person whose role is `joiner` may take the control seat from a holder who only watches. */
-export function mayTakeIdleSeat(holder: Role, joiner: Role) {
-  return ROLE_RANK[joiner] >= ROLE_RANK[holder];
+/** Whether a person with the standing `joiner` may take the control seat from a holder who only watches. */
+export function mayTakeIdleSeat(holder: Standing, joiner: Standing) {
+  return joiner >= holder;
 }

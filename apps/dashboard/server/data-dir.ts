@@ -15,9 +15,10 @@ import { hostname } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { migrateAccountIds, migrateAccounts } from "./usernames.ts";
+import { migrateAccess } from "./access-migration.ts";
 
 /** The auth.json schema this build reads and writes. Raise it, and add a step to MIGRATIONS, when the file changes shape. */
-export const AUTH_SCHEMA = 4;
+export const AUTH_SCHEMA = 5;
 /** How many auth.json backups are kept. */
 export const BACKUPS = 5;
 /** Backups older than this many days are deleted: they hold secrets and revocations that have since changed. */
@@ -51,6 +52,8 @@ const MIGRATIONS: ((data: Record<string, unknown>, file: string) => void)[] = [
     migrationNotes.push(`${done.accounts} account(s) now have a permanent id. Grants, sessions and history follow the id, so usernames can change.`);
     if (rekeyJournal(activityFile(file), done)) migrationNotes.push("The activity journal now follows accounts by id.");
   },
+  // 4 → 5: device access comes from owning a device or from a grant, never from a role.
+  data => { migrationNotes.push(...migrateAccess(data).notes); },
 ];
 
 /**

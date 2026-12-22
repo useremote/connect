@@ -155,7 +155,7 @@ test("sends a real magic packet to a local UDP socket", async () => {
   assert.equal(got[0]!.toString("hex"), "ffffffffffff" + "021122334455".repeat(16));
 });
 
-test("network details and Wake are the owner's alone", async () => {
+test("network details and Wake are for the device's managers", async () => {
   const { id, credential } = await pair("Private");
   const host = await connect(id, credential, { adapters: [adapter("02:aa:00:00:00:01", "192.168.7.20")], fastStartup: true });
   assert.equal(load().devices.find(d => d.id === id)?.wake?.adapters[0]?.mac, "02:aa:00:00:00:01", "kept with the device");
@@ -169,8 +169,8 @@ test("network details and Wake are the owner's alone", async () => {
   assert.ok(dashboard.includes(id), "the member sees the device");
   assert.ok(!dashboard.includes("02:aa:00:00:00:01") && !dashboard.includes("192.168.7"), "but not its network details");
   assert.ok(!(await (await api("/api/dashboard")).text()).includes("02:aa:00:00:00:01"), "nor does the owner's dashboard list");
-  assert.equal((await api(`/api/devices/${id}/wake`, "GET", undefined, cookie)).status, 404);
-  assert.equal((await wake(id, cookie)).status, 404);
+  assert.equal((await api(`/api/devices/${id}/wake`, "GET", undefined, cookie)).status, 403);
+  assert.equal((await wake(id, cookie)).status, 403);
   assert.equal((await api(`/api/devices/${id}/wake`, "GET", undefined, "")).status, 401);
   assert.equal((await wake(id, "")).status, 401);
   assert.equal((await api(`/api/devices/${id}/wake`, "POST", { confirm: true }, owner, "https://evil.example")).status, 403);

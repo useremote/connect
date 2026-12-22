@@ -22,7 +22,7 @@ assert.ok(addr && typeof addr === "object");
 const base = "http://127.0.0.1:" + addr.port;
 update(d => {
   d.owner = { id: "owner", name: "Owner", username: "owner" };
-  for (const id of ["desk", "den", "lab"]) d.devices.push({ id, name: id, type: "laptop", settings: {} });
+  for (const id of ["desk", "den", "lab"]) d.devices.push({ id, name: id, type: "laptop", ownerId: "owner", settings: {} });
 });
 const owner = "__Host-remote_session=" + createSession(load().revision);
 const idOf = (username: string) => load().members!.find(m => m.username === username)?.id ?? "";
@@ -74,8 +74,8 @@ test("an invitation is a link to copy, valid for ten minutes, and an address is 
 });
 
 test("a PIN is stored only as a hash and three wrong guesses revoke the invitation", async () => {
-  assert.equal((await api("/api/invitations", "POST", { access: "user", delivery: "copy", allDevices: true, pin: "12345" })).status, 400);
-  assert.equal((await api("/api/invitations", "POST", { access: "user", delivery: "copy", allDevices: true, pin: "12-456" })).status, 400);
+  assert.equal((await api("/api/invitations", "POST", { access: "user", delivery: "copy", deviceIds: ["desk"], pin: "12345" })).status, 400);
+  assert.equal((await api("/api/invitations", "POST", { access: "user", delivery: "copy", deviceIds: ["desk"], pin: "12-456" })).status, 400);
   const { token, grants } = await invite({ deviceIds: ["desk"] });
   assert.match(grants[0]!.pin!, /^scrypt\$/);
   const saved = readFileSync(file, "utf8");
@@ -110,8 +110,8 @@ test("a right PIN, in any case, resets the count and lets the first account clai
   assert.equal((await register(token, { username: "second", pin: "QW12ER" })).status, 403);
 });
 
-test("a link for all devices binds to the first account made from it; that account signs in by password", async () => {
-  const { token, grants } = await invite({ allDevices: true });
+test("a link for several devices binds to the first account made from it; that account signs in by password", async () => {
+  const { token, grants } = await invite({ deviceIds: ["desk", "den", "lab"] });
   assert.deepEqual(grants.map(g => g.deviceId).sort(), ["den", "desk", "lab"]);
   assert.ok(grants.every(g => g.userId === "" && g.invite === grants[0]!.invite));
   assert.deepEqual(await (await api("/api/invitations/preview", "POST", { token }, "")).json(), { pin: true, pinTries: 0 });
@@ -160,7 +160,7 @@ test("a link for all devices binds to the first account made from it; that accou
 });
 
 test("device restriction, and a signed-in User claiming another invitation", async () => {
-  assert.equal((await api("/api/invitations", "POST", { access: "user", delivery: "copy", deviceIds: ["nowhere"] })).status, 404);
+  assert.equal((await api("/api/invitations", "POST", { access: "user", delivery: "copy", deviceIds: ["nowhere"] })).status, 403, "the same answer as for a device that isn't theirs to share");
   const { token, grants } = await invite({ deviceIds: ["lab", "desk", "lab"] });
   assert.deepEqual(grants.map(g => g.deviceId).sort(), ["desk", "lab"]);
   assert.equal((await register(token, { username: "bound" })).status, 200);
@@ -227,12 +227,56 @@ test("denying the last grant frees the username and signs the person out", async
   assert.equal((await register(again.token, { username })).status, 200, "the username is free again");
 });
 
-test("only explicit all-devices invites can omit the device list", async () => {
-  for (const scope of [{}, { deviceIds: [] }, { allDevices: true, deviceIds: "desk" }, { allDevices: true, deviceIds: ["desk"] }])
-    assert.equal((await api("/api/invitations", "POST", { delivery: "copy", access: "user", ...scope })).status, 400);
-  assert.equal((await api("/api/invitations", "POST", { delivery: "copy", access: "user", deviceIds: ["desk", "gone"] })).status, 404);
-  assert.ok((await invite({ allDevices: true })).grants.every(g => g.allDevices === true));
-  assert.equal((await invite({ deviceIds: ["desk"] })).grants[0]!.allDevices, false);
+test("an invitation without devices makes an account, and says so on purpose", async () => {
+  for (const scope of [{}, { allDevices: true }, { deviceIds: "desk" }, { deviceIds: [""] }])
+    assert.equal((await api("/api/invitations", "POST", { delivery: "copy", access: "user", ...scope })).status, 400, "the list is always given");
+  assert.equal((await api("/api/invitations", "POST", { delivery: "copy", access: "user", deviceIds: ["desk", "gone"] })).status, 403);
+  assert.equal((await api("/api/invitations", "POST", { delivery: "copy", access: "full", deviceIds: ["desk"] })).status, 400, "Administrative access is for Admins");
+
+  const { token } = await invite({ deviceIds: [], hours: 3 });
+  const member = cookieOf(await register(token, { username: "nodevices" }));
+  const id = idOf("nodevices");
+  assert.ok(load().members!.find(m => m.id === id)!.waiting);
+  assert.ok(!load().grants.some(g => g.userId === id));
+  type Board = { waiting: number; devices: object[]; users: { accountId: string; pendingApproval?: boolean; canApprove?: boolean }[] };
+  const board = async (as = owner) => (await (await api("/api/dashboard", "GET", undefined, as)).json()) as Board;
+  const before = await board();
+  assert.ok(before.waiting >= 1);
+  const row = before.users.find(u => u.accountId === id)!;
+  assert.deepEqual([row.pendingApproval, row.canApprove], [true, true]);
+  // Approved by the account's id: they are in, for as long as the invitation said, with no device.
+  assert.equal((await api("/api/invitations/" + id + "/approve", "POST", { userId: id })).status, 204);
+  assert.equal((await board()).waiting, before.waiting - 1);
+  assert.deepEqual((await board(member)).devices, []);
+  const end = load().members!.find(m => m.id === id)!.expiresAt!;
+  assert.ok(Math.abs(end - Date.now() - 3 * 3600_000) < 10_000);
+  // Someone with an account gets nothing from another empty invitation, and it isn't spent on them.
+  const empty = await invite({ deviceIds: [] });
+  assert.equal((await api("/api/invitations/accept", "POST", { token: empty.token, pin: pins.get(empty.token) }, member)).status, 403);
+  assert.equal((await register(empty.token, { username: "nodevices2" })).status, 200);
+});
+
+test("declining a request removes it, and a new person's account with the last one", async () => {
+  const { token, grants } = await invite({ deviceIds: ["lab", "desk"] });
+  const cookie = cookieOf(await register(token, { username: "declined" }));
+  const id = idOf("declined");
+  const decline = (request: string, userId = id, as = owner) => api("/api/grants/" + request + "/decline", "POST", { userId }, as);
+  assert.equal((await decline(grants[0]!.id, "someone-else")).status, 403, "the account is named, so an old page never decides about another");
+  assert.equal((await decline(grants[0]!.id, id, cookie)).status, 403, "not by themselves");
+  assert.equal((await decline(grants[0]!.id)).status, 204);
+  assert.ok(load().members!.some(m => m.id === id), "still waiting for the other device");
+  assert.equal((await decline(grants[1]!.id)).status, 204);
+  assert.ok(!load().members!.some(m => m.id === id));
+  assert.equal((await api("/api/auth/settings", "GET", undefined, cookie)).status, 401);
+  assert.equal((await decline(id)).status, 403, "nothing is left to decline");
+
+  // Someone who already has an account keeps it, and what they had.
+  const member = cookieOf(await api("/api/auth/login/password", "POST", { username: "fresh", password: "correct horse battery" }, ""));
+  update(d => { d.grants = d.grants.filter(g => g.userId !== idOf("fresh") || g.deviceId !== "lab"); });
+  const more = await invite({ deviceIds: ["lab"] });
+  assert.equal((await api("/api/invitations/accept", "POST", { token: more.token, pin: pins.get(more.token) }, member)).status, 200);
+  assert.equal((await decline(idOf("fresh"), idOf("fresh"))).status, 204);
+  assert.deepEqual(load().grants.filter(g => g.userId === idOf("fresh")).map(g => g.deviceId).sort(), ["den", "desk"]);
 });
 
 test("the owner's username can't be changed or shadowed by an invitation", async () => {

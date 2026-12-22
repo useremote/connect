@@ -1,5 +1,5 @@
-// The remote terminal on a paired computer. For the Owner and Admins, and for a User only when the terminal permission
-// was turned on for them and they have Control; only where the computer allows it.
+// The remote terminal on a paired computer. For the device's owner, and whoever was given the terminal permission with
+// Control (access.ts); only where the computer allows it.
 //
 // A terminal needs, at once and for as long as it runs:
 // - the person's own, unexpired sign-in session, checked again on every message and four times a second, so signing
@@ -22,7 +22,8 @@ import {
 } from "@remote/shared/terminal";
 import { config } from "./config.ts";
 import { checkSameOrigin, cookies, HttpError, send, type Routes } from "./http.ts";
-import { administrator, authStamp, hashToken, identity, load, mayDisconnect, pendingApproval, recentlyVerified, roleOf, sessionRole, type AuthData } from "./store.ts";
+import { authStamp, hashToken, identity, load, ownerUserId, pendingApproval, recentlyVerified, type AuthData } from "./store.ts";
+import { manages, mayEnd } from "./access.ts";
 import { mayTerminal, maxAccess } from "./permissions.ts";
 import { activity, clientAddress, clientName, terminalAudit } from "./activity.ts";
 
@@ -83,7 +84,7 @@ function refused(d: AuthData, who: string, key: string, reason: string, device =
   activity(d.owner.id, who, "Terminal", `Terminal refused: ${reason}`, device, deviceId, ip);
 }
 
-/** Who holds this unexpired session, when they may use a terminal on the device: the Owner, an Admin, or a User given it. */
+/** Who holds this unexpired session, when they may use a terminal on the device. */
 function terminalPerson(d: AuthData, token: string | undefined, deviceId: string | undefined) {
   const person = identity(token, d);
   return token && deviceId && d.owner && person && !pendingApproval(d, token) && mayTerminal(d, token, deviceId) ? person : undefined;
@@ -355,7 +356,7 @@ function anyone(req: IncomingMessage) {
   const d = load();
   const token = cookies(req)[config.sessionCookie];
   const person = identity(token, d);
-  if (!person || pendingApproval(d, token) || !d.devices.some(x => mayTerminal(d, token, x.id))) throw notAllowed();
+  if (!person || pendingApproval(d, token) || (person.id !== ownerUserId(d) && !d.devices.some(x => mayTerminal(d, token, x.id)))) throw notAllowed();
   return { d, token: token!, person };
 }
 
@@ -405,32 +406,25 @@ export const terminalRoutes: Routes = {
     send(res, 200, { available: !why, reason: why?.reason, limits: { idleMinutes: IDLE_MS / 60_000, hours: LIFETIME_MS / 3_600_000 },
       active: active && !active.ended ? row(active) : undefined });
   },
-  // Open terminals: everyone who may use one sees them, with who has each. Ending someone else's follows the same rule as
-  // ending their session: the Owner anyone's, an Admin a User's, anyone their own.
-  // A User sees terminals only on devices they can reach, and another person's address and client are for Admins and the
-  // Owner, as in the sessions list (devices.ts).
+  // Open terminals on the devices this person can reach, with who has each; the server Owner sees every one. Ending
+  // someone else's follows the same rule as ending their session (access.ts mayEnd). Another person's address and client
+  // are for the device's managers, as in the sessions list (devices.ts).
   "GET /api/terminals": async (req, res) => {
     const { d, token, person } = anyone(req);
-    const admin = !!administrator(d, token);
-    send(res, 200, [...terms.values()].filter(t => !t.ended && (admin || maxAccess(d, token, t.deviceId))).map(t => {
-      const mine = t.person.id === person.id;
-      return { ...row(t), ...(admin || mine ? {} : { client: "", ip: "" }), canEnd: mayEnd(d, person, t) };
+    send(res, 200, [...terms.values()].filter(t => !t.ended && (person.id === ownerUserId(d) || maxAccess(d, token, t.deviceId))).map(t => {
+      const details = t.person.id === person.id || manages(d, person.id, t.deviceId);
+      return { ...row(t), ...(details ? {} : { client: "", ip: "" }), canEnd: mayEnd(d, person.id, t.person.id, t.deviceId) };
     }));
   },
   "DELETE /api/terminals/:id": async (req, res, params) => {
     const { d, person } = anyone(req);
     const term = terms.get(params.id!);
     if (!term) throw new HttpError(404, "That terminal already ended.");
-    if (!mayEnd(d, person, term)) throw new HttpError(403, "You can't end this person's terminal.");
+    if (!mayEnd(d, person.id, term.person.id, term.deviceId)) throw new HttpError(403, "You can't end this person's terminal.");
     end(term, "owner");
     send(res, 204);
   },
 };
-
-function mayEnd(d: AuthData, person: { id: string }, term: Term) {
-  const theirs = sessionRole(d, term.token);
-  return mayDisconnect(roleOf(d, person.id), theirs ?? "User", term.person.id === person.id);
-}
 
 /** For tests: ids of terminals that are open or opening. */
 export const openTerminals = () => [...terms.keys()];

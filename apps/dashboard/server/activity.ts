@@ -66,7 +66,7 @@ function setup(db: DatabaseSync) {
       failure INTEGER NOT NULL DEFAULT 0, network TEXT
     );
     CREATE TABLE IF NOT EXISTS streams (
-      id TEXT PRIMARY KEY, owner TEXT, userId TEXT, user TEXT, device TEXT, started INTEGER, ended INTEGER, result TEXT, client TEXT, access TEXT
+      id TEXT PRIMARY KEY, owner TEXT, userId TEXT, user TEXT, device TEXT, started INTEGER, ended INTEGER, result TEXT, client TEXT, access TEXT, deviceId TEXT
     );
   `);
   const has = (table: string, column: string) => !!db.prepare(`SELECT 1 FROM pragma_table_info('${table}') WHERE name=?`).get(column);
@@ -86,6 +86,8 @@ function setup(db: DatabaseSync) {
   if (!has("streams", "client")) db.exec("ALTER TABLE streams ADD COLUMN client TEXT");
   // Journals from before the access a stream ran with was recorded.
   migrate("streams", "access", () => db.exec("ALTER TABLE streams ADD COLUMN access TEXT"));
+  // Journals from before a stream named its device by id. Older ones stay with the person and the server Owner.
+  migrate("streams", "deviceId", () => db.exec("ALTER TABLE streams ADD COLUMN deviceId TEXT"));
   // Journals from before events named the account they were about: add its permanent id (filled in by the account migration).
   migrate("activity", "userId", () => db.exec("ALTER TABLE activity ADD COLUMN userId TEXT NOT NULL DEFAULT ''"));
   // Journals from before refused sign-ins were kept apart: add the mark and set it on the ones already recorded.
@@ -313,9 +315,9 @@ export function failedSignIn(owner: string, who: string, text: string, ip = "") 
 }
 
 /** `access` is the mode the stream runs with after every limit is applied. */
-export function beginStream(owner: string, id: string, userId: string, user: string, device: string, started: number, client = "", access?: Mode) {
-  journal(db => db.prepare("INSERT INTO streams (id,owner,userId,user,device,started,client,access) VALUES (?,?,?,?,?,?,?,?)")
-    .run(id, owner, userId, user, device, started, client, access && MODES.includes(access) ? access : null));
+export function beginStream(owner: string, id: string, userId: string, user: string, device: string, started: number, client = "", access?: Mode, deviceId = "") {
+  journal(db => db.prepare("INSERT INTO streams (id,owner,userId,user,device,started,client,access,deviceId) VALUES (?,?,?,?,?,?,?,?,?)")
+    .run(id, owner, userId, user, device, started, client, access && MODES.includes(access) ? access : null, deviceId));
 }
 
 /** Who removed history, and from where, for the event that records it. */
@@ -382,12 +384,29 @@ export function recoverStreams() {
 type EventRow = { id: string; time: string; user: string; tag: string; text: string; target: string; ip: string; deviceId: string };
 type StreamRow = { id: string; user: string; device: string; started: number; ended: number; result: string; client: string | null; access: string | null };
 
-export function records(owner: string, member?: string, supportActor?: string) {
+/**
+ * Who reads the journal. Everyone sees what they did themselves and what happened on `devices`, the ones they manage.
+ * Administrators also see events about no device, such as sign-ins and invitations. The server Owner also sees devices
+ * being paired, removed, and coming and going, and records too old to name their device, but nothing else about `others`.
+ */
+export type RecordsView = { person: string; administrator: boolean; server: boolean; devices: string[]; others: string[] };
+
+export function records(owner: string, view?: RecordsView) {
   return journal(db => {
     // The owner reads exact counts of attempts that were not recorded.
     if (unwritten.size) writeCounts(db);
-    const rows = db.prepare(`SELECT id,user,device,started,ended,result,client,access FROM streams WHERE owner=? AND ended IS NOT NULL
-      AND (? IS NULL OR userId=?) ORDER BY started DESC LIMIT 500`).all(owner, member ?? null, member ?? null) as StreamRow[];
+    // Without a view, everything: for the server itself. One statement serves every viewer, so no list forgets the rule.
+    const { $admin, ...reader } = { $all: view ? 0 : 1, $person: view?.person ?? "", $admin: view?.administrator ? 1 : 0, $server: view?.server ? 1 : 0,
+      $devices: JSON.stringify(view?.devices ?? []), $others: JSON.stringify(view?.others ?? []), $owner: owner };
+    const args = { ...reader, $admin };
+    const known = "deviceId IN (SELECT value FROM json_each($devices))";
+    const other = "deviceId IN (SELECT value FROM json_each($others))";
+    const none = "COALESCE(deviceId,'')=''";
+    // Security notes about one person, such as an emergency lock's, are theirs.
+    const VISIBLE = `($all OR (userId<>'' AND userId=$person) OR ${known} OR ($admin AND ${none} AND tag<>'Security')
+      OR ($server AND (tag IN ('Pairing','Device') OR ${none} OR NOT ${other})))`;
+    const rows = db.prepare(`SELECT id,user,device,started,ended,result,client,access FROM streams WHERE owner=$owner AND ended IS NOT NULL
+      AND ($all OR userId=$person OR ${known} OR ($server AND (${none} OR NOT ${other}))) ORDER BY started DESC LIMIT 500`).all(reader) as StreamRow[];
     const history = rows.map(row => {
       const seconds = Math.max(0, Math.floor((Number(row.ended) - Number(row.started)) / 1000));
       return { ...row, client: row.client ?? "", access: row.access && MODES.includes(row.access) ? row.access : "",
@@ -396,21 +415,21 @@ export function records(owner: string, member?: string, supportActor?: string) {
     });
     // Refused sign-ins are listed apart, so a flood of them cannot push other events out of the list, and in
     // turn by network, so one network's flood cannot push out another's.
-    const ownSupport = member && supportActor ? db.prepare(`SELECT id,time,user,tag,text,target,ip,deviceId FROM activity
-      WHERE owner=? AND failure=0 AND tag='Security' AND userId=? ORDER BY time DESC, rowid DESC LIMIT 1000`).all(owner, supportActor) as EventRow[] : [];
-    const events = (member ? ownSupport : [
+    // Your own events say where they came from only when it was you signing in: others act on your account too.
+    const ip = `CASE WHEN $all OR $admin OR tag='Sign-in' OR ${known} THEN ip ELSE '' END AS ip`;
+    const columns = `id,time,user,tag,text,target,${ip},deviceId`;
+    const events = [
       // Security events are listed apart from ordinary activity, so a flood of sessions cannot push them out.
-      ...db.prepare(`SELECT id,time,user,tag,text,target,ip,deviceId FROM activity WHERE owner=? AND failure=0 AND tag IN (${SECURITY_SQL})
-        AND (tag<>'Security' OR ? IS NULL OR userId=?) AND NOT ${ROUTINE_SQL}
-        ORDER BY time DESC, rowid DESC LIMIT 1000`).all(owner, supportActor ?? null, supportActor ?? null) as EventRow[],
-      ...db.prepare(`SELECT id,time,user,tag,text,target,ip,deviceId FROM activity WHERE owner=? AND failure=0 AND ${ROUTINE_SQL}
-        ORDER BY time DESC, rowid DESC LIMIT ?`).all(owner, ROUTINE_SHOWN) as EventRow[],
-      ...db.prepare(`SELECT id,time,user,tag,text,target,ip,deviceId FROM activity WHERE owner=? AND failure=0 AND tag NOT IN (${SECURITY_SQL})
-        ORDER BY time DESC, rowid DESC LIMIT 500`).all(owner) as EventRow[],
+      ...db.prepare(`SELECT ${columns} FROM activity WHERE owner=$owner AND failure=0 AND tag IN (${SECURITY_SQL}) AND ${VISIBLE} AND NOT ${ROUTINE_SQL}
+        ORDER BY time DESC, rowid DESC LIMIT 1000`).all(args) as EventRow[],
+      ...db.prepare(`SELECT ${columns} FROM activity WHERE owner=$owner AND failure=0 AND ${VISIBLE} AND ${ROUTINE_SQL}
+        ORDER BY time DESC, rowid DESC LIMIT ${ROUTINE_SHOWN}`).all(args) as EventRow[],
+      ...db.prepare(`SELECT ${columns} FROM activity WHERE owner=$owner AND failure=0 AND tag NOT IN (${SECURITY_SQL}) AND ${VISIBLE}
+        ORDER BY time DESC, rowid DESC LIMIT 500`).all(args) as EventRow[],
       ...db.prepare(`SELECT id,time,user,tag,text,target,ip,deviceId FROM (
           SELECT id,time,user,tag,text,target,ip,deviceId, rowid AS row, ${IN_TURN} AS turn FROM activity WHERE owner=? AND failure=1)
-        ORDER BY turn, time DESC, row DESC LIMIT ?`).all(owner, failureLimits.shown) as EventRow[],
-    ]).sort((a, b) => b.time.localeCompare(a.time)).map(e => ({ ...e, kind: SECURITY.includes(e.tag) ? "security" : "activity" }));
+        WHERE ? ORDER BY turn, time DESC, row DESC LIMIT ?`).all(owner, !view || view.administrator ? 1 : 0, failureLimits.shown) as EventRow[],
+    ].sort((a, b) => b.time.localeCompare(a.time)).map(e => ({ ...e, kind: SECURITY.includes(e.tag) ? "security" : "activity" }));
     const seen = db.prepare("SELECT deviceId, MAX(time) AS time FROM activity WHERE owner=? AND tag='Device' AND text IN ('Connected','Disconnected') GROUP BY deviceId").all(owner);
     // The most recent sign-in of each person, by the permanent id of their account.
     const signIns = db.prepare(`SELECT userId AS who, MAX(time) AS time FROM activity

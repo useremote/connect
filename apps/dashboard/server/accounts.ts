@@ -15,20 +15,20 @@
 //   ownership first. The account's username is typed in, and the person deleting confirms again with the strongest
 //   method their own account has (requireDeletionStepUp): a passkey or security key, else a password with an authenticator
 //   code, else a password. With none of these they can delete their own account on the typed username alone, and someone
-//   else's only within a recent sign-in. What the deleted account has set up never matters. It ends the account's sessions at once, removes its grants and temporary permissions, and its sign-in
-//   methods (passkeys, password, authenticator app) go with the account. History keeps what happened, with a record of the
-//   deletion.
+//   else's only within a recent sign-in. What the deleted account has set up never matters. It ends the account's sessions
+//   at once, removes its grants and its sign-in methods, and unpairs the devices it owns: their credentials stop working
+//   (lifecycle.ts). History keeps what happened, with a record of the deletion and of each device.
 //   DELETE /api/account            { confirm }           delete your own
 //   DELETE /api/users/:id          { confirm }           the Owner any other account, an Admin a User
 import type { IncomingMessage } from "node:http";
 import { activity, clientAddress } from "./activity.ts";
 import { config } from "./config.ts";
 import { cookies, HttpError, jsonBody, send, text, type Routes } from "./http.ts";
-import { prunePermissions } from "./permissions.ts";
+import { removeAccount } from "./lifecycle.ts";
 import { isUsername, normalizeUsername, USERNAME_HELP } from "./usernames.ts";
 import {
-  administrator, identity, memberAccount, memberLabel, ownerUserId, pendingApproval, requireDeletionStepUp, requireStepUp, roleOf,
-  update, usernameOf, type AuthData, type OldUsername, type Role,
+  administrator, identity, memberAccount, ownerUserId, pendingApproval, requireDeletionStepUp, requireStepUp, roleOf,
+  update, usernameOf, type AuthData, type OldUsername,
 } from "./store.ts";
 
 /** How long a username stays reserved after its account gave it up. */
@@ -89,21 +89,12 @@ function signedIn(req: IncomingMessage, d: AuthData) {
   return { token: token!, person };
 }
 
-/**
- * Removes an account, inside an update: its sessions end, its grants and temporary permissions go, and so does its record
- * with the sign-in methods on it. Returns what the journal needs. The Owner can't be removed: transfer ownership first.
- */
+/** Removes an account, inside an update. The Owner can't be removed: transfer ownership first. */
 export function deleteAccount(d: AuthData, id: string) {
   if (ownerUserId(d) === id) throw new HttpError(409, "Transfer ownership to someone else before deleting the Owner account.");
-  const account = memberAccount(d, id);
-  if (!account) throw new HttpError(404, "That account doesn't exist.");
-  const role: Role = roleOf(d, id);
-  const label = memberLabel(d, id);
-  d.grants = d.grants.filter(g => g.userId !== id);
-  for (const [key, s] of Object.entries(d.sessions)) if (s.member === id) delete d.sessions[key];
-  d.members = d.members?.filter(m => m.id !== id);
-  prunePermissions(d);
-  return { id, username: account.username, name: account.name, role, label, factors: (account.passkeys?.length ?? 0) + (account.password ? 1 : 0) + (account.totp ? 1 : 0) };
+  const removed = removeAccount(d, id);
+  if (!removed) throw new HttpError(404, "That account doesn't exist.");
+  return removed;
 }
 
 /** The typed confirmation must be the account's own current username. */
@@ -127,7 +118,7 @@ function changeUsername(req: IncomingMessage, targetId: string | undefined, want
   return done;
 }
 
-function removeAccount(req: IncomingMessage, targetId: string | undefined, typed: unknown) {
+function deleteRequest(req: IncomingMessage, targetId: string | undefined, typed: unknown) {
   const done = update(d => {
     const { token, person } = signedIn(req, d);
     const own = targetId === undefined || targetId === person.id;
@@ -140,7 +131,8 @@ function removeAccount(req: IncomingMessage, targetId: string | undefined, typed
     return { journal: d.owner!.id, actor: person, own, ...deleteAccount(d, id) };
   });
   activity(done.journal, done.actor.name, "User", done.own ? "Account deleted by its owner" : "Account deleted", done.label, "", clientAddress(req), done.id);
-  return done;
+  for (const device of done.devices)
+    activity(done.journal, done.actor.name, "Pairing", `Device removed with ${done.name}'s account`, device.name, device.id, clientAddress(req));
 }
 
 /** For everyone signed in: your own account. */
@@ -152,7 +144,7 @@ export const accountRoutes: Routes = {
   },
   "DELETE /api/account": async (req, res) => {
     const body = await jsonBody<{ confirm: unknown }>(req);
-    removeAccount(req, undefined, body.confirm);
+    deleteRequest(req, undefined, body.confirm);
     send(res, 204, undefined, [`${config.sessionCookie}=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Strict`]);
   },
 };
@@ -166,7 +158,7 @@ export const manageAccountRoutes: Routes = {
   },
   "DELETE /api/users/:id": async (req, res, params) => {
     const body = await jsonBody<{ confirm: unknown }>(req);
-    removeAccount(req, text(params.id), body.confirm);
+    deleteRequest(req, text(params.id), body.confirm);
     send(res, 204);
   },
 };

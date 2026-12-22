@@ -2,30 +2,26 @@
 // account that is already approved, after confirming it's them (a passkey, or a password and authenticator code) and by
 // typing the new Owner's username. The new Owner takes over the Owner's sign-in methods and preferences, and the old
 // Owner becomes an Admin with the sign-in methods and preferences the new Owner had. Each account keeps its permanent id:
-// it is the id that moves between the two roles, so history and grants follow the people, not the seat.
+// it is the id that moves between the two roles, so history, devices and grants follow the people, not the seat. Nobody
+// gains or loses a device: the server changes hands, not what is on it.
 //   POST /api/owner/transfer   { userId, confirm }   confirm is the new Owner's username, typed
-import { randomBytes } from "node:crypto";
 import type { IncomingMessage } from "node:http";
 import { clientAddress, activity } from "./activity.ts";
 import { config } from "./config.ts";
 import { cookies, HttpError, jsonBody, send, type Routes } from "./http.ts";
 import { selfView } from "./auth.ts";
 import { normalizeUsername } from "./usernames.ts";
-import { accessEnd, active, changeCredentials, identity, load, memberAccount, ownerIdentity, ownerUserId, pendingApproval, requireStrongStepUp, usernameOf, type AuthData, type Grant } from "./store.ts";
+import { accessEnd, approved, changeCredentials, identity, load, memberAccount, ownerIdentity, ownerUserId, pendingApproval, requireStrongStepUp, usernameOf, type AuthData } from "./store.ts";
 import { text } from "./http.ts";
 
 const session = (req: IncomingMessage) => cookies(req)[config.sessionCookie];
-
-/** Every permission, on every device: what an Admin has. */
-const everything = { clipboard: true, files: true, elevated: true, terminal: true };
 
 /** Swaps the Owner's place with the account's, inside an update. Returns the names for the record. */
 export function transferOwnership(d: AuthData, id: string) {
   const owner = d.owner!;
   const target = memberAccount(d, id);
   if (!target || id === ownerUserId(d)) throw new HttpError(404, "Choose another account to hand ownership to.");
-  const grants = d.grants.filter(g => g.userId === id);
-  if (!grants.some(g => g.accepted && active(g)) || grants.some(g => g.pendingApproval && !g.accepted)) throw new HttpError(409, "That account isn't approved yet.");
+  if (!approved(d, id)) throw new HttpError(409, "That account isn't approved yet.");
   if (!target.password && !target.passkeys?.length) throw new HttpError(409, "That account has no way to sign in yet. Ask them to set a password or add a passkey first.");
   if (accessEnd(d, id) !== null) throw new HttpError(409, "That account's access ends on a date. The Owner can't have temporary access: remove it first.");
   const old = { id: ownerUserId(d), username: owner.username, oldUsernames: owner.oldUsernames, name: owner.name, passkeys: d.passkeys, password: d.password, totp: d.totp, preferences: d.ownerPreferences };
@@ -38,16 +34,12 @@ export function transferOwnership(d: AuthData, id: string) {
   d.totp = target.totp ?? null;
   d.ownerPreferences = target.preferences;
 
-  // The old Owner becomes an Admin, with access to every device now and later.
+  // The old Owner becomes an Admin. Both keep the devices they own and the access they were given, and get nothing more.
   d.members = (d.members ?? []).filter(m => m.id !== id);
   d.members.push({ id: old.id, username: old.username, name: old.name, role: "Admin", createdAt: new Date(now).toISOString(),
     ...(old.oldUsernames?.length ? { oldUsernames: old.oldUsernames } : {}),
     ...(old.passkeys.length ? { passkeys: old.passkeys } : {}), ...(old.password ? { password: old.password } : {}), ...(old.totp ? { totp: old.totp } : {}),
     ...(old.preferences ? { preferences: old.preferences } : {}) });
-  d.grants = d.grants.filter(g => g.userId !== id);
-  const base = (deviceId: string): Grant => ({ id: randomBytes(16).toString("hex"), userId: old.id, deviceId, access: "full", allDevices: true,
-    expiresAt: null, inviteUntil: now, accepted: true, permissions: { ...everything } });
-  d.grants.push(...(d.devices.length ? d.devices.map(x => base(x.id)) : [base("")]));
 
   // The old Owner's browsers stay signed in, now as an Admin. The new Owner signs in again, as the Owner.
   for (const [key, s] of Object.entries(d.sessions)) {

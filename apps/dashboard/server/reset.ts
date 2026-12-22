@@ -36,6 +36,8 @@ changeCredentials(load().revision, (d) => {
   d.totp = null;
   d.sessions = {};
   d.devices = [];
+  delete d.devicePolicies;
+  delete d.removedDevices;
   d.grants = [];
   d.members = [];
   d.server = {};

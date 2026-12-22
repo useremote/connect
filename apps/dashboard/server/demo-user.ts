@@ -40,7 +40,7 @@ try {
     d.members.push({ id, username: USERNAME, name: NAME, password: { hash, changedAt: now }, createdAt: now });
     d.grants = d.grants.filter(g => g.userId !== id);
     const grants: Grant[] = d.devices.map(device => ({
-      id: randomBytes(16).toString("hex"), userId: id, deviceId: device.id, access: "user", allDevices: true,
+      id: randomBytes(16).toString("hex"), userId: id, deviceId: device.id, access: "user",
       expiresAt: null, inviteUntil: Date.now(), accepted: true, permissions: { clipboard: false, files: false, elevated: false, terminal: false },
     }));
     d.grants.push(...grants);

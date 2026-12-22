@@ -3,8 +3,8 @@
 //
 // A file manager needs, at once and for as long as it is open:
 // - the person's own, unexpired sign-in session, checked again on every message and four times a second;
-// - the same access a stream needs for files: the owner, or a member whose grant (or an override) allows files in a
-//   mode with control, on a device whose privacy settings allow files and that doesn't ask for approval per
+// - the same access a stream needs for files (access.ts): the device's owner, or a grant that allows files with Control,
+//   on a device whose privacy settings allow files and, for anyone but its managers, that doesn't ask for approval per
 //   connection (an approval can't be asked without a stream);
 // - the device's current host connection, with its registered credential, and hosting on;
 // - the computer's own switches, which it reports in each health report (`files.read` for browsing and downloads,
@@ -24,8 +24,8 @@ import { OFFER_MS, STALL_MS, xidHex } from "@remote/shared/transfer";
 import { Bucket } from "@remote/shared/terminal";
 import { config } from "./config.ts";
 import { checkSameOrigin, cookies, HttpError, send, type Routes } from "./http.ts";
-import { administrator, authStamp, hashToken, identity, load, type AuthData } from "./store.ts";
-import { accessUntil, capabilities, maxAccess, policy } from "./permissions.ts";
+import { authStamp, hashToken, identity, load, type AuthData } from "./store.ts";
+import { accessUntil, capabilities, fullAccess, managesDevice, maxAccess, policy } from "./permissions.ts";
 import { activity, clientAddress, clientName, filesAudit } from "./activity.ts";
 import { Pipe } from "./transfer.ts";
 
@@ -103,13 +103,11 @@ export function filesDenied(d: AuthData, token: string | undefined, deviceId: st
   if (d.server.native_host_enabled === false) return { status: 409, reason: "Hosting is turned off in settings.", code: DENIED };
   const devicePolicy = policy(d, deviceId);
   if (!devicePolicy.privacy.files) return { status: 403, reason: "File access is turned off for this device in its settings.", code: DENIED };
-  // File transfer is its own permission, and it needs Control: the Owner and Admins have it, a User only when it was turned
-  // on for them and they have Control. Refused here before anything about the computer is said.
+  // File transfer is its own permission, and it needs Control. Refused here before anything about the computer is said.
   if (!capabilities(d, token, deviceId, max).files)
-    return { status: 403, reason: "Your account doesn't include file transfers. They need Control access, and the Owner or an Admin can allow them.", code: DENIED };
-  const owner = !!administrator(d, token);
-  if (!owner && devicePolicy.requireApproval)
-    return { status: 403, reason: "This device asks someone at the computer to approve each connection, so only the Owner and Admins can open its files.", code: DENIED };
+    return { status: 403, reason: "Your account doesn't include file transfers. They need Control access, and someone who manages this device can allow them.", code: DENIED };
+  if (devicePolicy.requireApproval && !managesDevice(d, token, deviceId))
+    return { status: 403, reason: "This device asks someone at the computer to approve each connection, so only the people who manage it can open its files.", code: DENIED };
 }
 
 /** Why this browser session can't use the file manager on the device now, or undefined when it can. */
@@ -122,7 +120,7 @@ function unavailable(d: AuthData, token: string | undefined, deviceId: string): 
   if (!device.credentialHash || !link || link.credentialHash !== device.credentialHash || link.socket.readyState !== WebSocket.OPEN)
     return { status: 409, reason: "The computer is offline. It may be turned off, locked or disconnected in Remote on the computer.", code: OFFLINE };
   // The computer's own input switch limits every session to viewing, and that never includes files, whatever the account allows.
-  if (!administrator(d, token) && !link.restricted)
+  if (!fullAccess(d, token, deviceId) && !link.restricted)
     return { status: 403, reason: "Update Remote on this computer to allow User file access.", code: DENIED };
   if (link.input() === false)
     return { status: 403, reason: "The computer only allows viewing, which doesn't include files.", code: DENIED };
@@ -410,7 +408,7 @@ export function revalidateFiles() {
   for (const s of [...sessions.values()]) check(d, s, now);
 }
 
-// Both directions, including binary transfers. A grant or override can expire without a file write.
+// Both directions, including binary transfers. A grant can expire without a file write.
 function stillAllowed(s: Sess, now: number) {
   const stamp = authStamp();
   if (!stamp || stamp !== s.checked.stamp || now >= s.checked.until) {
@@ -423,8 +421,9 @@ function stillAllowed(s: Sess, now: number) {
 }
 
 function check(d: AuthData, s: Sess, now: number) {
-  if (s.admin !== !!administrator(d, s.token)) return end(s, "denied");
   const why = unavailable(d, s.token, s.deviceId);
+  // The computer opened this one with or without the User's limits, so a change needs a new one.
+  if (!why && s.admin !== fullAccess(d, s.token, s.deviceId)) return end(s, "denied");
   if (why) return end(s, why.status === 401 ? "signed-out" : why.status === 404 ? "removed" : why.code === OFFLINE ? "disconnected" : "denied", why.status === 401 || why.status === 404 ? undefined : why.reason);
   live(s, now);
 }
@@ -492,7 +491,7 @@ function attach(browser: WebSocket, token: string, deviceId: string, ip: string,
     if (link.sessions.size >= SESSIONS_MAX) return refuse("Too many file managers are open on this computer. Close one first.");
     const now = Date.now();
     const id = randomBytes(16).toString("hex");
-    const s: Sess = { admin: !!administrator(d, token), id, prefix: Buffer.from(id, "hex"), deviceId, device: device!.name, token, person: { id: person.id, name: person.name },
+    const s: Sess = { admin: fullAccess(d, token, deviceId), id, prefix: Buffer.from(id, "hex"), deviceId, device: device!.name, token, person: { id: person.id, name: person.name },
       journal: d.owner.id, browser, link, ip, client, started: now, lastInput: now, open: false, ended: false, roots: new Map(), pending: new Map(),
       pipe: undefined as unknown as Pipe, messages: new Bucket(MESSAGES_PER_SECOND, MESSAGE_BURST, now), checked: { stamp: "", until: 0 } };
     s.pipe = new Pipe(link.socket, () => end(s, "error", "the computer couldn't keep up"));

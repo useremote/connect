@@ -17,8 +17,8 @@ import { cookies, HttpError, jsonBody, send, text, type Routes } from "./http.ts
 import { encodeCode, enrollId, enrollProof, pairLink, pinnable, SECRET_BYTES } from "./pairing-code.ts";
 import { PIN_PATTERN, sameMac, serverPin } from "./pairing-pin.ts";
 import { deviceDefaults } from "./settings.ts";
-import { active, hashToken, identity, load, memberAccount, ownerUserId, requireStepUp, roleOf, update, type AuthData, type Grant } from "./store.ts";
-import { administrators, notify } from "./notifications.ts";
+import { hashToken, identity, isAdministrator, load, memberAccount, ownerUserId, requireStepUp, update, type AuthData } from "./store.ts";
+import { notify } from "./notifications.ts";
 
 /** Close codes on /api/enroll, which Remote Host reads (apps/desktop/src/bridge.rs). */
 export const EnrollClose = { refused: 4003, update: 4426 };
@@ -73,13 +73,9 @@ const session = (req: IncomingMessage) => cookies(req)[config.sessionCookie];
 /** The Owner's policy (Settings, Server). Admins can add devices unless the Owner turned it off. */
 export const adminsAddDevices = (d: AuthData) => d.policies?.adminsAddDevices !== false;
 
-/** Whether this account may add devices now: the Owner, or an Admin with approved, current access while the policy is on. */
+/** Whether this account may add devices now: the Owner, or an approved Admin while the policy is on. */
 export function mayAddDevices(d: AuthData, accountId: string) {
-  if (!d.owner || !accountId) return false;
-  const role = roleOf(d, accountId);
-  if (role === "Owner") return true;
-  return role === "Admin" && adminsAddDevices(d) && !!memberAccount(d, accountId) &&
-    d.grants.some(g => g.userId === accountId && g.accepted && active(g));
+  return isAdministrator(d, accountId) && (accountId === ownerUserId(d) || adminsAddDevices(d));
 }
 
 function sweep() {
@@ -94,21 +90,9 @@ export function withdrawCodes(accountId: string) {
 }
 
 /**
- * A new computer is given to everyone who has access to all devices (Admins always do), with the access, permissions
- * and end they already have, and the grant with no device that kept their place is replaced. Called inside the update
- * that saves the device.
+ * Creates the device for a redeemed code, owned by its issuer and reachable by nobody else until they share it.
+ * Undefined when the issuer can no longer add devices.
  */
-const personKey = (g: Grant) => g.userId ? "user " + g.userId : "link " + (g.invite ?? g.id);
-export function grantAllDevices(d: AuthData, deviceId: string) {
-  const groups = new Map<string, Grant>();
-  for (const g of d.grants) if (g.allDevices && g.deviceId !== deviceId && !groups.has(personKey(g))) groups.set(personKey(g), g);
-  for (const [key, template] of groups) {
-    d.grants = d.grants.filter(g => !(g.deviceId === "" && personKey(g) === key));
-    d.grants.push({ ...template, id: randomBytes(16).toString("hex"), deviceId, permissions: { ...template.permissions } });
-  }
-}
-
-/** Creates the device for a redeemed code, owned by its issuer. Undefined when the issuer can no longer add devices. */
 function pair(entry: Issued, ip: string, name: string, type: string) {
   const credential = randomBytes(32).toString("base64url");
   const id = randomBytes(16).toString("hex");
@@ -119,14 +103,14 @@ function pair(entry: Issued, ip: string, name: string, type: string) {
     done = update(d => {
       if (!d.owner || !mayAddDevices(d, entry.issuer)) throw denied();
       d.devices.push({ id, credentialHash: hashToken(credential), name, type, settings: deviceDefaults(d.server), ownerId: entry.issuer, ...(expiresAt ? { expiresAt } : {}) });
-      grantAllDevices(d, id);
       const person = identityName(d, entry.issuer);
       return { journal: d.owner.id, issuer: person };
     });
   } catch { return undefined; }
   try {
     const d = load();
-    notify(administrators(d).filter(p => p !== entry.issuer), { kind: "device", deviceId: id, title: `${done.issuer} added ${name}`, body: expiresAt ? `Removed after ${removeAfterLabel(entry.removeAfter!)}` : undefined });
+    // The server Owner sees every device's name, and may remove it.
+    if (entry.issuer !== ownerUserId(d)) notify([ownerUserId(d)], { kind: "device", deviceId: id, title: `${done.issuer} added ${name}`, body: expiresAt ? `Removed after ${removeAfterLabel(entry.removeAfter!)}` : undefined });
   } catch { /* the device is paired either way */ }
   activity(done.journal, done.issuer, "Pairing", expiresAt ? `Temporary device paired, removed after ${removeAfterLabel(entry.removeAfter!)}` : "Device paired", name, id, ip, entry.issuer);
   results.set(entry.id, { issuer: entry.issuer, deviceId: id, until: entry.until });

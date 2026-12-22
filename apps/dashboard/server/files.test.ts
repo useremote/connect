@@ -293,20 +293,20 @@ test("members need a grant with files in a mode with control, and no approval ru
   host.send(JSON.stringify({ op: "files", id: session, msg: { t: "error", rid: "acl", reason: "admin-required" } }));
   assert.equal((await denied)?.reason, "admin-required");
   // The owner asks for approval per connection: members can't open files without a stream.
-  update(d => { (d as unknown as { policies: Record<string, unknown> }).policies = { [id]: { requireApproval: true } }; });
+  update(d => { (d as unknown as { devicePolicies: Record<string, unknown> }).devicePolicies = { [id]: { requireApproval: true } }; });
   await api("/api/dashboard");
   const ended = await b.closed;
   assert.equal(ended.code, 4003);
   assert.match(ended.reason, /approve/);
   assert.match((await ticket(id, allowed)).body.error ?? "", /approve/);
-  update(d => { (d as unknown as { policies: Record<string, unknown> }).policies = {}; });
+  update(d => { (d as unknown as { devicePolicies: Record<string, unknown> }).devicePolicies = {}; });
 
   // Device privacy turned off ends it for the owner too.
   const { b: mine } = await open(id, host);
-  update(d => { (d as unknown as { policies: Record<string, unknown> }).policies = { [id]: { privacy: { files: false } } }; });
+  update(d => { (d as unknown as { devicePolicies: Record<string, unknown> }).devicePolicies = { [id]: { privacy: { files: false } } }; });
   await api("/api/dashboard");
   assert.match((await mine.closed).reason, /turned off for this device/);
-  update(d => { (d as unknown as { policies: Record<string, unknown> }).policies = {}; });
+  update(d => { (d as unknown as { devicePolicies: Record<string, unknown> }).devicePolicies = {}; });
 
   const refusals = (await events()).filter(e => e.text.startsWith("File manager refused"));
   assert.ok(refusals.some(e => e.user === "nofiles"), "a member's refused attempt is recorded");

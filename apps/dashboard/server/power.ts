@@ -1,12 +1,13 @@
-// Restart, sleep and shut down for paired computers. The owner only, and only what the computer offers.
+// Restart, sleep and shut down for paired computers. For whoever manages the device with Control, and only what the
+// computer offers.
 //
 // The dashboard never sends a command line: a host is asked for one of three fixed actions and decides itself
 // (apps/desktop/src/power.rs). A request needs, in order:
-// - the owner's own sign-in session, never a member's;
+// - the person's own sign-in session, and that they manage the device and can control it (access.ts);
 // - the device's current host connection, with the credential the device is registered with;
 // - an action the host offers now: it offers only what was allowed on the computer itself, and nothing under its
 //   emergency lock;
-// - a confirmation the owner gave in a dialog: a single-use intent, bound to the session, device, action and host
+// - a confirmation they gave in a dialog: a single-use intent, bound to the session, device, action and host
 //   connection, that expires;
 // - no other power request waiting for that computer, and at most a few per device in ten minutes.
 // Each request, and the host's answer or silence, is recorded in the activity log.
@@ -16,7 +17,8 @@ import type { IncomingMessage } from "node:http";
 import { WebSocket } from "ws";
 import { config } from "./config.ts";
 import { cookies, HttpError, jsonBody, send, text, type Routes } from "./http.ts";
-import { hashToken, identity, load, ownerUserId, sessionIsValid, type AuthData } from "./store.ts";
+import { hashToken, identity, load, type AuthData } from "./store.ts";
+import { held, manages } from "./access.ts";
 import { activity, clientAddress, powerRequested } from "./activity.ts";
 
 export const POWER_ACTIONS = ["restart", "sleep", "shutdown"] as const;
@@ -79,15 +81,14 @@ export function powerMessage(deviceId: string, socket: WebSocket, message: strin
 const reasonText = (value: unknown) =>
   typeof value === "string" && value.trim() && value.length <= 120 && !/[\u0000-\u001f]/.test(value) ? value.trim() : "No reason given.";
 
-const denied = () => new HttpError(403, "Only the owner can do this.");
-
-/** The owner's own, unexpired, non-member session. */
-function owner(req: IncomingMessage) {
+/** Whoever holds this session, when they manage the device and can control it. */
+export function deviceManager(req: IncomingMessage, deviceId: string | undefined) {
   const d = load();
   const token = cookies(req)[config.sessionCookie];
   const person = identity(token, d);
-  if (!token || !d.owner || !sessionIsValid(token, d) || person?.id !== ownerUserId(d)) throw denied();
-  return { d, token, owner: d.owner };
+  const mine = held(d, person?.id, deviceId);
+  if (!token || !d.owner || !person || !mine || mine.access === "view" || !manages(d, person.id, deviceId)) throw new HttpError(403, "Only people who manage this device can do this.");
+  return { d, token, person, journal: d.owner.id };
 }
 
 /** The device and its current, registered host connection. */
@@ -144,8 +145,7 @@ function ask(link: Link, action: PowerAction): Promise<Answer> {
 export const powerRoutes: Routes = {
   // What the device menu may offer. Wake has its own route (wake.ts).
   "GET /api/devices/:id/power": async (req, res, params) => {
-    const { d } = owner(req);
-    if (!d.devices.some(x => x.id === params.id)) throw new HttpError(404, "Device not found.");
+    const { d } = deviceManager(req, params.id);
     const actions = Object.fromEntries(POWER_ACTIONS.map(a => {
       const reason = unavailable(d, params.id!, a);
       return [a, reason ? { available: false, reason } : { available: true }];
@@ -155,7 +155,7 @@ export const powerRoutes: Routes = {
   // Opening the confirmation dialog. Nothing reaches the computer yet.
   "POST /api/devices/:id/power/intents": async (req, res, params) => {
     const body = await jsonBody<{ action: string }>(req);
-    const { d, token } = owner(req);
+    const { d, token } = deviceManager(req, params.id);
     if (!isAction(body.action)) throw new HttpError(400, "Unknown action.");
     const { link } = target(d, params.id!);
     if (!link.actions.includes(body.action)) throw new HttpError(409, `${LABEL[body.action]} isn't allowed on this computer.`);
@@ -166,10 +166,10 @@ export const powerRoutes: Routes = {
     intents.set(id, { session: hashToken(token), deviceId: params.id!, action: body.action, socket: link.socket, credentialHash: link.credentialHash, expires: now + INTENT_MS });
     send(res, 201, { intent: id, action: body.action, expiresAt: new Date(now + INTENT_MS).toISOString() });
   },
-  // The owner confirmed in the dialog: ask the computer and report its answer.
+  // Confirmed in the dialog: ask the computer and report its answer.
   "POST /api/devices/:id/power": async (req, res, params) => {
     const body = await jsonBody<{ intent: string; action: string; confirm: boolean }>(req);
-    const { d, token, owner: o } = owner(req);
+    const { d, token, person, journal } = deviceManager(req, params.id);
     const ip = clientAddress(req);
     const now = Date.now();
     const key = text(body.intent);
@@ -177,7 +177,7 @@ export const powerRoutes: Routes = {
     // Used up by this request whatever follows, so a confirmation is never replayed.
     intents.delete(key);
     const device = d.devices.find(x => x.id === params.id);
-    const audit = (message: string) => activity(o.id, o.name, "Power", message, device?.name ?? "", device?.id ?? "", ip);
+    const audit = (message: string) => activity(journal, person.name, "Power", message, device?.name ?? "", device?.id ?? "", ip, person.id);
     const refuse = (status: number, message: string, reason = message): never => {
       audit(`Power request refused: ${reason}`);
       throw new HttpError(status, message);
@@ -200,7 +200,7 @@ export const powerRoutes: Routes = {
     const times = recent.get(device.id) ?? [];
     if (times.length >= PER_DEVICE) return refuse(429, "Too many power requests for this computer. Wait ten minutes.");
     const label = LABEL[body.action];
-    try { powerRequested(o.id, o.name, label, device.name, device.id, ip); }
+    try { powerRequested(journal, person.name, label, device.name, device.id, ip); }
     catch { throw new HttpError(503, "The activity log is unavailable. The request was not sent."); }
     recent.set(device.id, [...times, now]);
     const answer = await ask(link, body.action);

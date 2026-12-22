@@ -180,13 +180,14 @@ test("invitations make accounts, members stay isolated, and access expires and i
   assert.equal((await patch(organization)).status, 204);
   assert.deepEqual(load().devices.find(device => device.id === id)?.organization, organization);
   const invite = (access: string, delivery = "copy", hours = 1) =>
-    api("/api/invitations", "POST", { deviceId: id, access, delivery, hours });
+    api("/api/invitations", "POST", { deviceIds: [id], access, delivery, hours });
   assert.equal((await invite("")).status, 400);
   assert.equal((await invite("admin")).status, 400);
-  assert.equal((await invite("full", "copy", -1)).status, 400);
-  assert.equal((await api("/api/invitations", "POST", { deviceId: id, access: "view", delivery: "copy", email: "someone@example.test" })).status, 201, "an address is ignored: nothing is mailed");
+  assert.equal((await invite("user", "copy", -1)).status, 400);
+  assert.equal((await invite("full")).status, 400, "Administrative access is never offered to a User");
+  assert.equal((await api("/api/invitations", "POST", { deviceIds: [id], access: "view", delivery: "copy", email: "someone@example.test" })).status, 201, "an address is ignored: nothing is mailed");
   update(d => { d.grants = d.grants.filter(g => g.userId !== ""); });
-  const { cookie: otherUser } = await invited({ deviceId: id, access: "view", hours: 12 }, "wrong");
+  const { cookie: otherUser } = await invited({ deviceIds: [id], access: "view", hours: 12 }, "wrong");
   const approveFor = async (username: string) => assert.equal((await api("/api/invitations/" + load().grants.find(g => g.userId === idOf(username))!.id + "/approve", "POST", { userId: idOf(username) })).status, 204);
   await approveFor("wrong");
   const memberBrowsers = await (await api("/api/browsers", "GET", undefined, otherUser)).json() as { id: string }[];
@@ -195,7 +196,7 @@ test("invitations make accounts, members stay isolated, and access expires and i
   for (const access of ["view", "user", "full"]) {
     const username = access + "-person";
     assert.equal((await invite(access, "email")).status, 400);
-    const { token, cookie: signed } = await invited({ deviceId: id, access }, username);
+    const { token, cookie: signed } = await invited({ deviceIds: [id], access: access === "full" ? "user" : access }, username);
     assert.ok(token.length > 32 && !readFileSync(file, "utf8").includes(token));
     const grant = load().grants.find(g => g.userId === idOf(username))!;
     const accept = (cookie: string) => api("/api/invitations/accept", "POST", { token }, cookie);
@@ -205,16 +206,15 @@ test("invitations make accounts, members stay isolated, and access expires and i
     assert.equal((await accept(signed)).status, 403);
     await refused(id, signed);
     assert.equal((await api("/api/invitations/" + grant.id + "/approve", "POST", { userId: idOf(username) })).status, 204);
-    // A crafted full invitation cannot grant Admin Control to a User.
     assert.equal(load().grants.find(g => g.id === grant.id)!.permissions?.elevated, false);
     assert.equal((await api("/api/invitations", "POST", {}, signed)).status, 404);
     assert.equal((await api("/api/auth/settings", "GET", undefined, signed)).status, 200);
     assert.equal((await api("/api/settings", "PUT", {}, signed)).status, 404);
-    assert.equal((await api("/api/devices/" + different, "DELETE", undefined, signed)).status, 404);
-    assert.equal((await api("/api/devices/" + id, "DELETE", undefined, signed)).status, 404);
+    assert.equal((await api("/api/devices/" + different, "DELETE", undefined, signed)).status, 403);
+    assert.equal((await api("/api/devices/" + id, "DELETE", undefined, signed)).status, 403);
     // Renaming and device settings are the owner's, whatever a member's access.
-    assert.equal((await api("/api/devices/" + different, "PATCH", { name: "Other" }, signed)).status, 404);
-    assert.equal((await api("/api/devices/" + id, "PATCH", { name: "Lab" }, signed)).status, 404);
+    assert.equal((await api("/api/devices/" + different, "PATCH", { name: "Other" }, signed)).status, 403);
+    assert.equal((await api("/api/devices/" + id, "PATCH", { name: "Lab" }, signed)).status, 403);
     assert.ok(!(await (await api("/api/dashboard", "GET", undefined, signed)).text()).includes("Private inventory"));
     await refused(different, signed);
     const viewer = await open(host, id, signed, access === "full" ? "user" : access);
@@ -262,10 +262,10 @@ test("invitations make accounts, members stay isolated, and access expires and i
     await refused(id, signed);
   }
   const username = "late";
-  const { cookie: signed } = await invited({ deviceId: id, access: "user" }, username);
+  const { cookie: signed } = await invited({ deviceIds: [id], access: "user" }, username);
   offset += 3600001;
   assert.equal((await api("/api/invitations/" + load().grants.find(g => g.userId === idOf(username))!.id + "/approve", "POST", { userId: idOf(username) })).status, 204);
-  const expires = load().grants.find(g => g.userId === idOf(username))!.expiresAt!;
+  const expires = load().members!.find(m => m.username === username)!.expiresAt!;
   assert.ok(expires > Date.now() + 3599000);
   update(d => { d.grants.find(g => g.userId === idOf(username))!.expiresAt = Date.now() - 1; });
   await refused(id, signed);
@@ -507,10 +507,10 @@ test("an invitation link makes one account and the person waits for explicit app
   const { host, id, credential } = await pair("Studio");
   const username = "recipient";
   // A link is made for no one in particular: the first account made from it claims it, and the link is spent.
-  assert.equal((await api("/api/invitations", "POST", { deviceId: id, access: "view", delivery: "copy" })).status, 201);
+  assert.equal((await api("/api/invitations", "POST", { deviceIds: [id], access: "view", delivery: "copy" })).status, 201);
   assert.equal(load().grants.at(-1)!.userId, "");
   assert.equal((await api("/api/invitations/" + load().grants.at(-1)!.id, "DELETE")).status, 204);
-  const { token, cookie: signed } = await invited({ deviceId: id, access: "view", hours: 2 }, username);
+  const { token, cookie: signed } = await invited({ deviceIds: [id], access: "view", hours: 2 }, username);
   const grant = load().grants.at(-1)!;
   assert.equal(grant.userId, idOf(username));
   assert.ok(!grant.digest && grant.pendingApproval && !grant.accepted);
@@ -555,9 +555,10 @@ test("an invitation link makes one account and the person waits for explicit app
   const ended = after.history.find(h => h.id === session.id)!;
   assert.ok(ended.ended && ended.result === "Ended by administrator");
   for (const tag of ["Sign-in", "Invite", "Pairing", "User", "Session", "Device"]) assert.ok(after.events.some(e => e.tag === tag));
-  assert.equal((await snapshot(signed)).events.length, 0);
+  const own = (await snapshot(signed)).events as { tag: string; text: string }[];
+  assert.ok(own.every(e => ["Sign-in", "Invite", "User"].includes(e.tag)), "what happened to their own account, and nothing of the device's");
   for (const secret of [token, credential, signed]) assert.ok(!JSON.stringify(after.events).includes(secret));
-  const late = await api("/api/invitations", "POST", { deviceId: id, access: "view", delivery: "copy" });
+  const late = await api("/api/invitations", "POST", { deviceIds: [id], access: "view", delivery: "copy" });
   const expired = new URL((await late.json() as { url: string }).url).hash.slice(1);
   update(d => { d.grants.at(-1)!.inviteUntil = Date.now() - 1; });
   assert.equal((await api("/api/member/register", "POST", { token: expired, name: "Late", username: "too-late", password: PASSWORD }, "")).status, 403);
@@ -659,7 +660,7 @@ test("users list one row per person, the owner for everyone, and real host and v
   assert.ok(Number.isFinite(Date.parse(rows[0]!.lastActive!)), "last sign-in time, not a fixed label");
 
   const mine = await snapshot(signed);
-  assert.deepEqual(mine.users[0], { id: "owner", accountId: "owner", primaryOwner: true, name: "Owner", initials: "O", username: "owner", role: "Owner", you: false }, "the owner without private fields");
+  assert.deepEqual(mine.users[0], { id: "owner", accountId: "owner", primaryOwner: true, name: "Owner", initials: "O", username: "owner", role: "Owner", you: false, status: "Active", owns: [], grants: [] }, "the owner without private fields");
   assert.deepEqual(mine.users.slice(1).map(u => [u.username, u.you, u.grants?.length]), [[username, true, 2]]);
 
   // Nothing is invented before the host reports it.
@@ -690,7 +691,7 @@ test("users list one row per person, the owner for everyone, and real host and v
 
 test("sign-in answers alike for known and unknown usernames", async () => {
   const { host, id } = await pair("Uniform");
-  const { cookie } = await invited({ deviceId: id, access: "view" }, "uniform");
+  const { cookie } = await invited({ deviceIds: [id], access: "view" }, "uniform");
   void cookie;
   try {
     const ask = (username: string, password: string) => api("/api/auth/login/password", "POST", { username, password }, "");

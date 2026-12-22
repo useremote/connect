@@ -14,7 +14,8 @@ const file = join(dir, "auth.json");
 const origin = "http://localhost:5173";
 Object.assign(process.env, { REMOTE_ORIGIN: origin, REMOTE_AUTH_FILE: file, REMOTE_TEST_HEARTBEAT_MS: "100000" });
 const { createApp } = await import("./app.ts");
-const { load, update, createSession, memberSession, hashToken, mayDisconnect, roleOf } = await import("./store.ts");
+const { load, update, createSession, memberSession, hashToken, roleOf } = await import("./store.ts");
+const { mayEnd } = await import("./access.ts");
 const { hashPassword } = await import("./password.ts");
 const { codeAt, newSecret } = await import("./totp.ts");
 const { migrateAccounts, isUsername } = await import("./usernames.ts");
@@ -34,7 +35,7 @@ const hash = await hashPassword(PASSWORD);
 update(d => {
   d.owner = { id: "owner-id", userId: "owner", name: "Owner", username: "owner" };
   d.password = { hash, changedAt: new Date().toISOString() };
-  d.devices.push({ id: "desk", name: "Desk", type: "laptop", settings: {} }, { id: "den", name: "Den", type: "laptop", settings: {} });
+  d.devices.push({ id: "desk", name: "Desk", type: "laptop", ownerId: "owner", settings: {} }, { id: "den", name: "Den", type: "laptop", ownerId: "owner", settings: {} });
 });
 const cookie = (token: string) => "__Host-remote_session=" + token;
 let owner = cookie(createSession(load().revision));
@@ -59,25 +60,33 @@ function seed(username: string, o: Seed = {}) {
   update(d => {
     (d.members ??= []).push({ id: username, username, name: username, createdAt: new Date().toISOString(), ...(o.role ? { role: o.role } : {}),
       ...(o.password === false ? {} : { password: { hash, changedAt: new Date().toISOString() } }),
+      ...(o.expiresAt ? { expiresAt: o.expiresAt } : {}), ...(o.pending ? { waiting: { until: Date.now() + 86400_000 } } : {}),
       ...(o.passkeys ? { passkeys: o.passkeys as never } : {}), ...(o.totp ? { totp: o.totp } : {}) });
     for (const deviceId of o.devices ?? ["desk"]) {
       d.grants.push({ id: "g-" + username + "-" + deviceId, userId: username, deviceId, access: o.role === "Admin" ? "full" : o.access ?? "user",
-        expiresAt: o.expiresAt ?? null, inviteUntil: Date.now() + 86400_000, ...(o.pending ? { pendingApproval: true } : { accepted: true }),
-        ...(o.role === "Admin" ? { allDevices: true, permissions: { clipboard: true, files: true, elevated: true, terminal: true } } : o.permissions ? { permissions: o.permissions } : {}) } as never);
+        expiresAt: null, inviteUntil: Date.now() + 86400_000, ...(o.pending ? { pendingApproval: true } : { accepted: true }),
+        ...(o.role === "Admin" ? { permissions: { clipboard: true, files: true, elevated: true, terminal: true } } : o.permissions ? { permissions: o.permissions } : {}) } as never);
     }
   });
   return cookie(memberSession(username));
 }
 
-test("who may disconnect whom", () => {
-  // [actor, target, same account] -> allowed
-  const table: [string, string, boolean, boolean][] = [
-    ["User", "User", true, true], ["User", "User", false, false], ["User", "Admin", false, false], ["User", "Owner", false, false],
-    ["Admin", "Admin", true, true], ["Admin", "User", false, true], ["Admin", "Admin", false, false], ["Admin", "Owner", false, false],
-    ["Owner", "Owner", true, true], ["Owner", "Admin", false, true], ["Owner", "User", false, true],
+test("who may end whose session on a device", () => {
+  const person = (id: string, role?: "Admin") => ({ id, username: id, name: id, createdAt: "x", ...(role ? { role } : {}) });
+  const grant = (userId: string, access: "user" | "full") => ({ id: "g-" + userId, userId, deviceId: "pc", access, expiresAt: null, inviteUntil: 0, accepted: true });
+  const d = { ...load(), owner: { id: "s", userId: "server", name: "S", username: "server" },
+    members: [person("maker", "Admin"), person("helper", "Admin"), person("peer", "Admin"), person("guest"), person("guest2"), person("outsider", "Admin")],
+    devices: [{ id: "pc", name: "PC", type: "laptop", ownerId: "maker", settings: {} }],
+    grants: [grant("helper", "full"), grant("peer", "full"), grant("guest", "user"), grant("guest2", "user")] } as ReturnType<typeof load>;
+  // [actor, target] -> allowed
+  const table: [string, string, boolean][] = [
+    ["guest", "guest", true], ["guest", "guest2", false], ["guest", "helper", false], ["guest", "maker", false], ["guest", "server", false],
+    ["helper", "helper", true], ["helper", "guest", true], ["helper", "peer", false], ["helper", "maker", false],
+    ["maker", "maker", true], ["maker", "helper", true], ["maker", "guest", true], ["maker", "server", true],
+    ["server", "maker", true], ["server", "helper", true], ["server", "guest", true],
+    ["outsider", "guest", false], ["outsider", "maker", false],
   ];
-  for (const [actor, target, same, allowed] of table)
-    assert.equal(mayDisconnect(actor as "User", target as "User", same), allowed, `${actor} ending ${target}${same ? " (their own)" : ""}`);
+  for (const [actor, target, allowed] of table) assert.equal(mayEnd(d, actor, target, "pc"), allowed, `${actor} ending ${target}`);
 });
 
 test("existing accounts keep working after the move from email to username, on a copy and with a backup", () => {
@@ -131,10 +140,11 @@ test("existing accounts keep working after the move from email to username, on a
   const grant = (id: string) => data.grants.find((g: { id: string }) => g.id === id);
   assert.equal(grant("g1").userId, sam.id, "grants name the account's id");
   assert.equal(grant("g1").username, undefined, "not the username");
-  assert.equal(grant("g1").expiresAt, future, "their end date stays");
+  assert.equal(sam.expiresAt, future, "their end date stays, now on the account");
+  assert.equal(grant("g1").expiresAt, null);
   assert.equal(grant("g1").permissions.files, false, "a former temporary user still has no file transfers");
   assert.deepEqual(grant("g2").permissions, { clipboard: true, files: true, elevated: true, terminal: true }, "an Admin has everything");
-  assert.equal(grant("g2").allDevices, true);
+  assert.equal(data.devices[0].ownerId, data.owner.userId, "a device nobody is recorded for is the Owner's");
   assert.deepEqual(grant("g3").permissions, { clipboard: true, files: true, elevated: true }, "what a User had is explicit");
   assert.equal(grant("g3").access, "full");
   assert.equal(grant("g4").access, "user", "Full without elevated keys was Control");
@@ -194,10 +204,9 @@ test("ownership moves to an approved account after confirming it, and the old Ow
   assert.equal(roleOf(d, "owner"), "Admin");
   assert.equal(d.members!.filter(m => roleOf(d, m.id) === "Owner").length, 0, "exactly one Owner: the owner record");
   assert.ok(!d.members!.some(m => m.id === "heir"), "the new Owner is not also a member");
-  const grants = d.grants.filter(g => g.userId === "owner");
-  assert.deepEqual(grants.map(g => g.deviceId).sort(), ["den", "desk"], "the old Owner reaches every device");
-  assert.ok(grants.every(g => g.access === "full" && g.accepted && g.expiresAt === null && g.permissions?.terminal === true));
-  assert.ok(!d.grants.some(g => g.userId === "heir"), "the new Owner needs no grants");
+  assert.ok(d.devices.every(x => x.ownerId === "owner"), "the devices stay with the person who paired them");
+  assert.ok(!d.grants.some(g => g.userId === "owner"));
+  assert.deepEqual(d.grants.filter(g => g.userId === "heir").map(g => [g.deviceId, g.access]), [["desk", "user"]], "the new Owner has what they had before, and nothing more");
 
   // The old Owner's browser stays signed in, as an Admin; they can't hand ownership back or on.
   const session = await (await api("/api/auth/session", "GET", undefined, owner)).json() as { me: { username: string; role: string } };
@@ -295,7 +304,7 @@ test("access can end for any account but the Owner's, shows as a countdown, and 
   assert.equal((await api("/api/users/owner/permissions", "PUT", { expiresInMinutes: minutes })).status, 403, "the Owner never can");
   assert.equal((await api(path("visitor"), "PUT", { expiresInMinutes: 0 })).status, 400);
   assert.equal(load().owner!.username, "owner");
-  assert.ok(load().grants.filter(g => g.userId === "visitor").every(g => g.expiresAt! >= before + minutes * 60_000 - 1000));
+  assert.ok(load().members!.find(m => m.id === "visitor")!.expiresAt! >= before + minutes * 60_000 - 1000);
 
   // The people see it: admins on the users list, the person themself in their own session.
   type Row = { username?: string; expiresAt?: string | null };
@@ -323,6 +332,6 @@ test("access can end for any account but the Owner's, shows as a countdown, and 
   assert.equal((await api("/api/dashboard", "GET", undefined, temp)).status, 401, "their session ended");
   assert.equal(load().owner!.username, "owner");
   const events = await (await api("/api/dashboard")).json() as { events: { text: string }[] };
-  assert.ok(events.events.some(e => /Access expired and was deleted/.test(e.text)));
+  assert.ok(events.events.some(e => /Access expired and the account was deleted/.test(e.text)));
   offset -= 61 * 60_000;
 });

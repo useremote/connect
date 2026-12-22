@@ -21,7 +21,8 @@ const { load, update, createSession, memberSession, hashToken, roleOf, ownerUser
 const { hashPassword } = await import("./password.ts");
 const { prepareAuthFile, AUTH_SCHEMA, activityFile } = await import("./data-dir.ts");
 const { RESERVED_DAYS, RESERVED_MS, usernameProblem, renameAccount } = await import("./accounts.ts");
-const { grantPermissions, capabilities, permissionsFor } = await import("./permissions.ts");
+const { capabilities, permissionsFor } = await import("./permissions.ts");
+const { grantPermissions } = await import("./access.ts");
 const { records } = await import("./activity.ts");
 const server = createApp().listen(0, "127.0.0.1");
 await once(server, "listening");
@@ -39,7 +40,7 @@ after(() => {
 update(d => {
   d.owner = { id: "journal-key", userId: "owner-acct", name: "Owner", username: "owner" };
   d.password = { hash, changedAt: new Date().toISOString() };
-  d.devices.push({ id: "desk", name: "Desk", type: "laptop", settings: {} });
+  d.devices.push({ id: "desk", name: "Desk", type: "laptop", ownerId: "owner-acct", settings: {} });
 });
 const cookie = (token: string) => "__Host-remote_session=" + token;
 const owner = cookie(createSession(load().revision, undefined, "", "", Date.now(), "passkey"));
@@ -57,7 +58,7 @@ function seed(username: string, o: { role?: "Admin"; access?: "view" | "user" | 
     (d.members ??= []).push({ id, username, name: username, createdAt: new Date().toISOString(), password: { hash, changedAt: new Date().toISOString() },
       ...(o.role ? { role: o.role } : {}) });
     d.grants.push({ id: "g-" + username, userId: id, deviceId: "desk", access: o.role === "Admin" ? "full" : o.access ?? "user", expiresAt: null,
-      inviteUntil: Date.now() + 86400_000, accepted: true, ...(o.role === "Admin" ? { allDevices: true, permissions: { clipboard: true, files: true, elevated: true, terminal: true } } : o.permissions ? { permissions: o.permissions } : {}) } as never);
+      inviteUntil: Date.now() + 86400_000, accepted: true, ...(o.role === "Admin" ? { permissions: { clipboard: true, files: true, elevated: true, terminal: true } } : o.permissions ? { permissions: o.permissions } : {}) } as never);
   });
   return { id, cookie: cookie(memberSession(id, undefined, "", "", undefined, o.passkey === false ? "password" : "passkey")) };
 }
@@ -110,7 +111,6 @@ test("schema 4 gives every account a permanent id and rekeys what refers to it, 
   assert.equal(readFileSync(backup, "utf8"), before, "exactly as it was");
   const data = JSON.parse(readFileSync(copy, "utf8"));
   assert.equal(data.schema, AUTH_SCHEMA);
-  assert.equal(AUTH_SCHEMA, 4);
 
   const [sam, kim, ghost] = [data.members[0], data.members[1], data.members[2]];
   assert.equal(data.members.length, 3, "someone who held a grant without an account got one");
@@ -124,11 +124,11 @@ test("schema 4 gives every account a permanent id and rekeys what refers to it, 
   assert.equal(grant("g1").userId, sam.id);
   assert.equal(grant("g2").userId, kim.id);
   assert.equal(grant("g3").userId, ghost.id);
-  assert.equal(grant("g4"), undefined, "the Owner never needed a grant");
-  assert.equal(grant("g5").userId, "", "an unclaimed invitation stays unclaimed");
+  assert.equal(grant("g4"), undefined, "the device is the Owner's own: no grant");
+  assert.equal(grant("g5"), undefined, "an unclaimed invitation is gone");
   assert.ok(data.grants.every((g: { username?: string }) => g.username === undefined), "no grant is keyed by a username any more");
   assert.deepEqual(Object.values(data.sessions).map(s => (s as { member?: string }).member), [sam.id, undefined], "sessions follow the id; an unknown person's goes");
-  assert.deepEqual(data.overrides.map((o: { id: string; userId: string }) => [o.id, o.userId]), [["o1", sam.id]]);
+  assert.equal(data.overrides, undefined, "temporary permissions are gone (schema 5)");
 
   // The journal follows.
   const read = new DatabaseSync(activityFile(copy), { readOnly: true });
@@ -259,7 +259,6 @@ test("deleting an account: who may, the typed confirmation, a passkey or authent
   // The Owner deletes another account: its sessions end at once, its grants go, History records it.
   assert.equal((await api("/api/dashboard", "GET", undefined, another.cookie)).status, 200);
   confirmAll();
-  assert.equal((await api("/api/overrides", "POST", { userId: another.id, deviceId: "desk", minutes: 10, permissions: { files: true } })).status, 201);
   update(d => d.grants.push({ ...d.grants.find(g => g.userId === another.id)!, id: "also-pending", accepted: false, pendingApproval: true }));
   const removed = await del(another.id, "another-user", owner);
   assert.equal(removed.status, 204);
@@ -267,7 +266,6 @@ test("deleting an account: who may, the typed confirmation, a passkey or authent
   let d = load();
   assert.ok(!d.members!.some(m => m.id === another.id));
   assert.ok(!d.grants.some(g => g.userId === another.id));
-  assert.ok(!(d as { overrides?: { userId: string }[] }).overrides?.some(o => o.userId === another.id));
   assert.ok(!Object.values(d.sessions).some(s => s.member === another.id));
   assert.equal(accountByUsername(d, "another-user"), undefined);
   assert.ok((await events(/Account deleted/)).length >= 1);
@@ -480,8 +478,8 @@ test("file transfer, the terminal and elevated keys need Control, refused and ig
   assert.equal(stored.access, "view");
   assert.ok(!stored.permissions?.files && !stored.permissions?.terminal && !stored.permissions?.elevated);
   assert.equal((await edit(controller.id, { access: "view", permissions: { files: true } })).status, 400);
-  // Temporary permissions, too.
-  assert.equal((await api("/api/overrides", "POST", { deviceId: "desk", userId: viewer.id, permissions: { terminal: true }, minutes: 5 })).status, 400);
+  // From the device, too.
+  assert.equal((await api("/api/devices/desk/people/" + viewer.id, "PUT", { permissions: { terminal: true } })).status, 400);
   // A stored value in the file (from before the rule) is ignored by every check.
   update(d => { d.grants.find(g => g.userId === viewer.id)!.permissions = { ...all }; });
   const token = viewer.cookie.split("=")[1]!;

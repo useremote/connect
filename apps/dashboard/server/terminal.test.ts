@@ -476,7 +476,7 @@ test("Admins, and Users who were given the terminal, open one; other Users and V
     "__Host-remote_session=" + memberSession(username, d => {
       (d.members ??= []).push({ id: username, username, name: username, createdAt: new Date().toISOString(), ...(role ? { role } : {}) });
       d.grants.push({ id: "g-" + username, userId: username, deviceId: id, access, accepted: true, inviteUntil: 0, expiresAt: null, permissions,
-        ...(role ? { allDevices: true } : {}) } as never);
+        ...(role ? { permissions: { clipboard: true, files: true, elevated: true, terminal: true } } : {}) } as never);
     });
   const admin = person("terminal-admin", "full", { clipboard: true, files: true, elevated: true, terminal: true }, "Admin");
   const allowed = person("terminal-user", "user", { terminal: true });
@@ -502,10 +502,10 @@ test("Admins, and Users who were given the terminal, open one; other Users and V
   theirs.socket.close();
   await theirs.closed;
   // A device that asks for approval each time keeps a User's terminal out, as it keeps their files out.
-  update(d => { d.grants.find(g => g.userId === "terminal-user")!.permissions = { terminal: true }; (d as unknown as { policies: Record<string, unknown> }).policies = { [id]: { requireApproval: true } }; });
+  update(d => { d.grants.find(g => g.userId === "terminal-user")!.permissions = { terminal: true }; (d as unknown as { devicePolicies: Record<string, unknown> }).devicePolicies = { [id]: { requireApproval: true } }; });
   assert.equal((await ticket(id, allowed)).status, 403);
   assert.equal((await ticket(id, admin)).status, 201, "Admins and the Owner are never asked");
-  update(d => { (d as unknown as { policies: Record<string, unknown> }).policies = {}; });
+  update(d => { (d as unknown as { devicePolicies: Record<string, unknown> }).devicePolicies = {}; });
   // A User sees who has a terminal open, but another person's address and client are for Admins and the Owner.
   const { b: adminTerm } = await open(id, host, admin);
   type Row = { userId: string; ip: string; client: string };
@@ -515,7 +515,7 @@ test("Admins, and Users who were given the terminal, open one; other Users and V
   const byOwner = (await (await api("/api/terminals")).json() as Row[]).find(t => t.userId === "terminal-admin");
   assert.ok(byOwner?.ip, "the Owner sees the address");
   // Nor does a User see terminals on devices they can't reach.
-  update(d => { d.grants.find(g => g.userId === "terminal-user")!.deviceId = "elsewhere"; d.devices.push({ id: "elsewhere", name: "Elsewhere", type: "laptop", settings: {} } as never); });
+  update(d => { d.grants.find(g => g.userId === "terminal-user")!.deviceId = "elsewhere"; d.devices.push({ id: "elsewhere", name: "Elsewhere", type: "laptop", ownerId: "owner", settings: {} } as never); });
   const elsewhere = await api("/api/terminals", "GET", undefined, allowed);
   assert.equal(elsewhere.status, 200);
   assert.deepEqual(await elsewhere.json(), [], "the terminal on a device they don't reach isn't listed");

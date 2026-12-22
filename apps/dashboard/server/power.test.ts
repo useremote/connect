@@ -114,22 +114,22 @@ test("only actions the computer offers are available, and Wake is not a power ac
   host.close();
 });
 
-test("only the owner's same-origin session can ask", async () => {
+test("only a manager's same-origin session can ask", async () => {
   const { id, credential } = await pair("Guarded");
   const host = await connect(id, credential, ["restart"]);
   assert.equal((await api(`/api/devices/${id}/power`, "GET", undefined, "")).status, 401);
   assert.equal((await intent(id, "restart", "")).status, 401);
   assert.equal((await api(`/api/devices/${id}/power/intents`, "POST", { action: "restart" }, owner, "https://evil.example")).status, 403);
-  // An invited member, even with full access to this device, cannot reach the power routes.
+  // An invited User, whatever their access to this device, can't use the power routes.
   const member = memberSession("m-u", d => {
     (d.members ??= []).push({ id: "m-u", username: "m-u", name: "m-u", createdAt: new Date().toISOString() }); d.grants.push({ id: "g1", userId: "m-u", deviceId: id, access: "full", accepted: true, inviteUntil: 0, expiresAt: null });
   });
   const cookie = "__Host-remote_session=" + member;
   assert.equal((await api("/api/dashboard", "GET", undefined, cookie)).status, 200, "signed-in member");
-  assert.equal((await api(`/api/devices/${id}/power`, "GET", undefined, cookie)).status, 404);
-  assert.equal((await intent(id, "restart", cookie)).status, 404);
+  assert.equal((await api(`/api/devices/${id}/power`, "GET", undefined, cookie)).status, 403);
+  assert.equal((await intent(id, "restart", cookie)).status, 403);
   const real = (await intent(id, "restart")).body.intent!;
-  assert.equal((await confirm(id, { intent: real, action: "restart" }, cookie)).status, 404);
+  assert.equal((await confirm(id, { intent: real, action: "restart" }, cookie)).status, 403);
   assert.equal(await next(host, 200), undefined, "nothing reached the host");
   host.close();
 });
@@ -229,7 +229,7 @@ test("hosting turned off or a removed device refuses, and a disconnect ends the 
   update(d => { d.server.native_host_enabled = true; });
   const before = (await intent(id, "restart")).body.intent!;
   assert.equal((await api(`/api/devices/${id}`, "DELETE")).status, 204);
-  assert.equal((await confirm(id, { intent: before, action: "restart" })).status, 404);
+  assert.equal((await confirm(id, { intent: before, action: "restart" })).status, 403);
   again.close();
 });
 

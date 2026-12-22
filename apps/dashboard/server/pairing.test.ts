@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { createHash, createHmac, randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -25,11 +25,11 @@ const base = "http://127.0.0.1:" + addr.port;
 const ws = base.replace("http:", "ws:");
 update(d => {
   d.owner = { id: "owner", name: "Owner", username: "owner" };
-  d.devices.push({ id: "b".repeat(32), name: "Shared", type: "desktop", settings: {} } as never);
+  d.devices.push({ id: "b".repeat(32), name: "Shared", type: "desktop", ownerId: "owner", settings: {} } as never);
   (d.members ??= []).push({ id: "member", username: "member", name: "Member", createdAt: new Date().toISOString() },
     { id: "admin", username: "admin", name: "Admin", role: "Admin", createdAt: new Date().toISOString() });
   d.grants.push({ id: "member", userId: "member", deviceId: "b".repeat(32), access: "user", expiresAt: null, inviteUntil: Date.now() + 60_000, accepted: true },
-    { id: "admin", userId: "admin", deviceId: "b".repeat(32), allDevices: true, access: "full", expiresAt: null, inviteUntil: Date.now() + 60_000, accepted: true });
+    { id: "admin", userId: "admin", deviceId: "b".repeat(32), access: "full", expiresAt: null, inviteUntil: Date.now() + 60_000, accepted: true });
 });
 const owner = "__Host-remote_session=" + createSession(load().revision);
 const member = "__Host-remote_session=" + memberSession("member");
@@ -130,8 +130,10 @@ test("a code pairs once, for the account that issued it, and its dialog sees the
   await assert.rejects(redeem(ws, issued.code), { code: 4003 }, "once");
   // Someone else's code is not even visible.
   assert.equal((await status(issued.id, admin)).status, "expired");
-  const listed = await (await call("/api/dashboard", "GET")).json() as { devices: { id: string; ownerId: string; expiresAt: string | null }[]; mayAddDevices: boolean };
-  assert.deepEqual(listed.devices.find(d => d.id === deviceId) && { ownerId: listed.devices.find(d => d.id === deviceId)!.ownerId, expiresAt: listed.devices.find(d => d.id === deviceId)!.expiresAt }, { ownerId: "owner", expiresAt: null });
+  const listed = await (await call("/api/dashboard", "GET")).json() as { devices: { id: string; owns: boolean; owner: object; expiresAt: string | null }[]; mayAddDevices: boolean };
+  const row = listed.devices.find(d => d.id === deviceId)!;
+  assert.deepEqual([row.owns, row.owner, row.expiresAt], [true, { id: "owner", name: "Owner" }, null]);
+  assert.ok(!("ownerId" in row));
   assert.equal(listed.mayAddDevices, true);
 });
 
@@ -189,6 +191,7 @@ test("Admins add devices while the Owner's policy allows it; Users never do", as
   const again = await issueCode(base, origin, admin);
   const { deviceId } = await redeem(ws, again.code, { name: "Admin's" });
   assert.equal(load().devices.find(d => d.id === deviceId)?.ownerId, "admin", "the issuer owns the device");
+  assert.ok(!load().grants.some(g => g.deviceId === deviceId), "and nobody else gets it, the server Owner included");
   // A code outlives nothing: an Admin who loses the role before it is used pairs nothing.
   const late = await issueCode(base, origin, admin);
   update(d => { delete d.members!.find(m => m.id === "admin")!.role; });
@@ -217,10 +220,10 @@ test("a temporary device is removed when its time ends, and its credential stops
   assert.ok(journal().includes("Temporary device removed when its time ended"));
 });
 
-test("changing when a device is removed is for its owner or the Owner, after a recent sign-in, and is journaled", async () => {
+test("changing when a device is removed is for its owner, or the server Owner when it is shared with them, after a recent sign-in, and is journaled", async () => {
   verify();
   const { deviceId } = await pairDevice(base, origin, admin, "Admin temp", "desktop", { removeAfter: "1d" });
-  assert.equal((await call(`/api/devices/${deviceId}/expiry`, "PATCH", { removeAfter: "never" }, member)).status, 404, "Users never reach it");
+  assert.equal((await call(`/api/devices/${deviceId}/expiry`, "PATCH", { removeAfter: "never" }, member)).status, 403, "Users never may");
   verify(Date.now() - 24 * 3600_000);
   assert.equal((await call(`/api/devices/${deviceId}/expiry`, "PATCH", { removeAfter: "never" }, admin)).status, 403);
   assert.ok(load().devices.find(d => d.id === deviceId)?.expiresAt, "still temporary");
@@ -229,21 +232,13 @@ test("changing when a device is removed is for its owner or the Owner, after a r
   assert.equal((await call(`/api/devices/${deviceId}/expiry`, "PATCH", { removeAfter: "never" }, admin)).status, 204);
   assert.equal(load().devices.find(d => d.id === deviceId)?.expiresAt, undefined);
   assert.ok(journal().includes("Device made permanent"));
-  assert.equal((await call(`/api/devices/${deviceId}/expiry`, "PATCH", { removeAfter: "7d" })).status, 204, "the Owner may too");
+  assert.equal((await call(`/api/devices/${deviceId}/expiry`, "PATCH", { removeAfter: "7d" })).status, 403, "not theirs, and not shared with them");
+  assert.equal((await call(`/api/devices/${deviceId}/people/owner`, "PUT", { access: "view" }, admin)).status, 204);
+  assert.equal((await call(`/api/devices/${deviceId}/expiry`, "PATCH", { removeAfter: "7d" })).status, 204, "the server Owner may, once it is shared with them");
   assert.ok(journal().includes("Device set to be removed after 7 days"));
   // An Admin can't change a device someone else owns.
   const { deviceId: owners } = await pairDevice(base, origin, owner, "Owner's", "desktop");
   assert.equal((await call(`/api/devices/${owners}/expiry`, "PATCH", { removeAfter: "1h" }, admin)).status, 403);
-});
-
-test("devices from before ownership was recorded belong to the Owner", () => {
-  const raw = JSON.parse(readFileSync(authFile, "utf8")) as { devices: { id: string; ownerId?: string }[] };
-  raw.devices.push({ id: "c".repeat(32), name: "Old", type: "desktop", settings: {} } as never);
-  writeFileSync(authFile, JSON.stringify(raw));
-  assert.equal(load().devices.find(d => d.id === "c".repeat(32))?.ownerId, "owner", "read that way");
-  update(() => {});
-  const saved = JSON.parse(readFileSync(authFile, "utf8")) as { devices: { id: string; ownerId?: string }[] };
-  assert.equal(saved.devices.find(d => d.id === "c".repeat(32))?.ownerId, "owner", "and written on the next save");
 });
 
 test("a computer that asks first starts a stream only when its person allows it", async () => {

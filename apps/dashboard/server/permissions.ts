@@ -1,51 +1,35 @@
-// Who may do what on a device, apart from who may administer Remote.
-// There are three roles. The Owner and Admins have every permission on every device, including devices paired later.
-// A User has Control or View only, and extra permissions the Owner or an Admin turns on one by one: clipboard sync, file
-// transfers and the terminal. Elevated keys require an administrator. File transfers and the terminal need Control: on a View only
-// grant the server refuses them when they are set, and ignores them when they are stored. Only the Owner changes an Admin's role. A stream's mode is chosen per
-// session and is never above the person's current maximum: their grant, raised by an active temporary override.
-// Device privacy restricts every session on the device, the Owner's included.
-// Policies and overrides live in the account file beside the grants, so the reset CLI and revocation see them.
+// What a session may do on a device, and the routes that share a device and change what people have on it.
+// Who reaches and manages a device is decided in access.ts. This module adds what narrows it:
+// - Control or View only per grant, with clipboard sync, file transfers and the terminal turned on one by one. File
+//   transfers and the terminal need Control: refused on a View only grant, and ignored when they are stored on one.
+// - Administrative access (elevated keys) for the device's owner, and for the Owner and Admins it was shared with.
+// - The device's privacy settings, which limit every session on it, its owner's included.
+// A stream's mode is chosen per session and is never above what the person has now.
 import { randomBytes } from "node:crypto";
 import type { IncomingMessage } from "node:http";
-import { cookies, HttpError, jsonBody, send, text, type Routes } from "./http.ts";
+import { cookies, HttpError, jsonBody, send, type Routes } from "./http.ts";
 import {
-  accessEnd, active, administrator, identity, memberAccount, ownerUserId, pendingApproval, requireStepUp, roleOf, setAccessEnd, update, usernameOf,
-  type Access, type AuthData, type Grant, type MemberRole, type Role,
+  accessEnd, administrator, approved, identity, memberAccount, memberLabel, ownerUserId, pendingApproval, requireStepUp, roleOf, update,
+  type Access, type AuthData, type Grant, type MemberRole, type Person,
 } from "./store.ts";
+import { grantFor, grantPermissions, held, isAccess, lower, manages, NEEDS_CONTROL, NO_PERMISSIONS, owns, PERMISSION_KEYS, rank, standing, type Held, type Permissions } from "./access.ts";
 import { config } from "./config.ts";
 import { activity, clientAddress } from "./activity.ts";
+import { mayManage } from "./accounts.ts";
 
-export const ACCESS: readonly Access[] = ["view", "user", "full"];
-export const rank = (access: Access) => ACCESS.indexOf(access);
-export const isAccess = (value: unknown): value is Access => typeof value === "string" && (ACCESS as readonly string[]).includes(value);
-export const lower = (a: Access, b: Access) => (rank(a) <= rank(b) ? a : b);
-const higher = (a: Access, b: Access) => (rank(a) >= rank(b) ? a : b);
-
-/** The extra permissions of a User, set per person and device. Every one is off until it is turned on. */
-export type GrantPermissions = { clipboard?: boolean; files?: boolean; elevated?: boolean; terminal?: boolean };
 /** Device-wide privacy: false blocks the capability for every session on the device. */
 export type Privacy = { clipboard: boolean; files: boolean; audio: boolean; elevated: boolean };
 export type DevicePolicy = { requireApproval: boolean; privacy: Privacy };
-export type Override = { grantId: string; id: string; userId: string; deviceId: string; access?: Access; permissions?: GrantPermissions; expiresAt: number; createdAt: number };
 /** What a session may do. Input covers keyboard and mouse; elevated is Ctrl+Alt+Del and other attention keys. */
 export type Capabilities = { input: boolean; elevated: boolean; displays: boolean; clipboard: boolean; files: boolean; audio: boolean };
 
-type Stored = AuthData & { policies?: Record<string, Partial<DevicePolicy>>; overrides?: Override[] };
-type StoredGrant = Grant & { permissions?: GrantPermissions };
-
 export const defaultPolicy = (): DevicePolicy => ({ requireApproval: false, privacy: { clipboard: true, files: true, audio: true, elevated: true } });
-export const PERMISSION_KEYS = ["clipboard", "files", "elevated", "terminal"] as const;
 const PRIVACY_KEYS = ["clipboard", "files", "audio", "elevated"] as const;
-const MAX_OVERRIDE_MINUTES = 7 * 24 * 60;
-const ALL_PERMISSIONS: Required<GrantPermissions> = { clipboard: true, files: true, elevated: true, terminal: true };
-/** The permissions that act on the computer beyond watching it: they need Control. */
-export const NEEDS_CONTROL = ["files", "elevated", "terminal"] as const;
 /** The longest a person's access may be set to run: a year. */
 const MAX_ACCESS_MINUTES = 365 * 24 * 60;
 
 export function policy(d: AuthData, deviceId: string): DevicePolicy {
-  const raw = (d as Stored).policies?.[deviceId];
+  const raw = d.devicePolicies?.[deviceId];
   const base = defaultPolicy();
   if (!raw) return base;
   const privacy = { ...base.privacy };
@@ -53,63 +37,39 @@ export function policy(d: AuthData, deviceId: string): DevicePolicy {
   return { requireApproval: raw.requireApproval === true, privacy };
 }
 
-export function overrides(d: AuthData): Override[] {
-  return ((d as Stored).overrides ?? []).filter(o => o.expiresAt > Date.now());
-}
-
-export function grantFor(d: AuthData, userId: string, deviceId: string): StoredGrant | undefined {
-  return userId ? d.grants.find(g => g.accepted && g.deviceId === deviceId && g.userId === userId && active(g)) : undefined;
-}
-
-/** An override counts only on top of an active accepted grant, so revoking the grant ends it too. */
-function overrideFor(d: AuthData, userId: string, deviceId: string) {
-  const grant = grantFor(d, userId, deviceId);
-  return grant ? overrides(d).filter(o => o.grantId === grant.id && o.userId === userId && o.deviceId === deviceId) : [];
+/** What whoever holds this session has on the device now. */
+export function heldBy(d: AuthData, token: string | undefined, deviceId: string): Held | undefined {
+  return held(d, identity(token, d)?.id, deviceId);
 }
 
 /** The highest mode this browser session may stream in now, or undefined for none. */
-export function maxAccess(d: AuthData, token: string | undefined, deviceId: string): Access | undefined {
-  const person = identity(token, d);
-  if (!person || pendingApproval(d, token) || !d.devices.some(device => device.id === deviceId)) return;
-  if (administrator(d, token)) return "full";
-  const grant = grantFor(d, person.id, deviceId);
-  if (!grant) return;
-  return lower("user", overrideFor(d, person.id, deviceId).reduce<Access>((max, o) => (o.access ? higher(max, o.access) : max), grant.access));
-}
+export const maxAccess = (d: AuthData, token: string | undefined, deviceId: string): Access | undefined => heldBy(d, token, deviceId)?.access;
 
-/** Recheck before forwarding any packet at the next permission deadline, including capability-only overrides. */
+/** Whether this session has Administrative access: the computer runs its files and engine without the User's limits. */
+export const fullAccess = (d: AuthData, token: string | undefined, deviceId: string) => maxAccess(d, token, deviceId) === "full";
+
+/** Whether whoever holds this session manages the device. */
+export const managesDevice = (d: AuthData, token: string | undefined, deviceId: string) => manages(d, identity(token, d)?.id, deviceId);
+
+/** When this session's right to stream in `mode` ends by the clock (ms). */
 export function accessUntil(d: AuthData, token: string | undefined, deviceId: string, mode: Access): number {
-  const person = identity(token, d);
-  if (!person || administrator(d, token)) return Infinity;
-  const grant = grantFor(d, person.id, deviceId);
-  if (!grant) return 0;
-  const active = overrideFor(d, person.id, deviceId);
-  if (rank(grant.access) < rank(mode) && !active.some(o => o.access && rank(o.access) >= rank(mode))) return 0;
-  return active.reduce((until, o) => Math.min(until, o.expiresAt), grant.expiresAt ?? Infinity);
+  const mine = heldBy(d, token, deviceId);
+  return mine && rank(mine.access) >= rank(mode) ? mine.until : 0;
 }
 
-/** The extra permissions a session has on the device: all of them for an Owner or Admin, the grant's and overrides' for a User. */
-export function permissionsFor(d: AuthData, token: string | undefined, deviceId: string): Required<GrantPermissions> {
-  const person = identity(token, d);
-  if (!person) return { clipboard: false, files: false, elevated: false, terminal: false };
-  if (administrator(d, token)) return { ...ALL_PERMISSIONS };
-  const granted = grantPermissions(grantFor(d, person.id, deviceId) ?? ({} as Grant));
-  for (const o of overrideFor(d, person.id, deviceId)) for (const key of PERMISSION_KEYS) if (o.permissions?.[key] === true) granted[key] = true;
-  // File transfers, elevated keys and the terminal need Control, whatever is stored: a View only account has none of them.
-  const max = maxAccess(d, token, deviceId);
-  if (max !== "user" && max !== "full") for (const key of NEEDS_CONTROL) granted[key] = false;
-  granted.elevated = false;
-  return granted;
+/** The extra permissions a session has on the device. */
+export function permissionsFor(d: AuthData, token: string | undefined, deviceId: string): Permissions {
+  return heldBy(d, token, deviceId)?.permissions ?? { ...NO_PERMISSIONS };
 }
 
-/** Capabilities of a session in `mode`. Privacy limits everyone; the person's permissions and overrides limit Users. */
+/** Capabilities of a session in `mode`: the person's permissions, limited by the device's privacy. */
 export function capabilities(d: AuthData, token: string | undefined, deviceId: string, mode: Access): Capabilities {
   const { privacy } = policy(d, deviceId);
   const granted = permissionsFor(d, token, deviceId);
   const control = mode !== "view";
   return {
     input: control,
-    elevated: mode === "full" && !!administrator(d, token) && privacy.elevated,
+    elevated: mode === "full" && granted.elevated && privacy.elevated,
     displays: true,
     // Clipboard writes, file transfers and elevated keys act on the computer, so they need control.
     clipboard: control && granted.clipboard && privacy.clipboard,
@@ -119,15 +79,12 @@ export function capabilities(d: AuthData, token: string | undefined, deviceId: s
 }
 
 /**
- * Whether this session may open a terminal on the device: always for the Owner and Admins, for a User only with the
- * terminal permission and Control. Like the file manager, a terminal can't ask someone at the computer first, so a
- * device that asks for approval per connection has none for Users.
+ * Whether this session may open a terminal on the device: with the terminal permission and Control. Like the file
+ * manager, a terminal can't ask first, so on a device that asks for approval per connection only its managers have one.
  */
 export function mayTerminal(d: AuthData, token: string | undefined, deviceId: string): boolean {
-  const max = maxAccess(d, token, deviceId);
-  if (!max) return false;
-  if (administrator(d, token)) return true;
-  return max !== "view" && !policy(d, deviceId).requireApproval && permissionsFor(d, token, deviceId).terminal;
+  const mine = heldBy(d, token, deviceId);
+  return !!mine && mine.permissions.terminal && (!policy(d, deviceId).requireApproval || managesDevice(d, token, deviceId));
 }
 
 /** Whether one viewer line may pass, on top of the engine's own allowedInput check. */
@@ -136,194 +93,152 @@ export function permitsLine(caps: Capabilities, line: string) {
   return caps.input;
 }
 
-function permissionsBody(raw: unknown): GrantPermissions {
+export function permissionsBody(raw: unknown): Partial<Permissions> {
   if (raw === undefined) return {};
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new HttpError(400, "Invalid permissions.");
-  const out: GrantPermissions = {};
+  const out: Partial<Permissions> = {};
   for (const [key, value] of Object.entries(raw)) {
     if (!(PERMISSION_KEYS as readonly string[]).includes(key) || typeof value !== "boolean") throw new HttpError(400, "Unknown or invalid permission.");
-    out[key as keyof GrantPermissions] = value;
+    out[key as keyof Permissions] = value;
   }
   return out;
 }
 
-const describe = (perms: GrantPermissions) => Object.entries(perms).map(([k, v]) => `${k} ${v ? "on" : "off"}`).join(", ");
-
-/** Whoever holds the session may change who has access: the Owner or an Admin. */
-function actorOf(d: AuthData, token: string | undefined) {
-  const actor = administrator(d, token);
-  if (!actor || !d.owner) throw new HttpError(403, "Only the Owner and Admins can change permissions.");
-  return { actor, role: roleOf(d, actor.id) as Exclude<Role, "User"> };
-}
-
-/**
- * An Admin may change a User, never the Owner or another Admin (or themself): only the Owner changes an Admin.
- * `id` is the id of the account being changed. An invitation nobody has claimed has no account and counts as a User's.
- */
-function mayChange(d: AuthData, actor: Exclude<Role, "User">, id: string) {
-  if (!id) return true;
-  if (ownerUserId(d) === id) throw new HttpError(403, "The server must keep its Owner.");
-  if (actor !== "Owner" && roleOf(d, id) === "Admin") throw new HttpError(403, "Only the Owner can change an Admin.");
-}
-
-/** Drop policies and overrides of a removed device, and overrides that have ended. */
-export function prunePermissions(d: AuthData) {
-  const s = d as Stored;
-  const ids = new Set(d.devices.map(x => x.id));
-  if (s.policies) for (const id of Object.keys(s.policies)) if (!ids.has(id)) delete s.policies[id];
-  if (s.overrides) s.overrides = s.overrides.filter(o => ids.has(o.deviceId) && o.expiresAt > Date.now() && grantFor(d, o.userId, o.deviceId)?.id === o.grantId);
-}
-
-/** The switches of a grant. Everything is off unless the grant says otherwise, and a View only grant has no file transfers, elevated keys or terminal. */
-export function grantPermissions(g: Grant): Required<GrantPermissions> {
-  const own = (g as StoredGrant).permissions ?? {};
-  const control = g.access !== "view";
-  return { clipboard: own.clipboard === true, files: control && own.files === true, elevated: control && own.elevated === true, terminal: control && own.terminal === true };
+/** An end in minutes from now: null for none, undefined when the request says nothing about it. */
+function untilBody(minutes: unknown): number | null | undefined {
+  if (minutes === undefined || minutes === null) return minutes;
+  if (typeof minutes !== "number" || !Number.isInteger(minutes) || minutes < 1 || minutes > MAX_ACCESS_MINUTES)
+    throw new HttpError(400, "Choose a time from 1 minute to 1 year, or none.");
+  return Date.now() + minutes * 60_000;
 }
 
 const session = (req: IncomingMessage) => cookies(req)[config.sessionCookie];
 
-function settle(grant: Grant) {
-  grant.permissions = { ...grant.permissions, elevated: false };
-  if (grant.access !== "view") grant.access = "user";
+/** The signed-in, approved account. What it may do to the device or person is checked by each route. */
+function actorOf(d: AuthData, token: string | undefined): Person {
+  const who = identity(token, d);
+  if (!who || !d.owner || pendingApproval(d, token)) throw new HttpError(401, "Sign in again.");
+  return who;
 }
 
-function editGrant(d: AuthData, token: string | undefined, grant: Grant, access: Access | undefined, perms: GrantPermissions) {
-  if (access === "full" || perms.elevated) throw new HttpError(400, "Elevated keys require an Admin account.");
-  const current = grantPermissions(grant);
-  // File transfers, elevated keys and the terminal need Control: refused on a View only grant, and when switching to it.
-  if ((access ?? grant.access) === "view" && NEEDS_CONTROL.some(k => perms[k] === true))
-    throw new HttpError(400, "File transfers, elevated keys and the terminal need Control access.");
-  const raising = (access && rank(access) > rank(grant.access)) || PERMISSION_KEYS.some(k => perms[k] === true && !current[k]);
-  if (raising) requireStepUp(d, token);
-  if (access !== undefined) {
-    grant.access = access;
-    // Explicit access edits replace an older temporary elevation of that grant.
-    const s = d as Stored;
-    s.overrides = s.overrides?.filter(o => o.grantId !== grant.id);
-  }
-  grant.permissions = { ...grant.permissions, ...perms };
-  // Moving to View only drops what needs Control, so it doesn't come back by itself with Control later.
-  if (grant.access === "view") for (const key of NEEDS_CONTROL) grant.permissions[key] = false;
-  settle(grant);
+/** The device, when this account manages it. The same answer whether or not it exists. */
+function managed(d: AuthData, actorId: string, deviceId: string | undefined) {
+  const device = manages(d, actorId, deviceId) ? d.devices.find(x => x.id === deviceId) : undefined;
+  if (!device) throw new HttpError(403, "You don't manage this device.");
+  return device;
 }
 
-const newId = () => randomBytes(16).toString("hex");
+type Change = { access?: Access; permissions?: Partial<Permissions>; until?: number | null };
 
 /**
- * Gives the person grants for exactly these devices, or for every device and every one paired later. Devices they no
- * longer reach lose their grants; new ones copy the access, permissions and end of the grants they have. A person left
- * with no device keeps one grant with none, so their account stays (devices.ts keepPeople).
+ * Gives a person access to a device or changes what they have on it, inside an update. Every route that touches a grant
+ * comes through here, so the rule holds for all of them:
+ * - nobody changes their own access, or the device owner's, which is not a grant;
+ * - only someone above a manager changes what that manager has: the device's owner;
+ * - what is added is at most what the actor holds, in access, permissions and time, and needs a fresh confirmation;
+ * - Administrative access goes only to the Owner and Admins.
  */
-function setDevices(d: AuthData, id: string, devices: "all" | string[]) {
-  const mine = d.grants.filter(g => g.userId === id);
-  const template = mine.find(g => g.accepted) ?? mine[0];
-  if (!template) throw new HttpError(404, "User not found.");
-  const wanted = devices === "all" ? d.devices.map(x => x.id) : [...new Set(devices)];
-  if (wanted.some(id => !d.devices.some(x => x.id === id))) throw new HttpError(404, "Device not found.");
-  const all = devices === "all";
-  d.grants = d.grants.filter(g => g.userId !== id || (g.deviceId !== "" && wanted.includes(g.deviceId)));
-  for (const g of d.grants) if (g.userId === id) g.allDevices = all;
-  for (const deviceId of wanted) {
-    if (d.grants.some(g => g.userId === id && g.deviceId === deviceId)) continue;
-    d.grants.push({ ...template, id: newId(), deviceId, allDevices: all, permissions: { ...template.permissions } });
-  }
-  if (!d.grants.some(g => g.userId === id)) d.grants.push({ ...template, id: newId(), deviceId: "", allDevices: all, permissions: { ...template.permissions } });
-  prunePermissions(d);
+function setGrant(d: AuthData, token: string | undefined, actorId: string, deviceId: string, accountId: string, change: Change): string {
+  const device = managed(d, actorId, deviceId);
+  const mine = held(d, actorId, deviceId)!;
+  if (!approved(d, accountId)) throw new HttpError(404, "Choose someone with an account.");
+  if (accountId === actorId) throw new HttpError(403, "You can't change your own access.");
+  if (accountId === device.ownerId) throw new HttpError(403, "The device's owner always has access to it.");
+  const before = grantFor(d, accountId, deviceId);
+  if (before && standing(d, actorId, deviceId) <= standing(d, accountId, deviceId)) throw new HttpError(403, "Only the device's owner can change this person's access.");
+  const had = before && held(d, accountId, deviceId);
+  const access = change.access ?? before?.access;
+  if (!access) throw new HttpError(400, "Choose an access level.");
+  const wanted = change.permissions ?? {};
+  if (access === "full" && roleOf(d, accountId) === "User") throw new HttpError(400, "Administrative access is for the Owner and Admins.");
+  if (wanted.elevated && access !== "full") throw new HttpError(400, "Elevated keys come with Administrative access.");
+  if (access === "view" && NEEDS_CONTROL.some(k => wanted[k])) throw new HttpError(400, "File transfers and the terminal need Control access.");
+  // Moving to View only drops what needs Control, so it doesn't come back by itself with Control later.
+  const permissions = grantPermissions({ access, permissions: { ...(before ? grantPermissions(before) : NO_PERMISSIONS), ...wanted } });
+  const added = PERMISSION_KEYS.filter(k => permissions[k] && !had?.permissions[k]);
+  const higher = !had || rank(access) > rank(had.access);
+  if ((higher && rank(access) > rank(mine.access)) || added.some(k => !mine.permissions[k])) throw new HttpError(403, "You can't give more access than you have.");
+  // Access given by someone whose own access ends doesn't outlast it.
+  let until = change.until === undefined ? before?.expiresAt ?? null : change.until;
+  const longer = !before || (until ?? Infinity) > (before.expiresAt ?? Infinity);
+  if ((higher || added.length || longer) && (until ?? Infinity) > mine.until) until = mine.until;
+  if (higher || added.length || longer) requireStepUp(d, token);
+  const grant: Grant = { id: before?.id ?? randomBytes(16).toString("hex"), userId: accountId, deviceId, access, permissions, expiresAt: until, inviteUntil: Date.now(), accepted: true };
+  // It also answers a request still waiting for approval.
+  d.grants = [...d.grants.filter(g => g.userId !== accountId || g.deviceId !== deviceId), grant];
+  return [access === "full" ? "Administrative" : access === "user" ? "Control" : "View only", ...PERMISSION_KEYS.filter(k => k !== "elevated" && permissions[k])].join(", ");
 }
 
-/** An Admin has full access and every permission, and their grants say so. A User gets the defaults: Control and nothing extra. */
+/** Ends a person's access to a device, inside an update: a manager's by its owner, anyone else's by a manager, your own by you. */
+function endGrant(d: AuthData, actorId: string, deviceId: string, accountId: string) {
+  const own = actorId === accountId;
+  if (!own) managed(d, actorId, deviceId);
+  if (owns(d, accountId, deviceId)) throw new HttpError(403, "The device's owner always has access to it.");
+  const theirs = d.grants.filter(g => g.userId === accountId && g.deviceId === deviceId);
+  if (!theirs.length) throw new HttpError(own ? 403 : 404, own ? "You don't have access to this device." : "This person has no access to this device.");
+  if (!own && standing(d, actorId, deviceId) <= standing(d, accountId, deviceId)) throw new HttpError(403, "Only the device's owner can change this person's access.");
+  d.grants = d.grants.filter(g => !theirs.includes(g));
+}
+
+/** Changes a role and nothing else: it gives no device access. A User has Control at most, now and after a later promotion. */
 function applyRole(d: AuthData, id: string, role: MemberRole) {
-  const account = (d.members ??= []).find(m => m.id === id);
-  if (!account) throw new HttpError(409, "This person needs to sign in before their role can be changed.");
-  if (role === "Admin") account.role = "Admin"; else delete account.role;
-  for (const g of d.grants) {
-    if (g.userId !== id) continue;
-    if (role === "Admin") {
-      g.access = "full";
-      g.permissions = { ...ALL_PERMISSIONS };
-    } else {
-      g.access = "user";
-      g.permissions = { clipboard: false, files: false, elevated: false, terminal: false };
-    }
+  const account = memberAccount(d, id)!;
+  if (role === "Admin") { account.role = "Admin"; return; }
+  delete account.role;
+  for (const g of d.grants) if (g.userId === id) {
+    if (g.access === "full") g.access = "user";
+    g.permissions = { ...g.permissions, elevated: false };
   }
-  if (role === "Admin") setDevices(d, id, "all");
-  const s = d as Stored;
-  if (s.overrides) s.overrides = s.overrides.filter(o => o.userId !== id);
 }
 
-export const permissionRoutes: Routes = {
-  // One call for everything the permissions panel edits: role, access and permissions for all of a User's devices,
-  // which devices they reach, and when their access ends. Every rule is checked here, never only in the page.
-  "PUT /api/users/:id/permissions": async (req, res, params) => {
-    const body = await jsonBody<{ role?: unknown; access?: unknown; permissions?: unknown; devices?: unknown; expiresInMinutes?: unknown; grants?: unknown }>(req);
-    const role = body.role;
-    if (role !== undefined && role !== "Admin" && role !== "User") throw new HttpError(400, "Choose Admin or User.");
+/** Routes about one device, for whoever manages or owns it, whatever their role. */
+export const devicePermissionRoutes: Routes = {
+  "PUT /api/devices/:id/people/:accountId": async (req, res, params) => {
+    const body = await jsonBody<{ access?: unknown; permissions?: unknown; expiresInMinutes?: unknown }>(req);
     if (body.access !== undefined && !isAccess(body.access)) throw new HttpError(400, "Choose an access level.");
-    const permissions = permissionsBody(body.permissions);
-    const devices = body.devices;
-    if (devices !== undefined && devices !== "all" && (!Array.isArray(devices) || devices.length > 500 || devices.some(x => typeof x !== "string")))
-      throw new HttpError(400, "Choose devices.");
-    const minutes = body.expiresInMinutes;
-    if (minutes !== undefined && minutes !== null && (typeof minutes !== "number" || !Number.isInteger(minutes) || minutes < 1 || minutes > MAX_ACCESS_MINUTES))
-      throw new HttpError(400, "Choose a time from 1 minute to 1 year, or none.");
-    const edits = body.grants === undefined ? [] : Array.isArray(body.grants) ? body.grants.map((raw: unknown) => {
-      if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new HttpError(400, "Invalid device permissions.");
-      const { id, access, permissions } = raw as Record<string, unknown>;
-      if (typeof id !== "string" || (access !== undefined && !isAccess(access))) throw new HttpError(400, "Invalid device permissions.");
-      return { id, access: access as Access | undefined, permissions: permissionsBody(permissions) };
-    }) : (() => { throw new HttpError(400, "Invalid device permissions."); })();
+    const change: Change = { access: body.access as Access | undefined, permissions: permissionsBody(body.permissions), until: untilBody(body.expiresInMinutes) };
     const token = session(req);
-    const changed = update(d => {
-      const { actor, role: actorRole } = actorOf(d, token);
-      if (params.id === ownerUserId(d)) throw new HttpError(403, "The server must keep its Owner.");
-      // The person's grants, read again after every change below: some of them add or remove grants.
-      const belongs = (g: Grant) => g.userId ? g.userId === params.id : "link " + (g.invite ?? g.id) === params.id;
-      const first = d.grants.find(belongs);
-      if (!first) throw new HttpError(404, "User not found.");
-      const userId = first.userId;
-      // An unused invitation belongs to its maker: another Admin can't see it, so they can't edit it either.
-      if (!userId && actorRole !== "Owner" && first.createdBy !== actor.id) throw new HttpError(404, "User not found.");
-      mayChange(d, actorRole, userId);
-      if (userId && actor.id === userId) throw new HttpError(403, "You can't change your own access.");
-      const current = userId ? roleOf(d, userId) as MemberRole : "User";
-      if (role !== undefined && (!userId || (!memberAccount(d, userId) && !d.grants.some(g => belongs(g) && g.accepted))))
-        throw new HttpError(409, "This person needs to sign in before their role can be changed.");
-      const target = role ?? current;
-      if (role !== undefined && role !== current) {
-        // Only the Owner promotes or demotes an Admin, and promoting someone is lasting access.
-        if (actorRole !== "Owner") throw new HttpError(403, "Only the Owner can promote or demote Admins.");
-        requireStepUp(d, token);
-        applyRole(d, userId, role);
-      }
-      const touches = body.access !== undefined || Object.keys(permissions).length > 0 || devices !== undefined || edits.length > 0;
-      if (target === "Admin" && touches) throw new HttpError(400, "Admins have every permission on every device.");
-      if (body.access !== undefined || Object.keys(permissions).length) {
-        for (const grant of d.grants.filter(g => belongs(g) && active(g))) editGrant(d, token, grant, body.access as Access | undefined, permissions);
-      }
-      for (const entry of edits) {
-        const grant = d.grants.find(g => g.id === entry.id && belongs(g) && active(g));
-        if (!grant) throw new HttpError(404, "Device access not found.");
-        editGrant(d, token, grant, entry.access, entry.permissions);
-      }
-      if (devices !== undefined) {
-        if (!userId) throw new HttpError(409, "This invitation isn't claimed yet.");
-        const reach = new Set(d.grants.filter(g => g.userId === userId).map(g => g.deviceId));
-        const widens = devices === "all" ? true : (devices as string[]).some(id => !reach.has(id));
-        if (widens) requireStepUp(d, token);
-        setDevices(d, userId, devices as "all" | string[]);
-      }
-      if (minutes !== undefined) {
-        if (!userId || !d.grants.some(g => g.userId === userId && g.accepted)) throw new HttpError(409, "Approve this person's access before setting when it ends.");
-        const before = accessEnd(d, userId);
-        const until = minutes === null ? null : Date.now() + minutes * 60_000;
-        // Ending access sooner narrows it; a later end or none is lasting access and needs a fresh confirmation.
-        if (until === null ? before !== null : before === null ? false : until > before) requireStepUp(d, token);
-        setAccessEnd(d, userId, until);
-      }
-      return { journal: d.owner!.id, actor, username: usernameOf(d, userId), userId };
+    const done = update(d => {
+      const actor = actorOf(d, token);
+      const what = setGrant(d, token, actor.id, params.id!, params.accountId!, change);
+      return { journal: d.owner!.id, actor, what, label: memberLabel(d, params.accountId!), device: d.devices.find(x => x.id === params.id)!.name };
     });
-    activity(changed.journal, changed.actor.name, "User", "Permissions changed", changed.username, "", clientAddress(req), changed.userId);
+    activity(done.journal, done.actor.name, "User", `Access for ${done.label}: ${done.what}`, done.device, params.id!, clientAddress(req), params.accountId!);
+    send(res, 204);
+  },
+  "DELETE /api/devices/:id/people/:accountId": async (req, res, params) => {
+    const done = update(d => {
+      const actor = actorOf(d, session(req));
+      endGrant(d, actor.id, params.id!, params.accountId!);
+      return { journal: d.owner!.id, actor, label: memberLabel(d, params.accountId!), device: d.devices.find(x => x.id === params.id)!.name };
+    });
+    activity(done.journal, done.actor.name, "User", `Access removed for ${done.label}`, done.device, params.id!, clientAddress(req), params.accountId!);
+    send(res, 204);
+  },
+  // The device's owner hands it to the server Owner or an Admin. It is the one way, besides pairing, that an account
+  // gains a device without being granted it, so only its owner may, on purpose, after a fresh confirmation.
+  "POST /api/devices/:id/owner": async (req, res, params) => {
+    const body = await jsonBody<{ accountId?: unknown; keepAccess?: unknown }>(req);
+    if (typeof body.accountId !== "string" || typeof body.keepAccess !== "boolean") throw new HttpError(400, "Choose who gets the device and whether you keep access.");
+    const to = body.accountId;
+    const token = session(req);
+    const done = update(d => {
+      const actor = actorOf(d, token);
+      const device = owns(d, actor.id, params.id) ? d.devices.find(x => x.id === params.id) : undefined;
+      if (!device) throw new HttpError(403, "Only the device's owner can transfer it.");
+      if (to === actor.id) throw new HttpError(400, "Choose someone else.");
+      if (!approved(d, to) || roleOf(d, to) === "User") throw new HttpError(409, "A device can go to the Owner or an Admin.");
+      requireStepUp(d, token);
+      device.ownerId = to;
+      d.grants = d.grants.filter(g => g.deviceId !== device.id || (g.userId !== to && g.userId !== actor.id));
+      if (body.keepAccess) {
+        const access: Access = roleOf(d, actor.id) === "User" ? "user" : "full";
+        d.grants.push({ id: randomBytes(16).toString("hex"), userId: actor.id, deviceId: device.id, access, permissions: { clipboard: true, files: true, elevated: access === "full", terminal: true },
+          expiresAt: null, inviteUntil: Date.now(), accepted: true });
+      }
+      return { journal: d.owner!.id, actor, to: memberLabel(d, to), device: device.name };
+    });
+    activity(done.journal, done.actor.name, "Pairing", `Device transferred to ${done.to}`, done.device, params.id!, clientAddress(req), done.actor.id);
     send(res, 204);
   },
   "PUT /api/devices/:id/policy": async (req, res, params) => {
@@ -339,17 +254,15 @@ export const permissionRoutes: Routes = {
       }
     }
     const done = update(d => {
-      const { actor } = actorOf(d, session(req));
-      const device = d.devices.find(x => x.id === params.id);
-      if (!device) throw new HttpError(404, "Not found.");
+      const actor = actorOf(d, session(req));
+      const device = managed(d, actor.id, params.id);
       const before = policy(d, device.id);
       if (body.requireApproval === undefined) next.requireApproval = before.requireApproval;
       for (const key of PRIVACY_KEYS) if (body.privacy?.[key] === undefined) next.privacy[key] = before.privacy[key];
       // Narrowing needs no fresh verification. Dropping approval or allowing a blocked capability does.
       if ((before.requireApproval && !next.requireApproval) || PRIVACY_KEYS.some(k => !before.privacy[k] && next.privacy[k]))
         requireStepUp(d, session(req));
-      const s = d as Stored;
-      s.policies = { ...s.policies, [device.id]: next };
+      d.devicePolicies = { ...d.devicePolicies, [device.id]: next };
       const changes = [
         before.requireApproval !== next.requireApproval && `approval ${next.requireApproval ? "required" : "not required"}`,
         ...PRIVACY_KEYS.filter(k => before.privacy[k] !== next.privacy[k]).map(k => `${k} ${next.privacy[k] ? "allowed" : "blocked"}`),
@@ -357,86 +270,74 @@ export const permissionRoutes: Routes = {
       return { owner: d.owner!, actor, device, changes };
     });
     if (done.changes.length)
-      activity(done.owner.id, done.actor.name, "User", "Privacy and approval changed: " + done.changes.join(", "), done.device.name, done.device.id, clientAddress(req));
-    send(res, 204);
-  },
-  "PUT /api/grants/:id/permissions": async (req, res, params) => {
-    const body = await jsonBody<Record<string, unknown>>(req);
-    const { access, ...switches } = body;
-    if (access !== undefined && !isAccess(access)) throw new HttpError(400, "Choose an access level.");
-    const perms = permissionsBody(switches);
-    const done = update(d => {
-      const { actor, role } = actorOf(d, session(req));
-      const grant = d.grants.find(g => g.id === params.id) as StoredGrant | undefined;
-      if (!grant) throw new HttpError(404, "Not found.");
-      if (!grant.userId && role !== "Owner" && grant.createdBy !== actor.id) throw new HttpError(404, "Not found.");
-      mayChange(d, role, grant.userId);
-      if (grant.userId && roleOf(d, grant.userId) === "Admin") throw new HttpError(400, "Admins have every permission on every device.");
-      editGrant(d, session(req), grant, access, perms);
-      return { owner: d.owner!, actor, grant, username: usernameOf(d, grant.userId), device: d.devices.find(x => x.id === grant.deviceId) };
-    });
-    const changes = [access && access + " access", describe(perms)].filter(Boolean).join(", ");
-    if (changes)
-      activity(done.owner.id, done.actor.name, "User", `Permissions changed for ${done.username || "an unclaimed invitation"}: ${changes}`,
-        done.device?.name ?? "", done.grant.deviceId, clientAddress(req), done.grant.userId);
-    send(res, 204);
-  },
-  "POST /api/overrides": async (req, res) => {
-    const body = await jsonBody<{ deviceId: unknown; userId: unknown; access: unknown; permissions: unknown; minutes: unknown }>(req);
-    const userId = text(body.userId);
-    const deviceId = text(body.deviceId);
-    const minutes = body.minutes;
-    if (body.access !== undefined && !isAccess(body.access)) throw new HttpError(400, "Choose an access level.");
-    if (typeof minutes !== "number" || !Number.isInteger(minutes) || minutes < 1 || minutes > MAX_OVERRIDE_MINUTES)
-      throw new HttpError(400, "Choose a duration from 1 minute to 7 days.");
-    const permissions = permissionsBody(body.permissions);
-    if (!body.access && !Object.values(permissions).some(Boolean)) throw new HttpError(400, "Choose what to grant.");
-    const done = update(d => {
-      const { actor, role } = actorOf(d, session(req));
-      const device = d.devices.find(x => x.id === deviceId);
-      const grant = device && grantFor(d, userId, device.id);
-      if (!device || !grant) throw new HttpError(400, "Overrides add to an active grant. Invite this person to the device first.");
-      mayChange(d, role, userId);
-      if (permissions.elevated || body.access === "full") throw new HttpError(400, "Elevated keys require an Admin account.");
-      if (roleOf(d, userId) === "Admin") throw new HttpError(400, "Admins already have every permission.");
-      // Control is what file transfers, elevated keys and the terminal need: a temporary permission can't add them to View only.
-      if ((body.access && rank(body.access as Access) > rank(grant.access) ? body.access : grant.access) === "view" && NEEDS_CONTROL.some(k => permissions[k] === true))
-        throw new HttpError(400, "File transfers, elevated keys and the terminal need Control access.");
-      if (body.access && rank(body.access as Access) <= rank(grant.access) && !Object.values(permissions).some(Boolean))
-        throw new HttpError(400, "That person already has this access.");
-      // An override only ever adds access.
-      requireStepUp(d, session(req));
-      const now = Date.now();
-      const entry: Override = { grantId: grant.id, id: randomBytes(12).toString("hex"), userId, deviceId: device.id, createdAt: now, expiresAt: now + minutes * 60_000,
-        ...(body.access ? { access: body.access as Access } : {}), ...(Object.keys(permissions).length ? { permissions } : {}) };
-      prunePermissions(d);
-      const s = d as Stored;
-      s.overrides = [...s.overrides ?? [], entry];
-      return { owner: d.owner!, actor, device, entry, username: usernameOf(d, userId) };
-    });
-    const what = [done.entry.access && done.entry.access + " access", done.entry.permissions && describe(done.entry.permissions)].filter(Boolean).join(", ");
-    activity(done.owner.id, done.actor.name, "User", `Temporary permission for ${done.username} for ${minutes} min: ${what}`, done.device.name, done.device.id, clientAddress(req), userId);
-    send(res, 201, { id: done.entry.id, expiresAt: new Date(done.entry.expiresAt).toISOString() });
-  },
-  "DELETE /api/overrides/:id": async (req, res, params) => {
-    const done = update(d => {
-      const { actor, role } = actorOf(d, session(req));
-      const s = d as Stored;
-      const entry = s.overrides?.find(o => o.id === params.id);
-      if (!entry) throw new HttpError(404, "Not found.");
-      mayChange(d, role, entry.userId);
-      s.overrides = s.overrides!.filter(o => o !== entry);
-      return { owner: d.owner!, actor, entry, username: usernameOf(d, entry.userId), device: d.devices.find(x => x.id === entry.deviceId) };
-    });
-    activity(done.owner.id, done.actor.name, "User", `Temporary permission for ${done.username} deleted`, done.device?.name ?? "", done.entry.deviceId, clientAddress(req), done.entry.userId);
+      activity(done.owner.id, done.actor.name, "User", "Privacy and approval changed: " + done.changes.join(", "), done.device.name, done.device.id, clientAddress(req), done.actor.id);
     send(res, 204);
   },
 };
 
-/** Overrides in the dashboard snapshot: all for the Owner and Admins, a User's own otherwise. */
-export function overrideRows(d: AuthData, userId: string | undefined) {
-  return overrides(d).filter(o => userId === undefined || o.userId === userId).map(o => ({
-    id: o.id, userId: o.userId, username: usernameOf(d, o.userId), deviceId: o.deviceId, device: d.devices.find(x => x.id === o.deviceId)?.name, access: o.access,
-    permissions: o.permissions, expires: new Date(o.expiresAt).toISOString(), active: grantFor(d, o.userId, o.deviceId)?.id === o.grantId,
-  }));
-}
+/** For the Owner and Admins: one person's role, when their account ends, and what they have on devices the caller manages. */
+export const userPermissionRoutes: Routes = {
+  "PUT /api/users/:id/permissions": async (req, res, params) => {
+    const body = await jsonBody<{ role?: unknown; access?: unknown; permissions?: unknown; devices?: unknown; expiresInMinutes?: unknown; grants?: unknown }>(req);
+    const role = body.role;
+    if (role !== undefined && role !== "Admin" && role !== "User") throw new HttpError(400, "Choose Admin or User.");
+    if (body.access !== undefined && !isAccess(body.access)) throw new HttpError(400, "Choose an access level.");
+    const all: Change = { access: body.access as Access | undefined, permissions: permissionsBody(body.permissions) };
+    const devices = body.devices as string[] | undefined;
+    if (devices !== undefined && (!Array.isArray(devices) || devices.length > 500 || devices.some(x => typeof x !== "string"))) throw new HttpError(400, "Choose devices.");
+    const until = untilBody(body.expiresInMinutes);
+    if (body.grants !== undefined && !Array.isArray(body.grants)) throw new HttpError(400, "Invalid device permissions.");
+    const edits = ((body.grants ?? []) as unknown[]).map(raw => {
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new HttpError(400, "Invalid device permissions.");
+      const { id, access, permissions } = raw as Record<string, unknown>;
+      if (typeof id !== "string" || (access !== undefined && !isAccess(access))) throw new HttpError(400, "Invalid device permissions.");
+      return { id, access: access as Access | undefined, permissions: permissionsBody(permissions) };
+    });
+    const token = session(req);
+    const changed = update(d => {
+      const actor = administrator(d, token);
+      if (!actor || !d.owner) throw new HttpError(403, "Only the Owner and Admins can change people's permissions.");
+      const id = params.id!;
+      if (id === ownerUserId(d)) throw new HttpError(403, "The server must keep its Owner. Change their access on the device instead.");
+      if (id === actor.id) throw new HttpError(403, "You can't change your own access.");
+      const account = memberAccount(d, id);
+      if (!account) throw new HttpError(404, "User not found.");
+      if (!approved(d, id)) throw new HttpError(409, "Approve this person first.");
+      if (role !== undefined && role !== roleOf(d, id)) {
+        if (actor.id !== ownerUserId(d)) throw new HttpError(403, "Only the Owner can promote or demote Admins.");
+        requireStepUp(d, token);
+        applyRole(d, id, role);
+      }
+      // Only on devices the caller manages. What the person has elsewhere isn't theirs to see or change.
+      const grants = () => d.grants.filter(g => g.userId === id && g.accepted && manages(d, actor.id, g.deviceId));
+      if (all.access !== undefined || Object.keys(all.permissions!).length) for (const g of grants()) setGrant(d, token, actor.id, g.deviceId, id, all);
+      for (const edit of edits) {
+        const grant = grants().find(g => g.id === edit.id);
+        if (!grant) throw new HttpError(404, "Device access not found.");
+        setGrant(d, token, actor.id, grant.deviceId, id, edit);
+      }
+      if (devices !== undefined) {
+        for (const deviceId of devices) managed(d, actor.id, deviceId);
+        const template = grants()[0];
+        for (const g of grants()) if (!devices.includes(g.deviceId)) endGrant(d, actor.id, g.deviceId, id);
+        for (const deviceId of new Set(devices)) {
+          if (grantFor(d, id, deviceId) || owns(d, id, deviceId)) continue;
+          // A new device gets what the person has on the others, and never more than the caller has on it.
+          const mine = held(d, actor.id, deviceId)!;
+          const access = lower(all.access ?? template?.access ?? "user", mine.access);
+          const like = template ? grantPermissions({ access, permissions: { ...template.permissions, ...all.permissions } }) : grantPermissions({ access, permissions: all.permissions });
+          setGrant(d, token, actor.id, deviceId, id, { access, permissions: Object.fromEntries(PERMISSION_KEYS.map(k => [k, like[k] && mine.permissions[k]])), until: null });
+        }
+      }
+      if (until !== undefined) {
+        if (!mayManage(d, actor.id, id)) throw new HttpError(403, "Only the Owner can change when an Admin's access ends.");
+        // Ending sooner narrows access. A later end or none is lasting access and needs a fresh confirmation.
+        if ((until ?? Infinity) > (accessEnd(d, id) ?? Infinity)) requireStepUp(d, token);
+        if (until === null) delete account.expiresAt; else account.expiresAt = until;
+      }
+      return { journal: d.owner.id, actor, username: account.username };
+    });
+    activity(changed.journal, changed.actor.name, "User", "Permissions changed", changed.username, "", clientAddress(req), params.id!);
+    send(res, 204);
+  },
+};

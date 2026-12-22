@@ -25,8 +25,8 @@ const event = { op: "emergency-lock", id: "1".repeat(32), locked: true, at: Date
 
 update(d => {
   d.owner = { id: "owner", name: "Owner", username: "owner" };
-  d.devices.push({ id: deviceId, name: "Office PC", type: "desktop", settings: {}, credentialHash: hashToken(credential) },
-    { id: otherId, name: "Other PC", type: "desktop", settings: {}, credentialHash: hashToken("z".repeat(43)) });
+  d.devices.push({ id: deviceId, name: "Office PC", type: "desktop", ownerId: "owner", settings: {}, credentialHash: hashToken(credential) },
+    { id: otherId, name: "Other PC", type: "desktop", ownerId: "owner", settings: {}, credentialHash: hashToken("z".repeat(43)) });
 });
 
 after(async () => {

@@ -98,18 +98,14 @@ async function upgradeRefused(id: string, as: string) {
 /** A host record of the stream: its 16-byte id, a type byte and data. */
 const record = (id: string, type: number, ...data: number[]) => Buffer.concat([Buffer.from(id, "hex"), Buffer.from([type, ...data])]);
 
-test("a controller's 'no more viewers' keeps out only its own rank and below", () => {
-  const roles = ["User", "Admin", "Owner"] as const;
-  const expected: Record<string, boolean> = {
-    "User>User": true, "User>Admin": false, "User>Owner": false,
-    "Admin>User": true, "Admin>Admin": true, "Admin>Owner": false,
-    "Owner>User": true, "Owner>Admin": true, "Owner>Owner": true,
-  };
-  for (const blocker of roles) for (const joiner of roles)
-    assert.equal(blocks(blocker, joiner), expected[blocker + ">" + joiner], `${blocker} blocking ${joiner}`);
-  assert.equal(mayTakeIdleSeat("User", "User"), true);
-  assert.equal(mayTakeIdleSeat("Admin", "User"), false, "a lower rank never displaces a watching Admin");
-  assert.equal(mayTakeIdleSeat("Admin", "Owner"), true);
+test("a controller's 'no more viewers' keeps out only its own standing on the device and below", () => {
+  // 0: was given access. 1: manages the device. 2: owns it.
+  const kept = [[true, false, false], [true, true, false], [true, true, true]];
+  for (const blocker of [0, 1, 2] as const) for (const joiner of [0, 1, 2] as const)
+    assert.equal(blocks(blocker, joiner), kept[blocker]![joiner], `${blocker} blocking ${joiner}`);
+  assert.equal(mayTakeIdleSeat(0, 0), true);
+  assert.equal(mayTakeIdleSeat(1, 0), false, "someone who was given access never displaces a watching manager");
+  assert.equal(mayTakeIdleSeat(1, 2), true);
 });
 
 test("a watcher starts at a keyframe, and one that falls behind skips to the next", () => {

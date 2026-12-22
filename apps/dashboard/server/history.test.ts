@@ -21,7 +21,7 @@ const base = "http://127.0.0.1:" + addr.port;
 
 update(d => {
   d.owner = { id: "owner", name: "Owner", username: "owner" };
-  d.devices.push({ id: "desk", name: "Desk", type: "desktop", credentialHash: "", settings: {} } as never);
+  d.devices.push({ id: "desk", name: "Desk", type: "desktop", credentialHash: "", ownerId: "owner", settings: {} } as never);
   d.grants.push({ id: "grant", deviceId: "desk", userId: "member", access: "view", accepted: true, expiresAt: null, inviteUntil: 0 } as never);
   (d.members ??= []).push({ id: "member", username: "member", name: "member", createdAt: new Date().toISOString() });
 });
@@ -58,16 +58,16 @@ test("ended sessions list the mode they ran with, and older or invalid modes are
   assert.ok(body.events.some(e => e.kind === "security"), "the owner's sign-in is a security event");
 });
 
-test("members cannot delete or clear history, and their own list still shows only their sessions", async () => {
+test("members cannot delete or clear history, and their own list still shows only what they did", async () => {
   const mine = stream("view", true, "member");
   const ownerOnly = stream("full");
   assert.equal((await api("/api/history/sessions/" + ownerOnly, "DELETE", undefined, member)).status, 404, "members never reach the route");
   assert.equal((await api("/api/history/sessions", "DELETE", { confirm: "clear" }, member)).status, 404);
   assert.equal((await api("/api/history/sessions/" + mine, "DELETE", undefined, "")).status, 401);
   assert.ok(historyIds().includes(ownerOnly) && historyIds().includes(mine));
-  const body = await (await api("/api/dashboard", "GET", undefined, member)).json() as { history: { id: string; access: string }[]; events: unknown[] };
+  const body = await (await api("/api/dashboard", "GET", undefined, member)).json() as { history: { id: string; access: string }[]; events: { user: string; text: string }[] };
   assert.deepEqual(body.history.map(h => [h.id, h.access]), [[mine, "view"]]);
-  assert.deepEqual(body.events, []);
+  assert.deepEqual(body.events.map(e => [e.user, e.text]), [["member", "Member signed in"]], "their own sign-in, and nothing of the owner's");
 });
 
 test("the owner deletes one ended session, and the deletion is recorded with who and where", async () => {

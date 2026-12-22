@@ -9,7 +9,7 @@ import { config } from "./config.ts";
 import { cookies, HttpError, jsonBody, send, type Routes } from "./http.ts";
 import { writePrivateFile } from "./private-files.ts";
 import { dataDirOf } from "./server-config.ts";
-import { active, identity, load, memberRole, ownerUserId, type AuthData } from "./store.ts";
+import { identity, load } from "./store.ts";
 
 export const NOTE_KINDS = ["assistance", "approval", "device", "control", "presence", "security"] as const;
 export type NoteKind = typeof NOTE_KINDS[number];
@@ -114,13 +114,6 @@ export function pending(key: string) {
   ensure();
   for (const list of lists.values()) if (list.some(n => n.key === key && n.state === "pending")) return true;
   return false;
-}
-
-/** The Owner and the Admins who are administrators now (store.ts administrator): who may approve or answer requests. */
-export function administrators(d: AuthData) {
-  const owner = d.owner ? [ownerUserId(d)] : [];
-  const admins = (d.members ?? []).filter(m => memberRole(d, m.id) === "Admin" && d.grants.some(g => g.userId === m.id && g.accepted && active(g))).map(m => m.id);
-  return [...owner, ...admins];
 }
 
 /** Drops everything for a member whose account is gone. */

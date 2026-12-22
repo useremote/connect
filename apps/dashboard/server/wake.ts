@@ -1,12 +1,13 @@
-// Wake-on-LAN for paired computers that are offline. The owner only.
+// Wake-on-LAN for paired computers that are offline. For whoever manages the device with Control.
 //
 // A magic packet is a UDP broadcast, so it has to come from the sleeping computer's own network. The dashboard is
-// usually somewhere else, so it asks another of the owner's computers to send it: a relay. A request needs, in order:
-// - the owner's own sign-in session, never a member's; members never see a computer's network details either;
-// - a target that is a paired device of this dashboard (every paired device is the owner's) and is offline now;
+// usually somewhere else, so it asks another computer to send it: a relay. A request needs, in order:
+// - the person's own sign-in session, and that they manage the target and can control it (access.ts); nobody else sees a
+//   computer's network details either;
+// - a target that is offline now;
 // - network details that computer reported while it was online: its adapters' MAC addresses, IPv4 networks and what
 //   Windows says about wake. They are kept with the device and removed when the computer stops sharing them;
-// - another paired computer online now, on the same IPv4 network (same address prefix and network bits), with its
+// - another computer the same person manages, online now, on the same IPv4 network (same address prefix and network bits), with its
 //   own local opt-in "Let this computer wake others on its network" on and outside its emergency lock;
 // - at most a few requests per computer, and a few more for the dashboard, in ten minutes;
 // - room in the activity journal: the request is recorded before anything is sent.
@@ -20,15 +21,15 @@
 import { randomBytes } from "node:crypto";
 import { createSocket } from "node:dgram";
 import { networkInterfaces } from "node:os";
-import type { IncomingMessage } from "node:http";
 import { WebSocket } from "ws";
 import {
   broadcastAddress, magicPacket, normalizeMac, sameSubnet, validPrefix, WAKE_MAX_ADAPTERS, WAKE_MAX_MACS, WAKE_PORTS,
   type WakeAdapter, type WakeInfo, type WakeMedia, type WakeSupport,
 } from "@remote/shared/wake";
-import { config } from "./config.ts";
-import { cookies, HttpError, jsonBody, send, type Routes } from "./http.ts";
-import { identity, load, ownerUserId, sessionIsValid, update, type AuthData, type PairedDevice } from "./store.ts";
+import { HttpError, jsonBody, send, type Routes } from "./http.ts";
+import { load, update, type AuthData, type PairedDevice } from "./store.ts";
+import { manages } from "./access.ts";
+import { deviceManager } from "./power.ts";
 import { activity, clientAddress, powerRequested } from "./activity.ts";
 
 /** How long a relay may act on a request, and how long to wait for its answer. */
@@ -164,15 +165,6 @@ export function wakeMessage(deviceId: string, socket: WebSocket, message: string
 const reasonText = (value: unknown) =>
   typeof value === "string" && value.trim() && value.length <= 120 && !/[\u0000-\u001f]/.test(value) ? value.trim() : "No reason given.";
 
-/** The owner's own, unexpired, non-member session. */
-function owner(req: IncomingMessage) {
-  const d = load();
-  const token = cookies(req)[config.sessionCookie];
-  const person = identity(token, d);
-  if (!token || !d.owner || !sessionIsValid(token, d) || person?.id !== ownerUserId(d)) throw new HttpError(403, "Only the owner can do this.");
-  return { d, owner: d.owner };
-}
-
 const online = (d: AuthData, id: string) => {
   const dev = d.devices.find(x => x.id === id);
   const link = links.get(id);
@@ -184,13 +176,13 @@ const rank = (a: WakeAdapter) => (a.media === "wired" ? 0 : a.media === "other" 
 
 type Plan = { relay: { id: string; name: string; link: Link }; broadcast: string; macs: string[] };
 
-/** Online relays of this dashboard on one of the target's networks, best first. Never the target itself. */
-export function relaysFor(d: AuthData, target: PairedDevice): Plan[] {
+/** Online relays this person manages on one of the target's networks, best first. Never the target itself. */
+export function relaysFor(d: AuthData, target: PairedDevice, person: string): Plan[] {
   const adapters = [...(target.wake?.adapters ?? [])].sort((a, b) => rank(a) - rank(b));
   const plans: Plan[] = [];
   for (const dev of [...d.devices].sort((a, b) => a.name.localeCompare(b.name))) {
     const link = links.get(dev.id);
-    if (dev.id === target.id || !link?.relay || !online(d, dev.id)) continue;
+    if (dev.id === target.id || !link?.relay || !online(d, dev.id) || !manages(d, person, dev.id)) continue;
     const network = adapters.find(a => link.adapters.some(own => sameSubnet(own, a)));
     if (!network) continue;
     // Every adapter of the target on that network, the best ranked first and as many as a relay accepts: a computer
@@ -233,12 +225,12 @@ function directAdapter(target: PairedDevice): WakeAdapter | undefined {
 }
 
 /** Why the computer can't be woken now, or undefined when it can be asked. */
-function blocked(d: AuthData, target: PairedDevice, plans: Plan[]): string | undefined {
+function blocked(d: AuthData, target: PairedDevice, plans: Plan[], person: string): string | undefined {
   if (online(d, target.id)) return `${target.name} is already online.`;
   if (!target.wake?.adapters.length)
     return `The dashboard doesn’t know ${target.name}’s network adapter. Connect it once with an up-to-date Remote and Share system details on.`;
   if (plans.length || directAdapter(target)) return;
-  const relays = d.devices.filter(x => x.id !== target.id && links.get(x.id)?.relay && online(d, x.id));
+  const relays = d.devices.filter(x => x.id !== target.id && links.get(x.id)?.relay && online(d, x.id) && manages(d, person, x.id));
   return relays.length
     ? `No relay is on ${target.name}’s network. ${relays.map(r => r.name).join(", ")} can wake computers, but on a different network.`
     : `No computer on ${target.name}’s network can send the wake packet. Turn on “Let this computer wake others on its network” in Remote on a computer there that stays on.`;
@@ -309,11 +301,10 @@ function directDestinations(broadcast: string) {
 export const wakeRoutes: Routes = {
   // What the Wake dialog shows: whether it can be asked now, through which relay, and what may stop it working.
   "GET /api/devices/:id/wake": async (req, res, params) => {
-    const { d } = owner(req);
-    const target = d.devices.find(x => x.id === params.id);
-    if (!target) throw new HttpError(404, "Device not found.");
-    const plans = online(d, target.id) ? [] : relaysFor(d, target);
-    const reason = blocked(d, target, plans);
+    const { d, person } = deviceManager(req, params.id);
+    const target = d.devices.find(x => x.id === params.id)!;
+    const plans = online(d, target.id) ? [] : relaysFor(d, target, person.id);
+    const reason = blocked(d, target, plans, person.id);
     send(res, 200, {
       available: !reason, ...(reason ? { reason } : {}), online: online(d, target.id),
       relays: plans.map(p => ({ id: p.relay.id, name: p.relay.name })), direct: !plans.length && !!directAdapter(target),
@@ -323,25 +314,24 @@ export const wakeRoutes: Routes = {
   // Sends the magic packet through a relay, or from this server in direct mode, and reports who sent it.
   "POST /api/devices/:id/wake": async (req, res, params) => {
     const body = await jsonBody<{ confirm: boolean }>(req);
-    const { d, owner: o } = owner(req);
+    const { d, person, journal } = deviceManager(req, params.id);
     const ip = clientAddress(req);
-    const target = d.devices.find(x => x.id === params.id);
-    if (!target) throw new HttpError(404, "Device not found.");
-    const audit = (message: string) => activity(o.id, o.name, "Power", message, target.name, target.id, ip);
+    const target = d.devices.find(x => x.id === params.id)!;
+    const audit = (message: string) => activity(journal, person.name, "Power", message, target.name, target.id, ip, person.id);
     const refuse = (status: number, message: string): never => {
       audit(`Wake request refused: ${message}`);
       throw new HttpError(status, message);
     };
     if (body.confirm !== true) return refuse(400, "Confirm the request in the dialog first.");
-    const plans = online(d, target.id) ? [] : relaysFor(d, target);
-    const reason = blocked(d, target, plans);
+    const plans = online(d, target.id) ? [] : relaysFor(d, target, person.id);
+    const reason = blocked(d, target, plans, person.id);
     if (reason) return refuse(409, reason);
     const plan = plans.find(p => !p.relay.link.pending);
     if (plans.length && !plan) return refuse(409, "The relay is busy with another wake request. Try again in a few seconds.");
     const now = Date.now();
     if (recentTimes(target.id, now).length >= PER_DEVICE) return refuse(429, `Too many wake requests for ${target.name}. Wait ten minutes.`);
     if (recentTimes("", now).length >= PER_DASHBOARD) return refuse(429, "Too many wake requests. Wait ten minutes.");
-    try { powerRequested(o.id, o.name, plan ? `Wake through ${plan.relay.name}` : "Wake from the dashboard server", target.name, target.id, ip); }
+    try { powerRequested(journal, person.name, plan ? `Wake through ${plan.relay.name}` : "Wake from the dashboard server", target.name, target.id, ip); }
     catch { throw new HttpError(503, "The activity log is unavailable. The request was not sent."); }
     recent.set(target.id, [...recentTimes(target.id, now), now]);
     recent.set("", [...recentTimes("", now), now]);

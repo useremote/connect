@@ -11,11 +11,11 @@ import { config } from "./config.ts";
 import { HttpError, checkSameOrigin, cookies, send, type Routes } from "./http.ts";
 import { protectedRoutes as authRoutes, publicRoutes } from "./auth.ts";
 import { updateRoutes } from "./update.ts";
-import { mountEngine, deviceRoutes, memberDevices, revalidate } from "./devices.ts";
+import { mountEngine, deviceRoutes, serverRoutes, revalidate } from "./devices.ts";
 import { inviteRoutes, acceptRoutes, loginRoutes } from "./invites.ts";
 import { memberRoutes } from "./members.ts";
 import { historyRoutes } from "./history.ts";
-import { permissionRoutes } from "./permissions.ts";
+import { userPermissionRoutes } from "./permissions.ts";
 import { ownershipRoutes } from "./ownership.ts";
 import { accountRoutes, manageAccountRoutes } from "./accounts.ts";
 import { powerRoutes } from "./power.ts";
@@ -40,14 +40,14 @@ function findRoute(routes: Routes, method: string, path: string) {
   return null;
 }
 
-// What members may call. Admins have the full set (protectedRoutes below). The update check is theirs alone: Users
-// would only learn the server's version and errors from it, and could force checks against GitHub's rate limit
-// (update.ts checks the role again). Asking for a terminal is listed so a member's attempt is refused and recorded in
-// terminal.ts, never granted.
+// What everyone signed in may call: their own account, and everything about a device. A role says nothing about devices,
+// so each of those routes checks who owns, manages or was given that one (access.ts). A demoted account keeps managing
+// the devices it owns this way.
 const selfService = Object.fromEntries(Object.entries(authRoutes).filter(([key]) => !["PATCH /api/profile", "PUT /api/password"].includes(key)));
 const common: Routes = { ...browserRoutes, ...acceptRoutes, ...memberRoutes, ...accountRoutes, ...preferenceRoutes, ...selfService, ...terminalRoutes, ...filesRoutes, ...notificationRoutes,
-  ...Object.fromEntries(Object.entries(deviceRoutes).filter(([key]) => memberDevices.has(key))) };
-const protectedRoutes: Routes = { ...browserRoutes, ...memberRoutes, ...accountRoutes, ...manageAccountRoutes, ...preferenceRoutes, ...authRoutes, ...updateRoutes, ...deviceRoutes, ...inviteRoutes, ...acceptRoutes, ...historyRoutes, ...permissionRoutes, ...ownershipRoutes, ...powerRoutes, ...wakeRoutes, ...terminalRoutes, ...filesRoutes, ...diagnosticsRoutes, ...notificationRoutes };
+  ...powerRoutes, ...wakeRoutes, ...Object.fromEntries(Object.entries(deviceRoutes).filter(([key]) => !serverRoutes.has(key))) };
+// Administering the server, for the Owner and Admins only: accounts, invitations, settings, updates, history and pairing.
+const administration: Routes = { ...common, ...manageAccountRoutes, ...authRoutes, ...updateRoutes, ...deviceRoutes, ...inviteRoutes, ...historyRoutes, ...userPermissionRoutes, ...ownershipRoutes, ...diagnosticsRoutes };
 
 async function api(req: IncomingMessage, res: ServerResponse, path: string, url: URL) {
   const method = req.method ?? "GET";
@@ -62,7 +62,7 @@ async function api(req: IncomingMessage, res: ServerResponse, path: string, url:
   if (open) return open.handler(req, res, open.params, url);
   const actor = identity(token, data);
   if (!actor) throw new HttpError(401, "Sign in to Remote first.");
-  const route = findRoute(administrator(data, token) ? protectedRoutes : common, method, path);
+  const route = findRoute(administrator(data, token) ? administration : common, method, path);
   if (!route) throw new HttpError(404, "Not found.");
   await route.handler(req, res, route.params, url);
   // The handler has saved its change by now: record it with the address it came from.

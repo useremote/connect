@@ -19,7 +19,8 @@ const { createApp } = await import("./app.ts");
 const { issueCode, pairDevice, redeem } = await import("./pair-for-tests.ts");
 const { createSession, load, memberSession, update } = await import("./store.ts");
 const { safeNext } = await import("./http.ts");
-const { capabilities, grantPermissions } = await import("./permissions.ts");
+const { capabilities } = await import("./permissions.ts");
+const { grantPermissions } = await import("./access.ts");
 const { codeAt, newSecret } = await import("./totp.ts");
 const server = createApp().listen(0, "127.0.0.1");
 await once(server, "listening");
@@ -176,7 +177,7 @@ test("actions that create lasting access need a fresh verification; narrowing on
 
   // Invitations.
   stale();
-  const invite = { deviceId, access: "full", delivery: "copy" };
+  const invite = { deviceIds: [deviceId], access: "user", delivery: "copy" };
   const before = load().grants.length;
   await expectReverify(await api("/api/invitations", "POST", invite));
   assert.equal(load().grants.length, before, "nothing was created");
@@ -197,22 +198,21 @@ test("actions that create lasting access need a fresh verification; narrowing on
 
   // Grant permissions: turning one on needs it, turning one off doesn't.
   stale();
-  await expectReverify(await api(`/api/grants/${grantId}/permissions`, "PUT", { files: true }));
+  const person = `/api/devices/${deviceId}/people/${idOf(memberEmail)}`;
+  await expectReverify(await api(person, "PUT", { permissions: { files: true } }));
   assert.equal(grantPermissions(load().grants.find(g => g.id === grantId)!).files, false);
-  assert.equal((await api(`/api/grants/${grantId}/permissions`, "PUT", { clipboard: false })).status, 204, "narrowing is free");
-  assert.equal((await api(`/api/grants/${grantId}/permissions`, "PUT", { files: false })).status, 204, "unchanged is not widening");
+  assert.equal((await api(person, "PUT", { permissions: { clipboard: false } })).status, 204, "narrowing is free");
+  assert.equal((await api(person, "PUT", { permissions: { files: false } })).status, 204, "unchanged is not widening");
+  assert.equal((await api(person, "PUT", { expiresInMinutes: 5 })).status, 204, "ending sooner is free");
+  await expectReverify(await api(person, "PUT", { expiresInMinutes: 50 }));
+  await expectReverify(await api(person, "PUT", { expiresInMinutes: null }));
   fresh();
-  assert.equal((await api(`/api/grants/${grantId}/permissions`, "PUT", { files: true, clipboard: true })).status, 204);
-
-  // Temporary overrides only ever add access.
+  assert.equal((await api(person, "PUT", { permissions: { files: true, clipboard: true }, expiresInMinutes: null })).status, 204);
   stale();
-  const override = { deviceId, userId: idOf(memberEmail), permissions: { terminal: true }, minutes: 5 };
-  await expectReverify(await api("/api/overrides", "POST", override));
-  fresh();
-  const created = await api("/api/overrides", "POST", override);
-  assert.equal(created.status, 201);
-  stale();
-  assert.equal((await api(`/api/overrides/${(await created.json() as { id: string }).id}`, "DELETE")).status, 204, "revoking is free");
+  // Handing a device over is lasting access for someone else.
+  update(d => { d.members!.push({ id: "next-owner", username: "next-owner", name: "Next", role: "Admin", createdAt: new Date().toISOString() }); });
+  await expectReverify(await api(`/api/devices/${deviceId}/owner`, "POST", { accountId: "next-owner", keepAccess: true }));
+  assert.ok(!load().devices.some(d => d.ownerId === "next-owner"));
 
   // Device policy: blocking or requiring approval is free; allowing or dropping approval isn't.
   assert.equal((await api(`/api/devices/${deviceId}/policy`, "PUT", { requireApproval: true, privacy: { files: false } })).status, 204);
@@ -315,7 +315,7 @@ const newReader = (g: { permissions?: { elevated?: unknown } }) => g.permissions
 test("new grants save elevated: false, so an older dashboard on the same file agrees (A-1)", async () => {
   const deviceId = load().devices[0]!.id;
   fresh();
-  const res = await api("/api/invitations", "POST", { deviceId, access: "user", delivery: "copy" });
+  const res = await api("/api/invitations", "POST", { deviceIds: [deviceId], access: "user", delivery: "copy" });
   assert.equal(res.status, 201);
   const saved = JSON.parse(readFileSync(file, "utf8")).grants.at(-1);
   assert.deepEqual(saved.permissions, { clipboard: false, files: false, elevated: false, terminal: false }, "explicit, not missing");

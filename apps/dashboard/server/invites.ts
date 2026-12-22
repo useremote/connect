@@ -1,7 +1,10 @@
 // Invitations. The Owner or an Admin copies a link and sends it privately; nothing is ever mailed. The link works for
 // ten minutes and once. Whoever opens it chooses a username and sets up a way to sign in (a password, a passkey or a
-// security key), then waits for approval in Users. There are no guest links and no access without an account.
-import { prunePermissions } from "./permissions.ts";
+// security key), then waits for approval. There are no guest links and no access without an account.
+//
+// An invitation names no devices, or some that its maker manages, with at most what they hold (access.ts). Approval has
+// two parts. Letting a new person in is for the server Owner, whoever invited them, or someone who can approve one of the
+// devices they were promised; only the Owner lets in an Admin. Each device is approved by someone who could share it now.
 import { activity, clientName, clientAddress, failedSignIn } from "./activity.ts";
 import { randomBytes } from "node:crypto";
 import { openInvite as openSealed, sealInvite } from "./invite-secrets.ts";
@@ -16,14 +19,19 @@ import { clearPending, startPending, takePending } from "./pending.ts";
 import { isUsername, normalizeUsername, USERNAME_HELP } from "./usernames.ts";
 import { usernameProblem } from "./accounts.ts";
 import {
-  active, administrator, hashToken, identity, load, memberAccount, memberLabel, memberSession, newAccountId, ownerIdentity, ownerUserId, requireStepUp, update, usernameOf,
-  type Access, type AuthData, type Grant, type MemberRole, type StoredPasskey,
+  active, administrator, hashToken, identity, isAdministrator, load, memberAccount, memberLabel, memberSession, newAccountId, ownerIdentity, ownerUserId, pendingApproval,
+  requireStepUp, roleOf, update, type AuthData, type Grant, type MemberRole, type StoredPasskey,
 } from "./store.ts";
+import { grantFor, grantPermissions, isAccess, manages, mayShare, owns } from "./access.ts";
+import { removeAccount } from "./lifecycle.ts";
+import { permissionsBody } from "./permissions.ts";
 
 const invalid = () => new HttpError(403, "That invitation is invalid or expired.");
 
-/** How long an invitation link works. The Owner then has a week to approve the person who used it. */
+/** How long an invitation link works. */
 export const INVITE_MS = 10 * 60_000;
+/** How long a person who used one waits for approval before their account goes. */
+const APPROVE_MS = 7 * 86400_000;
 /** Wrong PINs an invitation takes before it is revoked. */
 export const PIN_TRIES = 3;
 const PIN = /^[A-Z0-9]{6}$/;
@@ -92,7 +100,6 @@ async function withPin<T>(req: IncomingMessage, digest: string, given: unknown, 
       const before = list[0]!.pinTries ?? 0;
       if (before >= PIN_TRIES) {
         d.grants = d.grants.filter(g => g.digest !== digest);
-        prunePermissions(d);
         return undefined;
       }
       for (const g of list) g.pinTries = before + 1;
@@ -102,10 +109,7 @@ async function withPin<T>(req: IncomingMessage, digest: string, given: unknown, 
     const right = PIN.test(pin) && await verifyPassword(digest + pin, counted.hash);
     if (!right) {
       const revoked = counted.tries >= PIN_TRIES;
-      if (revoked) update(d => {
-        d.grants = d.grants.filter(g => g.digest !== digest);
-        prunePermissions(d);
-      });
+      if (revoked) update(d => { d.grants = d.grants.filter(g => g.digest !== digest); });
       if (owner) failedSignIn(owner, "Invitation", revoked ? "Invitation deleted after wrong PINs" : "Invitation PIN refused", clientAddress(req));
       throw new HttpError(403, revoked ? "Too many wrong PINs. Ask for a new invitation." : "That PIN isn't right.", { pinTries: counted.tries });
     }
@@ -140,9 +144,12 @@ type Claimed = { owner: string; deviceIds: string[] };
 /** Makes the account, with its permanent id, and claims the invitation in one write. Log the result with logClaim once saved. */
 function createAccount(d: AuthData, digest: string, id: string, username: string, name: string, credentials: Pick<NonNullable<AuthData["members"]>[number], "password" | "passkeys">): Claimed {
   freeUsername(d, username);
-  const role = linked(d, digest)[0]?.role;
-  const claimed = claim(d, digest, id);
-  (d.members ??= []).push({ id, username, name, ...credentials, createdAt: new Date().toISOString(), ...(role === "Admin" ? { role } : {}) });
+  // Read before the claim, which takes them off the grants.
+  const { role, hours, createdBy } = linked(d, digest)[0] ?? {};
+  const claimed = claim(d, digest, id, true);
+  // The hours are the account's: they start once the person is let in.
+  (d.members ??= []).push({ id, username, name, ...credentials, createdAt: new Date().toISOString(), ...(role === "Admin" ? { role } : {}),
+    waiting: { until: Date.now() + APPROVE_MS, ...(hours ? { hours } : {}), ...(createdBy ? { createdBy } : {}) } });
   return claimed;
 }
 
@@ -248,23 +255,8 @@ export const loginRoutes: Routes = {
   },
 };
 
-/**
- * Drops sessions of people with no access left, and accounts with no grant at all: someone whose last grant was
- * revoked, or whose access ended, is removed rather than left behind with a name nobody can use.
- */
-export function pruneSessions(d: AuthData) {
-  if (d.members) {
-    const remaining = new Set(d.grants.map(g => g.userId));
-    d.members = d.members.filter(m => remaining.has(m.id));
-  }
-  for (const [id, s] of Object.entries(d.sessions)) {
-    if (s.member && !d.grants.some(g => g.userId === s.member && active(g))) delete d.sessions[id];
-  }
-}
-
 function activate(grant: Grant) {
   grant.accepted = true;
-  delete grant.digest;
   delete grant.pendingApproval;
   if (grant.hours) grant.expiresAt = Date.now() + grant.hours * 3600_000;
   delete grant.hours;
@@ -272,35 +264,111 @@ function activate(grant: Grant) {
 
 /**
  * Claims an invitation, every device it names, inside an update. Log the result with logClaim once the update is
- * saved. The link is spent either way: the account that claims it gets the access.
+ * saved. The link is spent either way: the account that claims it gets the access once it is approved.
  */
-function claim(d: AuthData, digest: string, userId: string): Claimed {
+function claim(d: AuthData, digest: string, userId: string, fresh = false): Claimed {
   const list = linked(d, digest);
-  const first = list[0];
-  if (!d.owner || !userId || ownerUserId(d) === userId || !first || list.some(g => g.accepted || !active(g))) throw invalid();
-  // Devices removed since, and devices the account already has access to, drop out.
-  const usable = list.filter(g => d.devices.some(device => device.id === g.deviceId) &&
-    !d.grants.some(other => other !== g && other.userId === userId && other.deviceId === g.deviceId && active(other)));
-  if (!usable.length) throw invalid();
+  if (!d.owner || !userId || ownerUserId(d) === userId || !list.length || list.some(g => g.accepted || !active(g))) throw invalid();
+  // Devices removed since, and devices the account already owns or has access to, drop out.
+  const usable = list.filter(g => d.devices.some(device => device.id === g.deviceId) && !grantFor(d, userId, g.deviceId) && !owns(d, userId, g.deviceId));
+  // An account needs no device. Someone who has one already gets nothing from an invitation without any.
+  if (!usable.length && !fresh) throw invalid();
   d.grants = d.grants.filter(g => g.digest !== digest || usable.includes(g));
+  // A second request for the same device replaces the first.
+  d.grants = d.grants.filter(g => g.userId !== userId || g.accepted || !usable.some(u => u.deviceId === g.deviceId));
   for (const g of usable) {
     g.userId = userId;
     // Consume the link now. Granted hours start only after approval.
     g.pendingApproval = true;
+    g.inviteUntil = Date.now() + APPROVE_MS;
+    if (fresh) delete g.hours;
     delete g.digest;
     delete g.pin;
     delete g.pinBound;
     delete g.pinTries;
     delete g.sealed;
-    // A link claimed just before it expired still leaves the Owner a full week to approve. The link itself is spent.
-    g.inviteUntil = Math.max(g.inviteUntil, Date.now() + 7 * 86400_000);
   }
   return { owner: d.owner.id, deviceIds: usable.map(g => g.deviceId) };
 }
 
 function logClaim(c: Claimed, username: string, ip: string, id: string) {
-  for (const deviceId of c.deviceIds) activity(c.owner, username, "Invite", "Requested approval", username, deviceId, ip, id);
+  for (const deviceId of c.deviceIds.length ? c.deviceIds : [""]) activity(c.owner, username, "Invite", "Requested approval", username, deviceId, ip, id);
 }
+
+/** The device requests of this account that `actor` may approve now: devices they manage, with at most what they hold. */
+function approvable(d: AuthData, actor: string, accountId: string) {
+  return d.grants.filter(g => g.userId === accountId && g.pendingApproval && active(g) && mayShare(d, actor, g.deviceId, g.access, grantPermissions(g)));
+}
+
+/** Whether `actor` may let this waiting person in. */
+function mayAdmit(d: AuthData, actor: string, accountId: string) {
+  if (actor === ownerUserId(d)) return true;
+  if (!isAdministrator(d, actor) || roleOf(d, accountId) === "Admin") return false;
+  return memberAccount(d, accountId)?.waiting?.createdBy === actor || approvable(d, actor, accountId).length > 0;
+}
+
+/** Whether `actor` has something to approve for this account now. */
+export function mayApprove(d: AuthData, actor: string, accountId: string) {
+  return memberAccount(d, accountId)?.waiting ? mayAdmit(d, actor, accountId) : approvable(d, actor, accountId).length > 0;
+}
+
+/** The accounts with something waiting for approval: new people, and people given another device. */
+export function waitingAccounts(d: AuthData) {
+  const asked = new Set(d.grants.filter(g => g.userId && g.pendingApproval && active(g)).map(g => g.userId));
+  return (d.members ?? []).filter(m => m.waiting || asked.has(m.id));
+}
+
+/**
+ * The account and requests a decision is about. The id is one request's (a grant), or an account's for everything it
+ * waits for. The account is named again in the body, so a page that is out of date never decides about someone else.
+ */
+function request(d: AuthData, req: IncomingMessage, id: string | undefined, accountId: string) {
+  const token = cookies(req)[config.sessionCookie];
+  const who = identity(token, d);
+  if (!d.owner || !who || pendingApproval(d, token)) throw invalid();
+  const one = d.grants.find(g => g.id === id && g.userId && g.pendingApproval && active(g));
+  const account = memberAccount(d, one?.userId ?? id ?? "");
+  if (!account || account.id !== accountId || account.id === who.id || (!one && account.id !== id)) throw invalid();
+  if (account.waiting && account.role === "Admin" && who.id !== ownerUserId(d)) throw new HttpError(403, "Only the Owner can approve an Admin.");
+  const mine = approvable(d, who.id, account.id);
+  if (!mayApprove(d, who.id, account.id) || (one && !mine.includes(one))) throw invalid();
+  return { owner: d.owner, token, who, account, grants: one ? [one] : mine, all: !one, label: memberLabel(d, account.id) };
+}
+
+/** Approve and decline, for whoever manages the device or may let the person in. Both record who decided. */
+export const approvalRoutes: Routes = {
+  "POST /api/invitations/:id/approve": async (req, res, params) => {
+    const accountId = text((await jsonBody<{ userId: string }>(req)).userId);
+    const done = update(d => {
+      const r = request(d, req, params.id, accountId);
+      requireStepUp(d, r.token);
+      const { waiting } = r.account;
+      if (waiting) {
+        delete r.account.waiting;
+        if (waiting.hours) r.account.expiresAt = Date.now() + waiting.hours * 3600_000;
+      }
+      for (const g of r.grants) activate(g);
+      return { ...r, devices: r.grants.map(g => g.deviceId) };
+    });
+    for (const deviceId of done.devices.length ? done.devices : [""]) activity(done.owner.id, done.who.name, "User", "Access approved", done.label, deviceId, clientAddress(req), accountId);
+    send(res, 204);
+  },
+  // Declining needs no fresh confirmation: it only takes away. A new person's account goes with the last thing they
+  // waited for. Someone with an account keeps it.
+  "POST /api/grants/:id/decline": async (req, res, params) => {
+    const accountId = text((await jsonBody<{ userId: string }>(req)).userId);
+    const done = update(d => {
+      const r = request(d, req, params.id, accountId);
+      const devices = r.grants.map(g => g.deviceId);
+      d.grants = d.grants.filter(g => !r.grants.includes(g));
+      const gone = !!r.account.waiting && (r.all || !d.grants.some(g => g.userId === accountId));
+      if (gone) removeAccount(d, accountId);
+      return { ...r, gone, devices };
+    });
+    for (const deviceId of done.devices.length ? done.devices : [""]) activity(done.owner.id, done.who.name, "User", "Access declined", done.label, deviceId, clientAddress(req), accountId);
+    send(res, 204);
+  },
+};
 
 export const acceptRoutes: Routes = {
   // A signed-in User who is given another invitation claims it here. Admin invitations make new accounts instead.
@@ -327,29 +395,19 @@ export const acceptRoutes: Routes = {
   },
 };
 
-const PERMISSION_NAMES = ["clipboard", "files", "elevated", "terminal"] as const;
-
 export const inviteRoutes: Routes = {
   "POST /api/invitations": async (req, res) => {
-    const body = await jsonBody<{ deviceId: string; deviceIds: string[]; allDevices?: boolean; access: Access; permissions?: Record<string, unknown>; hours: number; delivery: string; role?: string; pin: string }>(req);
+    const body = await jsonBody<{ deviceIds: string[]; access: unknown; permissions?: unknown; hours: number; delivery: string; role?: string; pin: string }>(req);
     const { access, hours, delivery } = body;
     const role: MemberRole = body.role === "Admin" ? "Admin" : "User";
     if (body.role !== undefined && body.role !== "Admin" && body.role !== "User") throw new HttpError(400, "Choose Admin or User.");
-    if (!access || !["full", "user", "view"].includes(access) || delivery !== "copy" ||
-        (hours !== undefined && (!Number.isInteger(hours) || hours < 1 || hours > 8760))) throw new HttpError(400, "Choose access and enter valid hours.");
-    const given = body.permissions;
-    if (given !== undefined && (!given || typeof given !== "object" || Array.isArray(given) ||
-        Object.entries(given).some(([k, v]) => !(PERMISSION_NAMES as readonly string[]).includes(k) || typeof v !== "boolean")))
-      throw new HttpError(400, "Invalid permissions.");
-    if ((body.deviceIds !== undefined && !Array.isArray(body.deviceIds)) ||
-        (body.deviceId !== undefined && body.deviceIds !== undefined) ||
-        (body.allDevices !== undefined && typeof body.allDevices !== "boolean"))
-      throw new HttpError(400, "Choose devices.");
-    const named = body.deviceIds?.map(text) ?? (body.deviceId !== undefined ? [text(body.deviceId)] : []);
-    // Admins reach every device, now and later.
-    const allDevices = body.allDevices === true || role === "Admin";
-    if (allDevices === (named.length > 0) || named.length > 500 || named.some(id => !id))
-      throw new HttpError(400, "Choose devices or select all devices.");
+    if (!isAccess(access) || delivery !== "copy" || (hours !== undefined && (!Number.isInteger(hours) || hours < 1 || hours > 8760)))
+      throw new HttpError(400, "Choose access and enter valid hours.");
+    if (access === "full" && role === "User") throw new HttpError(400, "Administrative access is for Admins.");
+    const given = permissionsBody(body.permissions);
+    // None is fine: the person gets an account, and devices later.
+    const ids = [...new Set((Array.isArray(body.deviceIds) ? body.deviceIds : [undefined]).map(text))];
+    if (ids.length > 500 || ids.some(id => !id)) throw new HttpError(400, "Choose devices, or none.");
     if (body.pin !== undefined) throw new HttpError(400, "Remote generates the PIN.");
     if (!administrator(load(), cookies(req)[config.sessionCookie])) throw invalid();
     const pin = randomBytes(3).toString("hex").toUpperCase();
@@ -360,11 +418,8 @@ export const inviteRoutes: Routes = {
     const pinHash = await hashPassword(digest + pin);
     // Sealed so the maker can copy the link and PIN again from Users. Without a key, the invite still works, once copied here.
     const sealed = sealInvite(digest, { token, pin });
-    const view = role === "User" && access === "view";
-    // File transfers, elevated keys and the terminal need Control: View only never carries them.
-    const switches = role === "Admin"
-      ? { clipboard: true, files: true, elevated: true, terminal: true }
-      : { clipboard: given?.clipboard === true, files: !view && given?.files === true, elevated: false, terminal: !view && given?.terminal === true };
+    // File transfers and the terminal need Control: View only never carries them.
+    const permissions = grantPermissions({ access, permissions: given });
     const { owner, actor, grants } = update(d => {
       const session = cookies(req)[config.sessionCookie];
       const who = administrator(d, session);
@@ -372,41 +427,21 @@ export const inviteRoutes: Routes = {
       // Only the Owner invites an Admin.
       if (role === "Admin" && !ownerIdentity(d, session)) throw new HttpError(403, "Only the Owner can invite an Admin.");
       requireStepUp(d, session);
-      const ids = named.length ? [...new Set(named)] : d.devices.map(device => device.id);
-      if (!ids.length) throw new HttpError(400, "Add a device first.");
-      if (ids.some(id => !d.devices.some(device => device.id === id))) throw new HttpError(404, "Device not found.");
-      const grants: Grant[] = ids.map(deviceId => ({
-        id: randomBytes(16).toString("hex"), deviceId, userId: "", access: role === "Admin" ? "full" : view ? "view" : "user", invite, allDevices,
+      if (ids.some(id => !manages(d, who.id, id))) throw new HttpError(403, "You can only share devices you manage.");
+      if (ids.some(id => !mayShare(d, who.id, id, access, permissions))) throw new HttpError(403, "You can't give more access than you have.");
+      const grants: Grant[] = (ids.length ? ids : [""]).map(deviceId => ({
+        id: randomBytes(16).toString("hex"), deviceId, userId: "", access, invite,
         digest, inviteUntil: now + INVITE_MS, role,
         expiresAt: null, hours, pin: pinHash, pinTries: 0, pinBound: true, createdBy: who.id, createdAt: now,
         ...(sealed ? { sealed } : {}),
-        // Explicit, so a dashboard that reads a missing value as on (before elevated keys were opt-in) agrees (A-1).
-        permissions: { ...switches },
+        permissions: { ...permissions },
       }));
-      pruneSessions(d);
       d.grants.push(...grants);
       return { owner: d.owner, actor: who, grants };
     });
-    for (const grant of grants) activity(owner.id, actor.name, "Invite", `${role} invitation created`, "Link", grant.deviceId, clientAddress(req));
+    for (const grant of grants) activity(owner.id, actor.name, "Invite", `${role} invitation created`, "Link", grant.deviceId, clientAddress(req), actor.id);
     const url = config.origin + "/invitation#" + token;
     send(res, 201, { url, pin, expiresAt: new Date(now + INVITE_MS).toISOString() });
-  },
-  "POST /api/invitations/:id/approve": async (req, res, params) => {
-    const userId = text((await jsonBody<{ userId: string }>(req)).userId);
-    const approved = update(d => {
-      const token = cookies(req)[config.sessionCookie];
-      const who = administrator(d, token);
-      if (!d.owner || !who) throw invalid();
-      const g = d.grants.find(g => g.id === params.id);
-      if (!g?.pendingApproval || !userId || g.userId !== userId || !active(g) || !d.devices.some(x => x.id === g.deviceId)) throw invalid();
-      // Only the Owner lets in a person who asked to be an Admin.
-      if (memberAccount(d, g.userId)?.role === "Admin" && !ownerIdentity(d, token)) throw new HttpError(403, "Only the Owner can approve an Admin.");
-      requireStepUp(d, token);
-      activate(g);
-      return { owner: d.owner, who, deviceId: g.deviceId, label: memberLabel(d, userId) };
-    });
-    activity(approved.owner.id, approved.who.name, "User", "Access approved", approved.label, approved.deviceId, clientAddress(req), userId);
-    send(res, 204);
   },
   "DELETE /api/invitations/:id": async (req, res, params) => {
     const revoked = update(d => {
@@ -421,11 +456,9 @@ export const inviteRoutes: Routes = {
       if (grant.role === "Admin" && !ownerIdentity(d, token)) throw new HttpError(403, "Only the Owner can cancel an Admin invitation.");
       if (!mayHandle(d, who.id, grant)) throw new HttpError(404, "Invitation not found.");
       d.grants = d.grants.filter(g => g.digest !== grant.digest);
-      pruneSessions(d);
-      prunePermissions(d);
-      return { owner: d.owner, who, grant, username: usernameOf(d, grant.userId) };
+      return { owner: d.owner, who, grant };
     });
-    activity(revoked.owner.id, revoked.who.name, "User", "Invitation cancelled", revoked.username || "Unclaimed link", revoked.grant.deviceId, clientAddress(req), revoked.grant.userId);
+    activity(revoked.owner.id, revoked.who.name, "User", "Invitation cancelled", "Unclaimed link", revoked.grant.deviceId, clientAddress(req), revoked.who.id);
     send(res, 204);
   },
   // Invitations still waiting to be used: the Owner sees every one, an Admin only their own. No token or PIN is listed.
@@ -451,7 +484,7 @@ export const inviteRoutes: Routes = {
     if (!secret) throw new HttpError(409, "This invitation can't be copied again. Delete it and create a new one.");
     res.setHeader("Cache-Control", "no-store");
     send(res, 200, what === "link" ? { url: config.origin + "/invitation#" + secret.token } : { pin: secret.pin });
-    activity(d.owner.id, who.name, "Invite", what === "link" ? "Invitation link copied" : "Invitation PIN copied", "Link", list[0].deviceId, clientAddress(req));
+    activity(d.owner.id, who.name, "Invite", what === "link" ? "Invitation link copied" : "Invitation PIN copied", "Link", list[0].deviceId, clientAddress(req), who.id);
   },
 };
 
@@ -483,7 +516,6 @@ function outstanding(d: AuthData, viewer: string) {
       createdBy: { id: first.createdBy ?? "", name: nameOf(d, first.createdBy), you: first.createdBy === viewer },
       createdAt: first.createdAt ? new Date(first.createdAt).toISOString() : undefined,
       expiresAt: new Date(first.inviteUntil).toISOString(),
-      allDevices: list.some(g => g.allDevices) || first.role === "Admin",
       devices: list.map(g => d.devices.find(x => x.id === g.deviceId)?.name).filter((n): n is string => !!n),
       pinTries: first.pinTries ?? 0,
       copyable: !!first.sealed,

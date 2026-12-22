@@ -34,7 +34,7 @@ const base = "http://127.0.0.1:" + addr.port;
 
 update(d => {
   d.owner = { id: "server", userId: "owner-id", name: "Olive Owner", username: "owner" };
-  for (const id of ["desk", "den"]) d.devices.push({ id, name: id, type: "laptop", settings: {} });
+  for (const id of ["desk", "den"]) d.devices.push({ id, name: id, type: "laptop", ownerId: "owner-id", settings: {} });
 });
 const owner = "__Host-remote_session=" + createSession(load().revision);
 
@@ -42,7 +42,7 @@ const owner = "__Host-remote_session=" + createSession(load().revision);
 function account(id: string, username: string, role: "Admin" | "User") {
   update(d => {
     (d.members ??= []).push({ id, username, name: username[0]!.toUpperCase() + username.slice(1), createdAt: new Date().toISOString(), ...(role === "Admin" ? { role } : {}) });
-    for (const device of d.devices) d.grants.push({ id: id + "-" + device.id, userId: id, deviceId: device.id, access: role === "Admin" ? "full" : "user", allDevices: true,
+    for (const device of d.devices) d.grants.push({ id: id + "-" + device.id, userId: id, deviceId: device.id, access: role === "Admin" ? "full" : "user",
       accepted: true, expiresAt: null, inviteUntil: 0, permissions: { clipboard: role === "Admin", files: role === "Admin", elevated: role === "Admin", terminal: role === "Admin" } });
   });
   return "__Host-remote_session=" + memberSession(id);
@@ -129,17 +129,25 @@ test("invitations are listed, copied and deleted only by their maker and the Own
   assert.equal((await api("/api/invitations/" + owners.id, "DELETE")).status, 204);
 });
 
-test("only an invitation's maker or the Owner can edit its permissions", async () => {
-  const mine = await invite(adminA);
-  const path = "/api/users/" + encodeURIComponent("link " + mine.id) + "/permissions";
-  const edit = { permissions: { clipboard: true } };
-  const before = JSON.stringify(grantsOf(mine).map(g => g.permissions));
-  for (const cookie of [adminB, user]) assert.notEqual((await api(path, "PUT", edit, cookie)).status, 204, "another Admin or a User can't edit it");
-  assert.equal((await api(path, "PUT", edit, adminB)).status, 404);
-  assert.equal(JSON.stringify(grantsOf(mine).map(g => g.permissions)), before, "nothing changed");
-  assert.equal((await api(path, "PUT", edit, adminA)).status, 204, "its maker can");
-  assert.equal((await api(path, "PUT", { permissions: { clipboard: false } })).status, 204, "the Owner can");
-  assert.equal((await api("/api/invitations/" + mine.id, "DELETE")).status, 204);
+test("an invitation offers at most what its maker holds, and loses a device they can no longer share", async () => {
+  update(d => { d.grants.find(g => g.id === "admin-a-desk")!.access = "user"; d.grants.find(g => g.id === "admin-a-desk")!.permissions = { files: true };
+    d.grants = d.grants.filter(g => g.id !== "admin-a-den"); });
+  const make = (body: object) => api("/api/invitations", "POST", { access: "user", delivery: "copy", deviceIds: ["desk"], ...body }, adminA);
+  assert.equal((await make({ deviceIds: ["den"] })).status, 403, "a device they don't manage");
+  assert.equal((await make({ permissions: { terminal: true } })).status, 403, "a permission they don't have");
+  const mine = await invite(adminA, { permissions: { files: true } });
+  const both = await invite(owner, { deviceIds: ["desk", "den"] });
+  // Their own access narrows: what the link promised is no longer theirs to give.
+  update(d => { d.grants.find(g => g.id === "admin-a-desk")!.permissions = { files: false }; });
+  assert.equal(grantsOf(mine).length, 0);
+  assert.equal((await preview(mine)).status, 403);
+  assert.equal(grantsOf(both).length, 2, "the Owner's link is untouched");
+  await api("/api/invitations/" + both.id, "DELETE");
+  update(d => {
+    const g = d.grants.find(g => g.id === "admin-a-desk")!;
+    Object.assign(g, { access: "full", permissions: { clipboard: true, files: true, elevated: true, terminal: true } });
+    d.grants.push({ ...structuredClone(g), id: "admin-a-den", deviceId: "den" });
+  });
 });
 
 test("the link and PIN are sealed at rest under an owner-only key, and the PIN is still checked by its hash", async () => {
@@ -252,7 +260,7 @@ test("an Admin's invitations are revoked when the Admin is deleted, expires or i
   const ending = fresh("admin-e", "emil");
   const fromExpired = await invite(ending.cookie);
   assert.equal((await preview(fromExpired)).status, 200);
-  update(d => { for (const g of d.grants) if (g.userId === "admin-e") g.expiresAt = Date.now() - 1; });
+  update(d => { d.members!.find(m => m.id === "admin-e")!.expiresAt = Date.now() - 1; });
   assert.equal((await preview(fromExpired)).status, 403, "at once, before any sweep removes the Admin");
   assert.equal((await register(fromExpired, "fromexpired")).status, 403);
   // Demoted.

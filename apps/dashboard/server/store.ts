@@ -11,6 +11,7 @@ import { config } from "./config.ts";
 import type { WakeInfo } from "@remote/shared/wake";
 import type { Channel } from "@remote/shared/releases";
 import { AUTH_SCHEMA } from "./data-dir.ts";
+import { dropDeadInvites } from "./access.ts";
 
 export interface Owner {
   /**
@@ -70,26 +71,29 @@ export interface PairedDevice {
   settings: Record<string, unknown>;
   /** Network details for Wake-on-LAN, as the computer last reported them (server/wake.ts). Owner-only. */
   wake?: WakeInfo;
-  /** The account that paired it: whoever issued the pairing code. Devices from before this was recorded are the Owner's. */
-  ownerId?: string;
+  /** The account that paired it (whoever issued the pairing code), or that its owner handed it to. See access.ts. */
+  ownerId: string;
   /** A temporary pairing: when the device is removed and its credential revoked (ms). Absent: permanent. */
   expiresAt?: number;
 }
+/**
+ * One account's access to one device, given by someone who manages it (access.ts). An unclaimed invitation is one or
+ * more grants with no account yet that share a digest; one to no device has a single grant with an empty deviceId.
+ */
 export interface Grant {
-  allDevices?: boolean;
   id: string;
   /** The id of the account this access belongs to (schema 4). Empty on an invitation nobody has claimed yet. */
   userId: string;
   deviceId: string;
   access: Access;
-  /** When access to the device ends, or null. The same on every grant of an account (setAccessEnd). */
+  /** When access to the device ends, or null. The account may end sooner (MemberAccount.expiresAt). */
   expiresAt: number | null;
   /** How long an unclaimed invitation link works, then how long the Owner has to approve a claimed one. */
   inviteUntil: number;
   digest?: string;
   accepted?: boolean;
   pendingApproval?: boolean;
-  /** Hours of access that start when the invitation is approved. */
+  /** Hours of access that start when it is approved. */
   hours?: number;
   /** Grants made by one invitation share it: one link for several devices, claimed and spent together (invites.ts). */
   invite?: string;
@@ -110,7 +114,7 @@ export interface Grant {
   createdAt?: number;
   /** The link token and PIN, sealed with AES-256-GCM (invite-secrets.ts), so the maker can copy them again. Unclaimed only. */
   sealed?: string;
-  /** The User's extra permissions (permissions.ts). New grants are saved with every switch set; see normalizeElevated. */
+  /** The person's extra permissions (access.ts). New grants are saved with every switch set; see normalizeElevated. */
   permissions?: { clipboard?: boolean; files?: boolean; elevated?: boolean; terminal?: boolean };
 }
 
@@ -128,6 +132,13 @@ export interface MemberAccount {
   createdAt: string;
   /** Admin, or User when missing. */
   role?: MemberRole;
+  /** When the account ends (ms). It is then removed with the devices it owns (lifecycle.ts). Absent: it doesn't end. */
+  expiresAt?: number;
+  /**
+   * Set while the person waits to be let in: until when, the hours their account lasts once approved, and who invited
+   * them. They can sign in and see that they wait, and nothing else.
+   */
+  waiting?: { until: number; hours?: number; createdBy?: string };
   passkeys?: StoredPasskey[];
   totp?: NonNullable<AuthData["totp"]>;
   preferences?: Record<string, unknown>;
@@ -137,6 +148,8 @@ export interface AuthData {
   devices: PairedDevice[];
   /** Revocation-only keys, indexed by hashed device ID, let an unpaired host retry a lost confirmation. */
   deviceRevocations?: Record<string, string>;
+  /** Who owned each removed device, by device id, so its history stays with them (activity.ts). */
+  removedDevices?: Record<string, string>;
   grants: Grant[];
   /** Invited people's accounts. */
   members?: MemberAccount[];
@@ -169,6 +182,8 @@ export interface AuthData {
   ownerPreferences?: Record<string, unknown>;
   /** The Owner's server policies. Missing values mean the default. */
   policies?: { adminsAddDevices?: boolean };
+  /** Privacy and approval of each device, by device id (permissions.ts). */
+  devicePolicies?: Record<string, { requireApproval?: boolean; privacy?: { clipboard?: boolean; files?: boolean; audio?: boolean; elevated?: boolean } }>;
 }
 
 /** How someone proved who they are: a passkey or security key, a password with an authenticator code, or a password alone. */
@@ -226,7 +241,9 @@ export function load(): AuthData {
       normalizeElevated(data);
       // Unclaimed legacy links have no server-generated, invite-bound PIN.
       data.grants = (data.grants ?? []).filter(g => !g.digest || g.pinBound === true);
+      // Administrative access is for the Owner and Admins. Whatever the file says, a User has Control at most.
       const admins = new Set(data.members?.filter(m => m.role === "Admin").map(m => m.id));
+      if (data.owner) admins.add(ownerUserId({ owner: data.owner }));
       for (const g of data.grants) {
         if (g.userId ? admins.has(g.userId) : g.role === "Admin") continue;
         if (g.access === "full") g.access = "user";
@@ -236,8 +253,6 @@ export function load(): AuthData {
       delete (data as { sso?: unknown }).sso;
       // Temporary remote support was removed, and with it the Help others permission.
       for (const m of data.members ?? []) delete (m as { helpOthers?: unknown }).helpOthers;
-      // Devices paired before ownership was recorded belong to the Owner.
-      if (data.owner) for (const device of data.devices ?? []) device.ownerId ??= ownerUserId({ owner: data.owner });
       // Existing files predate revisions. Keep their sessions valid until an edit.
       cached = { key, data: { ...empty(), ...data, revision: data.revision ?? data.owner?.id ?? "" } };
     }
@@ -246,29 +261,6 @@ export function load(): AuthData {
     if ((e as NodeJS.ErrnoException).code === "ENOENT") return empty();
     throw e;
   }
-}
-
-/** Whether this account may hand out invitations now: the Owner, or an Admin whose access was approved and hasn't ended. */
-export function mayInvite(data: AuthData, id: string | undefined): boolean {
-  if (!id || !data.owner) return false;
-  if (id === ownerUserId(data)) return true;
-  return memberRole(data, id) === "Admin" && data.grants.some(g => g.userId === id && g.accepted && active(g));
-}
-
-/**
- * Unclaimed invitations that can no longer be used are gone the moment they stop working, on every load, so no request
- * sees them: links past their ten minutes, links whose maker was deleted, demoted or whose access ended, Admin links whose
- * maker is no longer the Owner, and links from before the maker was recorded. The next save writes the result.
- */
-export function dropDeadInvites(data: AuthData, now = Date.now()): AuthData {
-  const grants = data.grants;
-  if (!grants.some(g => g.digest && !g.userId)) return data;
-  data.grants = grants.filter(g => {
-    if (!g.digest || g.userId) return true;
-    if (g.inviteUntil <= now || !g.createdBy) return false;
-    return g.role === "Admin" ? g.createdBy === ownerUserId(data) : mayInvite(data, g.createdBy);
-  });
-  return data;
 }
 
 function save(data: AuthData) {
@@ -343,7 +335,7 @@ export function identity(token: string | undefined, data = load()): Person | nul
   if (session.member === undefined) return { id: ownerUserId(data), username: data.owner.username, name: data.owner.name };
   const id = session.member;
   const account = memberAccount(data, id);
-  if (!id || id === ownerUserId(data) || !account || !data.grants.some(g => g.userId === id && active(g))) return null;
+  if (!account || !openAccount(account)) return null;
   return { id, username: account.username, name: account.name || account.username };
 }
 
@@ -357,39 +349,38 @@ export function roleOf(data: AuthData, id: string): Role {
   return data.owner && ownerUserId(data) === id ? "Owner" : memberRole(data, id);
 }
 
-/** The role of whoever holds this session, or undefined when it is no one's. */
-export function sessionRole(data: AuthData, token: string | undefined): Role | undefined {
-  const who = identity(token, data);
-  return who ? roleOf(data, who.id) : undefined;
+/** Whether an account can sign in at all: it hasn't ended, and if it waits for approval, that hasn't lapsed. */
+const openAccount = (m: MemberAccount, now = Date.now()) => !(m.expiresAt !== undefined && m.expiresAt <= now) && !(m.waiting && m.waiting.until <= now);
+
+/** Whether this account is let in and current: the Owner, or a member who was approved and hasn't ended. */
+export function approved(data: AuthData, id: string | undefined): boolean {
+  if (!id || !data.owner) return false;
+  if (id === ownerUserId(data)) return true;
+  const account = memberAccount(data, id);
+  return !!account && !account.waiting && openAccount(account);
 }
 
+/** Whether whoever holds this session still waits to be let in. */
 export function pendingApproval(data: AuthData, token: string | undefined) {
   const id = token ? data.sessions[hashToken(token)]?.member : undefined;
-  if (!id || !identity(token, data)) return false;
-  const grants = data.grants.filter(g => g.userId === id && active(g));
-  return grants.some(g => g.pendingApproval) && !grants.some(g => g.accepted);
+  return !!id && !!memberAccount(data, id)?.waiting && !!identity(token, data);
 }
 
-/** The Owner, or an Admin whose access was approved and hasn't ended. Admins have full control of every device. */
+/** The Owner, or an approved Admin: who administers the server. It says nothing about devices (access.ts). */
+export function isAdministrator(data: AuthData, id: string | undefined): boolean {
+  return approved(data, id) && roleOf(data, id!) !== "User";
+}
+
+/** Whoever holds this session, when they administer the server. */
 export function administrator(data: AuthData, token: string | undefined) {
   const who = identity(token, data);
-  if (!who) return undefined;
-  if (who.id === ownerUserId(data)) return who;
-  if (memberRole(data, who.id) === "Admin" && data.grants.some(g => g.userId === who.id && g.accepted && active(g))) return who;
+  return who && isAdministrator(data, who.id) ? who : undefined;
 }
 
 /** Only the Owner's own session. */
 export function ownerIdentity(data: AuthData, token: string | undefined) {
   const who = identity(token, data);
   return who && who.id === ownerUserId(data) ? who : undefined;
-}
-
-/**
- * Who may end whose session: the Owner anyone's, an Admin a User's, and anyone their own. A User can end no one
- * else's. `same` is true when both sessions belong to one account.
- */
-export function mayDisconnect(actor: Role, target: Role, same: boolean) {
-  return same || actor === "Owner" || (actor === "Admin" && target === "User");
 }
 
 /** The member account with this id. Never looks anyone up by username: see accountByUsername for sign-in. */
@@ -421,52 +412,13 @@ export function memberLabel(data: AuthData, id: string) {
   return !name || name === username ? username || "an account that was removed" : name + " (" + username + ")";
 }
 
+/** Whether a grant still counts: accepted and not ended, or within the time to be claimed and approved. */
 export function active(g: Grant) {
   return (g.expiresAt === null || g.expiresAt > Date.now()) && (g.accepted || g.inviteUntil > Date.now());
 }
 
-/**
- * When this person's access ends, or null for no end. Every device grant of an account carries the same end (see
- * setAccessEnd), so the latest stands for the account. An account with any grant that doesn't end doesn't end.
- */
-export function accessEnd(data: AuthData, id: string): number | null {
-  const grants = data.grants.filter(g => g.userId === id && g.accepted);
-  if (!grants.length || grants.some(g => g.expiresAt === null)) return null;
-  return Math.max(...grants.map(g => g.expiresAt!));
-}
-
-/** The hours of access an account still waiting for approval will get once approved. */
-export function accessHours(data: AuthData, id: string): number | undefined {
-  return data.grants.find(g => g.userId === id && !g.accepted && g.hours)?.hours;
-}
-
-/** Sets the same end on every grant of the account, or none. The Owner has no grants and is never given one. */
-export function setAccessEnd(data: AuthData, id: string, until: number | null) {
-  for (const g of data.grants) if (g.userId === id) {
-    g.expiresAt = until;
-    delete g.hours;
-  }
-}
-
-/**
- * Revokes what has expired, inside an update: an account's ended grants go, and an account left with none is
- * removed with its sessions. Returns who lost access so the caller records it once the update is saved.
- */
-export function expireAccess(data: AuthData, now = Date.now()): { id: string; username: string; name: string; devices: string[]; removed: boolean }[] {
-  const ended = data.grants.filter(g => g.accepted && g.userId && g.expiresAt !== null && g.expiresAt <= now);
-  if (!ended.length) return [];
-  data.grants = data.grants.filter(g => !ended.includes(g));
-  return [...new Set(ended.map(g => g.userId))].map(id => {
-    const removed = !data.grants.some(g => g.userId === id);
-    const username = usernameOf(data, id);
-    const name = memberAccount(data, id)?.name || username;
-    if (removed) {
-      data.members = data.members?.filter(m => m.id !== id);
-      for (const [key, s] of Object.entries(data.sessions)) if (s.member === id) delete data.sessions[key];
-    }
-    return { id, username, name, removed, devices: ended.filter(g => g.userId === id).map(g => g.deviceId) };
-  });
-}
+/** When this account ends, or null for no end. A grant may end sooner. */
+export const accessEnd = (data: AuthData, id: string): number | null => memberAccount(data, id)?.expiresAt ?? null;
 
 /**
  * Signs a member in, by the id of their account. `claim` runs first inside the write (a new account is made there).
@@ -478,11 +430,11 @@ export function memberSession(id: string, claim?: (d: AuthData) => void, ip = ""
     if (expectHash !== undefined && memberAccount(d, id)?.password?.hash !== expectHash)
       throw new HttpError(401, "Sign in again with your current password.");
     claim?.(d);
-    if (!d.owner || !memberAccount(d, id) || !d.grants.some(g => g.userId === id && active(g))) throw new HttpError(403, "No current invitation.");
+    const member = memberAccount(d, id);
+    if (!d.owner || !member || !openAccount(member)) throw new HttpError(403, "No current invitation.");
     const now = Date.now();
     d.sessions[hashToken(token)] = { client, member: id, createdAt: now, verifiedAt: now, ...(how ? { verifiedWith: how } : {}), expiresAt: now + config.sessionMs };
-    const account = memberAccount(d, id)!;
-    return { owner: d.owner, name: account.name || account.username };
+    return { owner: d.owner, name: member.name || member.username };
   });
   activity(done.owner.id, done.name, "Sign-in", "Member signed in", "", "", ip, id);
   return token;

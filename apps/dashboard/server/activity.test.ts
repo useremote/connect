@@ -249,8 +249,18 @@ test("routine events are capped as they are recorded and listed apart, so they c
   assert.ok(events.filter(e => e.text === "Member signed in" || e.text === "Signed out").length <= 200, "routine rows have their own budget");
 });
 
-test("members see no events", () => {
-  assert.deepEqual(records("owner", "member").events, []);
+test("each reader sees their own events and those of the devices they manage", () => {
+  activity("owner", "Ann", "Session", "Session started", "Desk", "d-ann", "203.0.113.1", "ann");
+  activity("owner", "Ben", "Session", "Session started", "Den", "d-ben", "203.0.113.2", "ben");
+  activity("owner", "Ben", "Pairing", "Device paired", "Den", "d-ben", "203.0.113.2", "ben");
+  activity("owner", "Ben", "Invite", "User invitation created", "Link", "", "203.0.113.2", "ben");
+  const see = (view: object) => records("owner", { person: "nobody", administrator: false, server: false, devices: [], others: ["d-ann", "d-ben"], ...view })
+    .events.filter(e => /^d-|^$/.test(e.deviceId) && ["Ann", "Ben"].includes(e.user)).map(e => `${e.user} ${e.tag}`).sort();
+  assert.deepEqual(records("owner", { person: "nobody", administrator: false, server: false, devices: [], others: [] }).events, [], "a stranger sees nothing");
+  assert.deepEqual(see({ person: "ann" }), ["Ann Session"]);
+  assert.deepEqual(see({ person: "ann", devices: ["d-ben"], others: ["d-ann"] }), ["Ann Session", "Ben Pairing", "Ben Session"], "and everything on a device they manage");
+  assert.deepEqual(see({ administrator: true }), ["Ben Invite"], "an Admin sees the server's events, not other people's devices");
+  assert.deepEqual(see({ administrator: true, server: true }), ["Ben Invite", "Ben Pairing"], "the server Owner sees devices come and go, not who used them");
 });
 
 test("journals from before refused sign-ins were grouped by network gain the column and keep every row", () => {
