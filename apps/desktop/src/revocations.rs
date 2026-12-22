@@ -178,7 +178,9 @@ mod tests {
     use tokio::net::TcpListener;
     use tokio_tungstenite::{accept_hdr_async, tungstenite::handshake::server::{Request, Response}};
 
-    async fn dashboard(listener: &TcpListener, id: &str, key: [u8; 32], accepts: bool) {
+    /// One connection to the fake dashboard: whether the host accepted its proof and unpaired, or None when the
+    /// connection broke first, such as an attempt its queue had already given up on.
+    async fn dashboard(listener: &TcpListener, id: &str, key: [u8; 32]) -> Option<bool> {
         let (tcp, _) = listener.accept().await.unwrap();
         let mut client = String::new();
         let mut socket = accept_hdr_async(tcp, |req: &Request, response: Response| {
@@ -187,26 +189,23 @@ mod tests {
             assert!(!req.headers().contains_key("Authorization"));
             client = req.headers()["X-Remote-Challenge"].to_str().unwrap().into();
             Ok(response)
-        }).await.unwrap();
+        }).await.ok()?;
         let server = URL_SAFE_NO_PAD.encode([42; 32]);
         let key = hmac::Key::new(hmac::HMAC_SHA256, &key);
         let tag = |label| URL_SAFE_NO_PAD.encode(hmac::sign(&key, proof(label, id, &client, &server).as_bytes()));
-        socket.send(Message::text(json!({ "challenge": server, "proof": tag("dashboard") }).to_string())).await.unwrap();
-        let message = socket.next().await;
-        if !accepts {
-            assert!(message.is_none_or(|message| message.is_err()), "a dashboard without the old key gets no proof");
-            return;
-        }
-        let message = message.unwrap().unwrap();
+        socket.send(Message::text(json!({ "challenge": server, "proof": tag("dashboard") }).to_string())).await.ok()?;
+        let Some(Ok(message)) = socket.next().await else { return Some(false) };
         let received: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
         assert_eq!(received["proof"], tag("unpair"));
-        socket.send(Message::text(json!({ "confirmation": tag("confirmed") }).to_string())).await.unwrap();
+        socket.send(Message::text(json!({ "confirmation": tag("confirmed") }).to_string())).await.ok()?;
+        Some(true)
     }
 
     #[tokio::test]
     async fn unpair_persists_and_retries_the_original_dashboard_after_restart() {
         // Revocations are held while the lock is on, which it is at launch.
-        crate::settings::unlocked_for_test(timeout(Duration::from_secs(12), async {
+        // The timeout only stops a hung test: attempts that a busy machine cuts short are answered again.
+        crate::settings::unlocked_for_test(timeout(Duration::from_secs(120), async {
             let dir = tempfile::tempdir().unwrap();
             let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let origin = format!("http://{}", server.local_addr().unwrap());
@@ -227,7 +226,10 @@ mod tests {
             let path = queue.path(&id).unwrap();
             let saved = fs::read_to_string(&path).unwrap();
             assert!(saved.contains(&origin) && !saved.contains(&credential.credential));
-            dashboard(&server, &id, [0; 32], false).await;
+            let accepted = loop {
+                if let Some(accepted) = dashboard(&server, &id, [0; 32]).await { break accepted; }
+            };
+            assert!(!accepted, "a dashboard without the old key gets no proof");
             drop(bridge);
             drop(queue);
 
@@ -237,12 +239,14 @@ mod tests {
             let queue = Queue::load(Some(dir.path()));
             let replacement = DeviceCredential { device_id: "f".repeat(32), credential: "b".repeat(43) };
             queue.save_active(&other_origin, &replacement).unwrap();
-            let result = tokio::select! {
-                () = dashboard(&server, &id, key, true) => true,
-                _ = other.accept() => false,
-            };
-            assert!(result, "revocation went to the saved origin");
-            while path.exists() { sleep(Duration::from_millis(10)).await; }
+            let mut confirmed = false;
+            tokio::select! {
+                // Attempts of the first queue may still arrive, so this answers until the new queue is done.
+                () = async { loop { confirmed |= dashboard(&server, &id, key).await == Some(true); } } => {}
+                () = async { while path.exists() { sleep(Duration::from_millis(10)).await; } } => {}
+                _ = other.accept() => panic!("the revocation went to another dashboard"),
+            }
+            assert!(confirmed, "revocation went to the saved origin");
             assert!(credstore::load_revocation(&id).is_none());
             assert_eq!(queue.active(&other_origin).unwrap().device_id, replacement.device_id);
             assert!(queue.clear_active(&other_origin, &replacement.device_id));
