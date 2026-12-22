@@ -201,6 +201,16 @@ function tail(file: string, lines = 20) {
   }
 }
 
+/** The first port from `from` up that every host can listen on, or `from` when none of the next 20 can. */
+export async function freePort(from: number, hosts: string[]): Promise<number> {
+  for (let port = from; port < from + 20 && port <= 65535; port++) {
+    const busy = await Promise.all(hosts.map((h) => tryListen(port, h)));
+    // EACCES is how Windows refuses a port it has reserved.
+    if (!busy.some((e) => e === "EADDRINUSE" || e === "EACCES")) return port;
+  }
+  return from;
+}
+
 /** Starts the server in the background and waits until it serves. Returns its status. */
 export async function startServer(paths: Paths, env: NodeJS.ProcessEnv = process.env): Promise<{ already: boolean; status: Status }> {
   const current = serverState(paths.dataDir);
@@ -222,7 +232,7 @@ export async function startServer(paths: Paths, env: NodeJS.ProcessEnv = process
   const busy = await tryListen(net.port, net.host);
   if (busy === "EADDRINUSE") {
     const who = await portOwner(net.port);
-    throw new CliError(`Port ${net.port} is in use by ${who || "another program"}. Stop it, or run "remote-server config set port <number>".`);
+    throw new CliError(`Port ${net.port} is in use by ${who || "another program"}. Close that program, or choose another port in Settings.`);
   }
   rmSync(join(paths.dataDir, STOP_FILE), { force: true });
   // A new start answers an earlier crash but keeps what it was, for status and diagnose. The new server's own records

@@ -86,21 +86,20 @@ impl Power {
     }
 }
 
+/// Each way to reach the server: value, choice, what it means, and the short name.
 pub const MODES: [(&str, &str, &str, &str); 3] = [
-    ("local", "This computer only", "Open the dashboard on this computer. Other computers can't reach it.", "This computer only"),
-    (
-        "lan",
-        "Computers on my home network",
-        "Computers on the same network open it over a secure connection. Browsers warn once about its certificate.",
-        "Your home network",
-    ),
+    ("lan", "Other devices at home", "Devices on your home network. Browsers warn once about its certificate.", "Your home network"),
     (
         "proxy",
-        "From anywhere, through my own address",
-        "Use your own web address with Tailscale, Cloudflare Tunnel or a reverse proxy pointed at this computer.",
-        "Your own address",
+        "Anywhere, with my own web address",
+        "For an address you set up yourself with Tailscale, Cloudflare Tunnel or a reverse proxy.",
+        "Your web address",
     ),
+    ("local", "Only this computer", "Nothing else can reach it.", "This computer only"),
 ];
+
+/// Said before Windows asks to change its firewall.
+pub const FIREWALL_NOTE: &str = "Windows asks once to let your other devices reach this computer. Choose Yes.";
 
 pub fn mode_short(mode: &str) -> &'static str {
     MODES.iter().find(|m| m.0 == mode).map_or("", |m| m.3)
@@ -156,6 +155,7 @@ pub enum Msg {
     OpenDashboard(String),
     SetupMode(String),
     SetupUrl(String),
+    SetupAtSignIn,
     SetupGo,
     SetupDone,
     RunChecks,
@@ -223,7 +223,10 @@ impl Draft {
 
 #[derive(Default)]
 pub struct SetupState {
+    /// The choice made, or empty for the default (see [`ServerView::setup_mode`]).
     pub mode: String,
+    /// Start with Windows is on unless switched off.
+    pub manual_start: bool,
     pub url: String,
     pub error: String,
     pub working: bool,
@@ -339,7 +342,7 @@ impl ServerView {
             restart_needed: false,
             stop_open: false,
             gave_up: false,
-            setup: SetupState { mode: "local".into(), ..Default::default() },
+            setup: SetupState::default(),
             fixing: None,
             confirm: None,
             log_query: String::new(),
@@ -390,6 +393,15 @@ impl ServerView {
 
     pub fn windows(&self) -> bool {
         self.server.windows()
+    }
+
+    /// The first run's choice: the home network when this computer is on one.
+    pub fn setup_mode(&self) -> &str {
+        match &self.setup.mode {
+            m if !m.is_empty() => m,
+            _ if self.config.as_ref().is_some_and(|c| c.primary_address.is_some()) => "lan",
+            _ => "local",
+        }
     }
 
     pub fn dirty(&self) -> bool {
@@ -635,7 +647,10 @@ impl ServerView {
             Op::Setup => {
                 self.setup.working = false;
                 match r {
-                    Ok(v) => self.setup.result = Some(parse(v).unwrap_or_default()),
+                    Ok(v) => {
+                        self.setup.result = Some(parse(v).unwrap_or_default());
+                        self.run_checks();
+                    }
                     Err(e) => self.fail("Remote Server didn't start", e),
                 }
             }
@@ -795,7 +810,13 @@ impl ServerView {
                 self.act(Power::Stopping, &["stop"], "Server stopped", "The server didn't stop");
             }
             Msg::StopCancel => self.stop_open = false,
-            Msg::RestartServer => self.act(Power::Restarting, &["restart"], "Server restarted", "The server didn't restart"),
+            Msg::RestartServer => {
+                let mut args = vec!["restart"];
+                if self.st.saved.mode == "lan" {
+                    args.push("--firewall");
+                }
+                self.act(Power::Restarting, &args, "Server restarted", "The server didn't restart");
+            }
             Msg::OpenDashboard(url) => self.call(Op::Open("The dashboard didn't open"), "open_url", json!({ "url": url })),
             Msg::SetupMode(m) => {
                 ctl.focus(Some(&format!("setup-mode-{m}")));
@@ -806,19 +827,25 @@ impl ServerView {
                 self.setup.url = u;
                 self.setup.error.clear();
             }
+            Msg::SetupAtSignIn => self.setup.manual_start = !self.setup.manual_start,
             Msg::SetupGo => {
                 if self.setup.working {
                     return;
                 }
-                if self.setup.mode == "proxy" {
+                let mode = self.setup_mode().to_string();
+                if mode == "proxy" {
                     self.setup.error = url_error(&self.setup.url);
                     if !self.setup.error.is_empty() {
                         return;
                     }
                 }
                 self.setup.working = true;
-                let mut args = vec!["setup".to_string(), "--mode".into(), self.setup.mode.clone(), "--start".into()];
-                if self.setup.mode == "proxy" {
+                let sign_in = if self.setup.manual_start { "off" } else { "on" };
+                let mut args: Vec<String> = ["setup", "--mode", &mode, "--start", "--at-sign-in", sign_in].map(String::from).into();
+                if mode == "lan" {
+                    args.push("--firewall".into());
+                }
+                if mode == "proxy" {
                     args.push("--public-url".into());
                     args.push(self.setup.url.trim().into());
                 }

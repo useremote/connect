@@ -148,7 +148,7 @@ fn segmented(cx: &mut Cx<Msg>, key: &str, legend: Option<&str>, options: &[(Stri
 fn mode_choice(cx: &mut Cx<Msg>, key: &str, value: &str, pick: impl Fn(&str) -> Msg) -> Node {
     let r = Radio::new(MODES.iter().map(|m| RadioItem::new(m.1, m.0).description(m.2)).collect())
         .appearance(RadioAppearance::Card)
-        .legend("How should the dashboard be reached?")
+        .legend("Who should be able to reach this server?")
         .value(value);
     remote_ui::radio(cx, key, r, |i| pick(MODES[i].0))
 }
@@ -308,7 +308,7 @@ fn restart_banner(v: &ServerView, cx: &mut Cx<Msg>) -> Option<Node> {
             Tone::Alert,
             "warning-circle",
             "Restart the server to use the new network settings",
-            None,
+            (v.windows() && v.st.saved.mode == "lan").then(|| text("Windows may ask to let your other devices through. Choose Yes.")),
             vec![banner_btn("apply-now", Tone::Alert, banner_action(Tone::Alert, false, "Apply now", Some("arrow-clockwise"), false, false))],
         )
     })
@@ -339,6 +339,17 @@ fn overview(v: &ServerView, cx: &mut Cx<Msg>, s: &Status) -> Vec<Node> {
         ));
     }
     out.extend(restart_banner(v, cx));
+    let blocked = v.checks.as_deref().unwrap_or_default().iter().find(|c| c.id == "firewall" && fixable(c));
+    if let (Some(check), false) = (blocked, v.fixing.is_some()) {
+        cx.on_click("allow-firewall", Msg::FixAsk(vec![check.clone()]));
+        out.push(banner(
+            Tone::Alert,
+            "warning-circle",
+            "Windows Firewall is blocking your other devices",
+            None,
+            vec![banner_btn("allow-firewall", Tone::Alert, banner_action(Tone::Alert, false, "Allow", None, false, false))],
+        ));
+    }
     if s.stopped_unexpectedly {
         cx.on_click("open-logs", Msg::Go(Page::Logs));
         let (title, desc) = if v.gave_up {
@@ -444,15 +455,29 @@ fn setup(v: &ServerView, cx: &mut Cx<Msg>, c: &ConfigInfo) -> Node {
             rows.push(setup_code(v, cx, code));
         }
         rows.push(action_row(cx, "Create the owner account in the dashboard, then add your computers there.", None, vec![btn("setup-done", button("Done"))]));
+        if r.firewall.as_ref().is_some_and(|f| f.state == "blocked") {
+            items.push(banner(
+                Tone::Alert,
+                "warning-circle",
+                "Windows Firewall is blocking your other devices",
+                Some(text("Choose Done, then Allow to try again.")),
+                vec![],
+            ));
+        }
         items.push(section("Remote Server is running", None, rows));
     } else {
-        let mode = v.setup.mode.as_str();
+        let mode = v.setup_mode();
         let no_network = mode == "lan" && c.primary_address.is_none();
         let mut box_ = vec![mode_choice(cx, "setup-mode", mode, |m| Msg::SetupMode(m.into()))];
         if mode == "proxy" {
             box_.push(field(cx, "setup-url", Some("Your address"), &v.setup.url, Some("https://remote.example.com"), &v.setup.error, Msg::SetupUrl));
         }
         items.push(layer("grid gap-4 p-4", box_));
+        let sign_in = if v.windows() { "Start with Windows" } else { "Start when I sign in" };
+        items.push(layer("p-0", vec![setting_row(cx, "setup-startup", sign_in, !v.setup.manual_start, Msg::SetupAtSignIn)]));
+        if mode == "lan" && !no_network && v.windows() {
+            items.push(el("p").class("m-0 text-sm text-kumo-subtle").text(FIREWALL_NOTE).into());
+        }
         if no_network {
             items.push(banner(Tone::Alert, "warning-circle", "This computer isn't connected to a network", None, vec![]));
         }

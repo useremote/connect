@@ -16,7 +16,7 @@ import { holdMaintenance, MaintenanceError } from "../../dashboard/server/mainte
 import { PrivateFileError, writePrivateFile } from "../../dashboard/server/private-files.ts";
 import { applyFix, FIXES, FixError, redact, redactText, runDiagnostics, type Check, type Context } from "../../dashboard/server/diagnostics.ts";
 import { LOG_FILE } from "../../dashboard/server/managed.ts";
-import { CliError, currentCrash, lastCrash, serverState, startServer, stopServer, type Paths } from "./lifecycle.ts";
+import { CliError, currentCrash, freePort, lastCrash, serverState, startServer, stopServer, type Paths } from "./lifecycle.ts";
 import { applyAutostart, launch, openFolderCommand, resources, revealCommand, signInCommand } from "./system.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -24,12 +24,12 @@ const dashboardRoot = join(here, "..", "..", "dashboard");
 
 // ---------- arguments ----------
 
-type Flags = { json: boolean; yes: boolean; follow: boolean; fix: boolean; start: boolean; values: Record<string, string> };
-const VALUE_FLAGS = ["--data-dir", "--mode", "--port", "--public-url", "--lan-address"];
+type Flags = { json: boolean; yes: boolean; follow: boolean; fix: boolean; start: boolean; firewall: boolean; values: Record<string, string> };
+const VALUE_FLAGS = ["--data-dir", "--mode", "--port", "--public-url", "--lan-address", "--at-sign-in"];
 
 export function parseArgs(argv: string[]): { words: string[]; flags: Flags } {
   const words: string[] = [];
-  const flags: Flags = { json: false, yes: false, follow: false, fix: false, start: false, values: {} };
+  const flags: Flags = { json: false, yes: false, follow: false, fix: false, start: false, firewall: false, values: {} };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]!;
     if (a === "--json") flags.json = true;
@@ -37,6 +37,7 @@ export function parseArgs(argv: string[]): { words: string[]; flags: Flags } {
     else if (a === "--follow" || a === "-f") flags.follow = true;
     else if (a === "--fix") flags.fix = true;
     else if (a === "--start") flags.start = true;
+    else if (a === "--firewall") flags.firewall = true;
     else if (VALUE_FLAGS.includes(a.split("=")[0]!)) {
       const [name, inline] = a.split(/=(.*)/s) as [string, string | undefined];
       const value = inline ?? argv[++i];
@@ -211,8 +212,10 @@ const print = (e: LogEntry) => process.stdout.write(jsonMode ? JSON.stringify(e)
 const HELP = `Usage: remote-server <command> [--json] [--data-dir <folder>]
 
   start | stop | restart          Run or stop the server in the background
+  restart --firewall              Also let your home network through Windows Firewall (Windows asks once)
   status                          State, address, uptime, connected computers, load
-  setup [--mode local|lan|proxy] [--port n] [--public-url https://...] [--start]
+  setup [--mode lan|proxy|local] [--port n] [--public-url https://...] [--start]
+        [--firewall] [--at-sign-in on|off]
                                   Choose how the dashboard is reached
   diagnose [--fix] [--yes]        Check the server, network and data; --fix repairs what it can
   diagnose export [file]          Save a diagnostics report with secrets removed
@@ -271,48 +274,78 @@ async function setup(paths: Paths, flags: Flags) {
   if (!mode) {
     if (jsonMode || !process.stdin.isTTY) throw new CliError("Choose a mode: --mode local, lan or proxy.");
     const rl = createInterface({ input: process.stdin, output: process.stdout });
-    process.stdout.write(["How should the dashboard be reached?", "  1  This computer only", "  2  Computers on my home network", "  3  From anywhere, through my own address (reverse proxy, Tailscale or Cloudflare Tunnel)", ""].join("\n"));
+    process.stdout.write(["Who should be able to reach this server?", "  1  Other devices at home", "  2  Anywhere, with my own web address (reverse proxy, Tailscale or Cloudflare Tunnel)", "  3  Only this computer", ""].join("\n"));
     const pick = (await rl.question("Choose 1, 2 or 3: ")).trim();
-    mode = ({ "1": "local", "2": "lan", "3": "proxy" } as Record<string, Mode>)[pick];
+    mode = ({ "1": "lan", "2": "proxy", "3": "local" } as Record<string, Mode>)[pick];
     if (mode === "proxy" && !flags.values["public-url"]) flags.values["public-url"] = (await rl.question("Your https address, such as https://remote.example.com: ")).trim();
     rl.close();
     if (!mode) throw new CliError("Cancelled.");
   }
   if (!MODES.includes(mode)) throw new CliError(`mode must be one of ${MODES.join(", ")}.`);
+  const atSignIn = flags.values["at-sign-in"];
+  if (atSignIn !== undefined && atSignIn !== "on" && atSignIn !== "off") throw new CliError("--at-sign-in is on or off.");
   const before = settingsOrDefaults(paths).settings;
-  const next: ServerSettings = {
+  let next: ServerSettings = {
     ...defaultSettings(mode),
-    startup: before.startup,
+    startup: atSignIn ? { ...before.startup, atSignIn: atSignIn === "on" } : before.startup,
     backups: before.backups,
     port: flags.values.port ? Number(flags.values.port) : before.port,
     publicUrl: mode === "proxy" ? flags.values["public-url"] ?? before.publicUrl : "",
     lanAddress: mode === "lan" ? flags.values["lan-address"] ?? primaryLanAddress() ?? "" : "",
   };
-  let saved: ServerSettings;
   try {
-    saved = writeSettings(paths.dataDir, next);
+    next = validateSettings(next);
   } catch (e) {
     throw new CliError((e as Error).message);
   }
-  if (mode === "lan" && !saved.lanAddress) throw new CliError("This computer isn't connected to a network. Connect it, then run setup again.");
+  if (mode === "lan" && !next.lanAddress) throw new CliError("This computer isn't connected to a network. Connect it, then run setup again.");
+  if (flags.start && serverState(paths.dataDir).state !== "stopped") await stopServer(paths);
+  // Without --port, a port another program holds is stepped over rather than reported.
+  const net = resolveNetwork(next, process.env);
+  if (!flags.values.port && !net.overridden.length && serverState(paths.dataDir).state === "stopped")
+    next.port = await freePort(next.port, [net.host, ...net.extraHosts]);
+  // Only when asked: this writes the account's sign-in entry, not the data folder.
+  if (atSignIn) await applyAutostart(next.startup.atSignIn, signInCommand(process.env, fileURLToPath(import.meta.url), next.startup.minimized));
+  const saved = writeSettings(paths.dataDir, next);
   const origin = resolveNetwork(saved, process.env).origin;
   const cert = mode === "lan" ? ensureCertificate(paths.dataDir, { extraNames: namesFor(origin, saved.lanAddress) }) : null;
-  let started = null;
-  if (flags.start) {
-    const was = serverState(paths.dataDir).state !== "stopped";
-    if (was) await stopServer(paths);
-    started = (await startServer(paths)).status;
-  }
+  // Before the server listens, so Windows doesn't raise its own prompt over ours.
+  const firewall = flags.firewall ? await openFirewall(paths) : null;
+  const started = flags.start ? (await startServer(paths)).status : null;
   const access = setupAccess(paths, origin);
   const open = access.setupUrl ?? origin;
-  done({ settings: saved, origin, pin: cert?.pin ?? null, started: !!started, ...access },
+  done({ settings: saved, origin, pin: cert?.pin ?? null, started: !!started, firewall, ...access },
     [`Saved ${mode} mode. The dashboard address is ${origin}.`,
+      ...(firewall?.state === "blocked" ? [`Windows Firewall: ${firewall.detail}.`] : []),
       ...(cert ? [`Certificate pin ${cert.pin}`] : []),
       ...(access.setupCode
         ? [started ? `Remote Server is running. Open ${open} to create the owner account.` : `Run "remote-server start", then open ${open} to create the owner account.`,
           `Setup code (if the page asks for it): ${access.setupCode}`]
         : [started ? "Remote Server is running." : 'Run "remote-server start" to start it.'])]);
 }
+
+export type Firewall = { state: "allowed" | "blocked" | "skipped"; detail: string };
+
+/**
+ * Adds the firewall rule when the check asks for it, then checks again: Windows' prompt can be declined, and the
+ * command doesn't always say so.
+ */
+export async function allowThroughFirewall(check: () => Promise<Check | undefined>, apply: () => Promise<unknown>): Promise<Firewall> {
+  let found = await check();
+  if (found?.fix?.id === "allow-firewall") {
+    try {
+      await apply();
+    } catch {}
+    found = await check();
+  }
+  if (!found || found.status === "skip") return { state: "skipped", detail: "" };
+  return found.status === "pass" ? { state: "allowed", detail: "" } : { state: "blocked", detail: found.detail };
+}
+
+const openFirewall = (paths: Paths) => allowThroughFirewall(
+  async () => (await runDiagnostics(context(paths))).find((c) => c.id === "firewall"),
+  () => applyFix(context(paths), "allow-firewall"),
+);
 
 /**
  * Restores a backup. The maintenance lock is held from before the archive is checked until its files are in place, so
@@ -383,6 +416,11 @@ async function fix(paths: Paths, id: string, flags: Flags): Promise<string> {
     const r = await startServer(paths);
     return `Remote Server restarted on ${r.status.origin}.`;
   }
+  if (id === "allow-firewall") {
+    const r = await openFirewall(paths);
+    if (r.state === "blocked") throw new CliError(`Windows Firewall still blocks other devices. ${r.detail}.`);
+    return r.state === "allowed" ? "Other devices at home can reach this computer." : "Nothing to allow.";
+  }
   try {
     return await applyFix(context(paths), id);
   } catch (e) {
@@ -417,8 +455,9 @@ async function main(argv: string[]) {
     }
     case "restart": {
       await stopServer(paths);
+      const firewall = flags.firewall ? await openFirewall(paths) : null;
       const r = await startServer(paths);
-      return done({ status: r.status }, [`Remote Server restarted.`, `Dashboard: ${r.status.origin}`]);
+      return done({ status: r.status, firewall }, [`Remote Server restarted.`, `Dashboard: ${r.status.origin}`, ...(firewall?.state === "blocked" ? [`Windows Firewall: ${firewall.detail}.`] : [])]);
     }
     case "status": {
       const s = statusData(paths);

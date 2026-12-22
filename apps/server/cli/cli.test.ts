@@ -3,14 +3,15 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { hostname } from "node:os";
+import { createServer } from "node:net";
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { parseArgs, parseLog, setSetting } from "./main.ts";
+import { allowThroughFirewall, parseArgs, parseLog, setSetting } from "./main.ts";
 import { autostartPlan, EXPLORER, RUNDLL32, openFileCommand, openFolderCommand, openWithCommand, resourcePercents, revealCommand, signInCommand, RUN_KEY } from "./system.ts";
 import { defaultSettings } from "../../dashboard/server/server-config.ts";
-import { crashOf, lockHolder, parseElapsed, processInfo, sameServer, stopServer, CliError } from "./lifecycle.ts";
+import { crashOf, freePort, lockHolder, parseElapsed, processInfo, sameServer, stopServer, CliError } from "./lifecycle.ts";
 import { holdMaintenance } from "../../dashboard/server/maintenance.ts";
 import { stopRequested } from "../../dashboard/server/managed.ts";
 
@@ -147,6 +148,38 @@ test("crash rules: an exit nobody asked for, or a status file whose process died
   assert.equal(crashOf({ pid: 5, requested: false, code: 1, at: before }, null, booted, dead), null, "an exit from before the restart");
   assert.equal(crashOf(null, { pid: 7, updatedAt: after }, booted, living), null, "still being written");
   assert.equal(crashOf({ pid: 7, requested: true, code: -1, at: after }, { pid: 7, updatedAt: after }, booted, dead), null, "the CLI ended it and said so");
+});
+
+test("setup without --port steps over a port another program holds", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "rs-port-"));
+  const busy = createServer();
+  await new Promise<void>((r) => busy.listen(PORT + 4, "127.0.0.1", r));
+  try {
+    assert.equal((await rs(dir, "config", "set", "port", String(PORT + 4))).ok, true);
+    const setup = await rs(dir, "setup", "--mode", "local", "--firewall");
+    assert.equal(setup.settings.port, await freePort(PORT + 5, ["127.0.0.1"]));
+    assert.ok(setup.settings.port > PORT + 4);
+    // Nothing to open for this computer only, so Windows is never asked.
+    assert.deepEqual(setup.firewall, { state: "skipped", detail: "" });
+    assert.equal((await rs(dir, "setup", "--mode", "local", "--at-sign-in", "maybe")).ok, false);
+  } finally {
+    busy.close();
+  }
+});
+
+test("the firewall rule is added only when missing, and a declined prompt is reported", async () => {
+  const fix = { id: "allow-firewall", label: "Allow", needsConfirmation: true, needsAdmin: true };
+  const check = (status: "pass" | "warn", detail = "", withFix = false) => ({ id: "firewall", area: "network" as const, title: "Windows Firewall", status, detail, fix: withFix ? fix : undefined });
+  const run = async (checks: ReturnType<typeof check>[], apply = async () => {}) => {
+    let asked = 0;
+    const result = await allowThroughFirewall(async () => checks.shift(), () => (asked++, apply()));
+    return { ...result, asked };
+  };
+  assert.deepEqual(await run([check("pass")]), { state: "allowed", detail: "", asked: 0 });
+  assert.deepEqual(await run([check("warn", "blocked", true), check("pass")]), { state: "allowed", detail: "", asked: 1 });
+  assert.deepEqual(await run([check("warn", "blocked", true), check("warn", "blocked", true)], async () => { throw new Error("declined"); }),
+    { state: "blocked", detail: "blocked", asked: 1 });
+  assert.deepEqual(await run([check("warn", "public network")]), { state: "blocked", detail: "public network", asked: 0 });
 });
 
 test("errors come back as JSON with ok false", async () => {

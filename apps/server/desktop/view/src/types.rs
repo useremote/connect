@@ -132,7 +132,14 @@ pub struct DbInfo {
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
+pub struct Firewall {
+    pub state: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct SetupResult {
+    pub firewall: Option<Firewall>,
     pub origin: String,
     pub setup_code: Option<String>,
     pub setup_url: Option<String>,
