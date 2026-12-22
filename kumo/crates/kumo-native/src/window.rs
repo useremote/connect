@@ -99,10 +99,34 @@ impl<A: App> Shell<A> {
         (p.x as f32 / s, p.y as f32 / s)
     }
 
+    /// Whether a frame could be seen: not minimized, hidden or zero-sized.
+    fn drawable(&self) -> bool {
+        self.window.as_ref().is_some_and(|w| {
+            let size = w.inner_size();
+            size.width > 0 && size.height > 0 && w.is_minimized() != Some(true) && w.is_visible() != Some(false)
+        }) && self.surface.is_some()
+    }
+
+    /// Ask for a frame when there is something new to show. Never while it could not be seen, so a change that
+    /// cannot be painted cannot keep the loop busy.
+    fn schedule(&mut self) {
+        let drawable = self.drawable();
+        self.ui.set_suspended(!drawable);
+        if drawable && self.ui.needs_redraw() && self.ui.prepare() {
+            if let Some(w) = &self.window {
+                w.request_redraw();
+            }
+        }
+    }
+
     fn sync_size(&mut self) {
         let Some(w) = &self.window else { return };
         let s = w.scale_factor() as f32;
         let p = w.inner_size();
+        // Minimizing reports no size: keep the last layout.
+        if p.width == 0 || p.height == 0 {
+            return;
+        }
         self.ui.resize((p.width as f32 / s, p.height as f32 / s), s);
         self.ui.set_maximized(w.is_maximized());
     }
@@ -152,11 +176,17 @@ impl<A: App> Shell<A> {
         let (Some(w), Some(surface)) = (&self.window, &mut self.surface) else { return };
         let size = w.inner_size();
         let (Some(pw), Some(ph)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else { return };
-        if self.pixmap.as_ref().is_none_or(|p| p.width() != size.width || p.height() != size.height) {
+        let fresh = self.pixmap.as_ref().is_none_or(|p| p.width() != size.width || p.height() != size.height);
+        if fresh {
             self.pixmap = Pixmap::new(size.width, size.height);
         }
         let Some(pixmap) = &mut self.pixmap else { return };
-        self.ui.render(pixmap);
+        // The pixmap keeps the last frame: an unchanged view is only copied to the window again.
+        if fresh {
+            self.ui.render(pixmap);
+        } else {
+            self.ui.render_if_changed(pixmap);
+        }
         if surface.resize(pw, ph).is_err() {
             return;
         }
@@ -330,20 +360,11 @@ impl<A: App> ApplicationHandler<Event<A::Msg>> for Shell<A> {
             _ => {}
         }
         self.apply_effects(event_loop);
-        if self.ui.needs_redraw() {
-            if let Some(w) = &self.window {
-                w.request_redraw();
-            }
-        }
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.apply_effects(event_loop);
-        if self.ui.needs_redraw() {
-            if let Some(w) = &self.window {
-                w.request_redraw();
-            }
-        }
+        self.schedule();
         event_loop.set_control_flow(match self.ui.next_wake() {
             Some(t) => ControlFlow::WaitUntil(t.max(Instant::now())),
             None => ControlFlow::Wait,

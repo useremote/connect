@@ -296,6 +296,31 @@ struct Frame<M> {
     order: Vec<String>,
     escape: Option<M>,
     animating: bool,
+    /// Everything this frame's picture depends on.
+    stamp: Stamp,
+    /// This frame was painted, so a caller that kept the pixmap has nothing to draw.
+    painted: bool,
+}
+
+/// What a frame looks like: two equal stamps paint the same pixels.
+#[derive(PartialEq)]
+struct Stamp {
+    node: Node,
+    size: (f32, f32),
+    scale: f32,
+    mode: Mode,
+    /// Counts [`Ui::invalidate`], for changes the tree cannot show (theme, system colors).
+    generation: u64,
+    scroll: HashMap<String, f32>,
+    scrolling: Vec<String>,
+    overflowing: HashSet<String>,
+    lit_thumbs: Vec<String>,
+    /// The focused field: key, value, caret, anchor, sideways scroll and whether the caret blinks on.
+    edit: Option<(String, String, usize, usize, f32, bool)>,
+    window_focused: bool,
+    tooltip: Option<(String, String)>,
+    /// Animation time, fixed with reduced motion.
+    time: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -339,6 +364,8 @@ const SCROLLBAR: f32 = 10.0;
 const SCROLL_TIME: f32 = 0.15;
 const TOOLTIP_DELAY: Duration = Duration::from_millis(600);
 const DOUBLE_CLICK: Duration = Duration::from_millis(500);
+/// The loader's frame with reduced motion: a still arc.
+const STILL: f32 = 0.75;
 
 /// The runtime for one window.
 pub struct Ui<A: App> {
@@ -374,6 +401,9 @@ pub struct Ui<A: App> {
     effects: Vec<Effect>,
     cursor: Cursor,
     dirty: bool,
+    /// Nothing can be shown (minimized, hidden or zero size): no animation frames.
+    suspended: bool,
+    generation: u64,
     start: Instant,
     cache: Cache,
     last_modal: Option<String>,
@@ -413,6 +443,8 @@ impl<A: App> Ui<A> {
             effects: vec![],
             cursor: Cursor::Default,
             dirty: true,
+            suspended: false,
+            generation: 0,
             start: Instant::now(),
             cache: Cache::default(),
             last_modal: None,
@@ -457,11 +489,21 @@ impl<A: App> Ui<A> {
     pub fn push_effect(&mut self, e: Effect) {
         self.effects.push(e);
     }
+    /// Something may have changed since the last paint. [`Ui::prepare`] tells whether it did.
     pub fn needs_redraw(&self) -> bool {
-        self.dirty
+        self.dirty || self.frame.as_ref().is_none_or(|f| !f.painted)
     }
+    /// Paint again even if the view is unchanged.
     pub fn invalidate(&mut self) {
         self.dirty = true;
+        self.generation += 1;
+    }
+    /// While nothing can be shown, animations, the caret and tooltips ask for no frames. Timers still run.
+    pub fn set_suspended(&mut self, suspended: bool) {
+        if self.suspended != suspended {
+            self.suspended = suspended;
+            self.dirty |= !suspended;
+        }
     }
 
     /// As if the pointer (false) or the keyboard (true) was used last: tests that stand in for clicks.
@@ -550,8 +592,12 @@ impl<A: App> Ui<A> {
     /// When the runtime next needs to run without input: a timer, the caret blink, an animation.
     pub fn next_wake(&self) -> Option<Instant> {
         let mut next = self.timers.iter().map(|t| t.0).min();
+        if self.suspended {
+            return next;
+        }
         let mut at = |i: Instant| next = Some(next.map_or(i, |n| n.min(i)));
-        if self.frame.as_ref().is_some_and(|f| f.animating) || !self.smooth.is_empty() {
+        let spinning = !self.reduced_motion && self.frame.as_ref().is_some_and(|f| f.animating);
+        if spinning || !self.smooth.is_empty() {
             at(Instant::now() + Duration::from_millis(16));
         }
         if let Some(e) = &self.edit {
@@ -629,14 +675,117 @@ impl<A: App> Ui<A> {
         }
     }
 
-    fn build(&mut self) {
+    /// The app's view of the current state, with what it registered.
+    fn describe(&self) -> (Node, HashMap<String, Handlers<A::Msg>>, Option<A::Msg>) {
         let mut cx = Cx { handlers: HashMap::new(), escape: None, hovered: self.hovered.clone(), pressed: self.pressed.clone(), focused: self.focused.clone(), time: self.start.elapsed().as_secs_f32() };
         let node = self.app.view(&mut cx);
-        let Cx { handlers, escape, .. } = cx;
+        (node, cx.handlers, cx.escape)
+    }
+
+    /// Move smooth scrolls to where they are now.
+    fn advance_scrolls(&mut self) {
+        let now = Instant::now();
+        let scroll = &mut self.scroll;
+        self.smooth.retain(|k, s| {
+            let t = ((now - s.start).as_secs_f32() / SCROLL_TIME).min(1.0);
+            let e = 1.0 - (1.0 - t).powi(3);
+            scroll.insert(k.clone(), s.from + (s.to - s.from) * e);
+            t < 1.0
+        });
+    }
+
+    fn lit_thumbs(&self, laid: &Laid) -> Vec<String> {
+        let mut lit: Vec<String> = self.overflowing.iter().filter(|k| {
+            let Some(thumb) = find_key(laid, k).and_then(|b| thumb_rect(b, *self.scroll.get(*k).unwrap_or(&0.0))) else { return false };
+            self.thumb_drag.as_ref().is_some_and(|t| &t.0 == *k)
+                || self.pointer.is_some_and(|(x, y)| x >= thumb.x - 3.0 && x <= thumb.x + thumb.w + 3.0 && y >= thumb.y && y <= thumb.y + thumb.h)
+        }).cloned().collect();
+        lit.sort();
+        lit
+    }
+
+    /// The tooltip showing now: its element and text.
+    fn shown_tooltip(&self, handlers: &HashMap<String, Handlers<A::Msg>>) -> Option<(String, String)> {
+        let (key, since) = self.hover_since.as_ref()?;
+        if since.elapsed() < TOOLTIP_DELAY || self.pressed.is_some() || self.tooltip_suppressed.as_deref() == Some(key) {
+            return None;
+        }
+        Some((key.clone(), handlers.get(key)?.tooltip.clone()?))
+    }
+
+    fn stamp(&self, node: Node, handlers: &HashMap<String, Handlers<A::Msg>>, laid: &Laid, animating: bool) -> Stamp {
+        let mut scrolling: Vec<String> = handlers.iter().filter(|(_, h)| h.scroll).map(|(k, _)| k.clone()).collect();
+        scrolling.sort();
+        let edit = self.edit.as_ref().map(|e| {
+            let value = handlers.get(&e.key).and_then(|h| h.input.as_ref()).map(|i| i.0.clone()).unwrap_or_default();
+            let blink = !self.window_focused || (e.moved.elapsed().as_millis() / 530) % 2 == 0;
+            (e.key.clone(), value, e.caret, e.anchor, e.scroll, blink)
+        });
+        let time = match animating {
+            true if !self.reduced_motion => self.start.elapsed().as_secs_f32(),
+            true => STILL,
+            false => 0.0,
+        };
+        Stamp {
+            node,
+            size: self.size,
+            scale: self.scale,
+            mode: self.mode,
+            generation: self.generation,
+            scroll: self.scroll.clone(),
+            scrolling,
+            overflowing: self.overflowing.clone(),
+            lit_thumbs: self.lit_thumbs(laid),
+            edit,
+            window_focused: self.window_focused,
+            tooltip: self.shown_tooltip(handlers),
+            time,
+        }
+    }
+
+    /// Bring the frame up to date without painting. True when the picture differs from the last painted one; a
+    /// view that came out the same costs no layout and no paint.
+    pub fn prepare(&mut self) -> bool {
+        if !self.dirty {
+            return self.frame.as_ref().is_none_or(|f| !f.painted);
+        }
+        if self.frame.is_some() {
+            let (mut node, handlers, escape) = self.describe();
+            self.advance_scrolls();
+            self.post_process(&mut node, &mut HashMap::new(), &mut Vec::new(), &mut vec![], false);
+            let frame = self.frame.as_ref().expect("checked");
+            let stamp = self.stamp(node, &handlers, &frame.laid, frame.animating);
+            if stamp == frame.stamp {
+                // The same picture, but what the elements do may have changed.
+                let frame = self.frame.as_mut().expect("checked");
+                frame.handlers = handlers;
+                frame.escape = escape;
+                self.dirty = false;
+                return !frame.painted;
+            }
+        }
+        self.build();
+        self.dirty = false;
+        self.frame.as_ref().is_some_and(|f| !f.painted)
+    }
+
+    /// [`Ui::render`] into a pixmap that still holds the last frame painted into it: nothing to do, and false,
+    /// when the picture is unchanged.
+    pub fn render_if_changed(&mut self, pixmap: &mut Pixmap) -> bool {
+        if !self.prepare() {
+            return false;
+        }
+        self.paint(pixmap);
+        true
+    }
+
+    fn build(&mut self) {
+        let (node, handlers, escape) = self.describe();
         // Lay out; when a scroll container starts or stops overflowing, its scrollbar takes or gives back room.
         let mut laid;
         let mut infos;
         let mut order;
+        let mut processed;
         let mut pass = 0;
         loop {
             let mut n = node.clone();
@@ -645,6 +794,7 @@ impl<A: App> Ui<A> {
             self.post_process(&mut n, &mut infos, &mut order, &mut vec![], false);
             let opts = Opts { mode: self.mode, width: Some(self.size.0), height: Some(self.size.1), viewport: self.size.0, viewport_h: self.size.1, ..Default::default() };
             laid = kumo::layout(&n, &opts);
+            processed = n;
             let mut over = HashSet::new();
             find_overflow(&laid, &handlers, &mut over, &self.overflowing);
             pass += 1;
@@ -655,19 +805,7 @@ impl<A: App> Ui<A> {
             self.overflowing = over;
         }
         // Scroll offsets, clamped to what each container can scroll now.
-        let now = Instant::now();
-        let mut done = vec![];
-        for (k, s) in &self.smooth {
-            let t = ((now - s.start).as_secs_f32() / SCROLL_TIME).min(1.0);
-            let e = 1.0 - (1.0 - t).powi(3);
-            self.scroll.insert(k.clone(), s.from + (s.to - s.from) * e);
-            if t >= 1.0 {
-                done.push(k.clone());
-            }
-        }
-        for k in done {
-            self.smooth.remove(&k);
-        }
+        self.advance_scrolls();
         apply_scroll(&mut laid, &mut self.scroll);
         // Resolve app-requested focus against the new handlers, with the caret at the end.
         if self.edit.is_none() {
@@ -705,7 +843,8 @@ impl<A: App> Ui<A> {
                 self.edit = None;
             }
             self.last_modal = modal;
-            self.frame = Some(Frame { laid, handlers, infos, order, escape, animating });
+            let stamp = self.stamp(processed, &handlers, &laid, animating);
+            self.frame = Some(Frame { laid, handlers, infos, order, escape, animating, stamp, painted: false });
             // Focus moved: draw again so the new focus shows.
             self.build();
             return;
@@ -717,17 +856,24 @@ impl<A: App> Ui<A> {
                 self.edit = None;
             }
         }
-        self.frame = Some(Frame { laid, handlers, infos, order, escape, animating });
+        let stamp = self.stamp(processed, &handlers, &laid, animating);
+        let painted = self.frame.as_ref().is_some_and(|f| f.painted && f.stamp == stamp);
+        self.frame = Some(Frame { laid, handlers, infos, order, escape, animating, stamp, painted });
     }
 
     /// Lay out and paint the current state into `pixmap` (window size times scale).
     pub fn render(&mut self, pixmap: &mut Pixmap) {
         self.build();
         self.dirty = false;
+        self.paint(pixmap);
+    }
+
+    fn paint(&mut self, pixmap: &mut Pixmap) {
         let theme = kumo::Theme::get(self.mode);
         pixmap.fill(paint::color(theme.utility_color("bg", "kumo-canvas").unwrap_or(Color::BLACK)));
-        let time = self.start.elapsed().as_secs_f32();
-        let Some(frame) = &self.frame else { return };
+        let Some(frame) = &mut self.frame else { return };
+        frame.painted = true;
+        let time = frame.stamp.time;
         {
             let mut p = Painter { pixmap, scale: self.scale, mode: self.mode, cache: &mut self.cache, time };
             p.paint(&frame.laid);
@@ -745,8 +891,7 @@ impl<A: App> Ui<A> {
         for k in &self.overflowing {
             let Some(b) = find_key(&frame.laid, k) else { continue };
             let Some(thumb) = thumb_rect(b, *self.scroll.get(k).unwrap_or(&0.0)) else { continue };
-            let lit = self.thumb_drag.as_ref().is_some_and(|t| &t.0 == k)
-                || self.pointer.is_some_and(|(x, y)| x >= thumb.x - 3.0 && x <= thumb.x + thumb.w + 3.0 && y >= thumb.y && y <= thumb.y + thumb.h);
+            let lit = frame.stamp.lit_thumbs.contains(k);
             if let Some(path) = paint::rrect(thumb, [thumb.w / 2.0; 4]) {
                 pixmap.fill_path(&path, &paint::solid(if lit { hot } else { line }), tiny_skia::FillRule::Winding, Transform::from_scale(self.scale, self.scale), None);
             }
@@ -771,8 +916,7 @@ impl<A: App> Ui<A> {
                 pixmap.fill_rect(r, &paint::solid(sel), ts_px, mask.as_ref());
             }
         }
-        let blink_on = !self.window_focused || (edit.moved.elapsed().as_millis() / 530) % 2 == 0;
-        if blink_on && self.window_focused {
+        if frame.stamp.edit.as_ref().is_some_and(|e| e.5) && self.window_focused {
             if let Some(r) = tiny_skia::Rect::from_xywh(x_at(edit.caret).round(), top, 1.0, h) {
                 pixmap.fill_rect(r, &paint::solid(color), ts_px, mask.as_ref());
             }
@@ -780,17 +924,13 @@ impl<A: App> Ui<A> {
     }
 
     fn paint_tooltip(&mut self, pixmap: &mut Pixmap) {
-        let Some((key, since)) = &self.hover_since else { return };
-        if since.elapsed() < TOOLTIP_DELAY || self.pressed.is_some() || self.tooltip_suppressed.as_deref() == Some(key) {
-            return;
-        }
         let Some(frame) = &self.frame else { return };
-        let Some(text) = frame.handlers.get(key).and_then(|h| h.tooltip.clone()) else { return };
+        let Some((key, text)) = &frame.stamp.tooltip else { return };
         let Some(anchor) = find_key(&frame.laid, key).map(|l| l.rect) else { return };
         // Kumo's tooltip: Base UI's default side (top), 10px from the trigger, flipped below when there is no room,
         // kept 5px inside the window. The arrow overlaps the popup by 2px and points at the trigger's center.
         let opts = Opts { mode: self.mode, viewport: self.size.0, viewport_h: self.size.1, ..Default::default() };
-        let popup = layout_tooltip(&text, &opts);
+        let popup = layout_tooltip(text, &opts);
         let (w, h) = (popup.rect.w, popup.rect.h);
         let above = anchor.y - 10.0 - h >= 5.0 || anchor.y + anchor.h + 10.0 + h > self.size.1 - 5.0;
         let y = if above { anchor.y - 10.0 - h } else { anchor.y + anchor.h + 10.0 };
@@ -897,7 +1037,7 @@ impl<A: App> Ui<A> {
     /// Handle one input event.
     pub fn input(&mut self, ev: Input) {
         if self.frame.is_none() || self.dirty {
-            self.build();
+            self.prepare();
         }
         match ev {
             Input::Move(x, y) => self.moved(x, y),

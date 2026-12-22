@@ -117,3 +117,77 @@ fn clicks_typing_focus_dialogs_and_scrolling() {
         png.save_png(std::path::Path::new(&dir).join("ui-demo.png")).unwrap();
     }
 }
+
+/// A view with a spinner, and a message that changes nothing on screen.
+#[derive(Default)]
+struct Idle {
+    label: String,
+    polls: u32,
+    spinner: bool,
+}
+
+#[derive(Clone)]
+enum IdleMsg {
+    Poll,
+    Label(&'static str),
+}
+
+impl App for Idle {
+    type Msg = IdleMsg;
+    fn view(&self, cx: &mut Cx<IdleMsg>) -> Node {
+        cx.on_click("go", IdleMsg::Poll);
+        div()
+            .class("flex h-full flex-col gap-2 p-4")
+            .child(keyed("go", Button::new(self.label.clone()).render()))
+            .child_opt(self.spinner.then(|| Loader::new().render()))
+            .into()
+    }
+    fn update(&mut self, msg: IdleMsg, _: &mut Ctl<IdleMsg>) {
+        match msg {
+            IdleMsg::Poll => self.polls += 1,
+            IdleMsg::Label(l) => self.label = l.into(),
+        }
+    }
+}
+
+#[test]
+fn only_a_changed_view_is_painted() {
+    let mut ui = Ui::new(Idle::default(), Mode::Dark, (400.0, 300.0), 1.0);
+    let mut pm = Pixmap::new(400, 300).unwrap();
+    assert!(ui.render_if_changed(&mut pm));
+    assert!(!ui.render_if_changed(&mut pm));
+    for _ in 0..10 {
+        ui.send(IdleMsg::Poll);
+        assert!(!ui.render_if_changed(&mut pm), "a poll that changes nothing paints nothing");
+    }
+    assert_eq!(ui.app.polls, 10);
+    ui.send(IdleMsg::Label("Saved"));
+    assert!(ui.render_if_changed(&mut pm));
+    // Hover is part of the picture.
+    ui.input(Input::Move(20.0, 24.0));
+    assert!(ui.render_if_changed(&mut pm));
+    ui.input(Input::Move(21.0, 24.0));
+    assert!(!ui.render_if_changed(&mut pm));
+    ui.invalidate();
+    assert!(ui.render_if_changed(&mut pm), "a theme change repaints an unchanged view");
+}
+
+#[test]
+fn spinners_stop_asking_for_frames_when_unseen_or_motion_is_reduced() {
+    let mut ui = Ui::new(Idle { spinner: true, ..Default::default() }, Mode::Dark, (400.0, 300.0), 1.0);
+    let mut pm = Pixmap::new(400, 300).unwrap();
+    ui.render(&mut pm);
+    assert!(ui.next_wake().is_some());
+    ui.set_suspended(true);
+    assert!(ui.next_wake().is_none());
+    ui.set_suspended(false);
+    ui.set_reduced_motion(true);
+    ui.invalidate();
+    ui.render(&mut pm);
+    assert!(ui.next_wake().is_none(), "a still spinner needs no frames");
+    let still = pm.clone();
+    ui.tick();
+    assert!(!ui.render_if_changed(&mut pm));
+    ui.render(&mut pm);
+    assert_eq!(pm.data(), still.data());
+}

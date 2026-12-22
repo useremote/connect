@@ -66,7 +66,7 @@ impl fmt::Debug for States {
 }
 
 /// A node in the tree.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Node {
     El(El),
     Text(String),
@@ -76,7 +76,7 @@ pub enum Node {
     Vector(Vector),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Icon {
     pub name: String,
     pub weight: IconWeight,
@@ -92,7 +92,7 @@ pub enum IconWeight {
 }
 
 /// Inline SVG content. `body` uses `currentColor` for the inherited text color.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Vector {
     pub width: f32,
     pub height: f32,
@@ -102,7 +102,7 @@ pub struct Vector {
 }
 
 /// An element: tag, Kumo classes, attributes, states and children.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct El {
     pub tag: String,
     pub class: String,
