@@ -70,7 +70,6 @@ Browser (Preact + Kumo)  --HTTPS-->  Reverse proxy  --HTTP-->  Dashboard server 
 | Shared packages | `packages/ui`, `packages/shared`, `packages/engine-client`, `packages/update` | Theme and list motion, release and wire-format logic, engine protocol helpers, the verified updater |
 | Native windows | `packages/remote-ui`, `kumo/` | Kumo components in Rust and the pieces both desktop windows share |
 | Engine | `engine/` | Git submodule of [useremote/remote-engine](https://github.com/useremote/remote-engine) |
-| Deployment examples | `deploy/` | Caddyfile, loopback patch and settings example for a stock Moonlight Web instance |
 
 More in [docs/architecture.md](docs/architecture.md).
 
@@ -124,4 +123,4 @@ Moonlight Web and the engine are licensed **GPL-3.0**, and the copyright notice 
 
 ## License
 
-Original Remote code is **MIT** licensed, see [LICENSE](LICENSE). The engine and `deploy/moonlight-web-loopback.patch`, which is derived from engine source, are **GPL-3.0** and stay under their own licenses.
+Original Remote code is **MIT** licensed, see [LICENSE](LICENSE). The engine is **GPL-3.0** and stays under its own license.

@@ -165,10 +165,6 @@ For planned rotation, generate replacements offline. Distribute a transition bui
 
 If a key is lost, restore it from a trusted backup and check its public key. If recovery fails or compromise is suspected, suspend publishing, revoke access, audit the runner and releases, and replace affected keys. A compromised signing step could expose both keys. Distribute a clean build and new pins through an independently authenticated channel. Never disable one verification check to recover.
 
-## Deployment gateway
-
-This applies only to a stock Moonlight Web server. Remote's own `remote-engine.exe` has no listener and is reached only through the host app. `deploy/Caddyfile` binds to `127.0.0.1`, uses TLS with a certificate you supply, verifies the engine's local certificate on the way to it, strips a Cloudflare Access token header and cookie before forwarding, and sets `no-store` on responses. With the loopback patch applied, the engine's own listeners are not reachable from the network. See [configuration.md](configuration.md#deployment-files).
-
 ## Temporary devices
 
 **Remove automatically after** in Add device (1 hour, 1 day or 7 days) pairs the computer for a limited time. The server saves `expiresAt` with the device and sends it to Remote Host with the credential. A sweep removes the device when the time comes, which closes its connection and revokes its credential like any removal, and journals it. Only the account that made the code, or the Owner, can change the time or keep the device, from its settings, after a recent sign-in. Each change is journaled. Remote Host remembers that it was paired for a limited time and asks before every connection until it is paired again, whatever the dashboard later changes.

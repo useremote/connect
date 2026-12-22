@@ -140,7 +140,7 @@ An update runs the installer quietly (`/P /UPDATE /R`): it shows progress, asks 
 2. Dashboard server to disk. Account data lives in one file, `auth.json`, in a per-user data folder outside the checkout (see `REMOTE_AUTH_FILE`). `server.json`, the TLS key and backups sit beside it; the CLI and the Remote Server app act with the rights of the user who owns that folder.
 3. Window to Rust in the host app. The window is native code in the same process: there is no web page, IPC bridge or CSP, and it calls the same named commands.
 4. Host to GitHub. Both apps read public release metadata and may send a token from the environment, see [configuration.md](configuration.md).
-5. Engine to the network. The shipped engine has no listener: it is a child process of the host app that talks over stdin and stdout, and the host app relays its records over the authenticated dashboard connection. [deploy/Caddyfile](../deploy/Caddyfile) is for a stock Moonlight Web server and is not part of this path.
+5. Engine to the network. The shipped engine has no listener: it is a child process of the host app that talks over stdin and stdout, and the host app relays its records over the authenticated dashboard connection.
 6. Terminal. Opening a terminal requires a recently verified session, a single-use ticket and host permission. Each host allows one terminal at a time. See [host controls](security.md#host-controls).
 
 ## Where the engine attaches

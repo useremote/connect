@@ -21,6 +21,5 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 This license covers the code written for Remote in this repository. It does not
-cover the engine submodule (engine/) or deploy/moonlight-web-loopback.patch,
-which are derived from Moonlight Web and remain under the GNU General Public
-License v3.0. Third-party dependencies keep their own licenses.
+cover the engine submodule (engine/), which is derived from Moonlight Web and
+remains under the GNU General Public License v3.0. Third-party dependencies keep their own licenses.

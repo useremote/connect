@@ -81,21 +81,3 @@ What people may do on this computer is set per computer, not per user, in `%Prog
 Settings > Tests > Run tests checks the dashboard connection, pairing, engine, display driver, lock and updates, and Fix issues offers the matching repairs. `remote-host://` links open the running app; the installer registers them for the current user and the uninstaller removes them.
 
 Start with Windows writes `"<path>\Remote.exe"` to `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, or `"<path>\Remote.exe" --minimized` when Start in the notification area is on. `--minimized` starts Remote Host without its window if the notification area icon can be created. The device credential from pairing is not in this folder. It is in Windows Credential Manager as `Remote host/<dashboard address>`. Removing the device in the dashboard deletes it, and the computer is then a new, unpaired device.
-
-## Deployment files
-
-The files in `deploy/` describe a front end for a stock Moonlight Web server with its own listeners. Remote's headless `remote-engine.exe` has no listener, so they are not part of the dashboard and host app path. They are examples tied to one deployment: replace the hostnames before use, and keep real certificates, keys and settings out of the repository. Nothing in the apps reads them.
-
-`Caddyfile`:
-
-| Variable | Default | Effect |
-| --- | --- | --- |
-| `GATEWAY_PORT` | `8470` | Listening port, always bound to `127.0.0.1` |
-| `GATEWAY_CERT`, `GATEWAY_KEY` | required | Certificate and key for the gateway |
-| `MOONLIGHT_ORIGIN_CERT` | required | Engine's local certificate, used to verify its HTTPS origin on `127.0.0.1:8472` |
-
-It redirects the legacy `/moonlight` path to `/`, answers 404 for `/luminal` and `/mesh` and for other hosts, and proxies the configured host to the engine. It removes the `Cf-Access-Jwt-Assertion` header and the `CF_Authorization` cookie before forwarding and sets `Cache-Control: no-store` on responses. Edit the two `host` matchers to your own hostname.
-
-`moonlight-web-settings.json.example` is a settings file for the engine's `--config` option: HTTP on 8471, HTTPS on 8472, native host enabled, WebSocket transport, and internet access, UPnP, session metrics and the update relay turned off. Copy it to a private file and set `domain`.
-
-`moonlight-web-loopback.patch` changes a Moonlight Web server's HTTP and HTTPS listeners from all interfaces to loopback so only processes on the same machine can reach them directly. It applies to the engine source and is GPL-3.0, see [engine.md](engine.md#licensing). Apply it only when building the engine for this kind of deployment.
