@@ -15,7 +15,7 @@ src/lib/          backend (interface), remote-backend, store, router, types, set
                   stream-telemetry, shortcuts, native-touch, preferences, transfer, vt
 src/pages/        sign-in, invitation, devices, device, sessions, session, connect, files, terminal, history, users, settings, account
 src/components/   shell, dialogs, command palette, connect button, access and device policy, power, wake, transfer,
-                  stream panels, shortcut reference, preference backup, browser sessions, open terminals, update
+                  stream panels, shortcut reference, browser sessions, open terminals, update
 tests/            Playwright and benchmark scripts that drive a real dashboard (access, connect, history, power, terminal, transfer, viewer)
 ```
 
@@ -33,4 +33,4 @@ The page holds no data of its own, and every screen shows an empty state until t
 2. `hydrate()` in `src/lib/store.ts` takes any subset of state, such as `me`, `devices`, `sessions`, `users`, `events`, `history`, `releases`, `hostInfo` and `server`. Device status always comes from the server, never from a guess.
 3. Stream statistics go into `streamStats[deviceId]`, and only while the owner's statistics overlay is open.
 
-Data shapes are in `src/lib/types.ts`. Pins, per-device viewer settings (`remote.sessionSettings.v2`) and custom shortcuts are stored in the browser's localStorage. Viewer settings can be exported and imported as a JSON backup from Settings. See [architecture](../../docs/architecture.md#where-the-engine-attaches) for the engine seam.
+Data shapes are in `src/lib/types.ts`. Pins and per-device viewer settings (`remote.sessionSettings.v2`) are stored in the browser's localStorage. See [architecture](../../docs/architecture.md#where-the-engine-attaches) for the engine seam.
