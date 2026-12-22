@@ -480,7 +480,7 @@ viewerChecks: try {
     ws.drop(4003);
     window.declined = await pending;
   });
-  assert.equal(await page.evaluate(() => window.declined), "The owner declined this session.");
+  assert.equal(await page.evaluate(() => window.declined), "The request to connect was declined.");
 
   // A terminal close between the Connect page and Session page must survive mounting.
   await page.evaluate(async all => {
@@ -517,7 +517,7 @@ viewerChecks: try {
   assert.equal(adapted.access, "user", "adaptation keeps the granted access cap");
   assert.equal(await page.evaluate(() => sockets.at(-2).closeCode), 4008, "the old socket identifies a planned restart");
   await page.evaluate(() => ws.receive({ pending: "approval" }));
-  await page.getByText("Waiting for the owner to approve this session.").waitFor();
+  await page.getByText("Waiting for someone who manages this device to approve.").waitFor();
   assert.equal(await page.locator("canvas").count(), 0, "approval hides the old picture");
   assert.deepEqual(await sent(), [JSON.stringify(adapted)], "approval sends neither input nor telemetry pings");
   await page.evaluate(all => { autoPong = 0; ws.start("user", all); }, all);
