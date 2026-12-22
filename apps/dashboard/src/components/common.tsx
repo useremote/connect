@@ -88,8 +88,8 @@ export function Meta({ children, className }: { children: ReactNode; className?:
 
 export function PageHeader({ title, description, actions, children }: { title: ReactNode; description?: ReactNode; actions?: ReactNode; children?: ReactNode }) {
   return (
-    <div className="flex items-start justify-between gap-4">
-      <div className="grid min-w-0 gap-1.5">
+    <div className="flex flex-wrap items-start justify-between gap-4">
+      <div className="grid min-w-0 flex-1 basis-48 gap-1.5">
         <Text as="h1" variant="heading" size="lg" DANGEROUS_className="text-2xl leading-8">
           {title}
         </Text>

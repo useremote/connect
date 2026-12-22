@@ -9,7 +9,7 @@ import type { Device } from "../lib/types";
 import { SettingRow } from "./common";
 import { formatDateTime } from "../lib/clock";
 
-const CHOICES: Record<RemoveAfter, string> = { ...REMOVE_AFTER, never: "Keep this computer" };
+const CHOICES: Record<RemoveAfter, string> = { ...REMOVE_AFTER, never: "Keep this device" };
 
 export function DeviceExpiry({ device }: { device: Device }) {
   const me = useStore(s => s.me);
@@ -29,7 +29,7 @@ export function DeviceExpiry({ device }: { device: Device }) {
             if (value === "never" && !device.expiresAt) return;
             setSaving(true);
             await run(() => backend.setDeviceExpiry(device.id, value as RemoveAfter), "Couldn't change when it's removed",
-              value === "never" ? "Computer kept" : `Computer removed after ${REMOVE_AFTER[value as RemoveAfter].toLowerCase()}`);
+              value === "never" ? "Device kept" : `Device removed after ${REMOVE_AFTER[value as RemoveAfter].toLowerCase()}`);
             setSaving(false);
           }} />
       )}

@@ -199,7 +199,7 @@ function AddDeviceDialog() {
   return (
     <Dialog.Root open={d.open} onOpenChange={d.onOpenChange}>
       <Dialog size="lg" className="grid max-h-[calc(100dvh-2rem)] grid-cols-[minmax(0,1fr)] gap-5 overflow-y-auto p-5 sm:p-8">
-        <DialogHeader title="Add device" description="The computer you add needs Remote Host, a small app that lets it accept connections." />
+        <DialogHeader title="Add device" description="The device you add needs Remote Host, a small app that lets it accept connections." />
         <PairingSetupProgress open={d.open} where={d.payload.where === "another" ? "another" : "this"} onClose={closeDialog} />
         <Actions><Button onClick={closeDialog}>Close</Button></Actions>
       </Dialog>

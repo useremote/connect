@@ -1,6 +1,7 @@
 // "Confirm it's you": the owner proves who they are again before an action that needs a recent sign-in (the
 // terminal, invitations, approvals, wider permissions, pairing, signing out other browsers). The server answers such
 // actions with 403 { reverify: true } when the last proof is more than a few minutes old.
+import { passkeysUsable } from "../lib/passkeys";
 import { useEffect, useState } from "react";
 import { Button } from "@cloudflare/kumo/components/button";
 import { Dialog } from "@cloudflare/kumo/components/dialog";
@@ -63,7 +64,7 @@ export function ConfirmIdentity({ methods, description, proof, cancel, retry }: 
         )}
         {error && <p role="alert" className="text-sm text-kumo-danger">{error}</p>}
         <div className="grid gap-2">
-          {!!methods?.passkeys.length && (
+          {!!methods?.passkeys.length && passkeysUsable() && (
             <Button className="w-full justify-center" variant={showPassword ? "secondary" : "primary"} icon={<FingerprintIcon />} disabled={!!busy} loading={busy === "passkey"} onClick={() => void confirm("passkey")}>
               Continue with passkey
             </Button>

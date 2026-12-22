@@ -207,7 +207,7 @@ export function PairingSetupProgress({ open, where: start, onClose }: { open: bo
         <div className="flex flex-wrap items-center gap-3">
           <Button variant="secondary" onClick={() => setRequest(value => value + 1)}>Get a new code</Button>
           {owner && (error || status?.status !== "waiting" || unreachable) && (
-            <AppLink className="text-kumo-brand hover:underline" href="/settings/diagnostics" onClick={onClose}>Troubleshoot</AppLink>
+            <AppLink className="text-kumo-link hover:underline" href="/settings/diagnostics" onClick={onClose}>Troubleshoot</AppLink>
           )}
         </div>
       )}

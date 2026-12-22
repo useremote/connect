@@ -317,7 +317,7 @@ export async function setSessionAccess(sessionId: string, level: Access): Promis
   // The page asks first, so a revoked permission is said plainly instead of failing halfway.
   const deviceId = getState().sessions.find(s => s.id === sessionId)?.deviceId;
   if (deviceId && level !== "view" && !(await checkAllowed(deviceId, level === "full" ? "elevated" : "input")))
-    throw new Error("Your account can't use " + (level === "full" ? "elevated keys" : "Control") + " on this computer any more.");
+    throw new Error("Your account can't use " + (level === "full" ? "elevated keys" : "Control") + " on this device any more.");
   return withStepUp(() => change("POST", "/api/sessions/" + encodeURIComponent(sessionId) + "/access", { level }),
     "Confirm your identity to raise session access.");
 }
@@ -360,7 +360,7 @@ const devices = {
     await dashboard();
   },
   createPairingCode: removeAfter => withStepUp(() => call("POST", "/api/devices/codes", { removeAfter }),
-    "Whoever uses this code pairs a computer with your dashboard, so confirm your identity first."),
+    "Whoever uses this code pairs a device with your dashboard, so confirm your identity first."),
   setPairingRemoveAfter: (id, removeAfter) => call("PATCH", "/api/devices/codes/" + encodeURIComponent(id), { removeAfter }),
   cancelPairingCode: id => call("DELETE", "/api/devices/codes/" + encodeURIComponent(id)).then(() => {}, () => {}),
   setDeviceExpiry: (id, removeAfter) => withStepUp(() => change("PATCH", "/api/devices/" + encodeURIComponent(id) + "/expiry", { removeAfter })),

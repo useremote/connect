@@ -91,7 +91,7 @@ export function DeviceWakeDialog() {
     setBusy(false);
     call<WakeState>("GET", `/api/devices/${t.deviceId}/wake`).then(
       w => live && setState({ target: t, wake: w }),
-      e => live && setError(e instanceof Error ? e.message : "Couldn't check this computer."),
+      e => live && setError(e instanceof Error ? e.message : "Couldn't check this device."),
     );
     return () => void (live = false);
   }, [t]);
@@ -158,8 +158,8 @@ export function DeviceWakeDialog() {
             <ul className="grid gap-1 text-sm text-kumo-subtle">
               {wake.info.adapters.map(a => (
                 <li key={a.mac}>
-                  {MEDIA[a.media]} <span className="font-mono text-xs">{a.mac}</span> on {a.network} · {MAGIC[a.magic]}
-                  {a.armed === false && " · not allowed to wake the computer"}
+                  {MEDIA[a.media]} <span className="font-mono text-xs">{a.mac}</span> on {a.network}, {MAGIC[a.magic]}
+                  {a.armed === false && " (not allowed to wake the device)"}
                 </li>
               ))}
             </ul>

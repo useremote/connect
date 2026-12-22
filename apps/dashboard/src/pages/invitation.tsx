@@ -4,10 +4,11 @@ import { Button } from "@cloudflare/kumo/components/button";
 import { Input } from "@cloudflare/kumo/components/input";
 import { LayerCard } from "@cloudflare/kumo/components/layer-card";
 import { Text } from "@cloudflare/kumo/components/text";
-import { FingerprintIcon, KeyIcon, PasswordIcon } from "@phosphor-icons/react";
+import { FingerprintIcon, PasswordIcon } from "@phosphor-icons/react";
 import { actions, useStore } from "../lib/store";
 import { call, register } from "../lib/remote-backend";
 import { PageCenter, req } from "../components/common";
+import { passkeysUsable } from "../lib/passkeys";
 
 // Fragments stay out of HTTP logs. Keep the token only for this page's lifetime.
 const token = location.pathname === "/invitation" ? location.hash.slice(1) : "";
@@ -20,14 +21,16 @@ type Preview = { pin: boolean; pinTries: number };
 export function InvitationPage() {
   const me = useStore(s => s.me);
   const [preview, setPreview] = useState<Preview | null>(null);
-  const [mode, setMode] = useState<Mode>("create");
+  const methods = useStore(s => s.signInMethods);
+  const passkeys = passkeysUsable(methods);
+  const [mode, setMode] = useState<Mode>(() => passkeys ? "create" : "create-password");
   const [name, setName] = useState("");
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [again, setAgain] = useState("");
   const [pin, setPin] = useState("");
   const [code, setCode] = useState("");
-  const [busy, setBusy] = useState<"passkey" | "key" | "password" | null>(null);
+  const [busy, setBusy] = useState<"passkey" | "password" | null>(null);
   const [error, setError] = useState("");
   /** Why the link can't be used: the server's words when it answered, or null while it is fine or still checking. */
   const [unusable, setUnusable] = useState<{ reason: string; offline: boolean } | null>(null);
@@ -48,7 +51,7 @@ export function InvitationPage() {
     location.replace("/devices");
   };
 
-  const run = async (kind: "passkey" | "key" | "password", task: () => Promise<void>) => {
+  const run = async (kind: "passkey" | "password", task: () => Promise<void>) => {
     setBusy(kind);
     setError("");
     try {
@@ -65,10 +68,10 @@ export function InvitationPage() {
   };
 
   const details = { token, pin, name: name.trim(), username: username.trim().toLowerCase() };
-  // A passkey or a security key: the browser asks, the account is made, and the person waits for approval.
-  const withAuthenticator = (kind: "passkey" | "key") =>
-    run(kind, async () => {
-      const body = await register("/api/member/register", { ...details, kind }, kind);
+  // The browser asks, the account is made, and the person waits for approval. Its sheet offers security keys too.
+  const withPasskey = () =>
+    run("passkey", async () => {
+      const body = await register("/api/member/register", { ...details, kind: "passkey" }, "passkey");
       await call("POST", "/api/member/register/verify", body);
       location.replace("/devices");
     });
@@ -92,7 +95,7 @@ export function InvitationPage() {
   const submit = () => {
     if (busy || preview?.pinTries === 3) return;
     if (me) return void run("password", async () => { if (token) await accept(); else location.replace("/devices"); });
-    if (mode === "create") return void withAuthenticator("passkey");
+    if (mode === "create") return void withPasskey();
     if (mode === "create-password") return void withPassword();
     return void signInAndAccept();
   };
@@ -151,7 +154,7 @@ export function InvitationPage() {
         <div className="grid gap-1">
           <Text as="h1" variant="heading" size="lg">{token ? "You're invited to Remote" : "Sign in to Remote"}</Text>
           {token && !me && (mode === "create" || mode === "create-password") && (
-            <Text variant="secondary">The owner approves your access after you sign up.</Text>
+            <Text variant="secondary">An owner or admin approves your access after you sign up.</Text>
           )}
           {token && !preview && <Text variant="secondary" role="status">Checking your invitation</Text>}
         </div>
@@ -176,22 +179,21 @@ export function InvitationPage() {
           <div className="grid gap-2" hidden={exhausted}>
             {me && <>
               <Button type="submit" variant="primary" loading={busy !== null} disabled={!!token && !preview}>{token ? "Accept invitation" : "Open devices"}</Button>
-              <Button type="button" onClick={() => { switchMode("create"); void actions.signOut(); }}>Switch account</Button>
+              <Button type="button" onClick={() => { switchMode(passkeys ? "create" : "create-password"); void actions.signOut(); }}>Switch account</Button>
             </>}
             {!me && mode === "create" && <>
               <Button type="submit" variant="primary" icon={<FingerprintIcon />} loading={busy === "passkey"} disabled={!preview} className="w-full justify-center">Continue with passkey</Button>
-              <Button type="button" icon={<KeyIcon />} loading={busy === "key"} disabled={!preview} className="w-full justify-center"
-                onClick={() => { if (!busy && name.trim() && username.trim()) void withAuthenticator("key"); }}>Use a security key</Button>
-              <Button type="button" icon={<PasswordIcon />} disabled={!preview} className="w-full justify-center" onClick={() => switchMode("create-password")}>Use a password</Button>
+              <Button type="button" icon={<PasswordIcon />} disabled={!preview} className="w-full justify-center" onClick={() => switchMode("create-password")}>Use a password instead</Button>
               <Button type="button" variant="ghost" className="w-full justify-center" onClick={() => switchMode("password")}>I already have an account</Button>
             </>}
             {!me && mode === "create-password" && <>
               <Button type="submit" variant="primary" loading={busy === "password"} disabled={!preview} className="w-full justify-center">Create account</Button>
-              <Button type="button" className="w-full justify-center" onClick={() => switchMode("create")}>Other ways to sign in</Button>
+              {passkeys && <Button type="button" className="w-full justify-center" onClick={() => switchMode("create")}>Use a passkey instead</Button>}
+              {!passkeys && <Button type="button" variant="ghost" className="w-full justify-center" onClick={() => switchMode("password")}>I already have an account</Button>}
             </>}
             {!me && (mode === "password" || mode === "authenticator") && <>
               <Button type="submit" variant="primary" loading={busy === "password"} className="w-full justify-center">{mode === "password" ? "Sign in" : "Verify"}</Button>
-              <Button type="button" variant="ghost" className="w-full justify-center" onClick={() => switchMode("create")}>Create a new account instead</Button>
+              <Button type="button" variant="ghost" className="w-full justify-center" onClick={() => switchMode(passkeys ? "create" : "create-password")}>Create a new account instead</Button>
             </>}
           </div>
         </form>

@@ -47,7 +47,7 @@ else setTimeout(prefetch, 1500);
 function NotFound() {
   return (
     <AppShell crumbs={[{ label: "Not found" }]}>
-      <Empty title="This page doesn't exist" contents={<Button onClick={() => navigate("/devices")}>Go to computers</Button>} />
+      <Empty title="This page doesn't exist" contents={<Button onClick={() => navigate("/devices")}>Go to devices</Button>} />
     </AppShell>
   );
 }
@@ -64,7 +64,7 @@ function WaitingForApproval() {
       <LayerCard className="grid w-full max-w-sm gap-4 px-6 py-5">
         <div className="grid gap-1.5">
           <h1 className="text-lg font-semibold">Waiting for approval</h1>
-          <p className="text-base text-kumo-subtle">An administrator needs to approve your account before you can open Remote.</p>
+          <p className="text-base text-kumo-subtle">An owner or admin needs to approve your account before you can open Remote.</p>
         </div>
         <Button onClick={() => void actions.signOut()}>Sign out</Button>
       </LayerCard>

@@ -10,6 +10,7 @@ import { BrandMark } from "../components/shell";
 import { PageCenter, req } from "../components/common";
 import { BRAND } from "../lib/brand";
 import { setupCodeFromLink } from "../lib/setup-code";
+import { passkeysUsable } from "../lib/passkeys";
 
 type Mode = "sign-in" | "password" | "code" | "create" | "create-password";
 type Busy = "passkey" | "key" | "password" | "code" | "create" | null;
@@ -43,7 +44,10 @@ export function SignInPage() {
   // The app's link carries the code; the page asks for it only without one, or after the server refused it.
   const [linkCode, setLinkCode] = useState(setupCodeFromLink);
   const [setupCode, setSetupCode] = useState("");
-  const [mode, setMode] = useState<Mode>(setupNeeded ? "create" : "sign-in");
+  const methods = useStore((s) => s.signInMethods);
+  // Where passkeys can't work, a username and password is the only thing shown.
+  const passkeys = passkeysUsable(methods);
+  const [mode, setMode] = useState<Mode>(setupNeeded ? (passkeys ? "create" : "create-password") : passkeys ? "sign-in" : "password");
   const [busy, setBusy] = useState<Busy>(null);
   const [name, setName] = useState("");
   const [username, setUsername] = useState("");
@@ -180,12 +184,13 @@ export function SignInPage() {
                 <Button type="submit" variant="primary" icon={<FingerprintIcon />} loading={busy === "passkey"} className="w-full justify-center">
                   Continue with passkey
                 </Button>
-                <Button type="button" icon={<KeyIcon />} loading={busy === "key"} className="w-full justify-center"
+                {/* The server asks for a security key apart from a passkey, so it is offered once one is added. */}
+                {methods.key && <Button type="button" icon={<KeyIcon />} loading={busy === "key"} className="w-full justify-center"
                   onClick={() => { if (!busy && username.trim()) void signIn("key"); }}>
                   Use a security key
-                </Button>
+                </Button>}
                 <Button type="button" icon={<PasswordIcon />} className="w-full justify-center" onClick={() => switchTo("password")}>
-                  Use a password
+                  Use a password instead
                 </Button>
               </>
             )}
@@ -194,9 +199,9 @@ export function SignInPage() {
                 <Button type="submit" variant="primary" loading={busy === "password"} className="w-full justify-center">
                   Sign in
                 </Button>
-                <Button type="button" className="w-full justify-center" onClick={() => switchTo("sign-in")}>
-                  Other ways to sign in
-                </Button>
+                {passkeys && <Button type="button" className="w-full justify-center" onClick={() => switchTo("sign-in")}>
+                  Use a passkey instead
+                </Button>}
               </>
             )}
             {mode === "code" && (
@@ -204,7 +209,7 @@ export function SignInPage() {
                 <Button type="submit" variant="primary" loading={busy === "code"} className="w-full justify-center">
                   Verify
                 </Button>
-                <Button type="button" className="w-full justify-center" onClick={() => switchTo("sign-in")}>
+                <Button type="button" className="w-full justify-center" onClick={() => switchTo(passkeys ? "sign-in" : "password")}>
                   Back
                 </Button>
               </>
@@ -215,7 +220,7 @@ export function SignInPage() {
                   Create with passkey
                 </Button>
                 <Button type="button" icon={<PasswordIcon />} className="w-full justify-center" onClick={() => switchTo("create-password")}>
-                  Create with password
+                  Use a password instead
                 </Button>
               </>
             )}
@@ -224,16 +229,16 @@ export function SignInPage() {
                 <Button type="submit" variant="primary" loading={busy === "create"} className="w-full justify-center">
                   Create account
                 </Button>
-                <Button type="button" icon={<FingerprintIcon />} className="w-full justify-center" onClick={() => switchTo("create")}>
+                {passkeys && <Button type="button" icon={<FingerprintIcon />} className="w-full justify-center" onClick={() => switchTo("create")}>
                   Use a passkey instead
-                </Button>
+                </Button>}
               </>
             )}
           </div>
         </form>
 
         {!creating && mode !== "code" && (
-          <Text variant="secondary" size="sm">New here? Ask the owner of this Remote for an invitation link.</Text>
+          <Text variant="secondary" size="sm">New here? Ask the person who runs this Remote for an invitation link.</Text>
         )}
       </LayerCard>
     </PageCenter>

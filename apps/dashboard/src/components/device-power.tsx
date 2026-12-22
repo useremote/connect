@@ -76,7 +76,7 @@ export function DevicePowerItems({ device }: { device: Device }) {
     let live = true;
     call<PowerState>("GET", `/api/devices/${device.id}/power`).then(
       s => live && setState(s),
-      e => live && setProblem(e instanceof Error ? e.message : "Couldn't check this computer."),
+      e => live && setProblem(e instanceof Error ? e.message : "Couldn't check this device."),
     );
     return () => void (live = false);
   }, [device.id]);
@@ -85,7 +85,7 @@ export function DevicePowerItems({ device }: { device: Device }) {
       {ITEMS.map(({ action, label, icon }) => {
         const a = state?.actions[action];
         if (!a?.available)
-          return <Unavailable key={action} icon={icon} label={label} reason={a?.reason ?? (problem || "Checking this computer")} />;
+          return <Unavailable key={action} icon={icon} label={label} reason={a?.reason ?? (problem || "Checking this device")} />;
         return (
           <DropdownMenu.Item key={action} icon={icon} onClick={() => setTarget({ open: true, deviceId: device.id, name: device.name, action })}>
             {label}

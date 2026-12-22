@@ -296,8 +296,8 @@ export function DeviceSettingsPage({ id }: { id: string }) {
           <SettingRow label="Require session approval" help="Each session waits until someone who manages this device approves it.">
             <Switch aria-label="Require session approval" checked={policy.requireApproval} onCheckedChange={on => setPolicy(p => p && { ...p, requireApproval: on })} />
           </SettingRow>
-          <SettingRow label="Mute the computer while connected">
-            <Switch aria-label="Mute the computer while connected" checked={draft.mute_host_audio} onCheckedChange={on => setDraft(d => d && { ...d, mute_host_audio: on })} />
+          <SettingRow label="Mute the device while connected">
+            <Switch aria-label="Mute the device while connected" checked={draft.mute_host_audio} onCheckedChange={on => setDraft(d => d && { ...d, mute_host_audio: on })} />
           </SettingRow>
         </SettingsSection>
         <AdvancedSection>

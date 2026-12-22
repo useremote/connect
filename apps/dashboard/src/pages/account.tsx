@@ -13,6 +13,7 @@ import { BrowserSessions } from "../components/browser-sessions";
 import { RoleBadge } from "../components/role-badge";
 import { AccessCountdown } from "../components/access-countdown";
 import { formatDate } from "../lib/clock";
+import { passkeysUsable } from "../lib/passkeys";
 import { DeleteAccountDialog, UsernameDialog } from "../components/account-dialogs";
 
 
@@ -323,6 +324,8 @@ export function AccountSettings() {
   }, [primaryOwner, me?.id, me?.username]);
   const all = useStore((s) => s.passkeys);
   const settings = useStore((s) => s.authSettings);
+  const methods = useStore((s) => s.signInMethods);
+  const usable = passkeysUsable(methods);
   const [open, setOpen] = useState<Open>(null);
   const [shown, setShown] = useState<Open>(null); // keeps the closing dialog's content while it animates out
   const [target, setTarget] = useState<{ id: string; name: string } | null>(null);
@@ -403,13 +406,9 @@ export function AccountSettings() {
           <Method
             icon={<KeyIcon />}
             name="Passkeys"
-            detail="Sign in with your fingerprint, face or screen lock."
+            detail={usable ? "Sign in with your fingerprint, face or screen lock." : "Passkeys don't work at this address. Sign in with your password here."}
             status={passkeys.length > 0 && on(`${passkeys.length} added`)}
-            action={
-              <Button icon={<PlusIcon />} onClick={() => show("passkey")}>
-                Add passkey
-              </Button>
-            }
+            action={usable ? <Button icon={<PlusIcon />} onClick={() => show("passkey")}>Add passkey</Button> : null}
           />
           {credentialRows(passkeys)}
           <Method
@@ -419,13 +418,13 @@ export function AccountSettings() {
             status={settings?.totp && on()}
             action={settings?.totp ? <Button onClick={() => setTotpOffOpen(true)}>Turn off</Button> : <Button onClick={() => show("totp")}>Set up</Button>}
           />
-          <Method
+          {(usable || keys.length > 0) && <Method
             icon={<UsbIcon />}
             name="Security key"
             detail="A hardware key, such as a YubiKey."
             status={keys.length > 0 && on(`${keys.length} added`)}
-            action={<Button onClick={() => show("key")}>Add key</Button>}
-          />
+            action={usable ? <Button onClick={() => show("key")}>Add key</Button> : null}
+          />}
           {credentialRows(keys)}
         </Card>
       </section>

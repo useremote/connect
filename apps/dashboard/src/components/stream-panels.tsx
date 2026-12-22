@@ -43,7 +43,7 @@ export function StreamStatsPanel({ stats, onClose }: { stats: ViewerStats | unde
     try { localStorage.setItem(ADVANCED_KEY, on ? "1" : "0"); } catch { /* Storage may be unavailable. */ }
   };
   const host = stats?.engine;
-  const picture = [stats?.resolution?.replace(" x ", " × "), stats?.codec].filter(Boolean).join(" · ");
+  const picture = [stats?.resolution?.replace(" x ", " × "), stats?.codec].filter(Boolean).join(", ");
   // The whole network path: this browser to the dashboard, and the dashboard to the computer when it reports it.
   const roundTrip = t?.rttMs === undefined ? undefined : t.rttMs + (t.hostRttMs ?? 0);
   const simple: Row[] = [

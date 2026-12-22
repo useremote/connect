@@ -131,8 +131,8 @@ function closeReason(code: number, pending = false, reason = "", byComputer = fa
   if (pending && byComputer && (code === 4001 || code === 4003))
     return code === 4003 ? "The person at the computer didn't allow this connection." : "The person at the computer didn't answer in time.";
   switch (code) {
-    case 4001: return pending ? "The owner did not answer in time." : "The session ended or access is no longer available.";
-    case 4003: return pending ? "The owner declined this session." : "You don't have access to this device.";
+    case 4001: return pending ? "Nobody answered the request in time." : "The session ended or access is no longer available.";
+    case 4003: return pending ? "The request to connect was declined." : "You don't have access to this device.";
     case 4005: return "Your access changed. Reconnecting with what you may use now.";
     case 4014: return reason ? `${reason}. Reconnecting.` : "The session changed hands. Reconnecting.";
     case 4009: return reason === HELD_REASON ? "This device is held for someone who stepped away from it."
@@ -662,7 +662,7 @@ async function openStream(id: string, requestedAccess: Access, signal?: AbortSig
       const reason = "This browser could not decode the " + (codecNames[codec] ?? "video") + " stream.";
       // A codec the device names is kept by the server (engine-client chooseCodec), so another try fails the same way.
       const chosen = device?.settings.video_codec;
-      if (!profile && chosen === codec) return finish(reason + " Set Codec to Automatic in this computer's settings.");
+      if (!profile && chosen === codec) return finish(reason + " Set Codec to Automatic in this device's settings.");
       if (failed !== "h264" && !again) {
         if (started && player.onDrop) {
           const drop = player.onDrop;
@@ -805,7 +805,7 @@ async function openStream(id: string, requestedAccess: Access, signal?: AbortSig
           byComputer = intro.by === "computer";
           clearTimeout(timeout);
           onPhase?.("approval");
-          publish(id, { phase: "Approval", message: byComputer ? "Waiting for the person at the computer to allow this." : "Waiting for the owner to approve this session." });
+          publish(id, { phase: "Approval", message: byComputer ? "Waiting for the person at the computer to allow this." : "Waiting for someone who manages this device to approve." });
           return;
         }
         if (Number.isInteger(intro.displayId)) displayId = intro.displayId;

@@ -65,7 +65,7 @@ export function DevicesPage() {
             size="sm"
             icon={<DesktopIcon size={32} className="text-kumo-inactive" />}
             title="No devices yet"
-            description={mayAdd ? "Add the computer you want to reach. It needs Remote Host, a small app that lets it accept connections."
+            description={mayAdd ? "Add the device you want to reach. It needs Remote Host, a small app that lets it accept connections."
               : admin ? "Ask the Owner to add a device or share one with you." : "Ask an Admin to share a device with you."}
             contents={mayAdd ? (
               <div className="grid justify-items-center gap-4">

@@ -397,7 +397,7 @@ viewerChecks: try {
     for (const label of ["Connection", "Round trip", "Picture", "Smoothness"]) await simple.getByText(label, { exact: true }).waitFor();
     assert.match(await row("Connection"), /^\d+(\.\d+)? Mbps$/);
     assert.match(await row("Round trip"), /^\d+ ms$/);
-    assert.match(await row("Picture"), /^640 × 360 · H\.264$/);
+    assert.match(await row("Picture"), /^640 × 360, H\.264$/);
     assert.match(await row("Smoothness"), /^\d+ FPS$/);
     if (process.env.VIEWER_CAPTURE) await page.screenshot({path: resolve(process.env.VIEWER_CAPTURE, "viewer-stats-simple.png")});
     assert.equal(await page.getByText("Dropped frames", { exact: true }).count(), 0);

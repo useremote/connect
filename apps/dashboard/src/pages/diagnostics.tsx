@@ -9,12 +9,13 @@ import { Empty } from "@cloudflare/kumo/components/empty";
 import { Loader } from "@cloudflare/kumo/components/loader";
 import { Meter } from "@cloudflare/kumo/components/meter";
 import { Text } from "@cloudflare/kumo/components/text";
-import { ArrowClockwiseIcon, ShieldCheckIcon, WrenchIcon } from "@phosphor-icons/react";
+import { ArrowClockwiseIcon, CopyIcon, ShieldCheckIcon, WrenchIcon } from "@phosphor-icons/react";
 import { call, withStepUp } from "../lib/remote-backend";
 import { navigate } from "../lib/router";
 import { toasts, useStore } from "../lib/store";
 import { isOwnerAccount } from "../lib/owner";
 import { formatDateTime } from "../lib/clock";
+import { dashboardReport } from "../lib/report";
 import { Card, ConfirmDialog, PageHeader, Row } from "../components/common";
 import { AppShell } from "../components/shell";
 
@@ -28,7 +29,7 @@ type Report = { generatedAt: string; checks: Check[] };
 const safeFixes: Record<string, { label: string; effect: string }> = {
   "reissue-certificate": {
     label: "Renew the HTTPS certificate",
-    effect: "Makes a new certificate with the same key and uses it at once. Paired computers keep working. Browsers may show the certificate warning once more.",
+    effect: "Makes a new certificate with the same key and uses it at once. Paired devices keep working. Browsers may show the certificate warning once more.",
   },
   "create-backup": {
     label: "Back up now",
@@ -109,7 +110,7 @@ function Results({ report, busy, onFix }: { report: Report; busy: string; onFix:
             <Text variant="secondary">Tested {formatDateTime(report.generatedAt)}</Text>
           </div>
           {fixes.length > 0 && (
-            <Button variant="primary" icon={<WrenchIcon />} disabled={!!busy} loading={busy === "all"} onClick={() => onFix(fixes)}>
+            <Button icon={<WrenchIcon />} disabled={!!busy} loading={busy === "all"} onClick={() => onFix(fixes)}>
               Fix issues
             </Button>
           )}
@@ -156,6 +157,21 @@ export function DiagnosticsPage() {
   // Opening the page is asking for the results, so the first run starts on its own.
   useEffect(() => { if (owner) void runTests(); }, [owner, runTests]);
 
+  const copyReport = async () => {
+    const text = dashboardReport(report!.checks, report!.generatedAt);
+    try {
+      await navigator.clipboard.writeText(text);
+      toasts.add({ title: "Report copied", description: "Paste it to whoever is helping you. Names and addresses are left out.", timeout: 6000 });
+    } catch {
+      // No clipboard here: the same text as a file.
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(new Blob([text], { type: "text/markdown" }));
+      link.download = "remote-report.md";
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(link.href), 0);
+    }
+  };
+
   const applyFixes = async (ids: string[]) => {
     setBusy(ids.length > 1 ? "all" : ids[0]!);
     try {
@@ -186,7 +202,10 @@ export function DiagnosticsPage() {
       <PageHeader
         title="Diagnostics"
         description="Checks that Remote Server is set up correctly and can be reached."
-        actions={report && <Button icon={<ArrowClockwiseIcon />} loading={loading} disabled={!!busy} onClick={() => void runTests()}>Run tests</Button>}
+        actions={report && <>
+          <Button icon={<ArrowClockwiseIcon />} loading={loading} disabled={!!busy} onClick={() => void runTests()}>Run tests</Button>
+          <Button variant="primary" icon={<CopyIcon />} onClick={() => void copyReport()}>Copy report</Button>
+        </>}
       />
       {error && (
         <Banner variant="error" title="Couldn't run the tests" description={sentence(error)}

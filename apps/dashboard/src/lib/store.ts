@@ -407,7 +407,7 @@ export const actions = {
     try {
       if (await backend.checkAllowed(deviceId, action)) return true;
     } catch { /* The server can't be reached: the action itself will fail clearly. */ return true; }
-    toasts.add({ title: "Your account can't " + what + " on this computer any more", timeout: 6000 });
+    toasts.add({ title: "Your account can't " + what + " on this device any more", timeout: 6000 });
     return false;
   },
   saveUserPermissions: (id: string, edits: UserPermissionEdit) =>
