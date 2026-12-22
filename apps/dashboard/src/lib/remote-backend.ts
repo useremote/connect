@@ -165,6 +165,8 @@ const auth: AuthPart = {
   async restoreSession() {
     const session = await call<AuthSession & { me: Me | null }>("GET", "/api/auth/session");
     status = statusOf(session);
+    // Signed in too: the account pages ask whether passkeys work here.
+    setState({ signInMethods: status.methods });
     return session.me && signedIn(session.me);
   },
 

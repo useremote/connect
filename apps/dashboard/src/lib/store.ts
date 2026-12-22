@@ -274,8 +274,7 @@ export const actions = {
     let me: Me | null = null;
     try {
       me = await backend.restoreSession();
-      // Signed in too: the account pages ask whether passkeys work here.
-      await actions.refreshAuthStatus();
+      if (!me) await actions.refreshAuthStatus();
     } catch (e) {
       failed("Couldn't check your sign-in", e);
     }
