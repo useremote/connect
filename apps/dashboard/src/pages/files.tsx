@@ -801,16 +801,16 @@ function NameDialog({ ask, placeName, close, run }: {
 }) {
   const shown = ask?.kind === "mkdir" || ask?.kind === "rename" ? ask : undefined;
   const [last, setLast] = useState(shown);
-  if (shown && shown !== last) setLast(shown);
   const current = shown ?? last;
   const [value, setValue] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
-  useEffect(() => {
-    if (!shown) return;
+  // Filled in while rendering, so it never lands after the first keystrokes.
+  if (shown && shown !== last) {
+    setLast(shown);
     setValue(shown.kind === "rename" ? shown.entry.name : "");
     setError("");
-  }, [shown]);
+  }
   const submit = async (e: FormEvent) => {
     e.preventDefault();
     const next = value.trim();
