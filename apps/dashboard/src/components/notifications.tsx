@@ -8,6 +8,7 @@ import { BellIcon } from "@phosphor-icons/react";
 import { backend } from "../lib/backend";
 import { call } from "../lib/remote-backend";
 import { getState, toasts } from "../lib/store";
+import { PromptPicture } from "./permission-prompts";
 
 /** apps/dashboard/server/notifications.ts Note, as the page sees it. */
 export type Note = {
@@ -20,6 +21,8 @@ type Feed = { items: Note[]; unread: number };
 const stateLabel: Partial<Record<Note["state"], [string, "success" | "error" | "neutral" | "warning"]>> = {
   pending: ["Waiting", "warning"], completed: ["Done", "success"], denied: ["Denied", "error"], expired: ["Expired", "neutral"],
 };
+/** A Windows permission prompt on a device this person owns. */
+const isPrompt = (note: Note) => !!note.key?.startsWith("uac:") && !!note.deviceId;
 const time = (at: number) => new Date(at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
 
 /** The header bell: what needs this person's attention, kept by the server and pushed as it changes. */
@@ -59,10 +62,11 @@ export function NotificationBell() {
         const ref = note.ref;
         const userId = getState().users.find(u => u.grants?.some(g => g.id === ref))?.accountId ?? ref;
         await (approve ? backend.approveInvite(ref, userId) : backend.declineInvite(ref, userId));
-      } else if (note.kind === "approval") await (approve ? backend.approveSession(note.ref) : backend.disconnect(note.ref));
+      } else if (isPrompt(note)) await backend.answerPrompt(note.deviceId!, note.ref, approve);
+      else if (note.kind === "approval") await (approve ? backend.approveSession(note.ref) : backend.disconnect(note.ref));
       markRead([note.id]);
     } catch (e) {
-      toasts.add({ title: approve ? "Couldn't approve" : "Couldn't decline", description: e instanceof Error ? e.message : undefined, timeout: 5000 });
+      toasts.add({ title: approve ? "Couldn't approve" : isPrompt(note) ? "Couldn't deny" : "Couldn't decline", description: e instanceof Error ? e.message : undefined, timeout: 5000 });
     } finally {
       setActing(undefined);
     }
@@ -97,6 +101,7 @@ export function NotificationBell() {
                     <span className="shrink-0 text-xs text-kumo-subtle">{time(note.createdAt)}</span>
                   </span>
                   {note.body && <Text variant="secondary" size="sm">{note.body}</Text>}
+                  {open && isPrompt(note) && note.state === "pending" && note.kind === "approval" && note.ref && <PromptPicture deviceId={note.deviceId!} id={note.ref} />}
                   {(label || note.by) && (
                     <span className="flex items-center gap-2">
                       {label && <Badge variant={label[1]}>{label[0]}</Badge>}

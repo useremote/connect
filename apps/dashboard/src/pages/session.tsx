@@ -27,6 +27,7 @@ import { backend } from "../lib/backend";
 import { timing } from "../lib/stream-adapt";
 import { connectUnavailable, leaveTarget, startConnect } from "./connect";
 import { SecureDesktopBanner } from "../components/secure-desktop";
+import { PermissionPrompt } from "../components/permission-prompts";
 import { TouchKeyboard } from "../components/touch-keyboard";
 import { Redirect, navigate } from "../lib/router";
 import { actions, deviceById, getState, setState, toasts, useStore } from "../lib/store";
@@ -438,7 +439,9 @@ export function SessionPage({ id, requestedAccess = defaultConnectAccess }: { id
           </div>
         )}
 
-        {connected && stats.secureDesktop && <SecureDesktopBanner kind={stats.secureDesktop} sessionId={stats.sessionId} canAsk={access !== "view"} />}
+        {connected && stats.uacPrompt?.id && stats.uacPrompt.version
+          ? <PermissionPrompt key={stats.uacPrompt.id} deviceId={device.id} prompt={{ kind: stats.uacPrompt.kind, id: stats.uacPrompt.id, version: stats.uacPrompt.version }} />
+          : connected && stats.secureDesktop && <SecureDesktopBanner kind={stats.secureDesktop} prompt={stats.uacPrompt?.kind} remote={stats.permissionPrompts} sessionId={stats.sessionId} canAsk={access !== "view"} />}
 
         {statsOpen && <StreamStatsPanel onClose={() => actions.setSessionSetting(device.id, "show_performance_stats", false)} stats={stats} />}
 

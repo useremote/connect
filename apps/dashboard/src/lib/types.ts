@@ -7,6 +7,8 @@ export type DeviceType = "desktop" | "laptop" | "server" | "mini-pc" | "monitor"
 export type DeviceStatus = "online" | "connected" | "offline";
 
 export type SecureDesktop = "uac" | "locked" | "other";
+/** An open Windows permission prompt. `consent` is a plain Yes or No; `other` needs an Administrative session. Only those sessions get the rest. */
+export type UacPrompt = { kind: "consent" | "other"; id?: string; version?: number };
 
 export interface Health {
   enabled: boolean;
@@ -28,7 +30,7 @@ export interface Health {
    * Windows has the host's driver; `restart` is whether the host restarts its failed driver if asked now. */
   /** A secure screen (a Windows permission prompt, or the lock screen) is up and remote input is paused. */
   secureDesktop?: SecureDesktop | null;
-  /** Remote Host runs with administrator rights, so Administrative sessions work. */
+  /** The computer's helper for permission prompts and administrator windows can be reached, so Administrative sessions work. */
   adminInput?: boolean;
   virtualDisplay?: { state: "on" | "off" | "unavailable"; mode?: string; savedMode?: string; modes: string[]; screens?: import("@remote/shared/displays").Screen[]; reason?: string; error?: string;
     driver?: "ready" | "missing" | "failed" | "disabled" | "restart" };
@@ -83,6 +85,8 @@ export interface Device {
   expiresAt?: string | null;
   /** Remote Host asks the person there before each connection. */
   askFirst?: boolean;
+  /** Remote answers to Windows permission prompts, for its owner while it is online: off, waiting for the code, or on. */
+  permissionPrompts?: "off" | "code" | "on";
   organization?: { group: string; notes: string; notify: boolean };
   access: Access;
   /** Account ceiling before Remote Host restrictions. */

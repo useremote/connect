@@ -1,5 +1,5 @@
 import { deviceById, getState, sessionSettingsFor, setState, toasts } from "./store";
-import type { Access, SessionSettings, SecureDesktop, StreamPermissions, StreamStats } from "./types";
+import type { Access, SessionSettings, SecureDesktop, StreamPermissions, StreamStats, UacPrompt } from "./types";
 import { accessAtMost, isAccess } from "./access";
 import { comboLines } from "./shortcuts";
 import { transferMessage } from "./transfer";
@@ -47,6 +47,9 @@ export interface ViewerStats extends StreamStats {
   network?: NetworkHint;
   /** A Windows screen that takes no remote input is showing: the server drops it until the screen is gone. */
   secureDesktop?: SecureDesktop | null;
+  /** The Windows permission prompt that is open, and whether the computer lets prompts be answered remotely at all. */
+  uacPrompt?: UacPrompt | null;
+  permissionPrompts?: boolean;
   /** `videoKey` of the settings this stream started with. */
   applied?: string;
   /** The host changes bitrate, frame rate and size on this running stream, so adapting does not reconnect. */
@@ -114,6 +117,8 @@ interface Player {
   permissions: StreamPermissions;
   /** The host takes `tune` lines (the intro says so): quality changes need no reconnect. */
   liveTune: boolean;
+  /** The permission prompt that takes the keyboard and mouse now, in an Administrative session. */
+  prompt?: string;
   /** Set by mountStream: called when a running stream drops for a reason worth reconnecting after. */
   onDrop?: () => void;
   /** Set by mountStream: called when the server ended the stream because this tab stayed in the background. */
@@ -266,20 +271,24 @@ export function sendKeys(id: string, combo: string) {
   if (combo === "Ctrl+Alt+Del") return p.send("attention");
   const lines = comboLines(combo);
   if (!lines) throw new Error("Unknown shortcut.");
-  for (const line of lines) p.send(line);
+  for (const line of lines) p.send(p.prompt ? `uac ${p.prompt} ${line}` : line);
 }
 
-/** Keys and text typed somewhere other than the picture, such as a phone's keyboard. Dropped without control. */
+/** Keys and text typed somewhere other than the picture, such as a phone's keyboard. Dropped without control.
+ * While an Administrative session shows a permission prompt they go to that prompt. */
 export function sendInput(id: string, lines: string[]) {
   const p = players.get(id);
   if (!p || p.access === "view" || !p.permissions.input) return;
-  for (const line of lines) p.send(line);
+  for (const line of lines) p.send(p.prompt ? `uac ${p.prompt} ${line}` : line);
 }
 
 /** A phone or tablet: no video enhancement there, which costs battery. */
 const touchDevice = () => window.matchMedia("(pointer: coarse)").matches;
 /** A Mac's Command key does what Ctrl does on the computer. */
 const apple = () => /Mac|iPhone|iPad/.test(navigator.userAgent);
+
+/** The Windows key for a browser's key event. */
+export const virtualKey = (e: KeyboardEvent) => apple() ? ({ 17: 91, 91: 17, 93: 17 } as Record<number, number>)[e.keyCode] ?? e.keyCode : e.keyCode;
 
 /** Where a pointer lands on the remote screen, 0 to 10000 on each axis, for the canvas's object-fit. */
 export function pointerTarget(clientX: number, clientY: number, rect: { left: number; top: number; width: number; height: number }, width: number, height: number) {
@@ -310,7 +319,7 @@ function input(id: string, player: Player) {
     }
     if (!allowed() || e.keyCode < 8 || e.keyCode > 254 || e.repeat || e.isComposing) return;
     e.preventDefault();
-    const vk = apple() ? ({ 17: 91, 91: 17, 93: 17 } as Record<number, number>)[e.keyCode] ?? e.keyCode : e.keyCode;
+    const vk = virtualKey(e);
     if (e.type === "keydown") held.add(vk);
     else held.delete(vk);
     send((e.type === "keydown" ? "down " : "up ") + vk);
@@ -477,6 +486,7 @@ async function openStream(id: string, requestedAccess: Access, signal?: AbortSig
     // the tab goes and comes back. Only changes are sent: a new stream starts as in front.
     let throttled = false, reportedFront = true;
     let secureDesktop: SecureDesktop | null = device?.health?.secureDesktop ?? null;
+    let uacPrompt: UacPrompt | null = null, permissionPrompts = false;
     let shared = false, restricted = false, participants: Participant[] | undefined, byComputer = false;
     function syncFocus() {
       const front = tabInFront();
@@ -496,7 +506,7 @@ async function openStream(id: string, requestedAccess: Access, signal?: AbortSig
         fps: t?.shownFps, bitrate: t ? (t.receivedKbps / 1000).toFixed(2) + " Mbps" : undefined,
         droppedFrames: t ? String(t.droppedTotal) : undefined, latencyMs: t?.rttMs,
         displayId, sessionId, access: player.access, permissions: player.permissions, audioAvailable: !!audio && player.permissions.audio,
-        telemetry: t, startupMs, hardwareDecode, network: networkHint(), applied: settingsKey, liveTune: player.liveTune, throttled, shared, restricted, participants, secureDesktop,
+        telemetry: t, startupMs, hardwareDecode, network: networkHint(), applied: settingsKey, liveTune: player.liveTune, throttled, shared, restricted, participants, secureDesktop, uacPrompt, permissionPrompts,
         // A report older than a few polls is stale: the overlay closed, the host stopped answering or the display changed.
         engine: engineStats && performance.now() - engineStats.at < 5000 ? engineStats.stats : undefined,
         adapt: adapter && {
@@ -791,8 +801,16 @@ async function openStream(id: string, requestedAccess: Access, signal?: AbortSig
         if ("transfer" in intro) return transferMessage(id, socket, intro.transfer);
         if ("secureDesktop" in intro) {
           secureDesktop = intro.secureDesktop === "uac" || intro.secureDesktop === "locked" || intro.secureDesktop === "other" ? intro.secureDesktop : null;
+          permissionPrompts = intro.permissionPrompts === true;
           // Said on its own once the stream runs; before that it can also travel with the first message.
           if (!("codec" in intro)) return report();
+        }
+        if ("uacPrompt" in intro) {
+          const p = intro.uacPrompt;
+          const kind = p?.kind === "consent" ? "consent" : "other";
+          uacPrompt = !p ? null : typeof p.id === "string" && Number.isInteger(p.version) ? { kind, id: p.id, version: p.version } : { kind };
+          player.prompt = uacPrompt?.id;
+          return report();
         }
         if ("engineStats" in intro) {
           const read = readEngineStats(intro.engineStats);

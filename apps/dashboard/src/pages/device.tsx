@@ -24,6 +24,7 @@ import { DeviceActivity, useTerminals } from "../components/device-activity";
 import { PeopleWithAccess } from "../components/people-access";
 import { DevicePolicySettings, policyFrom, policyValues, type PolicyKey, type PolicyValues } from "../components/device-policy";
 import { DeviceExpiry } from "../components/device-expiry";
+import { PermissionPromptCode } from "../components/permission-prompts";
 import { connectUnavailable } from "./connect";
 import { FileManager } from "./files";
 
@@ -163,6 +164,7 @@ export function DeviceOverviewPage({ id }: { id: string }) {
           Offline{hasLastSeen && <>, last seen <LocalTimestamp timestamp={device.lastUsed} /></>}. Open Remote Host on it and check its connection.
         </p>
       ) : availability && <p className="text-base text-kumo-subtle">{availability}</p>}
+      <PermissionPromptCode device={device} />
       <DeviceActivity device={device} terminals={terminals} />
       {device.manages && <PeopleWithAccess device={device} />}
       {device.manages && (

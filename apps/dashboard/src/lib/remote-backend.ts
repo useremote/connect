@@ -40,6 +40,7 @@ export function setStepUpHandler(handler: StepUpHandler) {
 }
 
 const LASTING = "This gives someone lasting access, so confirm your identity first.";
+const ADMINISTRATOR = "This decides what can change on the device, so confirm your identity first.";
 const DELETING = "Deleting an account can't be undone, so confirm your identity first.";
 
 /** Runs an action that may need a recent sign-in. If the server asks for one, the owner confirms and it runs once more. */
@@ -368,6 +369,8 @@ const devices = {
   setPairingRemoveAfter: (id, removeAfter) => call("PATCH", "/api/devices/codes/" + encodeURIComponent(id), { removeAfter }),
   cancelPairingCode: id => call("DELETE", "/api/devices/codes/" + encodeURIComponent(id)).then(() => {}, () => {}),
   setDeviceExpiry: (id, removeAfter) => withStepUp(() => change("PATCH", "/api/devices/" + encodeURIComponent(id) + "/expiry", { removeAfter })),
+  answerPrompt: (deviceId, id, approve) => withStepUp(() => call("POST", "/api/devices/" + encodeURIComponent(deviceId) + "/prompt", { id, approve }), ADMINISTRATOR),
+  confirmPermissionPrompts: (deviceId, code) => withStepUp(() => change("POST", "/api/devices/" + encodeURIComponent(deviceId) + "/permission-prompts", { code }), ADMINISTRATOR),
   savePolicies: policies => withStepUp(() => change("PUT", "/api/policies", policies)),
   removeDevice: id => change("DELETE", "/api/devices/" + id),
   setDevicePerson: (id, account, edit) => changePermissions("PUT", "/api/devices/" + encodeURIComponent(id) + "/people/" + encodeURIComponent(account), edit),

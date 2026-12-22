@@ -20,6 +20,8 @@ process.env.REMOTE_AUTH_FILE = join(temp, "auth.json");
 process.env.REMOTE_ORIGIN = origin;
 // A denied person waits before asking again; short here so the retry below is allowed.
 process.env.REMOTE_TEST = "1";
+// Administrative sessions here need no permission helper on the simulated computer.
+process.env.REMOTE_TEST_ADMIN_INPUT = "1";
 process.env.REMOTE_TEST_DENIAL_MS = "300";
 const { createApp } = await import("../server/app.ts");
 const { createSession, hashToken, load, memberSession, update } = await import("../server/store.ts");

@@ -41,6 +41,10 @@ export interface Backend {
   cancelPairingCode(id: string): Promise<void>;
   /** Changes when a computer paired for a limited time is removed, or keeps it ("never"). May ask to confirm it's you. */
   setDeviceExpiry(id: string, removeAfter: RemoveAfter): Promise<void>;
+  /** Answers a Windows permission prompt on a device you own. */
+  answerPrompt(deviceId: string, id: string, approve: boolean): Promise<void>;
+  /** The code the device showed when remote answers were turned on there. */
+  confirmPermissionPrompts(deviceId: string, code: string): Promise<void>;
   /** The Owner's server policy: whether Admins may add devices. */
   savePolicies(policies: { adminsAddDevices: boolean }): Promise<void>;
   editDevice(id: string, name: string, type: DeviceType, organization: Device["organization"]): Promise<void>;
