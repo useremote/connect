@@ -3,7 +3,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
-import { hostname, tmpdir } from "node:os";
+import { hostname, tmpdir, uptime } from "node:os";
 import { join } from "node:path";
 import { after, beforeEach, test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -66,6 +66,7 @@ test("a write lock left by a crash is cleared, and one that may be alive never i
   const lock = authFile + ".lock";
   const { revision } = load();
   const dead = spawnSync(process.execPath, ["-e", ""]).pid;
+  // A lock from before the computer started is left behind, and a CI runner started only minutes ago.
   const minutesAgo = (n: number) => { const at = new Date(Date.now() - n * 60_000); utimesSync(lock, at, at); };
   const holder = (pid: number, host = hostname()) => writeFileSync(lock, JSON.stringify({ pid, host }));
   const cleared = (what: string) => {
@@ -83,7 +84,7 @@ test("a write lock left by a crash is cleared, and one that may be alive never i
     holder(process.pid); cleared("this process, which isn't writing");
     writeFileSync(lock, ""); minutesAgo(11); cleared("an old lock without a name");
     holder(process.ppid); kept("a running process, such as the command line");
-    holder(process.ppid); minutesAgo(5); kept("a running process that is slow");
+    holder(process.ppid); minutesAgo(Math.min(5, uptime() / 120)); kept("a running process that is slow");
     holder(dead, "another-computer"); minutesAgo(60); kept("another computer's");
     writeFileSync(lock, "{"); kept("one being written");
     // The name a process claims before it clears this lock, and what it leaves when it stops right there.

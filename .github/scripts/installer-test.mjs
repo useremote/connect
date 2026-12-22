@@ -3,6 +3,7 @@
 //   node .github/scripts/installer-test.mjs <Remote-Server setup.exe> <Remote setup.exe>
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { existsSync, readdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 
@@ -64,8 +65,15 @@ install(serverSetup);
 assert.ok(existsSync(join(serverDir, "Remote Server.exe")), "the app is installed");
 cli("setup", "--mode", "local", "--start");
 let first = await running("after install");
+// The Owner account is made the way the setup page does it, so there is something to back up and to lose.
+const owner = { name: "Owner", username: "owner", password: randomUUID() };
+const made = await fetch(`${first.origin}/api/auth/setup/password`, {
+  method: "POST", headers: { "content-type": "application/json", origin: first.origin }, body: JSON.stringify({ ...owner, setupCode: first.setupCode }),
+});
+assert.ok(made.ok, `the Owner account: ${made.status} ${await made.text()}`);
 cli("backup", "create");
-assert.equal(backups().length, 1);
+const [backup] = backups();
+assert.ok(backup, "the backup is in the data folder");
 
 step("Install, start, upgrade and uninstall Remote Host beside the server's data");
 install(hostSetup);
@@ -78,7 +86,7 @@ assert.ok(existsSync(join(hostDir, "Remote.exe")), "the upgrade left the app ins
 assert.ok(!alive(host.pid), "the upgrade stopped the running app");
 uninstall(hostDir);
 assert.ok(!existsSync(join(hostDir, "Remote.exe")), "the app is gone");
-assert.equal(backups().length, 1, "Remote Host's uninstaller leaves the server's data");
+assert.ok(backups().includes(backup), "Remote Host's uninstaller leaves the server's data");
 await running("after Remote Host came and went");
 
 step("An update whose installer fails reopens the app, which starts the server again");
@@ -101,7 +109,11 @@ const upgraded = await running("after the upgrade");
 assert.notEqual(upgraded.pid, first.pid, "the old server was stopped and a new one started");
 assert.ok(firewallRule(), "an upgrade keeps the firewall rule");
 assert.ok(startsWithWindows(), "an upgrade keeps Start with Windows");
-assert.equal(backups().length, 1);
+assert.ok(backups().includes(backup), "an upgrade keeps backups");
+const signIn = await fetch(`${upgraded.origin}/api/auth/login/password`, {
+  method: "POST", headers: { "content-type": "application/json", origin: upgraded.origin }, body: JSON.stringify(owner),
+});
+assert.ok(signIn.ok, `the Owner signs in after the upgrade: ${signIn.status}`);
 
 step("Uninstall Remote Server silently");
 uninstall(serverDir);
@@ -110,7 +122,7 @@ assert.ok(!alive(upgraded.pid), "the server was stopped");
 await assert.rejects(fetch(upgraded.origin), "nothing answers any more");
 assert.ok(!firewallRule(), "the firewall rule is removed");
 assert.ok(!startsWithWindows(), "Start with Windows is removed");
-assert.equal(backups().length, 1, "a silent uninstall never deletes accounts or backups");
+assert.ok(existsSync(join(data, "auth.json")) && backups().includes(backup), "a silent uninstall never deletes accounts or backups");
 
 console.log("\nBoth installers passed.");
 process.exit(0);

@@ -74,6 +74,8 @@ jobs:
       - run: bash "$GITHUB_WORKSPACE/.github/scripts/cargo-test.sh"
         shell: bash
         working-directory: apps/desktop
+      # The server doesn't start without the page.
+      - run: npm run build
       # Remote Server: the CLI starts and stops a real server and checks Windows file permissions.
       - run: node --test --test-reporter=spec --test-reporter-destination=stdout --test-reporter=./.github/scripts/annotate.mjs --test-reporter-destination=stderr apps/server/cli/*.test.ts
       - run: bash "$GITHUB_WORKSPACE/.github/scripts/cargo-test.sh"
@@ -106,7 +108,8 @@ jobs:
       - run: cargo build --locked --target-dir target
         working-directory: apps/desktop/helper
       # The real service, on this throwaway computer only: installed and removed by the script Remote Host runs elevated.
-      - run: node apps/desktop/helper/smoke-service.mts apps/desktop/helper/target/debug/remote-uac-helper.exe
+      - shell: bash
+        run: .github/scripts/show.sh node apps/desktop/helper/smoke-service.mts apps/desktop/helper/target/debug/remote-uac-helper.exe
 
   # Builds both installers and runs them silently on the throwaway runner: install, start, upgrade, uninstall. This is
   # the only place the installers and their hooks run before a release.
