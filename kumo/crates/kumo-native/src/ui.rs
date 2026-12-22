@@ -77,6 +77,8 @@ pub enum Input {
     Wheel(f32, f32),
     Key(KeyPress),
     Text(String),
+    /// Text an input method is still composing, with its cursor as byte offsets. Empty when it ends.
+    Preedit(String, Option<(usize, usize)>),
     Focus(bool),
 }
 
@@ -347,6 +349,14 @@ struct Smooth {
     start: Instant,
 }
 
+/// A text field's value as it shows: characters, not bytes.
+struct Composed {
+    text: String,
+    caret: usize,
+    anchor: usize,
+    preedit: Option<(usize, usize)>,
+}
+
 /// What the runtime draws over the app's tree, in layout pixels.
 #[derive(PartialEq)]
 enum Overlay {
@@ -426,6 +436,8 @@ pub struct Ui<A: App> {
     /// Focus before the open dialog took it, to give back when it closes.
     focus_before_modal: Option<Option<String>>,
     edit: Option<Edit>,
+    /// What an input method is composing in the focused field, and its cursor in characters.
+    preedit: Option<(String, usize)>,
     selecting: bool,
     scroll: HashMap<String, f32>,
     smooth: HashMap<String, Smooth>,
@@ -433,6 +445,9 @@ pub struct Ui<A: App> {
     thumb_drag: Option<(String, f32, f32)>,
     hover_since: Option<(String, Instant)>,
     tooltip_suppressed: Option<String>,
+    /// The element keyboard focus last reached, and when: its tooltip shows after a moment.
+    focus_since: Option<(String, Instant)>,
+    tooltip_dismissed: bool,
     last_click: Option<(String, Instant)>,
     frame: Option<Frame<A::Msg>>,
     shown: Option<Shown>,
@@ -469,6 +484,7 @@ impl<A: App> Ui<A> {
             keyboard_mode: true,
             focus_before_modal: None,
             edit: None,
+            preedit: None,
             selecting: false,
             scroll: HashMap::new(),
             smooth: HashMap::new(),
@@ -476,6 +492,8 @@ impl<A: App> Ui<A> {
             thumb_drag: None,
             hover_since: None,
             tooltip_suppressed: None,
+            focus_since: None,
+            tooltip_dismissed: false,
             last_click: None,
             frame: None,
             shown: None,
@@ -648,7 +666,7 @@ impl<A: App> Ui<A> {
                 at(Instant::now() + Duration::from_millis((ms - since % ms) as u64));
             }
         }
-        if let Some((k, since)) = &self.hover_since {
+        for (k, since) in self.hover_since.iter().chain(&self.focus_since) {
             if self.tooltip_for(k).is_some() && since.elapsed() < TOOLTIP_DELAY {
                 at(*since + TOOLTIP_DELAY);
             }
@@ -665,7 +683,7 @@ impl<A: App> Ui<A> {
             self.queue.push_back(m);
         }
         self.pump();
-        if self.frame.as_ref().is_some_and(|f| f.animating) || !self.smooth.is_empty() || self.edit.is_some() || self.hover_since.is_some() {
+        if self.frame.as_ref().is_some_and(|f| f.animating) || !self.smooth.is_empty() || self.edit.is_some() || self.hover_since.is_some() || self.focus_since.is_some() {
             self.dirty = true;
         }
     }
@@ -699,6 +717,10 @@ impl<A: App> Ui<A> {
                 }
                 if e.tag == "input" || e.tag == "textarea" {
                     set_attr(e, "data-kumo-editing", "");
+                    if self.preedit.is_some() {
+                        let shown = self.composed(e.get_attr("value").unwrap_or_default());
+                        set_attr(e, "value", &shown.text);
+                    }
                 }
             }
             if self.overflowing.contains(k) && e.get_attr("data-kumo-scrollbar") != Some("stable-both") {
@@ -747,11 +769,17 @@ impl<A: App> Ui<A> {
 
     /// The tooltip showing now: its element and text.
     fn shown_tooltip(&self, handlers: &HashMap<String, Handlers<A::Msg>>) -> Option<(String, String)> {
-        let (key, since) = self.hover_since.as_ref()?;
-        if since.elapsed() < TOOLTIP_DELAY || self.pressed.is_some() || self.tooltip_suppressed.as_deref() == Some(key) {
+        if self.pressed.is_some() || self.tooltip_dismissed {
             return None;
         }
-        Some((key.clone(), handlers.get(key)?.tooltip.clone()?))
+        let hover = self.hover_since.as_ref().filter(|(key, _)| self.tooltip_suppressed.as_ref() != Some(key));
+        let focus = self.focus_since.as_ref().filter(|(key, _)| self.focus_visible && self.focused.as_ref() == Some(key));
+        hover.into_iter().chain(focus).find_map(|(key, since)| {
+            if since.elapsed() < TOOLTIP_DELAY {
+                return None;
+            }
+            Some((key.clone(), handlers.get(key)?.tooltip.clone()?))
+        })
     }
 
     fn stamp(&self, node: Node, handlers: &HashMap<String, Handlers<A::Msg>>, laid: &Laid, animating: bool) -> Stamp {
@@ -858,13 +886,16 @@ impl<A: App> Ui<A> {
             self.edit = self.focused.as_ref().and_then(|key| Edit::for_field(key, &handlers, false));
         }
         // The focused text field scrolls sideways to keep its caret in view.
-        if let Some(edit) = &mut self.edit {
-            if let Some((value, _)) = handlers.get(&edit.key).and_then(|h| h.input.as_ref()) {
+        if let Some(value) = self.edit.as_ref().and_then(|e| handlers.get(&e.key)?.input.as_ref()).map(|i| i.0.clone()) {
+            let shown = self.composed(&value);
+            if let Some(edit) = &mut self.edit {
                 let len = value.chars().count();
                 edit.caret = edit.caret.min(len);
                 edit.anchor = edit.anchor.min(len);
                 if let Some(field) = find_key_mut(&mut laid, &edit.key) {
-                    scroll_field(field, value, edit);
+                    let mut at = Edit { caret: shown.caret, ..edit.clone() };
+                    scroll_field(field, &shown.text, &mut at);
+                    edit.scroll = at.scroll;
                 }
             }
         }
@@ -1007,17 +1038,22 @@ impl<A: App> Ui<A> {
         let Some(edit) = &self.edit else { return };
         let Some(field) = find_key(&frame.laid, &edit.key) else { return };
         let Some((value, _)) = frame.handlers.get(&edit.key).and_then(|h| h.input.as_ref()) else { return };
-        let Some((ts, x0, top, h, color)) = field_text(field, value) else { return };
+        let shown = self.composed(value);
+        let Some((ts, x0, top, h, color)) = field_text(field, &shown.text) else { return };
         let clip = content_rect(field);
-        let x_at = |i: usize| x0 + text::measure(&value.chars().take(i).collect::<String>(), &ts);
-        if edit.anchor != edit.caret {
-            let (a, b) = (edit.anchor.min(edit.caret), edit.anchor.max(edit.caret));
+        let x_at = |i: usize| x0 + text::measure(&shown.text.chars().take(i).collect::<String>(), &ts);
+        if shown.anchor != shown.caret {
+            let (a, b) = (shown.anchor.min(shown.caret), shown.anchor.max(shown.caret));
             let mut sel = kumo::Theme::get(self.mode).utility_color("bg", "kumo-brand").unwrap_or(Color::BLACK);
             sel.a = 0.4;
             out.push(Overlay::Field { clip, rect: Rect { x: x_at(a), y: top, w: x_at(b) - x_at(a), h }, color: sel });
         }
+        // Text still being composed is underlined.
+        if let Some((a, b)) = shown.preedit {
+            out.push(Overlay::Field { clip, rect: Rect { x: x_at(a), y: top + h - 2.0, w: x_at(b) - x_at(a), h: 1.0 }, color });
+        }
         if frame.stamp.edit.as_ref().is_some_and(|e| e.5) && self.window_focused {
-            out.push(Overlay::Field { clip, rect: Rect { x: x_at(edit.caret).round(), y: top, w: 1.0, h }, color });
+            out.push(Overlay::Field { clip, rect: Rect { x: x_at(shown.caret).round(), y: top, w: 1.0, h }, color });
         }
     }
 
@@ -1112,7 +1148,10 @@ impl<A: App> Ui<A> {
         }
         self.focused = key;
         self.focus_visible = visible;
+        self.focus_since = self.focused.clone().filter(|_| visible).map(|k| (k, Instant::now()));
+        self.tooltip_dismissed = false;
         self.edit = None;
+        self.preedit = None;
         self.dirty = true;
         true
     }
@@ -1156,7 +1195,21 @@ impl<A: App> Ui<A> {
                 self.keyboard_mode = true;
                 self.key(k)
             }
-            Input::Text(t) => self.text(&t),
+            Input::Text(t) => {
+                self.preedit = None;
+                self.dirty = true;
+                self.text(&t)
+            }
+            Input::Preedit(text, cursor) => {
+                if self.edit.is_some() {
+                    let cursor = cursor.and_then(|(_, end)| text.get(..end)).map_or(text.chars().count(), |before| before.chars().count());
+                    self.preedit = (!text.is_empty()).then_some((text, cursor));
+                    if let Some(e) = &mut self.edit {
+                        e.moved = Instant::now();
+                    }
+                    self.dirty = true;
+                }
+            }
             Input::Focus(f) => {
                 self.window_focused = f;
                 let mut ctl = self.ctl();
@@ -1203,6 +1256,7 @@ impl<A: App> Ui<A> {
         let target = self.target(&hits);
         if target != self.hovered {
             self.hovered = target.clone();
+            self.tooltip_dismissed = false;
             self.hover_since = target.clone().map(|k| (k, Instant::now()));
             if self.tooltip_suppressed != target {
                 self.tooltip_suppressed = None;
@@ -1401,6 +1455,9 @@ impl<A: App> Ui<A> {
     }
 
     fn key(&mut self, k: KeyPress) {
+        if self.preedit.is_some() {
+            return;
+        }
         // The focused text field takes editing keys first.
         if self.edit.is_some() && self.edit_key(&k) {
             return;
@@ -1447,6 +1504,8 @@ impl<A: App> Ui<A> {
                         return;
                     }
                     if self.enabled(&f) {
+                        self.tooltip_dismissed = true;
+                        self.dirty = true;
                         if let Some(m) = self.handlers(&f).and_then(|h| h.click.clone()) {
                             self.focus_visible = true;
                             self.emit(m);
@@ -1455,6 +1514,12 @@ impl<A: App> Ui<A> {
                 }
             }
             Key::Escape => {
+                // A tooltip goes first.
+                if self.frame.as_ref().is_some_and(|f| f.stamp.tooltip.is_some()) {
+                    self.tooltip_dismissed = true;
+                    self.dirty = true;
+                    return;
+                }
                 if let Some(m) = self.modal() {
                     if let Some(Some(d)) = self.handlers(&m).and_then(|h| h.modal.clone()) {
                         self.emit(d);
@@ -1465,8 +1530,73 @@ impl<A: App> Ui<A> {
                     self.emit(m);
                 }
             }
+            Key::Up | Key::Down | Key::PageUp | Key::PageDown | Key::Home | Key::End if self.edit.is_none() && !k.ctrl && !k.alt => {
+                let Some(container) = self.scroll_target() else { return };
+                let Some(height) = self.frame.as_ref().and_then(|f| find_key(&f.laid, &container)).map(|l| l.rect.h) else { return };
+                let by = match k.key {
+                    Key::Up => -40.0,
+                    Key::Down => 40.0,
+                    Key::PageUp => -0.875 * height,
+                    Key::PageDown => 0.875 * height,
+                    Key::Home => -f32::MAX,
+                    _ => f32::MAX,
+                };
+                self.scroll_by(&container, by);
+            }
             _ => {}
         }
+    }
+
+    /// What the scrolling keys move: the scroll area around the focused element, else the one under the pointer,
+    /// else the largest that overflows, so content nothing can focus is still within reach.
+    fn scroll_target(&self) -> Option<String> {
+        let frame = self.frame.as_ref()?;
+        let modal = self.modal();
+        let scrollable = |k: &String| self.overflowing.contains(k) && modal.as_ref().is_none_or(|m| self.inside(k, m));
+        let around = |key: &String| {
+            std::iter::once(key).chain(self.info(key).into_iter().flat_map(|i| &i.ancestors)).find(|k| scrollable(k)).cloned()
+        };
+        let size = |k: &String| find_key(&frame.laid, k).map_or(0.0, |l| l.rect.w * l.rect.h);
+        self.focused
+            .as_ref()
+            .and_then(around)
+            .or_else(|| self.pointer.and_then(|(x, y)| self.hits(x, y).iter().find_map(around)))
+            .or_else(|| frame.order.iter().filter(|k| scrollable(k)).max_by(|a, b| size(a).total_cmp(&size(b))).cloned())
+    }
+
+    /// Whether an input method is composing: the keys it takes are not the app's.
+    pub fn composing(&self) -> bool {
+        self.preedit.is_some()
+    }
+
+    /// Where the caret of the focused text field is, in layout pixels: input belongs to an input method only
+    /// while this is some, and its candidate window goes there.
+    pub fn ime_area(&self) -> Option<(f32, f32, f32, f32)> {
+        let edit = self.edit.as_ref()?;
+        let frame = self.frame.as_ref()?;
+        if !self.enabled(&edit.key) {
+            return None;
+        }
+        let field = find_key(&frame.laid, &edit.key)?;
+        let value = &frame.handlers.get(&edit.key)?.input.as_ref()?.0;
+        let shown = self.composed(value);
+        let (ts, x0, top, h, _) = field_text(field, &shown.text)?;
+        let x = x0 + text::measure(&shown.text.chars().take(shown.caret).collect::<String>(), &ts);
+        Some((x, top, 1.0, h))
+    }
+
+    /// The focused field's value as it shows, with what is being composed in place of the selection.
+    fn composed(&self, value: &str) -> Composed {
+        let (caret, anchor) = self.edit.as_ref().map_or((0, 0), |e| (e.caret, e.anchor));
+        let len = value.chars().count();
+        let (caret, anchor) = (caret.min(len), anchor.min(len));
+        let Some((preedit, cursor)) = &self.preedit else {
+            return Composed { text: value.to_string(), caret, anchor, preedit: None };
+        };
+        let (a, b) = (caret.min(anchor), caret.max(anchor));
+        let text = value.chars().take(a).chain(preedit.chars()).chain(value.chars().skip(b)).collect();
+        let caret = a + cursor;
+        Composed { text, caret, anchor: caret, preedit: Some((a, a + preedit.chars().count())) }
     }
 
     /// Editing keys in the focused text field. Returns false for keys it leaves alone.

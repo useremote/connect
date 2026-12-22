@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::time::Instant;
 use tiny_skia::Pixmap;
 use winit::application::ApplicationHandler;
-use winit::dpi::{LogicalSize, PhysicalPosition};
-use winit::event::{ElementState, MouseButton, MouseScrollDelta, StartCause, WindowEvent};
+use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
+use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key as WKey, ModifiersState, NamedKey};
 use winit::window::{CursorIcon, ResizeDirection, Window, WindowAttributes, WindowId};
@@ -76,6 +76,8 @@ struct Shell<A: App> {
     pointer: Option<(f32, f32)>,
     on_window: Option<Box<dyn FnOnce(&Arc<Window>)>>,
     cursor: Cursor,
+    /// The caret the input method was last told about; none while it is off.
+    ime: Option<(f32, f32, f32, f32)>,
 }
 
 /// Open the window and run until the app exits. `on_window` gets the window once it exists (for native handles).
@@ -89,7 +91,7 @@ where
     let mut ui = Ui::new(app, config.mode, config.size, 1.0);
     ui.set_reduced_motion(!animations_enabled());
     ui.set_visible(config.visible);
-    let mut shell = Shell { config, ui, window: None, surface: None, pixmap: None, modifiers: ModifiersState::empty(), pointer: None, on_window: Some(Box::new(on_window)), cursor: Cursor::Default };
+    let mut shell = Shell { config, ui, window: None, surface: None, pixmap: None, modifiers: ModifiersState::empty(), pointer: None, on_window: Some(Box::new(on_window)), cursor: Cursor::Default, ime: None };
     event_loop.run_app(&mut shell).map_err(|e| e.to_string())
 }
 
@@ -110,6 +112,7 @@ impl<A: App> Shell<A> {
     /// Ask for a frame when there is something new to show. Never while it could not be seen, so a change that
     /// cannot be painted cannot keep the loop busy.
     fn schedule(&mut self) {
+        self.sync_ime();
         let drawable = self.drawable();
         self.ui.set_suspended(!drawable);
         if drawable && self.ui.needs_redraw() && self.ui.prepare() {
@@ -117,6 +120,24 @@ impl<A: App> Shell<A> {
                 w.request_redraw();
             }
         }
+    }
+
+    /// Input methods are on only in a text field, so they do not take shortcuts elsewhere, and show their
+    /// candidates at its caret.
+    fn sync_ime(&mut self) {
+        let area = self.ui.ime_area();
+        let Some(w) = &self.window else { return };
+        if area == self.ime {
+            return;
+        }
+        if area.is_some() != self.ime.is_some() {
+            w.set_ime_allowed(area.is_some());
+        }
+        if let Some((x, y, width, height)) = area {
+            let s = self.ui.scale();
+            w.set_ime_cursor_area(PhysicalPosition::new(x * s, y * s), PhysicalSize::new(width * s, height * s));
+        }
+        self.ime = area;
     }
 
     fn sync_size(&mut self) {
@@ -350,13 +371,16 @@ impl<A: App> ApplicationHandler<Event<A::Msg>> for Shell<A> {
                     _ => Key::Other,
                 };
                 self.feed(Input::Key(KeyPress { key, ctrl, shift, alt }));
-                if !ctrl && !alt {
+                // While composing, text arrives from the input method.
+                if !ctrl && !alt && !self.ui.composing() {
                     if let Some(t) = &event.text {
                         self.feed(Input::Text(t.to_string()));
                     }
                 }
             }
-            WindowEvent::Ime(winit::event::Ime::Commit(t)) => self.feed(Input::Text(t)),
+            WindowEvent::Ime(Ime::Preedit(text, cursor)) => self.feed(Input::Preedit(text, cursor)),
+            WindowEvent::Ime(Ime::Commit(t)) => self.feed(Input::Text(t)),
+            WindowEvent::Ime(Ime::Disabled) => self.feed(Input::Preedit(String::new(), None)),
             _ => {}
         }
         self.apply_effects(event_loop);

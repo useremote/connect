@@ -252,3 +252,78 @@ fn a_small_change_paints_a_small_part_of_the_window() {
     assert!(!ui.render_if_changed(&mut pm));
     assert_eq!(ui.take_painted_pixels(), 0);
 }
+
+#[test]
+fn input_methods_compose_in_the_field_and_place_their_window_at_the_caret() {
+    let mut ui = Ui::new(Demo::default(), Mode::Dark, (400.0, 300.0), 1.0);
+    let mut pm = frame(&mut ui);
+    assert!(ui.ime_area().is_none(), "off outside text fields");
+    ui.input(key(Key::Tab));
+    ui.render(&mut pm);
+    let empty = ui.ime_area().expect("on in the field");
+    ui.input(Input::Text("a".into()));
+    ui.input(Input::Preedit("にほん".into(), Some((9, 9))));
+    assert!(ui.composing());
+    assert_eq!(ui.app.name, "a", "composing is not typing yet");
+    assert!(ui.render_if_changed(&mut pm), "the composition shows");
+    let composing = ui.ime_area().unwrap();
+    assert!(composing.0 > empty.0 + 30.0, "the caret follows the composed text: {empty:?} {composing:?}");
+    // Enter confirms the composition; it must not reach the app.
+    ui.input(key(Key::Enter));
+    ui.input(Input::Preedit(String::new(), None));
+    ui.input(Input::Text("日本".into()));
+    assert_eq!(ui.app.name, "a日本");
+    assert!(!ui.composing());
+    ui.input(key(Key::Tab));
+    ui.render(&mut pm);
+    assert!(ui.ime_area().is_none());
+}
+
+#[test]
+fn keys_scroll_an_area_nothing_in_it_can_focus() {
+    let mut ui = Ui::new(Demo { rows: 60, ..Default::default() }, Mode::Dark, (400.0, 300.0), 1.0);
+    ui.set_reduced_motion(true);
+    let top = frame(&mut ui);
+    for press in [Key::Down, Key::PageDown, Key::End] {
+        ui.input(key(press.clone()));
+        assert!(frame(&mut ui).data() != top.data(), "{press:?} scrolls");
+        ui.input(key(Key::Home));
+        assert!(frame(&mut ui).data() == top.data(), "Home returns from {press:?}");
+    }
+    ui.input(key(Key::End));
+    let bottom = frame(&mut ui);
+    ui.input(key(Key::PageUp));
+    ui.input(key(Key::Up));
+    assert!(frame(&mut ui).data() != bottom.data());
+}
+
+/// A button with a tooltip.
+struct Tip;
+
+impl App for Tip {
+    type Msg = ();
+    fn view(&self, cx: &mut Cx<()>) -> Node {
+        cx.on_click("go", ());
+        cx.tooltip("go", "Copy the address");
+        div().class("flex flex-col items-start p-16").child(keyed("go", Button::new("Copy").render())).into()
+    }
+    fn update(&mut self, _: (), _: &mut Ctl<()>) {}
+}
+
+#[test]
+fn keyboard_focus_shows_the_tooltip_and_escape_hides_it() {
+    let mut ui = Ui::new(Tip, Mode::Dark, (400.0, 300.0), 1.0);
+    let mut pm = Pixmap::new(400, 300).unwrap();
+    ui.render(&mut pm);
+    ui.input(key(Key::Tab));
+    ui.render(&mut pm);
+    let focused = pm.clone();
+    let wake = ui.next_wake().expect("waits for the tooltip");
+    std::thread::sleep(wake.saturating_duration_since(std::time::Instant::now()) + std::time::Duration::from_millis(5));
+    ui.tick();
+    assert!(ui.render_if_changed(&mut pm));
+    assert!(pm.data() != focused.data(), "the tooltip shows");
+    ui.input(key(Key::Escape));
+    ui.render_if_changed(&mut pm);
+    assert!(pm.data() == focused.data(), "Escape hides it");
+}
