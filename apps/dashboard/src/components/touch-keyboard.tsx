@@ -10,41 +10,39 @@ const PAD = "  ";
 
 /** A button that brings up the phone's own keyboard and types what it produces on the computer. */
 export function TouchKeyboard({ deviceId }: { deviceId: string }) {
+  const trigger = useRef<HTMLButtonElement>(null);
   const field = useRef<HTMLTextAreaElement>(null);
-  const last = useRef(PAD);
   const composing = useRef(false);
   const warned = useRef(false);
   const [open, setOpen] = useState(false);
 
   const reset = () => {
     const el = field.current;
-    last.current = PAD;
     if (!el) return;
     el.value = PAD;
     el.setSelectionRange(PAD.length, PAD.length);
   };
   const read = () => {
+    if (composing.current) return;
     const value = field.current?.value ?? PAD;
-    const added = value.slice(last.current.length);
-    if (added && !typeable(added) && !warned.current) {
+    const added = value.slice(PAD.length);
+    if ([...added].some(character => !typeable(character)) && !warned.current) {
       warned.current = true;
       toasts.add({ title: "Some characters can't be typed from here", timeout: 5000 });
     }
-    sendInput(deviceId, keyLines(last.current, value));
-    last.current = value;
-    // Resetting while a word is still being composed would break the phone's keyboard.
-    if (!composing.current) reset();
+    sendInput(deviceId, keyLines(PAD, value));
+    reset();
   };
 
   return (
     <>
-      <Button variant="ghost" shape="square" aria-label={open ? "Hide keyboard" : "Show keyboard"} aria-pressed={open}
+      <Button ref={trigger} variant="ghost" shape="square" aria-label={open ? "Hide keyboard" : "Show keyboard"} aria-pressed={open}
         className={open ? "bg-kumo-tint" : undefined} icon={<KeyboardIcon />}
         // Keeps the field focused, so the second tap closes the keyboard instead of reopening it.
         onPointerDown={e => e.preventDefault()}
         onClick={() => {
           // Focus has to happen inside the tap, or a phone does not raise its keyboard.
-          if (open) field.current?.blur();
+          if (open) trigger.current?.focus();
           else {
             reset();
             field.current?.focus();
@@ -59,8 +57,15 @@ export function TouchKeyboard({ deviceId }: { deviceId: string }) {
         onCompositionStart={() => { composing.current = true; }}
         onCompositionEnd={() => { composing.current = false; read(); }}
         onKeyDown={e => {
-          // Keys a hardware keyboard or the phone reports by name. Text arrives through the input event.
-          const vk = ({ Escape: 27, Tab: 9, ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, Delete: 46 } as Record<string, number>)[e.key];
+          if (e.key === "Escape" && !composing.current) {
+            e.preventDefault();
+            e.stopPropagation();
+            trigger.current?.focus();
+            return;
+          }
+          if (composing.current) return;
+          // Text arrives through the input event.
+          const vk = ({ ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, Delete: 46 } as Record<string, number>)[e.key];
           if (vk) { e.preventDefault(); sendInput(deviceId, tap(vk)); }
         }} />
     </>

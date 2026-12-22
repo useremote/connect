@@ -51,7 +51,7 @@ export function AccessPill({ expiresAt }: { expiresAt?: string | null }) {
     <Tooltip
       content={`Expires ${exact}`}
       render={
-        <span data-testid="access-pill" role="timer" tabIndex={0} aria-label={left ? `Access ends in ${left}. Expires ${exact}` : "Access has ended"} className="inline-flex shrink-0">
+        <span data-testid="access-pill" role="timer" tabIndex={0} aria-label={left ? `Access ends in ${left}. Expires ${exact}` : "Access has ended"} className="inline-flex shrink-0 rounded-full focus-visible:ring-2 focus-visible:ring-kumo-brand focus-visible:outline-none">
           <Badge variant={hour ? "warning" : "secondary"}>
             <ClockCountdownIcon size={14} className="mr-1 inline" />
             <span className="tabular-nums">{left || "Ended"}</span>
@@ -72,7 +72,7 @@ export function AccessCountdown({ expiresAt, who = "Access" }: { expiresAt?: str
     <Tooltip
       content={`Expires ${formatExpiry(expiresAt, now)}`}
       render={
-        <span data-testid="access-countdown" className="inline-flex" tabIndex={0}>
+        <span data-testid="access-countdown" className="inline-flex rounded-full focus-visible:ring-2 focus-visible:ring-kumo-brand focus-visible:outline-none" tabIndex={0}>
           <Badge variant={hour ? "warning" : "secondary"}>
             <ClockCountdownIcon size={14} className="mr-1 inline" />
             {left ? `${who} ends in ${left}` : `${who} has ended`}

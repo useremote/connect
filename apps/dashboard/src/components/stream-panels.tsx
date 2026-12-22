@@ -182,7 +182,7 @@ function useAccessLevels(deviceId: string, stats: ViewerStats | undefined) {
     : maximum && !accessAtMost(level, maximum) ? (device && hostLevelLimit(device, level)) ?? `Your access to this device is ${accessLabel[maximum]}.` : "";
 }
 
-const segmentTrack = "grid grid-cols-3 gap-1 rounded-xl bg-kumo-tint p-1";
+const segmentTrack = "grid gap-1 rounded-xl bg-kumo-tint p-1";
 const segmentButton = "h-8 w-full min-w-0 justify-center whitespace-nowrap rounded-lg px-1 text-sm aria-pressed:bg-kumo-base aria-pressed:text-kumo-default aria-pressed:shadow-sm aria-pressed:ring aria-pressed:ring-kumo-line";
 
 /** "Watch only" stops your keyboard and mouse. Turning it off goes back to what you had. */
@@ -246,7 +246,7 @@ export function StreamControls({ deviceId, stats }: { deviceId: string; stats: V
               <Button variant="ghost" size="sm" disabled={!anyManual} onClick={() => setMany(automatic())}>Reset to automatic</Button>
             </div>
             <Field label="Optimize for">
-              <div role="group" aria-label="Preset" className={segmentTrack}>
+              <div role="group" aria-label="Preset" className={cx(segmentTrack, "grid-cols-3")}>
                 {PRESET_OPTIONS.map(([value, label]) => (
                   <Button key={String(value)} variant="ghost" size="sm" className={segmentButton} aria-pressed={preset === value}
                     onClick={() => set("stream_preset", String(value))}>{label}</Button>

@@ -12,7 +12,7 @@ import {
   ChartLineIcon,
   CommandIcon,
   DotsThreeIcon,
-  KeyboardIcon,
+  KeyReturnIcon,
   MouseSimpleIcon,
   PowerIcon,
   SpeakerHighIcon,
@@ -56,7 +56,7 @@ function SendKeysMenu({ deviceId }: { deviceId: string }) {
   const send = (k: string) => actions.sendKeys(deviceId, k);
   return (
     <DropdownMenu>
-      <Tooltip content="Send keys" side="bottom" render={<DropdownMenu.Trigger render={<Button variant="ghost" shape="square" aria-label="Send keys" icon={<KeyboardIcon />} />} />} />
+      <Tooltip content="Send keys" side="bottom" render={<DropdownMenu.Trigger render={<Button variant="ghost" shape="square" aria-label="Send keys" icon={<KeyReturnIcon />} />} />} />
       <DropdownMenu.Content align="end" className="w-72">
         {keys.map(([label, combo]) => (
           <DropdownMenu.Item key={label} onClick={() => send(combo)}>
@@ -75,31 +75,33 @@ function SendKeysMenu({ deviceId }: { deviceId: string }) {
 function DeviceName({ id, name }: { id: string; name: string }) {
   const devices = useStore(s => s.devices);
   const others = devices.filter(d => d.id !== id && !connectUnavailable(d));
-  const title = <Text as="h1" bold truncate DANGEROUS_className="min-w-0">{name}</Text>;
-  if (!others.length) return title;
+  if (!others.length) return <Text as="h1" bold truncate DANGEROUS_className="min-w-0">{name}</Text>;
   return (
-    <DropdownMenu>
-      <DropdownMenu.Trigger render={<Button variant="ghost" className="min-w-0 px-1.5" aria-label={`${name}. Switch device`} />}>
-        {title}
-        <CaretDownIcon aria-hidden className="shrink-0 text-kumo-subtle" />
-      </DropdownMenu.Trigger>
-      <DropdownMenu.Content align="start" className="max-h-[75svh] w-64 overflow-y-auto">
-        <DropdownMenu.Group>
-          <DropdownMenu.Label>Switch to</DropdownMenu.Label>
-          {others.map(d => {
-            const Icon = deviceIcon(d.type);
-            return (
-              <DropdownMenu.Item key={d.id} icon={<Icon />} onClick={async () => {
-                await actions.endOwnSession(id);
-                startConnect(d.id, mainAccess(d.access));
-              }}>
-                {d.name}
-              </DropdownMenu.Item>
-            );
-          })}
-        </DropdownMenu.Group>
-      </DropdownMenu.Content>
-    </DropdownMenu>
+    <h1 className="min-w-0">
+      <DropdownMenu>
+        <DropdownMenu.Trigger render={<Button variant="ghost" className="min-w-0 max-w-full px-1.5" aria-label={`${name}. Switch device`} />}>
+          <span className="min-w-0 truncate">{name}</span>
+          <CaretDownIcon aria-hidden className="shrink-0 text-kumo-subtle" />
+        </DropdownMenu.Trigger>
+        <DropdownMenu.Content align="start" className="max-h-[75svh] w-64 overflow-y-auto">
+          <DropdownMenu.Group>
+            <DropdownMenu.Label>Switch to</DropdownMenu.Label>
+            {others.map(d => {
+              const Icon = deviceIcon(d.type);
+              return (
+                <DropdownMenu.Item key={d.id} icon={<Icon />} onClick={async () => {
+                  const target = deviceById(d.id);
+                  if (!target || connectUnavailable(target)) return;
+                  if (await actions.endOwnSession(id)) startConnect(target.id, mainAccess(target.access));
+                }}>
+                  {d.name}
+                </DropdownMenu.Item>
+              );
+            })}
+          </DropdownMenu.Group>
+        </DropdownMenu.Content>
+      </DropdownMenu>
+    </h1>
   );
 }
 
@@ -141,7 +143,7 @@ export function SessionPage({ id, requestedAccess = defaultConnectAccess }: { id
   const playAudio = !settings.playback_muted;
   const setPlayAudio = (on: boolean) => actions.setSessionSetting(id, "playback_muted", !on);
   // A phone or tablet brings its own keyboard up by button.
-  const [touch] = useState(() => window.matchMedia("(pointer: coarse)").matches);
+  const [touch] = useState(() => navigator.maxTouchPoints > 0);
   // A link or reload that lands here while the device is off goes to its page, which says so and can wake it.
   const [cold] = useState(() => {
     const phase = (getState().streamStats[id] as ViewerStats | undefined)?.phase;
@@ -321,8 +323,7 @@ export function SessionPage({ id, requestedAccess = defaultConnectAccess }: { id
         </div>
       )}
       {!toolbarHidden && (
-        <header className={cx("flex h-[52px] shrink-0 items-center gap-1.5 border-b border-kumo-line px-2 sm:gap-3 sm:px-4",
-          expiresAt && "max-sm:h-auto max-sm:flex-wrap max-sm:py-2")}>
+        <header className="flex min-w-0 shrink-0 flex-wrap items-center gap-1.5 border-b border-kumo-line px-2 py-2 sm:h-[52px] sm:flex-nowrap sm:gap-3 sm:px-4 sm:py-0">
           <DevIcon size={16} className="shrink-0 text-kumo-subtle" aria-hidden />
           <DeviceName id={device.id} name={device.name} />
           <Badge appearance="dot" variant={phaseVariant(phase)} className="shrink-0">{phaseLabel[phase] ?? phase}</Badge>
@@ -335,7 +336,7 @@ export function SessionPage({ id, requestedAccess = defaultConnectAccess }: { id
           )}
           <span className="flex-1" />
           <AccessPill expiresAt={expiresAt} />
-          <div className={cx("contents", expiresAt && "max-sm:flex max-sm:w-full max-sm:items-center max-sm:justify-end max-sm:gap-1.5")}>
+          <div className="flex w-full items-center justify-end gap-1.5 sm:contents">
           {/* One group, so every button sits the same distance from the next and only the dividers add room. */}
           <div className="flex items-center gap-1">
           <MonitorPicker id={id} selected={selected} offer={virtualDisplay} reason={!connected ? "Connect to change displays." :
@@ -348,7 +349,7 @@ export function SessionPage({ id, requestedAccess = defaultConnectAccess }: { id
             <DropdownMenu.Trigger render={<Button variant="ghost" shape="square" aria-label="Session tools" icon={<DotsThreeIcon />} className="lg:hidden" />} />
             <DropdownMenu.Content align="end" className="w-60">
               {canSendKeys && <DropdownMenu.Sub>
-                <DropdownMenu.SubTrigger icon={<KeyboardIcon />}>Send keys</DropdownMenu.SubTrigger>
+                <DropdownMenu.SubTrigger icon={<KeyReturnIcon />}>Send keys</DropdownMenu.SubTrigger>
                 <DropdownMenu.SubContent>
                   {keys.map(([label, combo]) => (
                     <DropdownMenu.Item key={label} onClick={() => actions.sendKeys(device.id, combo)}>
@@ -361,13 +362,13 @@ export function SessionPage({ id, requestedAccess = defaultConnectAccess }: { id
                 {locked ? "Unlock mouse" : lockUnavailable ? `Lock mouse. ${lockUnavailable}` : "Lock mouse"}
               </DropdownMenu.Item>
               <DropdownMenu.Item disabled={!stats?.audioAvailable} icon={playAudio ? <SpeakerSlashIcon /> : <SpeakerHighIcon />} onClick={() => setPlayAudio(!playAudio)}>
-                {playAudio ? "Mute audio" : "Play audio"}
+                {!stats?.audioAvailable ? "Audio is unavailable for this session" : playAudio ? "Mute audio" : "Play audio"}
               </DropdownMenu.Item>
               <DropdownMenu.Item icon={<ChartLineIcon />} selected={statsOpen} onClick={() => actions.setSessionSetting(device.id, "show_performance_stats", !statsOpen)}>
                 Statistics
               </DropdownMenu.Item>
               <DropdownMenu.Item disabled={!fullscreen && !document.fullscreenEnabled} icon={fullscreen ? <ArrowsInIcon /> : <ArrowsOutIcon />} onClick={fullscreen ? exitFullscreen : enterFullscreen}>
-                {fullscreen ? "Exit full screen" : "Full screen"}
+                {fullscreen ? "Exit full screen" : document.fullscreenEnabled ? "Full screen" : "Full screen is unavailable in this browser"}
               </DropdownMenu.Item>
               <DropdownMenu.Separator />
               <DropdownMenu.Item icon={<CommandIcon />} onClick={() => setReferenceOpen(true)}>
@@ -380,6 +381,7 @@ export function SessionPage({ id, requestedAccess = defaultConnectAccess }: { id
             <ToolButton label={locked ? "Unlock mouse" : "Lock mouse"} icon={<MouseSimpleIcon />} pressed={locked} disabled={!locked && !!lockUnavailable} reason={lockUnavailable} onClick={toggleLock} />
             <ToolButton
               disabled={!stats?.audioAvailable}
+              reason="Audio is unavailable for this session."
               label={playAudio ? "Mute audio" : "Play audio"}
               icon={playAudio ? <SpeakerHighIcon /> : <SpeakerSlashIcon />}
               onClick={() => setPlayAudio(!playAudio)}
@@ -389,7 +391,7 @@ export function SessionPage({ id, requestedAccess = defaultConnectAccess }: { id
             {fullscreen ? (
               <ToolButton label="Exit full screen" icon={<ArrowsInIcon />} onClick={exitFullscreen} />
             ) : (
-              <ToolButton disabled={!document.fullscreenEnabled} label="Full screen" icon={<ArrowsOutIcon />} onClick={enterFullscreen} />
+              <ToolButton disabled={!document.fullscreenEnabled} reason="Full screen is unavailable in this browser." label="Full screen" icon={<ArrowsOutIcon />} onClick={enterFullscreen} />
             )}
             <span aria-hidden className="mx-1 h-5 w-px bg-kumo-line" />
             <ToolButton label="Keyboard shortcuts" icon={<CommandIcon />} onClick={() => setReferenceOpen(true)} />
