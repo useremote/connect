@@ -21,7 +21,7 @@ const name = "Lab desktop";
 const credential = randomBytes(32).toString("base64url");
 update(d => {
   d.owner = { id: "owner", name: "Owner", username: "owner" };
-  d.devices.push({ id, name, type: "desktop", credentialHash: hashToken(credential), settings: {} });
+  d.devices.push({ id, name, ownerId: "owner", type: "desktop", credentialHash: hashToken(credential), settings: {} });
   d.members = [{ id: "member", username: "member", name: "Member", createdAt: new Date().toISOString() }];
   d.grants.push({ id: "member", deviceId: id, userId: "member", access: "full", accepted: true, expiresAt: null, inviteUntil: 0 });
 });

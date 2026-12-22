@@ -29,9 +29,9 @@ async function open(token, { width = 1280, height = 900, scheme = "light", invit
     "Set-Cookie": `__Host-remote_session=${token}; Path=/; Secure; HttpOnly; SameSite=Strict`,
   } }));
   await page.goto(`${origin}/test-cookie`);
-  await page.goto(origin + "/people");
+  await page.goto(origin + "/users");
   if (invitations) await page.getByRole("heading", { name: "Invitations", exact: true }).waitFor();
-  else await page.getByRole("heading", { name: "People", exact: true }).waitFor();
+  else await page.getByRole("heading", { name: "Users", exact: true }).waitFor();
   return page;
 }
 const shot = async (page, name) => {
@@ -49,9 +49,9 @@ try {
   update(d => {
     d.owner = { id: "server", userId: "owner-id", name: "Olive Owner", username: "olive" };
     for (const [id, name] of [["a".repeat(32), "Studio desktop"], ["b".repeat(32), "Living room PC"], ["c".repeat(32), "Build server"]])
-      d.devices.push({ id, name, type: "desktop", settings: {} });
+      d.devices.push({ id, name, ownerId: "owner-id", type: "desktop", settings: {} });
     d.members = [{ id: "admin-a", username: "alice", name: "Alice Admin", role: "Admin", createdAt: new Date().toISOString() }];
-    for (const device of d.devices) d.grants.push({ id: "admin-a-" + device.id, userId: "admin-a", deviceId: device.id, access: "full", allDevices: true,
+    for (const device of d.devices) d.grants.push({ id: "admin-a-" + device.id, userId: "admin-a", deviceId: device.id, access: "full",
       accepted: true, expiresAt: null, inviteUntil: 0, permissions: { clipboard: true, files: true, elevated: true, terminal: true } });
   });
   const { createSession } = await import("../server/store.ts");
@@ -66,11 +66,11 @@ try {
   await shot(owner, "invitations-empty-1280");
 
   const dana = await invite(owner, { deviceIds: ["a".repeat(32)], label: "Ignored label" });
-  await invite(owner, { allDevices: true });
+  await invite(owner, { deviceIds: [] });
   const admin = await open(adminToken, { invitations: false });
   const fromAlice = await invite(admin, { deviceIds: ["b".repeat(32), "c".repeat(32)] });
   // One link from before links were kept: it can't be copied, only deleted.
-  const legacy = await invite(owner, { role: "Admin", allDevices: true });
+  const legacy = await invite(owner, { role: "Admin", deviceIds: [] });
   const legacyDigest = hashToken(new URL(legacy.url).hash.slice(1));
   update(d => {
     for (const grant of d.grants.filter(g => g.digest === legacyDigest)) {
@@ -84,7 +84,7 @@ try {
   await rows.nth(3).waitFor();
   assert.equal(await rows.count(), 4, "the Owner sees every invitation");
   const text = await owner.locator("section", { has: owner.getByRole("heading", { name: "Invitations" }) }).innerText();
-  for (const shown of ["Studio desktop", "Invitation", "Admin invitation", "Alice Admin", "Olive Owner (you)", "All computers, including ones added later", "Living room PC, Build server"])
+  for (const shown of ["Studio desktop", "Invitation", "Admin invitation", "Alice Admin", "Olive Owner (you)", "No devices", "Living room PC, Build server"])
     assert.ok(text.includes(shown), shown);
   assert.doesNotMatch(text, /Ignored label|Archived label|nobody has used yet/);
   // The link and PIN are never on the page.
@@ -185,7 +185,45 @@ try {
     new URL(dana.url).hash.slice(1));
   assert.equal(opened, 403);
   // Keyboard: the actions are reachable with Tab.
-  await owner.keyboard.press("Tab");
+  // Claim two invitations without devices. Decisions must work even though there is no device grant.
+  for (const username of ["approve-me", "decline-me"]) {
+    const made = await invite(owner, { deviceIds: [] });
+    const claimed = await fetch(origin + "/api/member/register", {
+      method: "POST",
+      headers: { origin, "content-type": "application/json" },
+      body: JSON.stringify({
+        token: new URL(made.url).hash.slice(1), pin: made.pin,
+        name: username, username, password: "test-only invitation password",
+      }),
+    });
+    assert.equal(claimed.status, 200);
+  }
+  await narrow.reload();
+  const approval = narrow.getByRole("row").filter({ hasText: "approve-me" });
+  await approval.getByText("Waiting for approval").waitFor();
+  const approve = approval.getByRole("button", { name: "Approve", exact: true });
+  const [badge, button] = await Promise.all([approval.getByText("Waiting for approval").boundingBox(), approve.boundingBox()]);
+  assert.ok(badge && button && badge.y + badge.height <= button.y);
+  assert.ok(button.width >= 24 && button.height >= 24);
+  await shot(narrow, "users-awaiting-approval-390");
+  await approve.press("Enter");
+  const approveDialog = narrow.getByRole("dialog", { name: "Approve approve-me?" });
+  await approveDialog.waitFor();
+  await shot(narrow, "users-approve-dialog-390");
+  await narrow.keyboard.press("Escape");
+  await approveDialog.waitFor({ state: "hidden" });
+  assert.ok(await approve.evaluate(el => el === document.activeElement));
+  await approve.press("Enter");
+  await approveDialog.getByRole("button", { name: "Approve" }).click();
+  await approval.getByText("Waiting for approval").waitFor({ state: "hidden" });
+  assert.equal(load().members.find(m => m.username === "approve-me")?.waiting, undefined);
+  assert.ok(load().members.some(m => m.username === "approve-me"));
+
+  await narrow.getByRole("button", { name: /^Notifications/ }).press("Enter");
+  const notification = narrow.getByRole("listitem").filter({ hasText: "decline-me" });
+  await notification.getByRole("button", { name: "Decline" }).click();
+  await notification.getByText("Denied", { exact: true }).waitFor();
+  assert.ok(!load().members.some(m => m.username === "decline-me"));
   assert.deepEqual(errors, []);
   console.log("invitations UI: list, countdown, copy, Admin view, narrow, dark and delete verified");
 } finally {

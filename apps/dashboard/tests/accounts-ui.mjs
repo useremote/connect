@@ -33,28 +33,30 @@ try {
   await page.evaluate(async password => fetch("/api/auth/setup/password", {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ username: "owner", name: "Owner", password }),
   }).then(r => r.status), crypto.randomUUID());
-  update(d => d.devices.push({ id: "a".repeat(32), fingerprint: "local", type: "desktop", name: "Test desktop", settings: {} }));
+  update(d => d.devices.push({ id: "a".repeat(32), fingerprint: "local", type: "desktop", name: "Test desktop", ownerId: d.owner.userId ?? d.owner.id, settings: {} }));
   const seed = (username, name, access = "user", expiresAt = null) => update(d => {
     const id = "account-" + username;
-    (d.members ??= []).push({ id, username, name, createdAt: new Date().toISOString(), password: { hash: "x", changedAt: new Date().toISOString() } });
+    (d.members ??= []).push({ id, username, name, ...(expiresAt === null ? {} : { expiresAt }), createdAt: new Date().toISOString(), password: { hash: "x", changedAt: new Date().toISOString() } });
     d.grants.push({ id: "g-" + username, userId: id, deviceId: "a".repeat(32), access, accepted: true, expiresAt, inviteUntil: 0 });
   });
   seed("sam", "Sam Rivers", "user", Date.now() + 8 * 3600_000 + 3 * 60_000 + 30_000);
   seed("kim", "Kim Lee", "view");
   seed("lee", "Lee Park");
+  const kimDevice = "b".repeat(32);
+  update(d => d.devices.push({ id: kimDevice, name: "Kim’s laptop", ownerId: "account-kim", type: "laptop", settings: {} }));
 
-  // People: the access column says only Owner, Admin, Control or View only; temporary access has a live countdown and a hover.
-  await page.goto(origin + "/people");
-  await page.getByRole("heading", { name: "People", exact: true }).waitFor();
+  // Users show their roles, shared devices and a live countdown for temporary accounts.
+  await page.goto(origin + "/users");
+  await page.getByRole("heading", { name: "Users", exact: true }).waitFor();
   assert.equal(await page.getByRole("columnheader", { name: "Sign-in methods" }).count(), 0, "no sign-in methods column");
   const row = name => page.getByRole("row").filter({ hasText: name }).first();
-  assert.deepEqual(await page.getByRole("columnheader").allInnerTexts(), ["Person", "Access", "Computers", "Last sign-in", "Actions"]);
-  assert.equal(await row("Kim Lee").locator("td:visible").nth(1).innerText(), "View only");
-  assert.equal(await row("Lee Park").locator("td:visible").nth(1).innerText(), "Control");
+  assert.deepEqual(await page.getByRole("columnheader").allInnerTexts(), ["Name", "Role", "Devices", "Last sign-in", "Actions"]);
+  assert.equal(await row("Kim Lee").locator("td:visible").nth(1).innerText(), "User");
+  assert.equal(await row("Lee Park").locator("td:visible").nth(1).innerText(), "User");
   assert.equal(await row("Owner").locator("td:visible").nth(1).innerText(), "Owner");
-  // Devices have their own column, not the user cell: "All computers" or a short list. The rows carry no dates but the sign-in column.
-  assert.equal(await row("Owner").locator("td:visible").nth(2).innerText(), "All computers");
-  assert.equal(await row("Kim Lee").locator("td:visible").nth(2).innerText(), "Test desktop");
+  // Shared and owned devices have their own column. The last sign-in column owns full dates.
+  assert.equal(await row("Owner").locator("td:visible").nth(2).innerText(), "Test desktop");
+  assert.equal(await row("Kim Lee").locator("td:visible").nth(2).innerText(), "Test desktop (View only)");
   assert.doesNotMatch(await row("Kim Lee").locator("td:visible").nth(0).innerText(), /Test desktop/);
   assert.doesNotMatch(await page.getByRole("table").innerText(), /Signed in |Access ends /);
   assert.equal(await button("Transfer ownership").count(), 0, "ownership is handed over in the server settings, not on this page");
@@ -65,31 +67,15 @@ try {
   assert.notEqual(await pill.innerText(), first, "it ticks");
   assert.equal(await page.locator("[data-testid=access-pill]").count(), 1, "one pill, for the one temporary account");
 
-  // The Clock: 12 hour shows AM or PM in the hover, 24 hour does not. It follows the setting everywhere times appear.
-  await pill.hover();
-  const tip = page.locator("[data-side=top]").getByText(/^(Access ends|Expires) /).first();
-  assert.match(await tip.innerText(), /\d{1,2}:\d\d (AM|PM)$/i);
-  await page.mouse.move(0, 0);
-  await page.goto(origin + "/settings");
-  await page.getByRole("heading", { name: "Preferences", exact: true }).waitFor();
-  const preferences = button("Preferences");
-  const timeFormat = page.getByRole("combobox", { name: "Time format" });
-  await preferences.focus();
-  await page.keyboard.press("Space");
-  await timeFormat.waitFor({ state: "hidden" });
-  assert.equal(await preferences.getAttribute("aria-expanded"), "false");
-  await page.reload();
-  await preferences.waitFor();
-  assert.equal(await preferences.getAttribute("aria-expanded"), "false");
-  if (process.env.REMOTE_EVIDENCE) await page.screenshot({ path: join(process.env.REMOTE_EVIDENCE, "settings-collapsed.png") });
-  await preferences.press("Enter");
-  assert.equal(await preferences.getAttribute("aria-expanded"), "true");
-  await page.getByRole("combobox", { name: "Time format" }).click();
-  await page.getByRole("option", { name: "24-hour", exact: true }).waitFor();
-  assert.deepEqual(await page.getByRole("option").allInnerTexts(), ["12-hour", "24-hour"]);
-  await page.getByRole("option", { name: "24-hour", exact: true }).click();
-  await Promise.all([page.waitForResponse(r => r.url().endsWith("/api/preferences") && r.request().method() === "PUT"), button("Save changes").click()]);
-  assert.equal(load().ownerPreferences.clock, "24h");
+  await pill.focus();
+  const tip = page.locator("[data-side=top]").getByText(/^Expires /).first();
+  await tip.waitFor();
+  assert.match(await tip.innerText(), /\d{1,2}:\d\d/);
+  await page.keyboard.press("Escape");
+  await page.goto(origin + "/settings/server");
+  const advanced = button("Advanced");
+  await advanced.focus();
+  await page.keyboard.press("Enter");
   // Transfer ownership lives in the server settings, for the Owner only.
   await page.getByRole("heading", { name: "Ownership", exact: true }).waitFor();
   await button("Transfer ownership").click();
@@ -97,16 +83,9 @@ try {
   await transfer.waitFor();
   await page.keyboard.press("Escape");
   await transfer.waitFor({ state: "hidden" });
-  await page.goto(origin + "/people");
-  await page.locator("[data-testid=access-pill]:visible").first().hover();
-  const tip24 = page.locator("[data-side=top]").getByText(/^(Access ends|Expires) /).first();
-  await tip24.waitFor();
-  assert.doesNotMatch(await tip24.innerText(), /AM|PM/i);
-  assert.match(await tip24.innerText(), /\d{2}:\d\d$/);
-  await page.mouse.move(0, 0);
 
   // Another account's username: the old one is kept, and the row shows the new one.
-  await page.goto(origin + "/people");
+  await page.goto(origin + "/users");
   await button("More for Lee Park").click();
   await page.getByRole("menuitem", { name: "Change username" }).click();
   const rename = page.getByRole("dialog", { name: "Change Lee Park's username" });
@@ -132,6 +111,7 @@ try {
   await page.getByRole("menuitem", { name: "Delete account" }).click();
   const del = page.getByRole("dialog", { name: "Delete Kim Lee's account?" });
   await del.waitFor();
+  await del.getByText("Kim’s laptop", { exact: true }).waitFor();
   if (process.env.REMOTE_EVIDENCE) await page.screenshot({ path: join(process.env.REMOTE_EVIDENCE, "account-delete-dialog.png") });
   await button("Copy username", del).click();
   assert.equal(await page.evaluate(() => navigator.clipboard.readText()), "kim");
@@ -146,12 +126,13 @@ try {
   await gone(del);
   assert.ok(!load().members.some(m => m.id === "account-kim"));
   assert.ok(!load().grants.some(g => g.userId === "account-kim"));
+  assert.ok(!load().devices.some(d => d.id === kimDevice), "deleting the account unpairs its device");
   await page.getByRole("row").filter({ hasText: "Kim Lee" }).waitFor({ state: "detached" });
   await page.goto(origin + "/history/events").catch(() => {});
 
   // Your own username, and your own account. The Owner can change a username, and can't delete the account.
-  await page.goto(origin + "/account");
-  await page.getByRole("heading", { name: "Account settings", exact: true }).waitFor();
+  await page.goto(origin + "/settings/account");
+  await page.getByRole("heading", { name: "Settings", exact: true }).waitFor();
   assert.equal(await button("Delete account").isDisabled(), true, "the Owner transfers ownership first");
   await page.getByText("Transfer ownership to someone else", { exact: false }).first().waitFor();
   await button("Change username").click();
@@ -173,8 +154,8 @@ try {
     "Set-Cookie": `__Host-remote_session=${token}; Path=/; Secure; HttpOnly; SameSite=Strict`,
   } }));
   await member.goto(`${origin}/test-cookie`);
-  await member.goto(origin + "/account");
-  await member.getByRole("heading", { name: "Account settings", exact: true }).waitFor();
+  await member.goto(origin + "/settings/account");
+  await member.getByRole("heading", { name: "Settings", exact: true }).waitFor();
   await button("Delete account", member).click();
   const mine = member.getByRole("dialog", { name: "Delete your account?" });
   await member.context().grantPermissions(["clipboard-read", "clipboard-write"], { origin });
@@ -206,8 +187,8 @@ try {
       "Set-Cookie": `__Host-remote_session=${token}; Path=/; Secure; HttpOnly; SameSite=Strict`,
     } }));
     await p.goto(`${origin}/test-cookie`);
-    await p.goto(origin + "/account");
-    await p.getByRole("heading", { name: "Account settings", exact: true }).waitFor();
+    await p.goto(origin + "/settings/account");
+    await p.getByRole("heading", { name: "Settings", exact: true }).waitFor();
     await button("Delete account", p).click();
     const dialog = p.getByRole("dialog", { name: "Delete your account?" });
     await dialog.getByLabel("Type the username to confirm").fill(username);
@@ -253,7 +234,9 @@ try {
     await p.close();
   }
   assert.deepEqual(errors, []);
-  console.log("accounts UI: usernames, deletion, countdown and clock verified");
+  console.log("accounts UI: usernames, deletion, countdown and browser time format verified");
+} catch (error) {
+  throw new Error(`${page.url()}\n${await page.locator("body").innerText()}`, { cause: error });
 } finally {
   await browser.close();
   server.close();

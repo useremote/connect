@@ -49,11 +49,9 @@ try {
     const add = page.getByRole("dialog");
     await add.getByRole("link", { name: "Download Remote Host" }).waitFor();
     await add.getByRole("link", { name: "Pair on this device" }).waitFor();
-    // One self-contained code for Remote Host. Nothing to type here: the code goes to the computer, not the other way.
-    await add.getByRole("tab", { name: "Another computer" }).click();
-    await add.getByTestId("setup-code").getByText(/^RMT1-[A-Za-z0-9_-]+$/).waitFor();
+    const link = await add.getByRole("link", { name: "Pair on this device" }).getAttribute("href");
+    assert.match(link, /^remote-host:\/\/pair\?k=RMT1-[A-Za-z0-9_-]+$/);
     assert.equal(await add.getByRole("textbox").count(), 0, "no field to type a code into");
-    await add.getByRole("button", { name: "Copy pairing code" }).waitFor();
     await add.getByText("Remove automatically after").first().waitFor();
     for (const gone of ["My computer is showing a code", "Certificate fingerprint", "Check the computer's code", "Open in Remote Host"])
       assert.equal(await add.getByText(gone, { exact: false }).count(), 0, gone);
@@ -71,8 +69,8 @@ try {
   await shot("add-device-confirm");
   await confirm.getByRole("button", { name: "Confirm" }).click();
   const pairing = page.getByRole("dialog", { name: "Add device" });
-  await pairing.getByRole("tab", { name: "Another computer" }).click();
-  const code = await pairing.getByTestId("setup-code").innerText();
+  const pairLink = await pairing.getByRole("link", { name: "Pair on this device" }).getAttribute("href");
+  const code = new URL(pairLink).searchParams.get("k");
   assert.match(code, /^RMT1-/);
   // Remove automatically after 1 day: applies to the code that waits.
   await pairing.getByRole("combobox", { name: "Remove automatically after" }).click();

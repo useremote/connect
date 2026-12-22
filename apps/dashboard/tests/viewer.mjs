@@ -37,6 +37,7 @@ const bundle = await build({
     const media = window.matchMedia.bind(window);
     window.phone = false;
     window.matchMedia = query => query === "(pointer: coarse)" ? { matches: window.phone } : media(query);
+    Object.defineProperty(navigator, "maxTouchPoints", { get: () => window.phone ? 1 : 0 });
     window.timing = timing;
     window.WebGlRenderer = WebGlRenderer;
     window.setState = setState;
@@ -179,7 +180,7 @@ viewerChecks: try {
     const gaps = await bar.evaluate(h => {
       // The group sits inside the `contents` wrapper that keeps the access timer and the buttons together.
       const group = h.querySelector('button[aria-label="Select monitor"]').closest("div.flex.items-center.gap-1");
-      const boxes = [...group.querySelectorAll(":scope > button, :scope > div > button, :scope > span")].filter(el => el.offsetParent).map(el => el.getBoundingClientRect()).sort((a, b) => a.left - b.left);
+      const boxes = [...group.querySelectorAll("button")].filter(el => el.offsetWidth && el.offsetHeight && !el.closest("[data-base-ui-portal]")).map(el => el.getBoundingClientRect()).sort((a, b) => a.left - b.left);
       return boxes.slice(1).map((b, i) => Math.round(b.left - boxes[i].right));
     });
     assert.equal(gaps.filter(g => g > 4).length, 2, `two dividers, got gaps ${gaps}`);
@@ -206,7 +207,11 @@ viewerChecks: try {
     ws.frame();
   });
   await page.evaluate(() => ws.receive({ pong: true, hostRttMs: 12 }));
-  await page.waitForFunction(() => stats().telemetry?.rttMs !== undefined);
+  await page.waitForFunction(() => {
+    if (stats().telemetry?.rttMs !== undefined && stats().fps >= 1) return true;
+    ws.frame();
+    return false;
+  }, undefined, { polling: 100 });
   const stats = await page.evaluate(() => window.stats());
   assert.equal(stats.displayId, 2);
   assert.equal(stats.access, "user");
@@ -804,6 +809,8 @@ viewerChecks: try {
     await page.getByRole("button", { name: "Ask for help" }).waitFor();
     await page.evaluate(() => ws.receive({ secureDesktop: null }));
     await page.getByText("Windows is asking for permission").waitFor({ state: "detached" });
+    await field.press("Escape");
+    assert.equal(await page.getByRole("button", { name: "Show keyboard" }).evaluate(el => el === document.activeElement), true);
     // View only offers no keyboard.
     await page.evaluate(all => ws.receive({ access: "view", permissions: { ...all, input: false } }), all);
     await page.getByRole("button", { name: /keyboard$/ }).waitFor({ state: "detached" });
@@ -827,7 +834,6 @@ viewerChecks: try {
   assert.equal(await page.locator("canvas").count(), 0);
   await page.evaluate(() => { window.drawSucceeds = true; ws.frame(); });
   await page.locator("canvas").waitFor();
-  await page.evaluate(() => unmount());
   await page.evaluate(() => unmount());
 
   // Stop, then Start on the computer: the stream ends for good (4001, "Engine stopped"), and the page offers a new

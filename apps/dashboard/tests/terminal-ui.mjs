@@ -29,7 +29,7 @@ update(d => {
   d.owner = { id: "owner", name: "Owner", username: "owner" };
   d.password = { hash, changedAt: new Date().toISOString() };
   d.totp = { secret, enabledAt: new Date().toISOString(), lastStep: -1 };
-  d.devices.push({ id, name, type: "desktop", credentialHash: hashToken(credential), settings: {} });
+  d.devices.push({ id, name, ownerId: "owner", type: "desktop", credentialHash: hashToken(credential), settings: {} });
   d.members = [{ id: "member", username: "member", name: "Member", createdAt: new Date().toISOString() }];
   d.grants.push({ id: "member", deviceId: id, userId: "member", access: "full", accepted: true, expiresAt: null, inviteUntil: 0 });
 });
@@ -134,6 +134,7 @@ async function dashboard() {
   await log.getByText("green").waitFor();
   // ANSI colours follow Kumo's theme: the dark green, then the darker light-mode green.
   const colour = () => log.getByText("green").evaluate(el => getComputedStyle(el).color);
+  await page.evaluate(() => { document.documentElement.dataset.mode = "dark"; });
   assert.equal(await colour(), "rgb(74, 222, 128)");
   assert.equal(await page.evaluate(() => getComputedStyle(document.querySelector("[role=log]").parentElement).backgroundColor !== "rgb(13, 17, 23)"), true, "the panel uses Kumo's surface, not a fixed colour");
   assert.match(await page.evaluate(() => getComputedStyle(document.querySelector("[role=log]")).fontFamily), /ui-monospace/);
@@ -144,10 +145,10 @@ async function dashboard() {
   await page.getByRole("button", { name: "End terminal" }).waitFor();
   await capture(page, "dashboard-terminal-open");
 
-  // The Sessions page lists it with an End button, and ending it there closes the page's terminal.
+  // The Devices page lists it with an End button, and ending it there closes the page's terminal.
   const sessions = await pageFor(1280, ownerToken);
-  await sessions.goto(`${origin}/sessions`);
-  await sessions.getByText("Open terminals").waitFor();
+  await sessions.goto(`${origin}/devices`);
+  await sessions.getByText("Owner has a terminal open").waitFor();
   await capture(sessions, "dashboard-sessions-terminal");
   const endOnSessions = sessions.getByRole("button", { name: `End the terminal on ${name}` });
   const deleteRoute = async route => {
