@@ -347,18 +347,12 @@ export type SettingValue = string | number | boolean;
 export type PersonalSettings = SessionSettings & {
   check_updates: boolean;
   fullscreen_on_start: boolean;
-  /** What a plain Connect asks for: Admin Control (full), Control (user) or View Only (view). Lowered to what the device allows. */
-  connect_access: "full" | "user" | "view";
   theme: "dark" | "light" | "system";
-  /** How every time in the dashboard is shown: 12 hour (2:05 PM) or 24 hour (14:05). */
-  clock: "12h" | "24h";
 };
 
 
 /**
  * Global scope: the server's `server.json`, owner only. Saved with `backend.saveServer`.
- * The last block holds the defaults a new browser or device starts from; they also seed
- * `defaultSessionSettings` and `defaultDeviceSettings` when saved.
  */
 export const defaultGlobalSettings = {
   // Server
@@ -372,27 +366,8 @@ export const defaultGlobalSettings = {
   max_allowed_bitrate: 0,
   max_allowed_stream_resolution: "0x0",
   native_host_enabled: true,
-  // Defaults for new browsers and devices
-  stream_preset: "balanced",
-  stream_resolution: "device",
-  stream_aspect: "auto",
-  stream_height: 1080,
-  stream_custom_width: 1920,
-  stream_custom_height: 1080,
-  stream_fps: 0,
-  stream_bitrate_auto: true,
-  stream_bitrate: 20000,
-  stream_adaptive: true,
-  stream_latency: "auto",
-  video_enhancement: "on",
-  video_codec: "auto",
-  hdr_enabled: true,
-  chroma_444_enabled: true,
-  mute_host_audio: false,
-  show_performance_stats: false,
   // Remote's own key: not part of the engine.
   check_updates: true,
-  fullscreen_on_start: false,
   /** Minutes a confirmation stays valid for sensitive actions. 0 asks every time. */
   reverify_minutes: 5,
 };
@@ -426,10 +401,6 @@ export type DeviceSettings = typeof defaultDeviceSettings;
 
 /** Session scope: this browser's choices for one device, kept in localStorage. */
 export const defaultSessionSettings = {
-  // The list of remote shortcuts, as JSON. Empty until saved; then the old pair below only seeds it (see shortcuts.ts).
-  shortcut_bindings: "",
-  shortcut_key: "off",
-  shortcut_action: "Alt+Tab",
   stream_preset: "balanced",
   stream_resolution: "device",
   video_enhancement_algo: "auto",
@@ -475,6 +446,8 @@ export interface SignInMethods {
   /** Security keys, signed in with separately from passkeys. */
   key: boolean;
   password: boolean;
+  /** False where the server knows passkeys cannot work: its own certificate, or a numeric address. */
+  passkeysWork?: boolean;
 }
 
 /** What Account > Authentication shows besides the passkey list. Dates are ISO strings. */

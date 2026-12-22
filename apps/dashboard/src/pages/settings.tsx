@@ -43,7 +43,7 @@ const preferenceFields = [
   // Your starting point for every device. The controls in a session change one device in one browser.
   ...sessionFields.filter(f => f.section === QUALITY).map(f => ({ ...f, section: "Streaming" })),
 ];
-const preferenceDefaults: Record<string, SettingValue> = { ...defaultSessionSettings, theme: "dark" };
+const preferenceDefaults: Record<string, SettingValue> = { ...defaultSessionSettings, theme: "system" };
 
 function Preferences() {
   const saved = useStore(s => s.personal);

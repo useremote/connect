@@ -6,6 +6,7 @@ import { useEffect, useState } from "react";
 import { Button } from "@cloudflare/kumo/components/button";
 import { Dialog } from "@cloudflare/kumo/components/dialog";
 import { FingerprintIcon } from "@phosphor-icons/react";
+import { useStore } from "../lib/store";
 import { authenticatePasskey, call, setStepUpHandler } from "../lib/remote-backend";
 import type { AuthSettings } from "../lib/types";
 import { AuthenticatorCode, CurrentPassword } from "../pages/sign-in";
@@ -16,6 +17,7 @@ export type Methods = AuthSettings & { passkeys: unknown[] };
 export function ConfirmIdentity({ methods, description, proof, cancel, retry }: {
   methods?: Methods; description: string; proof?: string; cancel: () => void; retry: () => void;
 }) {
+  const signInMethods = useStore(s => s.signInMethods);
   const [busy, setBusy] = useState<"passkey" | "password" | null>(null);
   const [password, setPassword] = useState("");
   const [code, setCode] = useState("");
@@ -64,7 +66,7 @@ export function ConfirmIdentity({ methods, description, proof, cancel, retry }: 
         )}
         {error && <p role="alert" className="text-sm text-kumo-danger">{error}</p>}
         <div className="grid gap-2">
-          {!!methods?.passkeys.length && passkeysUsable() && (
+          {!!methods?.passkeys.length && passkeysUsable(signInMethods) && (
             <Button className="w-full justify-center" variant={showPassword ? "secondary" : "primary"} icon={<FingerprintIcon />} disabled={!!busy} loading={busy === "passkey"} onClick={() => void confirm("passkey")}>
               Continue with passkey
             </Button>

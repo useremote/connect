@@ -114,7 +114,6 @@ export const globalFields: Field[] = [
   { section: "General", key: "check_updates", label: "Check for updates", control: "switch" },
   { section: "General", key: "reverify_minutes", label: "Ask for passkey again after", help: "Sensitive actions skip the prompt for this long after you confirm.", control: "select",
     options: [[0, "Every time"], [1, "1 minute"], [5, "5 minutes"], [15, "15 minutes"]] },
-  { section: "When a session starts", key: "fullscreen_on_start", label: "Start in full screen", control: "switch" },
 
   { section: "Sessions", ui: "duration", key: "session_idle_timeout_minutes", label: "End idle sessions after", tip: "View-only sessions never time out.", control: "number", min: 1, max: 1440, unit: "min", units: ["min", "h"], off: { value: 0, label: "Never" } },
   { section: "Sessions", ui: "duration", key: "focus_throttle_after_seconds", label: "Lower quality of hidden tabs after", tip: hiddenTabTip, control: "number", min: 5, max: 300, unit: "s", units: ["s", "min"] },
@@ -124,28 +123,13 @@ export const globalFields: Field[] = [
   { section: "Stream limits", ui: "size-limit", key: "max_allowed_stream_resolution", label: "Maximum resolution", control: "text", maxLength: 11 },
   { section: "Stream limits", key: "max_allowed_frame_rate", label: "Maximum frame rate", control: "select", options: [[0, "Unlimited"], [30, "30 fps"], [60, "60 fps"], [120, "120 fps"]], custom: { min: 1, max: 240, unit: "fps" } },
   { section: "Stream limits", key: "max_allowed_bitrate", label: "Maximum bitrate", control: "select", options: [[0, "Unlimited"], [10, "10 Mbps"], [20, "20 Mbps"], [50, "50 Mbps"], [100, "100 Mbps"]], custom: { min: 1, max: 250, unit: "Mbps" } },
-
-  ...pictureFields.filter(f => f.section === QUALITY).map(field => ({ ...field, section: "Stream defaults" })),
-  { section: "Stream defaults", key: "video_enhancement", label: "Video enhancement", control: "select", options: [["on", "On"], ["off", "Off"]] },
-  { section: "Stream defaults", key: "mute_host_audio", label: "Mute the computer while streaming", control: "switch" },
-  { section: "Stream defaults", key: "show_performance_stats", label: "Show performance statistics", control: "switch" },
-  ...pictureFields.filter(f => f.section === ADVANCED).map(field => ({ ...field, section: "Advanced stream defaults" })),
-  { section: "Advanced stream defaults", key: "video_codec", label: "Codec", control: "select", options: codec },
-  { section: "Advanced stream defaults", key: "hdr_enabled", label: "HDR", control: "select", options: autoOff },
-  { section: "Advanced stream defaults", key: "chroma_444_enabled", label: "Full colour detail (4:4:4)", control: "select", options: autoOff },
 ];
 
 export const personalFields: Field[] = [
   { section: "General", key: "theme", label: "Theme", control: "select", options: [["system", "Automatic"], ["dark", "Dark"], ["light", "Light"]] },
-  { section: "General", key: "clock", label: "Time format", tip: "Used in History, Active connections and hover details.", control: "select", options: [["12h", "12-hour"], ["24h", "24-hour"]] },
   { section: "General", key: "check_updates", label: "Show available updates", control: "switch" },
   { section: "General", key: "fullscreen_on_start", label: "Start sessions in full screen", control: "switch" },
-  { section: "General", key: "connect_access", label: "Default access", tip: "What Connect asks for. A device that allows less lowers it.", control: "select",
-    options: [["full", "Administrative"], ["user", "Control"], ["view", "View only"]] },
 ];
-
-/** The default access levels a role can ever have: Users never get Administrative. */
-export const connectAccessOptions = (admin: boolean) => admin ? ["full", "user", "view"] : ["user", "view"];
 
 export const deviceFields: Field[] = [
   { section: "Picture", ui: "display", key: "displayId", label: "Display", control: "number", min: -1, max: 65535 },

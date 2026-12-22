@@ -125,6 +125,8 @@ async function signedIn(me: Me) {
 }
 
 type AuthStatus = { setupNeeded: boolean; setupCodeNeeded: boolean; methods: SignInMethods };
+type AuthSession = AuthStatus & { passkeysWork?: boolean };
+const statusOf = (s: AuthSession): AuthStatus => ({ setupNeeded: s.setupNeeded, setupCodeNeeded: !!s.setupCodeNeeded, methods: { ...s.methods, passkeysWork: s.passkeysWork } });
 let status: AuthStatus = { setupNeeded: false, setupCodeNeeded: false, methods: { passkey: false, key: false, password: false } };
 
 export async function register(path: string, body: unknown, kind: "passkey" | "key", name = "") {
@@ -161,14 +163,14 @@ type AuthPart = Pick<
 
 const auth: AuthPart = {
   async restoreSession() {
-    const session = await call<AuthStatus & { me: Me | null }>("GET", "/api/auth/session");
-    status = { setupNeeded: session.setupNeeded, setupCodeNeeded: !!session.setupCodeNeeded, methods: session.methods };
+    const session = await call<AuthSession & { me: Me | null }>("GET", "/api/auth/session");
+    status = statusOf(session);
     return session.me && signedIn(session.me);
   },
 
   async authStatus() {
-    const session = await call<AuthStatus>("GET", "/api/auth/session");
-    status = { setupNeeded: session.setupNeeded, setupCodeNeeded: !!session.setupCodeNeeded, methods: session.methods };
+    const session = await call<AuthSession>("GET", "/api/auth/session");
+    status = statusOf(session);
     return status;
   },
 

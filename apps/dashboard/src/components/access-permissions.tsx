@@ -102,7 +102,8 @@ export function UserPermissions({ user, open, onOpenChange }: { user: User; open
 
           {owner && user.canChangeRole && (
             <Select label="Role" className="w-full" value={role} items={roles} disabled={saving}
-              onValueChange={value => (value === "Admin" || value === "User") && setRole(value)} />
+              onValueChange={value => (value === "Admin" || value === "User") && setRole(value)}
+              description={role === "Admin" ? "An Admin can manage the devices shared with them, including who else can use them." : undefined} />
           )}
 
           <fieldset className="grid gap-2 border-0 p-0">

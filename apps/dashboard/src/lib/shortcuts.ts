@@ -1,23 +1,5 @@
-// Remote-desktop shortcuts: a local key that sends a key combination to the computer being controlled.
-// Pure helpers only, so the stream client, the settings editor, the reference and the tests agree.
-
-/**
- * Local keys a shortcut may use. Each is pressed on its own, because a modifier key is already on its
- * way to the computer by the time the second key arrives. Left out on purpose:
- *   F1 help, F3 find, F5 reload, F6 address bar, F10 menu bar, F11 full screen, F12 developer tools,
- *   and every Ctrl, Alt or Win combination (browser and system shortcuts; Ctrl+Alt is also AltGr on many layouts).
- */
-export const triggers = [
-  { id: "F7", label: "F7" },
-  { id: "F8", label: "F8" },
-  { id: "F9", label: "F9" },
-  { id: "F2", label: "F2" },
-  { id: "F4", label: "F4" },
-  { id: "ScrollLock", label: "Scroll Lock" },
-  { id: "Pause", label: "Pause" },
-] as const;
-
-export type TriggerId = (typeof triggers)[number]["id"];
+// Remote-desktop shortcuts: key combinations sent to the computer being controlled.
+// Pure helpers only, so the stream client, the reference and the tests agree.
 
 export interface Combo {
   id: string;
@@ -46,71 +28,6 @@ export const combos: readonly Combo[] = [
 ];
 
 export const comboById = (id: string) => combos.find(c => c.id === id);
-
-export interface Binding {
-  trigger: string;
-  action: string;
-}
-
-export const maxBindings = 4;
-
-const validTrigger = (id: unknown): id is string => triggers.some(t => t.id === id);
-const validAction = (id: unknown): id is string => combos.some(c => c.id === id);
-
-/** Stored bindings: a JSON list. Anything unknown or repeated is dropped, never trusted. */
-export function parseBindings(raw: string): Binding[] {
-  let data: unknown;
-  try { data = JSON.parse(raw); } catch { return []; }
-  if (!Array.isArray(data)) return [];
-  const out: Binding[] = [];
-  for (const item of data) {
-    const { trigger, action } = (item ?? {}) as Partial<Binding>;
-    if (validTrigger(trigger) && validAction(action) && !out.some(b => b.trigger === trigger) && out.length < maxBindings) out.push({ trigger, action });
-  }
-  return out;
-}
-
-export const serializeBindings = (bindings: readonly Binding[]) => JSON.stringify(bindings.map(({ trigger, action }) => ({ trigger, action })));
-
-interface Stored {
-  shortcut_bindings: string;
-  shortcut_key: string;
-  shortcut_action: string;
-}
-
-/**
- * The bindings in force. Settings saved before the list existed hold a single `shortcut_key` and
- * `shortcut_action`; while `shortcut_bindings` is still empty they become the first binding.
- * Once the list has been saved, even as `[]`, the old pair is ignored.
- */
-export function bindingsOf(settings: Stored): Binding[] {
-  if (settings.shortcut_bindings !== "") return parseBindings(settings.shortcut_bindings);
-  return validTrigger(settings.shortcut_key) && validAction(settings.shortcut_action) ? [{ trigger: settings.shortcut_key, action: settings.shortcut_action }] : [];
-}
-
-/** The repeated trigger keys, or none. A list with any repeat is refused. */
-export function duplicateTriggers(bindings: readonly Binding[]): string[] {
-  return [...new Set(bindings.map(b => b.trigger).filter((t, i, all) => all.indexOf(t) !== i))];
-}
-
-export function bindingError(bindings: readonly Binding[]): string | undefined {
-  const [dup] = duplicateTriggers(bindings);
-  if (dup) return `${triggers.find(t => t.id === dup)?.label ?? dup} is already used by another shortcut. Choose a different key.`;
-  if (bindings.some(b => !validTrigger(b.trigger) || !validAction(b.action))) return "Choose a key and what it sends.";
-  return undefined;
-}
-
-/** The first unused trigger, for a new row. */
-export const freeTrigger = (bindings: readonly Binding[]) => triggers.find(t => !bindings.some(b => b.trigger === t.id))?.id;
-
-/**
- * The binding a key press triggers, if any. Only an unmodified key counts, and only while nothing else is
- * held, so ordinary typing, browser shortcuts and games keep working.
- */
-export function bindingFor(bindings: readonly Binding[], key: { code: string; ctrlKey: boolean; altKey: boolean; metaKey: boolean; shiftKey: boolean }, held: number): Binding | undefined {
-  if (key.ctrlKey || key.altKey || key.metaKey || key.shiftKey || held > 0) return undefined;
-  return bindings.find(b => b.trigger === key.code);
-}
 
 /** The key codes of a combo in the order they go down, or "attention" for Ctrl+Alt+Del. */
 export function comboKeys(id: string): readonly number[] | "attention" | undefined {

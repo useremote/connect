@@ -125,7 +125,7 @@ let state: State = {
   hostInfo: [],
   server: defaultServerSettings,
   sessionDefaults: defaultSessionSettings,
-  personal: { ...defaultSessionSettings, theme: "dark", clock: "12h", check_updates: false, fullscreen_on_start: false, connect_access: "view" },
+  personal: { ...defaultSessionSettings, theme: "system", check_updates: false, fullscreen_on_start: false },
   sessionSettings: {},
   streamStats: {},
   dialog: { kind: null, payload: {} },
@@ -204,9 +204,13 @@ export function hydrate(data: Partial<ServerData>) {
     data = {
       ...data,
       server: same(state.server, normalizeSettings(defaultServerSettings, data.server)),
-      sessionDefaults: same(state.sessionDefaults, normalizeSettings(defaultSessionSettings, data.personal ?? data.server)),
     };
-  if (data.personal) data.personal = same(state.personal, data.personal);
+  if (data.personal)
+    data = {
+      ...data,
+      personal: same(state.personal, data.personal),
+      sessionDefaults: same(state.sessionDefaults, normalizeSettings(defaultSessionSettings, data.personal)),
+    };
   setState(data);
 }
 
@@ -270,7 +274,8 @@ export const actions = {
     let me: Me | null = null;
     try {
       me = await backend.restoreSession();
-      if (!me) await actions.refreshAuthStatus();
+      // Signed in too: the account pages ask whether passkeys work here.
+      await actions.refreshAuthStatus();
     } catch (e) {
       failed("Couldn't check your sign-in", e);
     }
