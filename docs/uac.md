@@ -23,7 +23,7 @@ A prompt that asks for a password, or whose layout the helper doesn't know, can'
 1. Someone at the computer turns the setting on while nobody is connected. Remote Host asks the server for a new public key and starts the elevated step (`installer-level.ps1`), which shows one local permission prompt.
 2. The script checks the bundled helper against the SHA-256 built into Remote Host, runs a copy from a folder only administrators can change, and the helper installs itself in `%ProgramFiles%\Remote UAC Helper` as the service `RemoteUacHelper`. It makes its own key there. The folder is open to SYSTEM and Administrators only.
 3. The helper shows a 12-character code in a window of its own. The code covers the device, the server's key and the helper's key.
-4. The device's owner enters the code on the device's page in the dashboard, after confirming their identity. If Remote Host had swapped a key, the codes would differ. Five wrong tries or 30 minutes end it.
+4. The device's owner enters the code on the device's page in the dashboard, after confirming their identity. If Remote Host had swapped a key, the codes would differ. Five wrong tries or 30 minutes end it. If the code is refused although it was typed correctly, turn the setting off at once and treat the computer as compromised: the helper already answers to the key it was given.
 
 Turning the setting off, choosing a level below Administrative, and uninstalling Remote Host remove the service, its folder and its key. The server forgets its half when Remote Host reports the helper gone or the device is removed. Without the administrator's permission nothing is removed, and the setting stays on.
 
@@ -116,4 +116,5 @@ You need the computer, a phone or second computer signed in to the dashboard as 
 5. Do the same again and choose **Deny**. Notepad doesn't open.
 6. From the second computer, connect in **Administrative** mode and start Notepad as administrator inside the session. The prompt appears over the stream. Click **Yes** in it, then type in Notepad.
 7. Connect in **Control** mode and do the same. The session says **Waiting for approval** and shows no picture.
-8. Turn the setting off and approve the Windows prompt. `C:\Program Files\Remote UAC Helper` is gone, and the next prompt can only be answered at the computer.
+8. In an Administrative session, start something that asks for a password, press Win+L and sign in again, and start two administrator programs in a row. The password can be typed in the session, no key stays down afterwards, and each prompt is answered on its own.
+9. Turn the setting off and approve the Windows prompt. `C:\Program Files\Remote UAC Helper` is gone, and the next prompt can only be answered at the computer.

@@ -86,7 +86,13 @@ function Invoke-Helper($from, $hash, $words) {
   }
 }
 function Remove-Helper {
-  if (-not (Test-Exists $helper)) { return }
+  if (-not (Test-Exists $helper)) {
+    # Without its program, for example in quarantine, the service and its key can still be there.
+    $run = Start-Helper ([IO.Path]::Combine([Environment]::SystemDirectory, 'sc.exe')) 'delete RemoteUacHelper'
+    $null = $run.WaitForExit(10000)
+    Remove-Tree ([IO.Path]::GetDirectoryName($helper))
+    return
+  }
   # The window with the code runs from the installed copy, which Windows doesn't delete while it is open.
   foreach ($p in [Diagnostics.Process]::GetProcessesByName('remote-uac-helper')) {
     try { if ($p.MainWindowHandle -ne [IntPtr]::Zero) { $p.Kill(); $null = $p.WaitForExit(5000) } } catch {}
