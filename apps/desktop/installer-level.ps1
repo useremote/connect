@@ -85,7 +85,14 @@ function Invoke-Helper($from, $hash, $words) {
     for ($i = 0; $i -lt 30; $i++) { try { Remove-Tree $dir; break } catch { [Threading.Thread]::Sleep(100) } }
   }
 }
-function Remove-Helper { if (Test-Exists $helper) { Invoke-Helper $helper '' 'uninstall' } }
+function Remove-Helper {
+  if (-not (Test-Exists $helper)) { return }
+  # The window with the code runs from the installed copy, which Windows doesn't delete while it is open.
+  foreach ($p in [Diagnostics.Process]::GetProcessesByName('remote-uac-helper')) {
+    try { if ($p.MainWindowHandle -ne [IntPtr]::Zero) { $p.Kill(); $null = $p.WaitForExit(5000) } } catch {}
+  }
+  Invoke-Helper $helper '' 'uninstall'
+}
 if ($verb -eq 'level') {
   Set-Level $src
   if ($src -ne 'administrative') { Remove-Helper }
