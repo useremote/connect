@@ -5,7 +5,6 @@ import { Banner } from "@cloudflare/kumo/components/banner";
 import { Button } from "@cloudflare/kumo/components/button";
 import { Dialog } from "@cloudflare/kumo/components/dialog";
 import { DropdownMenu } from "@cloudflare/kumo/components/dropdown";
-import { Tooltip } from "@cloudflare/kumo/components/tooltip";
 import { SunHorizonIcon } from "@phosphor-icons/react";
 import { WAKE_REQUIREMENTS } from "@remote/shared/wake";
 import { call } from "../lib/remote-backend";
@@ -55,12 +54,12 @@ export function DeviceWakeItem({ device }: { device: Device }) {
   if (device.status !== "offline") {
     const reason = `${device.name} is already on.`;
     return (
-      <>
-        <Tooltip side="left" content={reason} render={<div className="rounded-md" />}>
-          <DropdownMenu.Item icon={<SunHorizonIcon />} disabled aria-describedby={id}>Wake</DropdownMenu.Item>
-        </Tooltip>
-        <span id={id} className="sr-only">{reason}</span>
-      </>
+      <DropdownMenu.Item icon={<SunHorizonIcon />} disabled aria-label="Wake" aria-describedby={id} className="data-disabled:!opacity-100">
+        <span className="grid gap-0.5 whitespace-normal text-kumo-subtle">
+          <span>Wake</span>
+          <span id={id}>{reason}</span>
+        </span>
+      </DropdownMenu.Item>
     );
   }
   return (

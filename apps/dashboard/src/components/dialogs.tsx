@@ -45,7 +45,7 @@ export function DeviceMenu({ device, trigger = "ghost" }: { device: Device; trig
   return (
     <DropdownMenu>
       <DropdownMenu.Trigger render={<Button variant={trigger} shape="square" aria-label={`More actions for ${device.name}`} icon={<DotsThreeIcon />} />} />
-      <DropdownMenu.Content align="end" className="w-56">
+      <DropdownMenu.Content align="end" className="max-h-[75dvh] w-64 overflow-y-auto">
         {/* The terminal page says whether this device allows it now (server/terminal.ts). */}
         {device.terminal && <DropdownMenu.Item icon={<TerminalWindowIcon />} onClick={() => navigate(`/devices/${device.id}/terminal`)}>
           Terminal

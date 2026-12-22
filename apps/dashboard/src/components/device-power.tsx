@@ -5,7 +5,6 @@ import { Banner } from "@cloudflare/kumo/components/banner";
 import { Button } from "@cloudflare/kumo/components/button";
 import { Dialog } from "@cloudflare/kumo/components/dialog";
 import { DropdownMenu } from "@cloudflare/kumo/components/dropdown";
-import { Tooltip } from "@cloudflare/kumo/components/tooltip";
 import { ArrowClockwiseIcon, MoonIcon, PowerIcon } from "@phosphor-icons/react";
 import { call } from "../lib/remote-backend";
 import { toasts } from "../lib/store";
@@ -55,16 +54,16 @@ function setTarget(next: Target) {
 }
 const subscribe = (l: () => void) => (listeners.add(l), () => void listeners.delete(l));
 
-/** A disabled item that says why. Kumo sets pointer-events: none on disabled items, so the tooltip hangs off a wrapper. */
+/** A disabled power action with its reason visible in the menu. */
 function Unavailable({ icon, label, reason }: { icon: React.ReactElement; label: string; reason: string }) {
   const id = useId();
   return (
-    <>
-      <Tooltip side="left" content={reason} render={<div className="rounded-md" />}>
-        <DropdownMenu.Item icon={icon} disabled aria-describedby={id}>{label}</DropdownMenu.Item>
-      </Tooltip>
-      <span id={id} className="sr-only">{reason}</span>
-    </>
+    <DropdownMenu.Item icon={icon} disabled aria-label={label} aria-describedby={id} className="data-disabled:!opacity-100">
+      <span className="grid gap-0.5 whitespace-normal text-kumo-subtle">
+        <span>{label}</span>
+        <span id={id}>{reason}</span>
+      </span>
+    </DropdownMenu.Item>
   );
 }
 

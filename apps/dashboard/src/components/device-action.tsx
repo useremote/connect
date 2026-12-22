@@ -28,7 +28,7 @@ export function DeviceAction({ device }: { device: Device }) {
   return (
     <span className="grid justify-items-end gap-1">
       <ConnectButton device={device} allowTakeover />
-      {reason && <span className="max-w-28 text-right text-sm sm:max-w-48 whitespace-normal text-kumo-subtle">Sharing is off on this device</span>}
+      {reason && <span className="max-w-28 text-right text-sm sm:max-w-48 whitespace-normal text-kumo-subtle">{reason}</span>}
     </span>
   );
 }

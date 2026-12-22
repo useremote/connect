@@ -55,7 +55,6 @@ aside[data-state="collapsed"] [data-sidebar="footer"] {
 [data-sidebar="menu-button"] {
   height: 34px;
   transition:
-    color var(--sidebar-animation-duration),
     box-shadow var(--sidebar-animation-duration),
     outline var(--sidebar-animation-duration),
     height var(--sidebar-animation-duration) var(--sidebar-easing);

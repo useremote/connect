@@ -74,7 +74,7 @@ export function NotificationBell() {
       <Popover.Trigger render={unread
         ? <Button variant="ghost" icon={<BellIcon />} aria-label={`Notifications, ${unread} unread`}><Badge variant="primary">{unread > 99 ? "99+" : unread}</Badge></Button>
         : <Button variant="ghost" shape="square" icon={<BellIcon />} aria-label="Notifications" />} />
-      <Popover.Content side="bottom" align="end" className="flex max-h-[min(32rem,calc(100dvh-5rem))] w-[22rem] max-w-[calc(100vw-2rem)] flex-col p-0">
+      <Popover.Content aria-label="Notifications" side="bottom" align="end" className="flex max-h-[min(32rem,calc(100dvh-5rem))] w-[22rem] max-w-[calc(100vw-2rem)] flex-col p-0">
         <div className="flex items-center justify-between border-b border-kumo-line px-4 py-3">
           <Text bold>Notifications</Text>
           {feed.items.some(n => !n.read) && (
