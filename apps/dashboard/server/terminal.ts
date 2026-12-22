@@ -24,7 +24,7 @@ import { config } from "./config.ts";
 import { checkSameOrigin, cookies, HttpError, send, type Routes } from "./http.ts";
 import { authStamp, hashToken, identity, load, ownerUserId, pendingApproval, recentlyVerified, type AuthData } from "./store.ts";
 import { manages, mayEnd } from "./access.ts";
-import { mayTerminal, maxAccess } from "./permissions.ts";
+import { accessUntil, mayTerminal, maxAccess } from "./permissions.ts";
 import { activity, clientAddress, clientName, terminalAudit } from "./activity.ts";
 
 /** Close codes the page reads: ended for good, refused, or the computer went away. */
@@ -137,12 +137,13 @@ export function terminalMessage(deviceId: string, socket: WebSocket, message: st
   if (!term || term.ended || typeof m.id !== "string" || m.id !== term.id) return true;
   switch (m.op) {
     case "terminal-opened":
-      if (!term.open) opened(term);
+      if (!term.open && stillAllowed(term, Date.now())) opened(term);
       break;
     case "terminal-output": {
       if (!term.open || typeof m.data !== "string" || m.data.length > Math.ceil(OUTPUT_CHUNK_BYTES / 3) * 4 || !BASE64.test(m.data)) break;
       const bytes = Buffer.from(m.data, "base64");
       if (!bytes.length || bytes.length > OUTPUT_CHUNK_BYTES) break;
+      if (!stillAllowed(term, Date.now())) break;
       if (term.browser.bufferedAmount > BROWSER_BACKLOG) { end(term, "error", "the browser couldn't keep up"); break; }
       term.browser.send(bytes, { binary: true });
       break;
@@ -236,6 +237,23 @@ function check(d: AuthData, term: Term, now: number) {
   live(term, now);
 }
 
+/**
+ * Whether the terminal may still pass this message, asked for each one in both directions: signing out, a removed
+ * permission or access that ends by the clock stops it before anything more gets through. The account file is read
+ * again only when it changed or the earliest deadline has come; until then the last full check still holds.
+ */
+function stillAllowed(term: Term, now: number) {
+  const stamp = authStamp();
+  if (!stamp || stamp !== term.checked.stamp || now >= term.checked.until) {
+    let d: AuthData;
+    try { d = load(); } catch { end(term, "error", "authorization unavailable"); return false; }
+    term.checked = { stamp, until: Math.min(d.sessions[hashToken(term.token)]?.expiresAt ?? 0, accessUntil(d, term.token, term.deviceId, "user")) };
+    check(d, term, now);
+    if (now >= term.checked.until) end(term, "signed-out");
+  } else live(term, now);
+  return !term.ended;
+}
+
 /** The checks that don't depend on the account file: the host connection, the computer's opt-in and time limits. */
 function live(term: Term, now: number) {
   if (links.get(term.deviceId) !== term.link || term.link.socket.readyState !== WebSocket.OPEN) return end(term, "disconnected");
@@ -304,17 +322,7 @@ function attach(browser: WebSocket, token: string, deviceId: string, ip: string,
       if (term.ended) return;
       const at = Date.now();
       if (!term.messages.take(1, at)) return end(term, "error", "too many messages from the browser");
-      // The session is checked again for every message: signing out ends the terminal before input gets through.
-      // The account file is read again only when it changed or the session is due to expire; until then the last
-      // full check still holds, and only what lives outside the file is checked.
-      const stamp = authStamp();
-      if (!stamp || stamp !== term.checked.stamp || at >= term.checked.until) {
-        let current: AuthData;
-        try { current = load(); } catch { return end(term, "error", "authorization unavailable"); }
-        term.checked = { stamp, until: current.sessions[hashToken(term.token)]?.expiresAt ?? 0 };
-        check(current, term, at);
-      } else live(term, at);
-      if (term.ended) return;
+      if (!stillAllowed(term, at)) return;
       const m = isBinary ? undefined : parseClient(raw.toString());
       if (!m || m.t === "open") return end(term, "error", "invalid message from the browser");
       if (m.t === "end") return end(term, "owner");

@@ -54,7 +54,7 @@ test("the relay forwards the actual color format", async () => {
     const host = new WebSocket(ws + "/api/host", { headers: { authorization: "Bearer " + credential, "x-remote-device": device } });
     sockets.push(host);
     assert.equal((await receive(host)).op, "paired");
-    host.send(JSON.stringify({ op: "health", enabled: true, uptime: 1, monitors: [] }));
+    host.send(JSON.stringify({ op: "health", adminInput: true, enabled: true, uptime: 1, monitors: [] }));
     const view = async (token: string) => {
       const viewer = new WebSocket(ws + "/api/stream/" + device, { headers: { origin, cookie: "__Host-remote_session=" + token } });
       sockets.push(viewer);

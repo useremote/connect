@@ -280,7 +280,7 @@ test("members need a grant with files in a mode with control, and no approval ru
   assert.equal((await api(`/api/devices/${id}/files`, "POST", {}, without)).status, 403);
 
   const allowed = member("files", id, "user", true);
-  host.send(JSON.stringify({ op: "health", enabled: true, files: { read: true, write: true }, monitors: [], uptime: 1 }));
+  host.send(JSON.stringify({ op: "health", adminInput: true, enabled: true, files: { read: true, write: true }, monitors: [], uptime: 1 }));
   await wait(50);
   assert.equal((await api("/api/devices/" + id + "/files", "POST", { admin: true, role: "Owner" }, allowed)).status, 403);
   report(host, { read: true, write: true });

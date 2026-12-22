@@ -70,7 +70,7 @@ async function pair(name: string, health: Record<string, unknown> = { liveTune: 
   const { deviceId, credential } = await pairDevice(base, origin, owner, name);
   const host = new WebSocket(ws + "/api/host", { headers: { authorization: "Bearer " + credential, "x-remote-device": deviceId } });
   assert.equal((await receive(host)).op, "paired");
-  host.send(JSON.stringify({ op: "health", enabled: true, uptime: 1, monitors: [], ...health }));
+  host.send(JSON.stringify({ op: "health", adminInput: true, enabled: true, uptime: 1, monitors: [], ...health }));
   await new Promise(r => setTimeout(r, 25));
   return { host, id: deviceId as string, ...recorder(host) };
 }

@@ -81,7 +81,7 @@ async function connectHost(deviceId: string, credential: string) {
   assert.equal(hello.op, "paired");
   assert.equal(hello.protocol, 1, "the dashboard tells hosts its bridge protocol");
   // Hosts report health as soon as they are accepted; viewers are refused until then.
-  host.send(JSON.stringify({ op: "health", enabled: true, uptime: 1, monitors: [], liveAccess: true }));
+  host.send(JSON.stringify({ op: "health", adminInput: true, enabled: true, uptime: 1, monitors: [], liveAccess: true }));
   await new Promise(r => setTimeout(r, 25));
   return host;
 }
@@ -332,7 +332,7 @@ test("several devices stream at once and input reaches only its own device", { t
 
 test("touch lines from a viewer end the stream like any other refused input", { timeout: 10000 }, async () => {
   const device = await pair("Touch");
-  device.host.send(JSON.stringify({ op: "health", enabled: true, uptime: 1, monitors: [], nativeTouch: true }));
+  device.host.send(JSON.stringify({ op: "health", adminInput: true, enabled: true, uptime: 1, monitors: [], nativeTouch: true }));
   await new Promise(r => setTimeout(r, 50));
   const viewer = new WebSocket(ws + "/api/stream/" + device.id, { headers: { origin, cookie: owner } });
   await once(viewer, "open");
@@ -521,7 +521,7 @@ test("an invitation link makes one account and the person waits for explicit app
   assert.equal((await api(approve, "POST", { userId: "other" })).status, 403);
   assert.equal((await api(approve, "POST", { userId: idOf(username) })).status, 204);
   assert.equal((await api(approve, "POST", { userId: idOf(username) })).status, 403);
-  host.send(JSON.stringify({ op: "health", enabled: true, cpu: 24, memory: 55, uptime: 100,
+  host.send(JSON.stringify({ op: "health", adminInput: true, enabled: true, cpu: 24, memory: 55, uptime: 100,
     monitors: [{ id: 0, name: "First" }, { id: 1, name: "Second" }] }));
   const viewer = await open(host, id, signed, "view");
   const ack = receive(viewer), change = receive(host);
@@ -574,7 +574,7 @@ test("display edits require known targets, valid modes and a virtual display for
   const { host, id } = await pair("Layout");
   const screen = { id: 7, virtualized: false, x: 0, y: 0, width: 1920, height: 1080, hz: 60, rotation: 0 };
   const virtual = { ...screen, id: 8, virtualized: true, x: 1920 };
-  host.send(JSON.stringify({ op: "health", enabled: true, uptime: 1, monitors: [{ id: 0, name: "A" }],
+  host.send(JSON.stringify({ op: "health", adminInput: true, enabled: true, uptime: 1, monitors: [{ id: 0, name: "A" }],
     virtualDisplay: { state: "off", modes: [], screens: [screen, virtual] } }));
   await new Promise(r => setTimeout(r, 25));
   const viewer = await open(host, id, owner, "full");
@@ -601,7 +601,7 @@ test("display edits require known targets, valid modes and a virtual display for
 
 test("the owner may switch a host's virtual display, only to a mode it offers and not too often", async () => {
   const { host, id } = await pair("Virtual");
-  host.send(JSON.stringify({ op: "health", enabled: true, uptime: 1, monitors: [{ id: 0, name: "A" }, { id: 1, name: "B" }],
+  host.send(JSON.stringify({ op: "health", adminInput: true, enabled: true, uptime: 1, monitors: [{ id: 0, name: "A" }, { id: 1, name: "B" }],
     virtualDisplay: { state: "off", savedMode: "1920x1080@60", modes: ["1920x1080@60", "2560x1440@120"] } }));
   await new Promise(r => setTimeout(r, 25));
   const viewer = await open(host, id, owner, "full");
@@ -615,7 +615,7 @@ test("the owner may switch a host's virtual display, only to a mode it offers an
   viewer.send("display 1");
   assert.equal((await next).line, "display 1");
   // A host that stops offering it (its opt-in, the lock) takes the switch away at once.
-  host.send(JSON.stringify({ op: "health", enabled: true, uptime: 2, monitors: [{ id: 0, name: "A" }] }));
+  host.send(JSON.stringify({ op: "health", adminInput: true, enabled: true, uptime: 2, monitors: [{ id: 0, name: "A" }] }));
   await new Promise(r => setTimeout(r, 2100));
   next = receive(host);
   viewer.send("virtual off");
@@ -627,7 +627,7 @@ test("the owner may switch a host's virtual display, only to a mode it offers an
 
 test("the server drops driver restart requests even if an older host offers them", async () => {
   const { host, id } = await pair("Driver");
-  host.send(JSON.stringify({ op: "health", enabled: true, uptime: 1, monitors: [{ id: 0, name: "A" }],
+  host.send(JSON.stringify({ op: "health", adminInput: true, enabled: true, uptime: 1, monitors: [{ id: 0, name: "A" }],
     virtualDisplay: { state: "unavailable", modes: [], screens: [], driver: "failed", restart: true } }));
   await new Promise(r => setTimeout(r, 25));
   const viewer = await open(host, id, owner, "full");
@@ -665,7 +665,7 @@ test("users list one row per person, the owner for everyone, and real host and v
 
   // Nothing is invented before the host reports it.
   assert.deepEqual([all.devices.find(x => x.id === first.id)!.os, all.devices.find(x => x.id === first.id)!.host], ["", ""]);
-  first.host.send(JSON.stringify({ op: "health", enabled: true, uptime: 900, engineUptime: 60, appUptime: 120, os: "Windows 11 Pro 24H2",
+  first.host.send(JSON.stringify({ op: "health", adminInput: true, enabled: true, uptime: 900, engineUptime: 60, appUptime: 120, os: "Windows 11 Pro 24H2",
     version: "0.1.0", monitors: [] }));
   second.host.send(JSON.stringify({ op: "health", enabled: false, uptime: 900, engineUptime: 60, os: "x".repeat(101), monitors: [] }));
   const viewer = new WebSocket(ws + "/api/stream/" + first.id, { headers: { origin, cookie: signed,

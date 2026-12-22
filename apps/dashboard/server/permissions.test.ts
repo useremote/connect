@@ -72,7 +72,7 @@ async function pair(name: string) {
   const host = new WebSocket(ws + "/api/host", { headers: { authorization: "Bearer " + credential, "x-remote-device": deviceId } });
   assert.equal((await receive(host)).op, "paired");
   // Hosts report health as soon as they are accepted; viewers are refused until then.
-  host.send(JSON.stringify({ op: "health", enabled: true, files: { restricted: true }, uptime: 1, monitors: [] }));
+  host.send(JSON.stringify({ op: "health", adminInput: true, enabled: true, files: { restricted: true }, uptime: 1, monitors: [] }));
   await new Promise(r => setTimeout(r, 25));
   return { host, id: deviceId as string, ...recorder(host) };
 }
@@ -405,7 +405,7 @@ test("inactivity ends control sessions, and an interrupted connection neither re
 
 test("host privacy lowers even the owner stream without changing dashboard authority", async () => {
   const { host, id, take } = await pair("Local restrictions");
-  host.send(JSON.stringify({ op: "health", enabled: true, uptime: 10, monitors: [],
+  host.send(JSON.stringify({ op: "health", adminInput: true, enabled: true, uptime: 10, monitors: [],
     localAllow: { input: false, elevated: true, displays: false, audio: false } }));
   for (let i = 0; i < 50; i++) {
     const data = await (await api("/api/dashboard")).json() as { devices: { id: string; access: string }[] };
@@ -459,7 +459,7 @@ test("only the Owner promotes or demotes Admins, and Admins edit Users but not t
     current.viewer.terminate();
     await take("stop");
     assert.equal(load().grants.find(g => g.id === grantId)!.access, "view");
-    host.send(JSON.stringify({ op: "health", enabled: true, liveAccess: true, uptime: 2, monitors: [] }));
+    host.send(JSON.stringify({ op: "health", adminInput: true, enabled: true, liveAccess: true, uptime: 2, monitors: [] }));
     assert.equal((await api(`/api/devices/${id}/people/${other}`, "PUT", { access: "full" })).status, 204, "an Admin can be given Administrative access");
     const elevated = await connect(id, demoted, "full");
     assert.equal((await take("start")).admin, true);

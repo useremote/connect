@@ -59,7 +59,7 @@ async function receive(socket: WebSocket) {
 async function connect(deviceId: string, credential: string, health: object = {}) {
   const host = new WebSocket(ws + "/api/host", { headers: { authorization: "Bearer " + credential, "x-remote-device": deviceId } });
   assert.equal((await receive(host)).op, "paired");
-  host.send(JSON.stringify({ op: "health", enabled: true, uptime: 1, monitors: [{ id: 0, name: "One" }], liveAccess: true,
+  host.send(JSON.stringify({ op: "health", adminInput: true, enabled: true, uptime: 1, monitors: [{ id: 0, name: "One" }], liveAccess: true,
     localAllow: { input: true, elevated: false, displays: true, audio: true }, ...health }));
   await new Promise(r => setTimeout(r, 30));
   return host;
@@ -368,7 +368,7 @@ test("host and dashboard sync names and icons and reject stale or invalid writes
     report("phone");
     assert.deepEqual(await stale, remote);
     assert.equal(load().devices.find(d => d.id === deviceId)?.type, "server");
-    host.send(JSON.stringify({ op: "health", enabled: true, uptime: 1, monitors: [{ id: 0, name: "One" }] }));
+    host.send(JSON.stringify({ op: "health", adminInput: true, enabled: true, uptime: 1, monitors: [{ id: 0, name: "One" }] }));
     const viewer = new WebSocket(ws + "/api/stream/" + deviceId, { headers: { origin, cookie: owner } });
     try {
       const start = receive(host);

@@ -1,10 +1,11 @@
 // Data schema 4 to 5: access to a device comes from pairing it or from a grant, never from a role (access.ts). Before,
-// the Owner and every Admin reached every device. Each step here keeps or narrows what an account could reach:
-// - a device with no owner, or whose owner's account is gone, belongs to the Owner. So does one whose owner was demoted
-//   to User: they keep the access they had, which was a grant like anyone's;
-// - an Admin gets a grant on each of the Owner's devices, for the access they had there by role. Their grants on other
-//   Admins' devices, and on their own, go;
-// - the Owner no longer reaches devices Admins paired, except by name, until they share them;
+// the Owner and every Admin reached every device. Each step here keeps or narrows what an account could reach on devices
+// it doesn't own:
+// - a device keeps its owner, demoted to User or not: whoever paired it manages it. One with no owner, or whose owner's
+//   account is gone, belongs to the Owner;
+// - an Admin gets a grant on each of the Owner's devices, for the access they had there by role. Their grants on
+//   anyone else's devices, and on their own, go;
+// - the Owner no longer reaches devices others paired, except by name, until they share them;
 // - a User's grants stay as they are. "All devices, now and later" ends: they keep today's;
 // - temporary permissions, which no page ever made, end;
 // - when an account ends, and whether it waits for approval, moves from its grants to the account.
@@ -51,7 +52,7 @@ export function migrateAccess(data: Json, now = Date.now()): { notes: string[] }
   let adopted = 0;
   for (const device of devices) {
     const by = str(device.ownerId);
-    if (by === owner || (accounts.has(by) && admins.has(by) && !waiting.has(by))) continue;
+    if (by === owner || (accounts.has(by) && !waiting.has(by))) continue;
     device.ownerId = owner;
     adopted++;
   }
@@ -94,7 +95,7 @@ export function migrateAccess(data: Json, now = Date.now()): { notes: string[] }
 
   const others = devices.filter(d => d.ownerId !== owner).length;
   const notes = ["Access to a device now comes from pairing it or from being given it. Admins keep their access to the Owner's devices."];
-  if (others) notes.push(`${others} device(s) paired by an Admin are now shared by that Admin. The Owner sees their names and can remove them.`);
-  if (adopted) notes.push(`${adopted} device(s) whose owner is no longer an Admin, or has no account, now belong to the Owner.`);
+  if (others) notes.push(`${others} device(s) paired by someone else are now theirs to share. The Owner sees their names and can remove them.`);
+  if (adopted) notes.push(`${adopted} device(s) whose owner has no account now belong to the Owner.`);
   return { notes };
 }

@@ -12,7 +12,7 @@ import {
   accessEnd, administrator, approved, identity, memberAccount, memberLabel, ownerUserId, pendingApproval, requireStepUp, roleOf, update,
   type Access, type AuthData, type Grant, type MemberRole, type Person,
 } from "./store.ts";
-import { grantFor, grantPermissions, held, isAccess, lower, manages, NEEDS_CONTROL, NO_PERMISSIONS, owns, PERMISSION_KEYS, rank, standing, type Held, type Permissions } from "./access.ts";
+import { grantFor, grantPermissions, held, isAccess, lower, manages, mayShare, NEEDS_CONTROL, NO_PERMISSIONS, owns, PERMISSION_KEYS, rank, standing, type Held, type Permissions } from "./access.ts";
 import { config } from "./config.ts";
 import { activity, clientAddress } from "./activity.ts";
 import { mayManage } from "./accounts.ts";
@@ -54,7 +54,8 @@ export const managesDevice = (d: AuthData, token: string | undefined, deviceId: 
 /** When this session's right to stream in `mode` ends by the clock (ms). */
 export function accessUntil(d: AuthData, token: string | undefined, deviceId: string, mode: Access): number {
   const mine = heldBy(d, token, deviceId);
-  return mine && rank(mine.access) >= rank(mode) ? mine.until : 0;
+  // A device paired for a limited time ends for everyone.
+  return mine && rank(mine.access) >= rank(mode) ? Math.min(mine.until, d.devices.find(x => x.id === deviceId)?.expiresAt ?? Infinity) : 0;
 }
 
 /** The extra permissions a session has on the device. */
@@ -135,7 +136,8 @@ type Change = { access?: Access; permissions?: Partial<Permissions>; until?: num
  * comes through here, so the rule holds for all of them:
  * - nobody changes their own access, or the device owner's, which is not a grant;
  * - only someone above a manager changes what that manager has: the device's owner;
- * - what is added is at most what the actor holds, in access, permissions and time, and needs a fresh confirmation;
+ * - an edit that widens anything, in access, permissions or time, leaves at most what the actor holds themselves, all of
+ *   it counted, and needs a fresh confirmation. An edit that only narrows may leave more, given by someone else;
  * - Administrative access goes only to the Owner and Admins.
  */
 function setGrant(d: AuthData, token: string | undefined, actorId: string, deviceId: string, accountId: string, change: Change): string {
@@ -155,14 +157,14 @@ function setGrant(d: AuthData, token: string | undefined, actorId: string, devic
   if (access === "view" && NEEDS_CONTROL.some(k => wanted[k])) throw new HttpError(400, "File transfers and the terminal need Control access.");
   // Moving to View only drops what needs Control, so it doesn't come back by itself with Control later.
   const permissions = grantPermissions({ access, permissions: { ...(before ? grantPermissions(before) : NO_PERMISSIONS), ...wanted } });
-  const added = PERMISSION_KEYS.filter(k => permissions[k] && !had?.permissions[k]);
-  const higher = !had || rank(access) > rank(had.access);
-  if ((higher && rank(access) > rank(mine.access)) || added.some(k => !mine.permissions[k])) throw new HttpError(403, "You can't give more access than you have.");
-  // Access given by someone whose own access ends doesn't outlast it.
   let until = change.until === undefined ? before?.expiresAt ?? null : change.until;
-  const longer = !before || (until ?? Infinity) > (before.expiresAt ?? Infinity);
-  if ((higher || added.length || longer) && (until ?? Infinity) > mine.until) until = mine.until;
-  if (higher || added.length || longer) requireStepUp(d, token);
+  const wider = !had || rank(access) > rank(had.access) || PERMISSION_KEYS.some(k => permissions[k] && !had.permissions[k]) || (until ?? Infinity) > (before!.expiresAt ?? Infinity);
+  if (wider) {
+    if (!mayShare(d, actorId, deviceId, access, permissions)) throw new HttpError(403, "You can't give more access than you have.");
+    // Access given by someone whose own access ends doesn't outlast it.
+    if ((until ?? Infinity) > mine.until) until = mine.until;
+    requireStepUp(d, token);
+  }
   const grant: Grant = { id: before?.id ?? randomBytes(16).toString("hex"), userId: accountId, deviceId, access, permissions, expiresAt: until, inviteUntil: Date.now(), accepted: true };
   // It also answers a request still waiting for approval.
   d.grants = [...d.grants.filter(g => g.userId !== accountId || g.deviceId !== deviceId), grant];

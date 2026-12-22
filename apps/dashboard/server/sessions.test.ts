@@ -60,7 +60,7 @@ async function pair(name: string) {
   const host = new WebSocket(ws + "/api/host", { headers: { authorization: "Bearer " + credential, "x-remote-device": deviceId } });
   const log = recorder(host);
   await log.op("paired");
-  host.send(JSON.stringify({ op: "health", enabled: true, files: { restricted: true }, uptime: 1, monitors: [] }));
+  host.send(JSON.stringify({ op: "health", adminInput: true, enabled: true, files: { restricted: true }, uptime: 1, monitors: [] }));
   await wait(25);
   return { host, id: deviceId as string, ...log };
 }

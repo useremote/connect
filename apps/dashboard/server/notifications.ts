@@ -28,6 +28,8 @@ export type Note = {
 
 const MAX_PER_MEMBER = 50;
 const KEEP_MS = 30 * 86_400_000;
+/** Keys of the items about an account waiting for approval: this, then the account's id. */
+export const ACCOUNT = "account:";
 const lists = new Map<string, Note[]>();
 let loaded = false;
 const file = () => process.env.REMOTE_NOTIFICATIONS_FILE ?? join(dataDirOf(config.authFile), "notifications.json");
@@ -42,9 +44,10 @@ function ensure() {
     const now = Date.now();
     for (const [member, notes] of Object.entries(saved)) {
       if (!Array.isArray(notes)) continue;
-      // A restart ends every pending request: nothing on disk can still be acted on.
+      // A restart ends every pending request: nothing on disk can still be acted on. Accounts waiting for approval are
+      // kept in the account file, so their items stay (invites.ts syncApprovals).
       lists.set(member, notes.filter(n => n && NOTE_KINDS.includes(n.kind) && now - n.createdAt < KEEP_MS).slice(0, MAX_PER_MEMBER)
-        .map(n => n.state === "pending" ? { ...n, state: "expired" as const } : n));
+        .map(n => n.state === "pending" && !n.key?.startsWith(ACCOUNT) ? { ...n, state: "expired" as const } : n));
     }
   } catch { /* unreadable: start empty */ }
 }
@@ -96,11 +99,12 @@ export function notify(members: Iterable<string>, note: Omit<Note, "id" | "creat
   save();
 }
 
-/** Ends a pending item for everyone who has it. Only the first resolution counts. Returns whether it was pending. */
-export function resolve(key: string, state: Exclude<NoteState, "info" | "pending">, by?: string) {
+/** Ends a pending item for everyone who has it, or only those `who` picks. Only the first resolution counts. Returns whether it was pending. */
+export function resolve(key: string, state: Exclude<NoteState, "info" | "pending">, by?: string, who = (_member: string) => true) {
   ensure();
   let changed = false;
   for (const [member, list] of lists) {
+    if (!who(member)) continue;
     let mine = false;
     for (const n of list) if (n.key === key && n.state === "pending") { n.state = state; n.by = by; mine = true; }
     if (mine) { changed = true; push(member); }
@@ -109,11 +113,23 @@ export function resolve(key: string, state: Exclude<NoteState, "info" | "pending
   return changed;
 }
 
-/** Whether `key` is still waiting for someone to act. */
-export function pending(key: string) {
+/** Whether `key` is still waiting for someone to act, or for this member. */
+export function pending(key: string, member?: string) {
   ensure();
-  for (const list of lists.values()) if (list.some(n => n.key === key && n.state === "pending")) return true;
+  for (const [id, list] of lists) if ((member === undefined || id === member) && list.some(n => n.key === key && n.state === "pending")) return true;
   return false;
+}
+
+/** The keys starting with `prefix` that still wait. */
+export function pendingKeys(prefix: string) {
+  ensure();
+  return new Set([...lists.values()].flat().filter(n => n.state === "pending" && n.key?.startsWith(prefix)).map(n => n.key!));
+}
+
+/** Everyone who has a list. */
+export function noted() {
+  ensure();
+  return [...lists.keys()];
 }
 
 /** Drops everything for a member whose account is gone. */

@@ -416,6 +416,7 @@ function stillAllowed(s: Sess, now: number) {
     try { d = load(); } catch { end(s, "error", "authorization unavailable"); return false; }
     s.checked = { stamp, until: Math.min(d.sessions[hashToken(s.token)]?.expiresAt ?? 0, accessUntil(d, s.token, s.deviceId, "user")) };
     check(d, s, now);
+    if (now >= s.checked.until) end(s, "signed-out");
   } else live(s, now);
   return !s.ended;
 }

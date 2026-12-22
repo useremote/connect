@@ -22,8 +22,9 @@ import {
   active, administrator, hashToken, identity, isAdministrator, load, memberAccount, memberLabel, memberSession, newAccountId, ownerIdentity, ownerUserId, pendingApproval,
   requireStepUp, roleOf, update, type AuthData, type Grant, type MemberRole, type StoredPasskey,
 } from "./store.ts";
-import { grantFor, grantPermissions, isAccess, manages, mayShare, owns } from "./access.ts";
+import { grantFor, grantPermissions, held, isAccess, manages, mayShare, owns } from "./access.ts";
 import { removeAccount } from "./lifecycle.ts";
+import { ACCOUNT, forget, noted, notify, pending, pendingKeys, resolve } from "./notifications.ts";
 import { permissionsBody } from "./permissions.ts";
 
 const invalid = () => new HttpError(403, "That invitation is invalid or expired.");
@@ -255,11 +256,13 @@ export const loginRoutes: Routes = {
   },
 };
 
-function activate(grant: Grant) {
+/** Starts approved access. It ends no later than that of whoever approved it (`until`), as with any share. */
+function activate(grant: Grant, until: number) {
   grant.accepted = true;
   delete grant.pendingApproval;
   if (grant.hours) grant.expiresAt = Date.now() + grant.hours * 3600_000;
   delete grant.hours;
+  if ((grant.expiresAt ?? Infinity) > until) grant.expiresAt = until;
 }
 
 /**
@@ -319,6 +322,31 @@ export function waitingAccounts(d: AuthData) {
 }
 
 /**
+ * Keeps the bell in step with who waits for approval: whoever can approve an account has one item about it, and it ends
+ * when they no longer can or nothing waits. Also drops the lists of accounts that are gone. Runs after every change.
+ */
+export function syncApprovals(d: AuthData) {
+  if (!d.owner) return;
+  const people = [ownerUserId(d), ...(d.members ?? []).map(m => m.id)];
+  for (const member of noted()) if (!people.includes(member)) forget(member);
+  for (const key of pendingKeys(ACCOUNT)) settle(d, key.slice(ACCOUNT.length), "expired");
+  // A list holds 50 items: the first ones waiting get theirs, the rest as those are answered.
+  for (const account of waitingAccounts(d).slice(0, 20)) {
+    const key = ACCOUNT + account.id;
+    for (const member of people) {
+      if (member === account.id || !mayApprove(d, member, account.id) || pending(key, member)) continue;
+      const names = approvable(d, member, account.id).map(g => d.devices.find(x => x.id === g.deviceId)?.name).filter(Boolean);
+      notify([member], { kind: "approval", key, ref: account.id, state: "pending",
+        title: `${memberLabel(d, account.id)} is waiting for approval`, body: names.length ? `Asks for ${names.join(", ").slice(0, 200)}` : undefined });
+    }
+  }
+}
+
+/** Ends the items about an account for everyone who has nothing left to approve for it. */
+const settle = (d: AuthData, accountId: string, state: "completed" | "denied" | "expired", by?: string) =>
+  resolve(ACCOUNT + accountId, state, by, member => !mayApprove(d, member, accountId));
+
+/**
  * The account and requests a decision is about. The id is one request's (a grant), or an account's for everything it
  * waits for. The account is named again in the body, so a page that is out of date never decides about someone else.
  */
@@ -347,10 +375,11 @@ export const approvalRoutes: Routes = {
         delete r.account.waiting;
         if (waiting.hours) r.account.expiresAt = Date.now() + waiting.hours * 3600_000;
       }
-      for (const g of r.grants) activate(g);
+      for (const g of r.grants) activate(g, held(d, r.who.id, g.deviceId)!.until);
       return { ...r, devices: r.grants.map(g => g.deviceId) };
     });
     for (const deviceId of done.devices.length ? done.devices : [""]) activity(done.owner.id, done.who.name, "User", "Access approved", done.label, deviceId, clientAddress(req), accountId);
+    settle(load(), accountId, "completed", done.who.name);
     send(res, 204);
   },
   // Declining needs no fresh confirmation: it only takes away. A new person's account goes with the last thing they
@@ -366,6 +395,7 @@ export const approvalRoutes: Routes = {
       return { ...r, gone, devices };
     });
     for (const deviceId of done.devices.length ? done.devices : [""]) activity(done.owner.id, done.who.name, "User", "Access declined", done.label, deviceId, clientAddress(req), accountId);
+    settle(load(), accountId, "denied", done.who.name);
     send(res, 204);
   },
 };

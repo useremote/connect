@@ -87,7 +87,7 @@ test("the dashboard negotiates the codec between a host's probe and a viewer's d
   const { deviceId, credential } = await pairDevice(base, origin, cookie);
   const host = new WebSocket(ws + "/api/host", { headers: { authorization: "Bearer " + credential, "x-remote-device": deviceId } });
   assert.equal((await receive(host)).op, "paired");
-  const health = (codecs?: unknown) => host.send(JSON.stringify({ op: "health", enabled: true, uptime: 1, monitors: [{ id: 0, name: "One" }], codecs }));
+  const health = (codecs?: unknown) => host.send(JSON.stringify({ op: "health", adminInput: true, enabled: true, uptime: 1, monitors: [{ id: 0, name: "One" }], codecs }));
 
   const stream = async (decoders?: unknown) => {
     const viewer = new WebSocket(ws + "/api/stream/" + deviceId, { headers: { origin, cookie } });

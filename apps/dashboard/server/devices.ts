@@ -5,14 +5,14 @@ import { allowedInput, ENGINE_STATS_MAX, type EngineMode, readDecoders, readEnco
 import { config } from "./config.ts";
 import { checkSameOrigin, cookies, HttpError, jsonBody, send, text, type Routes } from "./http.ts";
 import { BRIDGE_PROTOCOL } from "@remote/shared/releases";
-import { administrator, active, approved, authStamp, hashToken, identity, isAdministrator, load, memberAccount, memberLabel, ownerUserId, pendingApproval, requireStepUp, reverifyMinutes, roleOf, accessEnd, update, type Access, type AuthData, type Grant } from "./store.ts";
+import { administrator, active, approved, authStamp, hashToken, identity, isAdministrator, load, memberAccount, memberLabel, ownerUserId, pendingApproval, requireStepUp, reverifyMinutes, roleOf, accessEnd, update, type Access, type AuthData, type PairedDevice, type Grant } from "./store.ts";
 import { grantFor, grantPermissions, held, isAccess, lower, managersOf, manages, mayEnd, owns, rank, standing, type Standing } from "./access.ts";
 import { accessLapsed, deviceRevocationKey, expireAccess, removeDevice } from "./lifecycle.ts";
 import { selfView } from "./auth.ts";
 import { mayManage } from "./accounts.ts";
 import { checkedSettings, preferences, viewerSettings } from "./settings.ts";
 import { activity, beginStream, clientAddress, clientName, finishStream, recoverStreams, records, recordEmergencyLock, type RecordsView } from "./activity.ts";
-import { approvalRoutes, mayApprove, waitingAccounts } from "./invites.ts";
+import { approvalRoutes, mayApprove, syncApprovals, waitingAccounts } from "./invites.ts";
 import { closeRelay, hostTransfer, hostTransferFrame, openRelay, transferBacklog, viewerTransfer, VIEWER_MAX_PAYLOAD } from "./transfer.ts";
 import { powerHost, powerMessage } from "./power.ts";
 import { wakeHost, wakeMessage } from "./wake.ts";
@@ -20,7 +20,7 @@ import { revalidateTerminals, terminalHost, terminalMessage, terminalServer, ter
 import { filesDenied, filesFrame, filesHost, filesMessage, filesServer, filesUpgrade, revalidateFiles } from "./files.ts";
 import { backgroundTune, focusStage, focusTimings, fullTune, HELD_REASON, Holds, readTune, sameTune, type Tune, type TuneCeiling } from "../src/lib/stream-focus.ts";
 import { adminsAddDevices, enrollUpgrade, mayAddDevices, pairingRoutes, removeAfterLabel, REMOVE_AFTER, type RemoveAfter } from "./pairing.ts";
-import { notify, resolve } from "./notifications.ts";
+import { notify, pending, resolve } from "./notifications.ts";
 import { blocks, mayAskKeyframe, mayTakeIdleSeat, watcherFrame, type Media, type Seat, type Watching } from "./sessions.ts";
 import { accessUntil, capabilities, devicePermissionRoutes, fullAccess, managesDevice, maxAccess, mayTerminal, permissionsFor, permitsLine, policy, type Capabilities } from "./permissions.ts";
 
@@ -66,7 +66,14 @@ type LocalAllow = Pick<Capabilities, "input" | "elevated" | "displays" | "audio"
 export type HostLevel = "view" | "control" | "administrative";
 type Health = { /** The computer asks its person before each connection (apps/desktop/src/consent.rs). */ askFirst?: boolean; level?: HostLevel; restrictedFiles?: boolean; liveAccess?: boolean; localAllow?: LocalAllow; enabled: boolean; uptime: number; engineUptime?: number; appUptime?: number; cpu?: number; memory?: number; monitors: { id: number; name: string; hdr?: boolean; primary?: boolean }[]; codecs?: EncoderReport; /** The host takes `tune` lines: bitrate, frame rate and picture size on a running stream. */ liveTune?: boolean;
   /** The virtual display the owner may switch, from hosts that offer it (apps/desktop/src/virtual_display.rs). */
-  virtualDisplay?: VirtualDisplay };
+  virtualDisplay?: VirtualDisplay;
+  /** Remote Host runs with administrator rights, so Administrative sessions work (apps/desktop/src/elevation.rs). */
+  adminInput?: boolean;
+  /** The Windows screen that takes no remote input now. The host pauses it, and so does this server (setSecure). */
+  secureDesktop?: SecureDesktop | null };
+const SECURE_DESKTOPS = ["uac", "locked", "other"] as const;
+type SecureDesktop = typeof SECURE_DESKTOPS[number];
+const readSecure = (value: unknown): SecureDesktop | null => SECURE_DESKTOPS.find(s => s === value) ?? null;
 import { viewDisplays, type Screen as DisplayRow } from "@remote/shared/displays";
 function integer(n: unknown, min: number, max: number): n is number {
   return typeof n === "number" && Number.isInteger(n) && n >= min && n <= max;
@@ -178,6 +185,7 @@ function healthReport(raw: string): (Health & System) | undefined {
     liveAccess: h.liveAccess === true,
     askFirst: (h as { askFirst?: unknown }).askFirst === true,
     liveTune: (h as { liveTune?: unknown }).liveTune === true,
+    adminInput: h.adminInput === true, secureDesktop: readSecure(h.secureDesktop),
     virtualDisplay: readVirtualDisplay((h as { virtualDisplay?: unknown }).virtualDisplay) };
 }
 const hosts = new Map<string, Host>(); // by device id
@@ -195,8 +203,11 @@ export const accessFor = (d: AuthData, token: string | undefined, id: string) =>
 const streamUntil = (d: AuthData, token: string, id: string, access: Access) =>
   Math.min(d.sessions[hashToken(token)]?.expiresAt ?? 0, accessUntil(d, token, id, access), d.devices.find(x => x.id === id)?.expiresAt ?? Infinity);
 
-function localMode(mode: Access, local?: LocalAllow): Access {
-  return !local ? mode : !local.input ? "view" : !local.elevated ? lower(mode, "user") : mode;
+/** The mode the computer allows now: its own limits, and Administrative only while Remote Host runs as administrator there. */
+function localMode(mode: Access, health?: Health): Access {
+  if (!health) return mode;
+  const local = health.localAllow;
+  return local && !local.input ? "view" : !health.adminInput || (local && !local.elevated) ? lower(mode, "user") : mode;
 }
 
 /** The engine mode of a stream: Full only for Admin Control with elevated keys. Control with the permission runs "elevated", which keeps the host's cover and input filter. */
@@ -209,7 +220,7 @@ function engineMode(access: Access, caps: Capabilities): EngineMode {
 function sessionCaps(d: AuthData, token: string, id: string, mode: Access, participant?: Viewer) {
   const health = hosts.get(id)?.health;
   const local = health?.localAllow;
-  const caps = capabilities(d, token, id, localMode(mode, local));
+  const caps = capabilities(d, token, id, localMode(mode, health));
   if (health && !health.restrictedFiles && !fullAccess(d, token, id)) caps.files = false;
   if (local) {
     caps.displays &&= local.displays;
@@ -265,6 +276,7 @@ function stop(host: Host, code: number = Close.ended, reason = code === Close.ho
   if (which !== host.viewer) return leave(host, which, code, reason);
   const viewer = which;
   endApproval(viewer, code);
+  endAssistance(viewer, "expired");
   delete host.viewer;
   delete host.media;
   delete host.restrict;
@@ -295,6 +307,30 @@ function stop(host: Host, code: number = Close.ended, reason = code === Close.ho
 /** A request still waiting for an administrator ends with its connection: denied, or expired for everyone it was shown to. */
 function endApproval(viewer: Viewer, code: number) {
   if (viewer.pending && !viewer.pending.local) resolve("approval:" + viewer.id, code === Close.denied ? "denied" : "expired");
+}
+
+/** Help asked for during a session, by session id, until its time is up. */
+const assistance = new Map<string, ReturnType<typeof setTimeout>>();
+const ASSISTANCE_MS = 2 * 60_000;
+function endAssistance(viewer: Viewer, state: "completed" | "expired") {
+  clearTimeout(assistance.get(viewer.id));
+  assistance.delete(viewer.id);
+  resolve("assistance:" + viewer.id, state);
+}
+
+/**
+ * The computer shows a Windows screen that takes no remote input, or it went away. Everyone in the session is told, and
+ * help asked for is no longer needed once it is gone: whoever was at the computer answered it.
+ */
+function setSecure(host: Host, deviceId: string, name: string, reason: SecureDesktop | null) {
+  const was = host.health?.secureDesktop ?? null;
+  if (!host.health || reason === was) return;
+  host.health.secureDesktop = reason;
+  for (const v of participantsOf(host)) if (!v.pending && v.socket.readyState === WebSocket.OPEN) v.socket.send(JSON.stringify({ secureDesktop: reason }));
+  const viewer = host.viewer;
+  if (!reason && viewer) endAssistance(viewer, "completed");
+  if (viewer && !viewer.pending) activity(viewer.owner, "Remote", "Session", reason === "uac" ? "Remote input paused by a Windows permission prompt" : reason === "locked" ? "Remote input paused by the lock screen"
+    : reason ? "Remote input paused by a secure Windows screen" : "Remote input resumed", name, deviceId);
 }
 
 /** The account that owns a device. */
@@ -393,13 +429,15 @@ function check(d: AuthData, host: Host, v: Viewer, idle: number) {
   if (!max) return end(Close.ended, now >= v.until ? "Access expired" : "Access deleted or signed out");
   // The device changed hands (permissions.ts): a stream that had its owner's place, or now would, starts again.
   if (v.primary !== owns(d, v.person, v.deviceId)) return end(Close.accessChanged, "Device owner changed");
+  const managed = v.manager;
   v.manager = manages(d, v.person, v.deviceId);
+  // A manager needs no approval. Someone who no longer is one asks like anyone else, whatever the mode.
+  if (managed && !v.manager && !v.approved && policy(d, v.deviceId).requireApproval) return end(Close.accessChanged, "Role changed");
   if (v.admin && max !== "full" && v.watcher) v.admin = false;
   if (v.admin && max !== "full") {
-    // Someone who no longer manages a device that asks for approval has to ask like anyone else.
-    if (v.pending || !host.health?.liveAccess || (policy(d, v.deviceId).requireApproval && !v.manager))
+    if (v.pending || !host.health?.liveAccess)
       return end(Close.accessChanged, "Role changed");
-    const access = lower(v.access, localMode(max, host.health.localAllow));
+    const access = lower(v.access, localMode(max, host.health));
     const caps = sessionCaps(d, v.token, v.deviceId, access, v);
     const engine = engineMode(access, caps);
     Object.assign(v, { admin: false, access, caps, engine, inputGraceUntil: now + 1500 });
@@ -407,7 +445,7 @@ function check(d: AuthData, host: Host, v: Viewer, idle: number) {
     v.socket.send(JSON.stringify({ access, permissions: caps }));
   }
   // Policy changes still revoke the old mode immediately.
-  if (rank(v.access) > rank(localMode(max, host.health?.localAllow))) return end(Close.accessChanged, "Access level lowered");
+  if (rank(v.access) > rank(localMode(max, host.health))) return end(Close.accessChanged, "Access level lowered");
   if (v.pending) {
     if (now >= v.pending.expires) return end(v.pending.local ? Close.denied : Close.ended, "Approval timed out");
     // Do not start with a permission snapshot that changed while the owner was deciding.
@@ -461,6 +499,7 @@ export function revalidate() {
   const kept = new Set(holds.sessionIds());
   for (const id of heldViewers.keys()) if (!kept.has(id)) heldViewers.delete(id);
   sweepTemporary();
+  try { syncApprovals(load()); } catch { /* the account file is unreadable: the next pass tries again */ }
   if (!hosts.size) return;
   try {
     const d = load();
@@ -630,7 +669,9 @@ function register(socket: WebSocket, deviceId: string, owner: string, name: stri
       }
       const { os, version, hardware, ...health } = report;
       if (os || version) systems.set(deviceId, { os, version, hardware });
-      host.health = health;
+      const { secureDesktop = null } = health;
+      host.health = { ...health, secureDesktop: host.health?.secureDesktop ?? null };
+      setSecure(host, deviceId, name, secureDesktop);
       host.seen = Date.now();
       if (!health.enabled) stop(host, Close.ended, "Engine stopped");
       return;
@@ -655,6 +696,7 @@ function register(socket: WebSocket, deviceId: string, owner: string, name: stri
           else begin(host, viewer, viewer.pending.codec, viewer.pending.options, viewer.pending.displayId);
           return;
         }
+        if (reply?.op === "secure-desktop") return setSecure(host, deviceId, name, readSecure(reply.reason));
         // The person at the computer disconnected a participant from Remote Host, whatever their role: their
         // connection, and the consent it had, end now.
         if (reply?.op === "participant-end" && typeof reply.id === "string") {
@@ -710,7 +752,7 @@ function attach(socket: WebSocket, token: string, deviceId: string, client: stri
     // The mode the viewer chose for this session, lowered to what they may use now and never raised.
     // Viewers from before the choice send none and get their maximum.
     if (prefs.access !== undefined && !isAccess(prefs.access)) return socket.close(Close.denied);
-    const chosen = localMode(prefs.access === undefined ? max : lower(prefs.access, max), host.health?.localAllow);
+    const chosen = localMode(prefs.access === undefined ? max : lower(prefs.access, max), host.health);
     const mine = standing(d, person.id, deviceId);
     // A holder who only watches leaves the control seat free for someone of the same standing or higher who wants it and
     // has no approval to wait for. The holder connects again as a viewer.
@@ -827,6 +869,9 @@ function attach(socket: WebSocket, token: string, deviceId: string, client: stri
         viewer.lastStats = now;
         return host.socket.send(JSON.stringify({ op: "stats", id }));
       }
+      // A secure screen takes no remote input. The host drops it too; nothing typed for it leaves this server, and it
+      // is not activity. Choosing which display to watch still works.
+      if (host.health?.secureDesktop && !line.startsWith("display ")) return;
       // A manager switching the host's virtual display: only a mode the host offers, only when the stream may switch
       // displays, and not more than every two seconds. The host checks its own opt-in, the lock and the permission again.
       if (line.startsWith("virtual ")) {
@@ -910,7 +955,7 @@ function watch(host: Host, viewer: Viewer) {
   const display = media?.display?.length === 5 ? media.display.readInt32BE(1) : undefined;
   // liveTune: true keeps the page from reconnecting to change quality; its tune lines go nowhere (the controller's settings apply).
   viewer.socket.send(JSON.stringify({ codec: holder.codec, sessionId: viewer.id, access: viewer.access, displayId: display ?? -1,
-    permissions: viewer.caps, liveTune: true, shared: true }));
+    permissions: viewer.caps, liveTune: true, shared: true, secureDesktop: host.health?.secureDesktop ?? null }));
   if (media?.color) viewer.socket.send(JSON.stringify({ colorFormat: media.color[1] === 1 ? "hdr" : media.color[1] === 2 ? "444" : "sdr" }));
   viewer.skipping = true;
   askKeyframe(host, holder);
@@ -942,7 +987,7 @@ function begin(host: Host, viewer: Viewer, codec: string, options: string, displ
   activity(viewer.owner, viewer.user, "Session", viewer.access === "full" ? "Session started" : `Session started with ${viewer.access} access`, viewer.device, viewer.deviceId, viewer.ip);
   viewer.codec = codec;
   host.media = {};
-  viewer.socket.send(JSON.stringify({ codec, sessionId: viewer.id, access: viewer.access, displayId, permissions: viewer.caps, liveTune: host.health?.liveTune === true }));
+  viewer.socket.send(JSON.stringify({ codec, sessionId: viewer.id, access: viewer.access, displayId, permissions: viewer.caps, liveTune: host.health?.liveTune === true, secureDesktop: host.health?.secureDesktop ?? null }));
   host.socket.send(JSON.stringify({ op: "start", id: viewer.id, admin: viewer.admin, access: viewer.engine, options, viewer: viewer.user, permissions: viewer.caps }));
   openRelay(viewer, { id: viewer.id, viewer: viewer.socket, host: host.socket,
     // Asked for every clipboard message and file chunk: a revocation applies to the very next one, not at the next timer pass.
@@ -1168,6 +1213,8 @@ function ownerRow(d: AuthData, you: boolean, lastActive?: string) {
 
 const grantStatus = (g: Grant) => !active(g) ? "Expired" : g.accepted ? "Active" : g.pendingApproval ? "Awaiting approval" : "Invited";
 
+const brieflyDevice = (x: PairedDevice) => ({ id: x.id, name: x.name, type: x.type });
+
 /** What a viewer may see of who has what: grants and devices on what they manage, everything of their own. */
 function deviceView(d: AuthData, viewer: string) {
   const mine = new Set(d.devices.filter(x => manages(d, viewer, x.id)).map(x => x.id));
@@ -1176,9 +1223,10 @@ function deviceView(d: AuthData, viewer: string) {
   return {
     manages: (deviceId: string) => mine.has(deviceId),
     brief,
-    /** The devices an account owns: for the server Owner, that person, and whoever may delete them with the account. */
-    owned: (id: string) => d.devices.filter(x => x.ownerId === id && (server || id === viewer || mine.has(x.id) || mayManage(d, viewer, id)))
-      .map(x => ({ id: x.id, name: x.name, type: x.type })),
+    /** The devices an account owns, for the server Owner, that person and whoever else manages each. */
+    owned: (id: string) => d.devices.filter(x => x.ownerId === id && (server || mine.has(x.id))).map(brieflyDevice),
+    /** What deleting the account would unpair, for whoever may delete it. */
+    unpairs: (id: string) => id === viewer || mayManage(d, viewer, id) ? d.devices.filter(x => x.ownerId === id).map(brieflyDevice) : undefined,
   };
 }
 
@@ -1206,7 +1254,7 @@ function people(d: AuthData, viewer: string, view: ReturnType<typeof deviceView>
     const you = m.id === viewer;
     const base = { id: "person " + m.id, accountId: m.id, username: m.username, name: m.name || m.username, initials: initial(m.name || m.username), role: roleOf(d, m.id), you,
       status: m.waiting ? "Awaiting approval" : "Active", pendingApproval: !!m.waiting,
-      grants: d.grants.filter(g => g.userId === m.id && (you || view.manages(g.deviceId))).map(g => grantRow(d, g)), owns: view.owned(m.id) };
+      grants: d.grants.filter(g => g.userId === m.id && (you || view.manages(g.deviceId))).map(g => grantRow(d, g)), owns: view.owned(m.id), unpairs: view.unpairs(m.id) };
     // Someone who only shares their own devices sees who there is to share with, and nothing about their account.
     if (!admin && !you) return base;
     const end = accessEnd(d, m.id);
@@ -1273,12 +1321,13 @@ export const deviceRoutes: Routes = {
       const manager = view.manages(dev.id);
       const maximum = accessFor(d, token, dev.id);
       if (!maximum) return [];
-      const access = localMode(maximum, hosts.get(dev.id)?.health?.localAllow);
+      const access = localMode(maximum, hosts.get(dev.id)?.health);
       const host = hosts.get(dev.id);
       const online = host?.socket.readyState === WebSocket.OPEN;
-      // Everyone with access sees whether the host is on and its monitors; load, uptimes, codecs and local limits are
+      // Everyone with access sees whether the host is on, its monitors and whether input works; load, uptimes, codecs and local limits are
       // for its managers.
-      const health = !online || !host.health ? undefined : manager ? host.health : { enabled: host.health.enabled, monitors: host.health.monitors, liveTune: host.health.liveTune } as Health;
+      const health = !online || !host.health ? undefined : manager ? host.health : { enabled: host.health.enabled, monitors: host.health.monitors, liveTune: host.health.liveTune,
+        adminInput: host.health.adminInput, secureDesktop: host.health.secureDesktop } as Health;
       const system = systems.get(dev.id);
       const hw = manager ? system?.hardware : undefined;
       const details = [["CPU", hw?.processor], ["GPU", hw?.graphics], ["Memory", hw?.ramMiB ? (hw.ramMiB / 1024).toFixed(1) + " GiB" : undefined],
@@ -1289,12 +1338,15 @@ export const deviceRoutes: Routes = {
         organization: manager ? dev.organization : undefined, access, accountAccess: maximum,
         permissions: sessionCaps(d, token, dev.id, access), terminal: mayTerminal(d, token, dev.id),
         // Whether this person's account includes file transfer on the device, whatever its privacy settings say now.
-        fileTransfer: permissionsFor(d, token, dev.id).files, policy: policy(d, dev.id), settings: dev.settings,
+        fileTransfer: permissionsFor(d, token, dev.id).files,
+        // Someone the device is shared with gets the display and codec their page starts from, and whether files are off.
+        policy: manager ? policy(d, dev.id) : { privacy: { files: policy(d, dev.id).privacy.files } },
+        settings: manager ? dev.settings : { displayId: dev.settings.displayId, video_codec: dev.settings.video_codec },
         status: !online ? "offline" : host.viewer || holds.get(dev.id, Date.now()) ? "connected" : "online", needsPairing: !dev.credentialHash, health,
         // Every viewer sees what kind each display is and where it sits, so they can group and arrange them. The
         // owner-only virtual display offer is not part of it.
         displays: health && host?.health ? viewDisplays(host.health.monitors, host.health.virtualDisplay?.screens).map(d => ({ ...d, resolution: `${d.width} x ${d.height}` })) : undefined,
-        os: system?.os ?? "", host: system?.version ? "Remote " + system.version : "", pinned: false, address: "",
+        os: manager ? system?.os ?? "" : "", host: manager && system?.version ? "Remote " + system.version : "", pinned: false, address: "",
         lastUsed: online ? new Date(host.seen).toISOString() : lastSeen.get(dev.id) ?? "",
         path: "Relayed", details, activity: events.filter(e => e.deviceId === dev.id).slice(0, 10).map(e => [e.text, e.time]) }];
     });
@@ -1419,7 +1471,7 @@ export const deviceRoutes: Routes = {
     if (!person || !d.owner || pendingApproval(d, token)) throw denied();
     const max = accessFor(d, token, params.id!);
     if (!max) throw denied();
-    const access = localMode(max, hosts.get(params.id!)?.health?.localAllow);
+    const access = localMode(max, hosts.get(params.id!)?.health);
     const caps = sessionCaps(d, token!, params.id!, access);
     const table = { terminal: mayTerminal(d, token, params.id!), files: caps.files && !filesDenied(d, token, params.id!), clipboard: caps.clipboard,
       elevated: caps.elevated, input: caps.input };
@@ -1441,7 +1493,7 @@ export const deviceRoutes: Routes = {
     if (v.watcher) throw new HttpError(409, "Someone else controls this session. Ask them to leave, or connect again when they do.");
     const max = maxAccess(d, token, v.deviceId);
     if (!max || d.server.native_host_enabled === false ||
-        rank(level) > rank(localMode(max, host.health?.localAllow))) throw denied();
+        rank(level) > rank(localMode(max, host.health))) throw denied();
     if (!host.health?.liveAccess) throw new HttpError(409, "Update Remote on the host first.");
     if (rank(level) > rank(v.access)) {
       if (level === "full" || managesDevice(d, token, v.deviceId)) requireStepUp(d, token);
@@ -1509,6 +1561,30 @@ export const deviceRoutes: Routes = {
     host.restrict = body.allow ? undefined : { standing: standing(d, person.id, v.deviceId), person: person.id };
     activity(v.owner, v.user, "Session", body.allow ? "Allowed more viewers" : "Stopped more viewers from joining", v.device, v.deviceId, clientAddress(req));
     announce(host, body.allow ? `${v.user} allowed more viewers` : `${v.user} stopped more viewers from joining`);
+    send(res, 204);
+  },
+  // The person in control asks for help while a secure screen is up. It only tells the people who manage the device:
+  // somebody at the computer has to answer the screen itself.
+  "POST /api/sessions/:id/assistance": async (req, res, params) => {
+    const d = load();
+    const token = session(req);
+    const person = identity(token, d);
+    const { host, v } = findSession(params.id) ?? {};
+    if (!token || !host || !v || !person || v.token !== token || person.id !== v.person) throw denied();
+    const reason = host.health?.secureDesktop;
+    if (v.pending || seatOf(host, v) !== "control") throw new HttpError(409, "Only the person in control can ask for help.");
+    if (!reason) throw new HttpError(409, "The computer takes your input again.");
+    // Asking again while the first request waits changes nothing.
+    if (!pending("assistance:" + v.id)) {
+      const others = managersOf(d, v.deviceId).filter(id => id !== person.id);
+      if (!others.length) throw new HttpError(409, "Nobody else manages this device. Someone at the computer has to answer the screen.");
+      notify(others, { kind: "assistance", key: "assistance:" + v.id, ref: v.id, deviceId: v.deviceId, state: "pending", title: `${memberLabel(d, person.id)} needs help at ${v.device}`,
+        body: reason === "uac" ? "A Windows permission prompt is open. Someone at the computer has to answer it."
+          : reason === "locked" ? "The computer is locked. Someone there has to unlock it." : "A secure Windows screen is open. Someone at the computer has to answer it." });
+      clearTimeout(assistance.get(v.id));
+      assistance.set(v.id, setTimeout(() => endAssistance(v, "expired"), ASSISTANCE_MS).unref());
+      activity(v.owner, v.user, "Session", "Asked for help with a secure screen", v.device, v.deviceId, clientAddress(req));
+    }
     send(res, 204);
   },
   "POST /api/sessions/:id/approve": async (req, res, params) => {

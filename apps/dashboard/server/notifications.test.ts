@@ -15,6 +15,7 @@ Object.assign(process.env, { REMOTE_ORIGIN: origin, REMOTE_AUTH_FILE: join(dir, 
 const { createApp } = await import("./app.ts");
 const { pairDevice } = await import("./pair-for-tests.ts");
 const { load, update, createSession, memberSession } = await import("./store.ts");
+const { noted } = await import("./notifications.ts");
 const server = createApp().listen(0, "127.0.0.1");
 await once(server, "listening");
 const base = "http://127.0.0.1:" + (server.address() as { port: number }).port;
@@ -58,7 +59,7 @@ async function pair(name: string) {
   const host = new WebSocket(ws + "/api/host", { headers: { authorization: "Bearer " + credential, "x-remote-device": deviceId } });
   const log = recorder(host);
   await log.op("paired");
-  host.send(JSON.stringify({ op: "health", enabled: true, files: { restricted: true }, uptime: 1, monitors: [] }));
+  host.send(JSON.stringify({ op: "health", adminInput: true, enabled: true, files: { restricted: true }, uptime: 1, monitors: [] }));
   await wait(25);
   return { host, id: deviceId as string, ...log };
 }
@@ -164,5 +165,129 @@ test("presence repeats replace each other, owners alone hear of their devices, a
     assert.equal((await fetch(base + "/api/notifications", { headers: { origin } })).status, 401);
   } finally {
     await api("/api/devices/" + device.id, "DELETE");
+  }
+});
+
+/** An invitation for these devices, used by a new person who then waits for approval. */
+async function joins(username: string, deviceIds: string[], as = owner) {
+  const made = await api("/api/invitations", "POST", { access: "user", delivery: "copy", deviceIds }, as);
+  assert.equal(made.status, 201, await made.clone().text());
+  const { url, pin } = await made.json() as { url: string; pin: string };
+  const used = await api("/api/member/register", "POST", { token: new URL(url).hash.slice(1), pin, name: username, username, password: "correct horse battery" }, "");
+  assert.equal(used.status, 200, await used.clone().text());
+  return load().members!.find(m => m.username === username)!.id;
+}
+const about = async (id: string, as = owner) => (await feed(as)).items.filter(n => n.key === "account:" + id);
+
+test("whoever can approve a waiting account is told once, and it ends for all of them however it is answered", { timeout: 30000 }, async () => {
+  const device = await pair("Shared"), other = await pair("Private");
+  const helper = member("w-helper", device.id, "user"), user = member("w-user", device.id, "user"), stranger = member("w-stranger", other.id, "user");
+  await makeAdmin("w-helper");
+  await makeAdmin("w-stranger");
+  try {
+    const first = await joins("w-first", [device.id]);
+    await wait(300);
+    const [mine, ...more] = await about(first);
+    assert.equal(more.length, 0, "one item, however often access is checked");
+    assert.deepEqual([mine!.kind, mine!.ref, mine!.state], ["approval", first, "pending"]);
+    assert.match(mine!.title, /w-first.* is waiting for approval/);
+    assert.equal((await about(first, helper)).length, 1, "a manager of the device");
+    assert.equal((await about(first, user)).length, 0, "not someone who only has access");
+    assert.equal((await about(first, stranger)).length, 0, "not an Admin without that device");
+    assert.equal((await api(`/api/invitations/${first}/approve`, "POST", { userId: first })).status, 204);
+    for (const as of [owner, helper]) assert.deepEqual((await about(first, as)).map(n => [n.state, n.by]), [["completed", "Owner"]]);
+
+    const second = await joins("w-second", [device.id]);
+    assert.equal((await api(`/api/grants/${second}/decline`, "POST", { userId: second })).status, 204);
+    for (const as of [owner, helper]) assert.deepEqual((await about(second, as)).map(n => [n.state, n.by]), [["denied", "Owner"]]);
+
+    const third = await joins("w-third", [device.id]);
+    update(d => { d.members!.find(m => m.id === third)!.waiting!.until = Date.now() - 1; });
+    await wait(600);
+    assert.deepEqual((await about(third)).map(n => [n.state, n.by]), [["expired", undefined]]);
+
+    // Someone who can no longer approve has nothing pending, and a deleted account has no list.
+    const fourth = await joins("w-fourth", [device.id]);
+    assert.equal((await about(fourth, helper))[0]!.state, "pending");
+    assert.equal((await api("/api/users/w-helper/permissions", "PUT", { role: "User" })).status, 204);
+    assert.equal((await about(fourth, helper))[0]!.state, "expired");
+    assert.equal((await about(fourth))[0]!.state, "pending");
+    assert.ok(noted().includes("w-helper"));
+    assert.equal((await api("/api/users/w-helper", "DELETE", { confirm: "w-helper" })).status, 204);
+    assert.ok(!noted().includes("w-helper"));
+  } finally {
+    device.host.terminate();
+    other.host.terminate();
+  }
+});
+
+test("a secure screen pauses input, everyone in the session is told, and only the device's managers hear a call for help", { timeout: 30000 }, async () => {
+  const device = await pair("Guarded");
+  const asker = member("s-asker", device.id, "user"), watcher = member("s-watcher", device.id, "view");
+  const helper = member("s-helper", device.id, "user"), outsider = member("s-outsider", "nowhere", "user");
+  await makeAdmin("s-helper");
+  const secure = (reason: unknown) => device.host.send(JSON.stringify({ op: "secure-desktop", reason }));
+  try {
+    const session = await connect(device.id, asker, "user");
+    assert.equal(session.first?.secureDesktop, null);
+    const id = session.first!.sessionId as string;
+    await device.op("start");
+    const second = await connect(device.id, watcher, "view");
+    const help = (as: string, which = id) => api(`/api/sessions/${which}/assistance`, "POST", {}, as);
+    assert.equal((await help(asker)).status, 409, "nothing to help with");
+
+    secure("uac");
+    for (const v of [session, second]) assert.equal((await v.take(m => "secureDesktop" in m)).secureDesktop, "uac");
+    const late = await connect(device.id, helper, "view");
+    assert.equal(late.first?.secureDesktop, "uac", "someone who joins now knows too");
+    session.viewer.send("down 65");
+    session.viewer.send("move 1 2");
+    session.viewer.send("ping");
+    await session.take(m => m.pong === true);
+    assert.equal(session.viewer.readyState, WebSocket.OPEN, "input is dropped, not refused");
+
+    assert.equal((await help(watcher)).status, 403, "someone else's session");
+    assert.equal((await help(watcher, second.first!.sessionId as string)).status, 409, "a viewer has nothing to type");
+    assert.equal((await help(outsider)).status, 403);
+    assert.equal((await help(asker)).status, 204);
+    assert.equal((await help(asker)).status, 204, "asking twice is one request");
+    const asked = async (as: string) => (await feed(as)).items.filter(n => n.key === "assistance:" + id);
+    for (const as of [owner, helper]) assert.deepEqual((await asked(as)).map(n => [n.kind, n.state, n.deviceId]), [["assistance", "pending", device.id]]);
+    for (const as of [asker, watcher, outsider]) assert.equal((await asked(as)).length, 0);
+
+    // The answer comes at the computer: the health report or the message says the screen is gone.
+    secure(null);
+    assert.equal((await session.take(m => "secureDesktop" in m)).secureDesktop, null);
+    for (const as of [owner, helper]) assert.equal((await asked(as))[0]!.state, "completed");
+    device.json.length = 0;
+    session.viewer.send("move 3 4");
+    assert.equal((await device.op("input")).line, "move 3 4", "nothing typed behind the screen was kept");
+
+    device.host.send(JSON.stringify({ op: "health", enabled: true, uptime: 2, monitors: [], secureDesktop: "locked" }));
+    assert.equal((await session.take(m => "secureDesktop" in m)).secureDesktop, "locked");
+    assert.equal((await help(asker)).status, 204);
+    session.viewer.close();
+    await wait(100);
+    assert.equal((await asked(owner))[0]!.state, "expired", "the session ended first");
+    const { events } = await (await api("/api/dashboard")).json() as { events: { text: string }[] };
+    for (const text of ["Remote input paused by a Windows permission prompt", "Remote input resumed", "Asked for help with a secure screen"]) assert.ok(events.some(e => e.text === text), text);
+  } finally {
+    device.host.terminate();
+  }
+});
+
+test("Administrative needs a Remote Host that runs as administrator", { timeout: 15000 }, async () => {
+  const device = await pair("Plain");
+  const access = async () => ((await (await api("/api/dashboard")).json()) as { devices: { id: string; access: string }[] }).devices.find(d => d.id === device.id)!.access;
+  try {
+    assert.equal(await access(), "full");
+    device.host.send(JSON.stringify({ op: "health", enabled: true, uptime: 1, monitors: [] }));
+    await wait(50);
+    assert.equal(await access(), "user");
+    const session = await connect(device.id, owner, "full");
+    assert.equal(session.first?.access, "user");
+    session.viewer.close();
+  } finally {
+    device.host.terminate();
   }
 });

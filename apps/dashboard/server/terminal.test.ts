@@ -556,3 +556,27 @@ test("revoking access ends an open terminal at once: View Only, the permission, 
   }
   host.close();
 });
+
+test("nothing passes a terminal, either way, once the grant's time is over", async () => {
+  for (const way of ["output", "input"]) {
+    const { id, credential } = await pair("Deadline " + way);
+    const host = await connect(id, credential, true);
+    const user = "t-" + way;
+    const token = memberSession(user, d => {
+      (d.members ??= []).push({ id: user, username: user, name: user, createdAt: new Date().toISOString() });
+      d.grants.push({ id: "g-" + user, userId: user, deviceId: id, access: "user", permissions: { terminal: true }, accepted: true, inviteUntil: 0, expiresAt: Date.now() + 60_000 });
+    });
+    const { b, term } = await open(id, host, "__Host-remote_session=" + token);
+    const heard: unknown[] = [];
+    host.on("message", m => heard.push(JSON.parse(m.toString()).op));
+    offset += 60_001;
+    // Sent before the next timed check.
+    if (way === "output") host.send(JSON.stringify({ op: "terminal-output", id: term, data: Buffer.from("late").toString("base64") }));
+    else b.socket.send(JSON.stringify({ t: "input", data: "late" }));
+    await b.closed;
+    assert.equal(b.output.length, 0);
+    await wait(50);
+    assert.ok(!heard.includes("terminal-input"));
+    host.close();
+  }
+});

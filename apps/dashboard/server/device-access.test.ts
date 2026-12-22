@@ -59,7 +59,7 @@ const api = (path: string, method: string, body: object | undefined, who: string
 async function connectHost(health: object = {}) {
   const host = new WebSocket(ws + "/api/host", { headers: { authorization: "Bearer " + credential, "x-remote-device": pc } });
   await once(host, "message");
-  host.send(JSON.stringify({ op: "health", enabled: true, uptime: 1, monitors: [], files: { read: true, write: true, restricted: true }, liveAccess: true, ...health }));
+  host.send(JSON.stringify({ op: "health", adminInput: true, enabled: true, uptime: 1, monitors: [], files: { read: true, write: true, restricted: true }, liveAccess: true, ...health }));
   await new Promise(r => setTimeout(r, 30));
   return host;
 }
@@ -175,6 +175,67 @@ test("nobody gives more than they hold, raises themselves, or touches the owner'
   // The same through the page that edits a person.
   assert.equal((await api("/api/users/guest/permissions", "PUT", { devices: [spare] }, "helper")).status, 403);
   assert.equal((await api("/api/users/stranger/permissions", "PUT", { permissions: { terminal: true } }, "helper")).status, 403);
+});
+
+test("access approved or changed by a manager never outlasts or exceeds their own", async () => {
+  const soon = Date.now() + 3600_000;
+  const helper = { access: "view" as const, permissions: {}, expiresAt: soon };
+  // An approved request, with no end and with one after the approver's.
+  for (const hours of [undefined, 1, 48]) {
+    reset();
+    update(d => {
+      Object.assign(d.grants.find(g => g.userId === "helper")!, helper);
+      d.grants.push({ id: "asked", userId: "stranger", deviceId: pc, access: "view", expiresAt: null, inviteUntil: soon, pendingApproval: true, createdBy: "maker", ...(hours ? { hours } : {}) });
+    });
+    assert.equal((await api("/api/invitations/asked/approve", "POST", { userId: "stranger" }, "helper")).status, 204);
+    const end = load().grants.find(g => g.id === "asked")!.expiresAt;
+    assert.ok(end !== null && end <= soon, `${hours} hours: ${end}`);
+  }
+  // Control and files that someone else gave: a View only Admin may cut them short, not give them more time.
+  reset();
+  update(d => { Object.assign(d.grants.find(g => g.userId === "helper")!, helper); d.grants.find(g => g.userId === "guest")!.expiresAt = Date.now() + 600_000; });
+  const put = (body: object) => api(`/api/devices/${pc}/people/guest`, "PUT", body, "helper");
+  const before = load().grants.find(g => g.userId === "guest");
+  for (const body of [{ expiresInMinutes: 30 }, { expiresInMinutes: null }, { permissions: { files: false }, expiresInMinutes: 30 }, { access: "user", expiresInMinutes: 30 }]) assert.equal((await put(body)).status, 403, JSON.stringify(body));
+  assert.deepEqual(load().grants.find(g => g.userId === "guest"), before);
+  assert.equal((await put({ expiresInMinutes: 5 })).status, 204);
+  assert.equal((await put({ permissions: { files: false } })).status, 204);
+  assert.equal((await put({ access: "view", expiresInMinutes: 30 })).status, 204, "all of what is left is theirs to give");
+});
+
+test("a manager's stream on a device that asks for approval ends when they no longer manage it", { timeout: 15000 }, async () => {
+  for (const mode of ["view", "user"]) {
+    reset();
+    update(d => { d.devicePolicies = { [pc]: { requireApproval: true } }; });
+    const host = await connectHost();
+    const { socket, first } = await stream("helper", mode);
+    assert.equal(first?.access, mode);
+    const closed = once(socket, "close");
+    assert.equal((await api("/api/users/helper/permissions", "PUT", { role: "User" }, "server")).status, 204);
+    assert.equal((await closed)[0], 4005);
+    const again = await stream("helper", mode);
+    assert.deepEqual(again.first, { pending: "approval" }, "and asks like anyone else");
+    again.socket.terminate();
+    host.terminate();
+  }
+});
+
+test("who owns what is for the Owner and the device's managers, and people it is shared with see only what they need", async () => {
+  reset();
+  update(d => { d.members!.find(m => m.id === "former")!.name = "former"; d.devices[0]!.settings = { displayId: 1, video_codec: "hevc", encoder_gpu: "auto" }; });
+  const host = await connectHost({ os: "Windows 11", version: "1.2.3" });
+  type Row = { accountId: string; owns: { id: string }[]; unpairs?: { id: string }[] };
+  const board = async (who: string) => (await (await api("/api/dashboard", "GET", undefined, who)).json()) as { devices: Record<string, unknown>[]; users: Row[] };
+  const row = async (who: string, about: string) => { const r = (await board(who)).users.find(u => u.accountId === about)!; return [r.owns.map(d => d.id), r.unpairs?.map(d => d.id)]; };
+  assert.deepEqual(await row("server", "former"), [[spare], [spare]]);
+  assert.deepEqual(await row("former", "former"), [[spare], [spare]]);
+  assert.deepEqual(await row("outsider", "former"), [[], [spare]], "an Admin who may delete the account is told what goes with it");
+  assert.deepEqual(await row("helper", "maker"), [[pc], undefined], "a manager of the device");
+  assert.deepEqual(await row("outsider", "maker"), [[], undefined]);
+  const [mine] = (await board("maker")).devices, [seen] = (await board("guest")).devices;
+  assert.deepEqual([mine!.os, mine!.host, (mine!.settings as { encoder_gpu: string }).encoder_gpu], ["Windows 11", "Remote 1.2.3", "auto"]);
+  assert.deepEqual([seen!.os, seen!.host, seen!.settings, seen!.policy], ["", "", { displayId: 1, video_codec: "hevc" }, { privacy: { files: true } }]);
+  host.terminate();
 });
 
 test("a device changes hands only by its owner, to the Owner or an Admin, and the sender keeps what they chose", async () => {
@@ -379,16 +440,20 @@ test("moving an older file over never adds access, whatever the file says", () =
     const old = { schema: 4, revision: "r", elevatedOptIn: true, owner: { id: "key", userId: "own", name: "O", username: "o" }, passkeys: [], password: null, totp: null, sessions: {}, server: {}, members, devices, grants,
       policies: { adminsAddDevices: r.chance(0.5), d0: { requireApproval: true } }, overrides: [{ id: "o", grantId: grants[0]?.id, userId: "m0", deviceId: "d0", access: "full", permissions: all, expiresAt: now + 1e6 }] };
     const before = reachBefore(old, now);
+    // Whoever paired a device has all of it now, demoted since or not. Only accounts that were let in count.
+    const accounts = members.filter(m => grants.some(g => g.userId === m.id && "accepted" in g && (g.expiresAt === null || g.expiresAt > now))).map(m => m.id);
+    const paired = (x: object) => "ownerId" in x && accounts.includes(String(x.ownerId)) ? String(x.ownerId) : undefined;
+    for (const x of devices) if (paired(x)) before.set(paired(x) + " " + x.id, { access: "full", permissions: { ...all }, until: Infinity });
     const next = structuredClone(old) as unknown as AuthData;
     migrateAccess(next as never, now);
     const why = `seed ${run}`;
     neverMore(before, reach(next), why);
-    for (const x of next.devices) assert.ok(x.ownerId === "own" || next.members!.some(m => m.id === x.ownerId && m.role === "Admin"), `${why}: ${x.id} has an owner`);
+    for (const [i, x] of next.devices.entries()) assert.equal(x.ownerId, paired(devices[i]!) ?? "own", `${why}: ${x.id} keeps an owner who has an account`);
     assert.deepEqual(next.policies, { adminsAddDevices: old.policies.adminsAddDevices }, why);
     // Nobody loses what the model says they keep: a User's grants, and an Admin's access to the Owner's devices.
     for (const m of members) {
       const had = before.get(m.id + " d0"), has = held(next, m.id, "d0");
-      if (had && (!m.role || next.devices.find(x => x.id === "d0")!.ownerId === "own")) assert.deepEqual(has, had, `${why}: ${m.id} keeps d0`);
+      if (had && next.devices[0]!.ownerId !== m.id && (!m.role || next.devices.find(x => x.id === "d0")!.ownerId === "own")) assert.deepEqual(has, had, `${why}: ${m.id} keeps d0`);
     }
   }
 });
@@ -413,11 +478,11 @@ test("a schema 4 file with missing, dangling and demoted owners, waiting people 
   prepareAuthFile(copy);
   const d = JSON.parse(readFileSync(copy, "utf8")) as AuthData;
   assert.equal(d.schema, AUTH_SCHEMA);
-  assert.deepEqual(d.devices.map(x => [x.id, x.ownerId]), [["mine", "own"], ["old", "own"], ["dangling", "own"], ["anns", "ann"], ["cats", "own"]]);
+  assert.deepEqual(d.devices.map(x => [x.id, x.ownerId]), [["mine", "own"], ["old", "own"], ["dangling", "own"], ["anns", "ann"], ["cats", "cat"]]);
   const has = (who: string) => d.grants.filter(g => g.userId === who).map(g => [g.deviceId, g.access]).sort();
-  assert.deepEqual(has("ann"), [["cats", "full"], ["dangling", "full"], ["mine", "full"], ["old", "full"]], "shown and revocable, on the Owner's devices");
-  assert.deepEqual(has("ben"), has("ann"), "and nothing on another Admin's");
-  assert.deepEqual(has("cat").map(g => g[0]), ["anns", "cats"], "a demoted owner keeps the access they had");
+  assert.deepEqual(has("ann"), [["dangling", "full"], ["mine", "full"], ["old", "full"]], "shown and revocable, on the Owner's devices");
+  assert.deepEqual(has("ben"), has("ann"), "and nothing on anyone else's");
+  assert.deepEqual(has("cat").map(g => g[0]), ["anns"], "someone demoted keeps the device they paired, which needs no grant");
   assert.deepEqual(has("listed"), [], "someone with no device stays, without a placeholder");
   assert.deepEqual(d.members!.map(m => m.id), ["ann", "ben", "cat", "dan", "eve", "listed"], "an account whose access ended is gone");
   assert.deepEqual(d.members!.find(m => m.id === "dan")!.waiting, { until: soon, hours: 5, createdBy: "ann" });
@@ -427,7 +492,7 @@ test("a schema 4 file with missing, dangling and demoted owners, waiting people 
   assert.deepEqual(Object.values(d.sessions).map(s => s.member), ["ann", undefined]);
   assert.deepEqual(d.policies, { adminsAddDevices: false });
   assert.deepEqual(Object.keys(d.devicePolicies!), ["anns"]);
-  assert.ok(migrationNotes.some(n => /1 device\(s\) paired by an Admin/.test(n)) && migrationNotes.some(n => /3 device\(s\) whose owner/.test(n)));
+  assert.ok(migrationNotes.some(n => /2 device\(s\) paired by someone else/.test(n)) && migrationNotes.some(n => /2 device\(s\) whose owner/.test(n)));
 });
 
 test("the server's own policy survives devices being removed", async () => {
