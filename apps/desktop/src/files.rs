@@ -1207,6 +1207,27 @@ mod tests {
         assert_eq!(as_account(false, || read_regular(&protected).map(drop)), Err("admin-required"));
     }
 
+    /// Lets only Administrators and SYSTEM into `path`, whatever its access list held, and reads the list back.
+    #[cfg(windows)]
+    fn only_administrators(path: &Path) {
+        use std::{os::windows::ffi::OsStrExt, ptr::null_mut};
+        use windows_sys::Win32::{Foundation::LocalFree, Security::{*, Authorization::*}};
+        let wide = |s: &std::ffi::OsStr| s.encode_wide().chain(Some(0)).collect::<Vec<u16>>();
+        let name = wide(path.as_os_str());
+        let sddl = wide(if path.is_dir() { "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)" } else { "D:P(A;;FA;;;SY)(A;;FA;;;BA)" }.as_ref());
+        // SAFETY: null-terminated names, and descriptors that Windows allocates and this frees after use.
+        unsafe {
+            let mut descriptor = null_mut();
+            assert_ne!(ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut descriptor, null_mut()), 0);
+            assert_ne!(SetFileSecurityW(name.as_ptr(), DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, descriptor), 0);
+            LocalFree(descriptor);
+            let (mut acl, mut descriptor) = (null_mut(), null_mut());
+            assert_eq!(GetNamedSecurityInfoW(name.as_ptr(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, null_mut(), null_mut(), &mut acl, null_mut(), &mut descriptor), 0);
+            assert_eq!((*acl).AceCount, 2, "{}", path.display());
+            LocalFree(descriptor);
+        }
+    }
+
     /// The User identity against folders Windows itself protects, read-only, and against disposable fixtures whose
     /// ACLs deny this account or admit only Administrators. Run with --nocapture for the table.
     #[cfg(windows)]
@@ -1243,7 +1264,10 @@ mod tests {
         let admins = base.join("admins");
         fs::create_dir(&admins).unwrap();
         fs::write(admins.join("inside.txt"), "x").unwrap();
-        assert!(icacls(&admins, &["/inheritance:r", "/grant:r", "*S-1-5-32-544:(OI)(CI)F", "*S-1-5-18:(OI)(CI)F"]));
+        // The whole list is replaced. Where the parent passes nothing on (GitHub's runners), Windows gives a new folder
+        // explicit entries for its creator's session, which removing inherited ones would leave in place.
+        only_administrators(&admins.join("inside.txt"));
+        only_administrators(&admins);
         let windows = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or("C:\\Windows".into()));
         let drive = windows.ancestors().last().unwrap().to_path_buf();
         let config = windows.join("System32").join("config");
