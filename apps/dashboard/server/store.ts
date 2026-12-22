@@ -11,7 +11,7 @@ import { HttpError } from "./http.ts";
 import { config } from "./config.ts";
 import type { WakeInfo } from "@remote/shared/wake";
 import type { Channel } from "@remote/shared/releases";
-import { alive, AUTH_SCHEMA, LockHeld, withTakeover } from "./data-dir.ts";
+import { alive, AUTH_SCHEMA } from "./data-dir.ts";
 import { replacePrivateFile } from "./private-files.ts";
 import { dropDeadInvites } from "./access.ts";
 
@@ -299,22 +299,45 @@ function abandoned(lock: string): boolean {
   return !alive(holder.pid) || since < Date.now() - uptime() * 1000 - 60_000;
 }
 
+/** Creates a lock file with this process in it. False when there is one. */
+function claim(path: string) {
+  try {
+    writeFileSync(path, JSON.stringify({ pid: process.pid, host: hostname(), id: randomBytes(8).toString("hex") }), { mode: 0o600, flag: "wx" });
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
+    throw error;
+  }
+}
+
+/** Which lock this is: a later one at the same path differs. */
+function lockId(path: string) {
+  try { return createHash("sha256").update(statSync(path).mtimeMs + readFileSync(path, "utf8")).digest("hex").slice(0, 12); }
+  catch { return undefined; }
+}
+
+/**
+ * Removes an abandoned lock. Only whoever claimed that very lock, by a file named after it, may: nobody else can remove
+ * it meanwhile, nobody can take its place while it is there, and a slower process finds another lock and leaves it.
+ * A claim is a lock like any other, so one left by a crash right here is cleared the same way.
+ */
+function clear(path: string) {
+  const id = lockId(path);
+  if (!id || !abandoned(path)) return;
+  const mine = `${path}.${id}`;
+  if (!claim(mine)) {
+    clear(mine);
+    if (!claim(mine)) return;
+  }
+  try { if (lockId(path) === id) rmSync(path, { force: true }); }
+  finally { rmSync(mine, { force: true }); }
+}
+
 /** Takes the write lock, or throws 503 while another process holds it. */
 function takeLock(lock: string) {
-  const take = () => writeFileSync(lock, JSON.stringify({ pid: process.pid, host: hostname() }), { mode: 0o600, flag: "wx" });
-  try { return take(); }
-  catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
-  const busy = new HttpError(503, "Account data is busy. Try again.");
-  if (!abandoned(lock)) throw busy;
-  try {
-    // One process at a time removes it, after looking again. Nobody can take the lock while the old one is there.
-    withTakeover(lock, () => { if (abandoned(lock)) rmSync(lock, { force: true }); }, 1000);
-    take();
-  } catch (error) {
-    if (error instanceof LockHeld) console.error(error.message);
-    else if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-    throw busy;
-  }
+  if (claim(lock)) return;
+  clear(lock);
+  if (!claim(lock)) throw new HttpError(503, "Account data is busy. Try again.");
 }
 
 /** Read, change and write the file in one step. */

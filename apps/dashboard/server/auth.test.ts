@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { existsSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, beforeEach, test } from "node:test";
@@ -70,7 +71,7 @@ test("a write lock left by a crash is cleared, and one that may be alive never i
   const cleared = (what: string) => {
     assert.doesNotThrow(() => createSession(revision), what);
     assert.ok(!existsSync(lock), `${what}: released`);
-    assert.ok(!existsSync(lock + ".takeover"), `${what}: takeover released`);
+    assert.deepEqual(readdirSync(directory).filter(f => f.includes(".lock")), [], `${what}: nothing left`);
   };
   const kept = (what: string) => {
     const before = readFileSync(lock, "utf8");
@@ -85,10 +86,13 @@ test("a write lock left by a crash is cleared, and one that may be alive never i
     holder(process.ppid); minutesAgo(5); kept("a running process that is slow");
     holder(dead, "another-computer"); minutesAgo(60); kept("another computer's");
     writeFileSync(lock, "{"); kept("one being written");
-    holder(dead); writeFileSync(lock + ".takeover", ""); kept("while another process is clearing it");
+    // The name a process claims before it clears this lock, and what it leaves when it stops right there.
+    holder(dead);
+    const claim = `${lock}.${createHash("sha256").update(statSync(lock).mtimeMs + readFileSync(lock, "utf8")).digest("hex").slice(0, 12)}`;
+    writeFileSync(claim, JSON.stringify({ pid: process.ppid, host: hostname() })); kept("while another process is clearing it");
+    writeFileSync(claim, JSON.stringify({ pid: dead, host: hostname() })); cleared("two crashes in a row");
   } finally {
-    rmSync(lock, { force: true });
-    rmSync(lock + ".takeover", { force: true });
+    for (const f of readdirSync(directory)) if (f.includes(".lock")) rmSync(join(directory, f));
   }
 });
 

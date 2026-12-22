@@ -310,7 +310,7 @@ function createExclusive(path: string, body: string) {
  * removes it. Waits up to `waitMs` for another to finish. A takeover file older than LOCK_STALE_MS was left by a
  * process that stopped while recovering; it is never removed automatically.
  */
-export function withTakeover<T>(path: string, work: () => T, waitMs = 5000): T {
+function withTakeover<T>(path: string, work: () => T, waitMs = 5000): T {
   const guard = `${path}.takeover`;
   const deadline = Date.now() + waitMs;
   for (;;) {
