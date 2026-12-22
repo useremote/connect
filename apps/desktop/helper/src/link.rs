@@ -85,7 +85,7 @@ pub trait Desktop {
     fn input(&mut self, target: Option<Target>, display: Option<u8>, action: Action);
     /// Whether someone watches, so the picture should follow the prompt.
     fn live(&mut self, on: bool);
-    /// Lets go of these. False when the ordinary desktop didn't take them yet.
+    /// Lets go of whatever of these is still down. False when the ordinary desktop couldn't take that yet.
     fn release(&mut self, held: &[Action]) -> bool;
 }
 
@@ -110,6 +110,8 @@ pub struct Link<'a, D> {
     live: bool,
     prompt: Option<Prompt>,
     held: Held,
+    /// Releases the ordinary desktop hasn't confirmed: it may have been covered by a prompt or the lock screen.
+    letting_go: Vec<Action>,
     release_at: Option<u64>,
 }
 
@@ -128,6 +130,7 @@ impl<'a, D: Desktop> Link<'a, D> {
             live: false,
             prompt: None,
             held: Held::default(),
+            letting_go: Vec::new(),
             release_at: None,
         }
     }
@@ -210,7 +213,7 @@ impl<'a, D: Desktop> Link<'a, D> {
             frames.extend(self.close(3, now)?);
         }
         if self.release_at.is_some_and(|at| now >= at) {
-            self.release(now);
+            self.finish_release(now);
         }
         Ok(frames)
     }
@@ -236,12 +239,25 @@ impl<'a, D: Desktop> Link<'a, D> {
     }
 
     fn release(&mut self, now: u64) {
+        for action in self.held.take() {
+            self.let_go(action);
+        }
+        self.finish_release(now);
+    }
+
+    fn let_go(&mut self, action: Action) {
+        if !self.letting_go.contains(&action) {
+            self.letting_go.push(action);
+        }
+    }
+
+    fn finish_release(&mut self, now: u64) {
         self.release_at = None;
-        if self.held.releases().is_empty() {
+        if self.letting_go.is_empty() {
             return;
         }
-        if self.desktop.release(self.held.releases()) {
-            self.held.clear();
+        if self.desktop.release(&self.letting_go) {
+            self.letting_go.clear();
         } else {
             self.release_at = Some(now + RELEASE_RETRY_MS);
         }
@@ -278,11 +294,20 @@ impl<'a, D: Desktop> Link<'a, D> {
             }
             _ => return,
         };
-        // A release belongs to the press before it.
-        if action.is_release() && !self.held.releases().contains(&action) {
+        if action.is_release() {
+            // A release belongs to the press before it. The screen can change under it, as Win+L and Enter on a prompt
+            // do, so it stands until the ordinary desktop confirms that nothing is down.
+            if self.held.releases().contains(&action) {
+                self.held.track(action);
+                self.let_go(action);
+                self.finish_release(now);
+            }
             return;
         }
         self.held.track(action);
+        // Pressed again: an earlier release must not end this press.
+        let held = self.held.releases();
+        self.letting_go.retain(|release| !held.contains(release));
         self.desktop.input(target, display, action);
     }
 
@@ -681,6 +706,36 @@ mod tests {
                 [Action::Key(80, false), Action::Button(1, false)]
             );
         }
+    }
+
+    #[test]
+    fn a_release_the_screen_changed_under_is_not_lost() {
+        let (helper, server) = peers();
+        let mut link = Link::new(&helper, [0; 32], Fake::default());
+        let (mut channel, _) = connect(&mut link, &server, 1, 1);
+        // Win+L: the computer locks before the keys come up.
+        channel.send(&mut link, line(DESKTOP, "down 91"), 2);
+        link.desktop.refuse_release = true;
+        channel.send(&mut link, line(DESKTOP, "up 91"), 3);
+        assert!(link.desktop.released.is_empty());
+        link.desktop.refuse_release = false;
+        channel.tick(&mut link, 3 + RELEASE_RETRY_MS);
+        assert_eq!(link.desktop.released, [Action::Key(91, false)]);
+
+        // Alt+Y closes the prompt before the keys come up. Shift, pressed meanwhile, stays down.
+        link.desktop.released.clear();
+        link.desktop.events.push_back(opened(TARGET, Kind::Other));
+        let id = prompt_id(&channel.tick(&mut link, 200)[0]);
+        link.desktop.refuse_release = true;
+        for text in ["down 18", "up 18", "down 16"] {
+            channel.send(&mut link, line(id, text), 201);
+        }
+        link.desktop.refuse_release = false;
+        channel.tick(&mut link, 201 + RELEASE_RETRY_MS);
+        assert_eq!(link.desktop.released, [Action::Key(18, false)]);
+        link.desktop.events.push_back(Event::Closed { target: TARGET });
+        channel.tick(&mut link, 400);
+        assert_eq!(link.desktop.released[1..], [Action::Key(16, false)]);
     }
 
     #[test]

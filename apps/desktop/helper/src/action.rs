@@ -73,8 +73,8 @@ impl Held {
         &self.0
     }
 
-    pub fn clear(&mut self) {
-        self.0.clear();
+    pub fn take(&mut self) -> Vec<Action> {
+        std::mem::take(&mut self.0)
     }
 }
 
@@ -124,7 +124,7 @@ mod tests {
             held.releases(),
             [Action::Key(17, false), Action::Button(1, false)]
         );
-        held.clear();
+        assert_eq!(held.take().len(), 2);
         assert!(held.releases().is_empty());
     }
 }

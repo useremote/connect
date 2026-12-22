@@ -247,6 +247,7 @@ test("only the owner answers from a notification, once for everyone", async () =
   assert.equal((await picture(owner, SECOND)).status, 404);
   helper.result(7, SECOND, 3);
   await until(async () => (await notes(owner))[0].state === "expired");
+
   session.socket.close();
   device.host.close();
 });
@@ -265,6 +266,14 @@ test("an Administrative session types into the prompt it sees, and nothing typed
   await until(() => helper.got.length === 3);
   assert.deepEqual(helper.taken().map(t => t.slice(1)), [[DESKTOP, "move 5 6"], [DESKTOP, "down 65"], [DESKTOP, "up 65"]]);
   assert.ok(!device.json.some(m => m.op === "input"));
+  // The computer locks with a key down: the release still goes to the helper, and nothing else does.
+  device.health({ secureDesktop: "locked" });
+  await session.take(m => m.secureDesktop === "locked");
+  for (const line of ["down 66", "up 91"]) session.socket.send(line);
+  await until(() => helper.got.length);
+  assert.deepEqual(helper.taken(), [[5, DESKTOP, "up 91"]]);
+  device.health();
+  await session.take(m => m.secureDesktop === null);
 
   helper.prompt(ID, 0, "password prompt");
   const { uacPrompt } = await session.take(m => m.uacPrompt);

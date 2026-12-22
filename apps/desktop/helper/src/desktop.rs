@@ -24,7 +24,7 @@ use windows_sys::Win32::UI::{
     HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
     Input::KeyboardAndMouse::{
         INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
-        KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN,
+        KEYEVENTF_KEYUP, GetAsyncKeyState, MAPVK_VK_TO_VSC, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN,
         MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
         MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
         MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, MapVirtualKeyW, SendInput,
@@ -202,7 +202,9 @@ impl Desktop for Console {
                 width: 1,
                 height: 1,
             };
-            return held.iter().all(|action| inject(*action, area));
+            return held
+                .iter()
+                .all(|action| !down(*action) || inject(*action, area));
         }
         if let Some(running) = &mut self.prompt {
             for action in held {
@@ -211,6 +213,22 @@ impl Desktop for Console {
         }
         false
     }
+}
+
+/// Whether the key or button is down now. A repeated release of a mouse button could open a menu.
+pub(crate) fn down(action: Action) -> bool {
+    let keys: &[u8] = match &action {
+        Action::Key(key, _) => std::slice::from_ref(key),
+        // Left and right may be swapped in Windows settings.
+        Action::Button(1 | 3, _) => &[1, 2],
+        Action::Button(2, _) => &[4],
+        Action::Button(4, _) => &[5],
+        Action::Button(..) => &[6],
+        _ => &[],
+    };
+    // SAFETY: a plain query of the desktop that takes input, which is this thread's.
+    keys.iter()
+        .any(|key| unsafe { GetAsyncKeyState(i32::from(*key)) } < 0)
 }
 
 /// One event, on the desktop this thread belongs to. False when Windows didn't take it.

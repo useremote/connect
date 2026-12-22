@@ -6,7 +6,7 @@
 
 use crate::{
     action::Action,
-    desktop::{Area, inject},
+    desktop::{Area, down, inject},
     link::{Event, Kind, MAX_PICTURE, Pressed, Target},
     observation::Candidate,
 };
@@ -119,7 +119,8 @@ pub fn run() -> io::Result<()> {
                     Some(("input", line)) => {
                         if let (Some(action), Some(area)) = (Action::parse(line), area(target)) {
                             // Asked again after everything else: the event follows at once.
-                            if allowed(action) && candidate.still_foreground() {
+                            let wanted = !action.is_release() || down(action);
+                            if wanted && allowed(action) && candidate.still_foreground() {
                                 inject(action, area);
                             }
                         }

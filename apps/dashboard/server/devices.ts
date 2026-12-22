@@ -956,7 +956,8 @@ function attach(socket: WebSocket, token: string, deviceId: string, client: stri
         if (!allowedInput("full", action) || !HELPER_LINE.test(action) || (prompt && action.startsWith("relative")))
           return stop(host, Close.ended, "Input denied");
         if (!permitted(host, viewer) || !administrative(viewer)) return;
-        if (!prompt && host.health?.secureDesktop) return;
+        // A key that comes up while the computer locks still has to come up: the helper lets go once it can.
+        if (!prompt && host.health?.secureDesktop && !/^(up|release) /.test(action)) return;
         viewer.lastInput = now;
         const shown = host.media?.display;
         return uacLink(deviceId)?.input(action, prompt, shown?.length === 5 ? shown.readInt32BE(1) : undefined);
