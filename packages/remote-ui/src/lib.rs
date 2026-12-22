@@ -428,7 +428,7 @@ pub fn toasts<M: Clone>(cx: &mut Cx<M>, list: &[Toast], close: impl Fn(u64) -> M
         cx.on_click(&key, close(t.id));
         stack = stack.child(
             div()
-                .attr("role", "status")
+                .attr("role", if t.error { "alert" } else { "status" })
                 .class("relative flex w-full flex-col gap-1 rounded-xl bg-kumo-base p-4 pr-10 text-sm shadow-lg ring ring-kumo-line")
                 .child(
                     div()

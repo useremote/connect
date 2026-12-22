@@ -6,7 +6,8 @@ use crate::system;
 use crate::ui::{set_clipboard, App, Button, Cursor, Effect, Input, Key, KeyPress, ResizeEdge, Ui};
 use kumo::Mode;
 use std::num::NonZeroU32;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tiny_skia::Pixmap;
 use winit::application::ApplicationHandler;
@@ -85,6 +86,48 @@ struct Shell<A: App> {
     text_scale: f32,
     /// Wakes the loop when a Windows setting changes, until the window exists to watch.
     wake: Option<Box<dyn Fn()>>,
+    accessibility: Option<Accessibility>,
+    /// Makes the adapter once the window exists.
+    new_accessibility: Option<NewAccessibility>,
+}
+
+type NewAccessibility = Box<dyn FnOnce(&ActiveEventLoop, &Window) -> Accessibility>;
+
+/// The AccessKit adapter and what its handlers left for the event loop.
+struct Accessibility {
+    adapter: accesskit_winit::Adapter,
+    pending: Arc<Pending>,
+    /// The frame the last tree described.
+    sent: Option<u64>,
+}
+
+#[derive(Default)]
+struct Pending {
+    /// Assistive technology asked for the tree.
+    wanted: AtomicBool,
+    actions: Mutex<Vec<accesskit::ActionRequest>>,
+}
+
+/// The adapter's handlers: they note what was asked and wake the loop, which owns the [`Ui`].
+struct Ask(Arc<Pending>, Box<dyn Fn() + Send>);
+
+impl accesskit::ActivationHandler for Ask {
+    fn request_initial_tree(&mut self) -> Option<accesskit::TreeUpdate> {
+        self.0.wanted.store(true, Ordering::SeqCst);
+        (self.1)();
+        None
+    }
+}
+
+impl accesskit::ActionHandler for Ask {
+    fn do_action(&mut self, request: accesskit::ActionRequest) {
+        self.0.actions.lock().expect("actions lock").push(request);
+        (self.1)();
+    }
+}
+
+impl accesskit::DeactivationHandler for Ask {
+    fn deactivate_accessibility(&mut self) {}
 }
 
 /// Open the window and run until the app exits. `on_window` gets the window once it exists (for native handles).
@@ -99,9 +142,21 @@ where
     let wake: Box<dyn Fn()> = Box::new(move || {
         proxy.run(|| {});
     });
+    let proxy = Proxy::<A::Msg>(event_loop.create_proxy());
+    let new_accessibility: NewAccessibility = Box::new(move |event_loop, window| {
+        let pending = Arc::new(Pending::default());
+        let ask = || {
+            let proxy = proxy.clone();
+            Ask(pending.clone(), Box::new(move || {
+                proxy.run(|| {});
+            }))
+        };
+        let adapter = accesskit_winit::Adapter::with_direct_handlers(event_loop, window, ask(), ask(), ask());
+        Accessibility { adapter, pending, sent: None }
+    });
     let mut ui = Ui::new(app, config.mode, config.size, 1.0);
     ui.set_visible(config.visible);
-    let mut shell = Shell { config, ui, window: None, surface: None, pixmap: None, modifiers: ModifiersState::empty(), pointer: None, on_window: Some(Box::new(on_window)), cursor: Cursor::Default, ime: None, text_scale: 1.0, wake: Some(wake) };
+    let mut shell = Shell { config, ui, window: None, surface: None, pixmap: None, modifiers: ModifiersState::empty(), pointer: None, on_window: Some(Box::new(on_window)), cursor: Cursor::Default, ime: None, text_scale: 1.0, wake: Some(wake), accessibility: None, new_accessibility: Some(new_accessibility) };
     shell.apply_settings();
     event_loop.run_app(&mut shell).map_err(|e| e.to_string())
 }
@@ -165,6 +220,36 @@ impl<A: App> Shell<A> {
         }
         // A still spinner or a moving one, and whatever else the settings touch.
         self.ui.invalidate();
+    }
+
+    fn apply_actions(&mut self) {
+        let Some(a) = &self.accessibility else { return };
+        let requests = std::mem::take(&mut *a.pending.actions.lock().expect("actions lock"));
+        for request in requests {
+            self.ui.accessibility_action(&request);
+        }
+    }
+
+    /// Give assistive technology the tree when it first asks and after each new frame.
+    fn sync_accessibility(&mut self) {
+        let (Some(a), ui) = (&mut self.accessibility, &mut self.ui) else { return };
+        let asked = a.pending.wanted.swap(false, Ordering::SeqCst);
+        if asked {
+            a.sent = None;
+        }
+        if a.sent == Some(ui.version()) {
+            return;
+        }
+        let title = &self.config.title;
+        let mut sent = None;
+        a.adapter.update_if_active(|| {
+            let update = ui.accessibility(title);
+            sent = Some(ui.version());
+            update
+        });
+        if sent.is_some() {
+            a.sent = sent;
+        }
     }
 
     fn sync_size(&mut self) {
@@ -299,6 +384,8 @@ impl<A: App> ApplicationHandler<Event<A::Msg>> for Shell<A> {
                 return;
             }
         };
+        // Before the window is first shown, as the adapter requires.
+        self.accessibility = self.new_accessibility.take().map(|new| new(event_loop, &window));
         // Centered on its monitor, as Tauri's `center` did.
         if let Some(m) = window.current_monitor() {
             let (ms, mp, ws) = (m.size(), m.position(), window.outer_size());
@@ -344,6 +431,9 @@ impl<A: App> ApplicationHandler<Event<A::Msg>> for Shell<A> {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+        if let (Some(a), Some(w)) = (&mut self.accessibility, &self.window) {
+            a.adapter.process_event(w, &event);
+        }
         match event {
             WindowEvent::CloseRequested => {
                 if self.ui.close_requested() {
@@ -427,11 +517,13 @@ impl<A: App> ApplicationHandler<Event<A::Msg>> for Shell<A> {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.apply_actions();
         self.apply_effects(event_loop);
         if settings::take() {
             self.apply_settings();
         }
         self.schedule();
+        self.sync_accessibility();
         event_loop.set_control_flow(match self.ui.next_wake() {
             Some(t) => ControlFlow::WaitUntil(t.max(Instant::now())),
             None => ControlFlow::Wait,

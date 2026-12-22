@@ -5,12 +5,14 @@
 //! keyboard input, focus, text fields, scrolling, tooltips, the clipboard and a custom title bar ([`ui`],
 //! [`window`]). Any frame can also be rendered to a PNG without a window ([`render_png`]), which tests use.
 
+mod a11y;
 pub mod blur;
 pub mod paint;
 pub mod system;
 pub mod ui;
 pub mod window;
 
+pub use accesskit;
 pub use kumo;
 pub use tiny_skia;
 pub use winit;

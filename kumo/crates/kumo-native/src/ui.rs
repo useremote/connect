@@ -3,6 +3,7 @@
 //! into the app's messages. It knows nothing about windows: [`crate::window`] feeds it input and shows its frames,
 //! and tests drive it directly.
 
+use crate::a11y;
 use crate::paint::{self, Cache, Painter};
 use kumo::color::Color;
 use kumo::layout::{Kind, Laid, Rect};
@@ -463,6 +464,10 @@ pub struct Ui<A: App> {
     cache: Cache,
     last_modal: Option<String>,
     window_focused: bool,
+    /// Counts frames built, so the accessibility tree is read again only after one changed.
+    version: u64,
+    /// The elements the last accessibility tree's nodes stand for.
+    a11y_keys: HashMap<accesskit::NodeId, String>,
 }
 
 impl<A: App> Ui<A> {
@@ -508,6 +513,8 @@ impl<A: App> Ui<A> {
             cache: Cache::default(),
             last_modal: None,
             window_focused: true,
+            version: 0,
+            a11y_keys: HashMap::new(),
         }
     }
 
@@ -848,6 +855,81 @@ impl<A: App> Ui<A> {
         true
     }
 
+    /// Changes when the accessibility tree may have.
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    /// The window for assistive technology, from the current frame. `title` names the window.
+    pub fn accessibility(&mut self, title: &str) -> accesskit::TreeUpdate {
+        if self.frame.is_none() || self.dirty {
+            self.prepare();
+        }
+        let Some(frame) = &self.frame else { unreachable!("prepare builds a frame") };
+        let info = |key: &str| {
+            let h = frame.handlers.get(key);
+            a11y::Info {
+                click: h.is_some_and(|h| h.click.is_some()),
+                value: h.and_then(|h| h.input.as_ref()).map(|i| i.0.as_str()),
+                focusable: h.is_some_and(|h| h.focusable),
+                scroll: h.is_some_and(|h| h.scroll),
+                modal: h.is_some_and(|h| h.modal.is_some()),
+                disabled: frame.infos.get(key).is_some_and(|i| i.disabled),
+                tooltip: h.and_then(|h| h.tooltip.as_deref()),
+            }
+        };
+        let (update, keys) = a11y::build(&a11y::Source { laid: &frame.laid, title, scale: self.scale, focused: self.focused.as_deref(), info: &info });
+        self.a11y_keys = keys;
+        update
+    }
+
+    /// Do what assistive technology asked of a node in the last tree.
+    pub fn accessibility_action(&mut self, request: &accesskit::ActionRequest) {
+        use accesskit::{Action, ActionData};
+        if self.frame.is_none() || self.dirty {
+            self.prepare();
+        }
+        let Some(key) = self.a11y_keys.get(&request.target_node).cloned() else { return };
+        match request.action {
+            Action::ScrollIntoView => self.reveal(&key),
+            Action::ScrollUp | Action::ScrollDown => {
+                let Some(height) = self.frame.as_ref().and_then(|f| find_key(&f.laid, &key)).map(|l| l.rect.h) else { return };
+                let page = height * 0.875;
+                self.scroll_by(&key, if request.action == Action::ScrollUp { -page } else { page });
+            }
+            _ if !self.enabled(&key) => return,
+            Action::Focus => {
+                self.set_focus(Some(key.clone()), true);
+                self.reveal(&key);
+            }
+            Action::Click => {
+                // Not behind an open dialog.
+                if self.modal().is_some_and(|m| !self.inside(&key, &m)) {
+                    return;
+                }
+                match self.handlers(&key).and_then(|h| h.click.clone()) {
+                    Some(msg) => self.emit(msg),
+                    None => self.set_focus(Some(key), true),
+                }
+            }
+            Action::SetValue => {
+                let Some(ActionData::Value(value)) = &request.data else { return };
+                if self.modal().is_some_and(|m| !self.inside(&key, &m)) {
+                    return;
+                }
+                let value: String = value.chars().filter(|c| !c.is_control()).collect();
+                if let Some((old, change)) = self.handlers(&key).and_then(|h| h.input.clone()) {
+                    if old != value {
+                        self.emit(change(value));
+                    }
+                }
+            }
+            _ => return,
+        }
+        self.dirty = true;
+        self.pump();
+    }
+
     /// Pixels painted since the last call, for tests of what a change costs.
     pub fn take_painted_pixels(&mut self) -> u64 {
         self.cache.take_pixels()
@@ -933,6 +1015,7 @@ impl<A: App> Ui<A> {
                 self.edit = None;
             }
         }
+        self.version += 1;
         let stamp = self.stamp(processed, &handlers, &laid, animating);
         let painted = self.frame.as_ref().is_some_and(|f| f.painted && f.stamp == stamp);
         self.frame = Some(Frame { laid, handlers, infos, order, escape, animating, stamp, painted });
