@@ -377,7 +377,7 @@ fn decide(data: &Value, linked: bool, opted_in: bool, locked: bool, own: Option<
         return Err("This computer is not connected to the dashboard.");
     }
     if locked {
-        return Err("The emergency lock is on.");
+        return Err("\"Block all connections\" is on.");
     }
     if !opted_in {
         return Err("This computer doesn't wake others.");
@@ -516,7 +516,7 @@ mod tests {
         };
         let ok = request(&id(2));
         assert_eq!(check(&ok, true, false, false, Some(&own)), "This computer doesn't wake others.");
-        assert_eq!(check(&ok, true, true, true, Some(&own)), "The emergency lock is on.");
+        assert_eq!(check(&ok, true, true, true, Some(&own)), "\"Block all connections\" is on.");
         assert_eq!(check(&ok, false, true, false, Some(&own)), "This computer is not connected to the dashboard.");
         assert!(check(&ok, true, true, false, None).contains("hasn't read"));
         let with = |key: &str, value: Value| {

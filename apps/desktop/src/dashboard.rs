@@ -43,11 +43,6 @@ pub fn confirmed(id: &str) -> Option<PairingCode> {
     (held == id && Instant::now() < until).then_some(code)
 }
 
-/// Drops a code waiting for confirmation: the person chose Cancel.
-pub fn cancel_confirmation() {
-    PENDING.lock().unwrap_or_else(|e| e.into_inner()).take();
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -75,8 +70,5 @@ mod tests {
         let again = hold_for_confirmation(parse(LOCAL).unwrap()).unwrap();
         assert_eq!(confirmed(&again).unwrap().origin, "http://127.0.0.1:5173");
         assert_eq!(confirmed(&again), None, "once");
-        let cancelled = hold_for_confirmation(parse(LOCAL).unwrap()).unwrap();
-        cancel_confirmation();
-        assert_eq!(confirmed(&cancelled), None);
     }
 }

@@ -51,12 +51,12 @@ impl Queue {
 
     pub fn enqueue(&self, origin: &str, device_id: String, locked: bool) -> Result<(), String> {
         let mut id = [0; 16];
-        aws_lc_rs::rand::fill(&mut id).map_err(|_| "Couldn't identify the emergency lock event.")?;
+        aws_lc_rs::rand::fill(&mut id).map_err(|_| "Couldn't identify the change to \"Block all connections\".")?;
         let id = id.iter().map(|byte| format!("{byte:02x}")).collect();
         let at = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
         let mut pending = self.pending.lock().unwrap();
         pending.events.push(Event { origin: origin.into(), device_id, id, locked, at });
-        let saved = self.persist(&mut pending).map_err(|error| format!("Couldn't save the emergency lock event for retry: {error}"));
+        let saved = self.persist(&mut pending).map_err(|error| format!("Couldn't save the change to \"Block all connections\" for retry: {error}"));
         self.wake.notify_one();
         saved
     }

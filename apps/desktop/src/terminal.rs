@@ -340,7 +340,7 @@ fn here_allows(here: &Here) -> Result<(), &'static str> {
         return Err("This computer is not connected to the dashboard.");
     }
     if here.locked {
-        return Err("The emergency lock is on.");
+        return Err("\"Block all connections\" is on.");
     }
     if !here.allowed {
         return Err("The terminal is turned off on this computer.");
@@ -1175,13 +1175,13 @@ pub(crate) mod tests {
         assert_eq!(accepted, Accepted { id: id(1), cols: 80, rows: 24, owner: "Owner".into() });
         assert_eq!(check(open(1), here()), Err("This request was already answered."));
         assert_eq!(check(open(2), Here { linked: false, ..here() }), Err("This computer is not connected to the dashboard."));
-        assert_eq!(check(open(3), Here { locked: true, ..here() }), Err("The emergency lock is on."));
+        assert_eq!(check(open(3), Here { locked: true, ..here() }), Err("\"Block all connections\" is on."));
         assert_eq!(check(open(4), Here { allowed: false, ..here() }), Err("The terminal is turned off on this computer."));
         assert_eq!(check(open(5), Here { supported: false, ..here() }), Err("This computer can't run the terminal."));
         assert!(check(open(6), Here { elevated: true, ..here() }).unwrap_err().contains("administrator"));
         assert_eq!(check(open(7), Here { busy: true, ..here() }), Err("A terminal is already open on this computer."));
         // The lock wins over everything else that would allow it.
-        assert_eq!(check(open(8), Here { locked: true, busy: true, ..here() }), Err("The emergency lock is on."));
+        assert_eq!(check(open(8), Here { locked: true, busy: true, ..here() }), Err("\"Block all connections\" is on."));
         let mut bad = |patch: Value| {
             let mut data = open(20);
             data.as_object_mut().unwrap().extend(patch.as_object().unwrap().clone());

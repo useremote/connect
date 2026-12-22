@@ -301,7 +301,7 @@ fn decide(
         return Decision::Refuse("This computer is not connected to the dashboard.");
     }
     if locked {
-        return Decision::Refuse("The emergency lock is on.");
+        return Decision::Refuse("\"Block all connections\" is on.");
     }
     if !allowed.contains(&action) {
         return Decision::Refuse("Not allowed on this computer.");
@@ -819,7 +819,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             check(request(&id(9), "restart", soon), true, true, &all),
-            Decision::Refuse("The emergency lock is on.")
+            Decision::Refuse("\"Block all connections\" is on.")
         );
         assert_eq!(
             check(

@@ -385,7 +385,7 @@ impl Request {
 /// computer's own limit. Nothing here can install the driver.
 pub fn admit(displays: bool, held: bool, locked: bool, dashboard: bool, installed: bool, busy: bool, since_last: Option<Duration>) -> Result<(), &'static str> {
     if held || locked {
-        return Err("The emergency lock is on.");
+        return Err("\"Block all connections\" is on.");
     }
     if !displays {
         return Err("This stream may not switch displays.");
@@ -482,7 +482,7 @@ pub fn report(monitors: &[crate::platform::Monitor]) -> Value {
 
 /// Why the dashboard can't add or switch a virtual display now, or "" when it can.
 fn reason_for(locked: bool, dashboard: bool, driver: Driver, unavailable: bool) -> &'static str {
-    if locked { "Emergency lock is on." }
+    if locked { "\"Block all connections\" is on." }
     else if !dashboard { "Virtual displays are off in host settings." }
     else if let Some(reason) = driver.reason() { reason }
     else if unavailable { "Windows hasn't started the virtual display yet." }
@@ -829,7 +829,7 @@ pub(crate) mod tests {
         assert_eq!(reason_for(false, true, Driver::Disabled, true), "The virtual display driver is turned off in Device Manager.");
         assert_eq!(reason_for(false, true, Driver::Ready, true), "Windows hasn't started the virtual display yet.");
         assert_eq!(reason_for(false, true, Driver::Ready, false), "", "a working driver leaves Add on");
-        assert_eq!(reason_for(true, true, Driver::Failed(43), true), "Emergency lock is on.", "the lock comes first");
+        assert_eq!(reason_for(true, true, Driver::Failed(43), true), "\"Block all connections\" is on.", "the lock comes first");
         assert_eq!(reason_for(false, false, Driver::Failed(43), true), "Virtual displays are off in host settings.");
         // A working driver is offered as before.
         assert_eq!(advertised_with(&Fake::new(true, output(false, None, 1)), Choices::default(), false).unwrap()["state"], "off");
