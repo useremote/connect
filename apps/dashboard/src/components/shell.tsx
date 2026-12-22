@@ -2,6 +2,7 @@ import { NotificationBell } from "./notifications";
 import { Keys } from "@remote/ui/keys";
 import { BuildChannelBadge } from "./build-channel-badge";
 import { forwardRef, useEffect, useState, type ComponentPropsWithoutRef, type ReactNode } from "react";
+import { Badge } from "@cloudflare/kumo/components/badge";
 import { Breadcrumbs } from "@cloudflare/kumo/components/breadcrumbs";
 import { Button } from "@cloudflare/kumo/components/button";
 import { DropdownMenu } from "@cloudflare/kumo/components/dropdown";
@@ -69,7 +70,7 @@ const FADE = "transition-opacity delay-100 duration-150 ease-out group-data-[ico
 
 const nav = [
   { href: "/devices", label: "Devices", icon: DesktopIcon, match: ["/devices", "/connect", "/session"] },
-  { href: "/people", label: "People", icon: UsersIcon, match: ["/people", "/users"] },
+  { href: "/users", label: "Users", icon: UsersIcon, match: ["/users"] },
   { href: "/history", label: "History", icon: ClockCounterClockwiseIcon, match: ["/history"] },
 ];
 
@@ -171,6 +172,7 @@ function AppSidebar() {
   const { path } = useLocation();
   const devices = useStore((s) => s.devices);
   const collapsed = useCollapsed();
+  const waiting = useStore((s) => s.waiting);
   const admin = useStore((s) => isAdmin(s.me));
   const pinned = devices.filter((d) => d.pinned);
   const onSettings = path.startsWith("/settings");
@@ -208,7 +210,10 @@ function AppSidebar() {
           <Sidebar.Menu>
             {nav.map((n) => (
               <Sidebar.MenuButton key={n.href} href={n.href} icon={n.icon} tooltip={n.label} active={n.match.some((m) => path === m || path.startsWith(m + "/"))}>
-                <Label>{n.label}</Label>
+                <Label>
+                  {n.label}
+                  {n.href === "/users" && waiting > 0 && <span className="ml-2"><Badge variant="primary">{waiting}<span className="sr-only"> waiting for approval</span></Badge></span>}
+                </Label>
               </Sidebar.MenuButton>
             ))}
           </Sidebar.Menu>

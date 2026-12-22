@@ -331,6 +331,8 @@ export function AccountPage() {
   const [totpOffOpen, setTotpOffOpen] = useState(false);
   const [usernameOpen, setUsernameOpen] = useState(false);
   const [deleteAccountOpen, setDeleteAccountOpen] = useState(false);
+  const devices = useStore(s => s.devices);
+  const ownDevices = devices.filter(d => d.owns).map(d => d.name);
   const [draft, setDraft] = useState("");
   const passkeys = all.filter((p) => p.kind !== "key");
   const keys = all.filter((p) => p.kind === "key");
@@ -444,7 +446,7 @@ export function AccountPage() {
 
       <UsernameDialog open={usernameOpen} onOpenChange={setUsernameOpen} current={me?.username ?? ""} onSave={username => actions.changeUsername(username)} />
       <BrowserSessions />
-      <DeleteAccountDialog open={deleteAccountOpen} onOpenChange={setDeleteAccountOpen} own username={me?.username ?? ""} name={me?.name ?? ""}
+      <DeleteAccountDialog open={deleteAccountOpen} onOpenChange={setDeleteAccountOpen} own devices={ownDevices} username={me?.username ?? ""} name={me?.name ?? ""}
         onDelete={typed => actions.deleteOwnAccount(typed)} />
 
       <MethodDialog {...dialogProps("profile")}>{shown === "profile" && (primaryOwner ? <ProfileForm onDone={close} /> : member && <MemberProfileForm account={member} onDone={close}

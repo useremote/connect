@@ -70,6 +70,8 @@ export interface Backend {
   /** Resolves with `url` when `delivery` is "copy". */
   inviteUser(req: InviteRequest): Promise<{ url: string; pin: string }>;
   approveInvite(id: string, userId: string): Promise<void>;
+  /** Turns down what `userId` is waiting for. `id` is a grant's, or the account's for everything it waits for. */
+  declineInvite(id: string, userId: string): Promise<void>;
   /** Owner only: makes this approved account the Owner, and the old Owner an Admin. Asks the Owner to confirm it's them. `confirm` is the new Owner's username, typed. */
   transferOwnership(userId: string, confirm: string): Promise<void>;
   /** Your own username. The old one is kept on the account and reserved for 30 days. Asks you to confirm it's you. */
@@ -89,8 +91,6 @@ export interface Backend {
   removeDevicePerson(deviceId: string, accountId: string): Promise<void>;
   /** The device's owner hands it to another Admin or the server Owner, and keeps or gives up their own access. */
   transferDevice(deviceId: string, accountId: string, keepAccess: boolean): Promise<void>;
-  /** Cancels an unclaimed invitation. */
-  removeUser(id: string): Promise<void>;
   /** Invitations nobody has used yet: every one for the Owner, an Admin's own for an Admin. */
   listInvitations(): Promise<OutgoingInvitation[]>;
   /** The link or the PIN of one invitation, to copy. May ask the person to confirm it's them. */

@@ -28,7 +28,6 @@ import {
   type Session,
   type SessionSettings,
   type StreamStats,
-  type TemporaryPermission,
   type UserPermissionEdit,
   type User,
 } from "./types";
@@ -62,7 +61,8 @@ export interface State {
   policies?: { adminsAddDevices: boolean };
   sessions: Session[];
   users: User[];
-  overrides: TemporaryPermission[];
+  /** Invitations this person can approve now. */
+  waiting: number;
   events: AuditEvent[];
   history: HistoryEntry[];
   passkeys: Passkey[];
@@ -116,7 +116,7 @@ let state: State = {
   mayAddDevices: false,
   sessions: [],
   users: [],
-  overrides: [],
+  waiting: 0,
   events: [],
   history: [],
   passkeys: [],
@@ -354,7 +354,7 @@ export const actions = {
 
   async signOut() {
     if (await run(() => backend.signOut(), "Couldn't sign out")) {
-      setState({ me: null, paletteOpen: false, dialog: { kind: null, payload: {} }, authSettings: null, overrides: [], otherDevices: [] });
+      setState({ me: null, paletteOpen: false, dialog: { kind: null, payload: {} }, authSettings: null, otherDevices: [], waiting: 0 });
       void actions.refreshAuthStatus();
     }
   },
@@ -396,6 +396,7 @@ export const actions = {
     await run(() => backend.refreshDashboard(), "Couldn't refresh devices");
   },
   approveInvite: (id: string, userId: string) => run(() => backend.approveInvite(id, userId), "Couldn't approve access", "Access approved"),
+  declineInvite: (id: string, userId: string) => run(() => backend.declineInvite(id, userId), "Couldn't decline", "Declined"),
   transferOwnership: (userId: string, confirm: string) => run(() => backend.transferOwnership(userId, confirm), "Couldn't hand over ownership", "Ownership handed over"),
   changeUsername: (username: string) => run(() => backend.changeUsername(username), "Couldn't change the username", "Username changed"),
   renameUser: (accountId: string, username: string) => run(() => backend.renameUser(accountId, username), "Couldn't change the username", "Username changed"),
@@ -451,8 +452,6 @@ export const actions = {
       return null;
     }
   },
-
-  removeUser: (id: string) => run(() => backend.removeUser(id), "Couldn't delete access", "Access deleted"),
 
   async renamePasskey(id: string, name: string) {
     if (!name.trim()) return;

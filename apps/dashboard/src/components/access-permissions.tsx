@@ -2,7 +2,6 @@ import { useEffect, useState } from "react";
 import { Button } from "@cloudflare/kumo/components/button";
 import { Checkbox } from "@cloudflare/kumo/components/checkbox";
 import { Dialog } from "@cloudflare/kumo/components/dialog";
-import { Radio } from "@cloudflare/kumo/components/radio";
 import { Select } from "@cloudflare/kumo/components/select";
 import { Text } from "@cloudflare/kumo/components/text";
 import { isOwner, userAccessLabel } from "../lib/access";
@@ -38,19 +37,19 @@ function current(user: User) {
 /** The permissions dialog for one person. The Users page opens it from the row's menu, so it has no button of its own. */
 export function UserPermissions({ user, open, onOpenChange }: { user: User; open: boolean; onOpenChange: (open: boolean) => void }) {
   const owner = useStore(s => isOwner(s.me));
-  const devices = useStore(s => s.devices);
+  // Only what you manage is yours to give or take.
+  const all = useStore(s => s.devices);
+  const devices = all.filter(d => d.manages);
   const [saving, setSaving] = useState(false);
   const [role, setRole] = useState<"Admin" | "User">(user.role === "Admin" ? "Admin" : "User");
   const [access, setAccess] = useState<"user" | "view">("user");
   const [permissions, setPermissions] = useState<Switches>(none);
-  const [reach, setReach] = useState<"all" | "chosen">("chosen");
   const [chosen, setChosen] = useState<string[]>([]);
   const [end, setEnd] = useState<EndChoice>({ touched: false, minutes: null, error: "" });
   const [endKey, setEndKey] = useState(0);
   const now = current(user);
   const active = (user.grants ?? []).some(g => g.status === "Active");
   const roleChanged = role !== user.role;
-  const admin = role === "Admin";
 
   // Each time it opens it starts from what the person has now.
   useEffect(() => {
@@ -58,7 +57,6 @@ export function UserPermissions({ user, open, onOpenChange }: { user: User; open
     setRole(user.role === "Admin" ? "Admin" : "User");
     setAccess(now.access);
     setPermissions(now.permissions);
-    setReach(user.allDevices ? "all" : "chosen");
     setChosen(now.devices.filter(Boolean));
     setEnd({ touched: false, minutes: null, error: "" });
     setEndKey(n => n + 1);
@@ -76,20 +74,17 @@ export function UserPermissions({ user, open, onOpenChange }: { user: User; open
   const accessChanged = access !== now.access;
   // Moving to View only clears the Control-only ones on the server, so only what can still be set is sent.
   const changedKeys = keys.filter(key => visible(key) && shown(key) !== now.permissions[key]);
-  const devicesChanged = reach === "all" ? !user.allDevices : user.allDevices || !sameDevices(chosen, now.devices.filter(Boolean));
+  const devicesChanged = !sameDevices(chosen, now.devices.filter(Boolean));
   const endChanged = end.touched;
-  const dirty = roleChanged || endChanged || (!admin && (accessChanged || changedKeys.length > 0 || devicesChanged));
+  const dirty = roleChanged || endChanged || accessChanged || changedKeys.length > 0 || devicesChanged;
 
   async function save() {
     if (!user.accountId || !dirty) return;
     const edit: UserPermissionEdit = {};
     if (roleChanged) edit.role = role;
-    // An Admin has every permission on every device, so there is nothing else to set for one.
-    if (!admin && !roleChanged) {
-      if (accessChanged) edit.access = access;
-      if (changedKeys.length) edit.permissions = Object.fromEntries(changedKeys.map(key => [key, shown(key)]));
-      if (devicesChanged) edit.devices = reach === "all" ? "all" : chosen;
-    }
+    if (accessChanged) edit.access = access;
+    if (changedKeys.length) edit.permissions = Object.fromEntries(changedKeys.map(key => [key, shown(key)]));
+    if (devicesChanged) edit.devices = chosen;
     if (endChanged) edit.expiresInMinutes = end.minutes;
     setSaving(true);
     if (await actions.saveUserPermissions(user.accountId, edit)) onOpenChange(false);
@@ -106,44 +101,33 @@ export function UserPermissions({ user, open, onOpenChange }: { user: User; open
           </div>
 
           {owner && user.canChangeRole && (
-            <Select label="Role" value={role} items={roles} disabled={saving}
+            <Select label="Role" className="w-full" value={role} items={roles} disabled={saving}
               onValueChange={value => (value === "Admin" || value === "User") && setRole(value)} />
           )}
 
-          {admin ? (
-            <Text variant="secondary">Admins have full control and every permission on every device, including devices paired later.</Text>
-          ) : (
-            <>
-              <Select label="Access" value={access} items={userAccessLabel} disabled={saving}
-                onValueChange={value => (value === "user" || value === "view") && setAccess(value)} />
+          <fieldset className="grid gap-2 border-0 p-0">
+            <legend className="mb-1 text-base font-medium">Devices</legend>
+            {devices.length === 0 && <Text variant="secondary">You don't manage any devices yet.</Text>}
+            {devices.map(device => (
+              <Checkbox key={device.id} label={device.name} checked={chosen.includes(device.id)} disabled={saving || user.owns?.some(d => d.id === device.id)}
+                onCheckedChange={checked => setChosen(list => checked === true ? [...list, device.id] : list.filter(id => id !== device.id))} />
+            ))}
+          </fieldset>
 
-              <fieldset className="grid gap-3 border-0 p-0">
-                <legend className="mb-1 text-base font-medium">Permissions</legend>
-                {keys.filter(visible).map(key => (
-                  <div key={key} className="grid gap-0.5">
-                    <Checkbox label={labels[key]} checked={shown(key)} data-testid={"permission-" + key}
-                      disabled={saving}
-                      onCheckedChange={checked => setPermissions(next => ({ ...next, [key]: checked === true }))} />
-                    {help[key] && <span className="pl-6 text-sm text-kumo-subtle">{help[key]}</span>}
-                  </div>
-                ))}
-              </fieldset>
-
-              <Radio.Group legend="Devices" value={reach} disabled={saving} onValueChange={value => setReach(value === "all" ? "all" : "chosen")}>
-                <Radio.Item value="all" label="All devices, including ones paired later" />
-                <Radio.Item value="chosen" label="Only the devices I choose" />
-              </Radio.Group>
-              {reach === "chosen" && (
-                <div className="grid gap-2 pl-6" role="group" aria-label="Chosen devices">
-                  {devices.length === 0 && <Text variant="secondary">No devices are paired yet.</Text>}
-                  {devices.map(device => (
-                    <Checkbox key={device.id} label={device.name} checked={chosen.includes(device.id)} disabled={saving}
-                      onCheckedChange={checked => setChosen(list => checked === true ? [...list, device.id] : list.filter(id => id !== device.id))} />
-                  ))}
+          {chosen.length > 0 && <>
+            <Select label="Access on these devices" className="w-full" value={access} items={userAccessLabel} disabled={saving}
+              onValueChange={value => (value === "user" || value === "view") && setAccess(value)} />
+            <fieldset className="grid gap-3 border-0 p-0">
+              <legend className="mb-1 text-base font-medium">Also allow</legend>
+              {keys.filter(visible).map(key => (
+                <div key={key} className="grid gap-0.5">
+                  <Checkbox label={labels[key]} checked={shown(key)} data-testid={"permission-" + key} disabled={saving}
+                    onCheckedChange={checked => setPermissions(next => ({ ...next, [key]: checked === true }))} />
+                  {help[key] && <span className="pl-6 text-sm text-kumo-subtle">{help[key]}</span>}
                 </div>
-              )}
-            </>
-          )}
+              ))}
+            </fieldset>
+          </>}
 
           {active ? (
             <AccessEnd key={endKey} expiresAt={user.expiresAt} disabled={saving} onChange={setEnd} />
@@ -153,7 +137,7 @@ export function UserPermissions({ user, open, onOpenChange }: { user: User; open
 
           <div className="flex justify-end gap-2">
             <Button disabled={saving} onClick={() => show(false)}>Cancel</Button>
-            <Button variant="primary" loading={saving} disabled={saving || !dirty || !!end.error || (!admin && reach === "chosen" && chosen.length === 0)} onClick={() => void save()}>
+            <Button variant="primary" loading={saving} disabled={saving || !dirty || !!end.error} onClick={() => void save()}>
               Save permissions
             </Button>
           </div>

@@ -8,23 +8,19 @@ import { DropdownMenu } from "@cloudflare/kumo/components/dropdown";
 import { Tooltip } from "@cloudflare/kumo/components/tooltip";
 import { ClockCountdownIcon, CopyIcon, DotsThreeIcon, LinkIcon, PencilSimpleIcon, SlidersHorizontalIcon, TrashIcon, UserMinusIcon, UserPlusIcon, UsersIcon } from "@phosphor-icons/react";
 import { Text } from "@cloudflare/kumo/components/text";
-import type { Access, Grant, OutgoingInvitation, User } from "../lib/types";
+import type { OutgoingInvitation, User } from "../lib/types";
 import { accessLabel, isAdmin, isOwner } from "../lib/access";
 import { backend } from "../lib/backend";
 import { useClock } from "../lib/clock";
 import { actions, openDialog, run, toasts, useStore } from "../lib/store";
 import { Avatar, Card, ConfirmDialog, PageHeader, SearchInput } from "../components/common";
 import { AppShell } from "../components/shell";
+import { RoleBadge } from "../components/role-badge";
+import { AppLink } from "../lib/router";
+import { deviceIcon } from "../lib/icons";
 import { UserPermissions } from "../components/access-permissions";
 import { AccessPill, useNow } from "../components/access-countdown";
 import { DeleteAccountDialog, UsernameDialog } from "../components/account-dialogs";
-
-/** What a person has: Owner, Admin, or for a User Control or View only. Elevated keys and the other extras are on the permissions, not here. */
-function AccessBadge({ access, role }: { access: Access; role: User["role"] }) {
-  if (role === "Owner") return <Badge variant="success">Owner</Badge>;
-  if (role === "Admin") return <Badge variant="info">Admin</Badge>;
-  return <Badge variant={access === "view" ? "outline" : "secondary"}>{access === "view" ? "View only" : "Control"}</Badge>;
-}
 
 /** Grants that still count: the expired ones only show when nothing else is left. */
 function liveGrants(person: User) {
@@ -33,30 +29,41 @@ function liveGrants(person: User) {
   return live.length ? live : grants;
 }
 
-/** The access column: one badge, and the countdown pill beside it for temporary access. Nothing else. */
-function AccessCell({ person }: { person: User }) {
-  const role = person.primaryOwner ? "Owner" : person.role;
-  const kinds = role === "User" ? [...new Set(liveGrants(person).map((g) => (g.access === "view" ? "view" : "user") as Access))] : [];
+const OWNED_SHOWN = 3;
+
+/** The devices a non-Owner owns, as icons beside their role: name on hover and focus, a link to each, and the rest on request. */
+function OwnedDevices({ person }: { person: User }) {
+  const [all, setAll] = useState(false);
+  const owned = person.role === "Owner" ? [] : person.owns ?? [];
+  const reachable = useStore((s) => s.devices);
+  if (!owned.length) return null;
   return (
-    <span className="flex flex-wrap items-center gap-1.5 @2xl:flex-nowrap">
-      {kinds.length ? kinds.map((k) => <AccessBadge key={k} access={k} role={role} />) : <AccessBadge access="user" role={role} />}
-      {role !== "Owner" && <AccessPill expiresAt={person.expiresAt} />}
+    <span className={all ? "flex max-w-36 flex-wrap items-center gap-0.5" : "flex shrink-0 items-center gap-0.5"}>
+      {(all ? owned : owned.slice(0, OWNED_SHOWN)).map((d) => {
+        const Icon = deviceIcon(d.type);
+        const label = `${d.name}, owned by ${person.name}`;
+        // Only a device you can open is a link.
+        const icon = reachable.some((x) => x.id === d.id)
+          ? <AppLink href={`/devices/${d.id}`} aria-label={label} className="inline-flex size-6 items-center justify-center rounded-md text-kumo-default hover:bg-kumo-tint focus-visible:ring-2 focus-visible:ring-kumo-brand focus-visible:outline-none"><Icon size={16} /></AppLink>
+          : <span tabIndex={0} role="img" aria-label={label} className="inline-flex size-6 items-center justify-center rounded-md text-kumo-subtle focus-visible:ring-2 focus-visible:ring-kumo-brand focus-visible:outline-none"><Icon size={16} /></span>;
+        return <Tooltip key={d.id} content={d.name} render={icon} />;
+      })}
+      {!all && owned.length > OWNED_SHOWN && (
+        <Button size="sm" variant="ghost" shape="square" aria-label={`Show all ${owned.length} devices ${person.name} owns`} icon={<DotsThreeIcon />} onClick={() => setAll(true)} />
+      )}
     </span>
   );
 }
 
-/** The computers a person can use: "All computers", or the names in a line that is cut short, with the full list on hover and focus. */
+/** The devices shared with a person, with View only said where that is all. */
 function DevicesCell({ person }: { person: User }) {
-  if (person.primaryOwner || person.role === "Owner" || person.allDevices) return <span>All computers</span>;
-  const names = [...new Set(liveGrants(person).map((g) => g.device).filter((n): n is string => !!n))];
-  if (!names.length) return <span className="text-kumo-subtle">No computers</span>;
-  const line = names.join(", ");
-  return (
-    <Tooltip
-      content={<span className="grid gap-0.5">{names.map((n) => <span key={n}>{n}</span>)}</span>}
-      render={<span tabIndex={0} aria-label={`Computers: ${line}`} className="block truncate rounded-sm focus-visible:ring-2 focus-visible:ring-kumo-brand focus-visible:outline-none">{line}</span>}
-    />
-  );
+  // The Owner has no icons beside their role, so what they own is listed here too.
+  const mine = useStore((s) => s.devices);
+  const owned = person.role === "Owner" ? (person.you ? mine.filter((d) => d.owns) : []).map((d) => d.name) : [];
+  const shared = liveGrants(person).filter((g) => g.device).map((g) => g.access === "view" ? `${g.device} (View only)` : g.device!);
+  const names = [...new Set([...owned, ...shared])];
+  if (!names.length) return <span className="text-kumo-subtle">{person.owns?.length ? "Nothing shared with them" : "No devices"}</span>;
+  return <span className="[overflow-wrap:anywhere]">{names.join(", ")}</span>;
 }
 
 /** Awaiting approval, Invited or Expired, beside the name. The link's end is on hover, so the row stays free of dates. */
@@ -65,7 +72,7 @@ function StatusBadge({ person }: { person: User }) {
   if (!status || status === "Active") return null;
   const grant = (person.grants ?? []).find((g) => g.inviteUntil);
   const { dateTime } = useClock();
-  const badge = <Badge variant={status === "Awaiting approval" ? "warning" : status === "Invited" ? "outline" : "secondary"}>{status}</Badge>;
+  const badge = <Badge variant={status === "Awaiting approval" ? "warning" : status === "Invited" ? "outline" : "secondary"}>{status === "Awaiting approval" ? "Waiting for approval" : status}</Badge>;
   if (status !== "Invited" || !grant?.inviteUntil) return badge;
   return <Tooltip content={`Link expires ${dateTime(grant.inviteUntil)}`} render={<span tabIndex={0} className="inline-flex rounded-full focus-visible:ring-2 focus-visible:ring-kumo-brand focus-visible:outline-none">{badge}</span>} />;
 }
@@ -164,7 +171,7 @@ function OutgoingInvitations() {
                 <Table.Body data-motion-list="">
                   {live.map((i) => {
                     const name = invitationName(i);
-                    const devices = i.allDevices ? "All computers, including ones added later" : i.devices.join(", ") || "No computers";
+                    const devices = i.devices.join(", ") || "No devices";
                     return (
                       <Table.Row key={i.id} data-testid="invitation-row" className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-2 @max-2xl:px-3 @max-2xl:py-3 @2xl:table-row">
                         <Table.Cell className="col-start-1 row-start-1 min-w-0 @max-2xl:p-0! @2xl:w-full @2xl:max-w-0 @2xl:align-middle">
@@ -238,20 +245,28 @@ export function UsersPage() {
   const [renameOpen, setRenameOpen] = useState(false);
   const [deleting, setDeleting] = useState<User | null>(null);
   const [deleteOpen, setDeleteOpen] = useState(false);
-  const [removing, setRemoving] = useState<{ name: string; grants: Grant[] } | null>(null);
+  const [removing, setRemoving] = useState<User | null>(null);
   const [removeOpen, setRemoveOpen] = useState(false);
-  const revoke = (name: string, grants: Grant[]) => { setRemoving({ name, grants }); setRemoveOpen(true); };
-  const [approving, setApproving] = useState<{ username: string; userId: string; name: string; grants: Grant[] } | null>(null);
-  const connected = useStore((s) => s.sessions.length);
+  const [approving, setApproving] = useState<User | null>(null);
+  const [approveOpen, setApproveOpen] = useState(false);
+  const [declining, setDeclining] = useState<User | null>(null);
+  const [declineOpen, setDeclineOpen] = useState(false);
+  const devices = useStore((s) => s.devices);
   const q = search.trim().toLowerCase();
-  const shown = users.filter((u) => !q || [u.name, u.username, u.role, u.status, ...(u.grants ?? []).map((g) => g.device)].some((v) => v?.toLowerCase().includes(q)));
-  const approve = (u: User, grants: Grant[]) => setApproving({ name: u.name, username: u.username ?? "", userId: u.accountId ?? "", grants });
+  const shown = users.filter((u) => !q || [u.name, u.username, u.role, u.status, ...(u.grants ?? []).map((g) => g.device), ...(u.owns ?? []).map((d) => d.name)].some((v) => v?.toLowerCase().includes(q)));
+  const waitingFor = (u: User) => !!u.canApprove && (!!u.pendingApproval || !!u.grants?.some((g) => g.pendingApproval));
+  const managedGrants = (u: User) => (u.grants ?? []).filter((g) => devices.some((d) => d.id === g.deviceId && d.manages));
+  const whatTheyGet = (u: User) => {
+    const list = (u.grants ?? []).filter((g) => g.pendingApproval).map((g) => `${accessLabel[g.access]} on ${g.device ?? "a device"}`);
+    const hours = u.pendingHours ?? u.grants?.find((g) => g.pendingApproval)?.hours;
+    return `${u.name}${u.username ? ` (${u.username})` : ""} gets ${list.length ? list.join(", ") : "an account with no devices yet"}${hours ? `, for ${hours} hours.` : "."}`;
+  };
 
   return (
-    <AppShell crumbs={[{ label: "People" }]}>
+    <AppShell crumbs={[{ label: "Users" }]}>
       <PageHeader
-        title="People"
-        description="Who can use your computers, and what they can do."
+        title="Users"
+        description="Who has an account here, and which devices they can use."
         actions={
           admin && (
             <Button variant="primary" icon={<UserPlusIcon />} onClick={() => openDialog("invite")}>
@@ -260,19 +275,14 @@ export function UsersPage() {
           )
         }
       />
-      <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-3">
-        <span className="text-base text-kumo-subtle">
-          {users.length} {users.length === 1 ? "person" : "people"}, {connected} connected now
-        </span>
-        <SearchInput label="Search people" value={search} onChange={setSearch} className="min-w-0 flex-1 sm:w-60 sm:flex-none" />
-      </div>
+      {users.length > 5 && <SearchInput label="Search users" value={search} onChange={setSearch} className="w-full sm:w-72" />}
       <Card className="@container">
         {shown.length === 0 ? (
           <Empty
             size="sm"
             icon={<UsersIcon size={32} className="text-kumo-inactive" />}
             title={users.length ? "Nobody matches" : "Nobody else uses Remote yet"}
-            description={users.length ? undefined : admin ? "Invite someone to share your computers with them. You choose which computers and what they can do." : undefined}
+            description={users.length ? undefined : admin ? "Invite someone to share your devices with them. You choose which devices and what they can do." : undefined}
             contents={users.length ? <Button onClick={() => setSearch("")}>Clear search</Button> : admin ? <Button variant="primary" icon={<UserPlusIcon />} onClick={() => openDialog("invite")}>Invite someone</Button> : undefined}
             className="py-12"
           />
@@ -281,9 +291,9 @@ export function UsersPage() {
             <Table>
               <Table.Header className="@max-2xl:hidden">
                 <Table.Row>
-                  <Table.Head>Person</Table.Head>
-                  <Table.Head>Access</Table.Head>
-                  <Table.Head>Computers</Table.Head>
+                  <Table.Head>Name</Table.Head>
+                  <Table.Head>Role</Table.Head>
+                  <Table.Head>Devices</Table.Head>
                   <Table.Head className="hidden @4xl:table-cell">Last sign-in</Table.Head>
                   <Table.Head className="w-px">
                     <span className="sr-only">Actions</span>
@@ -292,15 +302,13 @@ export function UsersPage() {
               </Table.Header>
               <Table.Body data-motion-list="">
                 {shown.map((u) => {
-                  const grants = u.grants ?? [];
-                  const pending = grants.filter((g) => g.pendingApproval);
                   const lastSignIn = dateTime(u.lastActive);
                   const mine = admin && manages(u);
-                  const canPermit = mine && (u.canChangeRole || grants.some((g) => g.status !== "Expired"));
-                  const canRevoke = !u.username && mine && !u.you && grants.length > 0;
-                  const canRename = mine && !!u.accountId && !u.accountId.startsWith("link ") && !!u.username;
-                  const canApprove = mine && pending.length > 0;
-                  const hasMenu = canPermit || canRevoke || canRename;
+                  const canPermit = mine && !u.you && !u.pendingApproval;
+                  const canRemove = !u.you && !u.pendingApproval && managedGrants(u).length > 0;
+                  const canRename = mine && !!u.accountId && !!u.username;
+                  const canApprove = waitingFor(u);
+                  const hasMenu = canPermit || canRemove || canRename;
                   return (
                     // Narrow cards: the person and their menu on the first line, then access, then devices. Wide: a plain table row.
                     <Table.Row key={u.id} className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1.5 @max-2xl:px-3 @max-2xl:py-3 @2xl:table-row">
@@ -319,7 +327,11 @@ export function UsersPage() {
                         </div>
                       </Table.Cell>
                       <Table.Cell className="col-start-1 row-start-2 @max-2xl:p-0! @max-2xl:pl-[34px]! @2xl:align-middle @2xl:whitespace-nowrap">
-                        <AccessCell person={u} />
+                        <span className="flex flex-wrap items-center gap-1.5 @2xl:flex-nowrap">
+                          <RoleBadge role={u.primaryOwner ? "Owner" : u.role} />
+                          {!u.primaryOwner && <AccessPill expiresAt={u.expiresAt} />}
+                          <OwnedDevices person={u} />
+                        </span>
                       </Table.Cell>
                       <Table.Cell className="col-start-2 row-start-2 min-w-0 @max-2xl:p-0! @max-2xl:text-kumo-subtle @2xl:w-full @2xl:max-w-0 @2xl:min-w-32 @2xl:align-middle">
                         <DevicesCell person={u} />
@@ -328,9 +340,10 @@ export function UsersPage() {
                       <Table.Cell className="col-start-3 row-start-1 @max-2xl:p-0! @2xl:w-px @2xl:align-middle">
                         <div className="flex items-center justify-end gap-2">
                           {canApprove && (
-                            <Button size="sm" variant="primary" onClick={() => approve(u, pending)}>
-                              Approve
-                            </Button>
+                            <>
+                              <Button size="sm" variant="primary" onClick={() => { setApproving(u); setApproveOpen(true); }}>Approve</Button>
+                              <Button size="sm" variant="secondary-destructive" onClick={() => { setDeclining(u); setDeclineOpen(true); }}>Decline</Button>
+                            </>
                           )}
                           {hasMenu && (
                             <DropdownMenu>
@@ -346,10 +359,10 @@ export function UsersPage() {
                                     Change username
                                   </DropdownMenu.Item>
                                 )}
-                                {(canPermit || canRename) && (canRevoke || canRename) && <DropdownMenu.Separator />}
-                                {canRevoke && (
-                                  <DropdownMenu.Item icon={<UserMinusIcon />} variant="danger" onClick={() => revoke(u.name, grants)}>
-                                    Cancel invitation
+                                {(canPermit || canRename) && (canRemove || canRename) && <DropdownMenu.Separator />}
+                                {canRemove && (
+                                  <DropdownMenu.Item icon={<UserMinusIcon />} variant="danger" onClick={() => { setRemoving(u); setRemoveOpen(true); }}>
+                                    Remove access
                                   </DropdownMenu.Item>
                                 )}
                                 {canRename && (
@@ -374,28 +387,34 @@ export function UsersPage() {
       {admin && <OutgoingInvitations />}
 
       <ConfirmDialog
-        open={!!approving}
-        onOpenChange={(open) => { if (!open) setApproving(null); }}
-        title={approving ? `Approve ${approving.name}?` : "Approve access?"}
-        description={approving ? approving.name + (approving.username ? " (" + approving.username + ")" : "") + " gets " + approving.grants.map((g) => accessLabel[g.access] + " on " + (g.device ?? "this computer")).join(", ") + (approving.grants[0]?.hours ? " for " + approving.grants[0].hours + " hours." : ", with no end date.") : ""}
-        confirm="Approve access"
+        open={approveOpen}
+        onOpenChange={setApproveOpen}
+        title={`Approve ${approving?.name ?? ""}?`}
+        description={approving ? whatTheyGet(approving) : ""}
+        confirm="Approve"
         tone="primary"
-        onConfirm={() => approving && run(async () => { for (const g of approving.grants) await backend.approveInvite(g.id, approving.userId); }, "Couldn't approve access", "Access approved")}
+        onConfirm={() => approving?.accountId && actions.approveInvite(approving.accountId, approving.accountId)}
+      />
+      <ConfirmDialog
+        open={declineOpen}
+        onOpenChange={setDeclineOpen}
+        title={`Decline ${declining?.name ?? ""}?`}
+        description={declining?.pendingApproval ? "Their new account is deleted. Invite them again if you change your mind." : "They don't get the new access they're waiting for."}
+        confirm="Decline"
+        onConfirm={() => declining?.accountId && actions.declineInvite(declining.accountId, declining.accountId)}
       />
       <UsernameDialog open={renameOpen} onOpenChange={setRenameOpen} current={renaming?.username ?? ""} who={renaming?.name}
         onSave={username => renaming?.accountId ? actions.renameUser(renaming.accountId, username) : Promise.resolve(false)} />
       <DeleteAccountDialog open={deleteOpen} onOpenChange={setDeleteOpen} username={deleting?.username ?? ""} name={deleting?.name ?? ""}
+        devices={deleting?.owns?.map((d) => d.name)}
         onDelete={typed => deleting?.accountId ? actions.deleteUser(deleting.accountId, typed) : Promise.resolve(false)} />
       <ConfirmDialog
         open={removeOpen}
         onOpenChange={setRemoveOpen}
-        title="Cancel invitation?"
-        description="The invite link will stop working."
-        confirm="Cancel invitation"
-        onConfirm={async () => {
-          const grant = removing?.grants[0];
-          if (grant) await run(() => backend.removeUser(grant.id), "Couldn't cancel invitation", "Invitation cancelled");
-        }}
+        title={`Remove ${removing?.name ?? ""}'s access?`}
+        description={removing ? `They can't use ${managedGrants(removing).map((g) => g.device).join(", ")} any more. Their account stays.` : ""}
+        confirm="Remove access"
+        onConfirm={() => removing?.accountId && actions.saveUserPermissions(removing.accountId, { devices: [] })}
       />
     </AppShell>
   );

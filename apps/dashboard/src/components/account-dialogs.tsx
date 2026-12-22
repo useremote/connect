@@ -56,18 +56,24 @@ export function UsernameDialog({ open, onOpenChange, current, who, onSave }: {
   );
 }
 
-/** Deletes an account after its username is typed. The confirmation with a passkey or authenticator code comes from the server. */
-export function DeleteAccountDialog({ open, onOpenChange, username, name, own, onDelete }: {
+/**
+ * Deletes an account. Its username is typed only when something goes with it (devices are unpaired) or it is your own.
+ * The confirmation with a passkey or authenticator code comes from the server.
+ */
+export function DeleteAccountDialog({ open, onOpenChange, username, name, own, devices = [], onDelete }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   username: string;
   name: string;
   own?: boolean;
+  /** Names of the devices the account owns, which are unpaired with it. */
+  devices?: string[];
   onDelete: (typed: string) => Promise<boolean>;
 }) {
   const [typed, setTyped] = useState("");
   const [busy, setBusy] = useState(false);
-  const matches = typed.trim().toLowerCase() === username.toLowerCase();
+  const confirm = !!own || devices.length > 0;
+  const matches = !confirm || typed.trim().toLowerCase() === username.toLowerCase();
   function show(open: boolean) {
     if (busy) return;
     if (open) setTyped("");
@@ -76,7 +82,7 @@ export function DeleteAccountDialog({ open, onOpenChange, username, name, own, o
   async function remove() {
     if (!matches) return;
     setBusy(true);
-    const done = await onDelete(typed.trim());
+    const done = await onDelete(confirm ? typed.trim() : username);
     setBusy(false);
     if (done) onOpenChange(false);
   }
@@ -89,10 +95,18 @@ export function DeleteAccountDialog({ open, onOpenChange, username, name, own, o
             {own ? "You lose" : "They lose"} access to every device right away. This can't be undone.
           </Dialog.Description>
         </div>
-        <CopyableValue value={username} label="Copy username" />
-        <Input label="Type the username to confirm" autoComplete="off" autoCapitalize="none" spellCheck={false} value={typed} disabled={busy}
-          onChange={e => setTyped(e.currentTarget.value)} />
-        {!matches && typed.length > 0 && <Text variant="secondary">Type the username exactly as shown.</Text>}
+        {devices.length > 0 && (
+          <div className="grid gap-1">
+            <Text>{devices.length === 1 ? "This device is removed too and has to be paired again:" : "These devices are removed too and have to be paired again:"}</Text>
+            <ul className="grid list-disc pl-5 text-base">{devices.map((d, i) => <li key={i} className="[overflow-wrap:anywhere]">{d}</li>)}</ul>
+          </div>
+        )}
+        {confirm && <>
+          <CopyableValue value={username} label="Copy username" />
+          <Input label="Type the username to confirm" autoComplete="off" autoCapitalize="none" spellCheck={false} value={typed} disabled={busy}
+            onChange={e => setTyped(e.currentTarget.value)} />
+          {!matches && typed.length > 0 && <Text variant="secondary">Type the username exactly as shown.</Text>}
+        </>}
         <div className="flex justify-end gap-2">
           <Button disabled={busy} onClick={() => show(false)}>Cancel</Button>
           <Button variant="destructive" loading={busy} disabled={busy || !matches} onClick={() => void remove()}>

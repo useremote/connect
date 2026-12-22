@@ -7,11 +7,11 @@ import { Text } from "@cloudflare/kumo/components/text";
 import { BellIcon } from "@phosphor-icons/react";
 import { backend } from "../lib/backend";
 import { call } from "../lib/remote-backend";
-import { toasts } from "../lib/store";
+import { getState, toasts } from "../lib/store";
 
 /** apps/dashboard/server/notifications.ts Note, as the page sees it. */
 export type Note = {
-  id: string; kind: "assistance" | "approval" | "device" | "control" | "presence" | "security";
+  id: string; key?: string; kind: "assistance" | "approval" | "device" | "control" | "presence" | "security";
   title: string; body?: string; deviceId?: string; ref?: string;
   state: "info" | "pending" | "completed" | "denied" | "expired"; createdAt: number; read: boolean; by?: string;
 };
@@ -54,10 +54,15 @@ export function NotificationBell() {
     if (!note.ref || acting) return;
     setActing(note.id);
     try {
-      if (note.kind === "approval") await (approve ? backend.approveSession(note.ref) : backend.disconnect(note.ref));
+      if (note.key?.startsWith("account:")) {
+        // The same request the Users page lists: a whole account, or one grant of it.
+        const ref = note.ref;
+        const userId = getState().users.find(u => u.grants?.some(g => g.id === ref))?.accountId ?? ref;
+        await (approve ? backend.approveInvite(ref, userId) : backend.declineInvite(ref, userId));
+      } else if (note.kind === "approval") await (approve ? backend.approveSession(note.ref) : backend.disconnect(note.ref));
       markRead([note.id]);
     } catch (e) {
-      toasts.add({ title: approve ? "Couldn't approve" : "Couldn't deny", description: e instanceof Error ? e.message : undefined, timeout: 5000 });
+      toasts.add({ title: approve ? "Couldn't approve" : "Couldn't decline", description: e instanceof Error ? e.message : undefined, timeout: 5000 });
     } finally {
       setActing(undefined);
     }
@@ -101,7 +106,7 @@ export function NotificationBell() {
                   {note.state === "pending" && note.kind === "approval" && note.ref && (
                     <span className="flex gap-2 pt-1">
                       <Button size="sm" variant="primary" loading={acting === note.id} onClick={() => act(note, true)}>Approve</Button>
-                      <Button size="sm" variant="secondary" disabled={acting === note.id} onClick={() => act(note, false)}>Deny</Button>
+                      <Button size="sm" variant="secondary" disabled={acting === note.id} onClick={() => act(note, false)}>{note.key?.startsWith("account:") ? "Decline" : "Deny"}</Button>
                     </span>
                   )}
                 </li>

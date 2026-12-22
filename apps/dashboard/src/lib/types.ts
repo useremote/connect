@@ -137,13 +137,13 @@ export interface UserPermissionEdit {
   /** Control is "user", View only is "view". Admins have every permission on every device. */
   access?: "user" | "view";
   permissions?: GrantPermissions;
-  /** All devices, now and later, or a list. */
-  devices?: "all" | string[];
+  /** The devices this person is given, of those the caller manages. */
+  devices?: string[];
   /** Minutes from now until the account loses access, or null for no end. Never for the Owner. */
   expiresInMinutes?: number | null;
 }
 
-/** Exactly one account is the Owner. Admins have full control and every device; Users have what they were given. */
+/** Exactly one account is the Owner. A role never gives access to a device: pairing it or being given it does. */
 export type Role = "Owner" | "Admin" | "User";
 
 /** Remote desktop access, independent of dashboard ownership. */
@@ -154,23 +154,6 @@ export type GrantPermissions = Partial<Pick<StreamPermissions, "clipboard" | "fi
 export interface DevicePolicy {
   requireApproval: boolean;
   privacy: Required<Pick<StreamPermissions, "clipboard" | "files" | "elevated">> & Pick<StreamPermissions, "audio">;
-}
-
-export interface TemporaryPermissionRequest {
-  deviceId: string;
-  /** The account's permanent id. */
-  userId: string;
-  access?: Access;
-  permissions?: GrantPermissions;
-  minutes: number;
-}
-
-export interface TemporaryPermission extends Omit<TemporaryPermissionRequest, "minutes"> {
-  id: string;
-  username?: string;
-  device?: string;
-  expires: string;
-  active: boolean;
 }
 
 export interface StreamPermissions {
@@ -236,8 +219,10 @@ export interface User {
   expiresAt?: string | null;
   /** Hours the access will last from approval, for a person who hasn't been approved yet. */
   pendingHours?: number;
-  /** Access to every device, now and later. Admins always have it. */
-  allDevices?: boolean;
+  /** Devices this account paired or received, as far as this viewer may know them. */
+  owns?: { id: string; name: string; type: DeviceType }[];
+  /** Whether this viewer has something of theirs to approve now. */
+  canApprove?: boolean;
   methods?: string;
   /** ISO time of the last sign-in, when known. */
   lastActive?: string;
@@ -322,7 +307,6 @@ export interface OutgoingInvitation {
   createdBy: { id: string; name: string; you: boolean };
   createdAt?: string;
   expiresAt: string;
-  allDevices: boolean;
   devices: string[];
   /** Wrong PINs so far. */
   pinTries: number;

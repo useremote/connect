@@ -99,9 +99,9 @@ function Routes() {
   if ((m = match("/devices/:id/terminal", path))) return <TerminalPage key={m.id} id={m.id} />;
   // Who is connected now is shown on each device: old links arrive there.
   if (path === "/sessions") return <Redirect to="/devices" />;
-  if (path === "/people") return <UsersPage />;
-  // People was called Users: old links and bookmarks still arrive.
-  if (path === "/users") return <Redirect to="/people" />;
+  if (path === "/users") return <UsersPage />;
+  // It was called People for a while: old links and bookmarks still arrive.
+  if (path === "/people") return <Redirect to="/users" />;
   if (path === "/history") return <HistoryPage tab="sessions" />;
   if (path === "/history/events") return <HistoryPage tab="activity" />;
   if (path === "/history/security") return <HistoryPage tab="security" />;

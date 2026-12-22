@@ -267,7 +267,7 @@ export async function dashboard() {
       if (id !== generation) return;
       if (response.status === 401) {
         stopRefresh();
-        setState({ me: null, authSettings: null, dialog: { kind: null, payload: {} }, devices: [], users: [], overrides: [], otherDevices: [],
+        setState({ me: null, authSettings: null, dialog: { kind: null, payload: {} }, devices: [], users: [], otherDevices: [], waiting: 0,
           history: [], events: [], sessions: [], releases: null, passkeys: [], streamStats: {}, hostInfo: [], services: [] });
         return;
       }
@@ -325,7 +325,8 @@ export async function setSessionAccess(sessionId: string, level: Access): Promis
 const devices = {
   setSessionAccess,
   refreshDashboard: dashboard,
-  approveInvite: (id, userId) => withStepUp(() => change("POST", "/api/invitations/" + id + "/approve", { userId })),
+  approveInvite: (id, userId) => withStepUp(() => change("POST", "/api/invitations/" + encodeURIComponent(id) + "/approve", { userId })),
+  declineInvite: (id, userId) => change("POST", "/api/grants/" + encodeURIComponent(id) + "/decline", { userId }),
   async changeUsername(username) {
     const result = await withStepUp(() => call<{ username: string }>("PUT", "/api/account/username", { username }),
       "Changing your username changes how you sign in, so confirm your identity first.");
@@ -384,7 +385,6 @@ const devices = {
     await dashboard();
     return result;
   },
-  removeUser: id => change("DELETE", "/api/invitations/" + id),
   listInvitations: async () => (await call<{ invitations: OutgoingInvitation[] }>("GET", "/api/invitations")).invitations,
   copyInvitation: async (id, what) => {
     const result = await withStepUp(() => call<{ url?: string; pin?: string }>("POST", "/api/invitations/" + encodeURIComponent(id) + "/copy", { what }),
