@@ -9,6 +9,7 @@ use remote_ui::kumo_native::ui::Ui;
 use serde_json::{json, Value};
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// 2026-12-18 18:24:00 UTC.
@@ -16,6 +17,7 @@ pub const NOW: f64 = 1_797_618_240.0;
 
 pub struct Fixture {
     flags: Vec<String>,
+    started: AtomicBool,
     pub calls: Mutex<Vec<(String, Value)>>,
 }
 
@@ -29,7 +31,7 @@ fn iso(ago: f64) -> String {
 
 impl Fixture {
     pub fn new(flags: &str) -> Self {
-        Fixture { flags: flags.split('+').map(String::from).collect(), calls: Mutex::new(vec![]) }
+        Fixture { flags: flags.split('+').map(String::from).collect(), started: AtomicBool::new(false), calls: Mutex::new(vec![]) }
     }
     fn has(&self, f: &str) -> bool {
         self.flags.iter().any(|x| x == f)
@@ -73,14 +75,14 @@ impl Fixture {
         ])
     }
     fn status(&self) -> Value {
-        let stopped = self.has("stopped");
+        let stopped = self.has("stopped") || (self.has("setup") && !self.started.load(Ordering::Relaxed));
         let owner = self.has("owner");
         let code = "7K2M-QX4T-9RHV-B3NP-W8CJ-5FZD-YA6G-1EKS";
         json!({
             "name": "LIVING-ROOM-PC", "state": if stopped { "stopped" } else { "running" },
             
             "mode": self.settings()["mode"], "origin": if self.has("proxy") { "https://remote.example.com" } else { "https://192.168.1.20:5173" },
-            "connected": if self.has("one") { 1 } else { 3 },
+            "connected": if self.has("setup") { 0 } else if self.has("one") { 1 } else { 3 },
             "stoppedUnexpectedly": self.has("crash"), "addressChangedFrom": self.has("moved").then_some("192.168.1.9"), "cpuPercent": if stopped { Value::Null } else { json!(12) },
             "memoryPercent": if stopped { Value::Null } else { json!(34) }, "diskPercent": 58, "version": "0.1.0",
             "dataDir": "C:\\Users\\you\\AppData\\Local\\Remote\\dashboard",
@@ -118,7 +120,10 @@ impl Server for Fixture {
             "diagnose" => json!({ "checks": self.checks() }),
             "diagnose report" => json!({ "markdown": "# Remote Server report\n\nWhat I was trying to do: \n\n- Version: 0.1.0 (stable)\n- Server: running\n- Reached by: other devices at home, port 5173, https://[address]:5173\n\n## Tests that didn't pass\n\n- Windows Firewall (warn): Other devices may be blocked from port 5173\n" }),
             "backup list" => json!({ "backups": self.backups(), "dir": "backups" }),
-            s if s.starts_with("setup") => json!({ "origin": "https://192.168.1.20:5173", "pin": null, "setupCode": "7K2M-QX4T-9RHV-B3NP-W8CJ-5FZD-YA6G-1EKS", "setupUrl": null }),
+            _ if a.first().is_some_and(|arg| arg == "setup") => {
+                self.started.store(a.iter().any(|arg| arg == "--start"), Ordering::Relaxed);
+                json!({ "origin": "https://192.168.1.20:5173", "pin": null, "setupCode": "7K2M-QX4T-9RHV-B3NP-W8CJ-5FZD-YA6G-1EKS", "setupUrl": null })
+            }
             _ => json!({ "ok": true }),
         })
     }

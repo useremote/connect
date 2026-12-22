@@ -14,6 +14,20 @@ fn tree(page: &str, flags: &str, steps: Vec<Msg>) -> TreeUpdate {
     h.ui.accessibility("Remote Server")
 }
 
+#[test]
+fn setup_badge_reflects_whether_the_fixture_has_started() {
+    let mut h = Harness::new("overview", "setup");
+    let title = |h: &mut Harness, state: &str| {
+        let tree = h.ui.accessibility("Remote Server");
+        tree.nodes.iter().any(|(_, node)| node.value() == Some(state))
+    };
+    assert!(title(&mut h, "Stopped"));
+    assert!(!title(&mut h, "Running"));
+    h.send(Msg::SetupGo);
+    h.send(Msg::Tick);
+    assert!(title(&mut h, "Running"));
+}
+
 fn controls(tree: &TreeUpdate) -> impl Iterator<Item = &(NodeId, Node)> {
     tree.nodes.iter().filter(|(_, n)| {
         matches!(n.role(), Role::Button | Role::Link | Role::Switch | Role::CheckBox | Role::RadioButton | Role::Tab | Role::TextInput | Role::MultilineTextInput)

@@ -47,7 +47,7 @@ fn harness(name: &str, hash: &str) -> Harness {
     let steps: Vec<Msg> = match name {
         "setup-proxy" => vec![Msg::SetupMode("proxy".into())],
         "setup-nonet" => vec![Msg::SetupMode("lan".into())],
-        "setup-done" => vec![Msg::SetupGo],
+        "setup-done" => vec![Msg::SetupGo, Msg::Tick],
         "settings-unsaved" => vec![Msg::DraftPort("5200".into())],
         "dialog-report" => vec![Msg::CopyReport],
         "settings-update" => vec![Msg::CheckUpdate],
