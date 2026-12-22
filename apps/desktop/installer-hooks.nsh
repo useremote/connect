@@ -179,8 +179,8 @@
       Pop $R0
     ${EndIf}
     ; The helper for Windows permission prompts, once Remote Host settings put it there. It runs as SYSTEM and is of no
-    ; use without Remote Host.
-    ${If} ${FileExists} "$PROGRAMFILES64\Remote UAC Helper\*.*"
+    ; use without Remote Host. The folder itself: only administrators can look inside.
+    ${If} ${FileExists} "$PROGRAMFILES64\Remote UAC Helper"
       Push $R0
       DetailPrint "Removing the helper for Windows permission prompts (Windows asks for permission)..."
       !insertmacro RemoteElevatedRun RemoteLevelScript uac-remove ""
