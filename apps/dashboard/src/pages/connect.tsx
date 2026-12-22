@@ -13,8 +13,8 @@ import { BRAND } from "../lib/brand";
 import { PageCenter } from "../components/common";
 
 export function connectUnavailable(device: Device, replacing = false) {
-  if (device.status === "offline") return "This computer is offline. Open Remote Host on it and check its connection.";
-  if (device.health?.enabled === false) return "Open Remote Host on this computer and start sharing.";
+  if (device.status === "offline") return "This device is offline. Turn it on and check that Remote Host is running on it.";
+  if (device.health?.enabled === false) return "Open Remote Host on this device and start sharing.";
   // A device in use is joined as a viewer, or taken over by someone who manages it and confirms (connect-button.tsx).
   void replacing;
   return undefined;
@@ -23,8 +23,8 @@ export function connectUnavailable(device: Device, replacing = false) {
 /** Why the computer itself doesn't offer this mode: its administrator chose a lower level there. */
 export function hostLevelLimit(device: Device, access: Access) {
   const level = device.health?.level;
-  if (level === "view" && access !== "view") return "This computer allows View only at most. Change it in Remote Host on that computer.";
-  if (level === "control" && access === "full") return "This computer allows Control at most. Change it in Remote Host on that computer.";
+  if (level === "view" && access !== "view") return "This device allows View only at most. Change it in Remote Host on it.";
+  if (level === "control" && access === "full") return "This device allows Control at most. Change it in Remote Host on it.";
   return undefined;
 }
 
@@ -32,15 +32,19 @@ export function connectModeUnavailable(device: Device, access: Access, replacing
   const unavailable = connectUnavailable(device, replacing);
   if (unavailable) return unavailable;
   const accountAccess = device.accountAccess;
-  if (accountAccess && !accessAtMost(access, accountAccess)) return `Your account allows ${accessLabel[accountAccess]} on this computer.`;
+  if (accountAccess && !accessAtMost(access, accountAccess)) return `Your account allows ${accessLabel[accountAccess]} on this device.`;
   if (!accessAtMost(access, device.access)) {
     return hostLevelLimit(device, access) ?? (accountAccess
-      ? `Remote Host settings limit this computer to ${accessLabel[device.access]}.`
-      : `Your access to this computer is ${accessLabel[device.access]}.`);
+      ? `Remote Host settings limit this device to ${accessLabel[device.access]}.`
+      : `Your access to this device is ${accessLabel[device.access]}.`);
   }
 }
 
 let confirmedTakeover: { deviceId: string; access: Access; sessionId: string } | undefined;
+
+let cameFrom: string | undefined;
+/** Where leaving a session goes: the page Connect was chosen on, or the device's own page after a fresh load. */
+export const leaveTarget = (id: string) => cameFrom ?? `/devices/${id}`;
 
 /** Entry point for every Connect button and palette item. */
 export function startConnect(id: string, access: Access, replaceSession?: string) {
@@ -50,6 +54,8 @@ export function startConnect(id: string, access: Access, replaceSession?: string
   if (getState().personal.fullscreen_on_start && document.fullscreenEnabled) {
     void document.documentElement.requestFullscreen().catch(() => {});
   }
+  // Switching devices from a session keeps the place the first one was started from.
+  if (!/^\/(connect|session)\//.test(window.location.pathname)) cameFrom = window.location.pathname + window.location.search;
   navigate(`/connect/${id}?access=${access}`);
 }
 
@@ -105,7 +111,7 @@ export function ConnectPage({ id, requestedAccess }: { id: string; requestedAcce
         <Text variant="heading" as="h1">
           This device isn't on the server any more
         </Text>
-        <Button onClick={() => navigate("/devices")}>Back to computers</Button>
+        <Button onClick={() => navigate("/devices")}>Back to devices</Button>
       </Centered>
     );
   }
@@ -116,7 +122,7 @@ export function ConnectPage({ id, requestedAccess }: { id: string; requestedAcce
     ? {
       icon: <HandIcon size={24} />,
       title: "Waiting for approval",
-      body: device.askFirst ? "Someone at this computer needs to allow this connection in Remote Host." : "The dashboard owner needs to approve this connection.",
+      body: device.askFirst ? "Someone at this device needs to allow this connection in Remote Host." : "Someone who manages this device needs to approve this connection.",
       timer: `${fmt(seconds)} so far`,
     }
     : {
@@ -137,7 +143,7 @@ export function ConnectPage({ id, requestedAccess }: { id: string; requestedAcce
             Couldn't connect to {device.name}
           </Text>
           <Text variant="secondary">{error}</Text>
-          {owner && <AppLink className="text-kumo-brand hover:underline" href="/settings/diagnostics">Troubleshoot</AppLink>}
+          {owner && <AppLink className="text-kumo-link hover:underline" href="/settings/diagnostics">Troubleshoot</AppLink>}
         </div>
         <div className="flex gap-2">
           <Button onClick={() => navigate(`/devices/${device.id}`)}>Back</Button>

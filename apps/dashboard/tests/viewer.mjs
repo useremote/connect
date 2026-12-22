@@ -5,7 +5,6 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { build } from "esbuild";
 import { chromium } from "playwright-core";
-import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
 
@@ -31,10 +30,18 @@ const bundle = await build({
       ] } }, displays: [
         { id:"0", label:"Desk", virtual:true, x:0, y:0, width:1920, height:1080, rotation:0 },
         { id:"2", label:"Wide", virtual:false, x:1920, y:0, width:1920, height:1080, rotation:0 }] };
-    setState({ me: { id: "owner", name: "Owner", initials: "O", email: "o@example.test", role: "User" }, devices: [device], sessionDefaults: { ...defaultSessionSettings, video_enhancement:"off" } });
+    setState({ me: { id: "owner", name: "Owner", initials: "O", email: "o@example.test", role: "User" }, devices: [device], sessionDefaults: defaultSessionSettings });
+    // Headless draws without a GPU: the plain canvas, except where a test brings its own renderer.
+    WebGlRenderer.create = async () => { throw new Error("no GPU"); };
+    // A computer with a mouse until a test turns the page into a phone.
+    const media = window.matchMedia.bind(window);
+    window.phone = false;
+    window.matchMedia = query => query === "(pointer: coarse)" ? { matches: window.phone } : media(query);
     window.timing = timing;
     window.WebGlRenderer = WebGlRenderer;
     window.setState = setState;
+    window.connectBackend = connectBackend;
+    window.mountStream = mountStream;
     window.getDevice = () => getState().devices[0];
     window.setOwner = owner => setState(s => ({ me: { ...s.me, role: owner ? "Owner" : "User", primaryOwner: owner } }));
     window.defaults = defaultSessionSettings;
@@ -259,15 +266,8 @@ viewerChecks: try {
     assert.equal(await dialog.getByRole("combobox", { name: "Orientation" }).textContent(), "Landscape");
     assert.equal(await dialog.getByRole("button", { name: "Apply" }).isDisabled(), true, "nothing to apply yet");
     if (process.env.VIEWER_CAPTURE) await page.screenshot({path: resolve(process.env.VIEWER_CAPTURE, "monitor-edit.png")});
-    // Advanced leaves for the session settings.
-    await dialog.getByRole("button", { name: "Advanced" }).click();
-    await page.getByRole("dialog", { name: "Session settings" }).waitFor();
-    await page.getByRole("dialog", { name: "Session settings" }).getByRole("button", { name: "Cancel" }).click();
-    await page.getByRole("dialog").waitFor({ state: "detached" });
+    assert.equal(await dialog.getByRole("button", { name: "Advanced" }).count(), 0, "the popup holds everything it edits");
     // A bad custom size cannot be applied.
-    await picker.click();
-    await menu.getByRole("button", { name: "Edit Virtual display 1" }).click();
-    await dialog.waitFor();
     await dialog.getByRole("combobox", { name: "Resolution" }).click();
     await page.getByRole("option", { name: "Custom" }).click();
     const size = dialog.getByRole("textbox", { name: "Resolution, custom size" });
@@ -467,10 +467,11 @@ viewerChecks: try {
   await page.evaluate(() => mount("full"));
   await page.locator("canvas").waitFor();
   assert.equal(await sockets(), 4, "mounting reuses the approved stream");
+  // A shortcut saved by an older version does nothing: the key goes to the computer as itself.
   await page.evaluate(() => setState({ sessionSettings: { test: { ...settings(), shortcut_key: "F8", shortcut_action: "Alt+Tab" } } }));
   const beforeShortcut = (await sent()).length;
   await page.locator("canvas").press("F8");
-  assert.deepEqual((await sent()).slice(beforeShortcut), ["down 18", "down 9", "up 9", "up 18"]);
+  assert.deepEqual((await sent()).slice(beforeShortcut), ["down 119", "up 119"]);
   await page.evaluate(() => unmount());
   await page.evaluate(async () => {
     const pending = connect("full").catch(e => e.message);
@@ -497,8 +498,8 @@ viewerChecks: try {
 
   // Adaptation: queueing lowers the bitrate by reconnecting and keeps the old picture until approval or new video.
   await page.evaluate(() => {
-    Object.assign(timing, { graceMs: 0, window: 2, downAfter: 2, cooldownMs: 0 });
-    setState({ streamStats: {}, sessionSettings: { test: { ...defaults, video_enhancement: "off", stream_bitrate_auto: false, stream_bitrate: 20000 } } });
+    Object.assign(timing, { graceMs: 0, window: 2, downAfter: 2, cooldownMs: 0, applyMs: 1e9 });
+    setState({ streamStats: {}, sessionSettings: { test: { ...defaults, stream_bitrate_auto: false, stream_bitrate: 20000 } } });
     autoPong = 0;
     mount("full");
   });
@@ -523,25 +524,14 @@ viewerChecks: try {
   await page.waitForFunction(() => window.stats().phase === "Connected");
   assert.equal(await page.locator("canvas").count(), 1, "the old picture is gone once the new one shows");
   await page.waitForFunction(() => window.stats().adapt?.held === "14 Mbps");
-  await page.evaluate(() => {
-    setState({ sessionSettings: { test: { ...settings(), stream_bitrate: 12000 } } });
-    autoPong = 400;
-  });
-  await page.waitForFunction(() => window.stats().telemetry?.queueDelayMs > 150);
-  await page.waitForTimeout(2200);
-  assert.equal(await sockets(), 8, "adaptation leaves pending bitrate edits for the viewer to apply");
   assert.equal(await page.evaluate(() => stats().adapt.ceilingKbps), 20000, "telemetry reports the applied ceiling");
-  await page.evaluate(() => {
-    setState({ sessionSettings: { test: { ...settings(), stream_bitrate: 20000 } } });
-    autoPong = 0;
-  });
+  await page.evaluate(() => { autoPong = 0; });
   await page.evaluate(() => Object.assign(timing, { graceMs: 1e9 }));
 
-  // Personal controls: a video change waits for Apply now, which restarts the stream with it.
+  // Personal controls: a change the stream takes only at its start restarts it once the choice has settled.
   {
     await page.getByRole("button", { name: "Stream settings" }).click();
-    assert.equal(await page.getByRole("status").filter({ hasText: /\S/ }).count(), 0, "no note while the stream is up to date");
-    assert.equal(await page.getByRole("switch", { name: "Adapt to the connection" }).count(), 0, "advanced options stay out of the popover");
+    assert.equal(await page.getByRole("button", { name: /Apply|Advanced|Session settings/ }).count(), 0, "nothing to apply and no other settings window");
     assert.equal(await page.getByRole("slider", { name: "Maximum bitrate" }).count(), 0);
     // Frame rate lists common rates and ends in Custom.
     await page.getByRole("combobox", { name: "Frame rate" }).click();
@@ -575,26 +565,28 @@ viewerChecks: try {
     assert.deepEqual(await page.evaluate(() => [settings().stream_preset, settings().stream_latency]), ["quality", "auto"]);
     assert.equal(await page.getByRole("button", { name: "Reset to automatic" }).isDisabled(), true);
     await presets.getByRole("button", { name: "Balanced" }).click();
-    // Access: the current level is marked, a change asks first and Cancel changes nothing.
-    assert.equal(await page.getByRole("button", { name: "Control", exact: true }).getAttribute("aria-pressed"), "true");
-    await page.getByRole("button", { name: "View only" }).click();
-    await page.getByRole("dialog", { name: "Switch to View only?" }).getByRole("button", { name: "Cancel" }).click();
-    assert.equal(await page.evaluate(() => stats().access), "user");
-    // Advanced options are set outside the popover: the popup holds them, not the toolbar.
-    await page.evaluate(() => setState({ sessionSettings: { test: { ...settings(), stream_adaptive: false, stream_bitrate_auto: false, stream_bitrate: 19000 } } }));
-    await page.getByRole("button", { name: "Stream settings" }).click();
-    // Both controls use three equal segments across the full field width.
-    const groups = ["Scaling mode", "Access level", "Preset"].map(name => page.getByRole("group", { name, exact: true }));
-    const [scalingBox, accessBox, presetBox] = await Promise.all(groups.map(group => group.boundingBox()));
-    assert.ok(Math.abs(scalingBox.width - accessBox.width) <= 1 && Math.abs(presetBox.width - accessBox.width) <= 1);
+    // Watch only asks for View only and back again, without a question.
+    const watch = page.getByRole("switch", { name: "Watch only" });
+    assert.equal(await watch.isChecked(), false);
+    await page.evaluate(() => { window.accessAsked = []; connectBackend({ mountStream, setSessionAccess: async (id, level) => { accessAsked.push([id, level]); } }); });
+    await watch.click();
+    await page.waitForFunction(() => accessAsked.length === 1);
+    assert.deepEqual(await page.evaluate(() => accessAsked[0]), ["s1", "view"]);
+    await page.evaluate(() => setState({ sessionSettings: { test: { ...settings(), stream_bitrate_auto: false, stream_bitrate: 19000 } } }));
+    // Both controls use equal segments across the full field width.
+    const groups = ["Scaling mode", "Preset"].map(name => page.getByRole("group", { name, exact: true }));
+    const [scalingBox, presetBox] = await Promise.all(groups.map(group => group.boundingBox()));
+    assert.ok(Math.abs(scalingBox.width - presetBox.width) <= 1);
     for (const group of groups) {
       const widths = await group.getByRole("button").evaluateAll(buttons => buttons.map(button => button.getBoundingClientRect().width));
-      assert.equal(widths.length, 3);
       assert.ok(Math.max(...widths) - Math.min(...widths) <= 1, `Segment widths: ${widths.join(", ")}`);
       assert.equal(await group.getByRole("button", { pressed: true }).count(), 1);
     }
-    assert.deepEqual(await groups[1].getByRole("button").allTextContents(), ["Administrative", "Control", "View only"]);
-    assert.deepEqual(await groups[2].getByRole("button").allTextContents(), ["Performance", "Balanced", "Quality"]);
+    assert.deepEqual(await groups[0].getByRole("button").allTextContents(), ["Fit", "Actual size"]);
+    assert.deepEqual(await groups[1].getByRole("button").allTextContents(), ["Performance", "Balanced", "Quality"]);
+    await page.getByRole("switch", { name: "Reverse scrolling" }).click();
+    assert.equal(await page.evaluate(() => settings().invert_wheel), true);
+    await page.getByRole("switch", { name: "Reverse scrolling" }).click();
     // Bitrate set by hand above shows as Manual.
     await page.getByRole("group", { name: "Bitrate" }).getByText("Manual", { exact: true }).waitFor();
     if (process.env.VIEWER_CAPTURE) {
@@ -609,20 +601,7 @@ viewerChecks: try {
       const orientation = page.getByRole("combobox", { name: "Orientation" });
       await page.evaluate(() => ws.receive({ displayId: 2 }));
       await page.waitForFunction(() => stats().displayId === 2);
-      assert.equal(await orientation.textContent(), "Landscape");
-      await orientation.click();
-      assert.equal(await page.getByRole("option", { name: /^Portrait$/ }).getAttribute("aria-disabled"), "true");
-      assert.equal(await page.getByRole("option", { name: /^Landscape$/ }).getAttribute("aria-disabled"), null);
-      await page.keyboard.press("Escape");
-      // The pointer is still on the select it opened: leave it first, so the hover is a new one.
-      await page.mouse.move(0, 0);
-      await orientation.hover();
-      await page.getByText("Only virtual displays can be turned.").waitFor();
-      assert.equal(await page.getByTestId("orientation-reason").count(), 0, "no note under the select");
-      // A monitor already at 1080 x 1920 is portrait without being asked.
-      await page.evaluate(() => setState(s => ({ devices: [{ ...s.devices[0], displays: s.devices[0].displays.map(d => d.id === "2" ? { ...d, width: 1080, height: 1920 } : d) }] })));
-      await page.waitForFunction(() => document.querySelector('[role=combobox][aria-label="Orientation"]')?.textContent === "Portrait");
-      await page.evaluate(() => setState(s => ({ devices: [{ ...s.devices[0], displays: s.devices[0].displays.map(d => d.id === "2" ? { ...d, width: 1920, height: 1080 } : d) }] })));
+      assert.equal(await orientation.count(), 0, "a physical monitor is not turned from here");
       // A virtual display, for the owner while the stream may change displays, can be turned and made any size.
       await page.evaluate(() => { setOwner(true); ws.receive({ displayId: 0 }); });
       await page.waitForFunction(() => stats().displayId === 0);
@@ -648,8 +627,9 @@ viewerChecks: try {
       await page.getByRole("option", { name: "1920 × 1080" }).click();
       assert.equal((await sent()).filter(line => line.startsWith("virtual edit")).length, editsAtStart + 2, "a physical monitor is never remade");
     }
-    await page.getByRole("button", { name: "Fill", exact: true }).click();
-    await page.waitForFunction(() => document.querySelector("canvas").classList.contains("object-cover"));
+    await page.getByRole("button", { name: "Actual size", exact: true }).click();
+    await page.waitForFunction(() => !document.querySelector("canvas").classList.contains("size-full"));
+    await page.getByRole("button", { name: "Fit", exact: true }).click();
     // Resolution: Custom reveals its box to the right of the select, never disabled, and every size is kept.
     const resolution = page.getByRole("combobox", { name: "Resolution" });
     await resolution.click();
@@ -669,68 +649,22 @@ viewerChecks: try {
     await typed.fill("sideways");
     await page.getByText("Enter a size such as 2560 x 1440.").waitFor();
     assert.deepEqual(await page.evaluate(() => [settings().stream_custom_width, settings().stream_custom_height]), [1600, 900], "an unusable size is never saved");
-    await typed.fill("1600 x 900");
-    assert.equal(await sockets(), 8, "pending controls leave the active stream running");
-    await page.getByText("Restart to apply.").waitFor();
+    assert.equal(await sockets(), 8, "a choice still being made leaves the stream running");
+    await page.evaluate(() => { timing.applyMs = 100; });
+    await typed.fill("1920 x 1080");
     if (process.env.VIEWER_CAPTURE) await page.screenshot({path: resolve(process.env.VIEWER_CAPTURE,"viewer-controls.png")});
-    await page.getByRole("button", { name: "Apply now" }).click();
     await page.waitForFunction(() => sockets.length === 9);
     const applied = await page.evaluate(() => ws.hello);
-    assert.equal(applied.stream_bitrate, 19000, "the new manual ceiling goes out on apply");
+    assert.equal(applied.stream_bitrate, 19000, "the new manual ceiling goes out with the restart");
     assert.equal(applied.stream_resolution, "custom");
-    assert.equal(applied.stream_custom_width, 1600);
-    assert.equal(applied.stream_custom_height, 900);
+    assert.equal(applied.stream_custom_width, 1920);
+    assert.equal(applied.stream_custom_height, 1080);
     assert.equal(applied.access, "user");
-    assert.equal(applied.stream_adaptive, false);
     await page.evaluate(all => ws.start("user", all), all);
     await page.waitForFunction(() => window.stats().phase === "Connected");
     await page.keyboard.press("Escape");
-    await page.evaluate(() => setState({ sessionSettings: { test: { ...settings(), shortcut_key: "F8", shortcut_action: "Alt+Tab" } } }));
-    await page.getByRole("button", { name: "Session settings" }).click();
-    const dialog = page.getByRole("dialog", { name: "Session settings" });
-    if (process.env.VIEWER_CAPTURE) { await dialog.waitFor(); await page.screenshot({path: resolve(process.env.VIEWER_CAPTURE, "session-settings.png")}); }
-    assert.equal(await dialog.getByRole("heading", { name: "Viewer settings backup" }).count(), 0, "Advanced starts closed");
-    await dialog.getByRole("button", { name: "Advanced" }).click();
-    await dialog.getByRole("heading", { name: "Viewer settings backup" }).waitFor();
-    assert.equal(await dialog.getByText("Preset", { exact: true }).count(), 0);
-    const [download] = await Promise.all([page.waitForEvent("download"), dialog.getByRole("button", { name: "Export settings" }).click()]);
-    const backup = JSON.parse(await readFile(await download.path(), "utf8"));
-    assert.equal(backup.format, "remote-viewer-v1");
-    assert.equal(backup.preferences.stream_bitrate, 19000);
-    assert.equal(backup.preferences.shortcut_key, undefined);
-    const file = dialog.locator('input[type="file"]');
-    const upload = preferences => file.setInputFiles({ name: "remote-viewer.json", mimeType: "application/json",
-      buffer: Buffer.from(JSON.stringify({ ...backup, preferences })) });
-    await upload({ video_codec: "hevc" });
-    await dialog.getByText("Choose a valid Remote viewer settings backup.").waitFor();
-    await upload({ stream_bitrate: 12000 });
-    await dialog.getByText(/Preferences imported/).waitFor();
-    assert.equal(await page.evaluate(() => settings().stream_bitrate), 12000);
-    // Remote shortcuts: the old single shortcut is the first row, a repeated key is refused, the reference lists them.
-    const bindings = () => page.evaluate(() => settings().shortcut_bindings);
-    assert.equal(await bindings(), "");
-    await dialog.getByRole("button", { name: "Add a shortcut" }).click();
-    assert.equal(await bindings(), '[{"trigger":"F8","action":"Alt+Tab"},{"trigger":"F7","action":"Alt+Tab"}]');
-    await dialog.getByRole("combobox", { name: "Shortcut 2 key" }).click();
-    await page.getByRole("option", { name: "F8", exact: true }).click();
-    await dialog.getByRole("alert").getByText(/F8 is already used.*not saved/).waitFor();
-    assert.equal(await bindings(), '[{"trigger":"F8","action":"Alt+Tab"},{"trigger":"F7","action":"Alt+Tab"}]');
-    await dialog.getByRole("combobox", { name: "Shortcut 2 key" }).click();
-    await page.getByRole("option", { name: "F9", exact: true }).click();
-    assert.equal(await dialog.getByRole("alert").count(), 0);
-    assert.equal(await page.evaluate(() => settings().shortcut_key), "off");
-    await dialog.getByRole("button", { name: "Keyboard shortcut reference" }).click();
-    const reference = page.getByRole("dialog", { name: "Keyboard shortcuts" });
-    await reference.getByRole("table", { name: "Remote shortcuts" }).getByText("F9").waitFor();
-    await reference.getByRole("table", { name: "Session shortcuts" }).getByText("Hold for 1 second to show the toolbar").waitFor();
-    await reference.getByRole("button", { name: "Done" }).click();
-    await reference.waitFor({ state: "hidden" });
-    await dialog.getByRole("button", { name: "Cancel" }).click();
-    assert.equal(await bindings(), "");
-    assert.equal(await page.evaluate(() => settings().shortcut_key), "F8");
-    assert.equal(await page.evaluate(() => settings().stream_bitrate), 19000);
     // ? opens the reference outside the picture; inside the picture it is typed on the computer instead.
-    await dialog.waitFor({ state: "hidden" });
+    await page.getByRole("dialog").waitFor({ state: "detached" });
     await page.evaluate(() => document.activeElement?.blur());
     await page.keyboard.press("?");
     await page.getByRole("dialog", { name: "Keyboard shortcuts" }).waitFor();
@@ -787,7 +721,8 @@ viewerChecks: try {
     await lock.click();
     await page.getByRole("button", { name: "Unlock mouse" }).waitFor();
     assert.equal(await page.evaluate(() => !!document.pointerLockElement), true);
-    assert.equal(await page.evaluate(() => window.lockRequests), 1, "only the button asked");
+    // Headless refuses unadjusted movement, so the button asks a second time without it.
+    assert.ok(await page.evaluate(() => window.lockRequests) <= 2, "only the button asked");
     // A locked mouse cannot click the toolbar. Esc, or the browser, gives it back.
     await page.evaluate(() => document.exitPointerLock());
     await page.getByRole("button", { name: "Lock mouse" }).waitFor();
@@ -819,9 +754,64 @@ viewerChecks: try {
   assert.equal(await page.evaluate(() => ws.hello.access), "user");
   await page.evaluate(() => unmount());
 
+  // A phone: a button brings up the keyboard, and fingers work as the mouse.
+  {
+    await page.evaluate(() => { phone = true; mount("full"); });
+    await page.waitForFunction(() => sockets.length === 12);
+    await page.evaluate(all => ws.start("user", all), all);
+    await page.locator("canvas").waitFor();
+    const field = page.getByRole("textbox", { name: "Type on the computer" });
+    await page.getByRole("button", { name: "Show keyboard" }).tap();
+    assert.equal(await field.evaluate(el => el === document.activeElement), true);
+    let from = (await sent()).length;
+    const since = async () => (await sent()).slice(from).filter(line => !line.startsWith("focus"));
+    await page.keyboard.insertText("Hi!");
+    assert.deepEqual(await since(), ["down 16", "down 72", "up 72", "up 16", "down 73", "up 73", "down 16", "down 49", "up 49", "up 16"]);
+    from = (await sent()).length;
+    await page.keyboard.press("Backspace");
+    await page.keyboard.press("Enter");
+    assert.deepEqual(await since(), ["down 8", "up 8", "down 13", "up 13"]);
+    from = (await sent()).length;
+    const touch = (type, id, x, y) => page.locator("canvas").dispatchEvent(type, { pointerType: "touch", pointerId: id, clientX: x, clientY: y, button: 0, isPrimary: id === 1 });
+    await page.evaluate(() => { document.querySelector("canvas").setPointerCapture = () => {}; });
+    // A tap clicks; holding still right-clicks; a drag holds the left button.
+    await touch("pointerdown", 1, 200, 300);
+    await touch("pointerup", 1, 200, 300);
+    assert.deepEqual((await since()).slice(1), ["press 1", "release 1"]);
+    assert.equal(await field.evaluate(el => el === document.activeElement), true, "a tap leaves the keyboard up");
+    from = (await sent()).length;
+    await touch("pointerdown", 1, 200, 300);
+    await page.waitForTimeout(700);
+    await touch("pointerup", 1, 200, 300);
+    assert.deepEqual((await since()).slice(1), ["press 3", "release 3"]);
+    from = (await sent()).length;
+    await touch("pointerdown", 1, 200, 300);
+    await touch("pointermove", 1, 260, 300);
+    await touch("pointerup", 1, 260, 300);
+    assert.deepEqual((await since()).filter(line => !line.startsWith("move")), ["press 1", "release 1"]);
+    // Two fingers scroll, and click nothing.
+    from = (await sent()).length;
+    await touch("pointerdown", 1, 200, 400);
+    await touch("pointerdown", 2, 240, 400);
+    await touch("pointermove", 1, 200, 300);
+    await touch("pointermove", 2, 240, 300);
+    await touch("pointerup", 1, 200, 300);
+    await touch("pointerup", 2, 240, 300);
+    assert.deepEqual((await since()).filter(line => !line.startsWith("move")), ["wheel -120", "wheel -120"]);
+    // Windows' secure screen: said plainly, with a way to ask for help.
+    await page.evaluate(() => ws.receive({ secureDesktop: "uac" }));
+    await page.getByText("Windows is asking for permission").waitFor();
+    await page.getByRole("button", { name: "Ask for help" }).waitFor();
+    await page.evaluate(() => ws.receive({ secureDesktop: null }));
+    await page.getByText("Windows is asking for permission").waitFor({ state: "detached" });
+    // View only offers no keyboard.
+    await page.evaluate(all => ws.receive({ access: "view", permissions: { ...all, input: false } }), all);
+    await page.getByRole("button", { name: /keyboard$/ }).waitFor({ state: "detached" });
+    await page.evaluate(() => { unmount(); phone = false; });
+  }
+
   // WebGL can skip a frame without rejecting draw(). The picture is ready only when afterDraw fires.
   await page.evaluate(() => {
-    setState({ sessionSettings: { test: { ...settings(), video_enhancement: "on" } } });
     WebGlRenderer.create = async () => ({
       setAlgo() {}, setOutputSize() {}, dispose() {},
       async draw(frame) {
@@ -831,7 +821,7 @@ viewerChecks: try {
     });
     mount("view");
   });
-  await page.waitForFunction(() => sockets.length === 12);
+  await page.waitForFunction(() => sockets.length === 13);
   await page.evaluate(() => ws.start("view"));
   await page.getByRole("status").getByText("Connecting").waitFor();
   assert.equal(await page.locator("canvas").count(), 0);
@@ -870,7 +860,7 @@ viewerChecks: try {
   {
     const front = on => page.evaluate(on => { document.hasFocus = () => on; window.dispatchEvent(new Event(on ? "focus" : "blur")); }, on);
     const live = { ...all };
-    await page.evaluate(() => setState({ streamStats: {}, sessionSettings: { test: { ...defaults, video_enhancement: "off", stream_bitrate_auto: false, stream_bitrate: 20000, stream_adaptive: true } },
+    await page.evaluate(() => setState({ streamStats: {}, sessionSettings: { test: { ...defaults, stream_bitrate_auto: false, stream_bitrate: 20000, stream_adaptive: true } },
       devices: [{ ...getDevice(), status: "online", health: { enabled: true, liveTune: true } }] }));
     const base = await sockets();
     await page.evaluate(() => mount("user"));

@@ -236,7 +236,7 @@ function ChannelSection({ locked }: { locked: boolean }) {
   };
 
   return (
-    <SettingsSection title="Updates" labels={["Installed version", "Update channel", ...CHANNELS.map(c => CHANNEL_INFO[c].label)]}>
+    <SettingsSection title="Updates">
       <SettingRow label="Installed version">
         <span className="text-base text-kumo-default">{check?.current && build ? buildLabel(check.current, build) : "Unknown"}</span>
       </SettingRow>

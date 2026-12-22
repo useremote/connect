@@ -22,9 +22,9 @@ const parseCustom = (value: string) => {
   return m ? { width: Number(m[1]), height: Number(m[2]) } : undefined;
 };
 
-/** The quick edits of one virtual display: size, refresh rate and orientation. Everything else is under Advanced. */
-function EditDisplayForm({ screen, label, onCancel, onAdvanced, onApply }: {
-  screen: Screen; label: string; onCancel: () => void; onAdvanced: () => void; onApply: (next: Screen) => void;
+/** The edits of one virtual display: size, refresh rate and orientation. */
+function EditDisplayForm({ screen, label, onCancel, onApply }: {
+  screen: Screen; label: string; onCancel: () => void; onApply: (next: Screen) => void;
 }) {
   const portal = useRef<HTMLDivElement>(null);
   // Sizes are named long side first, whichever way the display is turned.
@@ -89,7 +89,6 @@ function EditDisplayForm({ screen, label, onCancel, onAdvanced, onApply }: {
         </div>
       </div>
       <div className="flex items-center gap-2">
-        <Button onClick={onAdvanced}>Advanced</Button>
         <span className="flex-1" />
         <Button onClick={onCancel}>Cancel</Button>
         <Button variant="primary" disabled={!changed || !!problem || !!hzProblem} onClick={apply}>Apply</Button>
@@ -98,8 +97,8 @@ function EditDisplayForm({ screen, label, onCancel, onAdvanced, onApply }: {
   );
 }
 
-export function MonitorPicker({ id, selected, reason, offer, onAdvanced }: {
-  id: string; selected: number; reason: string; offer?: Health["virtualDisplay"]; onAdvanced: () => void;
+export function MonitorPicker({ id, selected, reason, offer }: {
+  id: string; selected: number; reason: string; offer?: Health["virtualDisplay"];
 }) {
   const me = useStore(s => s.me);
   const list = useStore(s => s.devices.find(d => d.id === id)?.displays);
@@ -213,7 +212,6 @@ export function MonitorPicker({ id, selected, reason, offer, onAdvanced }: {
         <Dialog size="sm" className="p-6">
           {editing && editScreen && <EditDisplayForm key={editing.stream} screen={editScreen} label={editing.label}
             onCancel={() => setEditOpen(false)}
-            onAdvanced={() => { setEditOpen(false); onAdvanced(); }}
             onApply={next => {
               setEditOpen(false);
               apply({ arrange: [next] });

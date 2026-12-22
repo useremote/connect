@@ -1,4 +1,4 @@
-import { Children, Fragment, createContext, useContext, useEffect, useState, type ReactNode } from "react";
+import { Children, Fragment, useEffect, useState, type ReactNode } from "react";
 import { Badge } from "@cloudflare/kumo/components/badge";
 import { Button, RefreshButton } from "@cloudflare/kumo/components/button";
 import { Dialog } from "@cloudflare/kumo/components/dialog";
@@ -263,25 +263,9 @@ export function ConfirmDialog({
   );
 }
 
-// ---------- settings search ----------
-// Rows register their label; sections hide when none of their rows match.
+// ---------- settings ----------
 
-const SearchContext = createContext("");
-
-export function SettingsSearchScope({ query, children }: { query: string; children: ReactNode }) {
-  return <SearchContext.Provider value={query.trim().toLowerCase()}>{children}</SearchContext.Provider>;
-}
-
-export function useSettingsMatch(...labels: (string | undefined)[]) {
-  const q = useContext(SearchContext);
-  return !q || labels.some((l) => l?.toLowerCase().includes(q));
-}
-
-export function SettingsSection({ title, description, labels, children, action }: { title: string; description?: string; labels: string[]; children: ReactNode; action?: ReactNode }) {
-  const q = useContext(SearchContext);
-  const sectionMatch = !q || title.toLowerCase().includes(q);
-  const anyRow = labels.some((l) => l.toLowerCase().includes(q));
-  if (!sectionMatch && !anyRow) return null;
+export function SettingsSection({ title, description, children, action }: { title: string; description?: string; children: ReactNode; action?: ReactNode }) {
   return (
     <section className="grid grid-cols-[minmax(0,1fr)] gap-3">
       <div className="flex min-h-7 items-end justify-between gap-2">
@@ -293,15 +277,12 @@ export function SettingsSection({ title, description, labels, children, action }
         </div>
         {action}
       </div>
-      <SearchContext.Provider value={sectionMatch ? "" : q}>
-        <Card>{children}</Card>
-      </SearchContext.Provider>
+      <Card>{children}</Card>
     </section>
   );
 }
 
 export function SettingRow({ label, help, tip, children }: { label: string; help?: string; tip?: string; children: ReactNode }) {
-  if (!useSettingsMatch(label, help, tip)) return null;
   return (
     <Row className="min-h-12 flex-wrap justify-between gap-x-4 gap-y-2">
       <div className="grid min-w-0 flex-1 basis-48 gap-0.5">
@@ -318,8 +299,7 @@ export function SettingRow({ label, help, tip, children }: { label: string; help
 }
 
 /**
- * The one Save for a settings page. It sits at the bottom of the window with no surface of its own, in line with the
- * content column, and appears while something is unsaved. `problem` explains why saving is blocked.
+ * The one Save for a settings page. It stays at the bottom of the window, in line with the content column, and appears while something is unsaved. `problem` explains why saving is blocked.
  */
 export function SaveBar({ dirty, saving, problem, onSave, onDiscard }: { dirty: boolean; saving?: boolean; problem?: string; onSave: () => void; onDiscard: () => void }) {
   if (!dirty && !saving && !problem) return null;
@@ -336,13 +316,12 @@ export function SaveBar({ dirty, saving, problem, onSave, onDiscard }: { dirty: 
   );
 }
 
-/** Rarely needed options. Closed until opened, or while a search is looking through them. */
-export function AdvancedSection({ children, forceOpen = false }: { children: ReactNode; forceOpen?: boolean }) {
+/** Rarely needed options, closed until opened. */
+export function AdvancedSection({ children }: { children: ReactNode }) {
   const [open, setOpen] = useState(false);
-  const shown = open || forceOpen;
   return (
-    <Collapsible.Root open={shown} onOpenChange={setOpen} className="grid gap-4">
-      <Collapsible.Trigger render={<Button variant="ghost" className="justify-self-start" icon={<CaretRightIcon className={shown ? "rotate-90" : undefined} />} />}>
+    <Collapsible.Root open={open} onOpenChange={setOpen} className="grid gap-4">
+      <Collapsible.Trigger render={<Button variant="ghost" className="justify-self-start" icon={<CaretRightIcon className={open ? "rotate-90" : undefined} />} />}>
         Advanced
       </Collapsible.Trigger>
       <Collapsible.Panel className="grid gap-6">{children}</Collapsible.Panel>
@@ -350,10 +329,3 @@ export function AdvancedSection({ children, forceOpen = false }: { children: Rea
   );
 }
 
-export function NoMatches({ query }: { query: string }) {
-  return (
-    <div className="rounded-lg border border-dashed border-kumo-line px-6 py-10 text-center text-base text-kumo-subtle">
-      No settings match “{query}”.
-    </div>
-  );
-}

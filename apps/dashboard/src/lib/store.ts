@@ -484,9 +484,6 @@ export const actions = {
     setState((s) => ({ sessionSettings: { ...s.sessionSettings, [deviceId]: changeSetting(s.sessionSettings[deviceId] ?? s.sessionDefaults, key, value) } }));
   },
 
-  restoreSessionSettings(deviceId: string, settings: SessionSettings) {
-    setState(s => ({ sessionSettings: { ...s.sessionSettings, [deviceId]: settings } }));
-  },
 
   clearSessionSettings(deviceId: string) {
     const sessionSettings = { ...state.sessionSettings };
@@ -494,31 +491,8 @@ export const actions = {
     setState({ sessionSettings });
   },
 
-  resetSessionSettings(deviceId: string) {
-    const before = state.sessionSettings[deviceId];
-    setState((s) => ({ sessionSettings: { ...s.sessionSettings, [deviceId]: { ...s.sessionDefaults } } }));
-    toasts.add({
-      title: "Session settings reset",
-      timeout: 5000,
-      actions: [
-        {
-          children: "Undo",
-          variant: "secondary",
-          size: "sm",
-          onClick: () => {
-            setState((s) => ({ sessionSettings: { ...s.sessionSettings, [deviceId]: before } }));
-            toasts.close();
-          },
-        },
-      ],
-    });
-  },
 };
 
 export function sessionSettingsFor(deviceId: string) {
   return state.sessionSettings[deviceId] ?? state.sessionDefaults;
-}
-
-export function differsFromDefaults(settings: SessionSettings, defaults: SessionSettings) {
-  return (Object.keys(defaults) as (keyof SessionSettings)[]).filter((k) => settings[k] !== defaults[k]).length;
 }

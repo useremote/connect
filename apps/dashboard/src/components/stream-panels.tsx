@@ -9,17 +9,17 @@ import { Text } from "@cloudflare/kumo/components/text";
 import { Tooltip } from "@cloudflare/kumo/components/tooltip";
 import { ArrowCounterClockwiseIcon, SlidersHorizontalIcon, SpeakerHighIcon, SpeakerSlashIcon, XIcon } from "@phosphor-icons/react";
 import { SelectWithCustom } from "@remote/ui/select-with-custom";
-import { hasPendingStreamSettings, restartStream, resumeStream, type ViewerStats } from "../lib/stream";
+import { resumeStream, type ViewerStats } from "../lib/stream";
 import { isOwnerAccount } from "../lib/owner";
-import { actions, failed, toasts, useStore } from "../lib/store";
+import { actions, failed, useStore } from "../lib/store";
 import { backend } from "../lib/backend";
-import { accessAtMost, accessLabel, accessModes } from "../lib/access";
+import { accessAtMost, accessLabel } from "../lib/access";
 import { hostLevelLimit } from "../pages/connect";
-import { ConfirmDialog } from "./common";
+import { cx } from "./common";
 import { CustomSelect } from "./custom-select";
 import { PRESET_HELP, PRESET_OPTIONS, sessionFields } from "../lib/settings";
 import { AUTOMATIC, automatic, isManual, OVERRIDE_KEYS, overrideNote, presetOf, type LiveStream } from "../lib/stream-policy";
-import { OrientationControl, ResolutionControl } from "./stream-display-controls";
+import { OrientationControl, ResolutionControl, useStreamedDisplay } from "./stream-display-controls";
 import type { Access, SessionSettings } from "../lib/types";
 
 type Row = [label: string, value: string | undefined];
@@ -59,7 +59,7 @@ export function StreamStatsPanel({ stats, onClose }: { stats: ViewerStats | unde
     ["Decode time", ms(t?.decodeMs)],
     ["Arrival jitter", ms(t?.jitterMs)],
     ["Dropped frames", t && String(t.droppedTotal)],
-    ["Adaptation", stats?.adapt ? (stats.adapt.enabled ? stats.adapt.held ?? "Full quality" : "Off") : undefined],
+    ["Adaptation", stats?.adapt ? stats.adapt.held ?? "Full quality" : undefined],
   ];
   if (owner) {
     details.push(
@@ -173,12 +173,6 @@ function OverrideField({ label, manual, note, onReset, children }: { label: stri
   );
 }
 
-const accessText: Record<Access, string> = {
-  view: "You can watch. Keyboard and mouse input stop.",
-  user: "Keyboard and mouse work. Elevated keys and administrator windows stay off.",
-  full: "Keyboard and mouse work, including elevated keys and administrator windows when the computer allows them.",
-};
-
 /** The levels this person may pick now, each with the reason it is off, or an empty string. */
 function useAccessLevels(deviceId: string, stats: ViewerStats | undefined) {
   const device = useStore(st => st.devices.find(d => d.id === deviceId));
@@ -191,48 +185,44 @@ function useAccessLevels(deviceId: string, stats: ViewerStats | undefined) {
 const segmentTrack = "grid grid-cols-3 gap-1 rounded-xl bg-kumo-tint p-1";
 const segmentButton = "h-8 w-full min-w-0 justify-center whitespace-nowrap rounded-lg px-1 text-sm aria-pressed:bg-kumo-base aria-pressed:text-kumo-default aria-pressed:shadow-sm aria-pressed:ring aria-pressed:ring-kumo-line";
 
-const scalingOptions = [
-  ["fit", "Fit"], ["fill", "Fill"], ["native", "Actual size"],
-] as const;
-
-/** The three session levels as buttons. Picking one opens a confirmation, which the caller owns. */
-function AccessControl({ stats, reasonFor, onPick }: { stats: ViewerStats | undefined; reasonFor: (level: Access) => string; onPick: (level: Access) => void }) {
-  const current = stats?.access;
+/** "Watch only" stops your keyboard and mouse. Turning it off goes back to what you had. */
+function WatchOnly({ deviceId, stats }: { deviceId: string; stats: ViewerStats | undefined }) {
+  const reasonFor = useAccessLevels(deviceId, stats);
+  const before = useRef<Access>("user");
+  const [busy, setBusy] = useState(false);
+  const watching = stats?.access === "view";
+  if (stats?.access && stats.access !== "view") before.current = stats.access;
+  const target: Access = watching ? before.current : "view";
+  const reason = reasonFor(target);
   return (
-    <Field label="Access">
-      <div role="group" aria-label="Access level" className={segmentTrack}>
-        {accessModes.map(level => (
-          <Button key={level} size="sm" variant="ghost" aria-pressed={current === level}
-            className={segmentButton}
-            disabled={!!reasonFor(level)} title={reasonFor(level) || undefined} onClick={() => { if (current !== level) onPick(level); }}>
-            {accessLabel[level]}
-          </Button>
-        ))}
-      </div>
-    </Field>
+    <div className="grid gap-1">
+      <label className="flex items-center justify-between gap-3 text-sm text-kumo-default">
+        Watch only
+        <Switch aria-label="Watch only" checked={watching} disabled={busy || !!reason} onCheckedChange={async () => {
+          if (!stats?.sessionId) return;
+          setBusy(true);
+          try {
+            await backend.setSessionAccess(stats.sessionId, target);
+          } catch (e) {
+            failed(watching ? "Couldn't turn your keyboard and mouse back on" : "Couldn't switch to watching only", e);
+          }
+          setBusy(false);
+        }} />
+      </label>
+      {reason && <span className="text-xs text-kumo-subtle">{reason}</span>}
+    </div>
   );
 }
 
-/** Basic stream controls in the toolbar: picture, scaling, sound and access. Everything else is under Advanced. */
-export function StreamControls({ deviceId, stats, onAdvanced }: { deviceId: string; stats: ViewerStats | undefined; onAdvanced: () => void }) {
+const scalingOptions = [["fit", "Fit"], ["native", "Actual size"]] as const;
+
+/** The stream controls in the toolbar. Changes apply to this device and are remembered in this browser. */
+export function StreamControls({ deviceId, stats }: { deviceId: string; stats: ViewerStats | undefined }) {
   const s = useStore(st => st.sessionSettings[deviceId] ?? st.sessionDefaults);
   const selectPortal = useRef<HTMLDivElement>(null);
-  const [open, setOpen] = useState(false);
-  const [target, setTarget] = useState<Access>();
-  const reasonFor = useAccessLevels(deviceId, stats);
-  const switchTo = async () => {
-    if (!target || !stats?.sessionId) return;
-    try {
-      await backend.setSessionAccess(stats.sessionId, target);
-      toasts.add({ title: `Switching to ${accessLabel[target]}`, timeout: 5000 });
-    } catch (e) {
-      failed("Couldn't change the access level", e);
-    }
-  };
+  const { display } = useStreamedDisplay(deviceId, stats);
   const set = <K extends keyof SessionSettings>(key: K, value: SessionSettings[K]) => actions.setSessionSetting(deviceId, key, value);
   const setMany = (entries: Record<string, unknown>) => { for (const [k, v] of Object.entries(entries)) set(k as keyof SessionSettings, v as never); };
-  // Resolution and frame rate reach the host only when the stream starts again.
-  const pending = hasPendingStreamSettings(stats, s);
   const preset = presetOf(s);
   // What the running stream uses, for the notes under each setting.
   const live: LiveStream | undefined = stats?.phase === "Connected" ? {
@@ -243,8 +233,7 @@ export function StreamControls({ deviceId, stats, onAdvanced }: { deviceId: stri
   const anyManual = OVERRIDE_KEYS.some(k => isManual(k, s));
   const bitrate = sessionFields.find(f => f.key === "stream_bitrate")!;
   return (
-    <>
-    <Popover open={open} onOpenChange={setOpen}>
+    <Popover>
       <Tooltip content="Stream settings" side="bottom" render={<Popover.Trigger render={<Button variant="ghost" shape="square" aria-label="Stream settings" icon={<SlidersHorizontalIcon />} />} />} />
       {/* The panel never runs past the window, also before the popover has measured the room it has. */}
       <Popover.Content side="bottom" align="end" className="flex max-h-[min(var(--available-height,100dvh),calc(100dvh-3.5rem))] w-[22rem] max-w-[calc(100vw-2rem)] flex-col p-0 motion-reduce:transition-none">
@@ -268,9 +257,10 @@ export function StreamControls({ deviceId, stats, onAdvanced }: { deviceId: stri
             <OverrideField label="Resolution" {...override("stream_resolution")}>
               <ResolutionControl deviceId={deviceId} stats={stats} s={s} container={selectPortal} />
             </OverrideField>
-            <Field label="Orientation">
+            {/* Only a virtual display can be turned. */}
+            {display?.virtual && <Field label="Orientation">
               <OrientationControl deviceId={deviceId} stats={stats} container={selectPortal} />
-            </Field>
+            </Field>}
             <OverrideField label="Frame rate" {...override("stream_fps")}>
               <CustomSelect field={sessionFields.find(f => f.key === "stream_fps")!} container={selectPortal} className="w-full" value={s.stream_fps} onChange={v => set("stream_fps", Number(v))} />
             </OverrideField>
@@ -290,9 +280,9 @@ export function StreamControls({ deviceId, stats, onAdvanced }: { deviceId: stri
                 onValueChange={v => set("stream_latency", String(v))} />
             </OverrideField>
             <Field label="Scaling">
-              <div role="group" aria-label="Scaling mode" className={segmentTrack}>
+              <div role="group" aria-label="Scaling mode" className={cx(segmentTrack, "grid-cols-2")}>
                   {scalingOptions.map(([value, label]) => (
-                    <Button key={value} variant="ghost" size="sm" className={segmentButton} aria-pressed={s.stream_scale === value}
+                    <Button key={value} variant="ghost" size="sm" className={segmentButton} aria-pressed={(s.stream_scale === "native") === (value === "native")}
                       onClick={() => set("stream_scale", value)}>{label}</Button>
                   ))}
               </div>
@@ -305,24 +295,14 @@ export function StreamControls({ deviceId, stats, onAdvanced }: { deviceId: stri
                   icon={s.playback_muted ? <SpeakerSlashIcon /> : <SpeakerHighIcon />} onClick={() => set("playback_muted", !s.playback_muted)} />
               </div>
             </Field>
-            <AccessControl stats={stats} reasonFor={reasonFor} onPick={level => { setOpen(false); setTarget(level); }} />
-          </div>
-          <div className="flex items-center justify-between gap-3 border-t border-kumo-line px-4 py-3">
-            <span className="text-sm text-kumo-subtle" role="status">{pending ? "Restart to apply." : ""}</span>
-            <div className="flex items-center gap-2">
-              <Button size="sm" onClick={() => { setOpen(false); onAdvanced(); }}>Advanced</Button>
-              <Button size="sm" variant="primary" disabled={!pending} onClick={() => restartStream(deviceId)}>
-                Apply now
-              </Button>
-            </div>
+            <label className="flex items-center justify-between gap-3 text-sm text-kumo-default">
+              Reverse scrolling
+              <Switch aria-label="Reverse scrolling" checked={s.invert_wheel} onCheckedChange={on => set("invert_wheel", on)} />
+            </label>
+            <WatchOnly deviceId={deviceId} stats={stats} />
           </div>
         </div>
       </Popover.Content>
     </Popover>
-    <ConfirmDialog open={!!target} onOpenChange={o => !o && setTarget(undefined)} tone="primary"
-      title={`Switch to ${target ? accessLabel[target] : "this level"}?`}
-      description={target && `${accessText[target]} The stream restarts. Raising the level may ask you to confirm it's you.`}
-      confirm="Switch" onConfirm={() => void switchTo()} />
-    </>
   );
 }

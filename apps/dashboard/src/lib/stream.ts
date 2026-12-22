@@ -1,7 +1,7 @@
 import { deviceById, getState, sessionSettingsFor, setState, toasts } from "./store";
-import type { Access, SessionSettings, StreamPermissions, StreamStats } from "./types";
+import type { Access, SessionSettings, SecureDesktop, StreamPermissions, StreamStats } from "./types";
 import { accessAtMost, isAccess } from "./access";
-import { bindingFor, bindingsOf, comboLines, type Binding } from "./shortcuts";
+import { comboLines } from "./shortcuts";
 import { transferMessage } from "./transfer";
 import { StreamMeter, type TelemetrySample } from "./stream-telemetry";
 import { Adapter, autoBitrateKbps, type AdaptOverrides, type Pressure } from "./stream-adapt";
@@ -10,6 +10,7 @@ import { HELD_REASON, tuneLine } from "./stream-focus";
 import { isOwnerAccount } from "./owner";
 import { COLOR_PROFILES, readEngineStats, streamBitratePreset, STREAM_RESTART_CLOSE, type ColorProfile, type DecoderReport, type EngineStats } from "@remote/engine-client";
 import { RelativeMotion } from "./relative-motion";
+import { touchGestures } from "./touch-gestures";
 
 export type ViewerPhase = "Connecting" | "Approval" | "Connected" | "Adapting" | "Reconnecting" | "Paused" | "Disconnected";
 
@@ -44,6 +45,8 @@ export interface ViewerStats extends StreamStats {
   /** Whether this browser offers hardware decoding for the codec. Undefined until known. */
   hardwareDecode?: boolean;
   network?: NetworkHint;
+  /** A Windows screen that takes no remote input is showing: the server drops it until the screen is gone. */
+  secureDesktop?: SecureDesktop | null;
   /** `videoKey` of the settings this stream started with. */
   applied?: string;
   /** The host changes bitrate, frame rate and size on this running stream, so adapting does not reconnect. */
@@ -59,7 +62,6 @@ export interface ViewerStats extends StreamStats {
   /** The stream ended after its retries ran out for a reason that can pass, such as the host going offline. */
   retryable?: boolean;
   adapt?: {
-    enabled: boolean;
     /** The ceiling adaptation works under, in kbps. */
     ceilingKbps: number;
     /** The bitrate adaptation holds the stream at now, in kbps. */
@@ -79,11 +81,11 @@ export function videoKey(s: SessionSettings) {
     : s.stream_resolution === "fixed" ? [s.stream_height, s.stream_aspect] : [];
   const bitrate = s.stream_bitrate_auto ? streamBitratePreset(s) : s.stream_bitrate;
   // The preset decides Automatic's resolution ceiling, bitrate share and codec order at the start of a stream.
-  return JSON.stringify([s.stream_preset, s.stream_resolution, dimensions, s.stream_fps, bitrate, s.power_save, s.tearing_enabled]);
+  return JSON.stringify([s.stream_preset, s.stream_resolution, dimensions, s.stream_fps, bitrate]);
 }
 
 export function hasPendingStreamSettings(stats: ViewerStats | undefined, settings: SessionSettings) {
-  return stats?.phase === "Connected" && (stats.applied !== videoKey(settings) || (!settings.stream_adaptive && !!stats.adapt?.held));
+  return stats?.phase === "Connected" && stats.applied !== videoKey(settings);
 }
 
 export type Participant = { id: string; name: string; seat: "control" | "view"; you?: boolean };
@@ -267,9 +269,21 @@ export function sendKeys(id: string, combo: string) {
   for (const line of lines) p.send(line);
 }
 
+/** Keys and text typed somewhere other than the picture, such as a phone's keyboard. Dropped without control. */
+export function sendInput(id: string, lines: string[]) {
+  const p = players.get(id);
+  if (!p || p.access === "view" || !p.permissions.input) return;
+  for (const line of lines) p.send(line);
+}
+
+/** A phone or tablet: no video enhancement there, which costs battery. */
+const touchDevice = () => window.matchMedia("(pointer: coarse)").matches;
+/** A Mac's Command key does what Ctrl does on the computer. */
+const apple = () => /Mac|iPhone|iPad/.test(navigator.userAgent);
+
 /** Where a pointer lands on the remote screen, 0 to 10000 on each axis, for the canvas's object-fit. */
-export function pointerTarget(clientX: number, clientY: number, rect: { left: number; top: number; width: number; height: number }, width: number, height: number, cover: boolean) {
-  const scale = (cover ? Math.max : Math.min)(rect.width / width, rect.height / height);
+export function pointerTarget(clientX: number, clientY: number, rect: { left: number; top: number; width: number; height: number }, width: number, height: number) {
+  const scale = Math.min(rect.width / width, rect.height / height);
   const coordinate = (p: number, size: number, pixels: number) => Math.round(10000 * Math.min(1, Math.max(0, .5 + (p - size / 2) / (pixels * scale))));
   return [coordinate(clientX - rect.left, rect.width, width), coordinate(clientY - rect.top, rect.height, height)] as const;
 }
@@ -296,14 +310,7 @@ function input(id: string, player: Player) {
     }
     if (!allowed() || e.keyCode < 8 || e.keyCode > 254 || e.repeat || e.isComposing) return;
     e.preventDefault();
-    let hit: Binding | undefined;
-    if (e.type === "keydown" && player.access !== "view" && player.permissions.elevated &&
-        (hit = bindingFor(bindingsOf(prefs()), e, held.size))) {
-      shortcuts.add(e.code);
-      sendKeys(id, hit.action);
-      return;
-    }
-    const vk = prefs().cmd_ctrl_swap ? ({ 17: 91, 91: 17, 93: 17 } as Record<number, number>)[e.keyCode] ?? e.keyCode : e.keyCode;
+    const vk = apple() ? ({ 17: 91, 91: 17, 93: 17 } as Record<number, number>)[e.keyCode] ?? e.keyCode : e.keyCode;
     if (e.type === "keydown") held.add(vk);
     else held.delete(vk);
     send((e.type === "keydown" ? "down " : "up ") + vk);
@@ -312,6 +319,7 @@ function input(id: string, player: Player) {
   const motion = new RelativeMotion();
   document.addEventListener("pointerlockchange", motion.reset);
   canvas.onblur = () => {
+    touch.cancel();
     motion.reset();
     if (allowed()) {
       for (const vk of held) send("up " + vk);
@@ -322,23 +330,31 @@ function input(id: string, player: Player) {
     buttons.clear();
   };
   canvas.oncontextmenu = e => { if (allowed()) e.preventDefault(); };
+  const point = (x: number, y: number) => {
+    const [px, py] = pointerTarget(x, y, canvas.getBoundingClientRect(), canvas.width, canvas.height);
+    send("move " + px + " " + py);
+  };
   const move = (e: PointerEvent) => {
     if (!allowed()) return;
-    const s = prefs();
     if (document.pointerLockElement) {
-      const [mx, my] = motion.move(e.movementX, e.movementY, Math.min(3, Math.max(0.1, s.mouse_sensitivity)));
+      const [mx, my] = motion.move(e.movementX, e.movementY, 1);
       if (mx || my) send("relative " + mx + " " + my);
     } else {
       motion.reset();
-      const [px, py] = pointerTarget(e.clientX, e.clientY, canvas.getBoundingClientRect(), canvas.width, canvas.height, s.stream_scale === "fill");
-      send("move " + px + " " + py);
+      point(e.clientX, e.clientY);
     }
   };
-  canvas.onpointermove = move;
+  const touch = touchGestures({ point, send, allowed, wheel: down => scroll(down) });
+  const scroll = (down: boolean) => send("wheel " + (down ? 1 : -1) * (prefs().invert_wheel ? 120 : -120));
+  canvas.onpointermove = e => e.pointerType === "touch" ? touch.move(e) : move(e);
   canvas.onpointerdown = e => {
-    canvas.focus();
+    // A tap must not take the focus from the phone's keyboard, which would put it away.
+    const typing = e.pointerType === "touch" && document.activeElement?.hasAttribute("data-touch-keyboard");
+    if (typing) e.preventDefault();
+    else canvas.focus({ preventScroll: true });
     if (!allowed()) return;
     canvas.setPointerCapture(e.pointerId);
+    if (e.pointerType === "touch") return touch.down(e);
     move(e);
     if (e.button >= 0 && e.button <= 4) {
       buttons.add(e.button + 1);
@@ -346,16 +362,18 @@ function input(id: string, player: Player) {
     }
   };
   canvas.onpointerup = e => {
+    if (e.pointerType === "touch") return touch.up(e);
     if (buttons.delete(e.button + 1) && allowed()) send("release " + (e.button + 1));
   };
-  canvas.onpointercancel = () => canvas.blur();
+  canvas.onpointercancel = e => e.pointerType === "touch" ? touch.cancel() : canvas.blur();
   canvas.onwheel = e => {
     if (!allowed()) return;
     e.preventDefault();
-    send("wheel " + Math.sign(e.deltaY) * (prefs().invert_wheel ? 120 : -120));
+    if (e.deltaY) scroll(e.deltaY > 0);
   };
   /** Input was revoked: forget what is held. The server refuses input now, so nothing is sent. */
   return () => {
+    touch.forget();
     shortcuts.clear();
     held.clear();
     buttons.clear();
@@ -364,9 +382,8 @@ function input(id: string, player: Player) {
   };
 }
 
-const scaleClass: Record<string, string> = {
+const scaleClass: Record<"fit" | "native", string> = {
   fit: "block size-full touch-none object-contain",
-  fill: "block size-full touch-none object-cover",
   native: "m-auto block shrink-0 touch-none",
 };
 
@@ -411,18 +428,14 @@ async function openStream(id: string, requestedAccess: Access, signal?: AbortSig
   const screenWidth = Math.round(innerWidth * devicePixelRatio), screenHeight = Math.round(innerHeight * devicePixelRatio);
   const decoders = await decoderReport(screenWidth, screenHeight, prefs.stream_fps || 60,
     prefs.stream_bitrate_auto ? autoBitrateKbps(screenWidth, screenHeight, streamBitratePreset(prefs)) : prefs.stream_bitrate);
-  const algorithm = () => {
-    const settings = sessionSettingsFor(id);
-    if (settings.power_save || settings.video_enhancement !== "on") return "off";
-    return settings.video_enhancement_algo === "auto" ? "gl-fsr1" : settings.video_enhancement_algo;
-  };
+  const algorithm = () => touchDevice() ? "off" : "gl-fsr1";
   let canvas = document.createElement("canvas");
   let renderer;
   if (algorithm() !== "off") {
     try {
       const { WebGlRenderer } = await import("../../../../engine/backend/headless/stream/renderers/WebGlRenderer.js");
       renderer = await WebGlRenderer.create(canvas, {
-        algo: algorithm(), desynchronized: prefs.tearing_enabled,
+        algo: algorithm(), desynchronized: true,
         videoCodec: device?.settings.video_codec ?? "h264", yuv444: false,
       });
     } catch {
@@ -438,7 +451,7 @@ async function openStream(id: string, requestedAccess: Access, signal?: AbortSig
     socket.binaryType = "arraybuffer";
     canvas.setAttribute("aria-label", "Remote desktop");
     canvas.tabIndex = 0;
-    const ctx = gpu ? null : canvas.getContext("2d", { alpha: false, desynchronized: prefs.tearing_enabled })!;
+    const ctx = gpu ? null : canvas.getContext("2d", { alpha: false, desynchronized: true })!;
     let started = false, closed = false, pending = false, keep = false;
     let interval: ReturnType<typeof setInterval> | undefined;
     let displayId = device?.settings.displayId;
@@ -463,6 +476,7 @@ async function openStream(id: string, requestedAccess: Access, signal?: AbortSig
     // The server lowers and then pauses a tab that stays away, by the time it was last in front, so it is told when
     // the tab goes and comes back. Only changes are sent: a new stream starts as in front.
     let throttled = false, reportedFront = true;
+    let secureDesktop: SecureDesktop | null = device?.health?.secureDesktop ?? null;
     let shared = false, restricted = false, participants: Participant[] | undefined, byComputer = false;
     function syncFocus() {
       const front = tabInFront();
@@ -475,7 +489,6 @@ async function openStream(id: string, requestedAccess: Access, signal?: AbortSig
     window.addEventListener("blur", syncFocus);
 
     function stats(): ViewerStats {
-      const s = sessionSettingsFor(id);
       const t = telemetry;
       return {
         phase: "Connected", connection: "WebSocket", codec: codecNames[codec] ?? codec, decoder: "WebCodecs", colorFormat,
@@ -483,11 +496,11 @@ async function openStream(id: string, requestedAccess: Access, signal?: AbortSig
         fps: t?.shownFps, bitrate: t ? (t.receivedKbps / 1000).toFixed(2) + " Mbps" : undefined,
         droppedFrames: t ? String(t.droppedTotal) : undefined, latencyMs: t?.rttMs,
         displayId, sessionId, access: player.access, permissions: player.permissions, audioAvailable: !!audio && player.permissions.audio,
-        telemetry: t, startupMs, hardwareDecode, network: networkHint(), applied: settingsKey, liveTune: player.liveTune, throttled, shared, restricted, participants,
+        telemetry: t, startupMs, hardwareDecode, network: networkHint(), applied: settingsKey, liveTune: player.liveTune, throttled, shared, restricted, participants, secureDesktop,
         // A report older than a few polls is stale: the overlay closed, the host stopped answering or the display changed.
         engine: engineStats && performance.now() - engineStats.at < 5000 ? engineStats.stats : undefined,
         adapt: adapter && {
-          enabled: s.stream_adaptive, ceilingKbps: adapter.limits.ceilingKbps, kbps: adapter.tune().kbps, peakFps: adapter.observedFps, manualCeiling: !prefs.stream_bitrate_auto,
+          ceilingKbps: adapter.limits.ceilingKbps, kbps: adapter.tune().kbps, peakFps: adapter.observedFps, manualCeiling: !prefs.stream_bitrate_auto,
           held: adapter.describe(), pressure: adapter.pressure,
         },
       };
@@ -523,13 +536,8 @@ async function openStream(id: string, requestedAccess: Access, signal?: AbortSig
       // Latency changes the delay budget of a running stream. The preset is part of the stream's settings (videoKey),
       // so while this adapter serves the stream it is still the preset the adapter started with.
       if (videoKey(saved) === settingsKey) adapter.policy = policyFor(saved);
-      if (document.hidden || throttled || !saved.stream_adaptive || videoKey(saved) !== settingsKey) {
+      if (document.hidden || throttled || videoKey(saved) !== settingsKey) {
         adapter.connected(now);
-        // Adaptation switched off while the stream is lowered: a host that can, goes back to full quality at once.
-        if (player.liveTune && !saved.stream_adaptive && adapter.adapted && videoKey(saved) === settingsKey) {
-          adapter.reset();
-          player.send(tuneLine(adapter.tune()));
-        }
       } else if (adapter.next(telemetry, now)) {
         if (player.liveTune) player.send(tuneLine(adapter.tune()));
         else player.onRestart("adapt");
@@ -570,7 +578,7 @@ async function openStream(id: string, requestedAccess: Access, signal?: AbortSig
       send(line) { if (socket.readyState === WebSocket.OPEN) socket.send(line); },
       apply() {
         const s = sessionSettingsFor(id);
-        const mode = s.stream_scale in scaleClass ? s.stream_scale : "fit";
+        const mode = s.stream_scale === "native" ? "native" : "fit";
         canvas.className = scaleClass[mode];
         canvas.style.width = mode === "native" && decodedWidth ? decodedWidth / devicePixelRatio + "px" : "";
         canvas.style.height = mode === "native" && decodedHeight ? decodedHeight / devicePixelRatio + "px" : "";
@@ -586,10 +594,7 @@ async function openStream(id: string, requestedAccess: Access, signal?: AbortSig
       const box = canvas.parentElement ?? canvas;
       const w = (box.clientWidth || innerWidth) * devicePixelRatio, h = (box.clientHeight || innerHeight) * devicePixelRatio;
       if (s.stream_scale === "native" && decodedWidth) [outWidth, outHeight] = [decodedWidth, decodedHeight];
-      else if (s.stream_scale === "fill" && decodedWidth) {
-        const k = Math.max(w / decodedWidth, h / decodedHeight);
-        [outWidth, outHeight] = [Math.round(decodedWidth * k), Math.round(decodedHeight * k)];
-      } else [outWidth, outHeight] = [Math.round(w), Math.round(h)];
+      else [outWidth, outHeight] = [Math.round(w), Math.round(h)];
       gpu.setOutputSize(outWidth, outHeight);
     }
     const resize = new ResizeObserver(measure);
@@ -698,7 +703,7 @@ async function openStream(id: string, requestedAccess: Access, signal?: AbortSig
       awaitingKeyframe = true;
       waiting?.close();
       waiting = undefined;
-      const config: VideoDecoderConfig = { codec: codecStrings[profile ?? codec], optimizeForLatency: !prefs.power_save };
+      const config: VideoDecoderConfig = { codec: codecStrings[profile ?? codec], optimizeForLatency: true };
       try {
         if (decoderConfigured) decoder.reset();
         decoder.configure(config);
@@ -748,7 +753,7 @@ async function openStream(id: string, requestedAccess: Access, signal?: AbortSig
     players.set(id, player);
     signal?.addEventListener("abort", cancel, { once: true });
     // The mode asked for travels with the settings; the server lowers it to what this person may use.
-    const held = prefs.stream_adaptive && !liveHost ? adaptation?.controller.overrides() : undefined;
+    const held = !liveHost ? adaptation?.controller.overrides() : undefined;
     socket.onopen = () => socket.send(JSON.stringify({
       ...handshakePrefs(prefs, held ?? {}),
       screenWidth, screenHeight, access: requestedAccess, decoders, replaceSession,
@@ -784,6 +789,11 @@ async function openStream(id: string, requestedAccess: Access, signal?: AbortSig
           return;
         }
         if ("transfer" in intro) return transferMessage(id, socket, intro.transfer);
+        if ("secureDesktop" in intro) {
+          secureDesktop = intro.secureDesktop === "uac" || intro.secureDesktop === "locked" || intro.secureDesktop === "other" ? intro.secureDesktop : null;
+          // Said on its own once the stream runs; before that it can also travel with the first message.
+          if (!("codec" in intro)) return report();
+        }
         if ("engineStats" in intro) {
           const read = readEngineStats(intro.engineStats);
           if (read) engineStats = { stats: read, at: performance.now() };
@@ -840,7 +850,7 @@ async function openStream(id: string, requestedAccess: Access, signal?: AbortSig
         setPermissions(permissions);
         // A stream that reconnects in the middle of an adapted one starts at full quality: ask for the lowered one again.
         const kept = adapters.get(id);
-        if (player.liveTune && prefs.stream_adaptive && kept?.settingsKey === settingsKey && kept.controller.adapted) player.send(tuneLine(kept.controller.tune()));
+        if (player.liveTune && kept?.settingsKey === settingsKey && kept.controller.adapted) player.send(tuneLine(kept.controller.tune()));
         syncFocus();
         return;
       }

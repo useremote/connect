@@ -1,6 +1,6 @@
 // What draws the settings controls. Keys and defaults come from types.ts.
 
-import type { SettingScope, SettingValue } from "./types.js";
+import type { SettingValue } from "./types.js";
 import { automatic, OVERRIDE_KEYS, overrideNote, type LiveStream } from "./stream-policy.ts";
 
 type Option = [value: SettingValue, label: string];
@@ -189,16 +189,9 @@ export const sessionFields: Field[] = [
   { section: ADVANCED, key: "power_save", label: "Power saving", tip: "Turns off video enhancement and trades a little latency for lower power use.", control: "switch" },
 ];
 
-/** What the stream settings popover in the viewer toolbar holds: the preset and its overrides, scaling and sound. */
-export const streamPopoverKeys = [...pictureFields.filter(f => f.section === QUALITY).map(f => f.key), "stream_scale", "playback_volume", "playback_muted"];
-/** The session settings popup: everything else, with the technical settings under its Advanced fold. */
-export const sessionDialogFields = sessionFields.filter(f => !streamPopoverKeys.includes(f.key) && f.section !== ADVANCED);
-export const sessionAdvancedFields = sessionFields.filter(f => f.section === ADVANCED);
-
 /** The fields a person sees. */
 export const shown = (fields: Field[]) => fields.filter(f => !f.hidden);
 
-export const scopeFields: Record<SettingScope, Field[]> = { global: globalFields, device: deviceFields, session: sessionFields };
 
 /** Whether `field` is live given the other values of its scope. */
 export function isActive(field: Field, values: Record<string, SettingValue>): boolean {

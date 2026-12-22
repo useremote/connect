@@ -58,6 +58,8 @@ export const timing = {
   maxHoldMs: 480000,
   /** A step up undone within this time counts as failed. One that lasts four times as long halves the hold. */
   probeMs: 30000,
+  /** How long a changed setting that needs a restart waits, so typing a size restarts once. */
+  applyMs: 1000,
 };
 
 /** The same for a host that tunes a running stream: a change costs no picture, so it may come sooner. */

@@ -1,27 +1,18 @@
 import { SelectWithCustom } from "@remote/ui/select-with-custom";
 import { useEffect, useState, type ReactNode } from "react";
 import { Button } from "@cloudflare/kumo/components/button";
-import { Dialog } from "@cloudflare/kumo/components/dialog";
 import { Input } from "@cloudflare/kumo/components/input";
 import { InputGroup } from "@cloudflare/kumo/components/input-group";
 import { Select } from "@cloudflare/kumo/components/select";
-import { Slider } from "@cloudflare/kumo/components/slider";
 import { Switch } from "@cloudflare/kumo/components/switch";
 import { Tooltip } from "@cloudflare/kumo/components/tooltip";
 import { ArrowCounterClockwiseIcon } from "@phosphor-icons/react";
-import { ENHANCEMENTS, SIZE_MAX, SIZE_MIN, UNIT_SECONDS, differingKeys, fieldKeys, isActive, sectionsOf, shown, type Field, type TimeUnit } from "../lib/settings";
-import type { Display, EncoderGpu, SettingValue } from "../lib/types";
+import { SIZE_MAX, SIZE_MIN, UNIT_SECONDS, differingKeys, fieldKeys, isActive, sectionsOf, shown, type Field, type TimeUnit } from "../lib/settings";
+import type { EncoderGpu, SettingValue } from "../lib/types";
 import { CustomSelect } from "./custom-select";
-import { ConfirmDialog, NoMatches, SettingRow, SettingsSearchScope, SettingsSection } from "./common";
+import { ConfirmDialog, SettingRow, SettingsSection } from "./common";
 
 type Set = (entries: Record<string, SettingValue>) => void;
-
-/** Why the browser cannot use a control, or undefined when it can. */
-function unavailable(field: Field): string | undefined {
-  if (field.needs === "tearing" && !(/chrome\/\d+/i.test(navigator.userAgent) && !/mobi|android|tablet/i.test(navigator.userAgent))) return "Only Chromium on a computer can do this.";
-  if (field.needs === "microphone" && !navigator.mediaDevices?.getUserMedia) return "This browser cannot open a microphone.";
-  return undefined;
-}
 
 /** A control with its error message under it, right aligned like the control. */
 function Validated({ error, children }: { error?: string; children: ReactNode }) {
@@ -181,9 +172,9 @@ function SizeLimitControl({ field, value, disabled, onChange }: { field: Field; 
   );
 }
 
-function Control({ field, value, values, defaults, disabled, set, gpus, displays }: {
+function Control({ field, value, values, defaults, disabled, set, gpus }: {
   field: Field; value: SettingValue; values: Record<string, SettingValue>; defaults?: Record<string, SettingValue>; disabled: boolean;
-  set: Set; gpus?: EncoderGpu[]; displays?: Display[];
+  set: Set; gpus?: EncoderGpu[];
 }) {
   const onChange = (v: SettingValue) => set({ [field.key]: v });
   if (field.key === "encoder_gpu") {
@@ -195,13 +186,6 @@ function Control({ field, value, values, defaults, disabled, set, gpus, displays
     const current = String(value);
     if (!(current in items)) items[current] = `${current.replace(/^\d+:/, "")} (not found, Automatic is used)`;
     return <Select aria-label={field.label} className="w-56" disabled={disabled} value={current} items={items} onValueChange={v => onChange(String(v))} />;
-  }
-  if (field.ui === "display") {
-    const items: Record<string, string> = { "-1": "Primary display" };
-    for (const d of displays ?? []) if (/^\d+$/.test(d.id)) items[d.id] = d.resolution ? `${d.label}, ${d.resolution}` : d.label;
-    const current = String(value);
-    if (!(current in items)) items[current] = `Display ${current} (not connected)`;
-    return <Select aria-label={field.label} className="w-56" disabled={disabled} value={current} items={items} onValueChange={v => onChange(Number(v))} />;
   }
   if (field.ui === "duration")
     return <DurationControl field={field} value={value as number} fallback={Number(defaults?.[field.key]) || (field.min ?? 1)} disabled={disabled} onChange={onChange} />;
@@ -236,27 +220,6 @@ function Control({ field, value, values, defaults, disabled, set, gpus, displays
         }} />
     );
   }
-  if (field.ui === "enhancement") {
-    const algo = String(values.video_enhancement_algo ?? "auto");
-    const current = value === "off" ? "off" : ENHANCEMENTS.some(([o]) => o === algo) ? algo : "auto";
-    return (
-      <Select aria-label={field.label} className="w-56" disabled={disabled} value={current}
-        items={{ off: "Off", ...Object.fromEntries(ENHANCEMENTS.map(([o, l]) => [String(o), l])) }}
-        onValueChange={v => set(v === "off" ? { video_enhancement: "off" } : { video_enhancement: "on", video_enhancement_algo: String(v) })} />
-    );
-  }
-  if (field.key === "playback_volume")
-    return (
-      <Slider size="sm" className="w-56" min={field.min} max={field.max} step={field.step} disabled={disabled} value={value as number}
-        format={{ style: "unit", unit: "percent", maximumFractionDigits: 0 }} getAriaLabel={() => field.label}
-        onValueChange={v => onChange(Array.isArray(v) ? v[0] : (v as number))} />
-    );
-  if (field.key === "mouse_sensitivity")
-    return (
-      <Slider size="sm" className="w-56" min={field.min} max={field.max} step={field.step} disabled={disabled} value={value as number}
-        format={{ style: "decimal", minimumFractionDigits: 1, maximumFractionDigits: 1 }} getAriaLabel={() => field.label}
-        onValueChange={v => onChange(Math.round((Array.isArray(v) ? v[0] : (v as number)) * 10) / 10)} />
-    );
   if (field.key === "audio_source") {
     const source = String(value);
     const app = source.startsWith("app:");
@@ -313,27 +276,6 @@ function FieldReset({ label, differs, disabled, onReset }: { label: string; diff
   );
 }
 
-/** The popup for a scope that has nothing to configure. */
-export function NoSettingsDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (o: boolean) => void }) {
-  return (
-    <Dialog.Root open={open} onOpenChange={onOpenChange}>
-      <Dialog size="sm" className="max-h-[calc(100dvh-2rem)] overflow-y-auto grid gap-6 p-8">
-        <Dialog.Title className="text-lg font-semibold">No settings found.</Dialog.Title>
-        <div className="flex justify-end">
-          <Button variant="primary" onClick={() => onOpenChange(false)}>
-            OK
-          </Button>
-        </div>
-      </Dialog>
-    </Dialog.Root>
-  );
-}
-
-/**
- * Every control of one scope, one section after another. `values` is the flat object of the scope. `onChange` receives
- * one key at a time; a control that sets several keys calls it once per key, so callers update their state with a
- * function of the previous state. A scope without fields opens the "No settings found." popup.
- */
 /** A section whose reset goes somewhere other than the defaults, such as back to Automatic. */
 export interface SectionReset {
   label: string;
@@ -342,48 +284,34 @@ export interface SectionReset {
   entries: Record<string, SettingValue>;
 }
 
-export function ScopeSettings({ fields: all, values, onChange, query, defaults, onResetMany, gpus, displays, advancedExtra, extra, locked, disabledReasons, showNoMatches = true, descriptions, notes, sectionResets }: {
+/**
+ * Every control of one scope, one section after another. `values` is the flat object of the scope. `onChange` receives
+ * one key at a time; a control that sets several keys calls it once per key, so callers update their state with a
+ * function of the previous state.
+ */
+export function ScopeSettings({ fields, values, onChange, defaults, onResetMany, gpus, disabledReasons, descriptions, notes, sectionResets }: {
   /** A line under a setting's label in place of its help, such as whether Automatic or the person picked it. */ notes?: Record<string, string>;
   /** Sections whose reset button does something else than return to the defaults. */ sectionResets?: Record<string, SectionReset>;
-  disabledReasons?: Record<string, string | undefined>; showNoMatches?: boolean;
-  /** Turns every control off. The page says why once. */ locked?: boolean;
-  /** Drawn after the sections. `advancedExtra` is the older name. */ extra?: ReactNode; advancedExtra?: ReactNode;
-  gpus?: EncoderGpu[]; displays?: Display[]; fields: Field[]; values: Record<string, SettingValue>; onChange: (key: string, value: SettingValue) => void; query: string;
-  /** Kept for older callers. Sections always stack in one column. */ columns?: 1 | 2;
+  disabledReasons?: Record<string, string | undefined>;
+  gpus?: EncoderGpu[]; fields: Field[]; values: Record<string, SettingValue>; onChange: (key: string, value: SettingValue) => void;
   defaults?: Record<string, SettingValue>; onResetMany?: (entries: Record<string, SettingValue>) => void;
   /** A line under a section's title. */ descriptions?: Record<string, string>;
 }) {
-  const fields = shown(all);
-  const after = extra ?? advancedExtra;
   const [resetting, setResetting] = useState<{ title: string; entries: Record<string, SettingValue>; custom?: SectionReset }>();
-  const [popup, setPopup] = useState(fields.length === 0);
-  useEffect(() => setPopup(fields.length === 0), [fields.length]);
-  const sections = sectionsOf(fields);
-  const q = query.trim().toLowerCase();
-  const words = (f: Field) => `${f.label} ${f.help ?? ""} ${f.tip ?? ""}`.toLowerCase();
-  const anyMatch = !q || sections.some((s) => s.title.toLowerCase().includes(q) || s.fields.some((f) => words(f).includes(q)));
+  const sections = sectionsOf(shown(fields));
   const set: Set = entries => { for (const [k, v] of Object.entries(entries)) onChange(k, v); };
 
-  if (fields.length === 0)
-    return (
-      <>
-        <div className="rounded-lg border border-dashed border-kumo-line px-6 py-10 text-center text-base text-kumo-subtle">No settings found.</div>
-        <NoSettingsDialog open={popup} onOpenChange={setPopup} />
-      </>
-    );
-
   return (
-    <SettingsSearchScope query={query}>
+    <>
       <div className="grid gap-6">
-        {!anyMatch && !after && showNoMatches && <NoMatches query={query} />}
-        {anyMatch && sections.map((s) => {
+        {sections.map((s) => {
           // A control another setting switches off is left out until that setting needs it.
           const live = s.fields.filter(f => isActive(f, values));
-          const keys = locked || !defaults ? [] : differingKeys(live.filter(f => !disabledReasons?.[f.key] && !unavailable(f)), values, defaults);
+          const keys = !defaults ? [] : differingKeys(live.filter(f => !disabledReasons?.[f.key]), values, defaults);
           const custom = sectionResets?.[s.title];
-          const customOff = !custom || locked || Object.entries(custom.entries).every(([k, v]) => values[k] === v);
+          const customOff = !custom || Object.entries(custom.entries).every(([k, v]) => values[k] === v);
           return (
-            <SettingsSection key={s.title} title={s.title} description={descriptions?.[s.title]} labels={live.flatMap((f) => [f.label, f.help ?? "", f.tip ?? ""])}
+            <SettingsSection key={s.title} title={s.title} description={descriptions?.[s.title]}
               action={custom && onResetMany ? (
                 <Button variant="ghost" size="sm" disabled={customOff} onClick={() => setResetting({ title: s.title, entries: custom.entries, custom })}>
                   {custom.label}
@@ -395,25 +323,24 @@ export function ScopeSettings({ fields: all, values, onChange, query, defaults, 
                 </Button>
               ) : undefined}>
               {live.map((f) => {
-                const reason = locked ? undefined : disabledReasons?.[f.key] ?? unavailable(f);
+                const reason = disabledReasons?.[f.key];
                 const own = defaults ? fieldKeys(f).filter(k => Object.hasOwn(defaults, k)) : [];
                 const differs = own.some(k => values[k] !== defaults![k]);
                 return (
                   <SettingRow key={f.key} label={f.label} help={reason ?? notes?.[f.key] ?? f.help} tip={f.tip}>
-                    {defaults && <FieldReset label={f.label} differs={differs} disabled={locked || !!reason}
+                    {defaults && <FieldReset label={f.label} differs={differs} disabled={!!reason}
                       onReset={() => {
                         const entries = Object.fromEntries(own.map(k => [k, defaults[k]]));
                         if (onResetMany) onResetMany(entries);
                         else set(entries);
                       }} />}
-                    <Control field={f} value={values[f.key]} values={values} defaults={defaults} gpus={gpus} displays={displays} disabled={!!locked || !!reason} set={set} />
+                    <Control field={f} value={values[f.key]} values={values} defaults={defaults} gpus={gpus} disabled={!!reason} set={set} />
                   </SettingRow>
                 );
               })}
             </SettingsSection>
           );
         })}
-        {after}
       </div>
       <ConfirmDialog
         open={!!resetting}
@@ -424,6 +351,6 @@ export function ScopeSettings({ fields: all, values, onChange, query, defaults, 
         tone="primary"
         onConfirm={() => resetting && onResetMany?.(resetting.entries)}
       />
-    </SettingsSearchScope>
+    </>
   );
 }

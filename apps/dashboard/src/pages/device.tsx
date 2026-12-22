@@ -288,7 +288,7 @@ export function DeviceSettingsPage({ id }: { id: string }) {
     <AppShell crumbs={[{ label: "Devices", href: "/devices" }, { label: device.name, href: `/devices/${device.id}` }, { label: "Settings" }]}>
       <DeviceHeader device={device} tab="settings" />
       <div className="grid w-full max-w-[800px] grid-cols-[minmax(0,1fr)] gap-8">
-        <SettingsSection title="General" labels={[]}>
+        <SettingsSection title="General">
           <SettingRow label="Name and icon">
             <Button onClick={() => openDialog("edit-device", { deviceId: device.id })}>Edit</Button>
           </SettingRow>
@@ -301,11 +301,11 @@ export function DeviceSettingsPage({ id }: { id: string }) {
           </SettingRow>
         </SettingsSection>
         <AdvancedSection>
-          <ScopeSettings fields={advancedFields} gpus={device.health?.codecs?.gpus} disabledReasons={colorReasons} values={draft} query=""
-            onChange={(k, v) => setDraft(d => d && { ...d, [k]: v })} defaults={defaultDeviceSettings} onResetMany={entries => setDraft(d => d && { ...d, ...entries })} showNoMatches={false} />
+          <ScopeSettings fields={advancedFields} gpus={device.health?.codecs?.gpus} disabledReasons={colorReasons} values={draft}
+            onChange={(k, v) => setDraft(d => d && { ...d, [k]: v })} defaults={defaultDeviceSettings} onResetMany={entries => setDraft(d => d && { ...d, ...entries })} />
           <DevicePolicySettings values={policy} onChange={(key, on) => setPolicy(p => p && { ...p, [key]: on })} />
         </AdvancedSection>
-        <SettingsSection title="Remove device" labels={[]}>
+        <SettingsSection title="Remove device">
           <SettingRow label="Remove from this server" help="Any active session ends. It has to be paired again to come back.">
             <Button variant="secondary-destructive" onClick={() => openDialog("remove", { deviceId: device.id })}>Remove device</Button>
           </SettingRow>

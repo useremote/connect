@@ -17,7 +17,6 @@ const fields: ReadonlyArray<{ key: PolicyKey; label: string; help?: string; tip?
   { key: "elevated", label: "Allow elevated keys", tip: "Ctrl+Alt+Del and other keys Windows keeps for itself." },
 ];
 
-const labels = ["Sharing limits", ...fields.flatMap(({ label, help, tip }) => [label, help ?? "", tip ?? ""])];
 
 /** The device's saved policy as flat switches. */
 export function policyValues(device: Device): PolicyValues {
@@ -30,7 +29,7 @@ export const policyFrom = ({ requireApproval, ...privacy }: PolicyValues): Devic
 /** What any session on the device may use, whatever a person was given. The device page saves it with its settings. */
 export function DevicePolicySettings({ values, onChange }: { values: PolicyValues; onChange: (key: PolicyKey, on: boolean) => void }) {
   return (
-    <SettingsSection title="Sharing limits" labels={labels}>
+    <SettingsSection title="Sharing limits">
       {fields.map(({ key, label, help, tip }) => (
         <SettingRow key={key} label={label} help={help} tip={tip}>
           <Switch aria-label={label} checked={values[key]} onCheckedChange={checked => onChange(key, checked)} />

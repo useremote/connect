@@ -54,7 +54,7 @@ function Preferences() {
   const dirty = Object.keys(edits).length > 0;
   return (
     <>
-      <ScopeSettings fields={preferenceFields} values={draft} query="" showNoMatches={false}
+      <ScopeSettings fields={preferenceFields} values={draft}
         onChange={(key, value) => setDraft(d => changeSetting(d, key, value))}
         notes={overrideNotes(draft)} sectionResets={{ Streaming: automaticReset }}
         descriptions={{ Streaming: "Used for every device you connect to. You can change one device from the toolbar while connected." }}
@@ -86,16 +86,16 @@ function Server() {
   const change = (key: string, value: SettingValue) => setDraft(d => changeSetting(d, key, value));
   // Desktop streaming is on unless an older version turned it off: only then is there anything to choose.
   const general = [...pick("instance_name", "General"), ...(saved.native_host_enabled ? [] : pick("native_host_enabled", "General"))];
-  const settings = { values: draft, query: "", onChange: change, defaults: defaultGlobalSettings, showNoMatches: false,
+  const settings = { values: draft, onChange: change, defaults: defaultGlobalSettings,
     onResetMany: (entries: Record<string, SettingValue>) => setDraft(d => ({ ...d, ...entries })) };
   return (
     <>
       <ScopeSettings fields={general} {...settings} />
       {owner && <>
-        <SettingsSection title="Adding devices" labels={[]}>
+        <SettingsSection title="Adding devices">
           <AdminsAddDevices />
         </SettingsSection>
-        <SettingsSection title="Troubleshooting" labels={[]}>
+        <SettingsSection title="Troubleshooting">
           <SettingRow label="Diagnostics" help="Check that Remote Server is set up correctly and can be reached, and copy a report if you need help.">
             <Button icon={<StethoscopeIcon />} onClick={() => navigate("/settings/diagnostics")}>Run tests</Button>
           </SettingRow>
@@ -104,7 +104,7 @@ function Server() {
       <AdvancedSection>
         <ScopeSettings fields={advancedFields} {...settings} />
         <UpdateChannelSection />
-        {owner && <SettingsSection title="Ownership" labels={[]}>
+        {owner && <SettingsSection title="Ownership">
           <SettingRow label="Transfer ownership">
             <TransferOwnership />
           </SettingRow>

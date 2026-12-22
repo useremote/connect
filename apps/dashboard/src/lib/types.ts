@@ -352,7 +352,6 @@ export type PersonalSettings = SessionSettings & {
   clock: "12h" | "24h";
 };
 
-export type SettingScope = "global" | "device" | "session";
 
 /**
  * Global scope: the server's `server.json`, owner only. Saved with `backend.saveServer`.
