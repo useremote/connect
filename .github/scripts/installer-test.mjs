@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, readdirSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 if (process.platform !== "win32" || process.env.CI !== "true") throw new Error("Only a throwaway CI runner runs this: it installs both apps.");
@@ -78,9 +78,18 @@ assert.ok(backup, "the backup is in the data folder");
 step("Install, start, upgrade and uninstall Remote Host beside the server's data");
 install(hostSetup);
 for (const file of ["Remote.exe", "remote-engine.exe", "ENGINE_COMMIT.txt"]) assert.ok(existsSync(join(hostDir, file)), `${file} is installed`);
-const host = spawn(join(hostDir, "Remote.exe"), ["--minimized"], { stdio: "ignore", detached: true });
-await wait(10_000);
+// Settings from a version before access levels, with the terminal on: the first start then has a notice to show.
+const hostData = join(process.env.APPDATA, "dev.remote.host");
+mkdirSync(hostData, { recursive: true });
+writeFileSync(join(hostData, "device.json"), JSON.stringify({ name: "runner", type: "desktop", synced: true, changedAt: 1 }));
+writeFileSync(join(hostData, "terminal.json"), JSON.stringify({ allow: true }));
+const host = spawn(join(hostDir, "Remote.exe"), [], { stdio: "ignore", detached: true });
+// Staying alive isn't enough: a start that hangs does too.
+const title = () => spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `(Get-Process -Id ${host.pid}).MainWindowTitle`], { encoding: "utf8" }).stdout.trim();
+let shown = "";
+for (let i = 0; i < 30 && !shown; i++) { await wait(1000); shown = title(); }
 assert.ok(alive(host.pid), "Remote Host stays running");
+assert.match(shown, /^Remote/, "Remote Host opens its window");
 install(hostSetup, "/UPDATE");
 assert.ok(existsSync(join(hostDir, "Remote.exe")), "the upgrade left the app installed");
 assert.ok(!alive(host.pid), "the upgrade stopped the running app");

@@ -417,8 +417,17 @@ impl Host {
         let ask_first = self.policy().ask_first;
         let held = host.as_ref().is_some_and(|b| b.held()) || self.paused.load(Ordering::SeqCst) || settings::locked();
         drop(host);
+        // Each lock is let go before the next. Inside the literal below, every guard would stay held to its end, and
+        // reading the settings a second time there would wait forever.
+        let device = self.device.lock().unwrap().clone();
+        let settings = self.settings.lock().unwrap().clone();
+        let settings_problem = self.settings_problem.lock().unwrap().clone();
+        let level_offer = *LEVEL_OFFER.lock().unwrap_or_else(|e| e.into_inner());
+        let pending_link = PENDING_LINK.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+        let level_notice = self.dir().filter(|d| level::notice_pending(d))
+            .map_or_else(Vec::new, |d| level::lost(level::current(), terminal::switched_on(d), settings.allow.elevated));
         Status {
-            device: self.device.lock().unwrap().clone(),
+            device,
             system_name: computer_name(),
             startup: platform::startup_mode().is_some(),
             engine_version: engine_version(),
@@ -432,8 +441,8 @@ impl Host {
             occupied: self.occupied(),
             prompt: consent::consent_status(),
             setup_complete: settings::setup_complete(self.dir()),
-            settings: self.settings.lock().unwrap().clone(),
-            settings_problem: self.settings_problem.lock().unwrap().clone(),
+            settings,
+            settings_problem,
             power_settings: power::local_settings(self.dir()),
             transfer: transfer::status().policy,
             terminal: terminal::local_settings(self.dir()),
@@ -445,11 +454,9 @@ impl Host {
             permission_prompts: uac::installed(),
             permission_prompts_ready: elevation::admin_input(),
             permission_prompts_available: uac::HELPER_SHA256.is_some(),
-            level_offer: *LEVEL_OFFER.lock().unwrap_or_else(|e| e.into_inner()),
-            pending_link: PENDING_LINK.lock().unwrap_or_else(|e| e.into_inner()).is_some(),
-            level_notice: self.dir().filter(|d| level::notice_pending(d)).map_or_else(Vec::new, |d| {
-                level::lost(level::current(), terminal::switched_on(d), self.settings.lock().unwrap().allow.elevated)
-            }),
+            level_offer,
+            pending_link,
+            level_notice,
         }
     }
 
@@ -1737,6 +1744,21 @@ fn main() {
 mod tests {
     use super::*;
     use channel::Channel;
+
+    /// An update from a version before levels, with the terminal on: the notice about it must not stop the app opening.
+    #[test]
+    fn status_answers_while_the_level_notice_waits() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("terminal.json"), "{\"allow\":true}").unwrap();
+        assert!(level::first_launch_notice(dir.path(), true, true));
+        let file = dir.path().join("device.json");
+        let (tell, told) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let host = Host::load(Some(file));
+            let _ = tell.send(host.status().level_notice);
+        });
+        told.recv_timeout(std::time::Duration::from_secs(20)).expect("status never answered");
+    }
 
     #[test]
     fn launch_says_when_the_terminal_or_power_is_on() {
