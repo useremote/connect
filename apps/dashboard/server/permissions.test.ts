@@ -11,7 +11,7 @@ import type { Grant } from "./store.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "remote-permissions-"));
 const origin = "http://localhost:5173";
-Object.assign(process.env, { REMOTE_ORIGIN: origin, REMOTE_AUTH_FILE: join(dir, "auth.json"), REMOTE_TEST_HEARTBEAT_MS: "100000", REMOTE_TEST_APPROVAL_MS: "2400", REMOTE_TEST_DENIAL_MS: "400" });
+Object.assign(process.env, { REMOTE_ORIGIN: origin, REMOTE_AUTH_FILE: join(dir, "auth.json"), REMOTE_TEST_HEARTBEAT_MS: "100000", REMOTE_TEST_APPROVAL_MS: "2400", REMOTE_TEST_DENIAL_MS: "1500" });
 const { createApp } = await import("./app.ts");
 const { pairDevice } = await import("./pair-for-tests.ts");
 const { load, update, createSession, memberSession } = await import("./store.ts");
@@ -360,7 +360,7 @@ test("optional approval holds a member's stream until the owner decides, and sur
   const again = await connect(id, member, "user");
   assert.equal(again.first, undefined);
   assert.equal(again.code, 4003);
-  await new Promise(r => setTimeout(r, 450));
+  await new Promise(r => setTimeout(r, 1600));
   const slow = await connect(id, member, "user");
   assert.deepEqual(slow.first, { pending: "approval" });
   assert.equal(await closeCode(slow.viewer), 4001);

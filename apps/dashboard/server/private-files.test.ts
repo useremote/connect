@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, readdirSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { currentUserSid, icaclsArgs, privateDir, refuseLink, writePrivateFile } from "./private-files.ts";
+import { currentUserSid, icaclsArgs, privateDir, refuseLink, replacePrivateFile, writePrivateFile } from "./private-files.ts";
 
 /** The account names or SIDs in a file's ACL, and whether it inherits any. */
 function acl(path: string) {
@@ -15,6 +15,22 @@ function acl(path: string) {
 test("icacls arguments: inheritance removed, this account and SYSTEM only", () => {
   assert.deepEqual(icaclsArgs("C:\\d\\k", "S-1-5-21-1", false), ["C:\\d\\k", "/inheritance:r", "/grant:r", "*S-1-5-21-1:F", "/grant:r", "*S-1-5-18:F", "/q"]);
   assert.deepEqual(icaclsArgs("C:\\d", "S-1-5-21-1", true).slice(3, 6), ["*S-1-5-21-1:(OI)(CI)F", "/grant:r", "*S-1-5-18:(OI)(CI)F"]);
+});
+
+test("a file that is replaced often is this account's only, whatever the folder allows", () => {
+  const dir = mkdtempSync(join(tmpdir(), "remote-private-"));
+  const file = join(dir, "auth.json");
+  writeFileSync(file, "zero");
+  if (process.platform === "win32") execFileSync("C:\\Windows\\System32\\icacls.exe", [dir, "/grant", "*S-1-1-0:(OI)(CI)R", "/q"], { windowsHide: true });
+  for (const body of ["one", "two"]) replacePrivateFile(file, body);
+  assert.equal(readFileSync(file, "utf8"), "two");
+  if (process.platform === "win32") {
+    assert.deepEqual(readdirSync(file + ".tmp"), [], "no temporary file left behind");
+    const text = acl(file);
+    assert.doesNotMatch(text, /Everyone|BUILTIN\\Users|Authenticated Users|BUILTIN\\Administrators/i, text);
+  } else {
+    assert.equal(statSync(file).mode & 0o777, 0o600);
+  }
 });
 
 test("a private file and folder are this account's only, written without a fixed temp name", () => {

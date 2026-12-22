@@ -9,8 +9,8 @@
 // - Backups hold every secret in auth.json. They are written owner-only where the platform has modes, and deleted
 //   after BACKUP_DAYS or when more than BACKUPS exist (pruneBackups, at every start).
 import { randomBytes } from "node:crypto";
-import { restrictToOwner } from "./private-files.ts";
-import { chmodSync, closeSync, existsSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, utimesSync, writeFileSync, writeSync } from "node:fs";
+import { restrictToOwner, writePrivateFile } from "./private-files.ts";
+import { chmodSync, closeSync, existsSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, statSync, unlinkSync, utimesSync, writeSync } from "node:fs";
 import { hostname } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -182,15 +182,11 @@ export function prepareAuthFile(file: string, now = new Date()): string {
   const { data, schema } = found;
   const stamp = now.toISOString().replace(/[:.]/g, "-");
   const backup = `${file}.backup-${schema}-${stamp}`;
-  // Owner-only from the start where the platform has modes. On Windows the folder's ACL applies (see docs/security.md).
-  writeFileSync(backup, readFileSync(file), { mode: 0o600, flag: "wx" });
-  if (process.platform !== "win32") chmodSync(backup, 0o600);
+  writePrivateFile(backup, readFileSync(file), { exclusive: true });
   migrationNotes.length = 0;
   for (let s = schema; s < AUTH_SCHEMA; s++) MIGRATIONS[s]!(data, file);
   data.schema = AUTH_SCHEMA;
-  const tmp = `${file}.${process.pid}.migrate.tmp`;
-  writeFileSync(tmp, JSON.stringify(data, null, 2), { mode: 0o600 });
-  renameSync(tmp, file);
+  writePrivateFile(file, JSON.stringify(data, null, 2));
   pruneBackups(file, now.getTime());
   return backup;
 }
@@ -226,7 +222,7 @@ export function pruneBackups(file: string, now = Date.now()) {
 }
 
 /** Whether a process with this id runs on this computer. EPERM means it runs as someone else. */
-function alive(pid: number) {
+export function alive(pid: number) {
   try {
     process.kill(pid, 0);
     return true;
@@ -314,7 +310,7 @@ function createExclusive(path: string, body: string) {
  * removes it. Waits up to `waitMs` for another to finish. A takeover file older than LOCK_STALE_MS was left by a
  * process that stopped while recovering; it is never removed automatically.
  */
-function withTakeover<T>(path: string, work: () => T, waitMs = 5000): T {
+export function withTakeover<T>(path: string, work: () => T, waitMs = 5000): T {
   const guard = `${path}.takeover`;
   const deadline = Date.now() + waitMs;
   for (;;) {

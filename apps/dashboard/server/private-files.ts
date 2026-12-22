@@ -7,8 +7,8 @@
 // - Files are written to an exclusive, randomly named temporary file in the same folder and renamed into place.
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { chmodSync, closeSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, renameSync, rmSync, writeSync } from "node:fs";
-import { dirname } from "node:path";
+import { chmodSync, closeSync, existsSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, renameSync, rmSync, writeSync } from "node:fs";
+import { dirname, join } from "node:path";
 
 export class PrivateFileError extends Error {}
 
@@ -79,10 +79,16 @@ export function stagePrivateFile(path: string, body: string | Uint8Array, tag = 
   refuseLink(path);
   refuseLink(dirname(path));
   const tmp = `${path}.${randomBytes(8).toString("hex")}.${tag}`;
+  fill(tmp, body, restrictToOwner);
+  return tmp;
+}
+
+/** Creates `tmp`, runs `first` while it is still empty, writes `body` and flushes it to disk. Leaves nothing behind when it fails. */
+function fill(tmp: string, body: string | Uint8Array, first: (tmp: string) => void = () => {}) {
   const fd = openSync(tmp, "wx", 0o600);
   try {
     try {
-      restrictToOwner(tmp);
+      first(tmp);
       const data = typeof body === "string" ? Buffer.from(body, "utf8") : body;
       for (let at = 0; at < data.length; ) at += writeSync(fd, data, at, data.length - at);
       fsyncSync(fd);
@@ -93,7 +99,6 @@ export function stagePrivateFile(path: string, body: string | Uint8Array, tag = 
     rmSync(tmp, { force: true });
     throw e;
   }
-  return tmp;
 }
 
 /**
@@ -108,6 +113,33 @@ export function writePrivateFile(path: string, body: string | Uint8Array, { excl
       linkSync(tmp, path);
       rmSync(tmp, { force: true });
     } else renameSync(tmp, path);
+  } catch (e) {
+    rmSync(tmp, { force: true });
+    throw e;
+  }
+}
+
+/** The folders this process has made private for replacePrivateFile. */
+const scratch = new Set<string>();
+
+/**
+ * writePrivateFile for a file that is written often, such as the account file. Setting an ACL takes about 60 ms, and
+ * this process relays live video meanwhile, so on Windows it is set once, on a folder beside the file (`<path>.tmp`):
+ * each new version is created there, private by inheritance, and keeps that when it is renamed into place.
+ */
+export function replacePrivateFile(path: string, body: string | Uint8Array) {
+  if (process.platform !== "win32") return writePrivateFile(path, body);
+  refuseLink(path);
+  const folder = path + ".tmp";
+  if (!scratch.has(folder) || !existsSync(folder)) {
+    privateDir(folder);
+    scratch.add(folder);
+  }
+  refuseLink(folder);
+  const tmp = join(folder, randomBytes(8).toString("hex"));
+  fill(tmp, body);
+  try {
+    renameSync(tmp, path);
   } catch (e) {
     rmSync(tmp, { force: true });
     throw e;

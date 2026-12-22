@@ -6,6 +6,7 @@ import { hostname } from "node:os";
 import { join } from "node:path";
 import { readFileSync, rmSync, unlinkSync } from "node:fs";
 import { randomBytes } from "node:crypto";
+import { alive } from "./data-dir.ts";
 import { writePrivateFile } from "./private-files.ts";
 
 export const MAINTENANCE_LOCK = "maintenance.lock";
@@ -13,15 +14,6 @@ export const MAINTENANCE_LOCK = "maintenance.lock";
 export class MaintenanceError extends Error {}
 
 type Holder = { pid: number; host: string; what: string; nonce: string; at: string };
-
-function alive(pid: number) {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e) {
-    return (e as NodeJS.ErrnoException).code === "EPERM";
-  }
-}
 
 function read(path: string): Holder | null {
   try {

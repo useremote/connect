@@ -4,13 +4,15 @@ import { activity } from "./activity.ts";
 // secret is stored as it is, so keep the file private.
 // The file is read on every call so `npm run reset-passkeys` can change it while the server runs.
 import { createHash, randomBytes } from "node:crypto";
-import { closeSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { hostname, uptime } from "node:os";
 import { dirname } from "node:path";
 import { HttpError } from "./http.ts";
 import { config } from "./config.ts";
 import type { WakeInfo } from "@remote/shared/wake";
 import type { Channel } from "@remote/shared/releases";
-import { AUTH_SCHEMA } from "./data-dir.ts";
+import { alive, AUTH_SCHEMA, LockHeld, withTakeover } from "./data-dir.ts";
+import { replacePrivateFile } from "./private-files.ts";
 import { dropDeadInvites } from "./access.ts";
 
 export interface Owner {
@@ -267,10 +269,52 @@ function save(data: AuthData) {
   data.schema = AUTH_SCHEMA;
   const now = Date.now();
   for (const [hash, s] of Object.entries(data.sessions)) if (s.expiresAt <= now) delete data.sessions[hash];
-  const tmp = `${config.authFile}.${process.pid}.tmp`;
-  writeFileSync(tmp, JSON.stringify(data, null, 2), { mode: 0o600 });
-  renameSync(tmp, config.authFile);
+  // On disk before it replaces the last one, so a power cut leaves one or the other, whole.
+  replacePrivateFile(config.authFile, JSON.stringify(data, null, 2));
   cached = undefined;
+}
+
+/** Whether this process is inside update(). */
+let writing = false;
+/** A lock that doesn't say whose it is (written by an older Remote) counts as left behind after this long. A write takes milliseconds. */
+const NAMELESS_MS = 10 * 60_000;
+
+/**
+ * Whether the write lock was left by a process that stopped in the middle of a write. Only what can't be alive counts:
+ * a process id that isn't running on this computer, this process's own id while it isn't writing (ids start over in a
+ * container), or a lock from before the computer started. Never one from another computer.
+ */
+function abandoned(lock: string): boolean {
+  let since: number, holder: { pid?: unknown; host?: unknown } = {};
+  try {
+    since = statSync(lock).mtimeMs;
+    holder = JSON.parse(readFileSync(lock, "utf8")) ?? {};
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return false;
+    since ??= Date.now();
+  }
+  if (typeof holder.pid !== "number") return Date.now() - since > NAMELESS_MS;
+  if (holder.host !== hostname()) return false;
+  if (holder.pid === process.pid) return !writing;
+  return !alive(holder.pid) || since < Date.now() - uptime() * 1000 - 60_000;
+}
+
+/** Takes the write lock, or throws 503 while another process holds it. */
+function takeLock(lock: string) {
+  const take = () => writeFileSync(lock, JSON.stringify({ pid: process.pid, host: hostname() }), { mode: 0o600, flag: "wx" });
+  try { return take(); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
+  const busy = new HttpError(503, "Account data is busy. Try again.");
+  if (!abandoned(lock)) throw busy;
+  try {
+    // One process at a time removes it, after looking again. Nobody can take the lock while the old one is there.
+    withTakeover(lock, () => { if (abandoned(lock)) rmSync(lock, { force: true }); }, 1000);
+    take();
+  } catch (error) {
+    if (error instanceof LockHeld) console.error(error.message);
+    else if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    throw busy;
+  }
 }
 
 /** Read, change and write the file in one step. */
@@ -279,21 +323,16 @@ export function update<T>(change: (data: AuthData) => T): T {
   // across the entire read, revision check and atomic rename.
   mkdirSync(dirname(config.authFile), { recursive: true });
   const lock = `${config.authFile}.lock`;
-  try {
-    closeSync(openSync(lock, "wx", 0o600));
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "EEXIST") {
-      throw new HttpError(503, "Account data is busy. Try again.");
-    }
-    throw error;
-  }
+  takeLock(lock);
+  writing = true;
   try {
     const data = load();
     const result = change(data);
     save(data);
     return result;
   } finally {
-    unlinkSync(lock);
+    writing = false;
+    rmSync(lock, { force: true });
   }
 }
 

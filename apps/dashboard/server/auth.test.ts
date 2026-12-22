@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, beforeEach, test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -58,6 +58,37 @@ test("a competing writer cannot overwrite account data during recovery", () => {
     assert.deepEqual(load(), before);
   } finally {
     rmSync(lock);
+  }
+});
+
+test("a write lock left by a crash is cleared, and one that may be alive never is", () => {
+  const lock = authFile + ".lock";
+  const { revision } = load();
+  const dead = spawnSync(process.execPath, ["-e", ""]).pid;
+  const minutesAgo = (n: number) => { const at = new Date(Date.now() - n * 60_000); utimesSync(lock, at, at); };
+  const holder = (pid: number, host = hostname()) => writeFileSync(lock, JSON.stringify({ pid, host }));
+  const cleared = (what: string) => {
+    assert.doesNotThrow(() => createSession(revision), what);
+    assert.ok(!existsSync(lock), `${what}: released`);
+    assert.ok(!existsSync(lock + ".takeover"), `${what}: takeover released`);
+  };
+  const kept = (what: string) => {
+    const before = readFileSync(lock, "utf8");
+    assert.throws(() => createSession(revision), /Account data is busy/, what);
+    assert.equal(readFileSync(lock, "utf8"), before, what);
+  };
+  try {
+    holder(dead); cleared("a process that ended");
+    holder(process.pid); cleared("this process, which isn't writing");
+    writeFileSync(lock, ""); minutesAgo(11); cleared("an old lock without a name");
+    holder(process.ppid); kept("a running process, such as the command line");
+    holder(process.ppid); minutesAgo(5); kept("a running process that is slow");
+    holder(dead, "another-computer"); minutesAgo(60); kept("another computer's");
+    writeFileSync(lock, "{"); kept("one being written");
+    holder(dead); writeFileSync(lock + ".takeover", ""); kept("while another process is clearing it");
+  } finally {
+    rmSync(lock, { force: true });
+    rmSync(lock + ".takeover", { force: true });
   }
 });
 
