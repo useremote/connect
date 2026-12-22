@@ -81,7 +81,7 @@ The pin check in `ci.yml` (`.github/scripts/engine-pin.sh`) judges a pull reques
 
 ## Licensing
 
-Original Remote code is MIT licensed. The engine and the patch that binds its HTTP and HTTPS listeners to loopback are GPL-3.0. See [LICENSE](../LICENSE). The engine's `COPYRIGHT` file asks anyone who forks or redistributes it to keep the notice and credit the original author.
+Original Remote code is MIT licensed. The engine is GPL-3.0. See [LICENSE](../LICENSE). The engine's `COPYRIGHT` file asks anyone who forks or redistributes it to keep the notice and credit the original author.
 
 Open question, to settle with legal review before any public distribution: shipping the engine in one installer with the host app, and having the dashboard embed the engine's stream UI, might create a combined work under the GPL, or the pieces might be separate programs that communicate over HTTP. Separate repositories and submodules do not decide this. This document makes no conclusion.
 
