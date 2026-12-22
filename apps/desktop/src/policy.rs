@@ -12,7 +12,7 @@ use serde_json::Value;
 pub struct Permissions {
     /// Keyboard and mouse.
     pub input: bool,
-    /// Input in administrator windows (the engine's "full" access). Held only while Remote Host runs as administrator.
+    /// Input in administrator windows (the engine's "full" access). See elevation.rs.
     pub elevated: bool,
     /// Switching between displays during a stream.
     pub displays: bool,

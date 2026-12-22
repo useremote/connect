@@ -139,12 +139,18 @@ pub fn endpoint(origin: &str, path: &str) -> Result<reqwest::Url, String> {
     Ok(url)
 }
 
+/// REMOTE_ENGINE, except in a release build running as administrator: anyone who can set this user's environment could
+/// have it start their program with those rights.
+fn engine_override(set: Option<std::ffi::OsString>, release: bool, elevated: bool) -> Option<PathBuf> {
+    set.filter(|_| !(release && elevated)).map(PathBuf::from)
+}
+
 /// REMOTE_ENGINE for development, otherwise remote-engine.exe beside this app (where the installer puts it).
 pub fn engine_path() -> Result<PathBuf, String> {
     #[cfg(test)]
     if let Some(path) = tests::ENGINE.with(|e| e.borrow().clone()) { return Ok(path); }
-    let engine = match env::var_os("REMOTE_ENGINE") {
-        Some(path) => PathBuf::from(path),
+    let engine = match engine_override(env::var_os("REMOTE_ENGINE"), !cfg!(debug_assertions), crate::elevation::is_elevated()) {
+        Some(path) => path,
         None => env::current_exe()
             .map_err(|_| "Cannot locate Remote Host.")?
             .with_file_name(if cfg!(windows) { "remote-engine.exe" } else { "remote-engine" }),
@@ -221,9 +227,9 @@ impl LinkState {
         self.running_since.filter(|_| self.running).map(|t| t.elapsed().as_secs())
     }
 
-    /// The stream ended by itself, and why.
+    /// The stream ended by itself, and why. The caller logs it: `why` may hold the engine's own words, which can say
+    /// anything and stay out of the log.
     fn engine_failed(&mut self, why: String) {
-        crate::log::line(&format!("stream failed: {why}"));
         self.clear_stream();
         self.engine_problem = Some(why);
     }
@@ -273,6 +279,10 @@ fn set(state: &Shared, change: impl FnOnce(&mut LinkState)) {
     let mut s = state.lock().unwrap();
     let (connected, paired, streaming, problem) = (s.connected, s.paired, s.streaming, s.problem.clone());
     change(&mut s);
+    // Before anything about these people can be logged or reported.
+    for name in s.viewer.iter().chain(s.participants.iter().map(|p| &p.name)) {
+        crate::redact::remember(name, crate::redact::PERSON);
+    }
     if paired != s.paired {
         crate::log::line(if s.paired { "paired" } else { "unpaired" });
     }
@@ -676,7 +686,7 @@ fn health(enabled: bool, state: &Shared) -> Message {
         "displays": policy.allow.displays, "audio": policy.allow.audio });
     report["level"] = json!(crate::level::current().name());
     // Whether input in administrator windows can work here at all, and the Windows screen that pauses input now.
-    report["adminInput"] = json!(crate::elevation::is_elevated());
+    report["adminInput"] = json!(crate::elevation::admin_input());
     report["secureDesktop"] = json!(state.lock().unwrap().secure_desktop);
     report["version"] = json!(env!("CARGO_PKG_VERSION"));
     if share {
@@ -925,7 +935,14 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
     let mut files = crate::files::Files::new();
     // Windows' own secure screens, which remote input can't reach (secure_desktop.rs). Watched while a stream runs.
     let mut desktop = secure_desktop::Watch::new(desktop);
+    // While the person here is asked about a connection, and for a moment after, remote input waits: whoever is
+    // already connected could answer for them.
+    let mut asking = false;
+    let mut quiet_until = None::<Instant>;
     loop {
+        if std::mem::replace(&mut asking, consent_request.is_some()) && !asking {
+            quiet_until = Some(Instant::now() + CONSENT_QUIET);
+        }
         // Whatever ended the stream (stop, removal, hold, a failed engine) ends its transfer and removes partial files.
         if process.is_none() {
             recovering = None;
@@ -1048,14 +1065,16 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
             }
             _ = heartbeat.tick(), if validated => health(enabled, state),
             _ = desktop.due(), if process.is_some() => {
-                let Some(change) = desktop.look() else { continue };
+                let was = desktop.blocked();
+                let change = desktop.look();
                 // Whatever the viewer holds goes up before anything else, so no key stays down behind the screen or after it.
-                let releases = desktop.releases();
-                if let Some(p) = process.as_mut() {
-                    for line in releases {
-                        let _ = timeout(Duration::from_secs(1), p.input.write_all(format!("{line}\n").as_bytes())).await;
+                if desktop.blocked() != was {
+                    if let Err(ended) = release_held(&mut process, &mut desktop, state).await {
+                        if !matches!(timeout(Duration::from_secs(5), socket.send(ended)).await, Ok(Ok(()))) { return dropped(LOST); }
+                        continue;
                     }
                 }
+                let Some(change) = change else { continue };
                 set(state, |s| {
                     s.secure_desktop = change.map(secure_desktop::Reason::name);
                     crate::log::line(change.map_or("remote input goes on", secure_desktop::Reason::event));
@@ -1101,10 +1120,9 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                     process = keep(replaced, state);
                     if process.is_some() { continue; }
                 } else if let Some(engine) = process.take() {
-                    let why = match desktop.shown() {
-                        Some(screen) => screen.ended().into(),
-                        None => engine.why_ended(&said).await,
-                    };
+                    let (code, why) = engine.why_ended(&said).await;
+                    crate::log::line(&format!("the streaming engine ended (exit code {})", code.map_or("unknown".into(), |c| c.to_string())));
+                    let why = desktop.shown().map_or(why, |screen| screen.ended().into());
                     set(state, |s| s.engine_failed(why));
                 }
                 Message::text(format!("ended {id}"))
@@ -1143,6 +1161,11 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                                     || process.as_ref().is_some_and(|p| p.id == id) {
                                     Message::text(consent_reply(id, None))
                                 } else {
+                                    if let Err(ended) = release_held(&mut process, &mut desktop, state).await {
+                                        if !matches!(timeout(Duration::from_secs(5), socket.send(ended)).await, Ok(Ok(()))) { return dropped(LOST); }
+                                        if !matches!(timeout(Duration::from_secs(5), socket.send(Message::text(consent_reply(id, None)))).await, Ok(Ok(()))) { return dropped(LOST); }
+                                        continue;
+                                    }
                                     consent_request = Some(Asked::from(id, &data));
                                     consent = None;
                                     consent_task = Some(crate::consent::request(id, &data, policy.allow));
@@ -1277,8 +1300,10 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                                     // Input this stream may not send is dropped here, before the engine sees it.
                                     // Nothing queued behind an emergency lock or Disconnect reaches the engine.
                                     if !allowed.allows_line(line) || *hold.borrow() || crate::settings::locked() { continue; }
-                                    // Behind one of Windows' secure screens no input reaches it. Choosing a display still may.
-                                    if desktop.shown().is_some() && !line.starts_with("display ") { continue; }
+                                    // Behind one of Windows' secure screens, or while the person here is asked about a
+                                    // connection, no input reaches it. Choosing a display still may.
+                                    let waits = desktop.blocked() || consent_request.is_some() || quiet_until.is_some_and(|until| Instant::now() < until);
+                                    if waits && !line.starts_with("display ") { continue; }
                                     if line.len() > 64 || line.contains(['\n', '\r']) || !matches!(timeout(Duration::from_secs(1), p.input.write_all(format!("{line}\n").as_bytes())).await, Ok(Ok(()))) {
                                         p.give_up();
                                     } else { desktop.sent(line); }
@@ -1438,8 +1463,33 @@ const COVER: &str = "The privacy cover couldn't be shown, so the stream didn't s
 
 /// The engine for the stream, or the reason it has none in the state.
 fn keep(engine: Result<Engine, String>, state: &Shared) -> Option<Engine> {
-    engine.map_err(|why| set(state, |s| s.engine_failed(why))).ok()
+    engine.map_err(|why| {
+        crate::log::line(&format!("stream failed: {why}"));
+        set(state, |s| s.engine_failed(why));
+    }).ok()
 }
+
+/// Releases what the viewer holds down. An engine that doesn't take it is ended, which releases it too: closing its
+/// input does, and it is killed if it hangs. Err is what the dashboard then hears.
+async fn release_held<S: secure_desktop::Source>(process: &mut Option<Engine>, desktop: &mut secure_desktop::Watch<S>, state: &Shared) -> Result<(), Message> {
+    let lines = desktop.releases();
+    let Some(engine) = process.as_mut().filter(|_| !lines.is_empty()) else { return Ok(()) };
+    let text = lines.join("\n") + "\n";
+    // Flushed, because on Windows a write only reports an earlier one's failure.
+    let written = async { engine.input.write_all(text.as_bytes()).await?; engine.input.flush().await };
+    if matches!(timeout(Duration::from_secs(1), written).await, Ok(Ok(()))) {
+        desktop.released();
+        return Ok(());
+    }
+    let ended = Message::text(format!("ended {}", engine.id));
+    *process = None;
+    crate::log::line("the streaming engine took no more input, so it was ended");
+    set(state, |s| s.engine_failed(engine_reason(None, "")));
+    Err(ended)
+}
+
+/// How long remote input still waits after a consent prompt closed, so a click meant for it lands nowhere.
+const CONSENT_QUIET: Duration = Duration::from_millis(500);
 
 /// How long an answer to "Ask me before each connection" holds for the stream it was about.
 const CONSENT_HOLD: Duration = Duration::from_secs(15);
@@ -1626,13 +1676,14 @@ impl Engine {
         if let Some(child) = &mut self.child { let _ = child.start_kill(); }
     }
 
-    /// Why it ended by itself, from its exit code and the last thing it said.
-    async fn why_ended(mut self, said: &str) -> String {
+    /// Its exit code, and why it ended by itself from that and the last thing it said.
+    async fn why_ended(mut self, said: &str) -> (Option<i32>, String) {
         let status = match self.child.take() {
             Some(mut child) => timeout(Duration::from_secs(1), child.wait()).await.ok().and_then(Result::ok),
             None => None,
         };
-        engine_reason(status.and_then(|s| s.code()), said)
+        let code = status.and_then(|s| s.code());
+        (code, engine_reason(code, said))
     }
 
     async fn launch(
@@ -2074,7 +2125,8 @@ pub(crate) mod tests {
         crate::settings::unlocked_for_test(timeout(Duration::from_secs(60), async {
             let dir = tempfile::tempdir().unwrap();
             let engine = dir.path().join("engine.cmd");
-            std::fs::write(&engine, script).unwrap();
+            // The health report's encoder probe runs it too, at the same time.
+            std::fs::write(&engine, format!("@if \"%1\"==\"probe\" exit 1\r\n{script}")).unwrap();
             ENGINE.with(|e| *e.borrow_mut() = Some(engine));
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -2126,6 +2178,72 @@ pub(crate) mod tests {
         assert_eq!(state.lock().unwrap().engine_problem.as_deref(), Some(Reason::Uac.ended()));
     }
 
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn remote_input_waits_while_the_person_here_is_asked() {
+        let state = Shared::default();
+        with_engine("@findstr \"^\" > \"%~dp0lines.txt\"\r\n", secure_desktop::tests::Fake::new(), state.clone(), async |mut server, dir| {
+            let input = |line: &str| Message::text(json!({ "op": "input", "id": STREAM, "line": line }).to_string());
+            server.send(input("down 17")).await.unwrap();
+            while !state.lock().unwrap().streaming { sleep(Duration::from_millis(10)).await; }
+            state.lock().unwrap().policy.ask_first = true;
+            let joining = "f".repeat(32);
+            server.send(Message::text(json!({ "op": "consent-request", "id": joining, "join": true, "access": "view", "viewer": "Bo" }).to_string())).await.unwrap();
+            while crate::consent::consent_status().is_none() { sleep(Duration::from_millis(10)).await; }
+            // The controller tries to answer for the person here, by mouse and by keyboard.
+            for line in ["move 5 5", "press 1", "release 1", "down 13", "up 13"] { server.send(input(line)).await.unwrap(); }
+            sleep(Duration::from_millis(100)).await;
+            crate::consent::consent_answer(joining.clone(), false, false, false).unwrap();
+            assert!(next_text(&mut server).await.contains("\"allow\":false"));
+            server.send(input("press 2")).await.unwrap();
+            sleep(CONSENT_QUIET + Duration::from_millis(100)).await;
+            server.send(input("down 66")).await.unwrap();
+            server.send(Message::text(json!({ "op": "stop", "id": STREAM }).to_string())).await.unwrap();
+            let lines = loop {
+                let lines = std::fs::read_to_string(dir.join("lines.txt")).unwrap_or_default();
+                if lines.contains("down 66") { break lines; }
+                sleep(Duration::from_millis(20)).await;
+            };
+            assert_eq!(lines.lines().skip(1).collect::<Vec<_>>(), ["down 17", "up 17", "down 66"], "released first, then nothing until it closed");
+        }).await;
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn an_engine_that_takes_no_release_is_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("engine.cmd");
+        std::fs::write(&path, "@exit 3\r\n").unwrap();
+        let (out, mut frames) = mpsc::channel(4);
+        let mut process = Some(Engine::launch(&path, STREAM, "full", OPTIONS, out).await.unwrap());
+        assert!(frames.recv().await.unwrap().1.is_err(), "it exited");
+        let mut desktop = secure_desktop::Watch::new(secure_desktop::tests::Fake::new());
+        let state = Shared::default();
+        assert!(release_held(&mut process, &mut desktop, &state).await.is_ok() && process.is_some(), "nothing held, nothing to write");
+        desktop.sent("down 17");
+        assert_eq!(release_held(&mut process, &mut desktop, &state).await, Err(Message::text(format!("ended {STREAM}"))));
+        assert!(process.is_none() && state.lock().unwrap().engine_problem.is_some());
+        assert_eq!(desktop.releases(), ["up 17"], "not forgotten, since it was never written");
+    }
+
+    #[test]
+    fn an_elevated_release_build_ignores_the_engine_override() {
+        let set = || Some(std::ffi::OsString::from("C:/x/engine.exe"));
+        assert_eq!(engine_override(set(), true, true), None);
+        assert!(engine_override(set(), true, false).is_some() && engine_override(set(), false, true).is_some());
+        assert!(!crate::elevation::admin_input());
+    }
+
+    #[test]
+    fn people_are_known_to_the_redactor_as_soon_as_they_connect() {
+        let state = Shared::default();
+        set(&state, |s| {
+            s.viewer = Some("Quentin Vexley".into());
+            s.participants = vec![Participant { id: "a".repeat(32), name: "Ottoline Marr".into(), seat: "view" }];
+        });
+        assert_eq!(crate::redact::redact("Quentin Vexley and Ottoline Marr"), "<person> and <person>");
+    }
+
     #[test]
     fn engine_endings_read_plainly() {
         assert_eq!(engine_reason(Some(2), "No encoder"), "Streaming couldn't start. No encoder");
@@ -2158,7 +2276,7 @@ pub(crate) mod tests {
             assert_eq!(state.lock().unwrap().secure_desktop, Some("uac"));
             let Message::Text(report) = health(true, &state) else { panic!() };
             let report: Value = serde_json::from_str(&report).unwrap();
-            assert_eq!((report["secureDesktop"].as_str(), report["adminInput"].is_boolean()), (Some("uac"), true));
+            assert_eq!((report["secureDesktop"].as_str(), report["adminInput"].as_bool()), (Some("uac"), Some(false)));
             server.send(input("down 65")).await.unwrap();
             sleep(Duration::from_millis(100)).await;
             desktop.show(Look::Default);

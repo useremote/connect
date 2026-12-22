@@ -156,13 +156,13 @@ mod tests {
             "00:11:22:aa:bb:cc", "remote.example.com", "desk.local:8443", "SERVER:5173", "ws://127.0.0.1:5173"] {
             assert_eq!(redact(&format!("Nothing answers at {text}.")), "Nothing answers at <address>.", "{text}");
         }
-        assert_eq!(redact("ada@example.com signed in"), "<email> signed in");
+        assert_eq!(redact("someone@example.com signed in"), "<email> signed in");
         for key in ["0123456789abcdef0123456789abcdef", "aFnvTDhS2ZHC3JKqCyGlTRfxhYLVopHL3I0eKFxlAts", "ghp_a1b2c3d4e5f6a7b8c9d0e1f2"] {
             assert_eq!(redact(&format!("key {key}")), "key <secret>");
         }
         assert_eq!(redact(r#"Couldn't open "C:\Users\Some One\AppData\x.json""#), r#"Couldn't open "C:\Users\<windows user>\AppData\x.json""#);
-        assert_eq!(redact("C:/Users/ada/x.json"), "C:/Users/<windows user>/x.json");
-        assert_eq!(redact(r"c:\users\ada and C:\Users\bo\x"), r"c:\users\<windows user>:\Users\<windows user>\x", "to the next separator when unquoted");
+        assert_eq!(redact("C:/Users/kim/x.json"), "C:/Users/<windows user>/x.json");
+        assert_eq!(redact(r"c:\users\kim and C:\Users\lou\x"), r"c:\users\<windows user>:\Users\<windows user>\x", "to the next separator when unquoted");
     }
 
     #[test]

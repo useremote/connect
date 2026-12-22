@@ -49,8 +49,8 @@ const TOAST_TIME: Duration = Duration::from_secs(5);
 
 pub const LEVELS: [(&str, &str, &str); 3] = [
     ("view", "View only", "People can watch the screen. No keyboard, mouse, files, commands or power."),
-    ("control", "Control", "Keyboard, mouse, copy and paste, and files. No programs that run as administrator, and no commands."),
-    ("administrative", "Administrative", "Also commands in the remote terminal, and programs that run as administrator while Remote Host does too."),
+    ("control", "Control", "Keyboard, mouse, copy and paste, and files. No commands in the remote terminal."),
+    ("administrative", "Administrative", "Also commands in the remote terminal."),
 ];
 
 pub fn level_label(level: &str) -> &'static str {
@@ -121,7 +121,6 @@ pub enum Busy {
     Reconnect,
     Unpair,
     Lock,
-    Admin,
 }
 
 #[derive(Clone, Debug)]
@@ -178,7 +177,6 @@ pub enum Msg {
     ShortcutRecord(bool),
     Shortcut(Option<String>),
     Advanced,
-    RunAsAdmin,
     // Updates.
     CheckNow,
     LogOpen(bool),
@@ -197,10 +195,10 @@ pub enum Msg {
     EditKind(&'static str),
     EditRestore,
     EditSave,
-    // Consent prompt.
-    ConsentClipboard,
-    ConsentElevated,
-    ConsentAnswer(bool),
+    // Consent prompt, each with the id of the request it was shown for: a late click never counts for a newer one.
+    ConsentClipboard(String),
+    ConsentElevated(String),
+    ConsentAnswer(String, bool),
     // Driver row.
     DriverChange,
     DriverRestart,
@@ -1295,7 +1293,6 @@ impl HostView {
                 self.change_settings(|s| s.lock_shortcut = keys);
             }
             Msg::Advanced => self.advanced = !self.advanced,
-            Msg::RunAsAdmin => self.act(Busy::Admin, "run_as_admin", "Remote Host still runs without administrator rights", json!({}), None),
             Msg::CheckNow => self.run_update_check(true),
             Msg::LogOpen(o) => self.updates.log_open = o,
             Msg::ConfirmOpen(o) => {
@@ -1361,9 +1358,10 @@ impl HostView {
                 self.edit.saving = true;
                 self.call(Op::EditDevice, "edit_device", json!({ "name": self.edit.name, "kind": self.edit.kind }), false);
             }
-            Msg::ConsentClipboard => self.consent.clipboard = !self.consent.clipboard,
-            Msg::ConsentElevated => self.consent.elevated = !self.consent.elevated,
-            Msg::ConsentAnswer(allow) => {
+            Msg::ConsentClipboard(id) | Msg::ConsentElevated(id) | Msg::ConsentAnswer(id, _) if self.consent.prompt.as_ref().is_none_or(|p| p.id != id) => {}
+            Msg::ConsentClipboard(_) => self.consent.clipboard = !self.consent.clipboard,
+            Msg::ConsentElevated(_) => self.consent.elevated = !self.consent.elevated,
+            Msg::ConsentAnswer(_, allow) => {
                 if let Some(p) = &self.consent.prompt {
                     self.call(
                         Op::ConsentAnswer,

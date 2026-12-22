@@ -23,8 +23,7 @@
 //! - View only: watching. No input, no clipboard or file changes, no terminal, no power actions.
 //! - Control: input, clipboard and files as allowed, power as allowed. No administrator windows (elevated input) and no
 //!   terminal.
-//! - Administrative: everything the other switches allow. Administrator windows need this copy to run as administrator
-//!   too (elevation.rs).
+//! - Administrative: everything the other switches allow. Administrator windows need more than that (elevation.rs).
 //!
 //! A missing machine file is Control, the default for installs that never chose, and a missing user file narrows
 //! nothing, so installs from before the user file keep their level. A machine file that exists but can't count is View

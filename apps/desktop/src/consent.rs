@@ -60,6 +60,7 @@ fn offer(id: &str, viewer: &str, data: &serde_json::Value, local: Permissions) -
 pub fn request(id: &str, data: &serde_json::Value, local: Permissions) -> oneshot::Receiver<Decision> {
     let (send, recv) = oneshot::channel();
     let viewer = data["viewer"].as_str().unwrap_or("Someone");
+    crate::redact::remember(viewer, crate::redact::PERSON);
     let mut slot = WAITING.lock().unwrap_or_else(|e| e.into_inner());
     if settings::locked() || slot.as_ref().is_some_and(|w| Instant::now() < w.deadline) {
         let _ = send.send(None);

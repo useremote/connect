@@ -52,7 +52,7 @@ impl Fixture {
     }
     pub fn status(&self) -> Value {
         let has = |f| self.has(f);
-        let level = if has("admin") || has("elevated") { "administrative" } else if has("view") { "view" } else { "control" };
+        let level = if has("admin") { "administrative" } else if has("view") { "view" } else { "control" };
         let mut status = json!({
             "device": { "name": "LIVING-ROOM-PC", "type": "desktop", "synced": true },
             "systemName": "LIVING-ROOM-PC",
@@ -68,7 +68,6 @@ impl Fixture {
             "held": has("locked") || has("held"),
             "occupied": has("streaming") || has("consent"),
             "prompt": if has("consent") { json!({ "id": "c1", "viewer": "Ada Lovelace", "access": "control", "clipboard": true, "elevated": true, "expiresAt": self.unix_time() + 28.0 }) } else { Value::Null },
-            "elevated": has("elevated"),
             "settings": {
                 "lockShortcut": if has("bare") { Value::Null } else { json!("Ctrl+Alt+Shift+L") }, "allowConnections": !has("closed"), "keepAwake": false, "notifyViewers": true, "askBeforeConnect": false, "shareHealth": true,
                 "wakeOthers": true, "allow": { "input": true, "elevated": true, "displays": true, "clipboard": true, "files": true, "audio": true }, "updateChannel": "stable"
@@ -77,7 +76,7 @@ impl Fixture {
             "buildChannel": "stable",
             "powerSettings": { "editable": true, "allowed": ["restart"], "supported": ["restart", "sleep", "shutdown"] },
             "transfer": { "clipboardIn": true, "clipboardOut": true, "filesIn": false, "filesOut": true },
-            "terminal": { "editable": true, "allowed": false, "supported": true, "elevated": has("elevated"), "active": if has("terminal") { json!({ "owner": "Ada Lovelace", "since": 0 }) } else { Value::Null } },
+            "terminal": { "editable": true, "allowed": false, "supported": true, "elevated": false, "active": if has("terminal") { json!({ "owner": "Ada Lovelace", "since": 0 }) } else { Value::Null } },
             "wake": { "adapters": [{ "mac": "3C:7C:3F:1A:2B:4D", "media": "wired", "ipv4": "192.168.1.20", "prefix": 24, "magic": "enabled", "armed": true }], "fastStartup": true },
             "engineProblem": if has("engine") { json!("The display was turned off or removed.") } else { Value::Null },
             "problem": if has("problem") { json!("Can't reach the dashboard. Remote Host keeps trying every few seconds.") } else { Value::Null },

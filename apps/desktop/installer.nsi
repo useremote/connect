@@ -330,11 +330,11 @@ Function PageRemoteLevel
   Pop $0
   ${NSD_CreateRadioButton} 0 34u 100% 12u "Control (recommended)"
   Pop $RemoteLevelControl
-  ${NSD_CreateLabel} 12u 47u -12u 18u "Keyboard, mouse, clipboard and files. No administrator windows or remote terminal."
+  ${NSD_CreateLabel} 12u 47u -12u 18u "Keyboard, mouse, clipboard and files. No remote terminal."
   Pop $0
   ${NSD_CreateRadioButton} 0 68u 100% 12u "Administrative"
   Pop $RemoteLevelAdmin
-  ${NSD_CreateLabel} 12u 81u -12u 18u "Also the remote terminal, and administrator windows while Remote Host runs as administrator."
+  ${NSD_CreateLabel} 12u 81u -12u 18u "Also the remote terminal, when Remote Host settings allow it."
   Pop $0
   ${NSD_CreateLabel} 0 104u 100% 26u "Remote Host applies this when it opens, and asks you first if it is higher than before. Administrative is saved for the whole computer, so Windows asks for an administrator's permission."
   Pop $0
@@ -361,7 +361,7 @@ Function PageLeaveRemoteLevel
   ${IfThen} $0 == ${BST_CHECKED} ${|} StrCpy $RemoteLevel "view" ${|}
   ${NSD_GetState} $RemoteLevelAdmin $0
   ${If} $0 == ${BST_CHECKED}
-    MessageBox MB_OKCANCEL|MB_ICONINFORMATION "People who connect will be able to use the remote terminal when Remote Host settings allow it, and administrator windows while Remote Host runs as administrator.$\n$\nWindows asks for an administrator's permission to save this for the whole computer. Without it, nothing changes." IDOK +2
+    MessageBox MB_OKCANCEL|MB_ICONINFORMATION "People who connect will be able to use the remote terminal when Remote Host settings allow it.$\n$\nWindows asks for an administrator's permission to save this for the whole computer. Without it, nothing changes." IDOK +2
     Abort
     StrCpy $RemoteLevel "administrative"
   ${EndIf}

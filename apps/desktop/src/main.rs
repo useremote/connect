@@ -166,8 +166,6 @@ struct Status {
     wake: wake::LocalStatus,
     /// What this build was made as: stable, dev or development (channel.rs).
     build_channel: &'static str,
-    /// This copy runs as administrator (elevation.rs), so viewers may use administrator windows.
-    elevated: bool,
     /// What people may do here at most (level.rs), and what an administrator saved, which may wait for a restart.
     level: level::Level,
     level_saved: level::Level,
@@ -323,8 +321,7 @@ impl Host {
         let temporary = self.temporary();
         let s = self.settings.lock().unwrap();
         let mut allow = level::current().clamp(s.allow);
-        // Windows ignores input in administrator windows from a program that isn't one itself.
-        allow.elevated &= elevation::is_elevated();
+        allow.elevated &= elevation::admin_input();
         Policy { allow, share_health: s.share_health, ask_first: s.ask_before_connect || temporary, accept: s.allow_connections }
     }
 
@@ -436,7 +433,6 @@ impl Host {
             terminal: terminal::local_settings(self.dir()),
             wake: wake::local_status(),
             build_channel: channel::build_id(),
-            elevated: elevation::is_elevated(),
             level: level::current(),
             level_saved: level::saved(),
             level_unlocked: level::unlocked(),
@@ -449,6 +445,7 @@ impl Host {
     }
 
     fn save_connection(&self, connection: Connection) -> Result<(), String> {
+        report::remember_dashboard(&connection.origin);
         let file = self.file.as_ref().ok_or("Cannot locate host settings.")?.with_file_name("connection.json");
         if let Some(dir) = file.parent() {
             fs::create_dir_all(dir).map_err(|e| format!("Couldn't save the dashboard: {e}"))?;
@@ -711,6 +708,7 @@ fn edit_device(host: &Host, name: String, kind: String) -> Result<Status, String
 }
 
 fn persist_device(host: &Host, device: &Device) -> Result<(), String> {
+    redact::remember(&device.name, redact::DEVICE);
     if let Some(file) = &host.file {
         let dir = file.parent().ok_or("Cannot locate device settings.")?;
         fs::create_dir_all(dir).map_err(|e| e.to_string())?;
@@ -786,6 +784,8 @@ async fn pair_with_code(host: &Host, confirmation: String) -> Result<Status, Str
     if settings::locked() {
         return Err("All connections are blocked. Unlock this computer before pairing.".into());
     }
+    // Pairing again can end a temporary pairing's asking first.
+    host.require_nobody()?;
     let code = dashboard::confirmed(&confirmation).ok_or("This confirmation has expired. Paste the code again.")?;
     let device = host.device.lock().unwrap().clone();
     if may_switch(host, &code.origin)? {
@@ -821,18 +821,6 @@ fn take_pair_link() -> Result<Option<serde_json::Value>, String> {
         }
     }
     confirmation(code).map(Some)
-}
-
-/// Starts Remote Host again as administrator, for input in administrator windows. The person at this computer answers
-/// Windows' prompt, which remote input can't reach. Only then does this copy close.
-fn run_as_admin(host: &Host) -> Result<Status, String> {
-    if elevation::is_elevated() {
-        return Err("Remote Host already runs as administrator.".into());
-    }
-    host.require_nobody()?;
-    elevation::relaunch()?;
-    shell::exit();
-    Ok(host.status())
 }
 
 /// Hides the notice about what the level turned off (level.rs).
@@ -1567,7 +1555,6 @@ fn dispatch(host: &'static Host, cmd: &str, a: Value) -> Result<Value, String> {
         "vdd_install" => rt::block_on(vdd::vdd_install(host)),
         "vdd_uninstall" => rt::block_on(vdd::vdd_uninstall(host)),
         "vdd_restart" => rt::block_on(vdd::vdd_restart()),
-        "run_as_admin" => reply(run_as_admin(host)),
         "open_settings" => { shell::show_settings(); ok(Value::Null) }
         "take_settings_request" => ok(json!(shell::take_settings_request())),
         "set_settings_tab_active" => { shell::set_settings_tab_active(arg(&a, "active")?); ok(Value::Null) }
@@ -1607,9 +1594,6 @@ fn main() {
         return unpair_for_uninstall();
     }
     let minimized = std::env::args().any(|a| a == MINIMIZED_ARG);
-    if let Some(pid) = elevation::replaced(std::env::args().skip(1)) {
-        elevation::wait_for(pid);
-    }
     // A remote-host:// link from Windows: the running copy gets it if there is one, this one keeps it otherwise.
     let link = deeplink::from_args(std::env::args().skip(1));
     if !tray::claim_instance(minimized, link.as_deref()) {
@@ -1732,7 +1716,7 @@ mod tests {
             terminal: terminal::local_settings(None),
             wake: wake::local_status(),
             build_channel: "development",
-            elevated: false, level: level::Level::Control, level_saved: level::Level::Administrative, level_unlocked: false, level_offer: None, pending_link: false,
+            level: level::Level::Control, level_saved: level::Level::Administrative, level_unlocked: false, level_offer: None, pending_link: false,
             ask_first: false, temporary: false, level_notice: vec![],
         };
         report::remember(&status);

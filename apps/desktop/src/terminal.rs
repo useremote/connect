@@ -561,6 +561,7 @@ impl Terminals {
                             ready: now,
                             pending: None,
                         });
+                        crate::redact::remember(&accepted.owner, crate::redact::PERSON);
                         self.set_shown(Some(ActiveView { owner: accepted.owner, since: now_ms() / 1000 }));
                         self.queue.push_back(json!({ "op": "terminal-opened", "id": accepted.id, "v": PROTOCOL }).to_string());
                     }

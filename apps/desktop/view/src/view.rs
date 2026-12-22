@@ -651,18 +651,6 @@ fn level_rows(v: &HostView, cx: &mut Cx<Msg>, s: &Status) -> Vec<Node> {
     if narrowed(s) {
         rows.push(row(vec![warning_line("An earlier version turned some control off here. Choose the level again to turn it on.")]));
     }
-    if s.level == "administrative" {
-        rows.push(if s.elevated {
-            action_row("Running as administrator", Some("People can use administrator windows until you quit Remote Host. The remote terminal is off meanwhile."), vec![])
-        } else {
-            cx.on_click("run-as-admin", Msg::RunAsAdmin);
-            action_row(
-                "Administrator windows don't work yet",
-                Some("People can use them only while Remote Host runs as administrator. Windows asks you first, and the remote terminal is off meanwhile."),
-                vec![btn("run-as-admin", button("Run as administrator").loading(v.busy == Some(Busy::Admin)).disabled(s.occupied))],
-            )
-        });
-    }
     rows
 }
 
@@ -1020,8 +1008,11 @@ fn dialogs(v: &HostView, cx: &mut Cx<Msg>) -> Vec<Node> {
 fn consent(v: &HostView, cx: &mut Cx<Msg>, p: &Prompt) -> Node {
     let c = &v.consent;
     let left = (p.expires_at - c.now).ceil().max(0.0) as u64;
-    cx.on_click("consent-refuse", Msg::ConsentAnswer(false));
-    cx.on_click("consent-allow", Msg::ConsentAnswer(true));
+    // The request is part of every key, so a press or an action meant for one never lands on the next.
+    let key = |part: &str| format!("consent-{part}-{}", p.id);
+    let (refuse, allow, clipboard, elevated) = (key("refuse"), key("allow"), key("clipboard"), key("elevated"));
+    cx.on_click(&refuse, Msg::ConsentAnswer(p.id.clone(), false));
+    cx.on_click(&allow, Msg::ConsentAnswer(p.id.clone(), true));
     let mut kids = vec![
         dialog_title(&format!("Allow {} to connect?", p.viewer)),
         el("p")
@@ -1035,20 +1026,20 @@ fn consent(v: &HostView, cx: &mut Cx<Msg>, p: &Prompt) -> Node {
     if p.clipboard || p.elevated {
         let mut g = div().class("grid gap-2");
         if p.clipboard {
-            cx.on_click("consent-clipboard", Msg::ConsentClipboard);
-            g = g.child(keyed("consent-clipboard", Checkbox::new("Allow clipboard").checked(c.clipboard).render()));
+            cx.on_click(&clipboard, Msg::ConsentClipboard(p.id.clone()));
+            g = g.child(keyed(&clipboard, Checkbox::new("Allow clipboard").checked(c.clipboard).render()));
         }
         if p.elevated {
-            cx.on_click("consent-elevated", Msg::ConsentElevated);
-            g = g.child(keyed("consent-elevated", Checkbox::new("Allow input in administrator windows").checked(c.elevated).render()));
+            cx.on_click(&elevated, Msg::ConsentElevated(p.id.clone()));
+            g = g.child(keyed(&elevated, Checkbox::new("Allow input in administrator windows").checked(c.elevated).render()));
         }
         kids.push(g.into());
     }
     if !c.error.is_empty() {
         kids.push(el("p").class("m-0 text-sm text-kumo-danger").text(c.error.clone()).into());
     }
-    kids.push(dialog_actions(vec![btn("consent-refuse", button("Refuse")), btn("consent-allow", primary("Allow"))]));
-    dialog(cx, "consent-dialog", DialogSize::Base, "grid gap-4 p-6", Some(Msg::ConsentAnswer(false)), kids)
+    kids.push(dialog_actions(vec![btn(&refuse, button("Refuse")), btn(&allow, primary("Allow"))]));
+    dialog(cx, &key("dialog"), DialogSize::Base, "grid gap-4 p-6", Some(Msg::ConsentAnswer(p.id.clone(), false)), kids)
 }
 
 fn note_text(parts: &[notes::Inline]) -> Vec<Node> {

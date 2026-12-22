@@ -3,6 +3,7 @@ mod fixtures;
 use fixtures::Harness;
 use remote_host_view::{Msg, Op};
 use remote_ui::kumo::layout::{Kind, Laid};
+use remote_ui::kumo_native::accesskit::{Action, ActionRequest, TreeId};
 use remote_ui::kumo_native::ui::{Button, Input, Key, KeyPress};
 
 fn press(h: &mut Harness, key: Key) {
@@ -135,6 +136,27 @@ fn nothing_runs_while_idle_but_the_update_check() {
     let before = h.host.calls.lock().unwrap().len();
     h.send(Msg::Changed);
     assert_eq!(h.host.calls.lock().unwrap().len(), before + 1, "one status read when the host says something changed");
+}
+
+#[test]
+fn an_answer_counts_only_for_the_request_it_was_shown_for() {
+    let mut h = Harness::new("consent");
+    let allow = |h: &mut Harness| {
+        let tree = h.ui.accessibility("Remote Host");
+        tree.nodes.iter().find(|(_, n)| n.label() == Some("Allow")).map(|(id, _)| *id).unwrap()
+    };
+    let first = allow(&mut h);
+    let mut status = h.host.status();
+    status["prompt"]["id"] = serde_json::json!("c2");
+    h.ui.send(Msg::Reply(Op::Status(0), Ok(status)));
+    assert_eq!(h.ui.app.consent.prompt.as_ref().unwrap().id, "c2");
+    assert_ne!(allow(&mut h), first, "a new request has controls of its own");
+    // A late message, and a late action on the old control.
+    for late in [Msg::ConsentAnswer("c1".into(), true), Msg::ConsentElevated("c1".into())] { h.ui.send(late); }
+    h.ui.accessibility_action(&ActionRequest { action: Action::Click, target_tree: TreeId::ROOT, target_node: first, data: None });
+    assert!(calls(&h, "consent_answer").is_empty() && !h.ui.app.consent.elevated);
+    h.ui.send(Msg::ConsentAnswer("c2".into(), true));
+    assert_eq!(calls(&h, "consent_answer")[0]["id"], "c2");
 }
 
 #[test]

@@ -18,7 +18,6 @@ const SCENARIOS: &[(&str, &str, &[Msg])] = &[
     ("settings", "settings", &[]),
     ("settings-bottom", "settings", &[]),
     ("settings-admin", "settings+admin", &[]),
-    ("settings-elevated", "settings+elevated+streaming", &[]),
     ("settings-streaming", "settings+running+streaming", &[]),
     ("settings-view-only", "settings+view+unlocked", &[]),
     ("settings-advanced", "settings+admin", &[Msg::Advanced]),

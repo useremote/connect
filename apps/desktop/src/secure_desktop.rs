@@ -2,8 +2,8 @@
 //! screen or another security screen.
 //!
 //! While a stream runs, the bridge looks at which desktop receives input: a few times a second, and at once when Windows
-//! says it switched. Anything other than the readable `Default` desktop twice in a row counts, since a switch in
-//! progress fails briefly. Then it forwards no input, releases what the viewer held down and tells the dashboard why.
+//! says it switched. At the first look that isn't the readable `Default` desktop it forwards no more input and releases
+//! what the viewer held down. A second one in a row tells the dashboard why, since a switch in progress fails briefly.
 //! Input goes on only when `Default` is back. The person at the computer answers the prompt: nothing here does.
 //!
 //! The reason is only what Windows confirms. This session is locked, or Windows' prompt program runs in it, or it is
@@ -84,6 +84,11 @@ impl<S: Source> Watch<S> {
         self.shown
     }
 
+    /// Whether input must wait: from the first look that isn't the default desktop, before the reason is told.
+    pub fn blocked(&self) -> bool {
+        self.suspected || self.shown.is_some()
+    }
+
     /// Waits until the desktop should be looked at again.
     pub async fn due(&self) {
         tokio::select! {
@@ -127,10 +132,15 @@ impl<S: Source> Watch<S> {
         }
     }
 
-    /// The lines that release everything held. They are sent when input pauses, and again when it goes on, because
-    /// Windows may have ignored them while its own screen was up. Only then are they forgotten.
-    pub fn releases(&mut self) -> Vec<String> {
-        if self.shown.is_some() { self.held.iter().cloned().collect() } else { std::mem::take(&mut self.held).into_iter().collect() }
+    /// The lines that release everything held, sent when input pauses and again when it goes on.
+    pub fn releases(&self) -> Vec<String> {
+        self.held.iter().cloned().collect()
+    }
+
+    /// The releases reached the engine. Windows may have ignored them while its own screen was up, so they are
+    /// forgotten only without one.
+    pub fn released(&mut self) {
+        if !self.blocked() { self.held.clear(); }
     }
 
     /// The engine is gone, which released everything. True when a secure screen was reported and no longer is.
@@ -283,9 +293,9 @@ pub mod tests {
         assert_eq!(watch.look(), None);
         // One failed look is a switch in progress.
         desktop.show(Look::Secure(Reason::Other));
-        assert_eq!(watch.look(), None);
+        assert_eq!((watch.look(), watch.blocked()), (None, true), "input waits at once, before anything is told");
         desktop.show(Look::Default);
-        assert_eq!(watch.look(), None);
+        assert_eq!((watch.look(), watch.blocked()), (None, false));
         desktop.show(Look::Secure(Reason::Uac));
         assert_eq!((watch.look(), watch.shown()), (None, None), "the count starts again");
         assert_eq!(watch.look(), Some(Some(Reason::Uac)));
@@ -318,11 +328,14 @@ pub mod tests {
         for line in ["down 17", "down 65", "up 65", "press 1", "move 5 5", "press 3", "release 3", "attention", "wheel 120"] { watch.sent(line); }
         desktop.show(Look::Secure(Reason::Locked));
         watch.look();
-        watch.look();
         assert_eq!(watch.releases(), ["release 1", "up 17"]);
+        watch.released();
+        watch.look();
         desktop.show(Look::Default);
         assert_eq!(watch.look(), Some(None));
         assert_eq!(watch.releases(), ["release 1", "up 17"], "Windows may have ignored the first ones");
+        assert_eq!(watch.releases(), ["release 1", "up 17"], "kept until they are written");
+        watch.released();
         assert!(watch.releases().is_empty());
     }
 

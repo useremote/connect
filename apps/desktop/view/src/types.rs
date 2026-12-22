@@ -121,8 +121,6 @@ pub struct Status {
     pub engine_problem: Option<String>,
     pub dashboard: Option<String>,
     pub dashboard_fixed: bool,
-    /// This copy runs as administrator.
-    pub elevated: bool,
     pub level: String,
     pub level_saved: String,
     pub level_unlocked: bool,

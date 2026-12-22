@@ -12,14 +12,18 @@ fn yes(on: bool) -> &'static str {
 pub fn remember(s: &Status) {
     redact::remember(&s.device.name, redact::DEVICE);
     redact::remember(&s.system_name, redact::DEVICE);
-    if let Some(url) = s.dashboard.as_deref().and_then(|d| reqwest::Url::parse(d).ok()) {
-        redact::remember(url.host_str().unwrap_or_default(), redact::ADDRESS);
-    }
+    if let Some(origin) = &s.dashboard { remember_dashboard(origin); }
     for name in s.link.viewer.iter().chain(s.link.participants.iter().map(|p| &p.name)) {
         redact::remember(name, redact::PERSON);
     }
     if let Some(terminal) = &s.terminal.active {
         redact::remember(&terminal.owner, redact::PERSON);
+    }
+}
+
+pub fn remember_dashboard(origin: &str) {
+    if let Ok(url) = reqwest::Url::parse(origin) {
+        redact::remember(url.host_str().unwrap_or_default(), redact::ADDRESS);
     }
 }
 
