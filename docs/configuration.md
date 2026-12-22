@@ -35,7 +35,7 @@ Beside `auth.json`. Validated strictly: an unknown key or a wrong value stops th
 | `mode` | `local` | `local` (this computer, http on 127.0.0.1), `lan` (built-in HTTPS on the LAN address and 127.0.0.1 with a self-signed certificate), `proxy` (behind your proxy or tunnel on 127.0.0.1). See [Remote Server](server.md#choosing-how-it-is-reached) |
 | `port` | `5173` | Port to listen on |
 | `publicUrl` | empty | `proxy` mode, required: the https address people open, with no path |
-| `lanAddress` | empty | `lan` mode: the IPv4 address in the dashboard address and the one the server listens on (with 127.0.0.1). Empty (automatic) follows this computer's main LAN address |
+| `lanAddress` | empty | `lan` mode: the IPv4 address in the dashboard address and the one the server listens on (with 127.0.0.1). Empty (automatic) follows this computer's main LAN address. A public address is refused, and the firewall rule covers only the server's own program |
 | `trustProxy` | `true` in `proxy` mode | Client addresses from `X-Forwarded-For`. Refused outside `proxy` mode |
 | `discovery` | `true` in `lan` mode | No longer used: pairing codes carry the address. Kept so older files still load |
 | `startup.atSignIn` | `false` | Start Remote Server when the user signs in. The app's first setup turns it on unless switched off |

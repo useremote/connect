@@ -73,11 +73,11 @@ Settings > About > Check for updates looks for a newer release on the build's ch
 
 `lan` mode:
 
-- It listens only on one LAN address and on `127.0.0.1`, never on every interface, so a VPN or a second network can't reach it. With `lanAddress` empty (automatic, the default) that is the computer's main private address. If a saved address is no longer the computer's and it has another private one, the server uses that.
+- It listens only on one LAN address and on `127.0.0.1`, never on every interface, so a VPN or a second network can't reach it. With `lanAddress` empty (automatic, the default) that is the computer's main private address. A public address is refused. If a saved address is no longer the computer's and it has another private one, the server uses that.
 - Remote Server makes a self-signed certificate (ECDSA P-256) in `<data>/tls` the first time. It names the computer's hostname, `hostname.local`, `localhost`, every LAN IPv4 address and `127.0.0.1`, and the address's host (a DNS name if `REMOTE_ORIGIN` gives one), for two years. It is reissued with the same key when it expires within 30 days or stops naming one of the computer's addresses, at start and every 10 minutes while running. Hosts pin that key when they pair, so reissuing never breaks a paired computer. Deleting `tls/server.key` does: every computer then has to pair again.
 - If the router gives the computer another address, the running app restarts the server on it and says so; devices that paired with the old address need pairing again. Reserve the address in your router to avoid this.
 - Browsers show a certificate warning once per device. Passkeys need a trusted certificate, so in `lan` mode people sign in with a password and an authenticator app.
-- On Windows the Windows Firewall check offers to allow the port on private networks, from the local subnet only (one UAC prompt). It also flags an older rule that lets in any address. A network Windows treats as public stays blocked; set it to private in Windows settings.
+- On Windows the Windows Firewall check offers to allow the port for the server's own program only, on private networks, from the local subnet (one UAC prompt). It also flags an older rule that lets in any address. A network Windows treats as public stays blocked; set it to private in Windows settings.
 
 `proxy` mode: point the proxy or tunnel at `http://127.0.0.1:<port>`, keep `/api` on the same origin as the pages, and pass WebSocket upgrades. The server trusts the last `X-Forwarded-For` hop for client addresses; it refuses to start with `REMOTE_TRUST_PROXY` on and a listener other than loopback, since anyone reaching it directly could then fake their address.
 
