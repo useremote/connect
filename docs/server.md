@@ -12,7 +12,7 @@ People, devices, invitations and sessions are managed in the dashboard. The app 
 
 Which computer: one that stays on while you want to connect, usually a desktop at home. It can also be one of the computers you control.
 
-Download `Remote-Server_<version>_x64-setup.exe` from the [releases](https://github.com/useremote/remote/releases), run it and open Remote Server. Its first page offers the home network when this computer has one, picks a free port, asks Windows once to let other devices in (it still works if declined, and says so) and starts with Windows unless switched off. It has four pages: Home, Backups, Settings and "Something wrong?" (Run tests, Fix issues, and Copy report, which shows a report with secrets, names and addresses replaced before copying it).
+Download `Remote-Server_<version>_x64-setup.exe` from the [releases](https://github.com/useremote/remote/releases), run it and open Remote Server. Its first page asks nothing about addresses: the server runs at `http://localhost:<port>` on a free port, and starts with Windows unless switched off. It has four pages: Home, Backups, Settings and "Something wrong?" (Run tests, Fix issues, and Copy report, which shows a report with secrets, names and addresses replaced before copying it).
 
 From a checkout (Node 26):
 
@@ -63,7 +63,7 @@ Settings > About > Check for updates looks for a newer release on the build's ch
 
 ## Choosing how it is reached
 
-`remote-server setup`, or the app's first page, offers `lan` and `local`. Change them later in the app's Settings or with `remote-server config set mode <mode>`, then restart the server. Connecting [your own domain](#your-own-domain) switches to `proxy`.
+The app starts in `local` mode. Under Settings > Address, **Let devices on my home network connect directly** switches to `lan`, and using a [link](#links-to-this-server) switches to `proxy`. `remote-server setup` offers `lan` and `local`, and `remote-server config set mode <mode>` changes them; restart the server afterwards.
 
 | Mode | Choose it when | Address | Listens on |
 | --- | --- | --- | --- |
@@ -79,14 +79,20 @@ Settings > About > Check for updates looks for a newer release on the build's ch
 - Browsers show a certificate warning once per device. Passkeys need a trusted certificate, so in `lan` mode people sign in with a password and an authenticator app.
 - On Windows the Windows Firewall check offers to allow the port for the server's own program only, on private networks, from the local subnet (one UAC prompt). It also flags an older rule that lets in any address. A network Windows treats as public stays blocked; set it to private in Windows settings.
 
-### Your own domain
+### Links to this server
 
 The server runs at `http://localhost:<port>`, and a Cloudflare Tunnel, Tailscale Serve or reverse proxy on the same computer puts your domain in front of it:
 
 1. Point the tunnel or proxy for your domain at `http://localhost:<port>`. In a Cloudflare Tunnel that is the public hostname's service. Send every path there and pass WebSocket upgrades.
-2. In the app's Settings, enter the domain and choose **Connect**, or run `remote-server domain connect remote.example.com`.
+2. The link shows up in the app under Settings > Address. Choose **Use**, or run `remote-server domain connect remote.example.com`.
 
-The domain is saved only after a request through it has reached this server. The app asks for a one-time path under `/.well-known/remote-server/`, and only the server with this data folder can give the answer. Otherwise nothing changes, and the app says whether the name doesn't exist, nothing answers, another program answers or WebSockets are blocked. From `lan` mode the server restarts on the local address for the check, and goes back if it fails.
+The app finds links by itself (`apps/dashboard/server/links.ts`, or `remote-server domain find`):
+
+- Cloudflare Tunnel: every `cloudflared` running on this computer reports its hostnames on its local metrics address, also when the tunnel is managed on Cloudflare's site.
+- Tailscale: `tailscale serve status`.
+- Any other proxy: a request it passes on leaves its name in `links-seen.json`, so open the domain once and it appears. Anyone who can send a request through a proxy can put any name in it, so the app says to use such a link only if it's yours.
+
+A link that was found is never used without someone choosing it. The domain is saved only after a request through it has reached this server. The app asks for a one-time path under `/.well-known/remote-server/`, and only the server with this data folder can give the answer. Otherwise nothing changes, and the app says whether the name doesn't exist, nothing answers, another program answers or WebSockets are blocked. From `lan` mode the server restarts on the local address for the check, and goes back if it fails.
 
 With a sign-in page in front, such as Cloudflare Access, the app asks you to open the domain in a browser and sign in, and finishes when that request arrives. Remote Host on other computers can't sign in there, so let `/api/enroll` and `/api/host*` through without it. Both check the device's own code or credential.
 
@@ -126,6 +132,7 @@ Everything is in the data folder, beside `auth.json` (see `REMOTE_AUTH_FILE` in 
 | `maintenance.lock` | Held by `backup restore` while it replaces files; nothing starts the server meanwhile |
 | `maintenance.json` | When the database was last checked and compacted |
 | `address.json` | The current and previous LAN address, for the address changed notice |
+| `links-seen.json` | Up to five names that proxied requests came for in the last week |
 | `resume.json` | Left by `stop --remember` until the server is ready again or a plain `stop` |
 
 ## CLI reference
@@ -142,6 +149,7 @@ Every command takes `--json` (one JSON object, `{ "ok": true, ... }` or `{ "ok":
 | `restart --firewall` | Restart and also allow the home network through Windows Firewall |
 | `address seen` | Stop saying that the address changed |
 | `setup [--mode local\|lan\|proxy] [--port n] [--public-url url] [--lan-address ip] [--start] [--firewall] [--at-sign-in on\|off]` | Writes `server.json` for a mode; asks when run in a terminal without `--mode`. `proxy` needs `--skip-check`; use `domain connect` instead. With `--start` and no `--port` it picks a free port |
+| `domain find` | Lists the web addresses that lead to this server |
 | `domain connect <domain> [--wait]` | Checks that the domain reaches this server, then saves it and restarts. `--wait` waits up to 5 minutes for someone to sign in to a page in front of it |
 | `domain disconnect` | Back to this computer only |
 | `diagnose [--fix] [--yes]` | Runs the checks below. `--fix` applies fixes that need no confirmation; with `--yes`, all of them |

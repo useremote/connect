@@ -5,13 +5,15 @@
 //                           what the build is made as, written to dist/build-info.json with its version (1.2.3, or
 //                           1.2.3-dev.N). Also REMOTE_CHANNEL_STAMP and REMOTE_PRERELEASE. Without either, a checkout
 //                           of a release tag (v1.2.3 or v1.2.3-dev.N) is stamped as that release,
-//                           and anything else is a development build, which is never offered updates.
+//                           a build on the dev branch as dev (packages/shared/local-stamp.mjs), and anything else
+//                           is a development build, which is never offered updates.
 import * as esbuild from "esbuild";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { copyFile, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
+import { localStamp } from "../../packages/shared/local-stamp.mjs";
 
 const serve = process.argv.includes("--serve");
 const root = new URL(".", import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1");
@@ -79,7 +81,8 @@ async function buildStamp() {
       if (tag.startsWith("v") && channel && version.split("-")[0] === base) return { channel, version };
     }
   } catch {}
-  return { channel: "development", version: base };
+  const local = localStamp(root);
+  return { channel: local.channel, version: stampVersion(base, local.channel, local.prerelease) };
 }
 const stamp = await buildStamp();
 const brand = "Remote";

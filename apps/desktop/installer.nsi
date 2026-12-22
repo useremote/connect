@@ -1,5 +1,7 @@
 ; Based on Tauri CLI 2.13.1's installer.nsi (see installer-tauri-license.txt).
-; PRODUCTNAME is display branding. REMOTE_INSTALL_NAME is the original installation identity.
+; Used by Remote Host and Remote Server, whose hooks define REMOTE_SERVER and its names.
+; PRODUCTNAME is display branding, REMOTE_STABLE_NAME what it is without "(Dev)". REMOTE_INSTALL_NAME is the original
+; installation identity, the same on every channel.
 Target {{installer_target}}
 Unicode {{unicode}}
 ManifestDPIAware true
@@ -53,7 +55,10 @@ ${StrLoc}
 
 !define MANUFACTURER "{{manufacturer}}"
 !define PRODUCTNAME "{{product_name}}"
-!define REMOTE_INSTALL_NAME "Remote"
+!ifndef REMOTE_INSTALL_NAME
+  !define REMOTE_INSTALL_NAME "Remote"
+  !define REMOTE_STABLE_NAME "Remote Host"
+!endif
 !define VERSION "{{version}}"
 !define VERSIONWITHBUILD "{{version_with_build}}"
 !define HOMEPAGE "{{homepage}}"
@@ -155,13 +160,15 @@ Var VersionCompareResult
 !macroend
 
 !macro MigrateRemoteShortcut folder
-  !if "${PRODUCTNAME}" == "Remote Host (Dev)"
-    !insertmacro MigrateRemoteShortcutName "${folder}" "Remote Host"
+  !if "${PRODUCTNAME}" == "${REMOTE_STABLE_NAME} (Dev)"
+    !insertmacro MigrateRemoteShortcutName "${folder}" "${REMOTE_STABLE_NAME}"
   !else
-    !insertmacro MigrateRemoteShortcutName "${folder}" "Remote Host (Dev)"
+    !insertmacro MigrateRemoteShortcutName "${folder}" "${REMOTE_STABLE_NAME} (Dev)"
   !endif
-  !insertmacro MigrateRemoteShortcutName "${folder}" "Remote (Dev)"
-  !insertmacro MigrateRemoteShortcutName "${folder}" "Remote"
+  !ifndef REMOTE_SERVER
+    !insertmacro MigrateRemoteShortcutName "${folder}" "Remote (Dev)"
+    !insertmacro MigrateRemoteShortcutName "${folder}" "Remote"
+  !endif
 !macroend
 
 Name "${PRODUCTNAME}"
@@ -279,8 +286,8 @@ Function PageRemoteReinstall
   ; Tauri's interactive upgrade defaults to uninstalling first. A branding upgrade
   ; of the registered NSIS install must keep its startup entry and shortcuts.
   ReadRegStr $0 SHCTX "${UNINSTKEY}" "DisplayName"
-  ${If} $0 == "Remote Host"
-  ${OrIf} $0 == "Remote Host (Dev)"
+  ${If} $0 == "${REMOTE_STABLE_NAME}"
+  ${OrIf} $0 == "${REMOTE_STABLE_NAME} (Dev)"
   ${OrIf} $0 == "Remote"
   ${OrIf} $0 == "Remote (Dev)"
     Call GetPreviousInstallLocation
@@ -299,7 +306,7 @@ FunctionEnd
 !define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
 !insertmacro MUI_PAGE_DIRECTORY
 
-;
+!ifndef REMOTE_SERVER
 ; 5a. What people may do on this computer (src/level.rs, installer-hooks.nsh). Shown until an administrator has chosen
 ; for the whole computer. View only and Control need no administrator; Administrative is saved for the whole computer
 ; after a UAC prompt. Remote Host applies the choice as the signed-in user and asks before raising a level, so a View
@@ -366,6 +373,7 @@ Function PageLeaveRemoteLevel
     StrCpy $RemoteLevel "administrative"
   ${EndIf}
 FunctionEnd
+!endif
 
 ; 6. Start menu shortcut page
 !if "${STARTMENUFOLDER}" != ""
@@ -408,7 +416,9 @@ FunctionEnd
 !define MUI_PAGE_CUSTOMFUNCTION_SHOW un.ConfirmShow
 !define MUI_PAGE_CUSTOMFUNCTION_LEAVE un.ConfirmLeave
 !define MUI_PAGE_CUSTOMFUNCTION_PRE un.SkipIfPassive
+!ifndef REMOTE_SERVER
 !define MUI_UNCONFIRMPAGE_TEXT_TOP "Your settings and the pairing stay, so installing Remote Host again reconnects this computer. Tick the box below to delete them and unpair it. What an administrator allowed people to do on this computer always stays, so installing again can't allow more."
+!endif
 !insertmacro MUI_UNPAGE_CONFIRM
 
 ; 2. Uninstalling Page
@@ -694,6 +704,7 @@ Section Uninstall
 
   !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
 
+  !ifndef REMOTE_SERVER
   ; Deleting the data ends the pairing: Remote Host tells the dashboard while it is still here (src/main.rs --unpair).
   ${If} $DeleteAppDataCheckboxState = 1
   ${AndIf} $UpdateMode <> 1
@@ -701,6 +712,7 @@ Section Uninstall
     nsExec::Exec /TIMEOUT=20000 '"$INSTDIR\${MAINBINARYNAME}.exe" --unpair'
     Pop $0
   ${EndIf}
+  !endif
 
   ; Delete the app directory and its content from disk
   ; Copy main executable

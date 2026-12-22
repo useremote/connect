@@ -153,7 +153,7 @@ fn close(ctl: &mut Ctl<Msg>) -> bool {
 
 /// The notification area icon: Open Remote Server and Quit; a click opens the window. On the window's thread.
 fn build_tray() -> Result<(), String> {
-    let open = MenuItem::with_id("open", "Open Remote Server", true, None);
+    let open = MenuItem::with_id("open", format!("Open {}", crate::NAME), true, None);
     let quit = MenuItem::with_id("quit", "Quit", true, None);
     let menu = Menu::with_items(&[&open, &quit]).map_err(|e| e.to_string())?;
     MenuEvent::set_event_handler(Some(Arc::new(|event: MenuEvent| match event.id().as_ref() {
@@ -166,7 +166,7 @@ fn build_tray() -> Result<(), String> {
             show_main();
         }
     }));
-    let mut builder = TrayIconBuilder::new().with_id("main").with_tooltip("Remote Server").with_menu(Box::new(menu)).with_menu_on_left_click(false);
+    let mut builder = TrayIconBuilder::new().with_id("main").with_tooltip(crate::NAME).with_menu(Box::new(menu)).with_menu_on_left_click(false);
     if let Some(icon) = tray_icon_image() {
         builder = builder.with_icon(icon);
     }
@@ -203,10 +203,10 @@ pub fn run(minimized: bool, on_start: impl FnOnce() + 'static) -> Result<(), Str
         // SAFETY: a NUL-terminated string that lives through the call.
         unsafe { windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(id.as_ptr()) };
     }
-    remote_ui::init();
+    remote_ui::init_server();
     let tray = build_tray().is_ok();
     let config = WindowConfig {
-        title: "Remote Server".into(),
+        title: crate::NAME.into(),
         size: (960.0, 680.0),
         min_size: (560.0, 420.0),
         visible: !(minimized && tray),
@@ -215,7 +215,7 @@ pub fn run(minimized: bool, on_start: impl FnOnce() + 'static) -> Result<(), Str
         app_id: Some(crate::APP_ID.into()),
         ..Default::default()
     };
-    let view = ServerView::new(Arc::new(Commands), Box::new(Threads)).on_close(close);
+    let view = ServerView::new(Arc::new(Commands), Box::new(Threads)).named(crate::NAME).on_close(close);
     let mut on_start = Some(on_start);
     window::run(
         config,

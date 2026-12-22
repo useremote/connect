@@ -8,6 +8,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { forget } from "../../dashboard/server/domain-check.ts";
+import { findLinks } from "../../dashboard/server/links.ts";
 import { activityFile } from "../../dashboard/server/data-dir.ts";
 import { authFilePath, dataDirOf, defaultSettings, lanAddresses, MODES, primaryLanAddress, readSettings, resolveNetwork, validateSettings, writeSettings, SettingsError, type Mode, type ServerSettings } from "../../dashboard/server/server-config.ts";
 import { ensureCertificate, inspectCertificate, namesFor } from "../../dashboard/server/tls.ts";
@@ -231,6 +232,8 @@ const HELP = `Usage: remote-server <command> [--json] [--data-dir <folder>]
   domain connect <domain> [--wait]
                                   Use your own domain, after checking that it reaches this server. --wait lets you
                                   sign in to a page in front of it, such as Cloudflare Access
+  domain find                     Show the web addresses that lead to this server: Cloudflare Tunnel, Tailscale and
+                                  any proxy a request came through
   domain disconnect               Go back to this computer only
   address seen                    Stop saying that the address changed
   diagnose [--fix] [--yes]        Check the server, network and data; --fix repairs what it can
@@ -539,11 +542,15 @@ async function main(argv: string[]) {
         const r = await disconnectDomain(paths);
         return done({ ...r }, `The dashboard is at ${r.origin} on this computer only.`);
       }
+      if (sub === "find") {
+        const links = await findLinks(paths.dataDir, resolveNetwork(settingsOrDefaults(paths).settings, process.env).port);
+        return done({ links }, links.length ? links.map((l) => `${l.origin}  ${l.by || "a request came through it"}`) : ["No links to this server were found."]);
+      }
       if (sub === "cancel") {
         forget(paths.dataDir);
         return done({}, []);
       }
-      throw new CliError("Use remote-server domain connect <domain>, or domain disconnect.");
+      throw new CliError("Use remote-server domain find, domain connect <domain> or domain disconnect.");
     }
     case "address": {
       if (sub !== "seen") throw new CliError("Use remote-server address seen.");

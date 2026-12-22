@@ -4,8 +4,8 @@
 // `npm run host -- --installer` builds a per-user NSIS installer instead, with the engine and
 // ENGINE_COMMIT.txt bundled: apps/desktop/target/release/bundle/nsis/Remote_<version>_x64-setup.exe.
 // Each release uses the same installation identity (src/channel.rs). `--channel-stamp <channel>` stamps
-// what the build is made as: stable, dev or development (the default, which takes no published
-// updates). Dev builds also need `--prerelease <N>` and carry the version 1.2.3-dev.N. The release
+// what the build is made as: stable, dev or development, which takes no published updates. Without it, a build on the
+// dev branch is dev and any other is development (packages/shared/local-stamp.mjs). Dev builds also need `--prerelease <N>` and carry the version 1.2.3-dev.N. The release
 // workflow derives both from the branch (.github/workflows/release.yml). REMOTE_CHANNEL_STAMP and REMOTE_PRERELEASE
 // work too.
 import { execFileSync, spawnSync } from "node:child_process";
@@ -13,16 +13,17 @@ import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { delimiter, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { localStamp } from "../../packages/shared/local-stamp.mjs";
 
 const root = fileURLToPath(new URL("../..", import.meta.url));
 const desktop = join(root, "apps", "desktop");
 const engineBuild = join(desktop, "target", "engine");
 const installer = process.argv.includes("--installer");
-let channel = process.env.REMOTE_CHANNEL_STAMP || "development";
-let prerelease = process.env.REMOTE_PRERELEASE || undefined;
+let { channel, prerelease } = process.env.REMOTE_CHANNEL_STAMP
+  ? { channel: process.env.REMOTE_CHANNEL_STAMP, prerelease: process.env.REMOTE_PRERELEASE || undefined } : localStamp(root);
 for (let i = 2; i < process.argv.length; i++) {
   const arg = process.argv[i];
-  if (arg === "--channel-stamp" && ["stable", "dev", "development"].includes(process.argv[i + 1])) channel = process.argv[++i];
+  if (arg === "--channel-stamp" && ["stable", "dev", "development"].includes(process.argv[i + 1])) [channel, prerelease] = [process.argv[++i], undefined];
   else if (arg === "--prerelease" && /^\d+$/.test(process.argv[i + 1] ?? "")) prerelease = process.argv[++i];
   else if (arg !== "--installer") {
     console.error("Unknown option " + arg + ". Use --installer, --channel-stamp stable|dev|development and --prerelease <N>.");

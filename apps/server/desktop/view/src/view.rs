@@ -143,14 +143,6 @@ fn segmented(cx: &mut Cx<Msg>, key: &str, legend: Option<&str>, options: &[(Stri
     remote_ui::radio(cx, key, r, |i| pick(&options[i].0))
 }
 
-fn mode_choice(cx: &mut Cx<Msg>, key: &str, value: &str, pick: impl Fn(&str) -> Msg) -> Node {
-    let r = Radio::new(MODES.iter().map(|m| RadioItem::new(m.1, m.0).description(m.2)).collect())
-        .appearance(RadioAppearance::Card)
-        .legend("Who should be able to reach this server?")
-        .value(value);
-    remote_ui::radio(cx, key, r, |i| pick(MODES[i].0))
-}
-
 fn confirm_dialog(cx: &mut Cx<Msg>, key: &str, title: &str, description: Option<String>, confirm: &str, destructive_: bool, ok: Msg, cancel: Msg, body: Option<Node>) -> Node {
     let (c, o) = (format!("{key}-cancel"), format!("{key}-ok"));
     cx.on_click(&c, cancel.clone());
@@ -190,8 +182,8 @@ pub fn root(v: &ServerView, cx: &mut Cx<Msg>) -> Node {
     };
     let bar = title_bar_with(
         cx,
-        "hard-drives",
-        "Remote Server",
+        "text-kumo-brand",
+        v.name,
         badge,
         v.maximized,
         if keep { "Close to the notification area" } else { "Close" },
@@ -397,6 +389,18 @@ fn overview(v: &ServerView, cx: &mut Cx<Msg>, s: &Status) -> Vec<Node> {
             vec![banner_btn("crash-help", Tone::Error, banner_action(Tone::Error, false, "Something wrong?", None, false, false))],
         ));
     }
+    // A tunnel someone already set up. Links only seen in a request wait in Settings.
+    let unused = v.config.as_ref().is_some_and(|c| c.settings.mode != "proxy");
+    if let Some(l) = v.other_links().first().filter(|l| l.sure && unused && running) {
+        cx.on_click("open-links", Msg::Go(Page::Settings));
+        out.push(banner(
+            Tone::Alert,
+            "link",
+            &format!("{} leads to this server", l.origin.trim_start_matches("https://")),
+            Some(text(format!("Found in {}.", l.by))),
+            vec![banner_btn("open-links", Tone::Alert, banner_action(Tone::Alert, false, "Review", None, false, false))],
+        ));
+    }
     if s.address_changed_from.is_some() {
         cx.on_click("address-seen", Msg::AddressSeen);
         out.push(banner(
@@ -466,7 +470,7 @@ fn overview(v: &ServerView, cx: &mut Cx<Msg>, s: &Status) -> Vec<Node> {
 
 fn setup(v: &ServerView, cx: &mut Cx<Msg>, c: &ConfigInfo) -> Node {
     cx.scroll("main-setup");
-    let mut items = vec![page_heading(cx, "Set up Remote Server", None, false, vec![])];
+    let mut items = vec![page_heading(cx, &format!("Set up {}", v.name), None, false, vec![])];
     if let Some(r) = &v.setup.result {
         cx.on_click("setup-open", Msg::OpenDashboard(r.setup_url.clone().unwrap_or_else(|| r.origin.clone())));
         cx.on_click("setup-done", Msg::SetupDone);
@@ -493,25 +497,18 @@ fn setup(v: &ServerView, cx: &mut Cx<Msg>, c: &ConfigInfo) -> Node {
         }
         items.push(section("Remote Server is running", None, rows));
     } else {
-        let mode = v.setup_mode();
-        let no_network = mode == "lan" && c.primary_address.is_none();
-        let box_ = vec![mode_choice(cx, "setup-mode", mode, |m| Msg::SetupMode(m.into()))];
-        items.push(layer("grid gap-4 p-4", box_));
+        let local = format!("http://localhost:{}", c.settings.port);
         let sign_in = if v.windows() { "Start with Windows" } else { "Start when I sign in" };
-        items.push(layer("p-0", vec![setting_row(cx, "setup-startup", sign_in, !v.setup.manual_start, Msg::SetupAtSignIn)]));
-        if mode == "lan" && !no_network && v.windows() {
-            items.push(el("p").class("m-0 text-sm text-kumo-subtle").text(FIREWALL_NOTE).into());
-        }
-        if no_network {
-            items.push(banner(Tone::Alert, "warning-circle", "This computer isn't connected to a network", None, vec![]));
-        }
-        if !no_network {
-            cx.on_click("setup-go", Msg::SetupGo);
-        }
+        items.push(layer("p-0", vec![
+            action_row(cx, "Runs on this computer at", Some(local), vec![]),
+            setting_row(cx, "setup-startup", sign_in, !v.setup.manual_start, Msg::SetupAtSignIn),
+        ]));
+        items.push(el("p").class("m-0 text-sm text-kumo-subtle").text("To open it from anywhere, point your own domain at that address. Remote Server finds the link by itself.").into());
+        cx.on_click("setup-go", Msg::SetupGo);
         items.push(
             div()
                 .class("flex justify-end")
-                .child(btn("setup-go", primary("Start Remote Server").icon("play").loading(v.setup.working).disabled(no_network)))
+                .child(btn("setup-go", primary("Start Remote Server").icon("play").loading(v.setup.working)))
                 .into(),
         );
     }
@@ -705,12 +702,12 @@ fn backups(v: &ServerView, cx: &mut Cx<Msg>, s: &Status) -> Vec<Node> {
 
 // ------------------------------------------------------------------ settings
 
-/// The user's own domain, in front of the local address. It counts only once it has reached this server.
-fn domain(v: &ServerView, cx: &mut Cx<Msg>, c: &ConfigInfo) -> Vec<Node> {
+/// The local address and every link that leads to it. A link counts only once it has reached this server.
+fn address(v: &ServerView, cx: &mut Cx<Msg>, c: &ConfigInfo) -> Vec<Node> {
     let d = &v.domain;
     let local = format!("http://localhost:{}", c.settings.port);
+    let connected = c.settings.mode == "proxy";
     let mut out: Vec<Node> = vec![];
-    let mut rows: Vec<Node> = vec![];
     if let Some((by, url)) = d.sign_in.as_ref().filter(|_| d.busy) {
         cx.on_click("domain-open", Msg::OpenDashboard(url.clone()));
         cx.on_click("domain-cancel", Msg::DomainCancel);
@@ -718,50 +715,51 @@ fn domain(v: &ServerView, cx: &mut Cx<Msg>, c: &ConfigInfo) -> Vec<Node> {
             Tone::Alert,
             "sign-in",
             &format!("Sign in to {by} to finish"),
-            Some(text("Open your domain and sign in. Remote Server connects it when the page arrives here.")),
+            Some(text("Open the link and sign in. Remote Server connects it when the page arrives here.")),
             vec![
                 banner_btn("domain-cancel", Tone::Alert, banner_action(Tone::Alert, false, "Cancel", None, false, false)),
                 banner_btn("domain-open", Tone::Alert, banner_action(Tone::Alert, true, "Open", Some("arrow-square-out"), false, false)),
             ],
         ));
-        return out;
     }
     for note in &d.notes {
         out.push(banner(Tone::Alert, "warning-circle", "One more step", Some(text(note.clone())), vec![]));
     }
-    let target = row(vec![
-        span()
-            .class("grid min-w-0 flex-1 gap-0.5 text-sm")
-            .child(span().text("Point your tunnel or proxy here"))
-            .child(span().class("truncate text-kumo-subtle tabular-nums").text(local.clone()))
-            .into(),
-        copy_button(v, cx, "local-address", &local),
-    ]);
-    if c.settings.mode == "proxy" {
-        let broken = v.checks.iter().flatten().find(|k| k.id == "public-url" && k.status == "fail").map(|k| format!("{}.", k.detail.trim_end_matches('.')));
-        let wrong = if d.error.is_empty() { broken } else { Some(d.error.clone()) };
+    let broken = v.checks.iter().flatten().find(|k| connected && k.id == "public-url" && k.status == "fail").map(|k| format!("{}.", k.detail.trim_end_matches('.')));
+    let wrong = if d.error.is_empty() { broken } else { Some(d.error.clone()) };
+    let failed = wrong.is_some();
+    out.extend(wrong.map(|w| banner(Tone::Error, "warning-circle", "This link doesn't reach Remote Server", Some(text(w)), vec![])));
+
+    let copy = copy_button(v, cx, "local-address", &local);
+    let mut rows = vec![action_row(cx, &local, Some("This computer".into()), vec![copy])];
+    if connected {
+        let url = &c.settings.public_url;
         cx.on_click("domain-off", Msg::DomainOff);
-        cx.on_click("domain-connect", Msg::DomainConnect);
         let mut actions = vec![btn("domain-off", button("Disconnect").disabled(d.busy))];
-        if wrong.is_some() || d.busy {
-            actions.push(btn("domain-connect", primary("Try again").loading(d.busy)));
+        if failed {
+            cx.on_click("domain-connect", Msg::DomainConnect);
+            actions.push(btn("domain-connect", primary("Try again").loading(d.busy && d.value == *url).disabled(d.busy)));
         }
-        out.extend(wrong.map(|w| banner(Tone::Error, "warning-circle", "This domain doesn't reach Remote Server", Some(text(w)), vec![])));
-        rows.extend([action_row(cx, &c.settings.public_url, None, actions), target]);
-    } else {
-        cx.on_click("domain-connect", Msg::DomainConnect);
-        cx.on_submit("domain", Msg::DomainConnect);
-        let input = div().class("min-w-0 flex-1").child(field(cx, "domain", Some("Domain"), &d.value, Some("remote.example.com"), &d.error, Msg::DomainInput));
-        rows.extend([
-            target,
-            div()
-                .class("grid gap-3 border-t border-kumo-hairline px-4 py-4")
-                .child(input)
-                .child(div().class("flex justify-end").child(btn("domain-connect", primary("Connect").loading(d.busy))))
-                .into(),
-        ]);
+        rows.push(action_row(cx, url, Some(if failed { "Not working" } else { "In use" }.into()), actions));
     }
-    out.push(section("Your own domain", None, rows));
+    let found = v.other_links();
+    for l in &found {
+        let key = format!("use-{}", l.origin);
+        cx.on_click(&key, Msg::DomainUse(l.origin.clone()));
+        let from = if l.sure { format!("Found in {}", l.by) } else { "A request came through it. Use it only if it's yours.".into() };
+        rows.push(action_row(cx, &l.origin, Some(from), vec![btn(&key, button("Use").loading(d.busy && d.value == l.origin).disabled(d.busy))]));
+    }
+    if !connected && found.is_empty() {
+        rows.push(row(vec![span()
+            .class("min-w-0 flex-1 text-sm text-kumo-subtle")
+            .text("To open it from anywhere, point a Cloudflare Tunnel, Tailscale or your own proxy at this address. The link shows up here.")
+            .into()]));
+    }
+    // A link already decides who reaches the server.
+    if !connected {
+        rows.push(setting_row(cx, "lan-mode", "Let devices on my home network connect directly", v.st.draft.mode == "lan", Msg::DraftLanMode));
+    }
+    out.push(section("Address", None, rows));
     out
 }
 
@@ -780,12 +778,7 @@ fn settings(v: &ServerView, cx: &mut Cx<Msg>, s: &Status, c: &ConfigInfo) -> Vec
         let opts: Vec<(String, String)> = automatic.into_iter().chain(c.addresses.iter().cloned().chain(chosen).map(|a| (a.clone(), a))).collect();
         fields.push(segmented(cx, "lan", Some("This computer's address"), &opts, &d.lan_address, |a| Msg::DraftLan(a.into())));
     }
-    // A domain already decides who reaches the server.
-    if d.mode != "proxy" {
-        let mode = mode_choice(cx, "mode", &d.mode, |m| Msg::DraftMode(if m == "local" { "local" } else { "lan" }));
-        items.push(layer("grid gap-4 p-4", vec![mode]));
-    }
-    items.extend(domain(v, cx, c));
+    items.extend(address(v, cx, c));
 
     let at_sign_in = c.settings.startup.at_sign_in;
     let sign_in = if v.windows() { "Start with Windows" } else { "Start when I sign in" };

@@ -323,7 +323,8 @@ async function main() {
   // The same stamp the server reports, so the app, its installer and its updates agree.
   const { version, channel } = JSON.parse(readFileSync(join(root, "apps", "dashboard", "dist", "build-info.json"), "utf8"));
   process.env.REMOTE_BUILD_CHANNEL = channel === "development" ? "" : channel;
-  process.env.TAURI_CONFIG = JSON.stringify({ version });
+  const productName = channel === "dev" ? "Remote Server (Dev)" : "Remote Server";
+  process.env.TAURI_CONFIG = JSON.stringify({ version, productName });
   const stamp = join(desktop, "target", "installer", "version.conf.json");
   mkdirSync(dirname(stamp), { recursive: true });
   writeFileSync(stamp, process.env.TAURI_CONFIG + "\n");
@@ -338,7 +339,7 @@ async function main() {
   // Releases and the updater use a name without spaces (packages/update).
   const dir = join(desktop, "target", "release", "bundle", "nsis");
   const setup = join(dir, `Remote-Server_${version}_x64-setup.exe`);
-  renameSync(join(dir, `Remote Server_${version}_x64-setup.exe`), setup);
+  renameSync(join(dir, `${productName}_${version}_x64-setup.exe`), setup);
   console.log(`Built ${setup} (${channel}).`);
 }
 

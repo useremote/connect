@@ -63,6 +63,12 @@ const wait = (ms) => new Promise((done) => setTimeout(done, ms));
 step("Install and start Remote Server");
 install(serverSetup);
 assert.ok(existsSync(join(serverDir, "Remote Server.exe")), "the app is installed");
+// A build from dev says so in its shortcut and in Add or Remove Programs, in the same folder as any other build.
+const named = (setup, stable) => (/-dev\.\d+_/.test(setup) ? `${stable} (Dev)` : stable);
+const listed = (key) => spawnSync("reg", ["query", `HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\${key}`, "/v", "DisplayName"], { encoding: "utf8" }).stdout.trim().split("REG_SZ").pop().trim();
+const shortcut = (name) => existsSync(join(process.env.APPDATA, "Microsoft", "Windows", "Start Menu", "Programs", `${name}.lnk`));
+assert.equal(listed("Remote Server"), named(serverSetup, "Remote Server"));
+assert.ok(shortcut(named(serverSetup, "Remote Server")), "the Start menu shortcut has the app's name");
 // What the app asks first, with no data folder yet.
 assert.equal(cli("status").state, "stopped", "a new install answers before it is set up");
 cli("setup", "--mode", "local", "--start");
@@ -80,6 +86,8 @@ assert.ok(backup, "the backup is in the data folder");
 step("Install, start, upgrade and uninstall Remote Host beside the server's data");
 install(hostSetup);
 for (const file of ["Remote.exe", "remote-engine.exe", "ENGINE_COMMIT.txt"]) assert.ok(existsSync(join(hostDir, file)), `${file} is installed`);
+assert.equal(listed("Remote"), named(hostSetup, "Remote Host"));
+assert.ok(shortcut(named(hostSetup, "Remote Host")), "the Start menu shortcut has the app's name");
 // Settings from a version before access levels, with the terminal on: the first start then has a notice to show.
 const hostData = join(process.env.APPDATA, "dev.remote.host");
 mkdirSync(hostData, { recursive: true });

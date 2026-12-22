@@ -27,6 +27,8 @@ use serde_json::{Value, json};
 pub static KEEP_RUNNING: AtomicBool = AtomicBool::new(true);
 pub static QUITTING: AtomicBool = AtomicBool::new(false);
 pub const APP_ID: &str = env!("REMOTE_APP_ID");
+/// "Remote Server", or "Remote Server (Dev)" for a build from dev (scripts/bundle.mjs).
+pub const NAME: &str = env!("REMOTE_PRODUCT_NAME");
 
 /// The CLI commands the window may run. `open` is left out: the app shows files itself.
 const ALLOWED: &[&str] = &["start", "stop", "restart", "status", "setup", "diagnose", "fix", "backup", "db", "config", "version", "address", "domain"];

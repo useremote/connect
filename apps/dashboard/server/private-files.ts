@@ -14,7 +14,7 @@ export class PrivateFileError extends Error {}
 
 const SYSTEM_SID = "S-1-5-18";
 /** Windows tools by full path: a PATH with Git or MSYS first finds their own whoami instead. */
-const system32 = (exe: string) => `${process.env.SystemRoot || "C:\\Windows"}\\System32\\${exe}`;
+export const system32 = (exe: string) => `${process.env.SystemRoot || "C:\\Windows"}\\System32\\${exe}`;
 
 /** Throws when `path` is a symlink or junction. A missing path is fine. */
 export function refuseLink(path: string) {

@@ -3,6 +3,11 @@
 ; folder, in %LOCALAPPDATA%\Remote\dashboard: they are removed only when someone at the uninstaller says so, never by
 ; a silent or passive run.
 
+; The installer template is shared with Remote Host (apps/desktop/installer.nsi).
+!define REMOTE_SERVER
+!define REMOTE_INSTALL_NAME "Remote Server"
+!define REMOTE_STABLE_NAME "Remote Server"
+
 !define REMOTE_DATA "$LOCALAPPDATA\Remote\dashboard"
 !define REMOTE_CLI '"$INSTDIR\node\node.exe" "$INSTDIR\server\apps\server\cli\main.ts"'
 

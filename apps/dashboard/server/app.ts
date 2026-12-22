@@ -9,6 +9,7 @@ import { readFile, stat } from "node:fs/promises";
 import { extname, join, normalize, sep } from "node:path";
 import { config } from "./config.ts";
 import { answerCheck } from "./domain-check.ts";
+import { noteLink } from "./links.ts";
 import { dataDirOf } from "./server-config.ts";
 import { HttpError, checkSameOrigin, cookies, direct, send, type Routes } from "./http.ts";
 import { protectedRoutes as authRoutes, publicRoutes } from "./auth.ts";
@@ -144,6 +145,7 @@ export function createApp({ dev = false, tls }: { dev?: boolean; tls?: Tls } = {
     } catch {
       return send(res, 400, { error: "Bad address." });
     }
+    noteLink(req, dataDirOf(config.authFile), config.origin);
     try {
       if (answerCheck(req, res, path, dataDirOf(config.authFile), direct(req))) return;
       if (/^\/(?:api\/)?(?:guest|join|share|player)(?:\/|$)/i.test(path)) throw new HttpError(410, "This link is no longer supported.");

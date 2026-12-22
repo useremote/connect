@@ -47,9 +47,26 @@ pub fn radio<M: Clone + 'static>(cx: &mut Cx<M>, key: &str, radio: Radio, pick: 
 
 /// Apply Remote's theme. Call once, before the first frame.
 pub fn init() {
+    theme(&[]);
+}
+
+/// Remote Server's theme: the same with a purple accent instead of blue, to tell its window from Remote Host's.
+pub fn init_server() {
+    theme(&[
+        ("color-kumo-brand", "#7c3aed"),
+        ("color-kumo-brand-hover", "#6d28d9"),
+        // Kumo's switch names its blues directly.
+        ("color-blue-600", "#7c3aed"),
+        ("color-blue-500", "#8b5cf6"),
+        ("color-blue-300", "#ddd6fe"),
+        ("text-color-kumo-brand", "#c4b5fd"),
+    ]);
+}
+
+fn theme(own: &[(&str, &str)]) {
     let both = |k: &str, v: &str| (None, k.to_string(), v.to_string());
     let dark = |k: &str, v: &str| (Some(Mode::Dark), k.to_string(), v.to_string());
-    kumo_native::kumo::theme::set_overrides(vec![
+    let mut set = vec![
         both("color-kumo-muted", "#d4d4d4"),
         both("color-kumo-star", "#facc15"),
         dark("color-kumo-canvas", "#000"),
@@ -65,7 +82,10 @@ pub fn init() {
         dark("text-color-kumo-brand", "#056dff"),
         dark("text-color-kumo-placeholder", "#8f8f8f"),
         (Some(Mode::Light), "text-color-kumo-placeholder".into(), "#737373".into()),
-    ]);
+    ];
+    set.retain(|(mode, key, _)| *mode != Some(Mode::Dark) || own.iter().all(|(k, _)| k != key));
+    set.extend(own.iter().map(|(k, v)| dark(k, v)));
+    kumo_native::kumo::theme::set_overrides(set);
     // Inter everywhere, including text Kumo would set in a monospace face.
     kumo_native::kumo::text::set_mono_is_sans(true);
     kumo_native::paint::set_lcd_text(true, 1.6);
@@ -132,6 +152,17 @@ pub fn close_glyph() -> Node {
     glyph(r#"<path d="M2 2l8 8M10 2l-8 8" stroke-linecap="round"/>"#)
 }
 
+/// The useremote logo's lines (docs/assets/logo.svg) without its background, in the text color of `class`.
+pub fn logo(class: &str) -> Node {
+    Node::Vector(Vector {
+        width: 24.0,
+        height: 24.0,
+        view_box: (8.0, 7.5, 48.0, 48.0),
+        body: r#"<g fill="none" stroke="currentColor" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 45V20a8 8 0 0 1 8-8h24a8 8 0 0 1 8 8v22a9 9 0 0 1-9 9H23"/><path d="M23 25v7a9 9 0 0 0 18 0v-7"/></g>"#.into(),
+        class: class.into(),
+    })
+}
+
 /// What the title bar's buttons send.
 #[derive(Clone)]
 pub struct TitleMsgs<M> {
@@ -144,11 +175,11 @@ pub struct TitleMsgs<M> {
 /// `title` is the app's name; `badge` the dot badge beside the controls (Paired, Not paired ...).
 pub fn title_bar<M: Clone>(cx: &mut Cx<M>, title: &str, badge: Option<&str>, maximized: bool, close_label: &str, msgs: TitleMsgs<M>) -> Node {
     let badge = badge.map(|b| Badge::new(b).variant(BadgeVariant::Neutral).dot().render());
-    title_bar_with(cx, "monitor", title, badge, maximized, close_label, msgs)
+    title_bar_with(cx, "text-kumo-default", title, badge, maximized, close_label, msgs)
 }
 
-/// The title bar with another brand icon (Remote Server's drives) and any badge.
-pub fn title_bar_with<M: Clone>(cx: &mut Cx<M>, brand: &str, title: &str, badge: Option<Node>, maximized: bool, close_label: &str, msgs: TitleMsgs<M>) -> Node {
+/// The title bar with the logo in another color (`logo_class`) and any badge.
+pub fn title_bar_with<M: Clone>(cx: &mut Cx<M>, logo_class: &str, title: &str, badge: Option<Node>, maximized: bool, close_label: &str, msgs: TitleMsgs<M>) -> Node {
     cx.drag_region("titlebar");
     cx.on_double_click("titlebar", msgs.maximize.clone());
     cx.on_click("win-min", msgs.minimize);
@@ -168,11 +199,7 @@ pub fn title_bar_with<M: Clone>(cx: &mut Cx<M>, brand: &str, title: &str, badge:
         "titlebar",
         el("header")
             .class("flex h-[58px] shrink-0 items-center gap-2.5 border-b border-kumo-line pr-3 pl-6")
-            .child(
-                span()
-                    .class("inline-flex size-6 shrink-0 items-center justify-center rounded-md bg-kumo-brand text-white")
-                    .child(icon(brand).class("size-3.5")),
-            )
+            .child(span().class("inline-flex size-6 shrink-0 items-center justify-center").child(logo(logo_class)))
             .child(span().class("text-base font-semibold text-kumo-default").text(title))
             .child(div().class("flex-1 self-stretch"))
             .child_opt(badge)

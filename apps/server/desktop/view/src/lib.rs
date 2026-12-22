@@ -83,18 +83,8 @@ impl Power {
     }
 }
 
-/// Who reaches the server without a domain: value, choice, what it means, and the short name.
-pub const MODES: [(&str, &str, &str, &str); 2] = [
-    ("lan", "Other devices at home", "Devices on your home network. Browsers warn once about its certificate.", "Your home network"),
-    ("local", "Only this computer", "Nothing else reaches it until you connect your own domain.", "This computer only"),
-];
-
 /// Said before Windows asks to change its firewall.
 pub const FIREWALL_NOTE: &str = "Windows asks once to let your other devices reach this computer. Choose Yes.";
-
-pub fn mode_short(mode: &str) -> &'static str {
-    if mode == "proxy" { "Your domain" } else { MODES.iter().find(|m| m.0 == mode).map_or("", |m| m.3) }
-}
 
 /// Where checking for a newer Remote Server stands.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -123,6 +113,7 @@ pub enum Op {
     SaveSettings,
     Domain,
     DomainOff,
+    Links,
     BackupCreate,
     Restore(String),
     ExportBackup,
@@ -159,7 +150,6 @@ pub enum Msg {
     StopCancel,
     RestartServer,
     OpenDashboard(String),
-    SetupMode(String),
     SetupAtSignIn,
     SetupGo,
     SetupDone,
@@ -182,9 +172,12 @@ pub enum Msg {
     Keep(&'static str),
     CustomInput(String),
     CustomBlur,
-    DraftMode(&'static str),
+    /// Lets the home network in, or not. Saved with the other network settings.
+    DraftLanMode,
     DraftPort(String),
-    DomainInput(String),
+    /// Uses a link that was found, after checking that it reaches this server.
+    DomainUse(String),
+    /// Checks the connected domain again.
     DomainConnect,
     /// Stops waiting for someone to sign in to a page in front of the domain.
     DomainCancel,
@@ -219,8 +212,6 @@ impl Draft {
 
 #[derive(Default)]
 pub struct SetupState {
-    /// The choice made, or empty for the default (see [`ServerView::setup_mode`]).
-    pub mode: String,
     /// Start with Windows is on unless switched off.
     pub manual_start: bool,
     pub working: bool,
@@ -298,6 +289,12 @@ pub struct ServerView {
     pub bk: BackupState,
     pub st: SettingsState,
     pub domain: DomainState,
+    /// Web addresses that lead to this server, as `domain find` found them.
+    pub links: Vec<Link>,
+    finding: bool,
+    ticks: u32,
+    /// The app's name, which says when it is a Dev build.
+    pub name: &'static str,
     pub copied: Option<String>,
     pub toasts: Vec<Toast>,
     next_toast: u64,
@@ -342,6 +339,10 @@ impl ServerView {
             bk: BackupState { keep: "14".into(), custom: "14".into(), ..Default::default() },
             st: SettingsState::default(),
             domain: DomainState::default(),
+            links: vec![],
+            finding: false,
+            ticks: 0,
+            name: "Remote Server",
             copied: None,
             toasts: vec![],
             next_toast: 0,
@@ -353,6 +354,11 @@ impl ServerView {
     /// What closing does. Without a hook the window closes.
     pub fn on_close(mut self, hook: impl FnMut(&mut Ctl<Msg>) -> bool + 'static) -> Self {
         self.on_close = Some(Box::new(hook));
+        self
+    }
+
+    pub fn named(mut self, name: &'static str) -> Self {
+        self.name = name;
         self
     }
 
@@ -387,13 +393,12 @@ impl ServerView {
         self.server.windows()
     }
 
-    /// The first run's choice: the home network when this computer is on one.
-    pub fn setup_mode(&self) -> &str {
-        match &self.setup.mode {
-            m if !m.is_empty() => m,
-            _ if self.config.as_ref().is_some_and(|c| c.primary_address.is_some()) => "lan",
-            _ => "local",
-        }
+    /// The links found that aren't in use, the ones a tunnel's own settings name first.
+    pub fn other_links(&self) -> Vec<&Link> {
+        let used = self.config.as_ref().map(|c| c.settings.public_url.as_str()).unwrap_or_default();
+        let mut found: Vec<&Link> = self.links.iter().filter(|l| l.origin != used).collect();
+        found.sort_by_key(|l| !l.sure);
+        found
     }
 
     pub fn dirty(&self) -> bool {
@@ -440,6 +445,12 @@ impl ServerView {
     fn refresh_backups(&self) {
         self.cli(Op::Backups, &["backup", "list"]);
     }
+    fn find_links(&mut self) {
+        if !self.finding {
+            self.finding = true;
+            self.cli(Op::Links, &["domain", "find"]);
+        }
+    }
     fn run_checks(&mut self) {
         self.checking = true;
         self.cli(Op::Checks, &["diagnose"]);
@@ -449,6 +460,7 @@ impl ServerView {
         self.refresh_config();
         self.refresh_backups();
         self.run_checks();
+        self.find_links();
         ctl.after(POLL, Msg::Tick);
     }
 
@@ -475,6 +487,9 @@ impl ServerView {
                 if let Some(c) = &self.config {
                     self.bk.reset_retention(c.settings.backups.keep_days);
                 }
+            }
+            if next == Page::Settings {
+                self.find_links();
             }
             if next == Page::Help && !self.checking {
                 self.run_checks();
@@ -677,7 +692,7 @@ impl ServerView {
                         Ok(v) => {
                             self.domain.notes = parse(v["notes"].clone()).unwrap_or_default();
                             self.restart_needed = false;
-                            self.tell("Your domain is connected", None);
+                            self.tell("Your link is connected", None);
                         }
                         // Someone who chose Cancel knows.
                         Err(e) if e.contains("Cancelled") => {}
@@ -689,6 +704,12 @@ impl ServerView {
                     self.run_checks();
                 }
             },
+            Op::Links => {
+                self.finding = false;
+                if let Ok(v) = r {
+                    self.links = parse(v["links"].clone()).unwrap_or_default();
+                }
+            }
             Op::DomainOff => {
                 self.domain.busy = false;
                 match r {
@@ -696,9 +717,9 @@ impl ServerView {
                         self.domain.value.clear();
                         self.domain.notes.clear();
                         self.restart_needed = false;
-                        self.tell("Your domain is disconnected", Some("Remote Server is on this computer only.".into()));
+                        self.tell("The link is disconnected", Some("Remote Server is on this computer only.".into()));
                     }
-                    Err(e) => self.fail("Your domain wasn't disconnected", e),
+                    Err(e) => self.fail("The link wasn't disconnected", e),
                 }
                 self.st.reset_on_config = true;
                 self.refresh_config();
@@ -790,6 +811,11 @@ impl ServerView {
             }
             Msg::Tick => {
                 self.refresh_status();
+                // Each look starts Node, so only while Settings shows the list, every fifteen seconds.
+                self.ticks = self.ticks.wrapping_add(1);
+                if self.page == Page::Settings && self.ticks.is_multiple_of(5) {
+                    self.find_links();
+                }
                 ctl.after(POLL, Msg::Tick);
             }
             Msg::Reply(op, r) => self.reply(op, r, ctl),
@@ -837,23 +863,14 @@ impl ServerView {
                 self.act(Power::Restarting, &args, "Server restarted", "The server didn't restart");
             }
             Msg::OpenDashboard(url) => self.call(Op::Open("The dashboard didn't open"), "open_url", json!({ "url": url })),
-            Msg::SetupMode(m) => {
-                ctl.focus(Some(&format!("setup-mode-{m}")));
-                self.setup.mode = m;
-            }
             Msg::SetupAtSignIn => self.setup.manual_start = !self.setup.manual_start,
             Msg::SetupGo => {
                 if self.setup.working {
                     return;
                 }
-                let mode = self.setup_mode().to_string();
                 self.setup.working = true;
                 let sign_in = if self.setup.manual_start { "off" } else { "on" };
-                let mut args: Vec<String> = ["setup", "--mode", &mode, "--start", "--at-sign-in", sign_in].map(String::from).into();
-                if mode == "lan" {
-                    args.push("--firewall".into());
-                }
-                self.cli_owned(Op::Setup, args);
+                self.cli(Op::Setup, &["setup", "--mode", "local", "--start", "--at-sign-in", sign_in]);
             }
             Msg::SetupDone => {
                 self.refresh_config();
@@ -952,30 +969,24 @@ impl ServerView {
                     Some(_) => {}
                 }
             }
-            Msg::DraftMode(m) => {
-                ctl.focus(Some(&format!("mode-{m}")));
-                self.st.draft.mode = m.into();
+            Msg::DraftLanMode => {
+                self.st.draft.mode = if self.st.draft.mode == "lan" { "local" } else { "lan" }.into();
                 self.clear_errors();
             }
             Msg::DraftPort(v) => {
                 self.st.draft.port = v;
                 self.clear_errors();
             }
-            Msg::DomainInput(v) => {
-                self.domain.value = v;
-                self.domain.error.clear();
+            Msg::DomainUse(origin) => {
+                if !self.domain.busy {
+                    self.domain.value = origin;
+                    self.connect_domain(false);
+                }
             }
             Msg::DomainConnect => {
-                if self.domain.busy {
-                    return;
-                }
-                // Connecting again checks the one already saved.
-                if self.domain.value.trim().is_empty() {
-                    self.domain.value = self.config.as_ref().map(|c| c.settings.public_url.clone()).unwrap_or_default();
-                }
-                if self.domain.value.trim().is_empty() {
-                    self.domain.error = "Enter your domain, such as remote.example.com.".into();
-                } else {
+                let used = self.config.as_ref().map(|c| c.settings.public_url.clone()).unwrap_or_default();
+                if !self.domain.busy && !used.is_empty() {
+                    self.domain.value = used;
                     self.connect_domain(false);
                 }
             }

@@ -120,18 +120,19 @@ fn an_update_is_checked_then_confirmed_before_installing() {
 
 #[test]
 fn a_domain_is_connected_only_after_it_reached_the_server() {
-    let mut h = Harness::new("settings", "local+refused");
-    h.send(Msg::DomainConnect);
-    assert!(h.ui.app.domain.error.starts_with("Enter your domain"));
-    h.send(Msg::DomainInput("remote.example.com".into()));
-    h.send(Msg::DomainConnect);
+    let used = || Msg::DomainUse("https://remote.example.com".into());
+    let mut h = Harness::new("settings", "local+found+refused");
+    let offered: Vec<&str> = h.ui.app.other_links().iter().map(|l| l.origin.as_str()).collect();
+    assert_eq!(offered, ["https://remote.example.com", "https://old.example.com"], "what a tunnel names comes first");
+    let connects = |h: &Harness| h.server.calls.lock().unwrap().iter().filter(|(_, a)| a["args"][1] == "connect").count();
+    assert_eq!(connects(&h), 0, "a link that was found is only offered");
+    h.send(used());
     assert!(h.ui.app.domain.error.contains("not this Remote Server"), "{}", h.ui.app.domain.error);
     assert!(!h.ui.app.domain.busy);
 
     // A sign-in page in front: the address to open shows at once, while the server waits for it.
-    let mut h = Harness::new("settings", "local+guarded");
-    h.send(Msg::DomainInput("remote.example.com".into()));
-    h.ui.send(Msg::DomainConnect);
+    let mut h = Harness::new("settings", "local+found+guarded");
+    h.ui.send(used());
     let answer = h.queue.borrow_mut().remove(0);
     h.ui.send(answer);
     assert_eq!(h.ui.app.domain.sign_in.as_ref().map(|s| s.0.as_str()), Some("Cloudflare Access"));
@@ -142,4 +143,13 @@ fn a_domain_is_connected_only_after_it_reached_the_server() {
     }
     h.settle();
     assert!(!h.ui.app.domain.busy && h.ui.app.domain.sign_in.is_none() && h.ui.app.domain.error.is_empty());
+}
+
+#[test]
+fn setup_asks_nothing_and_runs_on_this_computer() {
+    let mut h = Harness::new("overview", "setup");
+    h.send(Msg::SetupGo);
+    let calls = h.server.calls.lock().unwrap();
+    let sent = calls.iter().find(|(_, a)| a["args"][0] == "setup").expect("a setup");
+    assert_eq!(sent.1["args"], serde_json::json!(["setup", "--mode", "local", "--start", "--at-sign-in", "on"]));
 }

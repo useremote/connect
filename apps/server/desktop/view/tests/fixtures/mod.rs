@@ -124,8 +124,13 @@ impl Server for Fixture {
                 self.started.store(a.iter().any(|arg| arg == "--start"), Ordering::Relaxed);
                 json!({ "origin": "https://192.168.1.20:5173", "pin": null, "setupCode": "7K2M-QX4T-9RHV-B3NP-W8CJ-5FZD-YA6G-1EKS", "setupUrl": null })
             }
-            "domain connect remote.example.com" if self.has("refused") => return Err("remote.example.com opens something else, not this Remote Server. Point your tunnel or proxy for remote.example.com at http://localhost:5173, then try again.".into()),
-            "domain connect remote.example.com" if self.has("guarded") => json!({ "state": "sign-in", "by": "Cloudflare Access", "url": "https://remote.example.com/.well-known/remote-server/1" }),
+            "domain connect https://remote.example.com" if self.has("refused") => return Err("remote.example.com opens something else, not this Remote Server. Point your tunnel or proxy for remote.example.com at http://localhost:5173, then try again.".into()),
+            "domain connect https://remote.example.com" if self.has("guarded") => json!({ "state": "sign-in", "by": "Cloudflare Access", "url": "https://remote.example.com/.well-known/remote-server/1" }),
+            "domain find" if self.has("found") => json!({ "links": [
+                { "origin": "https://old.example.com", "by": "", "sure": false },
+                { "origin": "https://remote.example.com", "by": "Cloudflare Tunnel", "sure": true },
+            ] }),
+            "domain find" => json!({ "links": [] }),
             _ if joined.starts_with("domain connect") => json!({ "state": "connected", "origin": "https://remote.example.com", "notes": [] }),
             _ => json!({ "ok": true }),
         })
@@ -157,7 +162,7 @@ pub struct Harness {
 
 impl Harness {
     pub fn new(page: &str, flags: &str) -> Self {
-        remote_ui::init();
+        remote_ui::init_server();
         let server = Arc::new(Fixture::new(flags));
         let queue = Rc::new(RefCell::new(vec![]));
         let view = ServerView::new(server.clone(), Box::new(Inline(queue.clone()))).with_page(Page::parse(page));

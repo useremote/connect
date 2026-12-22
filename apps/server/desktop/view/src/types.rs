@@ -96,6 +96,16 @@ pub struct Check {
     pub fix: Option<Fix>,
 }
 
+/// A web address that leads to this server.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Link {
+    pub origin: String,
+    /// The tunnel that says so, or empty when only a request came through it.
+    pub by: String,
+    pub sure: bool,
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Firewall {
