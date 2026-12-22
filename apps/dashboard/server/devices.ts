@@ -1710,6 +1710,8 @@ export const deviceRoutes: Routes = {
     if (typeof body?.id !== "string" || !/^[0-9a-f]{32}$/.test(body.id) || typeof body.approve !== "boolean") throw new HttpError(400, "Say which prompt to answer, and how.");
     const link = uacLink(device.id);
     if (link?.prompt?.id === body.id && link.prompt.kind !== "consent") throw new HttpError(409, "This prompt can only be answered in an Administrative session.");
+    // Nobody approves what they couldn't see. Denying is always safe.
+    if (body.approve && link?.prompt?.id === body.id && !link.prompt.picture.length) throw new HttpError(409, "There is no picture of this prompt, so it can't be approved from here. Deny it, or answer it in an Administrative session.");
     const answer = link?.answer(body.id, body.approve);
     if (!answer) throw new HttpError(409, answering.has(body.id) ? "Someone is already answering this prompt." : "That prompt is no longer open.");
     answering.set(body.id, you.name);

@@ -248,6 +248,16 @@ test("only the owner answers from a notification, once for everyone", async () =
   helper.result(7, SECOND, 3);
   await until(async () => (await notes(owner))[0].state === "expired");
 
+  // The helper got no picture of it: nobody approves unseen, but No is always safe.
+  const unseen = "c3".repeat(16);
+  helper.prompt(unseen, 1, "");
+  await until(async () => (await notes(owner))[0].ref === unseen);
+  assert.equal((await answer(true, owner, unseen)).status, 409);
+  assert.deepEqual(helper.taken(), []);
+  const no = answer(false, owner, unseen);
+  await until(() => helper.got.length);
+  helper.result(7, unseen, 2);
+  assert.equal((await no).status, 204);
   session.socket.close();
   device.host.close();
 });

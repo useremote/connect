@@ -37,7 +37,7 @@ An update of Remote Host doesn't replace an installed helper. Turn the setting o
 
 **Session input** is mouse and keyboard only, one event at a time. Right before each one the helper checks the desktop, the prompt and the lock again. Keys and buttons still held are released when the prompt, the desktop or the session ends, and again until the ordinary desktop shows them up. The Windows and menu keys are left out on a prompt. The lock screen and the sign-in screen never take input this way.
 
-**Pictures** show the prompt's window and nothing around it. The server keeps the latest in memory while the prompt is open and never writes it to disk. History says that a prompt opened, who answered it and how. It holds no picture and nothing typed.
+**Pictures** show the prompt's window and nothing around it. Without one a prompt can be denied but not approved from a notification. The server keeps the latest in memory while the prompt is open and never writes it to disk. History says that a prompt opened, who answered it and how. It holds no picture and nothing typed.
 
 ## Accepted risks
 
