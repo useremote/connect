@@ -12,9 +12,11 @@ mod deeplink;
 mod elevation;
 mod level;
 mod lock_events;
+mod log;
 mod platform;
 mod policy;
 mod power;
+mod redact;
 mod revocations;
 mod secure_desktop;
 mod settings;
@@ -60,6 +62,8 @@ pub const APP_ID: &str = env!("REMOTE_APP_ID");
 pub(crate) fn host() -> Option<&'static Host> {
     HOST.get()
 }
+
+const NO_ENCODER: &str = "This computer has no video encoder Remote can use, so its screen can't be shared. Update the graphics driver, then restart this computer.";
 
 /// The icon set the dashboard offers, in the same order.
 const DEVICE_TYPES: [&str; 10] = [
@@ -300,7 +304,13 @@ impl Host {
     }
 
     fn link(&self) -> bridge::LinkState {
-        self.bridge.lock().unwrap().as_ref().map(|b| b.state()).unwrap_or_default()
+        let mut link = self.current().map(|b| b.state()).unwrap_or_default();
+        link.engine_problem = link.engine_problem.or_else(|| match bridge::engine_path() {
+            Err(problem) => Some(problem),
+            Ok(_) if bridge::encoders_found() == Some(false) => Some(NO_ENCODER.into()),
+            Ok(_) => None,
+        });
+        link
     }
 
     fn current(&self) -> Option<Arc<Bridge>> {
@@ -366,7 +376,6 @@ impl Host {
         let host = self.bridge.lock().unwrap();
         let dashboard = self.connection.lock().unwrap().as_ref().map(|c| c.origin.clone());
         let ask_first = self.policy().ask_first;
-        let link = host.as_ref().map(|b| b.state()).unwrap_or_default();
         let held = host.as_ref().is_some_and(|b| b.held()) || self.paused.load(Ordering::SeqCst) || settings::locked();
         drop(host);
         let startup = platform::startup_mode();
@@ -377,7 +386,7 @@ impl Host {
             app_uptime: platform::app_uptime(),
             startup: startup.is_some(),
             engine_version: engine_version(),
-            link,
+            link: self.link(),
             ask_first,
             temporary: self.temporary(),
             dashboard,
@@ -1449,9 +1458,14 @@ fn access_words(access: Option<&str>) -> &'static str {
 fn watch() {
     rt::spawn(async move {
         let mut last: Option<tray::Shown> = None;
+        let mut problem = None;
         loop {
             if let Some(host) = host() {
                 let link = host.link();
+                if problem != link.engine_problem {
+                    problem = link.engine_problem.clone();
+                    if let Some(problem) = &problem { tray::notify("This computer couldn't share its screen".into(), problem.clone()); }
+                }
                 let shown = tray::Shown {
                     locked: settings::locked(),
                     held: host.paused.load(Ordering::SeqCst) || settings::locked(),
@@ -1610,9 +1624,11 @@ fn main() {
     // Data saved by a newer Remote Host is never touched: refuse to run before anything reads or writes it.
     if let Some(dir) = dir.as_deref() {
         if let Err(error) = datadir::prepare(dir) {
-            datadir::refuse(dir, &error);
+            datadir::refuse(&error.message(dir));
         }
+        log::init(dir);
     }
+    log::line(&format!("Remote Host {VERSION} started{}", if elevation::is_elevated() { " as administrator" } else { "" }));
     // What people may do here, before anything reads the terminal, power or file switches, which it caps:
     // View only without this user's settings folder (level.rs). Then the installer's choice, as this user.
     level::init(dir.as_deref());
@@ -1639,6 +1655,8 @@ fn main() {
     }
     let file = dir.map(|d| d.join("device.json"));
     let host = HOST.get_or_init(|| Host::load(file));
+    // Asks the engine now what it can encode, so a computer that can't share its screen says so before anyone connects.
+    bridge::encoders_found();
     let saved = host.settings.lock().unwrap().lock_shortcut.clone();
     if let Err(error) = shell::start_shortcuts(saved.as_deref()) {
         *host.settings_problem.lock().unwrap() = Some(format!("Lock shortcut unavailable: {error}"));
@@ -1647,8 +1665,7 @@ fn main() {
     let has_tray = !test_run && tray::build().is_ok();
     let visible = !test_run && !(minimized && has_tray);
     if let Err(error) = shell::run(visible, watch) {
-        eprintln!("Remote Host could not open its window: {error}");
-        std::process::exit(1);
+        datadir::refuse(&format!("Remote Host couldn't open its window ({error}). Restart this computer and update its graphics driver, then try again."));
     }
 }
 

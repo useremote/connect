@@ -2,8 +2,8 @@
 //! the person here can make. Every result has the shape the dashboard and Remote Server use too:
 //! `{ id, area, title, status: pass|warn|fail|skip, detail, fix?: { id, label, needsConfirmation, needsAdmin } }`.
 //!
-//! The tests only read: they resolve and connect to the dashboard (a TLS handshake, no request), and look at this
-//! app's own state. Fixes change only this computer, and those that end something ask first in the window.
+//! The tests only read: they resolve and connect to the dashboard (a TLS handshake, and one request without
+//! credentials whose answer names the time), and look at this app's own state. Fixes change only this computer, and those that end something ask first in the window.
 use crate::{level::Level, tls};
 use serde::Serialize;
 use std::{
@@ -94,12 +94,19 @@ pub fn dashboard(origin: Option<&str>, pin: Option<&str>) -> (Vec<Check>, Reach)
         out.push(check("dashboard-tls", AREA, "Secure connection", Outcome::Skip, "This computer's own dashboard, without encryption."));
         return (out, Reach::Reached);
     }
-    match handshake(stream, &host) {
+    let shaken = handshake(stream, &host);
+    if let Ok((_, Some(ahead))) = &shaken {
+        out.push(match wrong_clock(*ahead) {
+            Some(problem) => check("clock", AREA, "Date and time", Outcome::Fail, problem),
+            None => check("clock", AREA, "Date and time", Outcome::Pass, "This computer and the dashboard agree."),
+        });
+    }
+    match shaken {
         Err(problem) => {
             out.push(check("dashboard-tls", AREA, "Secure connection", Outcome::Fail, problem));
             (out, Reach::Unreachable)
         }
-        Ok(seen) => match pin {
+        Ok((seen, _)) => match pin {
             Some(pin) if tls::same(pin, &seen.pin) => {
                 out.push(check("dashboard-tls", AREA, "Secure connection", Outcome::Pass, "The dashboard holds the certificate key this computer paired with."));
                 (out, Reach::Reached)
@@ -127,8 +134,47 @@ pub fn dashboard(origin: Option<&str>, pin: Option<&str>) -> (Vec<Check>, Reach)
     }
 }
 
-/// A TLS handshake that records the server's key and whether Windows trusts it. Sends nothing after the handshake.
-fn handshake(mut stream: TcpStream, host: &str) -> Result<tls::Seen, String> {
+/// How far this computer's clock is ahead of the dashboard's, in seconds. None when it gave no time. The connection
+/// isn't trusted yet, so this only words a message.
+pub fn clock_ahead(origin: &str) -> Option<i64> {
+    let url = reqwest::Url::parse(origin).ok().filter(|u| u.scheme() == "https")?;
+    let host = url.host_str()?.trim_start_matches('[').trim_end_matches(']').to_owned();
+    let stream = (host.as_str(), url.port_or_known_default()?).to_socket_addrs().ok()?.find_map(|a| TcpStream::connect_timeout(&a, TIMEOUT).ok())?;
+    handshake(stream, &host).ok()?.1
+}
+
+/// What to tell someone whose clock is off by enough to matter.
+pub fn wrong_clock(ahead: i64) -> Option<String> {
+    let off = ahead.unsigned_abs();
+    let amount = match off {
+        0..300 => return None,
+        300..7200 => format!("{} minutes", off / 60),
+        7200..172_800 => format!("{} hours", off / 3600),
+        _ => format!("{} days", off / 86_400),
+    };
+    Some(format!("This computer's clock is {amount} {} the dashboard's. Check the date and time in Windows Settings.", if ahead > 0 { "ahead of" } else { "behind" }))
+}
+
+/// The time in an HTTP answer's Date header ("Tue, 22 Dec 2026 05:37:12 GMT") as seconds since 1970.
+fn http_date(answer: &str) -> Option<i64> {
+    let value = answer.lines().take_while(|l| !l.is_empty())
+        .find_map(|l| l.split_once(':').filter(|(name, _)| name.eq_ignore_ascii_case("date")))?.1;
+    let mut parts = value.split_whitespace().skip(1);
+    let day: i64 = parts.next()?.parse().ok().filter(|d| (1..=31).contains(d))?;
+    let name = parts.next()?;
+    let month = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"].iter().position(|m| *m == name)? as i64 + 1;
+    let year: i64 = parts.next()?.parse().ok().filter(|y| (1970..=9999).contains(y))?;
+    let mut time = parts.next()?.split(':').map(|n| n.parse::<i64>().ok().filter(|n| (0..=60).contains(n)));
+    let (h, m, s) = (time.next()??, time.next()??, time.next()??);
+    // Days since 1970, with the year starting in March so a leap day comes last.
+    let (y, shifted) = if month > 2 { (year, month - 3) } else { (year - 1, month + 9) };
+    let days = 365 * y + y / 4 - y / 100 + y / 400 + (153 * shifted + 2) / 5 + day - 1 - 719_468;
+    Some(days * 86_400 + h * 3600 + m * 60 + s)
+}
+
+/// A TLS handshake that records the server's key and whether Windows trusts it, then one request without credentials
+/// for how far this computer's clock is ahead of the server's.
+fn handshake(mut stream: TcpStream, host: &str) -> Result<(tls::Seen, Option<i64>), String> {
     let seen = Arc::new(Mutex::new(None));
     let config = tls::capturing_config(seen.clone())?;
     let name = rustls::pki_types::ServerName::try_from(host.to_owned()).map_err(|_| "The dashboard's address isn't a valid name.")?;
@@ -140,9 +186,22 @@ fn handshake(mut stream: TcpStream, host: &str) -> Result<tls::Seen, String> {
             return Err("The secure connection failed. The address may point at something other than the dashboard.".into());
         }
     }
+    let mut answer = Vec::new();
+    {
+        use std::io::{Read, Write};
+        let mut tls = rustls::Stream::new(&mut connection, &mut stream);
+        let asked = tls.write_all(b"HEAD / HTTP/1.1\r\nHost: dashboard\r\nConnection: close\r\n\r\n");
+        let mut chunk = [0; 2048];
+        while asked.is_ok() && answer.len() < 16_384 && !answer.windows(4).any(|w| w == b"\r\n\r\n") {
+            match tls.read(&mut chunk) { Ok(n @ 1..) => answer.extend_from_slice(&chunk[..n]), _ => break }
+        }
+    }
     connection.send_close_notify();
     let _ = connection.complete_io(&mut stream);
-    seen.lock().unwrap().take().ok_or_else(|| "The dashboard sent no certificate.".into())
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+    let ahead = http_date(&String::from_utf8_lossy(&answer)).map(|theirs| now - theirs);
+    let seen = seen.lock().unwrap().take().ok_or("The dashboard sent no certificate.")?;
+    Ok((seen, ahead))
 }
 
 /// What this app knows about itself, for the local checks.
@@ -203,7 +262,7 @@ pub fn local(f: &Facts, reach: Reach) -> Vec<Check> {
         match f.encoders {
             Some(true) => check("engine", "Sharing", "Streaming engine", Outcome::Pass, "Installed, and it found a video encoder."),
             Some(false) => Check { fix: f.running.then_some(RESTART_ENGINE), ..check("engine", "Sharing", "Streaming engine", Outcome::Fail,
-                "No video encoder was found. Update the graphics driver, then restart this computer.") },
+                crate::NO_ENCODER) },
             None => check("engine", "Sharing", "Streaming engine", Outcome::Warn, "Installed. Still asking it for encoders."),
         }
     });
@@ -276,6 +335,22 @@ mod tests {
         assert_eq!(find(&checks, "engine").fix, Some(RESTART_ENGINE));
         let checks = local(&Facts { level_saved: Level::Administrative, ..facts() }, Reach::Reached);
         assert_eq!(find(&checks, "level").status, Outcome::Warn);
+    }
+
+    #[test]
+    fn a_wrong_clock_is_named() {
+        assert_eq!(http_date("HTTP/1.1 200 OK\r\nDate: Tue, 22 Dec 2026 05:37:12 GMT\r\n\r\n"), Some(1_797_917_832));
+        assert_eq!(http_date("HTTP/1.1 200 OK\r\ndate: Tue, 29 Feb 2000 00:00:00 GMT\r\n\r\n"), Some(951_782_400));
+        for odd in ["", "HTTP/1.1 200 OK\r\n\r\nDate: Tue, 22 Dec 2026 05:37:12 GMT", "Date: soon\r\n", "Date: Tue, 99 Dec 2026 05:37:12 GMT"] {
+            assert_eq!(http_date(odd), None, "{odd}");
+        }
+        assert_eq!(wrong_clock(120), None);
+        assert!(wrong_clock(-3 * 3600).unwrap().contains("3 hours behind the dashboard's"));
+        assert!(wrong_clock(400 * 86_400).unwrap().contains("400 days ahead of the dashboard's"));
+        // A dashboard that says when it is, over a certificate nobody trusts.
+        let (origin, server) = crate::bridge::tests::self_signed_page("HTTP/1.1 404 Not Found\r\nDate: Sat, 01 Jan 2000 00:00:00 GMT\r\n\r\n");
+        assert!(clock_ahead(&origin).unwrap() > 26 * 365 * 86_400);
+        server.join().unwrap();
     }
 
     #[test]

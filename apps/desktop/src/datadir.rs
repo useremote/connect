@@ -199,14 +199,14 @@ fn prepare_at(dir: &Path, stamp: u64) -> Result<(), DataError> {
     }
 }
 
-/// Shows why Remote won't start, then exits. Called before any window or connection exists.
-pub fn refuse(dir: &Path, error: &DataError) -> ! {
-    let text = error.message(dir);
+/// Shows why Remote won't start, then exits.
+pub fn refuse(text: &str) -> ! {
+    crate::log::line(&format!("could not start: {text}"));
     #[cfg(windows)]
     {
         use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
         let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
-        let (text, title) = (wide(&text), wide(&format!("{} can't start", crate::channel::display_name())));
+        let (text, title) = (wide(text), wide(&format!("{} can't start", crate::channel::display_name())));
         // SAFETY: NUL-terminated strings that outlive the call, and no owner window.
         unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR) };
     }

@@ -66,6 +66,24 @@ const LINK_KEY: &str = "This dashboard's certificate doesn't match the pairing c
 const BAD_CERTIFICATE: &str = "The dashboard's certificate couldn't be read. Check that the address is the dashboard's.";
 const UNTRUSTED_PUBLIC: &str = "Windows doesn't trust this dashboard's certificate. Give the dashboard a certificate Windows trusts, or pair using its address on this network, such as 192.168.1.20:8443.";
 
+const EXPIRED: &str = "The dashboard's certificate has expired. Whoever runs the dashboard has to renew it.";
+
+/// Whether the certificate was refused for its dates, which a wrong clock here causes too.
+fn outside_dates(error: &tungstenite::Error) -> bool {
+    use rustls::CertificateError::{Expired, ExpiredContext, NotValidYet, NotValidYetContext};
+    let tungstenite::Error::Io(io) = error else { return false };
+    matches!(io.get_ref().and_then(|e| e.downcast_ref::<rustls::Error>()),
+        Some(rustls::Error::InvalidCertificate(Expired | ExpiredContext { .. } | NotValidYet | NotValidYetContext { .. })))
+}
+
+/// certificate_message, but dates that don't fit are first compared with the dashboard's clock (checks.rs).
+async fn explain_certificate(error: &tungstenite::Error, origin: &str, from_code: bool) -> String {
+    if !outside_dates(error) { return certificate_message(error, origin, from_code); }
+    let origin = origin.to_owned();
+    let ahead = tokio::task::spawn_blocking(move || crate::checks::clock_ahead(&origin)).await.ok().flatten();
+    ahead.and_then(crate::checks::wrong_clock).unwrap_or_else(|| EXPIRED.into())
+}
+
 /// What to tell someone about a refused certificate: a key other than the pinned one, one that couldn't be read, or
 /// one Windows doesn't trust (tls.rs). `from_code`: the pin came from a pairing code, not from pairing earlier.
 fn certificate_message(error: &tungstenite::Error, origin: &str, from_code: bool) -> String {
@@ -166,6 +184,9 @@ pub struct LinkState {
     #[serde(skip)]
     control: Option<mpsc::UnboundedSender<Control>>,
     pub problem: Option<String>,
+    /// Why streaming last failed on this computer: the engine couldn't start, or stopped by itself. Until a stream
+    /// works again or sharing is turned off or on.
+    pub engine_problem: Option<String>,
     /// Windows shows a screen of its own, so remote input is paused (secure_desktop.rs). None while no stream runs.
     pub secure_desktop: Option<&'static str>,
     /// Start the engine when the dashboard next confirms this computer. Set at launch when Start
@@ -194,6 +215,7 @@ impl Default for Policy {
 
 impl LinkState {
     fn record(&mut self, event: &'static str) {
+        crate::log::line(event);
         if self.events.len() >= 128 { self.events.pop_front(); }
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
         self.events.push_back((now.as_secs(), event));
@@ -206,6 +228,13 @@ impl LinkState {
 
     fn engine_seconds(&self) -> Option<u64> {
         self.running_since.filter(|_| self.running).map(|t| t.elapsed().as_secs())
+    }
+
+    /// The stream ended by itself, and why.
+    fn engine_failed(&mut self, why: String) {
+        crate::log::line(&format!("stream failed: {why}"));
+        self.clear_stream();
+        self.engine_problem = Some(why);
     }
 
     fn clear_stream(&mut self) {
@@ -370,6 +399,7 @@ impl Bridge {
         s.record(if enabled { "engine enabled" } else { "engine disabled" });
         s.auto_pending = false;
         s.set_running(enabled);
+        s.engine_problem = None;
         if !enabled { s.clear_stream(); }
         Ok(())
     }
@@ -471,14 +501,15 @@ pub(crate) async fn redeem(code: &PairingCode, name: &str, kind: &str) -> Result
         (Some(pin), "wss") => crate::tls::pinned_config(pin),
         _ => crate::tls::client_config(),
     }?;
-    let (mut socket, _) = timeout(Duration::from_secs(10), connect_with(url.as_str(), config))
+    let connected = timeout(Duration::from_secs(10), connect_with(url.as_str(), config))
         .await
-        .map_err(|_| "The dashboard timed out.")?
-        .map_err(|e| match e {
-            tungstenite::Error::Http(r) if r.status() == 429 => "Too many attempts from this network. Try again in a few minutes.".to_string(),
-            e if certificate_refused(&e) => certificate_message(&e, &code.origin, code.pin.is_some()),
-            _ => "Cannot reach the dashboard. Check that it is running.".to_string(),
-        })?;
+        .map_err(|_| "The dashboard timed out.")?;
+    let (mut socket, _) = match connected {
+        Ok(connected) => connected,
+        Err(tungstenite::Error::Http(r)) if r.status() == 429 => return Err("Too many attempts from this network. Try again in a few minutes.".into()),
+        Err(e) if certificate_refused(&e) => return Err(explain_certificate(&e, &code.origin, code.pin.is_some()).await),
+        Err(_) => return Err("Cannot reach the dashboard. Check that it is running.".into()),
+    };
     socket
         .send(Message::text(json!({ "op": "enroll", "v": 2, "name": name, "type": kind }).to_string()))
         .await
@@ -564,9 +595,13 @@ where
 enum Ended {
     Revoked,
     Replaced,
-    Dropped(&'static str),
+    Dropped(String),
     /// This computer dropped the link: Disconnect or the emergency lock.
     Held,
+}
+
+fn dropped(why: &str) -> Ended {
+    Ended::Dropped(why.into())
 }
 
 /// Keeps the host connected while Remote runs: reconnects with backoff, forgets a revoked credential.
@@ -623,7 +658,7 @@ async fn supervise(origin: String, state: Shared, wake: Arc<Notify>, mut hold: w
                 if started.elapsed() > Duration::from_secs(30) {
                     backoff = 1;
                 }
-                set(&state, |s| s.problem = Some(problem.into()));
+                set(&state, |s| s.problem = Some(problem));
                 tokio::select! {
                     _ = sleep(Duration::from_secs(backoff)) => {}
                     _ = wake.notified() => {}
@@ -741,6 +776,10 @@ fn probe_codecs(path: &Path) -> Option<Value> {
         }
         std::thread::sleep(Duration::from_millis(50));
     };
+    // It looked and found nothing this computer can encode with.
+    if status.code() == Some(2) {
+        return Some(json!({ "codecs": [], "hardware": false, "yuv444": [], "hdr": false }));
+    }
     // A failed probe may have printed a partial or default report: trust none of it.
     if !status.success() {
         return None;
@@ -852,15 +891,16 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
     revocations: Option<&Queue>, desktop: impl secure_desktop::Source) -> Ended
 {
     if !credential.valid() { return Ended::Revoked; }
-    let Ok(request) = host_request(origin, "/api/host", credential) else { return Ended::Dropped("Invalid dashboard address.") };
+    let Ok(request) = host_request(origin, "/api/host", credential) else { return dropped("Invalid dashboard address.") };
     let mut socket = match timeout(Duration::from_secs(10), connect_async(request)).await {
         Ok(Ok((socket, _))) => socket,
         // Only the dashboard's explicit answer means the device was removed. Any other refusal (a proxy, a
         // dashboard started with the wrong account file) is retried and the credential is kept.
         Ok(Err(tungstenite::Error::Http(r)))
             if r.status() == 401 && r.headers().get("x-remote-credential").is_some_and(|v| v == "revoked") => return Ended::Revoked,
-        Ok(Err(tungstenite::Error::Http(_))) => return Ended::Dropped("The dashboard refused the connection. Retrying…"),
-        _ => return Ended::Dropped("Cannot reach the dashboard. Reconnecting…"),
+        Ok(Err(tungstenite::Error::Http(_))) => return dropped("The dashboard refused the connection. Retrying…"),
+        Ok(Err(e)) if certificate_refused(&e) => return Ended::Dropped(explain_certificate(&e, origin, false).await),
+        _ => return dropped("Cannot reach the dashboard. Reconnecting…"),
     };
     let (tx, mut commands) = mpsc::unbounded_channel();
     let mut validated = false;
@@ -886,7 +926,7 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
     // The access the dashboard sent with the start, to read a later permissions change the same way.
     let mut granted_access = String::new();
     let mut admin = false;
-    let (out, mut frames) = mpsc::channel::<(Arc<str>, Option<Vec<u8>>)>(4);
+    let (out, mut frames) = mpsc::channel::<Frame>(4);
     // Clipboard and file transfer for the active stream (transfer.rs). It checks the dashboard's permissions, this
     // computer's own switches and the lock on every message, and ends with the stream.
     let mut transfers = crate::transfer::Transfers::new(crate::settings::locked);
@@ -904,7 +944,7 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
             if desktop.stream_ended() {
                 set(state, |s| s.secure_desktop = None);
                 if !matches!(timeout(Duration::from_secs(5), socket.send(secure_desktop_message(None))).await, Ok(Ok(()))) {
-                    return Ended::Dropped("Lost the connection to the dashboard. Reconnecting…");
+                    return dropped(LOST);
                 }
             }
         }
@@ -927,7 +967,7 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                 crate::consent::withdraw(&asked.id);
                 Message::text(consent_reply(&asked.id, None))
             }
-            _ = tokio::time::sleep_until(deadline) => return Ended::Dropped("Dashboard timed out. Reconnecting..."),
+            _ = tokio::time::sleep_until(deadline) => return dropped("Dashboard timed out. Reconnecting..."),
             // The guard from wait_for is released inside the block, so releasing a hold never waits on this task.
             true = async { hold.wait_for(|h| *h).await.is_ok() } => {
                 // Capture and the terminal end first: dropping them stops the engine and the shell at once. Then the
@@ -954,7 +994,7 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                                 let ended = Message::text(format!("ended {}", p.id));
                                 drop(p);
                                 if !matches!(timeout(Duration::from_secs(5), socket.send(ended)).await, Ok(Ok(()))) {
-                                    return Ended::Dropped("Dashboard disconnected.");
+                                    return dropped("Dashboard disconnected.");
                                 }
                             }
                         }
@@ -970,11 +1010,11 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                                 let display = remap_output(&device, monitors.iter().map(|m| m.device.as_str()));
                                 options = select_output(&options, display);
                             }
-                            process = Engine::replace(process.take(), &id, allowed, &granted_access, &options, out.clone()).await;
+                            let replaced = Engine::replace(process.take(), &id, allowed, &granted_access, &options, out.clone()).await;
+                            process = keep(replaced, state);
                             if process.is_none() {
-                                set(state, LinkState::clear_stream);
                                 if socket.send(Message::text(format!("ended {id}"))).await.is_err() {
-                                    return Ended::Dropped("Dashboard disconnected.");
+                                    return dropped("Dashboard disconnected.");
                                 }
                             }
                         }
@@ -1031,30 +1071,43 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
             },
             Some((id, frame)) = frames.recv() => {
                 if process.as_ref().is_none_or(|p| !Arc::ptr_eq(&p.generation, &id)) { continue; }
-                if let Some(bytes) = frame { Message::binary(bytes) }
-                else if recovering.is_some_and(|at| at.elapsed() < Duration::from_secs(20)) &&
+                let said = match frame {
+                    // The first picture: streaming works.
+                    Ok(bytes) => {
+                        if bytes.get(16) == Some(&1) { set(state, |s| s.engine_problem = None); }
+                        if !matches!(timeout(Duration::from_secs(5), socket.send(Message::binary(bytes))).await, Ok(Ok(()))) { return dropped(LOST); }
+                        continue;
+                    }
+                    Err(said) => said,
+                };
+                if recovering.is_some_and(|at| at.elapsed() < Duration::from_secs(20)) &&
                     !*hold.borrow() && !crate::settings::locked() {
                     sleep(Duration::from_millis(500)).await;
-                    process = Engine::replace(process.take(), &id, allowed, &granted_access, &options, out.clone()).await;
+                    let replaced = Engine::replace(process.take(), &id, allowed, &granted_access, &options, out.clone()).await;
+                    process = keep(replaced, state);
                     if process.is_some() { continue; }
-                    set(state, LinkState::clear_stream);
-                    Message::text(format!("ended {id}"))
+                } else if let Some(engine) = process.take() {
+                    let why = match desktop.shown() {
+                        Some(screen) => screen.ended().into(),
+                        None => engine.why_ended(&said).await,
+                    };
+                    set(state, |s| s.engine_failed(why));
                 }
-                else { process = None; set(state, LinkState::clear_stream); Message::text(format!("ended {id}")) }
+                Message::text(format!("ended {id}"))
             }
             msg = socket.next() => {
                 if validated { deadline = tokio::time::Instant::now() + SILENCE; }
                 let msg = match msg {
                     Some(Ok(msg)) => msg,
-                    _ => return Ended::Dropped("Lost the connection to the dashboard. Reconnecting…"),
+                    _ => return dropped(LOST),
                 };
                 match msg {
-                    Message::Ping(_) => { if !matches!(timeout(Duration::from_secs(5), socket.flush()).await, Ok(Ok(()))) { return Ended::Dropped("Lost the connection to the dashboard. Reconnecting…"); } continue; }
+                    Message::Ping(_) => { if !matches!(timeout(Duration::from_secs(5), socket.flush()).await, Ok(Ok(()))) { return dropped(LOST); } continue; }
                     Message::Close(frame) => {
                         return match frame.map(|f| u16::from(f.code)) {
                             Some(REMOVED) => Ended::Revoked,
                             Some(REPLACED) => Ended::Replaced,
-                            _ => Ended::Dropped("The dashboard closed the connection. Reconnecting…"),
+                            _ => dropped("The dashboard closed the connection. Reconnecting…"),
                         };
                     }
                     Message::Text(raw) => {
@@ -1132,9 +1185,11 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                                     if asked { allowed = allowed.intersect(local); }
                                     let access = allowed.engine_access_for(&granted_access);
                                     options = data["options"].as_str().unwrap_or_default().to_owned();
-                                    if privacy.apply(access).await.is_ok() {
-                                        process = Engine::replace(None, id, allowed, &granted_access, &options, out.clone()).await;
-                                    }
+                                    let started = match privacy.apply(access).await {
+                                        Ok(()) => Engine::replace(None, id, allowed, &granted_access, &options, out.clone()).await,
+                                        Err(_) => Err(COVER.into()),
+                                    };
+                                    process = keep(started, state);
                                     // Always shown here, whatever the dashboard asks: the person at this computer must know.
                                     set(state, |s| {
                                         if process.is_some() && s.running {
@@ -1211,12 +1266,10 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                                     // Behind one of Windows' secure screens no input reaches it. Choosing a display still may.
                                     if desktop.shown().is_some() && !line.starts_with("display ") { continue; }
                                     if line.len() > 64 || line.contains(['\n', '\r']) || !matches!(timeout(Duration::from_secs(1), p.input.write_all(format!("{line}\n").as_bytes())).await, Ok(Ok(()))) {
-                                        if recovering.is_some_and(|at| at.elapsed() < Duration::from_secs(20)) { continue; }
-                                        process = None;
-                                        set(state, LinkState::clear_stream);
-                                        Message::text(format!("ended {id}"))
-                                    } else { desktop.sent(line); continue; }
-                                } else { continue; }
+                                        p.give_up();
+                                    } else { desktop.sent(line); }
+                                }
+                                continue;
                             }
                             Some("participants") if validated => {
                                 // Shown in the window and the tray. A malformed list shows nobody rather than a guess.
@@ -1243,13 +1296,9 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                                     if !share || *hold.borrow() || crate::settings::locked()
                                         || p.asked_stats.is_some_and(|at| at.elapsed() < Duration::from_millis(500)) { continue; }
                                     p.asked_stats = Some(Instant::now());
-                                    if !matches!(timeout(Duration::from_secs(1), p.input.write_all(b"stats\n")).await, Ok(Ok(()))) {
-                                        if recovering.is_some_and(|at| at.elapsed() < Duration::from_secs(20)) { continue; }
-                                        process = None;
-                                        set(state, LinkState::clear_stream);
-                                        Message::text(format!("ended {id}"))
-                                    } else { continue; }
-                                } else { continue; }
+                                    if !matches!(timeout(Duration::from_secs(1), p.input.write_all(b"stats\n")).await, Ok(Ok(()))) { p.give_up(); }
+                                }
+                                continue;
                             }
                             Some("tune") => {
                                 // The viewer's runtime quality (bitrate, frame rate, picture size), passed on as one
@@ -1261,12 +1310,10 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                                         || p.asked_tune.is_some_and(|at| at.elapsed() < Duration::from_millis(200)) { continue; }
                                     p.asked_tune = Some(Instant::now());
                                     if !matches!(timeout(Duration::from_secs(1), p.input.write_all(format!("{line}\n").as_bytes())).await, Ok(Ok(()))) {
-                                        if recovering.is_some_and(|at| at.elapsed() < Duration::from_secs(20)) { continue; }
-                                        process = None;
-                                        set(state, LinkState::clear_stream);
-                                        Message::text(format!("ended {id}"))
-                                    } else { p.tune = Some(line); continue; }
-                                } else { continue; }
+                                        p.give_up();
+                                    } else { p.tune = Some(line); }
+                                }
+                                continue;
                             }
                             Some("access") => {
                                 if !validated || *hold.borrow() || crate::settings::locked()
@@ -1279,9 +1326,11 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                                 if stream_consent.is_some() { allowed = allowed.intersect(local); }
                                 let access = allowed.engine_access_for(&granted_access);
                                 transfers.permissions(id, &json!({ "admin": admin, "clipboard": allowed.clipboard, "files": allowed.files }));
-                                process = if privacy.apply(access).await.is_ok() {
-                                    Engine::replace(process.take(), id, allowed, &granted_access, &options, out.clone()).await
-                                } else { None };
+                                let replaced = match privacy.apply(access).await {
+                                    Ok(()) => Engine::replace(process.take(), id, allowed, &granted_access, &options, out.clone()).await,
+                                    Err(_) => Err(COVER.into()),
+                                };
+                                process = keep(replaced, state);
                                 if process.is_some() {
                                     set(state, |s| {
                                         s.access = Some(access.to_owned());
@@ -1289,7 +1338,6 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                                     });
                                     continue;
                                 }
-                                set(state, LinkState::clear_stream);
                                 Message::text(format!("ended {id}"))
                             }
                             Some("permissions") => {
@@ -1330,7 +1378,7 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                                 // Schedule only after sending the answer. This connection owns the grace period.
                                 let (answer, action) = crate::power::handle(&data, validated && !*hold.borrow() && !asks_first(state), pending_power.is_some());
                                 if !matches!(timeout(Duration::from_secs(5), socket.send(Message::text(answer))).await, Ok(Ok(()))) {
-                                    return Ended::Dropped("Lost the connection to the dashboard. Reconnecting…");
+                                    return dropped(LOST);
                                 }
                                 if let Some(action) = action {
                                     set(state, |s| s.record(action.event()));
@@ -1352,7 +1400,7 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
             }
         };
         if !matches!(timeout(Duration::from_secs(5), socket.send(reply)).await, Ok(Ok(()))) {
-            return Ended::Dropped("Lost the connection to the dashboard. Reconnecting…");
+            return dropped(LOST);
         }
     }
 }
@@ -1369,6 +1417,14 @@ const DASHBOARD_OPS: &[&str] = &[
 /// Tells the dashboard that a Windows screen paused remote input, or with None that input goes on.
 fn secure_desktop_message(reason: Option<secure_desktop::Reason>) -> Message {
     Message::text(json!({ "op": "secure-desktop", "reason": reason.map(secure_desktop::Reason::name) }).to_string())
+}
+
+const LOST: &str = "Lost the connection to the dashboard. Reconnecting…";
+const COVER: &str = "The privacy cover couldn't be shown, so the stream didn't start. Restart Remote Host and try again.";
+
+/// The engine for the stream, or the reason it has none in the state.
+fn keep(engine: Result<Engine, String>, state: &Shared) -> Option<Engine> {
+    engine.map_err(|why| set(state, |s| s.engine_failed(why))).ok()
 }
 
 /// How long an answer to "Ask me before each connection" holds for the stream it was about.
@@ -1417,6 +1473,27 @@ fn consent_reply(id: &str, granted: Option<Permissions>) -> String {
 
 fn dashboard_may(op: Option<&str>) -> bool {
     op.is_some_and(|op| DASHBOARD_OPS.contains(&op))
+}
+
+/// What an engine wrote, for the stream it belongs to: a packet, or at its end the last line it said.
+type Frame = (Arc<str>, Result<Vec<u8>, String>);
+
+/// The last line of `text` worth showing: printable and short.
+fn last_line(text: &[u8]) -> String {
+    let text = String::from_utf8_lossy(text);
+    let line = text.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or_default();
+    line.chars().filter(|c| !c.is_control()).take(200).collect()
+}
+
+/// Why the engine ended, for the person here. It exits with 2 when a stream can't start and 3 when a running one
+/// stops, and says why (its README). Anything else is a crash, whatever it wrote.
+fn engine_reason(code: Option<i32>, said: &str) -> String {
+    let said = said.trim_start_matches("The stream stopped on the host.").trim();
+    match code {
+        Some(2) if !said.is_empty() => format!("Streaming couldn't start. {said}"),
+        Some(3) if !said.is_empty() => format!("Streaming stopped. {said}"),
+        _ => "The streaming engine stopped unexpectedly. Connect again. If it keeps happening, update the graphics driver.".into(),
+    }
 }
 
 // Dropping the session kills capture, including on disconnect, Stop and app exit.
@@ -1503,30 +1580,45 @@ fn select_output(options: &str, display: i32) -> String {
 
 impl Engine {
     async fn replace(old: Option<Self>, id: &str, allowed: Permissions, granted: &str, options: &str,
-        out: mpsc::Sender<(Arc<str>, Option<Vec<u8>>)>) -> Option<Self> {
+        out: mpsc::Sender<Frame>) -> Result<Self, String> {
+        const SETTINGS: &str = "The dashboard asked for a stream this version can't make. Update Remote Host and the dashboard.";
         let mut tune = None;
         if let Some(mut old) = old {
             tune = old.tune.take();
-            let mut child = old.child.take()?;
+            let child = old.child.take();
             drop(old); // EOF releases held keys before another engine can read input.
-            if timeout(Duration::from_secs(1), child.wait()).await.is_err() {
-                let _ = child.kill().await;
+            if let Some(mut child) = child {
+                if timeout(Duration::from_secs(1), child.wait()).await.is_err() { let _ = child.kill().await; }
             }
         }
-        let mut options = allowed.engine_options(options)?;
+        let mut options = allowed.engine_options(options).ok_or(SETTINGS)?;
         if !allowed.elevated {
             let mut fields: Vec<_> = options.split_whitespace().collect();
             fields[10] = "0";
             options = fields.join(" ");
         }
-        let mut engine = Self::launch(&engine_path().ok()?, id, allowed.engine_access_for(granted), &options, out).await?;
+        let mut engine = Self::launch(&engine_path()?, id, allowed.engine_access_for(granted), &options, out).await?;
         // The quality the viewer had settled on survives the engine being replaced under the same stream.
         if let Some(line) = tune {
             if matches!(timeout(Duration::from_secs(1), engine.input.write_all(format!("{line}\n").as_bytes())).await, Ok(Ok(()))) {
                 engine.tune = Some(line);
             }
         }
-        Some(engine)
+        Ok(engine)
+    }
+
+    /// Ends an engine that takes no more input. The reader then reports the end, with the reason if it gave one.
+    fn give_up(&mut self) {
+        if let Some(child) = &mut self.child { let _ = child.start_kill(); }
+    }
+
+    /// Why it ended by itself, from its exit code and the last thing it said.
+    async fn why_ended(mut self, said: &str) -> String {
+        let status = match self.child.take() {
+            Some(mut child) => timeout(Duration::from_secs(1), child.wait()).await.ok().and_then(Result::ok),
+            None => None,
+        };
+        engine_reason(status.and_then(|s| s.code()), said)
     }
 
     async fn launch(
@@ -1534,19 +1626,20 @@ impl Engine {
         id: &str,
         access: &str,
         options: &str,
-        out: mpsc::Sender<(Arc<str>, Option<Vec<u8>>)>,
-    ) -> Option<Self> {
+        out: mpsc::Sender<Frame>,
+    ) -> Result<Self, String> {
+        const BLOCKED: &str = "Windows couldn't start the streaming engine. Check that antivirus software didn't block remote-engine.exe, or run the installer again.";
         if !matches!(access, "full" | "elevated" | "user" | "view")
             || id.len() != 32
             || !id.is_ascii()
             || options.len() > 1024
             || options.contains(['\r', '\n'])
         {
-            return None;
+            return Err("The dashboard sent a stream request this app can't read.".into());
         }
         let mut prefix = Vec::new();
         for offset in (0..32).step_by(2) {
-            prefix.push(u8::from_str_radix(&id[offset..offset + 2], 16).ok()?);
+            prefix.push(u8::from_str_radix(&id[offset..offset + 2], 16).map_err(|_| "The dashboard sent a stream request this app can't read.")?);
         }
         let mut cmd = Command::new(path);
         #[cfg(windows)]
@@ -1559,14 +1652,22 @@ impl Engine {
             .env_remove("GITHUB_TOKEN")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .kill_on_drop(true);
-        let mut child = crate::tray::spawn_engine(&mut cmd).ok()?;
-        let mut input = child.stdin.take()?;
-        let mut stdout = child.stdout.take()?;
-        input
-            .write_all(format!("{options}\n").as_bytes())
-            .await
-            .ok()?;
+        let mut child = crate::tray::spawn_engine(&mut cmd).map_err(|_| BLOCKED)?;
+        let (Some(mut input), Some(mut stdout), Some(mut stderr)) = (child.stdin.take(), child.stdout.take(), child.stderr.take()) else {
+            return Err(BLOCKED.into());
+        };
+        input.write_all(format!("{options}\n").as_bytes()).await.map_err(|_| engine_reason(None, ""))?;
+        // Read to its end so the engine never waits on it. Only the tail matters.
+        let said = tokio::spawn(async move {
+            let (mut tail, mut chunk) = (Vec::new(), [0; 1024]);
+            while let Ok(n @ 1..) = stderr.read(&mut chunk).await {
+                tail.extend_from_slice(&chunk[..n]);
+                tail.drain(..tail.len().saturating_sub(2048));
+            }
+            last_line(&tail)
+        });
         let stream: Arc<str> = Arc::from(id);
         let generation = stream.clone();
         tokio::spawn(async move {
@@ -1585,13 +1686,14 @@ impl Engine {
                     packet.truncate(17);
                     packet.extend_from_slice(report.as_bytes());
                 }
-                if out.send((stream.clone(), Some(packet))).await.is_err() {
+                if out.send((stream.clone(), Ok(packet))).await.is_err() {
                     break;
                 }
             }
-            let _ = out.send((stream, None)).await;
+            let said = timeout(Duration::from_secs(1), said).await.ok().and_then(Result::ok).unwrap_or_default();
+            let _ = out.send((stream, Err(said))).await;
         });
-        Some(Self {
+        Ok(Self {
             id: id.to_owned(),
             generation,
             input,
@@ -1605,7 +1707,7 @@ impl Engine {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     // ---------- pinned pairing against a dashboard with its own certificate (tests/fixtures) ----------
@@ -1617,15 +1719,9 @@ mod tests {
     /// A dashboard on 127.0.0.1 with the self-signed EC certificate, serving one WebSocket with `script`. Returns its
     /// origin and whether a WebSocket was accepted at all.
     fn self_signed_dashboard(script: impl FnOnce(&mut TlsSocket) + Send + 'static) -> (String, std::thread::JoinHandle<bool>) {
-        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let origin = format!("https://{}", listener.local_addr().unwrap());
-        let config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
-            .with_safe_default_protocol_versions().unwrap()
-            .with_no_client_auth()
-            .with_single_cert(vec![CertificateDer::from(include_bytes!("../tests/fixtures/pinned-ec.der").to_vec())],
-                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(include_bytes!("../tests/fixtures/pinned-ec.key.der").to_vec())))
-            .unwrap();
+        let config = self_signed();
         let server = std::thread::spawn(move || {
             let (tcp, _) = listener.accept().unwrap();
             tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -1637,6 +1733,32 @@ mod tests {
             true
         });
         (origin, server)
+    }
+
+    /// The same dashboard answering one plain HTTPS request with `answer`.
+    pub(crate) fn self_signed_page(answer: &'static str) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("https://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut tls = rustls::StreamOwned::new(rustls::ServerConnection::new(Arc::new(self_signed())).unwrap(), tcp);
+            let _ = tls.read(&mut [0; 1024]);
+            tls.write_all(answer.as_bytes()).unwrap();
+            let _ = tls.read(&mut [0; 1024]);
+        });
+        (origin, server)
+    }
+
+    fn self_signed() -> rustls::ServerConfig {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions().unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![CertificateDer::from(include_bytes!("../tests/fixtures/pinned-ec.der").to_vec())],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(include_bytes!("../tests/fixtures/pinned-ec.key.der").to_vec())))
+            .unwrap()
     }
 
     fn read_json(socket: &mut TlsSocket) -> Value {
@@ -1968,6 +2090,41 @@ mod tests {
                 if !text.contains("\"op\":\"health\"") && !text.contains("\"op\":\"transfer\"") { return text.to_string(); }
             }
         }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_stream_that_fails_keeps_its_reason() {
+        use secure_desktop::{Look, Reason, tests::Fake};
+        // Exit codes and words as remote-engine gives them.
+        let state = Shared::default();
+        with_engine("@echo starting 1>&2\r\n@echo The stream stopped on the host. The display was removed. 1>&2\r\n@exit 3\r\n", Fake::new(), state.clone(),
+            async |mut server, _| assert_eq!(next_text(&mut server).await, format!("ended {STREAM}"))).await;
+        assert_eq!(state.lock().unwrap().engine_problem.as_deref(), Some("Streaming stopped. The display was removed."));
+        // Behind a secure screen that is the reason, whatever the engine said.
+        let desktop = Fake::new();
+        desktop.show(Look::Secure(Reason::Uac));
+        let state = Shared::default();
+        with_engine("@ping -n 3 127.0.0.1 >nul\r\n@exit 3\r\n", desktop, state.clone(), async |mut server, _| {
+            assert!(next_text(&mut server).await.contains("uac"));
+            assert_eq!(next_text(&mut server).await, format!("ended {STREAM}"));
+        }).await;
+        assert_eq!(state.lock().unwrap().engine_problem.as_deref(), Some(Reason::Uac.ended()));
+    }
+
+    #[test]
+    fn engine_endings_read_plainly() {
+        assert_eq!(engine_reason(Some(2), "No encoder"), "Streaming couldn't start. No encoder");
+        assert!(engine_reason(Some(-1073741819), "0xdeadbeef").starts_with("The streaming engine stopped unexpectedly."), "a crash shows no internals");
+        assert_eq!(last_line(b"one\r\ntwo\x07\r\n\r\n"), "two");
+        assert_eq!(last_line(b""), "");
+    }
+
+    #[test]
+    fn a_certificate_outside_its_dates_is_told_apart() {
+        let refused = |why| tungstenite::Error::Io(std::io::Error::other(rustls::Error::InvalidCertificate(why)));
+        assert!(outside_dates(&refused(rustls::CertificateError::Expired)) && outside_dates(&refused(rustls::CertificateError::NotValidYet)));
+        assert!(!outside_dates(&refused(rustls::CertificateError::UnknownIssuer)));
     }
 
     #[cfg(windows)]
