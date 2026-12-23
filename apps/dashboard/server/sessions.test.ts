@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { WebSocket } from "ws";
 import type { Grant } from "./store.ts";
-import { blocks, mayAskKeyframe, mayTakeIdleSeat, WATCHER_BEHIND, watcherFrame, type Watching } from "./sessions.ts";
+import { blocks, controllerBacklog, mayAskKeyframe, mayTakeIdleSeat, WATCHER_BEHIND, watcherFrame, type Watching } from "./sessions.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "remote-sessions-"));
 const origin = "http://localhost:5173";
@@ -123,6 +123,52 @@ test("a watcher starts at a keyframe, and one that falls behind skips to the nex
   assert.equal(mayAskKeyframe(1000, 2100), true);
 });
 
+test("a controller skips after a quarter second of queued video plus one queued keyframe", () => {
+  const limit = controllerBacklog(24_000);
+  assert.equal(limit, 750_000);
+  assert.equal(controllerBacklog(1_000), 512 * 1024);
+  const controller: Watching = { queuedKeyframe: 2_000_000 };
+  assert.deepEqual(watcherFrame(controller, 2, 2_000_000 + limit, limit), { send: true, wantsKeyframe: false });
+  assert.deepEqual(watcherFrame(controller, 2, 2_000_000 + limit + 1, limit), { send: false, wantsKeyframe: false });
+  delete controller.queuedKeyframe;
+  assert.deepEqual(watcherFrame(controller, 1, limit, limit), { send: false, wantsKeyframe: false });
+  assert.deepEqual(watcherFrame(controller, 2, 0, limit), { send: false, wantsKeyframe: true });
+  assert.deepEqual(watcherFrame(controller, 1, 0, limit), { send: true, wantsKeyframe: false });
+  assert.deepEqual(watcherFrame(controller, 2, 0, limit), { send: true, wantsKeyframe: false });
+});
+
+test("keyframe requests wait for approval and need no input permission", { timeout: 15000 }, async () => {
+  const device = await pair("Recovery approval");
+  const account = member("recovery-view", device.id, "view");
+  try {
+    assert.equal((await api("/api/devices/" + device.id + "/policy", "PUT", { requireApproval: true })).status, 204);
+    const view = await connect(device.id, account, "view");
+    try {
+      assert.equal(view.first?.pending, "approval");
+      view.viewer.send("keyframe");
+      view.viewer.send("ping");
+      await view.take(m => m.pong === true);
+      assert.equal(device.json.some(m => m.op === "keyframe"), false);
+
+      const dashboard = await (await api("/api/dashboard")).json() as { sessions: { id: string; user: string }[] };
+      const pending = dashboard.sessions.find(s => s.user === "recovery-view");
+      assert.ok(pending);
+      assert.equal((await api("/api/sessions/" + pending.id + "/approve", "POST", {})).status, 204);
+      const intro = await view.take(m => m.sessionId === pending.id);
+      assert.equal((intro.permissions as { input: boolean }).input, false);
+      assert.equal((await device.op("start")).id, pending.id);
+      view.viewer.send("keyframe");
+      assert.equal((await device.op("keyframe")).id, pending.id);
+      assert.equal(view.viewer.readyState, WebSocket.OPEN);
+    } finally {
+      view.viewer.terminate();
+    }
+  } finally {
+    device.host.terminate();
+    await api("/api/devices/" + device.id, "DELETE");
+  }
+});
+
 test("viewers share the controller's stream, start at a keyframe, and send no input", { timeout: 15000 }, async () => {
   const device = await pair("Shared");
   const control = member("ctl", device.id, "user"), watcher = member("watch", device.id, "user");
@@ -168,6 +214,25 @@ test("viewers share the controller's stream, start at a keyframe, and send no in
     assert.equal(view.viewer.readyState, WebSocket.OPEN);
     ctl.viewer.send("move 2 2");
     assert.equal((await device.op("input")).line, "move 2 2");
+
+    await wait(1100);
+    ctl.viewer.send("keyframe");
+    assert.equal((await device.op("keyframe")).id, id);
+    // The watcher skips immediately even when the shared rate limit suppresses its request.
+    view.viewer.send("keyframe");
+    view.viewer.send("ping");
+    await view.take(m => m.pong === true);
+    device.host.send(record(id, 2, 0x31));
+    await wait(50);
+    assert.equal(device.json.some(m => m.op === "keyframe"), false);
+    assert.deepEqual([...ctl.binary.at(-1)!], [2, 0x31]);
+    assert.deepEqual([...view.binary.at(-1)!], [3, 0xdd]);
+    await wait(1100);
+    view.viewer.send("keyframe");
+    assert.equal((await device.op("keyframe")).id, id, "a watcher uses the controller's stream id");
+    device.host.send(record(id, 1, 0x32));
+    await wait(50);
+    assert.deepEqual([...view.binary.at(-1)!], [1, 0x32]);
     // A viewer has no mode to change.
     assert.equal((await api("/api/sessions/" + String(view.first?.sessionId) + "/access", "POST", { level: "user" }, watcher)).status, 409);
 

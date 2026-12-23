@@ -10,6 +10,7 @@ import { HELD_REASON, tuneLine } from "./stream-focus";
 import { isOwnerAccount } from "./owner";
 import { COLOR_PROFILES, readEngineStats, streamBitratePreset, STREAM_RESTART_CLOSE, type ColorProfile, type DecoderReport, type EngineStats } from "@remote/engine-client";
 import { RelativeMotion } from "./relative-motion";
+import { openPipeline } from "./video-pipeline";
 import { touchGestures } from "./touch-gestures";
 
 export type ViewerPhase = "Connecting" | "Approval" | "Connected" | "Adapting" | "Reconnecting" | "Paused" | "Disconnected";
@@ -104,6 +105,8 @@ function publish(id: string, stats: ViewerStats) {
 
 interface Player {
   canvas: HTMLCanvasElement;
+  /** The picture's own size. Its canvas may be drawn by a worker, and then says nothing about it. */
+  size(): [width: number, height: number];
   settingsKey: string;
   /**
    * `keepPicture` leaves the last frame on screen for the stream that replaces this one, and returns
@@ -340,7 +343,7 @@ function input(id: string, player: Player) {
   };
   canvas.oncontextmenu = e => { if (allowed()) e.preventDefault(); };
   const point = (x: number, y: number) => {
-    const [px, py] = pointerTarget(x, y, canvas.getBoundingClientRect(), canvas.width, canvas.height);
+    const [px, py] = pointerTarget(x, y, canvas.getBoundingClientRect(), ...player.size());
     send("move " + px + " " + py);
   };
   const move = (e: PointerEvent) => {
@@ -438,29 +441,14 @@ async function openStream(id: string, requestedAccess: Access, signal?: AbortSig
   const decoders = await decoderReport(screenWidth, screenHeight, prefs.stream_fps || 60,
     prefs.stream_bitrate_auto ? autoBitrateKbps(screenWidth, screenHeight, streamBitratePreset(prefs)) : prefs.stream_bitrate);
   const algorithm = () => touchDevice() ? "off" : "gl-fsr1";
-  let canvas = document.createElement("canvas");
-  let renderer;
-  if (algorithm() !== "off") {
-    try {
-      const { WebGlRenderer } = await import("../../../../engine/backend/headless/stream/renderers/WebGlRenderer.js");
-      renderer = await WebGlRenderer.create(canvas, {
-        algo: algorithm(), desynchronized: true,
-        videoCodec: device?.settings.video_codec ?? "h264", yuv444: false,
-      });
-    } catch {
-      // The browser can reject GPU contexts, including on battery-saving devices.
-      canvas = document.createElement("canvas");
-    }
-  }
-  const gpu = renderer;
-  if (signal?.aborted) { gpu?.dispose(); throw new Error("Connection cancelled."); }
+  const { canvas, video } = await openPipeline({ algorithm: algorithm(), videoCodec: device?.settings.video_codec ?? "h264" });
+  if (signal?.aborted) { video.dispose(); throw new Error("Connection cancelled."); }
   const openedAt = performance.now();
   return new Promise((resolve, reject) => {
     const socket = new WebSocket("/api/stream/" + id);
     socket.binaryType = "arraybuffer";
     canvas.setAttribute("aria-label", "Remote desktop");
     canvas.tabIndex = 0;
-    const ctx = gpu ? null : canvas.getContext("2d", { alpha: false, desynchronized: true })!;
     let started = false, closed = false, pending = false, keep = false;
     let interval: ReturnType<typeof setInterval> | undefined;
     let displayId = device?.settings.displayId;
@@ -474,11 +462,6 @@ async function openStream(id: string, requestedAccess: Access, signal?: AbortSig
     // The session page owns adaptation. A stream opened from the Connect page meets it once mounted.
     let adapter: Adapter | undefined;
     let releaseInput: (() => void) | undefined;
-    // Rendering: the newest decoded frame wins. A frame that arrives while the GPU draws replaces the one
-    // waiting, so the screen never falls behind the stream.
-    let drawing = false, waiting: VideoFrame | undefined;
-    let drawStartedAt = 0, drewFrame = false;
-    let outWidth = 0, outHeight = 0, algo = "";
     let audio: AudioDecoder | undefined, output: AudioContext | undefined, gain: GainNode | undefined, nextAudio = 0;
     let timeout = setTimeout(() => finish("No video received from the host.", true), 20000);
     let engineStats: { stats: EngineStats; at: number } | undefined;
@@ -524,7 +507,7 @@ async function openStream(id: string, requestedAccess: Access, signal?: AbortSig
       // Host engine statistics while the overlay is open, for the owner: the server answers no one else.
       if (sessionSettingsFor(id).show_performance_stats && isOwnerAccount(getState().me)) player.send("stats");
       telemetry = meter.sample(now);
-      if (gpu && algorithm() !== algo) gpu.setAlgo(algo = algorithm());
+      video.setAlgorithm(algorithm());
       const entry = adapters.get(id);
       const current = entry?.settingsKey === settingsKey ? entry.controller : undefined;
       if (current && current !== adapter) {
@@ -567,23 +550,21 @@ async function openStream(id: string, requestedAccess: Access, signal?: AbortSig
       signal?.removeEventListener("abort", cancel);
       if (keep) socket.close(STREAM_RESTART_CLOSE);
       else socket.close();
-      if (decoder.state !== "closed") decoder.close();
-      waiting?.close();
-      waiting = undefined;
+      video.stop();
       if (audio && audio.state !== "closed") audio.close();
       void output?.close();
-      if (!keep) gpu?.dispose();
+      if (!keep) video.dispose();
       if (players.get(id) === player) players.delete(id);
       if (!keep) canvas.remove();
       if (!started) reject(Object.assign(new Error(reason ?? "Connection cancelled."), { retry, code, colorFallback }));
     }
     const cancel = () => finish();
     const player: Player = {
-      canvas, settingsKey, access: requestedAccess, permissions: impliedPermissions("view"), liveTune: false,
+      canvas, size: () => [decodedWidth || canvas.width, decodedHeight || canvas.height], settingsKey, access: requestedAccess, permissions: impliedPermissions("view"), liveTune: false,
       close(keepPicture) {
         keep = !!keepPicture;
         finish();
-        if (keep) return () => { gpu?.dispose(); canvas.remove(); };
+        if (keep) return () => { video.dispose(); canvas.remove(); };
       },
       send(line) { if (socket.readyState === WebSocket.OPEN) socket.send(line); },
       apply() {
@@ -599,13 +580,12 @@ async function openStream(id: string, requestedAccess: Access, signal?: AbortSig
     };
     // The GPU path draws at the size shown, read once per resize instead of once per frame.
     function measure() {
-      if (!gpu) return;
+      if (!video.gpu) return;
       const s = sessionSettingsFor(id);
       const box = canvas.parentElement ?? canvas;
       const w = (box.clientWidth || innerWidth) * devicePixelRatio, h = (box.clientHeight || innerHeight) * devicePixelRatio;
-      if (s.stream_scale === "native" && decodedWidth) [outWidth, outHeight] = [decodedWidth, decodedHeight];
-      else [outWidth, outHeight] = [Math.round(w), Math.round(h)];
-      gpu.setOutputSize(outWidth, outHeight);
+      if (s.stream_scale === "native" && decodedWidth) video.resize(decodedWidth, decodedHeight);
+      else video.resize(Math.round(w), Math.round(h));
     }
     const resize = new ResizeObserver(measure);
     resize.observe(canvas);
@@ -627,44 +607,6 @@ async function openStream(id: string, requestedAccess: Access, signal?: AbortSig
       resolve();
     }
 
-    if (gpu) Object.assign(gpu, {
-      afterDraw() {
-        drewFrame = true;
-        pictureDrawn(performance.now() - drawStartedAt);
-      },
-    });
-
-    function present(frame: VideoFrame) {
-      if (closed) { frame.close(); return; }
-      if (!gpu) {
-        const t = performance.now();
-        if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
-          canvas.width = frame.displayWidth;
-          canvas.height = frame.displayHeight;
-        }
-        ctx!.drawImage(frame, 0, 0);
-        frame.close();
-        pictureDrawn(performance.now() - t);
-        return;
-      }
-      if (drawing) {
-        if (waiting) { waiting.close(); meter.drop(); }
-        waiting = frame;
-        return;
-      }
-      drawing = true;
-      drewFrame = false;
-      drawStartedAt = performance.now();
-      gpu.draw(frame).then(() => {
-        if (!closed && !drewFrame) meter.drop();
-      }, () => finish("Could not render the video frame.")).finally(() => {
-        drawing = false;
-        const next = waiting;
-        waiting = undefined;
-        if (next) present(next);
-      });
-    }
-
     function decoderError() {
       const failed = profile ?? codec;
       const again = failed in failedCodecs();
@@ -684,22 +626,23 @@ async function openStream(id: string, requestedAccess: Access, signal?: AbortSig
       finish(reason);
     }
 
-    const decoder = new VideoDecoder({
-      error: decoderError,
-      output(frame) {
-        if (closed) { frame.close(); return; }
-        const now = performance.now();
-        meter.decoded(now - frame.timestamp / 1000);
-        const resized = frame.displayWidth !== decodedWidth || frame.displayHeight !== decodedHeight;
-        decodedWidth = frame.displayWidth;
-        decodedHeight = frame.displayHeight;
-        if (resized) {
-          canvas.dataset.decodedSize = decodedWidth + "x" + decodedHeight;
-          player.apply();
-        }
-        present(frame);
+    video.events = {
+      decoded(width, height, ms) {
+        if (closed) return;
+        meter.decoded(ms);
+        if (width === decodedWidth && height === decodedHeight) return;
+        [decodedWidth, decodedHeight] = [width, height];
+        canvas.dataset.decodedSize = decodedWidth + "x" + decodedHeight;
+        player.apply();
       },
-    });
+      drawn: pictureDrawn,
+      dropped() { if (!closed) meter.drop(); },
+      wantsKeyframe() { player.send("keyframe"); },
+      failed(what) {
+        if (what === "decode") decoderError();
+        else finish("Could not render the video frame.");
+      },
+    };
 
     function configureDecoder(next: "sdr" | "hdr" | "444") {
       const requested = next === "444" && codec === "hevc" ? "hevc444"
@@ -707,18 +650,12 @@ async function openStream(id: string, requestedAccess: Access, signal?: AbortSig
         : next === "hdr" && codec === "av1" ? "av1Hdr" : undefined;
       if (next !== "sdr" && !requested) return finish("The host sent an invalid color format.");
       profile = requested;
-      if ((colorFormat === "444") !== (next === "444"))
-        gpu?.setMwsrOverrides?.(next === "444" ? { CHROMA444: 1 } : null);
       colorFormat = next;
       awaitingKeyframe = true;
-      waiting?.close();
-      waiting = undefined;
       const config: VideoDecoderConfig = { codec: codecStrings[profile ?? codec], optimizeForLatency: true };
-      try {
-        if (decoderConfigured) decoder.reset();
-        decoder.configure(config);
-        decoderConfigured = true;
-      } catch { decoderError(); return; }
+      decoderConfigured = true;
+      video.configure(config, next === "444");
+      if (closed) return;
       void VideoDecoder.isConfigSupported({ ...config, hardwareAcceleration: "prefer-hardware" })
         .then(r => { if (profile === requested) { hardwareDecode = !!r.supported; report(); } }, () => {});
     }
@@ -883,10 +820,8 @@ async function openStream(id: string, requestedAccess: Access, signal?: AbortSig
         if (!decoderConfigured) configureDecoder("sdr");
         if (closed) return;
         awaitingKeyframe = false;
-        try {
-          decoder.decode(new EncodedVideoChunk({ type: bytes[0] === 1 ? "key" : "delta", timestamp, data }));
-          meter.arrived(data.byteLength, timestamp / 1000, decoder.decodeQueueSize);
-        } catch { decoderError(); }
+        meter.arrived(data.byteLength, timestamp / 1000, video.queued);
+        video.decode(event.data, bytes[0] === 1, timestamp, telemetry?.receivedFps || 60);
       }
     };
   });

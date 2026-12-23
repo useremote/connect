@@ -37,12 +37,12 @@ type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 pub(crate) async fn connect_async<R: IntoClientRequest + Unpin>(request: R) -> Result<(Socket, Response), tungstenite::Error> {
     let request = request.into_client_request()?;
     let config = crate::tls::config_for(&request_origin(&request)).map_err(|e| tungstenite::Error::Io(std::io::Error::other(e)))?;
-    connect_async_tls_with_config(request, None, false, Some(Connector::Rustls(config))).await
+    connect_async_tls_with_config(request, None, true, Some(Connector::Rustls(config))).await
 }
 
 /// Connects with this TLS configuration, whatever pins this app holds.
 async fn connect_with<R: IntoClientRequest + Unpin>(request: R, config: Arc<rustls::ClientConfig>) -> Result<(Socket, Response), tungstenite::Error> {
-    connect_async_tls_with_config(request, None, false, Some(Connector::Rustls(config))).await
+    connect_async_tls_with_config(request, None, true, Some(Connector::Rustls(config))).await
 }
 
 /// The https origin a wss request goes to, as dashboard::normalize spells it, or "" for anything else.
@@ -1356,7 +1356,7 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                                 continue;
                             }
                             Some("keyframe") => {
-                                // Someone joined the stream as a viewer: ask the engine for a fresh keyframe, at most once
+                                // A viewer needs a fresh keyframe: ask the engine for one, at most once
                                 // a second. The engine sends none by itself. The dashboard asks again until one arrives.
                                 if let Some(p) = process.as_mut().filter(|p| p.id == id) {
                                     if p.asked_keyframe.is_some_and(|at| at.elapsed() < Duration::from_secs(1)) { continue; }

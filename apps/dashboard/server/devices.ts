@@ -21,7 +21,7 @@ import { filesDenied, filesFrame, filesHost, filesMessage, filesServer, filesUpg
 import { backgroundTune, focusStage, focusTimings, fullTune, HELD_REASON, Holds, readTune, sameTune, type Tune, type TuneCeiling } from "../src/lib/stream-focus.ts";
 import { adminsAddDevices, enrollUpgrade, mayAddDevices, pairingRoutes, removeAfterLabel, REMOVE_AFTER, type RemoveAfter } from "./pairing.ts";
 import { notify, pending, resolve } from "./notifications.ts";
-import { blocks, mayAskKeyframe, mayTakeIdleSeat, watcherFrame, type Media, type Seat, type Watching } from "./sessions.ts";
+import { blocks, controllerBacklog, mayAskKeyframe, mayTakeIdleSeat, watcherFrame, type Media, type Seat, type Watching } from "./sessions.ts";
 import { accessUntil, capabilities, devicePermissionRoutes, fullAccess, managesDevice, maxAccess, mayTerminal, permissionsFor, permitsLine, policy, type Capabilities } from "./permissions.ts";
 import { testValue } from "./testing.ts";
 import { readCode, uacEnroll, uacFrame, uacHost, uacLink, uacMessage, uacRemoved, uacState, type Outcome, type Prompt } from "./uac.ts";
@@ -711,15 +711,32 @@ function register(socket: WebSocket, deviceId: string, owner: string, name: stri
       // Clipboard and file transfer are the controller's alone.
       if (hostTransferFrame(viewer, record)) return;
       for (const v of audience()) {
+        if (v.socket.readyState !== WebSocket.OPEN) continue;
+        const type = data[16]!;
+        const backlog = v.socket.bufferedAmount;
         // Audio frames are dropped here when privacy blocks sound, so hosts that ignore permissions still send none on.
-        if (data[16] === 3 && !v.caps.audio) continue;
+        if (type === 3 && !v.caps.audio) continue;
         if (v.watcher) {
-          const frame = watcherFrame(v, data[16]!, v.socket.bufferedAmount);
+          const frame = watcherFrame(v, type, backlog);
           if (frame.wantsKeyframe) askKeyframe(host, viewer);
           if (!frame.send) continue;
+          if (backlog > 8_388_608) { stop(host, Close.ended, "Viewer too slow", v); continue; }
+        } else if (type === 1 || type === 2) {
+          const limit = controllerBacklog(v.ceiling.kbps);
+          const frame = watcherFrame(v, type, backlog, limit);
+          if (frame.wantsKeyframe) askKeyframe(host, viewer);
+          if (!frame.send) continue;
+          // Allow one keyframe's worth of headroom until its write completes so that frame cannot
+          // immediately restart recovery.
+          if (type === 1 && v.queuedKeyframe === undefined) {
+            v.queuedKeyframe = record.length;
+            v.socket.send(record, () => { delete v.queuedKeyframe; });
+            continue;
+          }
+        } else if (backlog > 8_388_608) {
+          continue;
         }
-        if (v.socket.bufferedAmount > 8_388_608) { stop(host, Close.ended, "Viewer too slow", v); continue; }
-        if (v.socket.readyState === WebSocket.OPEN) v.socket.send(record);
+        v.socket.send(record);
       }
       return;
     }
@@ -917,9 +934,16 @@ function attach(socket: WebSocket, token: string, deviceId: string, client: stri
       // revalidate() removes the viewer the moment access changes, so input needs no file read.
       if (!live(host, viewer)) return;
       const now = Date.now();
+      if (!isBinary && Buffer.isBuffer(input) && input.length === 8 && input.toString() === "keyframe") {
+        const holder = host.viewer;
+        if (!viewer.pending && now < viewer.until && holder && !holder.pending && now < holder.until) {
+          if (viewer.watcher) viewer.skipping = true;
+          askKeyframe(host, holder);
+        }
+        return;
+      }
       if (now >= viewer.until && !recheck(host, viewer)) return;
-      // A viewer sends nothing on to the host: input, display changes, quality and statistics are the controller's.
-      // Only its round-trip ping is answered. The host also takes input only for its own stream id.
+      // A watcher can ping. Input, display changes, quality and statistics are the controller's.
       if (viewer.watcher) {
         if (isBinary || input.toString().length > 64) return stop(host, Close.ended, "Invalid or excessive input", viewer);
         if (input.toString() === "ping") socket.send(JSON.stringify({ pong: true, hostRttMs: viewer.pending ? undefined : hostRtt(host) }));
@@ -1069,7 +1093,7 @@ function watch(host: Host, viewer: Viewer) {
   announce(host, `${viewer.user} joined as a viewer`);
 }
 
-/** Asks the host's engine for a keyframe. Asked again while a watcher still waits, as the host drops requests that come too soon. */
+/** Asks the host's engine for a keyframe. Recovery retries while waiting, as the host drops requests that come too soon. */
 function askKeyframe(host: Host, holder: Viewer) {
   const now = Date.now();
   if (!mayAskKeyframe(host.askedKeyframe, now) || host.socket.readyState !== WebSocket.OPEN) return;

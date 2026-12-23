@@ -158,6 +158,11 @@ const options = {
   logLevel: "warning",
 };
 
+// The worker Firefox decodes and draws the stream in (src/lib/video-pipeline.ts), one file of its own. The app is told
+// its name, which changes with its contents like every other asset's.
+const worker = { ...options, entryPoints: { "video-worker": join(root, "src/lib/video-worker.ts") }, splitting: false, plugins: [] };
+const named = (url) => ({ ...options, define: { ...options.define, REMOTE_VIDEO_WORKER: JSON.stringify(url) } });
+
 await rm(dist, { recursive: true, force: true });
 await mkdir(assets, { recursive: true });
 await copyStatic();
@@ -165,7 +170,9 @@ await writeFile(join(dist, "build-info.json"), JSON.stringify(stamp, null, 2) + 
 console.log(`Remote dashboard ${stamp.version} (${stamp.channel})`);
 
 if (!serve) {
-  const result = await esbuild.build(options);
+  const built = await esbuild.build(worker);
+  const file = Object.keys(built.metafile.outputs).find((f) => f.endsWith(".js"));
+  const result = await esbuild.build(named("/assets/" + file.split("/").pop()));
   const outputs = result.metafile.outputs;
   // Lazily loaded pages are entry points too, in whatever order their hashes give: pick the app's own.
   const [entry, meta] = Object.entries(outputs).find(([, o]) => o.entryPoint?.replace(/\\/g, "/").endsWith("src/main.tsx"));
@@ -204,7 +211,8 @@ if (!serve) {
     },
   };
   await writeHtml("app.js", "app.css");
-  const ctx = await esbuild.context({ ...options, plugins: [trimPhosphor, rebuildCss] });
+  await (await esbuild.context(worker)).watch();
+  const ctx = await esbuild.context({ ...named("/assets/video-worker.js"), plugins: [trimPhosphor, rebuildCss] });
   await ctx.watch();
   // The auth server serves dist/ too, so the pages and /api share one origin, as in production.
   const { config } = await import("./server/config.ts");
