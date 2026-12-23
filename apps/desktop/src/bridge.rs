@@ -64,7 +64,7 @@ fn certificate_refused(error: &tungstenite::Error) -> bool {
 }
 
 const UNTRUSTED: &str = "Windows doesn't trust this dashboard's certificate. Get a new pairing code from its Add device, which names the certificate.";
-const WRONG_KEY: &str = "This dashboard's certificate isn't the one this computer paired with. If the dashboard was reinstalled, open Diagnostics in Remote Host, choose Forget this pairing, and pair again with a new code from Add device.";
+const WRONG_KEY: &str = "This dashboard's certificate isn't the one this computer paired with. If the dashboard was reinstalled, open Diagnostics in Remote Connect, choose Forget this pairing, and pair again with a new code from Add device.";
 const LINK_KEY: &str = "This dashboard's certificate doesn't match the pairing code, so nothing was sent. Someone may be in the way, or the dashboard has a new certificate: get a new code from Add device.";
 const BAD_CERTIFICATE: &str = "The dashboard's certificate couldn't be read. Check that the address is the dashboard's.";
 const UNTRUSTED_PUBLIC: &str = "Windows doesn't trust this dashboard's certificate. Give the dashboard a certificate Windows trusts, or pair using its address on this network, such as 192.168.1.20:8443.";
@@ -155,13 +155,13 @@ pub fn engine_path() -> Result<PathBuf, String> {
     let engine = match engine_override(env::var_os("REMOTE_ENGINE"), !cfg!(debug_assertions), crate::elevation::is_elevated()) {
         Some(path) => path,
         None => env::current_exe()
-            .map_err(|_| "Cannot locate Remote Host.")?
+            .map_err(|_| "Cannot locate Remote Connect.")?
             .with_file_name(if cfg!(windows) { "remote-engine.exe" } else { "remote-engine" }),
     };
     if engine.is_absolute() && engine.is_file() {
         Ok(engine)
     } else {
-        Err(format!("Remote Engine is missing. Reinstall Remote Host, or put remote-engine.exe in {}.", engine.parent().map_or("the app folder".into(), |p| p.display().to_string())))
+        Err(format!("Remote Engine is missing. Reinstall Remote Connect, or put remote-engine.exe in {}.", engine.parent().map_or("the app folder".into(), |p| p.display().to_string())))
     }
 }
 
@@ -574,7 +574,7 @@ where
 fn closed_enrollment(code: u16) -> String {
     match code {
         CODE_REFUSED => "That code is wrong, used, withdrawn or expired. Get a new one from Add device in the dashboard.",
-        UPDATE_NEEDED => "This dashboard and Remote Host don't pair the same way. Update both to the latest version.",
+        UPDATE_NEEDED => "This dashboard and Remote Connect don't pair the same way. Update both to the latest version.",
         1013 => "Too many attempts from this network. Wait ten minutes, then try again.",
         _ => "Pairing was interrupted. Try again.",
     }.into()
@@ -678,7 +678,7 @@ async fn supervise(origin: String, state: Shared, wake: Arc<Notify>, mut hold: w
                 set(&state, |s| s.problem = None);
             }
             Ended::Replaced => {
-                set(&state, |s| s.problem = Some("Another copy of Remote Host connected as this computer. Reopen Remote Host to take over.".into()));
+                set(&state, |s| s.problem = Some("Another copy of Remote Connect is linked as this computer. Reopen this one to take over.".into()));
                 wake.notified().await;
             }
             Ended::Dropped(problem) => {

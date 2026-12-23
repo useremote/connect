@@ -40,7 +40,7 @@ pub fn load_lock(path: Option<&Path>) -> bool {
 pub fn engage(path: Option<&Path>) -> Result<(), String> {
     LOCKED.store(true, Ordering::SeqCst);
     crate::changed();
-    let path = path.ok_or("The lock is on for now, but Remote Host cannot locate its settings to keep it on after a restart.")?;
+    let path = path.ok_or("The lock is on for now, but Remote Connect cannot locate its settings to keep it on after a restart.")?;
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).map_err(|e| format!("The lock is on for now, but couldn't be saved: {e}"))?;
     }
@@ -50,7 +50,7 @@ pub fn engage(path: Option<&Path>) -> Result<(), String> {
 
 /// Removes the lock record first. The lock goes off only once the record is gone.
 pub fn release(path: Option<&Path>) -> Result<(), String> {
-    let path = path.ok_or("Remote Host cannot locate its settings, so the lock stays on.")?;
+    let path = path.ok_or("Remote Connect cannot locate its settings, so the lock stays on.")?;
     match fs::remove_file(path) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -92,7 +92,7 @@ pub fn setup_complete(dir: Option<&Path>) -> bool {
 pub fn finish_setup(dir: Option<&Path>) -> Result<(), String> {
     use std::io::Write;
 
-    let dir = dir.ok_or("Remote Host cannot locate its settings.")?;
+    let dir = dir.ok_or("Remote Connect cannot locate its settings.")?;
     let save = || -> io::Result<()> {
         fs::create_dir_all(dir)?;
         let mut temp = tempfile::NamedTempFile::new_in(dir)?;
@@ -201,13 +201,13 @@ impl Settings {
 
     /// Defaults when there is no file. RESTRICTED, and a problem to show, when one exists but can't be read.
     pub fn load(path: Option<&Path>) -> (Self, Option<String>) {
-        let Some(path) = path else { return (Self::RESTRICTED, Some("Remote Host cannot locate its settings.".into())) };
+        let Some(path) = path else { return (Self::RESTRICTED, Some("Remote Connect cannot locate its settings.".into())) };
         match fs::read(path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => (Self::default(), None),
-            Err(_) => (Self::RESTRICTED, Some("Remote Host couldn't read its settings, so it uses the most restrictive ones. Change any setting to save new ones.".into())),
+            Err(_) => (Self::RESTRICTED, Some("Remote Connect couldn't read its settings, so it uses the most restrictive ones. Change any setting to save new ones.".into())),
             Ok(bytes) => match serde_json::from_slice::<Self>(&bytes) {
                 Ok(s) => (s, None),
-                Err(_) => (Self::RESTRICTED, Some("Remote Host's settings file is damaged, so it uses the most restrictive settings. Change any setting to save new ones.".into())),
+                Err(_) => (Self::RESTRICTED, Some("Remote Connect's settings file is damaged, so it uses the most restrictive settings. Change any setting to save new ones.".into())),
             },
         }
     }

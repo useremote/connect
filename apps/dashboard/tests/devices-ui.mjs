@@ -1,4 +1,4 @@
-// Build the dashboard first. The browser and simulated hosts never launch Remote Host.
+// Build the dashboard first. The browser and simulated hosts never launch Remote Connect.
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -71,7 +71,7 @@ try {
     assert.match(link, /^remote-host:\/\/pair\?k=.+$/);
     await pairHere.click();
     assert.equal(await page.evaluate(() => window.remoteHostLink), link);
-    await dialog.getByTestId("setup-fallback").getByText("Remote Host didn't open?").waitFor();
+    await dialog.getByTestId("setup-fallback").getByText("Remote Connect didn't open?").waitFor();
     await capture("remote-host-did-not-open");
     await activate("Another computer");
     await dialog.getByText(/Let devices on my home network connect directly/).waitFor();

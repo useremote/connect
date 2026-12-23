@@ -1,4 +1,4 @@
-// Pinned pairing: the code carries this server's pin, and Remote Host connects only to that key. The secret is never sent.
+// Pinned pairing: the code carries this server's pin, and Remote Connect connects only to that key. The secret is never sent.
 import assert from "node:assert/strict";
 import { createHash, X509Certificate } from "node:crypto";
 import { once } from "node:events";

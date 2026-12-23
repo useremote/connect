@@ -1,5 +1,5 @@
 // Real enrollment, end to end: this dashboard serves HTTPS with the EC test certificate (apps/desktop/tests/fixtures)
-// on 127.0.0.1, issues a pairing code as the Owner would, and Remote Host's own enroll code
+// on 127.0.0.1, issues a pairing code as the Owner would, and Remote Connect's own enroll code
 // (bridge.rs pinned_enroll_against_a_dashboard) redeems it over the network. Nothing is mocked on either side.
 //
 //   node apps/dashboard/server/pairing-e2e.ts

@@ -11,7 +11,7 @@ use crate::pairing_code::{self, PairingCode};
 const SCHEME: &str = "remote-host";
 /// Longer than any link the dashboard makes, short enough that nothing large is ever parsed.
 const MAX_LENGTH: usize = 1024;
-const INVALID: &str = "This link isn't a Remote Host pairing link. Get a new one from Add device in the dashboard.";
+const INVALID: &str = "This link isn't a Remote Connect pairing link. Get a new one from Add device in the dashboard.";
 
 /// Whether a command-line argument looks like one of these links, so it can be passed on.
 pub fn is_link(arg: &str) -> bool {

@@ -14,9 +14,9 @@ Account preferences and server settings are stored in `auth.json`. Device settin
 
 ## Devices
 
-Install Remote Host on the computer you want to reach, then choose **Add device** on **Devices**. For the computer you're on, choose **This computer** and **Pair on this device**. Otherwise choose **Another computer** and paste the pairing code under **Pair** in Remote Host there. Both offer the Remote Host download. Remote Host asks you to confirm the dashboard address. Choose **Get a new code** if the code expires. The Owner can always add devices; Admins can while **Admins can add devices** is on.
+Install Remote Connect on the computer you want to reach, then choose **Add device** on **Devices**. For the computer you're on, choose **This computer** and **Pair on this device**. Otherwise choose **Another computer** and paste the pairing code under **Pair** in Remote Connect there. Both offer the Remote Connect download. Remote Connect asks you to confirm the dashboard address. Choose **Get a new code** if the code expires. The Owner can always add devices; Admins can while **Admins can add devices** is on.
 
-To pair for a limited time, choose **Remove automatically after** (1 hour, 1 day or 7 days) before the code is used. Remote Host asks its user before every connection until then.
+To pair for a limited time, choose **Remove automatically after** (1 hour, 1 day or 7 days) before the code is used. Remote Connect asks its user before every connection until then.
 
 Whoever pairs a device owns it. A role alone never gives access: you reach a device because you paired it or someone who manages it shared it. A device is managed by its owner and by Admins who have access to it. The device page lists **People with access**, where they can be shared with, changed and removed. Only the owner can transfer a device, to the server Owner or an Admin. The server Owner also sees other people's devices and may remove them or end their sessions, but not connect.
 
@@ -55,7 +55,7 @@ Automatic bitrate follows the picture size: Performance streams a third less, Qu
 - The statistics panel shows bitrate, the round trip from browser to host, picture and frame rate. Turn on **Advanced** for the dashboard and host round trips, added delay, decode timing and what adaptation holds. Host engine measurements are available to the Owner with **Share system details** enabled on the host.
 - The viewer retries eligible drops 8 times over about a minute. If those run out because the computer went offline, the stream starts again by itself when the computer is back. If the host stops sharing, start it again and choose **Reconnect** in the viewer.
 - When an authorized Owner or Admin connects to a busy device, **Disconnect and connect?** names the session they would replace. If that session changes before confirmation, connect again to confirm the new session.
-- While Windows shows a permission prompt or the lock screen, remote input pauses. The session says so and offers **Ask for help**, which notifies the other people who manage the device. With **Answer Windows permission prompts remotely** on in Remote Host, the owner can approve or deny a prompt from their notifications, and an Administrative session can use it ([remote permission prompts](uac.md)).
+- While Windows shows a permission prompt or the lock screen, remote input pauses. The session says so and offers **Ask for help**, which notifies the other people who manage the device. With **Answer Windows permission prompts remotely** on in Remote Connect, the owner can approve or deny a prompt from their notifications, and an Administrative session can use it ([remote permission prompts](uac.md)).
 - On a phone or tablet, a keyboard button types into the computer (US layout). A tap clicks, holding right-clicks and two fingers scroll. View only offers none of these.
 
 ### Hidden tabs

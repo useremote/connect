@@ -13,13 +13,14 @@
 // node apps/server/desktop/scripts/bundle.mjs --installer  stage, build the app, then pack the NSIS installer with Tauri's bundler
 //
 // The app and the installer carry the version and channel the dashboard page was built with (dist/build-info.json, from
-// `npm run build -w apps/dashboard -- --channel-stamp ...`). The installer is Remote-Server_<version>_x64-setup.exe.
+// `npm run build -w apps/dashboard -- --channel-stamp ...`). The installer is Server-Setup-<version>-x64.exe.
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { copyFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { delimiter, dirname, join, relative, sep } from "node:path";
 import { stripTypeScriptTypes } from "node:module";
 import { fileURLToPath } from "node:url";
+import { installerName } from "../../../../packages/shared/releases.ts";
 
 export const NODE = {
   version: "26.15.1",
@@ -338,7 +339,7 @@ async function main() {
   if (build.status !== 0) throw new Error("The installer didn't build.");
   // Releases and the updater use a name without spaces (packages/update).
   const dir = join(desktop, "target", "release", "bundle", "nsis");
-  const setup = join(dir, `Remote-Server_${version}_x64-setup.exe`);
+  const setup = join(dir, installerName("server", version));
   renameSync(join(dir, `${productName}_${version}_x64-setup.exe`), setup);
   console.log(`Built ${setup} (${channel}).`);
 }

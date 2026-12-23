@@ -9,7 +9,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
-const REPORT: &str = "# Remote Host report
+const REPORT: &str = "# Remote Connect report
 
 What I was trying to do:
 
@@ -24,7 +24,7 @@ This computer couldn't share its screen: The display was turned off or removed.
 
 ## Versions
 
-- Remote Host 0.4.2 (stable)
+- Remote Connect 0.4.2 (stable)
 - Engine 0123456789ab
 - Windows 11 Home 10.0.26200
 
@@ -83,7 +83,7 @@ impl Fixture {
             "terminal": { "editable": true, "allowed": false, "supported": true, "elevated": false, "active": if has("terminal") { json!({ "owner": "Ada Lovelace", "since": 0 }) } else { Value::Null } },
             "wake": { "adapters": [{ "mac": "3C:7C:3F:1A:2B:4D", "media": "wired", "ipv4": "192.168.1.20", "prefix": 24, "magic": "enabled", "armed": true }], "fastStartup": true },
             "engineProblem": if has("engine") { json!("The display was turned off or removed.") } else { Value::Null },
-            "problem": if has("problem") { json!("Can't reach the dashboard. Remote Host keeps trying every few seconds.") } else { Value::Null },
+            "problem": if has("problem") { json!("Can't reach the dashboard. Remote Connect keeps trying every few seconds.") } else { Value::Null },
             "dashboard": if has("unpaired") { Value::Null } else { json!("https://remote.example.com") },
             "dashboardFixed": false,
             "level": level,
@@ -144,7 +144,7 @@ impl Host for Fixture {
                 { "id": "credential", "area": "link", "title": "Device credential", "status": "pass", "detail": "Saved in Windows Credential Manager" },
                 { "id": "engine", "area": "host", "title": "Streaming engine", "status": "warn", "detail": "The engine is older than this app", "fix": { "id": "update-engine", "label": "Update", "needsConfirmation": false, "needsAdmin": false } },
                 { "id": "vdd", "area": "host", "title": "Virtual display driver", "status": "fail", "detail": "Windows stopped the driver", "fix": { "id": "restart-vdd", "label": "Restart", "needsConfirmation": false, "needsAdmin": true } },
-                { "id": "firewall", "area": "host", "title": "Firewall", "status": "skip", "detail": "Not needed: Remote Host connects out" }
+                { "id": "firewall", "area": "host", "title": "Firewall", "status": "skip", "detail": "Not needed: this computer connects out" }
             ]),
             _ => Value::Null,
         })

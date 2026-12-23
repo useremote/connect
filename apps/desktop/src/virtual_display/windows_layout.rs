@@ -91,7 +91,7 @@ fn change_layout(change: Change, saved: Mode) -> Result<(), String> {
             // the mode is saved for the next start and nothing is reloaded.
             super::driver_settings::save(count, &modes)?;
             let names: Vec<String> = modes.iter().map(|&m| label(m)).collect();
-            Err(format!("The virtual display driver doesn't list {} yet. Remote Host saved it, and the driver lists it after this computer restarts. Apply it again then.", names.join(", ")))
+            Err(format!("The virtual display driver doesn't list {} yet. Remote Connect saved it, and the driver lists it after this computer restarts. Apply it again then.", names.join(", ")))
         }
     }
 }

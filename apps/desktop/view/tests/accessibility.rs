@@ -1,4 +1,4 @@
-//! What a screen reader finds on each screen of the Remote Host window.
+//! What a screen reader finds on each screen of the Remote Connect window.
 
 mod fixtures;
 use fixtures::Harness;
@@ -11,7 +11,7 @@ fn tree(flags: &str, steps: &[Msg]) -> TreeUpdate {
         h.send(m.clone());
     }
     h.png();
-    h.ui.accessibility("Remote Host")
+    h.ui.accessibility("Remote Connect")
 }
 
 fn controls(tree: &TreeUpdate) -> impl Iterator<Item = &(NodeId, Node)> {

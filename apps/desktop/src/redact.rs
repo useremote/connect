@@ -167,7 +167,7 @@ mod tests {
 
     #[test]
     fn ordinary_words_stay() {
-        for text in ["Remote Host 0.1.0-dev.15 on Windows 11 Pro 24H2", "remote-engine.exe is missing. Run the installer again.",
+        for text in ["Remote Connect 0.1.0-dev.15 on Windows 11 Pro 24H2", "remote-engine.exe is missing. Run the installer again.",
             "2026-12-22 05:37:12 dashboard connected", "code 0x80070005, 12% of 1920x1080", "Port 5173 answers.", "host-policy.json"] {
             assert_eq!(redact(text), text);
         }

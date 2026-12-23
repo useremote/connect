@@ -1,6 +1,6 @@
 // Run only on an elevated, disposable Windows runner: it installs a SYSTEM service and moves the mouse pointer.
 //
-// Installs the helper the way Remote Host does (installer-level.ps1), then talks to it with the server's own code
+// Installs the helper the way Remote Connect does (installer-level.ps1), then talks to it with the server's own code
 // (uac.ts) over the real pipe: enrollment key, link, lease, input, replay, forgery and removal.
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
@@ -33,7 +33,7 @@ const run = (command: string, env = {}) => execFileSync(powershell, [...psArgs, 
   encoding: 'utf8', env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'inherit'], windowsHide: true, timeout: 30_000,
 }).trim();
 
-/** Runs installer-level.ps1 as Remote Host does (vdd.rs script_arguments), without the prompt: this is elevated. */
+/** Runs installer-level.ps1 as Remote Connect does (vdd.rs script_arguments), without the prompt: this is elevated. */
 function elevated(verb: 'uac-install' | 'uac-remove', source: string[] = []) {
   const path = Buffer.from(source.join('\n'), 'utf16le').toString('base64');
   const script = readFileSync(new URL('../installer-level.ps1', import.meta.url), 'utf8').split(/\r?\n/).map(line => line.trim())

@@ -8,23 +8,22 @@ import { BRIDGE_PROTOCOL, manifestProtocol, parseManifest, protocolCompatible } 
 import { buildManifest } from "../../../.github/release-manifest.mjs";
 
 const base = { schema: 1, product: "remote", channel: "stable", version: "1.2.3", commit: "a".repeat(40), engineCommit: "b".repeat(40),
-  files: [{ name: "ENGINE_COMMIT.txt", size: 41, sha256: "c".repeat(64) }] };
+  files: [{ name: "Connect-Setup-1.2.3-x64.exe", size: 41, sha256: "c".repeat(64) }] };
 
 test("release manifests record the bridge protocol and older ones read as protocol 1", () => {
   const dir = mkdtempSync(join(tmpdir(), "remote-protocol-"));
   try {
-    writeFileSync(join(dir, "Remote-Host_1.2.3_x64-setup.exe"), "installer");
-    writeFileSync(join(dir, "ENGINE_COMMIT.txt"), "b".repeat(40));
-    assert.equal(buildManifest({ dir, version: "1.2.3", commit: "a".repeat(40), engineCommit: "b".repeat(40) }).protocol, BRIDGE_PROTOCOL);
+    writeFileSync(join(dir, "Connect-Setup-1.2.3-x64.exe"), "installer");
+    assert.equal(buildManifest({ app: "connect", dir, version: "1.2.3", commit: "a".repeat(40), engineCommit: "b".repeat(40) }).protocol, BRIDGE_PROTOCOL);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
-  const legacy = parseManifest(JSON.stringify(base));
+  const legacy = parseManifest(JSON.stringify(base), "connect");
   assert.ok(typeof legacy !== "string");
   assert.equal(manifestProtocol(legacy), 1);
-  const next = parseManifest(JSON.stringify({ ...base, protocol: 2 }));
+  const next = parseManifest(JSON.stringify({ ...base, protocol: 2 }), "connect");
   assert.ok(typeof next !== "string" && manifestProtocol(next) === 2);
-  for (const protocol of [0, -1, 1.5, "2", null]) assert.equal(typeof parseManifest(JSON.stringify({ ...base, protocol })), "string", String(protocol));
+  for (const protocol of [0, -1, 1.5, "2", null]) assert.equal(typeof parseManifest(JSON.stringify({ ...base, protocol }), "connect"), "string", String(protocol));
 });
 
 test("hosts install only releases their dashboard's protocol serves, or their own while it is unknown", () => {

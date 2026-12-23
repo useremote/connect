@@ -83,13 +83,13 @@ export interface Device {
   people?: Person[];
   /** When a computer paired for a limited time is removed (ISO), or null. */
   expiresAt?: string | null;
-  /** Remote Host asks the person there before each connection. */
+  /** Remote Connect asks the person there before each connection. */
   askFirst?: boolean;
   /** Remote answers to Windows permission prompts, for its owner while it is online: off, waiting for the code, or on. */
   permissionPrompts?: "off" | "code" | "on";
   organization?: { group: string; notes: string; notify: boolean };
   access: Access;
-  /** Account ceiling before Remote Host restrictions. */
+  /** Account ceiling before Remote Connect restrictions. */
   accountAccess?: Access;
   /** What this person may do on the device: Admins everything, Users what they were given. Absent from older servers. */
   permissions?: StreamPermissions;

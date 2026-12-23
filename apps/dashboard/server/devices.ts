@@ -78,7 +78,7 @@ const DEVICE_TYPES = ["desktop", "laptop", "server", "mini-pc", "monitor", "tv",
 /** Lets the tests of other features run Administrative sessions without a helper. */
 const withoutHelper = () => testValue("ADMIN_INPUT") === "1";
 const CONSENT_QUIET_MS = 500;
-/** How long the person at the computer has to answer before a connection is refused. Remote Host gives up first. */
+/** How long the person at the computer has to answer before a connection is refused. Remote Connect gives up first. */
 const CONSENT_MS = Number(testValue("CONSENT_MS")) || 65_000;
 
 export { clientAddress };
@@ -88,7 +88,7 @@ export const accessFor = (d: AuthData, token: string | undefined, id: string) =>
 const streamUntil = (d: AuthData, token: string, id: string, access: Access) =>
   Math.min(d.sessions[hashToken(token)]?.expiresAt ?? 0, accessUntil(d, token, id, access), d.devices.find(x => x.id === id)?.expiresAt ?? Infinity);
 
-/** The mode the computer allows now: its own limits, and Administrative only while Remote Host runs as administrator there. */
+/** The mode the computer allows now: its own limits, and Administrative only while Remote Connect runs as administrator there. */
 function localMode(mode: Access, health?: Health): Access {
   if (!health) return mode;
   const local = health.localAllow;
@@ -329,14 +329,14 @@ function leave(host: Host, viewer: Viewer, code: number, reason: string, quiet =
     activity(viewer.owner, viewer.user, "Session", code === Close.denied ? "Refused on the computer" : reason, viewer.device, viewer.deviceId, viewer.ip);
   }
   viewer.socket.close(code, closeText(code, reason));
-  // A consent prompt still showing for them is withdrawn. Remote Host learns of the rest from the participants list.
+  // A consent prompt still showing for them is withdrawn. Remote Connect learns of the rest from the participants list.
   if (viewer.pending?.local && host.socket.readyState === WebSocket.OPEN) host.socket.send(JSON.stringify({ op: "stop", id: viewer.id }));
   if (!quiet && !viewer.pending) announce(host, `${viewer.user} left`);
 }
 
 /**
  * Tells every participant and the host who is in the session now: who controls and who watches, whether the
- * controller keeps more viewers out, and what just changed. Remote Host shows the list in its window and tray.
+ * controller keeps more viewers out, and what just changed. Remote Connect shows the list in its window and tray.
  */
 function announce(host: Host, event?: string) {
   const list = participantsOf(host).filter(v => !v.pending).map(v => ({ id: v.id, name: v.user, seat: seatOf(host, v) }));
@@ -610,7 +610,7 @@ function register(socket: WebSocket, deviceId: string, owner: string, name: stri
         return;
       }
       if (reply.op === "secure-desktop") return setSecure(host, deviceId, name, readSecure(reply.reason));
-      // The person at the computer disconnected a participant from Remote Host, whatever their role: their
+      // The person at the computer disconnected a participant from Remote Connect, whatever their role: their
       // connection, and the consent it had, end now.
       if (reply.op === "participant-end") {
         const viewer = participantsOf(host).find(v => v.id === reply.id);
@@ -878,14 +878,14 @@ function attach(socket: WebSocket, token: string, deviceId: string, client: stri
 }
 
 /**
- * Starts an approved stream, unless the computer asks its person before each connection: then Remote Host asks, and the
- * stream starts only on their answer (the "consent" reply in register). Remote Host refuses a start it didn't allow.
+ * Starts an approved stream, unless the computer asks its person before each connection: then Remote Connect asks, and the
+ * stream starts only on their answer (the "consent" reply in register). Remote Connect refuses a start it didn't allow.
  */
 function proceed(host: Host, viewer: Viewer, codec: string, options: string, displayId: unknown) {
   if (!host.health?.askFirst || viewer.consent) return viewer.watcher ? watch(host, viewer) : begin(host, viewer, codec, options, displayId);
   viewer.pending = { codec, options, displayId, expires: Math.min(viewer.until, Date.now() + CONSENT_MS), local: true };
   viewer.socket.send(JSON.stringify({ pending: "approval", by: "computer" }));
-  // Remote Host binds the answer to this request: the same id, viewer and settings, and no more access than asked.
+  // Remote Connect binds the answer to this request: the same id, viewer and settings, and no more access than asked.
   // A viewer joining a running stream is asked about too (join): each connection is the person's to allow.
   host.socket.send(JSON.stringify({ op: "consent-request", id: viewer.id, access: viewer.access, viewer: viewer.user, options, elevated: viewer.caps.elevated, clipboard: viewer.caps.clipboard,
     join: viewer.watcher }));
@@ -1594,7 +1594,7 @@ export const deviceRoutes: Routes = {
     if (!d.owner || !you || !device || !owns(d, you.id, device.id)) throw denied();
     requireStepUp(d, token);
     const result = uacEnroll(device.id, readCode(body?.code));
-    if (result === "none") throw new HttpError(409, "This device isn't waiting for a code. Turn the setting off and on again in Remote Host.");
+    if (result === "none") throw new HttpError(409, "This device isn't waiting for a code. Turn the setting off and on again in Remote Connect.");
     if (result === "wrong") throw new HttpError(400, "That code doesn't match. Check it on the computer.");
     activity(d.owner.id, you.name, "Device", "Turned on remote answers to Windows permission prompts", device.name, device.id, clientAddress(req));
     send(res, 204);

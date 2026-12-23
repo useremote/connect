@@ -353,7 +353,7 @@ viewerChecks: try {
     await picker.click();
     const add = menu.getByRole("menuitem", { name: "Add virtual display" });
     await add.waitFor();
-    const reason = menu.getByText("The driver stopped. Restart it in Remote Host on this computer.", { exact: true });
+    const reason = menu.getByText("The driver stopped. Restart it in Remote Connect on this computer.", { exact: true });
     await reason.waitFor();
     assert.equal(await add.getAttribute("aria-disabled"), "true");
     assert.equal(await add.getAttribute("aria-describedby"), await reason.getAttribute("id"));

@@ -382,7 +382,7 @@ test("a restart for other stream settings is the same session, unless the viewer
   const watch = () => { const seen: string[] = []; host.on("message", d => { const m = JSON.parse(d.toString()); if (m.op === "participants") seen.push(`${m.list.length} ${m.event ?? ""}`); }); return seen; };
   const seen = watch();
   first.viewer.close(STREAM_RESTART_CLOSE);
-  assert.equal((await take("stop")).restart, true, "Remote Host is told the stream starts again");
+  assert.equal((await take("stop")).restart, true, "Remote Connect is told the stream starts again");
   const back = await connect(id, owner, "user");
   await take("start");
   await new Promise(r => setTimeout(r, 50));

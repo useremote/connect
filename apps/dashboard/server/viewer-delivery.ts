@@ -7,7 +7,7 @@ const WATCHER_BEHIND = 4 * 1024 * 1024;
 const WATCHER_CAUGHT_UP = 256 * 1024;
 /** Keep about a quarter second of video queued, with headroom for low-bitrate frame bursts. */
 export const controllerBacklog = (kbps: number) => Math.max(512 * 1024, Math.ceil(kbps * 1000 / 8 / 4));
-/** Remote Host passes on one keyframe request a second, so a request sent sooner would be lost. */
+/** Remote Connect passes on one keyframe request a second, so a request sent sooner would be lost. */
 const KEYFRAME_EVERY_MS = 1100;
 
 const MAX_BACKLOG = 8 * 1024 * 1024;

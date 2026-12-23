@@ -11,8 +11,9 @@
 // Cache successful checks for 30 minutes and failures for 5 minutes. The next request after expiry
 // checks GitHub again. A failed check reports no releases and explains why.
 //
-// A release is listed only when it carries a signed manifest (packages/shared/releases.ts). With a
-// trusted key, only releases whose signature, version, channel and file sizes and checksums all agree
+// The dashboard ships in Remote Server, so its releases are Remote Server's. A release is listed only when it has a signed
+// record (packages/shared/releases.ts). With a trusted key, only releases whose signature, version, channel, installer
+// size and checksum all agree
 // are listed. Untrusted releases are excluded. Stable releases verify only against the stable key set and Dev releases only against the pre-release set (config.ts releasePins), so a pre-release key can't make a stable
 // release. Without pre-release keys, Dev releases are never listed.
 import { config, releasePins } from "./config.ts";
@@ -33,17 +34,21 @@ import {
   isReleaseAsset,
   manifestMismatch,
   parseManifest,
+  recordUrl,
   toRelease,
   type Candidate,
-  type GitHubAsset,
   type GitHubRelease,
   type Release,
   type ReleaseCheck,
+  type ReleaseRecord,
 } from "@remote/shared/releases";
-import { releaseTrust, sha256, trustWarnings, verifyManifest, type ReleasePins, type ReleaseTrust } from "./update-trust.ts";
+import { releaseTrust, trustWarnings, verifyManifest, type ReleasePins, type ReleaseTrust } from "./update-trust.ts";
 
 // Review L-4: a key set with an Ed25519 pin and no ML-DSA pin verifies without post-quantum protection. Say so at startup.
 for (const warning of trustWarnings(releasePins())) console.warn(`Warning: ${warning}`);
+
+/** The app this dashboard ships in. */
+const APP = "server";
 
 const FRESH_MS = 30 * 60 * 1000;
 const RETRY_MS = 5 * 60 * 1000;
@@ -76,24 +81,25 @@ async function fetchReleases(): Promise<GitHubRelease[]> {
   return (await res.json()) as GitHubRelease[];
 }
 
-/** Downloads a small release asset through GitHub's API, refusing anything larger than `max` bytes. */
-async function readAsset(asset: GitHubAsset, max: number): Promise<Buffer> {
-  if (!isReleaseAsset(asset.url, config.updateRepo)) throw new Error(`${asset.name} isn't served by ${config.updateRepo}.`);
-  if (asset.size > max) throw new Error(`${asset.name} is larger than expected.`);
-  const res = await fetch(asset.url, { headers: headers("application/octet-stream"), signal: AbortSignal.timeout(10_000) });
-  if (!res.ok || !res.body) throw new Error(`GitHub answered ${res.status} for ${asset.name}.`);
+/** A signed record is a manifest of one file and two signatures, far below this. */
+const RECORD_LIMIT = 64 * 1024;
+
+/** The text of the signed record of `tag`, refusing anything larger than a record can be. */
+async function readRecord(tag: string): Promise<string> {
+  const res = await fetch(recordUrl(config.updateRepo, tag), { headers: headers("application/vnd.github.raw+json"), signal: AbortSignal.timeout(10_000) });
+  if (!res.ok || !res.body) throw new Error(`GitHub answered ${res.status} for the signed record of ${tag}.`);
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of res.body) {
     size += chunk.length;
-    if (size > max) throw new Error(`${asset.name} is larger than expected.`);
+    if (size > RECORD_LIMIT) throw new Error(`The signed record of ${tag} is larger than expected.`);
     chunks.push(Buffer.from(chunk));
   }
-  return Buffer.concat(chunks);
+  return Buffer.concat(chunks).toString("utf8");
 }
 
 /** The candidate as a verified release, or why it isn't one. */
-export async function verifyCandidate(c: Candidate, trust: ReleaseTrust, read = readAsset): Promise<Release | string> {
+export async function verifyCandidate(c: Candidate, trust: ReleaseTrust, read = readRecord): Promise<Release | string> {
   if (c.release.html_url !== "https://github.com/" + config.updateRepo + "/releases/tag/" + c.release.tag_name) return "Unexpected release origin.";
   // The key set comes from the channel the version names, and the signed manifest must name a channel of the same set.
   const channel = channelOfVersion(c.version);
@@ -101,25 +107,21 @@ export async function verifyCandidate(c: Candidate, trust: ReleaseTrust, read = 
   const set = keySetFor(channel);
   const keys = trust[set];
   if (!keys.length) return `No ${set} release key is configured, so ${channel} releases aren't accepted.`;
-  const requireML = keys.some((k) => k.ml);
-  if (requireML && !c.mlSignature) return "Missing ML-DSA-65 signature.";
-  const [manifestBytes, signature, mlSignature] = await Promise.all([
-    read(c.manifest, 64 * 1024), read(c.signature, 1024),
-    requireML && c.mlSignature ? read(c.mlSignature, 8192) : undefined,
-  ]);
-  if (!verifyManifest(manifestBytes, signature.toString("utf8"), keys, mlSignature?.toString("utf8"))) return `The signature of ${c.version} doesn't match a trusted key.`;
-  const manifest = parseManifest(manifestBytes.toString("utf8"));
+  let record: Partial<ReleaseRecord> | null;
+  try {
+    record = JSON.parse(await read(c.release.tag_name)) as typeof record;
+  } catch (e) {
+    return e instanceof SyntaxError ? `The signed record of ${c.version} isn't valid JSON.` : e instanceof Error ? e.message : String(e);
+  }
+  const { manifest: text, ed25519, mldsa65 } = record ?? {};
+  if (typeof text !== "string" || typeof ed25519 !== "string" || (mldsa65 !== undefined && typeof mldsa65 !== "string")) return `The signed record of ${c.version} has an unknown format.`;
+  if (!verifyManifest(Buffer.from(text, "utf8"), ed25519, keys, mldsa65)) return `The signature of ${c.version} doesn't match a trusted key.`;
+  const manifest = parseManifest(text, APP);
   if (typeof manifest === "string") return manifest;
   if (!isChannel(manifest.channel) || keySetFor(manifest.channel) !== set) return `The ${String(manifest.channel)} manifest of ${c.version} isn't signed by the ${set} key set.`;
   if (!c.release.assets?.every(asset => isReleaseAsset(asset.url, config.updateRepo))) return "Unexpected asset origin.";
-  if (manifest.files.length !== 2 || manifest.files.some(f => f.size > 256 * 1024 * 1024)) return "Unexpected release files or size.";
-  const mismatch = manifestMismatch(manifest, c.release);
-  if (mismatch) return mismatch;
-  const marker = c.release.assets.find(a => a.name === "ENGINE_COMMIT.txt")!;
-  const bytes = await read(marker, 128);
-  if (sha256(bytes) !== manifest.files.find(f => f.name === marker.name)?.sha256 ||
-      bytes.toString("utf8").trim() !== manifest.engineCommit) return "Engine pin mismatch.";
-  return { ...toRelease(c, true, manifest), url: "https://github.com/" + config.updateRepo + "/releases/tag/" + c.release.tag_name };
+  if (manifest.files[0]!.size > 256 * 1024 * 1024) return "The installer is larger than expected.";
+  return manifestMismatch(APP, manifest, c.release) || toRelease(c, manifest);
 }
 
 /** The channel the owner follows: their choice, then REMOTE_UPDATE_CHANNEL, then the build's own (stable for development). */
@@ -130,13 +132,13 @@ export function selectedChannel(stored = load().updateChannel): Channel {
 const channelFrom = (stored: unknown): Channel => (isChannel(stored) ? stored : config.updateChannel ?? defaultChannel(config.buildChannel));
 
 /** Builds a check from GitHub's release list. Exported for tests, which pass their own list and reader. */
-export async function buildCheck(current: string, list: GitHubRelease[], pins: ReleasePins = releasePins(), read = readAsset, channel: Channel = "stable", buildChannel: BuildChannel = "stable"): Promise<ReleaseCheck> {
+export async function buildCheck(current: string, list: GitHubRelease[], pins: ReleasePins = releasePins(), read = readRecord, channel: Channel = "stable", buildChannel: BuildChannel = "stable"): Promise<ReleaseCheck> {
   const base = { current, channel, buildChannel, checkedAt: Date.now() };
   if (buildChannel === "development") return { ...base, releases: [], blocked: DEVELOPMENT_BUILD };
   const trust = releaseTrust(pins);
   if (!trust.stable.length && !trust.prerelease.length) return { ...base, releases: [], blocked: NO_KEY };
   // Releases of a channel whose key set isn't configured are left out without reading them.
-  const candidates = installableCandidates(current, list, channel).filter((c) => trust[keySetFor(channelOfVersion(c.version)!)].length).slice(0, READ_LIMIT);
+  const candidates = installableCandidates(APP, current, list, channel).filter((c) => trust[keySetFor(channelOfVersion(c.version)!)].length).slice(0, READ_LIMIT);
   const releases: Release[] = [];
   for (const c of candidates) {
     const result = await verifyCandidate(c, trust, read).catch((e: unknown) => (e instanceof Error ? e.message : String(e)));

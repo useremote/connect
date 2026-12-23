@@ -65,7 +65,7 @@ test("keyframe requests are paced across viewers until the host can answer again
   assert.equal(requests, 1);
   t.mock.timers.tick(1000);
   b.frame(2, 0);
-  assert.equal(requests, 1, "Remote Host would drop it");
+  assert.equal(requests, 1, "Remote Connect would drop it");
   t.mock.timers.tick(100);
   a.frame(2, 0);
   assert.equal(requests, 2);

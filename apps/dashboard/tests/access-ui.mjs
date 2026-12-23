@@ -47,19 +47,19 @@ try {
     await page.setViewportSize({ width, height: 800 });
     await button("Add device").click();
     const add = page.getByRole("dialog");
-    await add.getByRole("link", { name: "Download Remote Host" }).waitFor();
+    await add.getByRole("link", { name: "Download Remote Connect" }).waitFor();
     await add.getByRole("link", { name: "Pair on this device" }).waitFor();
     const link = await add.getByRole("link", { name: "Pair on this device" }).getAttribute("href");
     assert.match(link, /^remote-host:\/\/pair\?k=RMT1-[A-Za-z0-9_-]+$/);
     assert.equal(await add.getByRole("textbox").count(), 0, "no field to type a code into");
     await add.getByText("Remove automatically after").first().waitFor();
-    for (const gone of ["My computer is showing a code", "Certificate fingerprint", "Check the computer's code", "Open in Remote Host"])
+    for (const gone of ["My computer is showing a code", "Certificate fingerprint", "Check the computer's code", "Open in Remote Connect"])
       assert.equal(await add.getByText(gone, { exact: false }).count(), 0, gone);
     await shot("add-device-" + width);
     await page.keyboard.press("Escape");
   }
   // A sign-in more than a few minutes old is confirmed in "Confirm it's you" before a code is made. The code then pairs
-  // a computer the way Remote Host does, and the dialog follows it to the end.
+  // a computer the way Remote Connect does, and the dialog follows it to the end.
   const { redeem } = await import("../server/pair-for-tests.ts");
   update(d => { for (const s of Object.values(d.sessions)) delete s.verifiedAt; });
   await page.setViewportSize({ width: 1280, height: 800 });
@@ -75,7 +75,7 @@ try {
   // Remove automatically after 1 day: applies to the code that waits.
   await pairing.getByRole("combobox", { name: "Remove automatically after" }).click();
   await page.getByRole("option", { name: "1 day" }).click();
-  await pairing.getByText("Remote Host asks its user before each connection.", { exact: false }).waitFor();
+  await pairing.getByText("Remote Connect asks its user before each connection.", { exact: false }).waitFor();
   const enrolled = await redeem(origin.replace("http:", "ws:"), code, { name: "Studio laptop", type: "laptop" });
   assert.ok(enrolled.expiresAt && enrolled.expiresAt > Date.now() + 23 * 3_600_000);
   await pairing.getByText(/^(Device added|Online)$/).waitFor();

@@ -96,7 +96,7 @@ export async function disconnectDomain(paths: Paths): Promise<{ origin: string }
 function notes(paths: Paths, origin: string, local: string, signIn: string | null): string[] {
   const out: string[] = [];
   const host = new URL(origin).host;
-  if (signIn) out.push(`${signIn} asks people to sign in first. Remote Host on other computers can't, so let ${HOST_PATHS} through without it.`);
+  if (signIn) out.push(`${signIn} asks people to sign in first. Remote Connect on other computers can't, so let ${HOST_PATHS} through without it.`);
   try {
     const d = JSON.parse(readFileSync(paths.authFile, "utf8")) as { owner?: unknown; password?: unknown; passkeys?: unknown[] };
     if (d.owner && !d.password && d.passkeys?.length) out.push(`Your passkeys only work at the address they were made at. Open ${local}, add a password, then sign in at ${host}.`);

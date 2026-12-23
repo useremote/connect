@@ -1,9 +1,9 @@
 //! Whether this copy runs as administrator, and the few steps that need one.
 //!
-//! The app itself never runs as administrator. A step that needs it starts Remote Host again with `--as-admin <verb>
-//! <src>`, so the UAC prompt names Remote Host. That copy opens no window and reads no settings: it runs one embedded
+//! The app itself never runs as administrator. A step that needs it starts Remote Connect again with `--as-admin <verb>
+//! <src>`, so the UAC prompt names Remote Connect. That copy opens no window and reads no settings: it runs one embedded
 //! script (installer-vdd.ps1, installer-level.ps1) or one pnputil call, and ends with its exit code. The installer runs
-//! the same command. Remote Host sits in a folder this user can write to, so the prompt is only as good as this
+//! the same command. Remote Connect sits in a folder this user can write to, so the prompt is only as good as this
 //! account, as it was when the app asked for PowerShell: whoever could replace the program could change what it asks.
 //! What the scripts install is checked by hash, in folders only administrators can change.
 

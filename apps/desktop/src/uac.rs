@@ -76,11 +76,11 @@ pub async fn set_helper(host: &Host, on: bool) -> Result<Status, String> {
         let bridge = host.current().filter(|b| b.state().connected).ok_or("Connect to the dashboard first.")?;
         let device = host.revocations.active(bridge.origin()).ok_or("Pair this computer first.")?.device_id;
         let helper = std::env::current_exe().map_err(|e| e.to_string())?.with_file_name("remote-uac-helper.exe");
-        if !helper.is_file() { return Err("The helper for permission prompts is missing. Install Remote Host again.".into()); }
+        if !helper.is_file() { return Err("The helper for permission prompts is missing. Install Remote Connect again.".into()); }
         let key = bridge.uac_key().await?;
         // Somebody may have connected meanwhile.
         host.require_nobody()?;
-        Some(install_source(helper.to_str().ok_or("Remote Host is in a folder with an unusual name.")?, sha256, &device, &key))
+        Some(install_source(helper.to_str().ok_or("Remote Connect is in a folder with an unusual name.")?, sha256, &device, &key))
     } else { None };
     run_installer(source).await?;
     crate::log::line(if on { "permission helper installed" } else { "permission helper removed" });
@@ -96,7 +96,7 @@ async fn run_installer(source: Option<String>) -> Result<(), String> {
         0 => Ok(()),
         1223 => Err("Windows didn't get an administrator's permission, so nothing changed.".into()),
         170 => Err("Another change is running. Try again in a moment.".into()),
-        4 => Err("The helper isn't the one this version came with. Install Remote Host again.".into()),
+        4 => Err("The helper isn't the one this version came with. Install Remote Connect again.".into()),
         code => Err(format!("Couldn't change the helper for permission prompts (code {code}).")),
     }
 }

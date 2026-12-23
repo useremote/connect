@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
-# The verified updater Remote Host and Remote Server share: release channels, the signed manifest and the installer.
+# The verified updater Remote Connect and Remote Server share: release channels, the signed manifest and the installer.
 [dependencies]
 base64 = "0.22"
 # Allow AWS-LC bundled assembly objects when NASM is missing on Windows.

@@ -9,8 +9,8 @@ BEGIN
   BEGIN
     BLOCK "040904b0"
     BEGIN
-      VALUE "FileDescription", "Remote Host"
-      VALUE "ProductName", "Remote Host"
+      VALUE "FileDescription", "Remote Connect"
+      VALUE "ProductName", "Remote Connect"
     END
   END
   BLOCK "VarFileInfo"

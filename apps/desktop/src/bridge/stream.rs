@@ -11,7 +11,7 @@ use std::{sync::Arc, time::{Duration, Instant}};
 use tokio::{sync::{mpsc, oneshot, watch}, time::sleep};
 use tokio_tungstenite::tungstenite::Message;
 
-const COVER: &str = "The privacy cover couldn't be shown, so the stream didn't start. Restart Remote Host and try again.";
+const COVER: &str = "The privacy cover couldn't be shown, so the stream didn't start. Restart Remote Connect and try again.";
 
 /// After a display change, an engine that ends within this is started again.
 const RECOVERY: Duration = Duration::from_secs(20);

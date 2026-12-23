@@ -175,7 +175,7 @@ test("only the device's owner turns it on, with the code from the computer and a
   verified(false);
   assert.equal(((await (await enter(code)).json()) as { reverify?: boolean }).reverify, true);
   verified(true);
-  // A Remote Host that put its own key in the helper's place shows in the code.
+  // A Remote Connect that put its own key in the helper's place shows in the code.
   assert.equal((await enter(enrollmentCode(device.id, server, generateUacKeyPair().publicKey))).status, 400);
   assert.equal(load().devices.find(d => d.id === device.id)!.uac, undefined);
   assert.equal((await enter(code)).status, 204);
@@ -334,7 +334,7 @@ test("without the helper there are no Administrative sessions, and losing it low
   device.health();
   await wait(30);
   const again = await view(device.id, owner, "full");
-  assert.equal(again.first.access, "user", "what Remote Host says about itself isn't enough");
+  assert.equal(again.first.access, "user", "what Remote Connect says about itself isn't enough");
   again.socket.close();
   device.host.close();
 });
@@ -351,7 +351,7 @@ test("a link that goes quiet starts over, and old records change nothing", async
   assert.ok(link.ready);
   helper.prompt(ID, 1);
   assert.deepEqual(events, [true, ID]);
-  link.receive(sent.at(-1)!); // Remote Host repeats a record: the conversation can't be trusted any more
+  link.receive(sent.at(-1)!); // Remote Connect repeats a record: the conversation can't be trusted any more
   assert.deepEqual(events, [true, ID, "lost", false, true]);
   assert.equal(link.answer(ID, true), undefined);
   helper.prompt(SECOND, 1);

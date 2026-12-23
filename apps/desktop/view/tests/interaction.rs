@@ -92,13 +92,13 @@ fn click(h: &mut Harness, key: &str) {
 
 /// The name of what has the keyboard.
 fn focused(h: &mut Harness) -> String {
-    let tree = h.ui.accessibility("Remote Host");
+    let tree = h.ui.accessibility("Remote Connect");
     tree.nodes.iter().find(|(id, _)| *id == tree.focus).and_then(|(_, n)| n.label()).unwrap_or_default().to_string()
 }
 
 /// What a screen reader adds to the first control with this name.
 fn reason(h: &mut Harness, name: &str) -> Option<String> {
-    let tree = h.ui.accessibility("Remote Host");
+    let tree = h.ui.accessibility("Remote Connect");
     tree.nodes.iter().find(|(_, n)| n.label() == Some(name) && n.is_disabled()).and_then(|(_, n)| n.description()).map(String::from)
 }
 
@@ -217,7 +217,7 @@ fn diagnostics_is_a_page_and_home_knows_the_result() {
     assert!(h.ui.app.health.cpu.is_some());
     click(&mut h, "open-diagnostics");
     assert!(h.ui.app.checks.open);
-    let tree = h.ui.accessibility("Remote Host");
+    let tree = h.ui.accessibility("Remote Connect");
     assert!(!tree.nodes.iter().any(|(_, n)| n.role() == remote_ui::kumo_native::accesskit::Role::Dialog), "no dialog");
     press(&mut h, Key::Escape);
     h.settle();
@@ -234,7 +234,7 @@ fn diagnostics_is_a_page_and_home_knows_the_result() {
 fn an_answer_counts_only_for_the_request_it_was_shown_for() {
     let mut h = Harness::new("consent");
     let allow = |h: &mut Harness| {
-        let tree = h.ui.accessibility("Remote Host");
+        let tree = h.ui.accessibility("Remote Connect");
         tree.nodes.iter().find(|(_, n)| n.label() == Some("Allow")).map(|(id, _)| *id).unwrap()
     };
     let first = allow(&mut h);
@@ -307,7 +307,7 @@ fn permission_prompts_are_offered_only_at_the_administrative_level() {
 fn the_report_is_shown_before_it_is_copied() {
     let mut h = Harness::new("home");
     h.send(Msg::ReportOpen(true));
-    assert!(h.ui.app.report.text.as_deref().unwrap().starts_with("# Remote Host report"));
+    assert!(h.ui.app.report.text.as_deref().unwrap().starts_with("# Remote Connect report"));
     h.send(Msg::ReportCopy);
     assert!(!h.ui.app.report.open);
     assert_eq!(h.ui.app.toasts.last().unwrap().title, "Report copied");
@@ -516,21 +516,21 @@ fn the_reason_a_control_is_off_can_be_reached() {
         h.ui.input(Input::Move(1.0, 3000.0));
         assert!(!drawn(flags, key) || !shows_a_tooltip(&mut h), "{flags}: a tooltip away from {key}");
         for _ in 0..60 {
-            let tree = h.ui.accessibility("Remote Host");
+            let tree = h.ui.accessibility("Remote Connect");
             let at = &tree.nodes.iter().find(|(id, _)| *id == tree.focus).unwrap().1;
             if at.description() == Some(why) && find(h.ui.laid().unwrap(), &stop).is_some_and(|c| near(at, c)) {
                 break;
             }
             press(&mut h, Key::Tab);
         }
-        let tree = h.ui.accessibility("Remote Host");
+        let tree = h.ui.accessibility("Remote Connect");
         let at = &tree.nodes.iter().find(|(id, _)| *id == tree.focus).unwrap().1;
         assert_eq!(at.description(), Some(why), "{flags}: Tab doesn't reach {key}");
         assert!(!drawn(flags, key) || shows_a_tooltip(&mut h), "{flags}: nothing at {key} with the keyboard");
     }
     // Some options are off: the one in effect says why.
     let mut h = Harness::new("running+streaming");
-    let tree = h.ui.accessibility("Remote Host");
+    let tree = h.ui.accessibility("Remote Connect");
     let control = &tree.nodes.iter().find(|(_, n)| n.label() == Some("Control")).unwrap().1;
     assert_eq!(control.description(), Some("You can only lower it while someone is connected."));
 }

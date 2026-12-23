@@ -2,7 +2,7 @@
 // target/release/remote-host.exe and target/release/remote-engine.exe.
 // Needs Visual Studio Build Tools with C++ and CMake, and rustup. Run `npm run host` from the repo root.
 // `npm run host -- --installer` builds a per-user NSIS installer instead, with the engine and
-// ENGINE_COMMIT.txt bundled: apps/desktop/target/release/bundle/nsis/Remote-Host_<version>_x64-setup.exe.
+// ENGINE_COMMIT.txt bundled: apps/desktop/target/release/bundle/nsis/Connect-Setup-<version>-x64.exe.
 // Each release uses the same installation identity (src/channel.rs). `--channel-stamp <channel>` stamps
 // what the build is made as: stable, dev or development, which takes no published updates. Without it, a build on the
 // dev branch is dev and any other is development (packages/shared/local-stamp.mjs). Dev builds also need `--prerelease <N>` and carry the version 1.2.3-dev.N. The release
@@ -30,7 +30,7 @@ for (let i = 2; i < process.argv.length; i++) {
     process.exit(1);
   }
 }
-const { stampVersion } = await import("../../packages/shared/releases.ts");
+const { installerName, stampVersion } = await import("../../packages/shared/releases.ts");
 const baseVersion = JSON.parse(readFileSync(join(desktop, "tauri.conf.json"), "utf8")).version;
 let version;
 try {
@@ -43,7 +43,7 @@ try {
 process.env.REMOTE_BUILD_CHANNEL = channel === "development" ? "" : channel;
 // The version the app reports and the installer is named by. build.rs and the Tauri bundler both merge this over
 // tauri.conf.json, so the app and its installer agree.
-const productName = channel === "dev" ? "Remote Host (Dev)" : "Remote Host";
+const productName = channel === "dev" ? "Remote Connect (Dev)" : "Remote Connect";
 const stamp = { version, productName };
 process.env.TAURI_CONFIG = JSON.stringify(stamp);
 console.log(`Building ${productName} ${version} (${channel}).`);
@@ -146,7 +146,7 @@ if (installer) {
     process.exit(1);
   }
   // The release manifest and updater use the same artifact name on both channels.
-  const setup = join(dir, `Remote-Host_${version}_x64-setup.exe`);
+  const setup = join(dir, installerName("connect", version));
   if (bundled !== setup) renameSync(bundled, setup);
   console.log(`\nBuilt installer ${setup} (${productName} ${version}, ${channel}, engine ${commit}).`);
 } else {

@@ -9,12 +9,12 @@
 ;
 ; Nothing here asks for an administrator unless the level page chose Administrative, which installer-level.ps1 saves
 ; in the machine file after one UAC prompt. Nothing is written into a profile either, since the installer may run as
-; another account: the choice waits in host-level.pending beside the program, and Remote Host applies it as the
+; another account: the choice waits in host-level.pending beside the program, and Remote Connect applies it as the
 ; signed-in user (src/level.rs), a lower level at once and a higher one after that user confirms, as in Settings.
 ; Administrative is left there only once the machine file says it; declined or failed, nothing changes.
 ;
-; Virtual Display Driver (MIT, signed) is bundled but not installed here. Remote Host settings install it on demand
-; with its own UAC prompt: Remote Host starts itself as administrator and runs installer-vdd.ps1, compiled into it, so
+; Virtual Display Driver (MIT, signed) is bundled but not installed here. Remote Connect settings install it on demand
+; with its own UAC prompt: Remote Connect starts itself as administrator and runs installer-vdd.ps1, compiled into it, so
 ; no script file is read from a folder the user can write (src/elevation.rs). The script copies the bundled files into an
 ; admin-only folder, checks their SHA-256 there against hashes fixed at build time and installs them with pnputil, or
 ; stops at the first mismatch. Uninstalling removes the driver and its settings folder the same way, once Remote put it there. /NOVDD is still
@@ -22,7 +22,7 @@
 
 !define REMOTE_VDD_DIR "Remote Virtual Display Driver"
 
-; Runs one administrator step (src/elevation.rs), after a UAC prompt that names Remote Host. Leaves its exit code in
+; Runs one administrator step (src/elevation.rs), after a UAC prompt that names Remote Connect. Leaves its exit code in
 ; $R0: 0 done, 1223 declined.
 !macro RemoteAsAdmin VERB SRC
   nsExec::Exec '"$INSTDIR\${MAINBINARYNAME}.exe" --as-admin ${VERB} "${SRC}"'
@@ -33,8 +33,8 @@
   Push $R0
   Push $R1
   Push $R2
-  ; remote-host:// pairing links open Remote Host (src/deeplink.rs), for this user like the install itself.
-  WriteRegStr HKCU "Software\Classes\remote-host" "" "URL:Remote Host pairing link"
+  ; remote-host:// pairing links open Remote Connect (src/deeplink.rs), for this user like the install itself.
+  WriteRegStr HKCU "Software\Classes\remote-host" "" "URL:Remote Connect pairing link"
   WriteRegStr HKCU "Software\Classes\remote-host" "URL Protocol" ""
   WriteRegStr HKCU "Software\Classes\remote-host\DefaultIcon" "" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\",0"
   WriteRegStr HKCU "Software\Classes\remote-host\shell\open\command" "" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\" $\"%1$\""
@@ -50,7 +50,7 @@
         DetailPrint "Saved: Administrative for this computer."
       ${ElseIf} $R0 == 1223
         StrCpy $R1 ""
-        DetailPrint "Not saved, so nothing changed. You can raise the level later in Remote Host settings."
+        DetailPrint "Not saved, so nothing changed. You can raise the level later in Remote Connect settings."
       ${Else}
         StrCpy $R1 ""
         DetailPrint "Could not save the level (code $R0), so nothing changed."
@@ -60,11 +60,11 @@
       ClearErrors
       FileOpen $R0 "$INSTDIR\host-level.pending" w
       ${If} ${Errors}
-        DetailPrint "Could not save the level. Choose it in Remote Host settings."
+        DetailPrint "Could not save the level. Choose it in Remote Connect settings."
       ${Else}
         FileWrite $R0 "$R1"
         FileClose $R0
-        DetailPrint "Remote Host applies the level when it opens."
+        DetailPrint "Remote Connect applies the level when it opens."
       ${EndIf}
     ${EndIf}
   ${EndIf}
@@ -73,7 +73,7 @@
   Pop $R0
 !macroend
 
-; While Remote Host is still here to do it.
+; While Remote Connect is still here to do it.
 !macro NSIS_HOOK_PREUNINSTALL
   ${If} $UpdateMode <> 1
     ; The driver, only if Remote's installer put it there.
@@ -84,8 +84,8 @@
       DetailPrint "Virtual Display Driver removal: $R0"
       Pop $R0
     ${EndIf}
-    ; The helper for Windows permission prompts, once Remote Host settings put it there. It runs as SYSTEM and is of no
-    ; use without Remote Host. The folder itself: only administrators can look inside.
+    ; The helper for Windows permission prompts, once Remote Connect settings put it there. It runs as SYSTEM and is of no
+    ; use without Remote Connect. The folder itself: only administrators can look inside.
     ${If} ${FileExists} "$PROGRAMFILES64\Remote UAC Helper"
       Push $R0
       DetailPrint "Removing the helper for Windows permission prompts (Windows asks for permission)..."

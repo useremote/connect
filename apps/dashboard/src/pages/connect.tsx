@@ -13,8 +13,8 @@ import { BRAND } from "../lib/brand";
 import { PageCenter } from "../components/common";
 
 export function connectUnavailable(device: Device, replacing = false) {
-  if (device.status === "offline") return "This device is offline. Turn it on and check that Remote Host is running on it.";
-  if (device.health?.enabled === false) return "Open Remote Host on this device and start sharing.";
+  if (device.status === "offline") return "This device is offline. Turn it on and check that Remote Connect is running on it.";
+  if (device.health?.enabled === false) return "Open Remote Connect on this device and start sharing.";
   // A device in use is joined as a viewer, or taken over by someone who manages it and confirms (connect-button.tsx).
   void replacing;
   return undefined;
@@ -23,8 +23,8 @@ export function connectUnavailable(device: Device, replacing = false) {
 /** Why the computer itself doesn't offer this mode: its administrator chose a lower level there. */
 export function hostLevelLimit(device: Device, access: Access) {
   const level = device.health?.level;
-  if (level === "view" && access !== "view") return "This device allows View only at most. Change it in Remote Host on it.";
-  if (level === "control" && access === "full") return "This device allows Control at most. Change it in Remote Host on it.";
+  if (level === "view" && access !== "view") return "This device allows View only at most. Change it in Remote Connect on it.";
+  if (level === "control" && access === "full") return "This device allows Control at most. Change it in Remote Connect on it.";
   return undefined;
 }
 
@@ -35,7 +35,7 @@ export function connectModeUnavailable(device: Device, access: Access, replacing
   if (accountAccess && !accessAtMost(access, accountAccess)) return `Your account allows ${accessLabel[accountAccess]} on this device.`;
   if (!accessAtMost(access, device.access)) {
     return hostLevelLimit(device, access) ?? (accountAccess
-      ? `Remote Host settings limit this device to ${accessLabel[device.access]}.`
+      ? `Remote Connect settings limit this device to ${accessLabel[device.access]}.`
       : `Your access to this device is ${accessLabel[device.access]}.`);
   }
 }
@@ -119,7 +119,7 @@ export function ConnectPage({ id, requestedAccess }: { id: string; requestedAcce
     ? {
       icon: <HandIcon size={24} />,
       title: "Waiting for approval",
-      body: device.askFirst ? "Someone at this device needs to allow this connection in Remote Host." : "Someone who manages this device needs to approve this connection.",
+      body: device.askFirst ? "Someone at this device needs to allow this connection in Remote Connect." : "Someone who manages this device needs to approve this connection.",
       timer: `${fmt(seconds)} so far`,
     }
     : {

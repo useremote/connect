@@ -25,7 +25,7 @@ mod win {
         if slot.is_none() {
             if !on { return; }
             let context = REASON_CONTEXT { Version: 0, Flags: POWER_REQUEST_CONTEXT_SIMPLE_STRING,
-                Reason: REASON_CONTEXT_0 { SimpleReasonString: w!("Remote Host keeps this computer reachable.").cast_mut() } };
+                Reason: REASON_CONTEXT_0 { SimpleReasonString: w!("Remote Connect keeps this computer reachable.").cast_mut() } };
             // SAFETY: a filled context whose string is static. The handle lives as long as this process.
             let handle = unsafe { PowerCreateRequest(&context) };
             if handle.is_null() || handle == INVALID_HANDLE_VALUE { return; }

@@ -2,16 +2,16 @@
 
 For people changing or reviewing the code. To use the feature, see [answering Windows permission prompts remotely](uac.md).
 
-Windows shows a permission prompt on a separate desktop that ordinary programs can't see or reach. A helper that runs as SYSTEM can, so Remote Host installs one when the setting is turned on.
+Windows shows a permission prompt on a separate desktop that ordinary programs can't see or reach. A helper that runs as SYSTEM can, so Remote Connect installs one when the setting is turned on.
 
 ## Installing the helper
 
-1. Someone at the computer turns the setting on while nobody is connected. Remote Host asks the server for a new public key and starts the elevated step (`installer-level.ps1`), which shows one local permission prompt.
-2. The script checks the bundled helper against the SHA-256 built into Remote Host, runs a copy from a folder only administrators can change, and the helper installs itself in `%ProgramFiles%\Remote UAC Helper` as the service `RemoteUacHelper`. It makes its own key there. The folder is open to SYSTEM and Administrators only.
+1. Someone at the computer turns the setting on while nobody is connected. Remote Connect asks the server for a new public key and starts the elevated step (`installer-level.ps1`), which shows one local permission prompt.
+2. The script checks the bundled helper against the SHA-256 built into Remote Connect, runs a copy from a folder only administrators can change, and the helper installs itself in `%ProgramFiles%\Remote UAC Helper` as the service `RemoteUacHelper`. It makes its own key there. The folder is open to SYSTEM and Administrators only.
 3. The helper shows a 12-character code in a window of its own. The code covers the device, the server's key and the helper's key.
-4. The device's owner enters the code on the device's page in the dashboard, after confirming their identity. If Remote Host had swapped a key, the codes would differ. Five wrong tries or 30 minutes end it. If the code is refused although it was typed correctly, turn the setting off at once and treat the computer as compromised: the helper already answers to the key it was given.
+4. The device's owner enters the code on the device's page in the dashboard, after confirming their identity. If Remote Connect had swapped a key, the codes would differ. Five wrong tries or 30 minutes end it. If the code is refused although it was typed correctly, turn the setting off at once and treat the computer as compromised: the helper already answers to the key it was given.
 
-Without the administrator's permission nothing is removed, and the setting stays on. The server forgets its half when Remote Host reports the helper gone or the device is removed.
+Without the administrator's permission nothing is removed, and the setting stays on. The server forgets its half when Remote Connect reports the helper gone or the device is removed.
 
 ## What the helper checks
 
@@ -27,9 +27,9 @@ Without the administrator's permission nothing is removed, and the setting stays
 
 - Windows has no way to bind typed or clicked input to one window. If the screen changes in the few milliseconds between the check and the event, the event lands on what came next. The sender is an authenticated administrator, and the sign-in screen still asks for its password. Approve and Deny don't have this gap.
 - The server decides who may answer, so whoever controls the server or its key can answer prompts on devices that turned this on. The server also reads what is typed into a prompt in a session.
-- If the server runs under the same Windows account as Remote Host on the same computer, other programs of that account can read its key.
-- A computer that was already taken over when the setting was turned on can't be protected by it. The local prompt names Remote Host, but with an unknown publisher until releases are code-signed.
-- Remote Host can hold records back, so it can stop the feature. It can't use it.
+- If the server runs under the same Windows account as Remote Connect on the same computer, other programs of that account can read its key.
+- A computer that was already taken over when the setting was turned on can't be protected by it. The local prompt names Remote Connect, but with an unknown publisher until releases are code-signed.
+- Remote Connect can hold records back, so it can stop the feature. It can't use it.
 
 ## How it works
 
@@ -39,7 +39,7 @@ Without the administrator's permission nothing is removed, and the setting stays
 | `worker` | The console session, ordinary desktop | The pipe, the conversation with the server, input for the ordinary desktop |
 | `prompt` | The secure desktop, while a prompt is up | The picture, Yes and No, input for the prompt |
 
-The worker opens `\\.\pipe\Remote.Uac.v1`, with one connection, for SYSTEM and the Windows user signed in at the console. Remote Host (`apps/desktop/src/uac.rs`) passes each record on to the server (`apps/dashboard/server/uac.ts`) in a binary WebSocket message that starts with `remote-uac-relay`. Being connected to the pipe proves nothing. Every message below the first two is sealed.
+The worker opens `\\.\pipe\Remote.Uac.v1`, with one connection, for SYSTEM and the Windows user signed in at the console. Remote Connect (`apps/desktop/src/uac.rs`) passes each record on to the server (`apps/dashboard/server/uac.ts`) in a binary WebSocket message that starts with `remote-uac-relay`. Being connected to the pipe proves nothing. Every message below the first two is sealed.
 
 | Record | From | Content |
 | --- | --- | --- |

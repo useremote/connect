@@ -249,12 +249,12 @@ pub fn local(f: &Facts, reach: Reach) -> Vec<Check> {
         check("link", "Dashboard", "Link to the dashboard", Outcome::Skip, "Off while all connections are blocked.")
     } else if f.held {
         // Someone here chose Disconnect: no fix, so Fix issues never undoes it.
-        check("link", "Dashboard", "Link to the dashboard", Outcome::Warn, "Disconnected on this computer. Choose Reconnect in Remote Host.")
+        check("link", "Dashboard", "Link to the dashboard", Outcome::Warn, "Disconnected on this computer. Choose Reconnect in Remote Connect.")
     } else if f.connected {
         check("link", "Dashboard", "Link to the dashboard", Outcome::Pass, "Connected.")
     } else {
         Check { fix: Some(RECONNECT), ..check("link", "Dashboard", "Link to the dashboard", Outcome::Fail,
-            f.problem.clone().unwrap_or_else(|| "Not connected. Remote Host keeps trying.".into())) }
+            f.problem.clone().unwrap_or_else(|| "Not connected. Remote Connect keeps trying.".into())) }
     });
     out.push(if !f.engine_present {
         check("engine", "Sharing", "Streaming engine", Outcome::Fail, "remote-engine.exe is missing. Run the installer again.")
@@ -280,7 +280,7 @@ pub fn local(f: &Facts, reach: Reach) -> Vec<Check> {
         Level::Administrative => "Administrative",
     };
     out.push(if f.level_saved > f.level {
-        check("level", "Access", "What people may do here", Outcome::Warn, format!("{level} now. Restart Remote Host to apply the level an administrator chose."))
+        check("level", "Access", "What people may do here", Outcome::Warn, format!("{level} now. Restart Remote Connect to apply the level an administrator chose."))
     } else {
         check("level", "Access", "What people may do here", Outcome::Pass, format!("{level} at most, set by an administrator of this computer."))
     });

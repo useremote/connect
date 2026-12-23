@@ -1,17 +1,18 @@
-// Writes the release manifests for a release build and, when both signing keys are given, signs them:
-// remote-release.json for Remote Host and remote-server-release.json for Remote Server.
-//   node .github/release-manifest.mjs <dir>
-// <dir> holds the built files. Each manifest lists its app's installer and ENGINE_COMMIT.txt with
-// their sizes and SHA-256. The version comes from apps/desktop/tauri.conf.json, and the build stops
-// when apps/desktop/Cargo.toml, apps/dashboard/package.json or apps/server/desktop/tauri.conf.json disagree with it.
+// Writes the release manifest of one app and, when both signing keys are given, its signed record.
+//   node .github/release-manifest.mjs <connect|server> <dir>
+// <dir> holds the app's installer. manifest.json gives its size and SHA-256. record.json holds that manifest's exact text
+// with both signatures, and is what the app's update check reads: release.yml commits it to the `updates` branch as
+// <tag>.json, so a release itself carries nothing but the installer.
+//
+// Each app has its own version, and the build stops when the app's own files disagree about it (VERSION_FILES).
 //
 // The channel comes from the branch (GITHUB_REF): main is stable (v1.2.3), dev is Dev (v1.2.3-dev.N, with N from
 // REMOTE_PRERELEASE). Any other branch is a development build,
 // whose manifest is never signed. The manifest also records the host's data schema (apps/desktop/src/datadir.rs), so
 // an app only offers an older release that can read its data.
 //
-// The manifest records BRIDGE_PROTOCOL (packages/shared/releases.ts), so host apps skip releases
-// their dashboard can't serve.
+// The manifest records BRIDGE_PROTOCOL (packages/shared/releases.ts), so Remote Connect skips releases
+// its dashboard can't serve.
 //
 // The protected sign job supplies both PKCS#8 secrets and the same raw public pins as the build. There are two key sets:
 // stable releases are signed with the stable set (environment `release`, main only) and checked against
@@ -24,32 +25,31 @@ import { execFileSync } from "node:child_process";
 import { readFileSync, writeFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { BRIDGE_PROTOCOL, channelForBranch, channelMismatch, stampVersion } from "../packages/shared/releases.ts";
+import { BRIDGE_PROTOCOL, RELEASE_APPS, SIGNATURE_CONTEXT, channelForBranch, channelMismatch, installerName, stampVersion } from "../packages/shared/releases.ts";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
-export const MANIFEST_NAME = "remote-release.json";
-export const SIGNATURE_NAME = "remote-release.json.sig";
-export const ML_SIGNATURE_NAME = "remote-release.json.mldsa65.sig";
-export const SIGNATURE_CONTEXT = "remote-release-manifest-v1\n";
-/** The apps a release carries, by the names packages/update checks. */
-export const PRODUCTS = [
-  { product: "remote", manifest: MANIFEST_NAME, installer: "Remote-Host" },
-  { product: "remote-server", manifest: "remote-server-release.json", installer: "Remote-Server" },
-];
+export const MANIFEST_FILE = "manifest.json";
+export const RECORD_FILE = "record.json";
+/** Where each app's version is written. All of them must agree. */
+export const VERSION_FILES = {
+  connect: ["apps/desktop/tauri.conf.json", "apps/desktop/Cargo.toml"],
+  server: ["apps/server/desktop/tauri.conf.json", "apps/server/desktop/Cargo.toml", "apps/server/package.json", "apps/dashboard/package.json"],
+};
 
 function fail(message) {
   console.error(message);
   process.exit(1);
 }
 
-export function releaseVersion(repo = root) {
-  const tauri = JSON.parse(readFileSync(join(repo, "apps/desktop/tauri.conf.json"), "utf8")).version;
-  const dashboard = JSON.parse(readFileSync(join(repo, "apps/dashboard/package.json"), "utf8")).version;
-  const server = JSON.parse(readFileSync(join(repo, "apps/server/desktop/tauri.conf.json"), "utf8")).version;
-  const cargo = /^version\s*=\s*"([^"]+)"/m.exec(readFileSync(join(repo, "apps/desktop/Cargo.toml"), "utf8"))?.[1];
-  if (!/^\d+\.\d+\.\d+$/.test(tauri ?? "")) throw new Error(`tauri.conf.json has version ${tauri}, which isn't a stable release version.`);
-  if (dashboard !== tauri || cargo !== tauri || server !== tauri) throw new Error(`Versions disagree: tauri.conf.json ${tauri}, Cargo.toml ${cargo}, dashboard package.json ${dashboard}, Remote Server tauri.conf.json ${server}.`);
-  return tauri;
+export function releaseVersion(app, repo = root) {
+  const found = VERSION_FILES[app].map((file) => {
+    const text = readFileSync(join(repo, file), "utf8");
+    return [file, file.endsWith(".toml") ? /^version\s*=\s*"([^"]+)"/m.exec(text)?.[1] : JSON.parse(text).version];
+  });
+  const [[first, version]] = found;
+  if (!/^\d+\.\d+\.\d+$/.test(version ?? "")) throw new Error(`${first} has version ${version}, which isn't a stable release version.`);
+  if (found.some(([, v]) => v !== version)) throw new Error(`Versions disagree: ${found.map(([file, v]) => `${file} ${v}`).join(", ")}.`);
+  return version;
 }
 
 /** DATA_SCHEMA in apps/desktop/src/datadir.rs: the newest host data schema this release reads. */
@@ -59,20 +59,18 @@ export function dataSchema(repo = root) {
   return n;
 }
 
-export function buildManifest({ dir, version, commit, engineCommit, channel = "stable", schema = dataSchema(), app = PRODUCTS[0] }) {
-  const files = [`${app.installer}_${version}_x64-setup.exe`, "ENGINE_COMMIT.txt"].map((name) => {
-    const path = join(dir, name);
-    if (!existsSync(path)) throw new Error(`${name} is missing from ${dir}.`);
-    const data = readFileSync(path);
-    if (name === "ENGINE_COMMIT.txt" && data.toString("utf8").trim() !== engineCommit) throw new Error("Engine marker does not match the pinned engine commit.");
-    if (!data.length || data.length > (name === "ENGINE_COMMIT.txt" ? 128 : 256 * 1024 * 1024)) throw new Error("Invalid release file size.");
-    return { name, size: data.length, sha256: createHash("sha256").update(data).digest("hex") };
-  });
+export function buildManifest({ app, dir, version, commit, engineCommit, channel = "stable", schema = dataSchema() }) {
+  const name = installerName(app, version);
+  const path = join(dir, name);
+  if (!existsSync(path)) throw new Error(`${name} is missing from ${dir}.`);
+  const data = readFileSync(path);
+  if (!data.length || data.length > 256 * 1024 * 1024) throw new Error("Invalid release file size.");
+  const files = [{ name, size: data.length, sha256: createHash("sha256").update(data).digest("hex") }];
   for (const [what, sha] of [["commit", commit], ["engine commit", engineCommit]]) if (!/^[0-9a-f]{40}$/.test(sha)) throw new Error(`The ${what} ${sha} isn't a full SHA-1.`);
   const mismatch = channelMismatch(channel, version);
   if (mismatch) throw new Error(mismatch);
-  // dataSchema is the host's data; only its manifest carries it.
-  return { schema: 1, product: app.product, channel, version, commit, engineCommit, protocol: BRIDGE_PROTOCOL, ...(app.product === "remote" && { dataSchema: schema }), files };
+  // dataSchema is Remote Connect's data; only its manifest carries it.
+  return { schema: 1, product: RELEASE_APPS[app].product, channel, version, commit, engineCommit, protocol: BRIDGE_PROTOCOL, ...(app === "connect" && { dataSchema: schema }), files };
 }
 
 /** Signs the manifest bytes. Returns the base64 signature and the base64 raw public key. */
@@ -86,6 +84,15 @@ export function signManifest(bytes, privatePem, algorithm = "ed25519", expectedP
   const signature = sign(null, message, key);
   if (!verify(null, message, pub, signature)) throw new Error(algorithm + " signature failed verification.");
   return { signature: signature.toString("base64"), publicKey };
+}
+
+/** The signed record of a manifest: its exact text and both signatures (ReleaseRecord in packages/shared/releases.ts). */
+export function signRecord(bytes, edPem, mlPem, pins = {}) {
+  return {
+    manifest: bytes.toString("utf8"),
+    ed25519: signManifest(bytes, edPem, "ed25519", pins.ed).signature,
+    mldsa65: signManifest(bytes, mlPem, "ml-dsa-65", pins.ml).signature,
+  };
 }
 
 /** The raw public pins a channel's signatures must match: the stable set for stable, the pre-release set otherwise. */
@@ -106,50 +113,40 @@ function generateKeys(set = "stable") {
 }
 
 function main() {
-  const dir = process.argv[2];
-  if (dir === "--generate-keys" && process.argv.length <= 4) return generateKeys(process.argv[3]);
-  if (!dir || process.argv.length > 3) fail("Usage: node .github/release-manifest.mjs <dir> | --generate-keys [stable|prerelease]");
+  const [app, dir, ...rest] = process.argv.slice(2);
+  if (app === "--generate-keys" && !rest.length) return generateKeys(dir);
+  if (!Object.hasOwn(RELEASE_APPS, app ?? "") || !dir || rest.length) fail("Usage: node .github/release-manifest.mjs <connect|server> <dir> | --generate-keys [stable|prerelease]");
   try {
     const git = (...args) => execFileSync("git", args, { cwd: root, encoding: "utf8" }).trim();
     const ref = process.env.GITHUB_REF ?? "";
     const build = channelForBranch(ref.startsWith("refs/heads/") ? ref.slice("refs/heads/".length) : "");
     const channel = build === "development" ? "stable" : build;
-    const version = stampVersion(releaseVersion(), channel, channel === "stable" ? undefined : process.env.REMOTE_PRERELEASE);
+    const version = stampVersion(releaseVersion(app), channel, channel === "stable" ? undefined : process.env.REMOTE_PRERELEASE);
     const commit = git("rev-parse", "HEAD");
     const engineCommit = git("rev-parse", "HEAD:engine");
-    // Every manifest is built before anything is written, so a missing installer leaves nothing half done.
-    const manifests = PRODUCTS.map((app) => {
-      const manifest = buildManifest({ dir, version, channel, commit, engineCommit, app });
-      if (build === "development") manifest.channel = "development";
-      return { app, manifest, bytes: Buffer.from(JSON.stringify(manifest, null, 2) + "\n", "utf8") };
-    });
-    const written = build === "development" ? "development" : channel;
-    for (const { app, bytes } of manifests) {
-      writeFileSync(join(dir, app.manifest), bytes);
-      console.log(`Wrote ${app.manifest} for Remote ${version} (${written}).`);
-    }
+    const manifest = buildManifest({ app, dir, version, channel, commit, engineCommit });
+    if (build === "development") manifest.channel = "development";
+    const bytes = Buffer.from(JSON.stringify(manifest, null, 2) + "\n", "utf8");
+    const written = manifest.channel;
+    writeFileSync(join(dir, MANIFEST_FILE), bytes);
+    console.log(`Wrote ${MANIFEST_FILE} for ${RELEASE_APPS[app].title} ${version} (${written}).`);
     const pem = process.env.REMOTE_RELEASE_SIGNING_KEY;
     const mlPem = process.env.REMOTE_RELEASE_MLDSA65_SIGNING_KEY;
     const pins = expectedPins(written);
     if (written === "development") {
-      console.log(`::notice::This is a development build (not main or dev), so the manifests are left unsigned. Remote won't treat them as installable.`);
+      console.log(`::notice::This is a development build (not main or dev), so the manifest is left unsigned. Remote won't treat it as installable.`);
     } else if (!!pem !== !!mlPem) {
       throw new Error("Both Ed25519 and ML-DSA-65 signing keys are required.");
     } else if (!pem && process.env.REMOTE_RELEASE_SIGN_LATER === "1" && (pins.ed || pins.ml)) {
-      console.log(`The build job leaves the manifests unsigned. The sign job signs these same manifests.`);
+      console.log(`The build job leaves the manifest unsigned. The sign job signs this same manifest.`);
     } else if (!pem) {
-      console.log(`::warning::REMOTE_RELEASE_SIGNING_KEY isn't set, so the manifests are unsigned. Remote won't treat this build as installable.`);
+      console.log(`::warning::REMOTE_RELEASE_SIGNING_KEY isn't set, so the manifest is unsigned. Remote won't treat this build as installable.`);
     } else {
       // The keys must be the pins of this channel's own set, so the stable environment's keys never sign a dev and the
       // pre-release environment's keys never sign a stable release.
       const set = written === "stable" ? "stable" : "pre-release";
-      for (const { app, bytes } of manifests) {
-        const ed = signManifest(bytes, pem, "ed25519", pins.ed);
-        const ml = signManifest(bytes, mlPem, "ml-dsa-65", pins.ml);
-        writeFileSync(join(dir, `${app.manifest}.sig`), ed.signature + "\n");
-        writeFileSync(join(dir, `${app.manifest}.mldsa65.sig`), ml.signature + "\n");
-      }
-      console.log(`Signed and verified both signatures of each manifest with the ${set} key set.`);
+      writeFileSync(join(dir, RECORD_FILE), JSON.stringify(signRecord(bytes, pem, mlPem, pins), null, 2) + "\n");
+      console.log(`Signed the manifest and verified both signatures with the ${set} key set.`);
     }
   } catch (e) {
     fail(e instanceof Error ? e.message : String(e));

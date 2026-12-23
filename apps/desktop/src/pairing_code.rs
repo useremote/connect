@@ -64,7 +64,7 @@ pub fn parse(input: &str) -> Result<PairingCode, String> {
     }
     let flags = *bytes.first().ok_or(INVALID)?;
     if flags & !1 != 0 {
-        return Err("This pairing code is from a newer dashboard. Update Remote Host.".into());
+        return Err("This pairing code is from a newer dashboard. Update Remote Connect.".into());
     }
     let origin_at = 1 + SECRET + if flags == 1 { PIN } else { 0 };
     if bytes.len() < origin_at + 1 + CHECK {
