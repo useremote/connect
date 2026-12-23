@@ -884,51 +884,6 @@ fn apply_policy() {
     if let Some(host) = host() && let Some(bridge) = host.current() { bridge.set_policy(host.policy()); }
 }
 
-/// "Answer Windows permission prompts remotely" (uac.rs, docs/uac.md): installs or removes the helper after one UAC
-/// prompt. Turned on, it works once the owner entered the code the helper shows here.
-async fn set_permission_prompts(host: &Host, on: bool) -> Result<Status, String> {
-    check_local_edit(!on, host.occupied())?;
-    let source = if on {
-        let sha256 = uac::HELPER_SHA256.ok_or("This build came without the helper for permission prompts.")?;
-        if level::current() != level::Level::Administrative { return Err("Choose the Administrative level first.".into()); }
-        let bridge = host.current().filter(|b| b.state().connected).ok_or("Connect to the dashboard first.")?;
-        let device = host.revocations.active(bridge.origin()).ok_or("Pair this computer first.")?.device_id;
-        let helper = std::env::current_exe().map_err(|e| e.to_string())?.with_file_name("remote-uac-helper.exe");
-        if !helper.is_file() { return Err("The helper for permission prompts is missing. Install Remote Host again.".into()); }
-        let key = uac::await_key();
-        bridge.begin_uac()?;
-        let key = tokio::time::timeout(std::time::Duration::from_secs(10), key).await.ok().and_then(Result::ok)
-            .ok_or("The dashboard didn't answer. Update it, then try again.")?;
-        // Somebody may have connected meanwhile.
-        host.require_nobody()?;
-        Some(uac::install_source(helper.to_str().ok_or("Remote Host is in a folder with an unusual name.")?, sha256, &device, &key))
-    } else { None };
-    write_uac_helper(source).await?;
-    log::line(if on { "permission helper installed" } else { "permission helper removed" });
-    apply_policy();
-    if let Some(bridge) = host.current() { bridge.refresh(); }
-    Ok(host.status())
-}
-
-async fn write_uac_helper(source: Option<String>) -> Result<(), String> {
-    #[cfg(all(windows, not(test)))]
-    {
-        let code = rt::spawn_blocking(move || vdd::set_uac_helper(source.as_deref())).await.map_err(|e| e.to_string())??;
-        match code {
-            0 => Ok(()),
-            1223 => Err("Windows didn't get an administrator's permission, so nothing changed.".into()),
-            170 => Err("Another change is running. Try again in a moment.".into()),
-            4 => Err("The helper isn't the one this version came with. Install Remote Host again.".into()),
-            code => Err(format!("Couldn't change the helper for permission prompts (code {code}).")),
-        }
-    }
-    #[cfg(not(all(windows, not(test))))]
-    {
-        let _ = source;
-        Err("Answering permission prompts needs Windows.".into())
-    }
-}
-
 /// Locks a lower level this user saved by writing the machine file at it (level::unlocked).
 async fn lock_level(host: &Host) -> Result<Status, String> {
     if level::unlocked() {
@@ -1609,7 +1564,7 @@ fn dispatch(host: &'static Host, cmd: &str, a: Value) -> Result<Value, String> {
         "take_pair_link" => reply(take_pair_link()),
         "dismiss_level_notice" => reply(dismiss_level_notice(host)),
         "set_level" => reply(rt::block_on(set_level(host, arg(&a, "level")?))),
-        "set_permission_prompts" => reply(rt::block_on(set_permission_prompts(host, arg(&a, "enabled")?))),
+        "set_permission_prompts" => reply(rt::block_on(uac::set_helper(host, arg(&a, "enabled")?))),
         "lock_level" => reply(rt::block_on(lock_level(host))),
         "answer_level_offer" => reply(rt::block_on(answer_level_offer(host, arg(&a, "apply")?))),
         "health" => ok(platform::health()),

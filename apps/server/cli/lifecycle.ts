@@ -14,7 +14,7 @@ import { hostname, uptime } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { LOCK_FILE, LOCK_STALE_MS } from "../../dashboard/server/data-dir.ts";
-import { EXIT_FILE, LOG_FILE, START_LOG, STATUS_FILE, STOP_FILE, type Exit, type Status } from "../../dashboard/server/managed.ts";
+import { EXIT_FILE, LOG_FILE, START_LOG, STATUS_FILE, STOP_FILE, stopRequested, type Exit, type Status } from "../../dashboard/server/managed.ts";
 import { tryListen, portOwner } from "../../dashboard/server/diagnostics.ts";
 import { isHomeAddress, lanAddresses, primaryLanAddress, readSettings, resolveNetwork, writeSettings } from "../../dashboard/server/server-config.ts";
 import { maintenanceHolder } from "../../dashboard/server/maintenance.ts";
@@ -43,20 +43,39 @@ const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 export type Holder = { pid: number; startedAt: string; nonce: string; processStartedAt: number | null; entry: string };
 
-/** The lock's holder when it is a live process on this computer, or null. */
-export function lockHolder(dataDir: string): Holder | null {
+type Lock = { holder: Partial<Holder> & { host?: string }; modified: number };
+
+function readLock(dataDir: string): Lock | null {
   const file = join(dataDir, LOCK_FILE);
   try {
-    const age = Date.now() - statSync(file).mtimeMs;
-    const h = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
-    if (typeof h.pid !== "number" || h.host !== hostname() || age > LOCK_STALE_MS || !alive(h.pid)) return null;
-    return {
-      pid: h.pid, startedAt: typeof h.startedAt === "string" ? h.startedAt : "", nonce: typeof h.nonce === "string" ? h.nonce : "",
-      processStartedAt: typeof h.processStartedAt === "number" ? h.processStartedAt : null, entry: typeof h.entry === "string" ? h.entry : "",
-    };
+    const modified = statSync(file).mtimeMs;
+    const holder = readJson<Lock["holder"]>(file);
+    return holder && { holder, modified };
   } catch {
     return null;
   }
+}
+
+type LockFacts = { lock: Lock | null; now: number; host: string; living: boolean };
+
+function liveHolder({ lock, now, host, living }: LockFacts): Holder | null {
+  if (!lock || now - lock.modified > LOCK_STALE_MS || !living) return null;
+  const h = lock.holder;
+  if (h.host !== host || typeof h.pid !== "number" || !Number.isInteger(h.pid) || h.pid <= 0 || h.pid > 0xffffffff) return null;
+  return {
+    pid: h.pid, startedAt: typeof h.startedAt === "string" ? h.startedAt : "", nonce: typeof h.nonce === "string" ? h.nonce : "",
+    processStartedAt: typeof h.processStartedAt === "number" ? h.processStartedAt : null, entry: typeof h.entry === "string" ? h.entry : "",
+  };
+}
+
+function lockFacts(dataDir: string) {
+  const lock = readLock(dataDir);
+  const pid = lock?.holder.pid;
+  return { lock, now: Date.now(), host: hostname(), living: typeof pid === "number" && pid > 0 && alive(pid) };
+}
+
+export function lockHolder(dataDir: string): Holder | null {
+  return liveHolder(lockFacts(dataDir));
 }
 
 /** How far the process start the lock records may be from the one the system reports. */
@@ -106,25 +125,16 @@ export function sameServer(lock: Pick<Holder, "processStartedAt" | "entry">, inf
 
 /** The lock file's holder on another computer (a shared folder), for a clear refusal. */
 export function foreignHolder(dataDir: string): string {
-  try {
-    const h = JSON.parse(readFileSync(join(dataDir, LOCK_FILE), "utf8")) as { host?: unknown };
-    const age = Date.now() - statSync(join(dataDir, LOCK_FILE)).mtimeMs;
-    return typeof h.host === "string" && h.host !== hostname() && age <= LOCK_STALE_MS ? h.host : "";
-  } catch {
-    return "";
-  }
+  const lock = readLock(dataDir);
+  const host = lock?.holder.host;
+  return lock && typeof host === "string" && host !== hostname() && Date.now() - lock.modified <= LOCK_STALE_MS ? host : "";
 }
 
-/** The running server's own report, when it belongs to the lock's holder and is recent. */
-export function readStatus(dataDir: string, pid?: number): Status | null {
-  try {
-    const s = JSON.parse(readFileSync(join(dataDir, STATUS_FILE), "utf8")) as Status;
-    if (pid !== undefined && s.pid !== pid) return null;
-    if (Date.now() - Date.parse(s.updatedAt) > 30_000) return null;
-    return s;
-  } catch {
-    return null;
-  }
+export const STATUS_STALE_MS = 30_000;
+
+function recentStatus(status: Status | null, pid: number, now: number): Status | null {
+  if (!status || status.pid !== pid || now - Date.parse(status.updatedAt) > STATUS_STALE_MS) return null;
+  return status;
 }
 
 export type State = {
@@ -166,8 +176,13 @@ function readJson<T>(file: string): T | null {
 }
 
 /** The crash the files in `dataDir` show now, for a stopped server. */
-export function currentCrash(dataDir: string): Crash | null {
-  return crashOf(readJson<Exit>(join(dataDir, EXIT_FILE)), readJson<Status>(join(dataDir, STATUS_FILE)));
+export function currentCrash(dataDir: string, report = readJson<Status>(join(dataDir, STATUS_FILE))): Crash | null {
+  // A forced stop can leave the report behind before the CLI records the requested exit.
+  if (report && existsSync(join(dataDir, STOP_FILE))) {
+    const holder = readLock(dataDir)?.holder;
+    if (holder?.nonce && holder.pid === report.pid && stopRequested(join(dataDir, STOP_FILE), report.pid, holder.nonce)) return null;
+  }
+  return crashOf(readJson<Exit>(join(dataDir, EXIT_FILE)), report);
 }
 
 /** The last crash: the current one, or the one kept by the start that answered it. */
@@ -184,13 +199,18 @@ export function recordRequestedExit(dataDir: string, pid: number) {
   } catch {}
 }
 
-export function serverState(dataDir: string): State {
-  const holder = lockHolder(dataDir);
-  if (!holder) {
-    return { state: "stopped", pid: null, startedAt: null, status: null, crashed: !!currentCrash(dataDir) };
-  }
-  const status = readStatus(dataDir, holder.pid);
+export function stateOf(facts: LockFacts & { report: Status | null }): State {
+  const holder = liveHolder(facts);
+  if (!holder) return { state: "stopped", pid: null, startedAt: null, status: null };
+  const status = recentStatus(facts.report, holder.pid, facts.now);
   return { state: status ? "running" : "starting", pid: holder.pid, startedAt: status?.startedAt ?? holder.startedAt, status };
+}
+
+export function serverState(dataDir: string): State {
+  const facts = { ...lockFacts(dataDir), report: readJson<Status>(join(dataDir, STATUS_FILE)) };
+  const state = stateOf(facts);
+  if (state.state === "stopped") state.crashed = !!currentCrash(dataDir, facts.report);
+  return state;
 }
 
 function tail(file: string, lines = 20) {
@@ -295,7 +315,7 @@ export async function startServer(paths: Paths, env: NodeJS.ProcessEnv = process
 async function waitForStatus(dataDir: string, pid: number, exited: (() => number | null) | null, startLog = join(dataDir, START_LOG)): Promise<Status> {
   const deadline = Date.now() + START_TIMEOUT_MS;
   while (Date.now() < deadline) {
-    const status = readStatus(dataDir, pid);
+    const status = recentStatus(readJson<Status>(join(dataDir, STATUS_FILE)), pid, Date.now());
     if (status) return status;
     if ((exited && exited() !== null) || !alive(pid)) {
       const why = tail(startLog) || tail(join(dataDir, LOG_FILE), 5);
@@ -344,9 +364,9 @@ export async function stopServer(paths: Paths, graceMs = STOP_GRACE_MS, identify
       if (!(await gone(5000))) throw new CliError(`Process ${pid} didn't stop. End it in Task Manager.`);
     }
   }
-  rmSync(stopFile, { force: true });
-  // A server ended by force can't tidy up after itself, or say it was asked to stop.
+  // Keep the request visible until the exit record replaces it.
   if (forced) recordRequestedExit(paths.dataDir, pid);
+  rmSync(stopFile, { force: true });
   try {
     const s = JSON.parse(readFileSync(join(paths.dataDir, STATUS_FILE), "utf8")) as { pid?: number };
     if (s.pid === pid) rmSync(join(paths.dataDir, STATUS_FILE), { force: true });

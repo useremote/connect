@@ -1,24 +1,14 @@
 import { startAuthentication, startRegistration } from "@simplewebauthn/browser";
 import { notConnected, type Backend } from "./backend";
-import { failed, getState, hydrate, setState, type ServerData } from "./store";
+import { failed, getState, setState, snapshot } from "./store";
+import { authData, type ServerAuth } from "./snapshot";
 import { closeStream, connectStream, mountStream, sendKeys } from "./stream";
-import { formatDate, formatTime } from "./clock";
 import { isAdmin } from "./access";
 import { forgetSetupCode, setupCodeFromLink } from "./setup-code";
-import { markReachable, markUnreachable } from "./reachability";
-import type { Access, AuthSettings, Me, OutgoingInvitation, Passkey, PersonalSettings, ReleaseCheck, SignInMethods } from "./types";
+import type { Access, Me, OutgoingInvitation, PersonalSettings, ReleaseCheck, SignInMethods } from "./types";
 
 type RegistrationOptions = Parameters<typeof startRegistration>[0]["optionsJSON"];
 type AuthenticationOptions = Parameters<typeof startAuthentication>[0]["optionsJSON"];
-interface ServerCredential {
-  id: string;
-  name: string;
-  kind: Passkey["kind"];
-  createdAt: string;
-  lastUsedAt: string | null;
-}
-type ServerSettings = AuthSettings & { passkeys: ServerCredential[] };
-
 /** `proof` is what the server will accept for deleting an account: "strong" (a passkey, or a password and authenticator code) or "password". */
 export class ReverificationRequired extends Error {
   proof?: string;
@@ -89,41 +79,7 @@ function datedName(kind: "passkey" | "key", d = new Date()) {
   return `${kind === "key" ? "Security key" : "Passkey"} ${pad(d.getMonth() + 1)}-${pad(d.getDate())}-${d.getFullYear()} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
-function when(iso: string | null) {
-  if (!iso) return "";
-  const d = new Date(iso);
-  return new Date().toDateString() === d.toDateString() ? `today, ${formatTime(d)}` : formatDate(d);
-}
-
-function show({ passkeys, ...authSettings }: ServerSettings) {
-  hydrate({
-    passkeys: passkeys.map((p) => ({ id: p.id, name: p.name, kind: p.kind, added: when(p.createdAt), lastUsed: when(p.lastUsedAt) })),
-    authSettings,
-  });
-}
-
-/** After any sign-in, load what Account > Authentication shows. */
-async function signedIn(me: Me) {
-  if (me.pendingApproval) {
-    stopRefresh();
-    refresh = setInterval(async () => {
-      if (document.visibilityState !== "visible" || polling) return;
-      const id = generation;
-      polling = true;
-      try {
-        const session = await call<{ me: Me | null }>("GET", "/api/auth/session");
-        if (id !== generation || session.me?.pendingApproval) return;
-        stopRefresh();
-        setState({ me: session.me && await signedIn(session.me) });
-      } catch { /* Try again while the server is temporarily unavailable. */ }
-      finally { polling = false; }
-    }, 5000);
-    return me;
-  }
-  show(await call<ServerSettings>("GET", "/api/auth/settings"));
-  await dashboard();
-  return me;
-}
+const show = (answer: Promise<ServerAuth>) => snapshot.keep(answer, authData);
 
 type AuthStatus = { setupNeeded: boolean; setupCodeNeeded: boolean; methods: SignInMethods };
 type AuthSession = AuthStatus & { passkeysWork?: boolean };
@@ -168,7 +124,7 @@ const auth: AuthPart = {
     status = statusOf(session);
     // Signed in too: the account pages ask whether passkeys work here.
     setState({ signInMethods: status.methods });
-    return session.me && signedIn(session.me);
+    return session.me && snapshot.signedIn(session.me);
   },
 
   async authStatus() {
@@ -182,17 +138,16 @@ const auth: AuthPart = {
     const result = method === "password"
       ? await call<{ me?: Me; needsCode?: boolean }>("POST", "/api/auth/login/password", { username, password })
       : await authenticatePasskey<{ me?: Me; needsCode?: boolean }>("login", username, method);
-    return result.needsCode ? "needs-code" : signedIn(result.me!);
+    return result.needsCode ? "needs-code" : snapshot.signedIn(result.me!);
   },
 
   async verifyCode(code) {
-    return signedIn((await call<{ me: Me }>("POST", "/api/auth/login/code", { code })).me);
+    return snapshot.signedIn((await call<{ me: Me }>("POST", "/api/auth/login/code", { code })).me);
   },
 
   async signOut() {
     await call<void>("POST", "/api/auth/logout", {});
-    stopRefresh();
-    hydrate({ passkeys: [], devices: [], users: [], sessions: [], history: [], events: [], streamStats: {}, releases: null });
+    snapshot.end();
   },
 
   async createAccount(name, username, password, code) {
@@ -202,7 +157,7 @@ const auth: AuthPart = {
         ? (await call<{ me: Me }>("POST", "/api/auth/setup/password", { name, username, password, setupCode })).me
         : (await call<{ me: Me }>("POST", "/api/auth/setup/verify", await register("/api/auth/setup", { name, username, setupCode }, "passkey"))).me;
       forgetSetupCode();
-      return signedIn(me);
+      return snapshot.signedIn(me);
     } catch (e) {
       // A code from an old link: forget it so the page asks for the current one.
       if ((e as { setupCodeNeeded?: boolean }).setupCodeNeeded) forgetSetupCode();
@@ -216,7 +171,7 @@ const auth: AuthPart = {
 
   async addPasskey(name, kind) {
     const body = await register("/api/passkeys", { kind, name }, kind, name);
-    show(await call<ServerSettings>("POST", "/api/passkeys/verify", body));
+    await show(call("POST", "/api/passkeys/verify", body));
   },
 
   async renamePasskey(id, name) {
@@ -228,10 +183,10 @@ const auth: AuthPart = {
   },
 
   async changePassword(current, next) {
-    if (getState().me?.primaryOwner) show(await call<ServerSettings>("PUT", "/api/password", { current, next }));
+    if (getState().me?.primaryOwner) await show(call("PUT", "/api/password", { current, next }));
     else {
       await call("PUT", "/api/member/password", { current, next });
-      show(await call<ServerSettings>("GET", "/api/auth/settings"));
+      await show(call("GET", "/api/auth/settings"));
     }
   },
 
@@ -240,11 +195,11 @@ const auth: AuthPart = {
   },
 
   async confirmAuthenticator(code) {
-    show(await call<ServerSettings>("POST", "/api/totp/verify", { code }));
+    await show(call("POST", "/api/totp/verify", { code }));
   },
 
   async disableAuthenticator() {
-    show(await call<ServerSettings>("DELETE", "/api/totp"));
+    await show(call("DELETE", "/api/totp"));
   },
 
   async checkForUpdates() {
@@ -254,62 +209,16 @@ const auth: AuthPart = {
   },
 };
 
-let refresh: ReturnType<typeof setInterval> | undefined;
-let generation = 0;
-let polling = false;
-export async function dashboard() {
-  const request = ++generation;
-  const data = await call<Partial<ServerData>>("GET", "/api/dashboard");
-  if (request !== generation) return;
-  hydrate(data);
-  markReachable();
-  refresh ??= setInterval(async () => {
-    if (document.visibilityState !== "visible" || polling) return;
-    const id = generation;
-    polling = true;
-    try {
-      const response = await fetch("/api/dashboard", { cache: "no-store", signal: AbortSignal.timeout(8000) });
-      if (id !== generation) return;
-      if (response.status === 401) {
-        stopRefresh();
-        setState({ me: null, authSettings: null, dialog: { kind: null, payload: {} }, devices: [], users: [], otherDevices: [], waiting: 0,
-          history: [], events: [], sessions: [], releases: null, passkeys: [], streamStats: {}, hostInfo: [], services: [] });
-        return;
-      }
-      if (response.status === 403) {
-        const reason = await response.json() as { pendingApproval?: boolean };
-        if (reason.pendingApproval) {
-          const session = await call<{ me: Me | null }>("GET", "/api/auth/session");
-          if (id === generation && session.me?.pendingApproval) setState({ me: await signedIn(session.me) });
-        }
-      }
-      if (!response.ok) { if (response.status >= 500) markUnreachable(); return; }
-      const fresh = await response.json() as Partial<ServerData>;
-      if (id === generation) { hydrate(fresh); markReachable(); }
-    } catch {
-      // Keep the last snapshot during an outage, and let the shell say how old it is.
-      if (id === generation) markUnreachable();
-    }
-    finally { polling = false; }
-  }, 5000);
-}
-
-function stopRefresh() {
-  ++generation;
-  clearInterval(refresh);
-  refresh = undefined;
-}
-
 async function change(method: string, path: string, body?: unknown) {
   await call(method, path, body);
-  await dashboard();
+  await snapshot.refresh();
 }
 
 async function changePermissions(method: string, path: string, body?: unknown) {
   // Narrowing goes through at once. Widening may ask the owner to confirm it's them first.
   await withStepUp(() => call(method, path, body));
   // A successful write must not be retried because the subsequent snapshot could not load.
-  await dashboard().catch(error => failed("Couldn't refresh the dashboard after updating permissions", error));
+  await snapshot.refresh().catch(error => failed("Couldn't refresh the dashboard after updating permissions", error));
 }
 
 /** Asks the server whether this session may still do something on the device. Every request and message is checked again there. */
@@ -329,40 +238,36 @@ export async function setSessionAccess(sessionId: string, level: Access): Promis
 
 const devices = {
   setSessionAccess,
-  refreshDashboard: dashboard,
+  refreshDashboard: snapshot.refresh,
   approveInvite: (id, userId) => withStepUp(() => change("POST", "/api/invitations/" + encodeURIComponent(id) + "/approve", { userId })),
   declineInvite: (id, userId) => change("POST", "/api/grants/" + encodeURIComponent(id) + "/decline", { userId }),
   async changeUsername(username) {
     const result = await withStepUp(() => call<{ username: string }>("PUT", "/api/account/username", { username }),
       "Changing your username changes how you sign in, so confirm your identity first.");
-    const session = await call<{ me: Me | null }>("GET", "/api/auth/session");
-    if (session.me) setState({ me: session.me });
-    await dashboard();
+    await snapshot.keep(call<{ me: Me | null }>("GET", "/api/auth/session"), ({ me }) => (me ? { me } : {}));
+    await snapshot.refresh();
     return result.username;
   },
   async renameUser(accountId, username) {
     const result = await withStepUp(() => call<{ username: string }>("PUT", "/api/users/" + encodeURIComponent(accountId) + "/username", { username }),
       "Changing someone's username changes how they sign in, so confirm your identity first.");
-    await dashboard();
+    await snapshot.refresh();
     return result.username;
   },
   async deleteOwnAccount(confirm) {
     await withStepUp(() => call("DELETE", "/api/account", { confirm }), DELETING);
-    stopRefresh();
-    hydrate({ passkeys: [], devices: [], users: [], sessions: [], history: [], events: [], streamStats: {}, releases: null });
-    setState({ me: null });
+    snapshot.end();
   },
   async deleteUser(accountId, confirm) {
     await withStepUp(() => call("DELETE", "/api/users/" + encodeURIComponent(accountId), { confirm }), DELETING);
-    await dashboard();
+    await snapshot.refresh();
   },
   checkAllowed,
   async transferOwnership(userId, confirm) {
     // The typed username is the confirmation: the page asks for it before this is called.
-    const result = await withStepUp(() => call<{ me: Me | null }>("POST", "/api/owner/transfer", { userId, confirm }),
-      "Handing over ownership is lasting, so confirm your identity first.");
-    if (result.me) setState({ me: result.me });
-    await dashboard();
+    await snapshot.keep(withStepUp(() => call<{ me: Me | null }>("POST", "/api/owner/transfer", { userId, confirm }),
+      "Handing over ownership is lasting, so confirm your identity first."), ({ me }) => (me ? { me } : {}));
+    await snapshot.refresh();
   },
   createPairingCode: removeAfter => withStepUp(() => call("POST", "/api/devices/codes", { removeAfter }),
     "Whoever uses this code pairs a device with your dashboard, so confirm your identity first."),
@@ -381,14 +286,12 @@ const devices = {
   saveDevicePolicy: (id, policy) => changePermissions("PUT", "/api/devices/" + encodeURIComponent(id) + "/policy", policy),
   saveUserPermissions: (id, edits) => changePermissions("PUT", "/api/users/" + encodeURIComponent(id) + "/permissions", edits),
   async savePreferences(settings) {
-    const personal = await call<PersonalSettings>("PUT", "/api/preferences", settings);
-    hydrate({ personal, server: getState().server });
-    // Dates stored as text (a passkey's "added" and "last used") follow the clock too.
+    await snapshot.keep(call<PersonalSettings>("PUT", "/api/preferences", settings), (personal) => ({ personal }));
   },
   saveServer: settings => withStepUp(() => change("PUT", "/api/settings", settings), "Asking for your passkey less often needs a recent sign-in."),
   async inviteUser(req) {
     const result = await withStepUp(() => call<{ url: string; pin: string }>("POST", "/api/invitations", req));
-    await dashboard();
+    await snapshot.refresh();
     return result;
   },
   listInvitations: async () => (await call<{ invitations: OutgoingInvitation[] }>("GET", "/api/invitations")).invitations,

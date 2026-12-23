@@ -9,7 +9,7 @@ import { ArrowCircleUpIcon, ArrowClockwiseIcon, WarningCircleIcon } from "@phosp
 import { CHANNELS, CHANNEL_INFO, buildLabel, isChannel, parseNotes, type Channel, type Inline } from "@remote/shared/releases";
 import { SettingRow, SettingsSection } from "./common";
 import { call, withStepUp } from "../lib/remote-backend";
-import { actions, setState, useStore } from "../lib/store";
+import { actions, getState, snapshot, useStore } from "../lib/store";
 import { formatDate, formatDateTime, formatTime } from "../lib/clock";
 import type { Release, ReleaseCheck } from "../lib/types";
 import { isAdmin } from "../lib/access";
@@ -26,11 +26,10 @@ function checkedWhen(ms: number | undefined) {
 
 /** Asks GitHub again now, whether or not automatic checks are on. The server limits how often. */
 async function refreshUpdates() {
-  try {
-    setState({ releases: await call<ReleaseCheck>("POST", "/api/update/check") });
-  } catch (e) {
-    setState((s) => ({ releases: { current: s.releases?.current ?? "", releases: [], checkedAt: Date.now(), error: e instanceof Error ? e.message : String(e) } }));
-  }
+  await snapshot.keep(
+    call<ReleaseCheck>("POST", "/api/update/check").catch((e): ReleaseCheck => ({ current: getState().releases?.current ?? "", releases: [], checkedAt: Date.now(), error: e instanceof Error ? e.message : String(e) })),
+    (releases) => ({ releases }),
+  );
 }
 
 /** Asks the server for new releases while the Owner or an Admin is signed in (remote-backend skips Users). Renders nothing. */
@@ -215,7 +214,7 @@ function ChannelSection({ locked }: { locked: boolean }) {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   useEffect(() => {
-    if (!locked && !check?.channel) void call<ReleaseCheck>("GET", "/api/update").then((releases) => setState({ releases }), () => {});
+    if (!locked && !check?.channel) void snapshot.keep(call<ReleaseCheck>("GET", "/api/update"), (releases) => ({ releases })).catch(() => {});
   }, []);
   const channel: Channel = check?.channel ?? "stable";
   const build = check?.buildChannel;
@@ -227,7 +226,7 @@ function ChannelSection({ locked }: { locked: boolean }) {
     try {
       // A less stable channel needs a recent sign-in; the server asks and this retries once after confirming.
       const put = () => call<ReleaseCheck>("PUT", "/api/update/channel", { channel: value });
-      setState({ releases: await withStepUp(put, "Following less tested releases needs a recent sign-in.") });
+      await snapshot.keep(withStepUp(put, "Following less tested releases needs a recent sign-in."), (releases) => ({ releases }));
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {

@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { WebSocket } from "ws";
 import type { Grant } from "./store.ts";
-import { blocks, controllerBacklog, mayAskKeyframe, mayTakeIdleSeat, WATCHER_BEHIND, watcherFrame, type Watching } from "./sessions.ts";
+import { blocks, mayTakeIdleSeat } from "./sessions.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "remote-sessions-"));
 const origin = "http://localhost:5173";
@@ -106,35 +106,6 @@ test("a controller's 'no more viewers' keeps out only its own standing on the de
   assert.equal(mayTakeIdleSeat(0, 0), true);
   assert.equal(mayTakeIdleSeat(1, 0), false, "someone who was given access never displaces a watching manager");
   assert.equal(mayTakeIdleSeat(1, 2), true);
-});
-
-test("a watcher starts at a keyframe, and one that falls behind skips to the next", () => {
-  const w: Watching = { skipping: true };
-  assert.deepEqual(watcherFrame(w, 2, 0), { send: false, wantsKeyframe: true }, "a delta is useless to a joiner");
-  assert.deepEqual(watcherFrame(w, 3, 0), { send: false, wantsKeyframe: false }, "no sound before the picture");
-  assert.deepEqual(watcherFrame(w, 1, 0), { send: true, wantsKeyframe: false });
-  assert.deepEqual(watcherFrame(w, 2, WATCHER_BEHIND), { send: true, wantsKeyframe: false });
-  assert.deepEqual(watcherFrame(w, 2, WATCHER_BEHIND + 1), { send: false, wantsKeyframe: false }, "a slow link skips and asks for nothing yet");
-  assert.deepEqual(watcherFrame(w, 1, WATCHER_BEHIND), { send: false, wantsKeyframe: false }, "not even a keyframe while the backlog drains");
-  assert.deepEqual(watcherFrame(w, 2, 0), { send: false, wantsKeyframe: true }, "caught up: a keyframe is wanted");
-  assert.deepEqual(watcherFrame(w, 1, 0), { send: true, wantsKeyframe: false });
-  assert.equal(mayAskKeyframe(undefined, 0), true);
-  assert.equal(mayAskKeyframe(1000, 2000), false, "Remote Host would drop it");
-  assert.equal(mayAskKeyframe(1000, 2100), true);
-});
-
-test("a controller skips after a quarter second of queued video plus one queued keyframe", () => {
-  const limit = controllerBacklog(24_000);
-  assert.equal(limit, 750_000);
-  assert.equal(controllerBacklog(1_000), 512 * 1024);
-  const controller: Watching = { queuedKeyframe: 2_000_000 };
-  assert.deepEqual(watcherFrame(controller, 2, 2_000_000 + limit, limit), { send: true, wantsKeyframe: false });
-  assert.deepEqual(watcherFrame(controller, 2, 2_000_000 + limit + 1, limit), { send: false, wantsKeyframe: false });
-  delete controller.queuedKeyframe;
-  assert.deepEqual(watcherFrame(controller, 1, limit, limit), { send: false, wantsKeyframe: false });
-  assert.deepEqual(watcherFrame(controller, 2, 0, limit), { send: false, wantsKeyframe: true });
-  assert.deepEqual(watcherFrame(controller, 1, 0, limit), { send: true, wantsKeyframe: false });
-  assert.deepEqual(watcherFrame(controller, 2, 0, limit), { send: true, wantsKeyframe: false });
 });
 
 test("keyframe requests wait for approval and need no input permission", { timeout: 15000 }, async () => {

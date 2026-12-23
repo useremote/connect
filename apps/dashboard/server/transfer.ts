@@ -371,15 +371,11 @@ export function viewerTransfer(session: object, data: RawData, binary: boolean):
   return relay.fromViewer(buffer, binary);
 }
 
-/** A host text frame, if it is a transfer message. Handled (or dropped) when it returns true. */
-export function hostTransfer(session: object | undefined, sessionId: string | undefined, data: Buffer): boolean {
-  if (data.length > MAX_CONTROL_BYTES || data[0] !== 0x7b) return false;
-  let raw: { op?: unknown; id?: unknown; msg?: unknown };
-  try { raw = JSON.parse(data.toString()); } catch { return false; }
-  if (raw?.op !== "transfer") return false;
-  const msg = parseMessage(raw.msg);
-  if (msg && session && raw.id === sessionId) relays.get(session)?.fromHost(msg);
-  return true;
+/** A transfer reply belongs only to the stream named by the host. */
+export function hostTransfer(session: { id: string } | undefined, message: { id?: unknown; msg?: unknown }) {
+  if (!session || message.id !== session.id) return;
+  const msg = parseMessage(message.msg);
+  if (msg) relays.get(session)?.fromHost(msg);
 }
 
 /** Bytes the session's relay has queued for its host, for the input backlog guard. */
@@ -387,11 +383,8 @@ export function transferBacklog(session: object) {
   return relays.get(session)?.hostBacklog ?? 0;
 }
 
-/** A host binary frame for the session, from its type byte on. Returns true when it was a transfer frame. */
-export function hostTransferFrame(session: object, frame: Buffer): boolean {
-  if (frame[0] !== FRAME_DOWN) return false;
+export function hostTransferFrame(session: object, frame: Buffer) {
   relays.get(session)?.fromHostFrame(frame);
-  return true;
 }
 
 /** The largest viewer frame: a full clipboard as JSON, or a file chunk. Input lines keep their own limit. */

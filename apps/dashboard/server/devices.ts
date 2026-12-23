@@ -1,7 +1,7 @@
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, Server } from "node:http";
 import { WebSocket, WebSocketServer } from "ws";
-import { allowedInput, ENGINE_STATS_MAX, type EngineMode, readDecoders, readEncoders, readEngineStats, streamConfig, STREAM_RESTART_CLOSE, type EncoderReport } from "@remote/engine-client";
+import { allowedInput, ENGINE_STATS_MAX, type EngineMode, readDecoders, readEngineStats, streamConfig, STREAM_RESTART_CLOSE } from "@remote/engine-client";
 import { config } from "./config.ts";
 import { checkSameOrigin, cookies, HttpError, jsonBody, send, text, type Routes } from "./http.ts";
 import { BRIDGE_PROTOCOL } from "@remote/shared/releases";
@@ -13,37 +13,24 @@ import { mayManage } from "./accounts.ts";
 import { checkedSettings, preferences, viewerSettings } from "./settings.ts";
 import { activity, beginStream, clientAddress, clientName, finishStream, recoverStreams, records, recordEmergencyLock, type RecordsView } from "./activity.ts";
 import { approvalRoutes, mayApprove, syncApprovals, waitingAccounts } from "./invites.ts";
-import { closeRelay, hostTransfer, hostTransferFrame, openRelay, transferBacklog, viewerTransfer, VIEWER_MAX_PAYLOAD } from "./transfer.ts";
-import { powerHost, powerMessage } from "./power.ts";
-import { wakeHost, wakeMessage } from "./wake.ts";
-import { revalidateTerminals, terminalHost, terminalMessage, terminalServer, terminalUpgrade } from "./terminal.ts";
-import { filesDenied, filesFrame, filesHost, filesMessage, filesServer, filesUpgrade, revalidateFiles } from "./files.ts";
+import { viewDisplays } from "@remote/shared/displays";
+import { Close, connectedHost, hosts, type Host } from "./host-state.ts";
+import { connectHost, HEARTBEAT_MS, hostRtt, probeHost } from "./host-link.ts";
+import { canEdit, isPortraitDisplay, readSecure, type Health, type HostLevel, type SecureDesktop, type System } from "./host-health.ts";
+import { closeRelay, openRelay, transferBacklog, viewerTransfer, VIEWER_MAX_PAYLOAD } from "./transfer.ts";
+import { revalidateTerminals, terminalServer, terminalUpgrade } from "./terminal.ts";
+import { filesDenied, filesServer, filesUpgrade, revalidateFiles } from "./files.ts";
 import { backgroundTune, focusStage, focusTimings, fullTune, HELD_REASON, Holds, readTune, sameTune, type Tune, type TuneCeiling } from "../src/lib/stream-focus.ts";
 import { adminsAddDevices, enrollUpgrade, mayAddDevices, pairingRoutes, removeAfterLabel, REMOVE_AFTER, type RemoveAfter } from "./pairing.ts";
 import { notify, pending, resolve } from "./notifications.ts";
-import { blocks, controllerBacklog, mayAskKeyframe, mayTakeIdleSeat, watcherFrame, type Media, type Seat, type Watching } from "./sessions.ts";
+import { keyframeRequests, viewerDelivery } from "./viewer-delivery.ts";
+import { blocks, mayTakeIdleSeat, type Media, type Seat } from "./sessions.ts";
 import { accessUntil, capabilities, devicePermissionRoutes, fullAccess, managesDevice, maxAccess, mayTerminal, permissionsFor, permitsLine, policy, type Capabilities } from "./permissions.ts";
 import { testValue } from "./testing.ts";
-import { readCode, uacEnroll, uacFrame, uacHost, uacLink, uacMessage, uacRemoved, uacState, type Outcome, type Prompt } from "./uac.ts";
-
-// Close codes a viewer acts on. Only "host offline" and "access changed" are worth reconnecting after.
-export const Close = {
-  ended: 4001, // stopped, revoked, expired or idle
-  denied: 4003, // refused, or approval denied
-  accessChanged: 4005, // the person's maximum fell below this session's mode: reconnect, and the server lowers the mode
-  busy: 4009,
-  hostOffline: 4012,
-  /** The live stream ended because the tab stayed in the background. The session is held for that person. */
-  away: 4013,
-  /** The shared stream this viewer watched or controlled restarted (its controller left or was taken over): connect again, as a viewer or the new controller. */
-  rejoin: 4014,
-  // To the host app.
-  replaced: 4000,
-  removed: 4401, // credential revoked: forget it
-} as const;
+import { readCode, uacEnroll, uacLink, uacRemoved, uacState, type Outcome, type Prompt } from "./uac.ts";
 
 /** `access` is this session's mode: the one the viewer chose, lowered to their maximum. `pending` holds a stream waiting for the owner. */
-type Viewer = Watching & { /** What the person at the computer allowed when it asks before each connection. */ consent?: { clipboard: boolean; elevated: boolean }; /** Whether they have Administrative access to the device (the host is told). */ admin: boolean; /** Whether they manage the device: they need no approval, and may read statistics and switch the virtual display. */ manager: boolean; user: string; /** The viewer's permanent account id, fixed at connect so a later revocation can't change it. */ person: string; /** Whether they own the device: their place is held for as long as their tab stays away. */ primary: boolean; device: string; /** The server's journal key (Owner.id), not an account. */ owner: string; lastSwitch?: number; /** When this viewer last asked to switch the virtual display. */ lastVirtual?: number; /** When this viewer last asked for engine statistics. */ lastStats?: number; socket: WebSocket; token: string; deviceId: string; access: Access; id: string; prefix: Buffer; started: number; lastInput: number; until: number; client: string; ip: string;
+type Viewer = { delivery: ReturnType<typeof viewerDelivery>; /** What the person at the computer allowed when it asks before each connection. */ consent?: { clipboard: boolean; elevated: boolean }; /** Whether they have Administrative access to the device (the host is told). */ admin: boolean; /** Whether they manage the device: they need no approval, and may read statistics and switch the virtual display. */ manager: boolean; user: string; /** The viewer's permanent account id, fixed at connect so a later revocation can't change it. */ person: string; /** Whether they own the device: their place is held for as long as their tab stays away. */ primary: boolean; device: string; /** The server's journal key (Owner.id), not an account. */ owner: string; lastSwitch?: number; /** When this viewer last asked to switch the virtual display. */ lastVirtual?: number; /** When this viewer last asked for engine statistics. */ lastStats?: number; socket: WebSocket; token: string; deviceId: string; access: Access; id: string; prefix: Buffer; started: number; lastInput: number; until: number; client: string; ip: string;
   /** When the account file and permissions were last checked for this stream (permitted). */
   checked?: { stamp: string; at: number };
   inputGraceUntil?: number; grantId?: string; approved?: Access; caps: Capabilities; pending?: { codec: string; options: string; displayId: unknown; expires: number; /** Waiting for the person at the computer, not an administrator. */ local?: true };
@@ -61,96 +48,12 @@ type Viewer = Watching & { /** What the person at the computer allowed when it a
   watcher?: true;
   /** The codec the host stream runs, set when it starts: joiners decode the same stream. */
   codec?: string };
-/** `uptime` is the host computer's. Engine and app uptimes come from hosts that report them. */
-/** `codecs` is what the host's engine encodes, from hosts that report it. */
-type LocalAllow = Pick<Capabilities, "input" | "elevated" | "displays" | "audio">;
-/** The host computer's machine-wide ceiling (apps/desktop/src/level.rs), from hosts that report it. */
-export type HostLevel = "view" | "control" | "administrative";
-type Health = { /** The computer asks its person before each connection (apps/desktop/src/consent.rs). */ askFirst?: boolean; level?: HostLevel; restrictedFiles?: boolean; liveAccess?: boolean; localAllow?: LocalAllow; enabled: boolean; uptime: number; engineUptime?: number; appUptime?: number; cpu?: number; memory?: number; monitors: { id: number; name: string; hdr?: boolean; primary?: boolean }[]; codecs?: EncoderReport; /** The host takes `tune` lines: bitrate, frame rate and picture size on a running stream. */ liveTune?: boolean;
-  /** The virtual display the owner may switch, from hosts that offer it (apps/desktop/src/virtual_display.rs). */
-  virtualDisplay?: VirtualDisplay;
-  /** Administrative sessions work: Remote Host allows them, and the helper that takes their input can be reached (uac.ts). */
-  adminInput?: boolean;
-  /** The helper for Windows permission prompts is installed there. */
-  permissionPrompts?: boolean;
-  /** The Windows screen that takes no remote input now. The host pauses it, and so does this server (setSecure). */
-  secureDesktop?: SecureDesktop | null };
-const SECURE_DESKTOPS = ["uac", "locked", "other"] as const;
-type SecureDesktop = typeof SECURE_DESKTOPS[number];
-const readSecure = (value: unknown): SecureDesktop | null => SECURE_DESKTOPS.find(s => s === value) ?? null;
-import { viewDisplays, type Screen as DisplayRow } from "@remote/shared/displays";
-function integer(n: unknown, min: number, max: number): n is number {
-  return typeof n === "number" && Number.isInteger(n) && n >= min && n <= max;
-}
-function displayRows(rows: unknown): rows is DisplayRow[] {
-  return Array.isArray(rows) && rows.length <= 64 && new Set(rows.map(r => r?.id)).size === rows.length &&
-    rows.every(r => integer(r?.id, 1, 65535) && typeof r.virtualized === "boolean" &&
-      integer(r.x, -32767, 32767) && integer(r.y, -32767, 32767) && integer(r.width, 1, 16384) &&
-      integer(r.height, 1, 16384) && integer(r.hz, 1, 1000) && integer(r.rotation, 0, 3) &&
-      (r.stream == null || integer(r.stream, 0, 63)));
-}
-function canEdit(raw: string, offer: VirtualDisplay) {
-  const screens = offer.screens;
-  if (!screens || /[\r\n]/.test(raw)) return false;
-  const enabled = offer.state !== "unavailable" && !offer.reason;
-  let change;
-  try { change = JSON.parse(raw); } catch { return false; }
-  if (change === "add") return enabled && screens.length < 64;
-  if (!change || Object.keys(change).length !== 1) return false;
-  if (integer(change.remove, 1, 65535)) return enabled && screens.length > 1 &&
-    screens.some(r => r.id === change.remove && r.virtualized);
-  const rows: unknown = change.arrange;
-  return displayRows(rows) && rows.length > 0 && rows.every(r => screens.some(s =>
-    s.id === r.id && s.virtualized === r.virtualized && (s.virtualized ? enabled && virtualSize(r, s) : s.rotation === r.rotation)));
-}
-/** The driver's bounds for a virtual display's mode (display-modes.ts MODE_MIN, MODE_MAX; layout.rs on the host). */
-const VIRTUAL_MIN = 480, VIRTUAL_MAX = 4096;
-/** A virtual display keeps its size (or the same size turned), or takes a new one inside the driver's bounds. */
-function virtualSize(r: DisplayRow, s: DisplayRow) {
-  const kept = (r.width === s.width && r.height === s.height) || (r.width === s.height && r.height === s.width);
-  return kept || [r.width, r.height].every(n => n >= VIRTUAL_MIN && n <= VIRTUAL_MAX);
-}
-/** `driver` is how Windows has the host's driver (virtual_display.rs Driver::name). */
-type VirtualDisplay = { screens?: DisplayRow[]; reason?: string; error?: string; state: "on" | "off" | "unavailable"; mode?: string; savedMode?: string; modes: string[];
-  driver?: VirtualDriver };
-const VIRTUAL_DRIVERS = ["ready", "missing", "failed", "disabled", "restart"] as const;
-type VirtualDriver = typeof VIRTUAL_DRIVERS[number];
-const VIRTUAL_MODE = /^[1-9][0-9]{3}x[1-9][0-9]{2,3}@[1-9][0-9]{1,2}$/;
-/** Whether the display the stream starts on is turned upright: the sizes on offer are landscape and follow it. */
-function isPortraitDisplay(health: Health, id: number | undefined) {
-  const shape = id === undefined ? undefined : viewDisplays(health.monitors, health.virtualDisplay?.screens).find(d => d.id === String(id));
-  return !!shape && shape.height > shape.width;
-}
-function readVirtualDisplay(raw: unknown): VirtualDisplay | undefined {
-  const v = raw as { screens?: unknown; reason?: unknown; error?: unknown; state?: unknown; mode?: unknown; savedMode?: unknown; modes?: unknown; driver?: unknown } | undefined;
-  if (!v || (v.state !== "on" && v.state !== "off" && v.state !== "unavailable") || !Array.isArray(v.modes) || v.modes.length > 16 ||
-      !v.modes.every(m => typeof m === "string" && VIRTUAL_MODE.test(m))) return;
-  const modes = v.modes as string[];
-  const known = (m: unknown) => typeof m === "string" && modes.includes(m) ? m : undefined;
-  const message = (s: unknown) => typeof s === "string" ? s.slice(0, 240) : undefined;
-  return { state: v.state, mode: known(v.mode), savedMode: known(v.savedMode), modes,
-    screens: displayRows(v.screens) ? v.screens.map(({ id, virtualized, x, y, width, height, hz, rotation, stream }) =>
-      ({ id, virtualized, x, y, width, height, hz, rotation, stream })) : undefined,
-    reason: message(v.reason), error: message(v.error),
-    driver: VIRTUAL_DRIVERS.find(d => d === v.driver) };
-}
-/** What the host app says about itself. Kept after it disconnects, until the dashboard restarts. */
-type System = { os?: string; version?: string; hardware?: { processor?: string; graphics?: string; ramMiB?: number; engine?: string } };
-// Reuse the control socket heartbeat. Keep the host leg separate from viewer RTT.
-const hostTiming = new WeakMap<WebSocket, { sent: number; rtt?: number; measured?: number }>();
-function probeHost(socket: WebSocket) {
-  const timing = hostTiming.get(socket);
-  if (!timing) return socket.ping();
-  timing.sent = performance.now();
-  socket.ping(String(timing.sent));
-}
 /**
  * `viewer` holds the host stream: its id and prefix name the engine's stream, and it controls unless its mode is View.
  * `watchers` are View only participants sharing that stream. `media` is what a joiner is told about the picture, and
  * `restrict` is set while the controller keeps more viewers out (sessions.ts blocks).
  */
-type Host = { socket: WebSocket; identity?: DeviceIdentity; viewer?: Viewer; watchers: Viewer[]; media?: Media; askedKeyframe?: number; restrict?: { standing: Standing; person: string };
-  health?: Health; seen: number; credentialHash: string;
+export type StreamHost = { identity?: DeviceIdentity; viewer?: Viewer; watchers: Viewer[]; media?: Media; requestKeyframe: () => void; restrict?: { standing: Standing; person: string };
   /** No input for the helper until then: the person at the computer just answered whether a connection may start. */
   quietUntil?: number };
 const participantsOf = (host: Host) => host.viewer ? [host.viewer, ...host.watchers] : [...host.watchers];
@@ -166,35 +69,6 @@ function watcherCaps(caps: Capabilities): Capabilities {
   return { ...caps, input: false, elevated: false, displays: false, clipboard: false, files: false };
 }
 
-function healthReport(raw: string): (Health & System) | undefined {
-  let h: Health & System & { op: string; files?: { restricted?: boolean } };
-  try { h = JSON.parse(raw); } catch { return; }
-  if (h?.op !== "health" || typeof h.enabled !== "boolean" || !Number.isSafeInteger(h.uptime) || h.uptime < 0 ||
-      !Array.isArray(h.monitors) || h.monitors.length > 64 ||
-      !h.monitors.every((m, i) => m?.id === i && typeof m.name === "string" && m.name.length <= 100)) return;
-  const percent = (x?: number) => typeof x === "number" && x >= 0 && x <= 100 ? x : undefined;
-  const seconds = (x?: number) => Number.isSafeInteger(x) && x! >= 0 ? x : undefined;
-  const label = (x: unknown, max: number) => typeof x === "string" && x.trim() && x.length <= max && !/[\u0000-\u001f]/.test(x) ? x.trim() : undefined;
-  const local = h.localAllow;
-  const level = (["view", "control", "administrative"] as const).find(l => l === h.level);
-  // The level is the computer's ceiling: it narrows the allow list it came with, whatever that says.
-  const localAllow = local === undefined ? undefined : { input: local?.input === true && level !== "view",
-    elevated: local?.elevated === true && level !== "view" && level !== "control",
-    displays: local?.displays === true, audio: local?.audio === true };
-  return { level, localAllow, enabled: h.enabled, uptime: h.uptime, engineUptime: h.enabled ? seconds(h.engineUptime) : undefined, appUptime: seconds(h.appUptime),
-    cpu: percent(h.cpu), memory: percent(h.memory), monitors: h.monitors.map(({id, name, hdr, primary}) => ({id, name,
-      hdr: typeof hdr === "boolean" ? hdr : undefined, primary: primary === true ? true : undefined })),
-    hardware: { processor: label(h.hardware?.processor, 160), graphics: label(h.hardware?.graphics, 512),
-      ramMiB: seconds(h.hardware?.ramMiB), engine: label(h.hardware?.engine, 40)?.match(/^[a-f0-9]{40}$/i)?.[0] },
-    os: label(h.os, 100), version: label(h.version, 32), codecs: readEncoders((h as { codecs?: unknown }).codecs),
-    restrictedFiles: h.files?.restricted === true,
-    liveAccess: h.liveAccess === true,
-    askFirst: (h as { askFirst?: unknown }).askFirst === true,
-    liveTune: (h as { liveTune?: unknown }).liveTune === true,
-    adminInput: h.adminInput === true, permissionPrompts: (h as { permissionPrompts?: unknown }).permissionPrompts === true, secureDesktop: readSecure(h.secureDesktop),
-    virtualDisplay: readVirtualDisplay((h as { virtualDisplay?: unknown }).virtualDisplay) };
-}
-const hosts = new Map<string, Host>(); // by device id
 const systems = new Map<string, System>(); // by device id
 const denied = () => new HttpError(403, "You don't have access to this device.");
 const session = (req: IncomingMessage) => cookies(req)[config.sessionCookie];
@@ -626,129 +500,31 @@ function syncIdentity(host: Host, id: string, incoming: DeviceIdentity & { synce
 }
 
 function register(socket: WebSocket, deviceId: string, owner: string, name: string, credentialHash: string, ip: string) {
-  const previous = hosts.get(deviceId);
-  if (previous) {
-    stop(previous, Close.hostOffline);
-    previous.socket.close(Close.replaced, "Replaced by a new connection");
-  }
-  const host: Host = { socket, watchers: [], seen: Date.now(), credentialHash };
-  activity(owner, name, "Device", "Connected", name, deviceId, ip);
-  presence(deviceId, name, true);
-  const timing: NonNullable<ReturnType<typeof hostTiming.get>> = { sent: -1 };
-  hostTiming.set(socket, timing);
-  socket.on("pong", data => {
-    host.seen = Date.now();
-    if (timing.sent < 0 || data.toString() !== String(timing.sent)) return;
-    timing.measured = performance.now();
-    timing.rtt = Math.round(timing.measured - timing.sent);
-    timing.sent = -1;
-  });
-  hosts.set(deviceId, host);
-  powerHost(deviceId, socket, credentialHash);
-  wakeHost(deviceId, socket, credentialHash);
-  terminalHost(deviceId, socket, credentialHash);
-  uacHost(deviceId, socket, {
-    lease: () => {
-      const viewer = host.viewer;
-      return !!viewer && administrative(viewer) && Date.now() >= (host.quietUntil ?? 0) && !participantsOf(host).some(v => v.pending?.local) &&
-        !!permitted(host, viewer) && host.viewer === viewer && administrative(viewer);
+  const host = connectHost(deviceId, socket, credentialHash, {
+    uac: {
+      lease: () => {
+        const viewer = host.viewer;
+        return !!viewer && administrative(viewer) && Date.now() >= (host.quietUntil ?? 0) && !participantsOf(host).some(v => v.pending?.local) &&
+          !!permitted(host, viewer) && host.viewer === viewer && administrative(viewer);
+      },
+      ready: ready => {
+        if (ready || !host.health) return;
+        host.health.adminInput = withoutHelper();
+        if (host.viewer) recheck(host, host.viewer);
+      },
+      prompt: (prompt, isNew) => promptOpened(deviceId, name, prompt, isNew),
+      closed: (prompt, outcome) => promptClosed(deviceId, name, prompt, outcome),
     },
-    ready: ready => {
-      if (ready || !host.health) return;
-      host.health.adminInput = withoutHelper();
-      if (host.viewer) recheck(host, host.viewer);
+    requestKeyframe: keyframeRequests(() => {
+      if (host.viewer && socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ op: "keyframe", id: host.viewer.id }));
+    }),
+    stop: h => stop(h, Close.hostOffline),
+    presence(online) {
+      activity(owner, name, "Device", online ? "Connected" : "Disconnected", name, deviceId, ip);
+      presence(deviceId, name, online);
     },
-    prompt: (prompt, isNew) => promptOpened(deviceId, name, prompt, isNew),
-    closed: (prompt, outcome) => promptClosed(deviceId, name, prompt, outcome),
-  });
-  filesHost(deviceId, socket, credentialHash, () => hosts.get(deviceId)?.health?.localAllow?.input);
-  // The protocol lets the host app offer only updates this dashboard can serve.
-  socket.send(JSON.stringify({ op: "paired", protocol: BRIDGE_PROTOCOL }));
-  probeHost(socket);
-  socket.on("close", () => {
-    stop(host, Close.hostOffline);
-    if (hosts.get(deviceId) === host) {
-      hosts.delete(deviceId);
-      activity(owner, name, "Device", "Disconnected", name, deviceId, ip);
-      presence(deviceId, name, false);
-    }
-  });
-  socket.on("message", (data, binary) => {
-    if (hosts.get(deviceId) !== host || socket.readyState !== WebSocket.OPEN) return;
-    if (binary && Buffer.isBuffer(data)) {
-      if (uacFrame(deviceId, socket, data)) return;
-      // File manager downloads (files.ts) carry their own session id and need no stream.
-      if (filesFrame(deviceId, socket, data)) return;
-      const viewer = host.viewer;
-      // Nothing reaches a viewer still waiting for approval.
-      if (!viewer || viewer.pending || data.length < 18 || data.compare(viewer.prefix, 0, 16, 0, 16) !== 0) return;
-      if (Date.now() >= viewer.until && !recheck(host, viewer)) return;
-      // Records of the shared stream go to the controller and to every viewer whose access still stands.
-      const audience = () => [viewer, ...host.watchers.filter(w => !w.pending && (Date.now() < w.until || recheck(host, w)))];
-      const record = data.subarray(16);
-      if (data[16] === 4) {
-        if (data.length !== 21) return;
-        (host.media ??= {}).display = record;
-        for (const v of audience()) if (v.socket.readyState === WebSocket.OPEN) v.socket.send(JSON.stringify({ displayId: data.readInt32BE(17) }));
-        return;
-      }
-      if (data[16] === 5) {
-        // Engine statistics (type 5), asked for by the stats overlay. Like a host's encoders and load, they are for the
-        // device's managers: other viewers never ask, and a record that reaches one anyway goes no further.
-        if (!viewer.manager || data.length > 17 + ENGINE_STATS_MAX || viewer.socket.readyState !== WebSocket.OPEN) return;
-        let engineStats;
-        try { engineStats = readEngineStats(JSON.parse(data.subarray(17).toString("utf8"))); } catch { /* malformed: dropped */ }
-        if (engineStats) viewer.socket.send(JSON.stringify({ engineStats }));
-        return;
-      }
-      if (data[16] === 6) {
-        if (data.length !== 18 || data[17] > 2) return;
-        (host.media ??= {}).color = record;
-        for (const v of audience()) if (v.socket.readyState === WebSocket.OPEN)
-          v.socket.send(JSON.stringify({ colorFormat: data[17] === 1 ? "hdr" : data[17] === 2 ? "444" : "sdr" }));
-        return;
-      }
-      // Clipboard and file transfer are the controller's alone.
-      if (hostTransferFrame(viewer, record)) return;
-      for (const v of audience()) {
-        if (v.socket.readyState !== WebSocket.OPEN) continue;
-        const type = data[16]!;
-        const backlog = v.socket.bufferedAmount;
-        // Audio frames are dropped here when privacy blocks sound, so hosts that ignore permissions still send none on.
-        if (type === 3 && !v.caps.audio) continue;
-        if (v.watcher) {
-          const frame = watcherFrame(v, type, backlog);
-          if (frame.wantsKeyframe) askKeyframe(host, viewer);
-          if (!frame.send) continue;
-          if (backlog > 8_388_608) { stop(host, Close.ended, "Viewer too slow", v); continue; }
-        } else if (type === 1 || type === 2) {
-          const limit = controllerBacklog(v.ceiling.kbps);
-          const frame = watcherFrame(v, type, backlog, limit);
-          if (frame.wantsKeyframe) askKeyframe(host, viewer);
-          if (!frame.send) continue;
-          // Allow one keyframe's worth of headroom until its write completes so that frame cannot
-          // immediately restart recovery.
-          if (type === 1 && v.queuedKeyframe === undefined) {
-            v.queuedKeyframe = record.length;
-            v.socket.send(record, () => { delete v.queuedKeyframe; });
-            continue;
-          }
-        } else if (backlog > 8_388_608) {
-          continue;
-        }
-        v.socket.send(record);
-      }
-      return;
-    }
-    // Clipboard and file messages have their own size limit and checks (transfer.ts).
-    // A deadline recheck may end the stream, but the message itself (health, unpair, power result) is still handled.
-    if (!binary && host.viewer && Date.now() >= host.viewer.until) recheck(host, host.viewer);
-    if (!binary && Buffer.isBuffer(data) && hostTransfer(host.viewer, host.viewer?.id, data)) return;
-    // File manager messages (files.ts) have their own size limit: a folder listing can be long. Health reports go on.
-    if (!binary && Buffer.isBuffer(data) && filesMessage(deviceId, socket, data)) return;
-    if (binary || !Buffer.isBuffer(data) || data.length > 16384) return socket.close(Close.denied);
-    const message = data.toString();
-    if (message === "unpair") {
+    recheck: viewer => recheck(host, viewer),
+    unpair() {
       try {
         update(d => {
           const dev = d.devices.find(x => x.id === deviceId && x.credentialHash === host.credentialHash);
@@ -759,18 +535,10 @@ function register(socket: WebSocket, deviceId: string, owner: string, name: stri
         activity(owner, name, "Pairing", "Unpaired from computer", name, deviceId, ip);
         revalidate();
       } catch { socket.close(1011, "Unpair failed"); }
-      return;
-    }
-    if (uacMessage(deviceId, socket, message)) return;
-    // Power answers, and the actions a health report offers (power.ts). Terminal messages (terminal.ts).
-    if (powerMessage(deviceId, socket, message)) return;
-    if (wakeMessage(deviceId, socket, message)) return; // relay answers, and network details in health reports (wake.ts)
-    if (terminalMessage(deviceId, socket, message)) return;
-    const report = healthReport(message);
-    if (report) {
-      const identity = JSON.parse(message).identity;
+    },
+    health(report, identity) {
       if (identity && typeof identity === "object") {
-        try { syncIdentity(host, deviceId, identity); }
+        try { syncIdentity(host, deviceId, identity as DeviceIdentity & { synced: boolean }); }
         catch { return socket.close(1011, "Could not sync device"); }
       }
       const { os, version, hardware, ...health } = report;
@@ -782,59 +550,78 @@ function register(socket: WebSocket, deviceId: string, owner: string, name: stri
       setSecure(host, deviceId, name, secureDesktop);
       host.seen = Date.now();
       if (!health.enabled) stop(host, Close.ended, "Engine stopped");
-      return;
-    }
-    if (message.startsWith("{")) {
-      try {
-        const reply = JSON.parse(message);
-        // The person at the computer answered "Ask me before each connection" (attach, askLocally).
-        if (reply?.op === "consent") {
-          // Each participant's connection is asked about on its own: the controller's stream, or a viewer joining it.
-          const viewer = participantsOf(host).find(v => v.id === reply.id);
-          if (!viewer?.pending?.local) return;
-          host.quietUntil = Date.now() + CONSENT_QUIET_MS;
-          if (reply.allow !== true) return stop(host, Close.denied, "Refused on the computer", viewer);
-          const d = load();
-          viewer.consent = { clipboard: reply.clipboard === true, elevated: reply.elevated === true };
-          check(d, host, viewer, idleLimit(d));
-          if (!live(host, viewer) || !viewer.pending) return;
-          viewer.caps = sessionCaps(d, viewer.token, deviceId, viewer.access, viewer);
-          viewer.engine = engineMode(viewer.access, viewer.caps);
-          activity(viewer.owner, viewer.user, "Session", "Allowed on the computer", viewer.device, viewer.deviceId, viewer.ip);
-          if (viewer.watcher) watch(host, viewer);
-          else begin(host, viewer, viewer.pending.codec, viewer.pending.options, viewer.pending.displayId);
-          return;
-        }
-        if (reply?.op === "secure-desktop") return setSecure(host, deviceId, name, readSecure(reply.reason));
-        // The person at the computer disconnected a participant from Remote Host, whatever their role: their
-        // connection, and the consent it had, end now.
-        if (reply?.op === "participant-end" && typeof reply.id === "string") {
-          const viewer = participantsOf(host).find(v => v.id === reply.id);
-          if (viewer) stop(host, Close.ended, "Disconnected on the computer", viewer);
-          return;
-        }
-        if (reply?.op === "stream-refused") {
-          if (host.viewer && reply.id === host.viewer.id) stop(host, Close.ended, "Settings are open on this computer");
-          return;
-        }
-      } catch { /* invalid host message */ }
-    }
-    if (message.startsWith("ended ")) {
-      if (message.slice(6) === host.viewer?.id) stop(host, Close.ended, "Engine stopped");
-      return;
-    }
-    socket.close(Close.denied);
+    },
+    stream(reply) {
+      // The person at the computer answered "Ask me before each connection" (attach, askLocally).
+      if (reply.op === "consent") {
+        // Each participant's connection is asked about on its own: the controller's stream, or a viewer joining it.
+        const viewer = participantsOf(host).find(v => v.id === reply.id);
+        if (!viewer?.pending?.local) return;
+        host.quietUntil = Date.now() + CONSENT_QUIET_MS;
+        if (reply.allow !== true) return stop(host, Close.denied, "Refused on the computer", viewer);
+        const d = load();
+        viewer.consent = { clipboard: reply.clipboard === true, elevated: reply.elevated === true };
+        check(d, host, viewer, idleLimit(d));
+        if (!live(host, viewer) || !viewer.pending) return;
+        viewer.caps = sessionCaps(d, viewer.token, deviceId, viewer.access, viewer);
+        viewer.engine = engineMode(viewer.access, viewer.caps);
+        activity(viewer.owner, viewer.user, "Session", "Allowed on the computer", viewer.device, viewer.deviceId, viewer.ip);
+        if (viewer.watcher) watch(host, viewer);
+        else begin(host, viewer, viewer.pending.codec, viewer.pending.options, viewer.pending.displayId);
+        return;
+      }
+      if (reply.op === "secure-desktop") return setSecure(host, deviceId, name, readSecure(reply.reason));
+      // The person at the computer disconnected a participant from Remote Host, whatever their role: their
+      // connection, and the consent it had, end now.
+      if (reply.op === "participant-end") {
+        const viewer = participantsOf(host).find(v => v.id === reply.id);
+        if (viewer) stop(host, Close.ended, "Disconnected on the computer", viewer);
+        return;
+      }
+      if (reply.op === "stream-refused") {
+        if (host.viewer && reply.id === host.viewer.id) stop(host, Close.ended, "Settings are open on this computer");
+        return;
+      }
+      if (reply.op === "ended" && reply.id === host.viewer?.id) stop(host, Close.ended, "Engine stopped");
+    },
+    frame(viewer, record) {
+      // Records of the shared stream go to the controller and to every viewer whose access still stands.
+      const audience = () => [viewer, ...host.watchers.filter(w => !w.pending && (Date.now() < w.until || recheck(host, w)))];
+      if (record[0] === 4) {
+        if (record.length !== 5) return;
+        (host.media ??= {}).display = record;
+        for (const v of audience()) if (v.socket.readyState === WebSocket.OPEN) v.socket.send(JSON.stringify({ displayId: record.readInt32BE(1) }));
+        return;
+      }
+      if (record[0] === 5) {
+        // Engine statistics (type 5), asked for by the stats overlay. Like a host's encoders and load, they are for the
+        // device's managers: other viewers never ask, and a record that reaches one anyway goes no further.
+        if (!viewer.manager || record.length > 1 + ENGINE_STATS_MAX || viewer.socket.readyState !== WebSocket.OPEN) return;
+        let engineStats;
+        try { engineStats = readEngineStats(JSON.parse(record.subarray(1).toString("utf8"))); } catch { /* malformed: dropped */ }
+        if (engineStats) viewer.socket.send(JSON.stringify({ engineStats }));
+        return;
+      }
+      if (record[0] === 6) {
+        if (record.length !== 2 || record[1] > 2) return;
+        (host.media ??= {}).color = record;
+        for (const v of audience()) if (v.socket.readyState === WebSocket.OPEN)
+          v.socket.send(JSON.stringify({ colorFormat: record[1] === 1 ? "hdr" : record[1] === 2 ? "444" : "sdr" }));
+        return;
+      }
+      for (const v of audience()) {
+        if (record[0] === 3 && !v.caps.audio) continue;
+        v.delivery.send(record);
+      }
+    },
   });
+  // The protocol lets the host app offer only updates this dashboard can serve.
+  socket.send(JSON.stringify({ op: "paired", protocol: BRIDGE_PROTOCOL }));
+  probeHost(socket);
 }
 
 /** Why a viewer could not join: the controller keeps more viewers out (sessions.ts blocks). */
 export const NO_MORE_VIEWERS = "The person in control isn't allowing more viewers";
-/** The host leg's last round trip, while it is fresh. */
-function hostRtt(host: Host) {
-  const timing = hostTiming.get(host.socket);
-  return timing?.measured !== undefined && performance.now() - timing.measured < 2 * HEARTBEAT_MS ? timing.rtt : undefined;
-}
-
 function attach(socket: WebSocket, token: string, deviceId: string, client: string, ip: string) {
   const timeout = setTimeout(() => socket.terminate(), 10_000);
   socket.once("close", () => clearTimeout(timeout));
@@ -845,9 +632,9 @@ function attach(socket: WebSocket, token: string, deviceId: string, client: stri
     const device = d.devices.find(x => x.id === deviceId);
     const max = accessFor(d, token, deviceId);
     if (!max || !device || binary || d.server.native_host_enabled === false) return socket.close(Close.denied);
-    const host = hosts.get(deviceId);
+    const host = connectedHost(device);
     // Until the first health report the host's local lock and privacy limits are unknown, so nobody attaches.
-    if (!host || host.credentialHash !== device.credentialHash || !host.health || host.health.enabled === false || host.socket.readyState !== WebSocket.OPEN) return socket.close(Close.hostOffline, "Host offline");
+    if (!host?.health || host.health.enabled === false) return socket.close(Close.hostOffline, "Host offline");
     const person = identity(token, d)!;
     const manager = manages(d, person.id, deviceId);
     let prefs;
@@ -893,7 +680,9 @@ function attach(socket: WebSocket, token: string, deviceId: string, client: stri
     const until = streamUntil(d, token, deviceId, access);
     const viewer: Viewer = { admin: max === "full", manager, grantId, prefix, user: person.name, person: person.id, primary: owns(d, person.id, deviceId), device: device.name, owner: d.owner!.id, id, socket, deviceId, token, access, started: now,
       lastInput: now - (resumed?.idleFor ?? 0), until, client, ip, caps: sessionCaps(d, token, deviceId, access), engine: access, ceiling: { kbps: 0, fps: 0 },
-      watcher: join ? true : undefined };
+      watcher: join ? true : undefined,
+      delivery: viewerDelivery(socket, join ? undefined : () => viewer.ceiling.kbps, host.requestKeyframe,
+        () => stop(host, Close.ended, "Viewer too slow", viewer)) };
     // Consent is this participant's own (none yet), never the previous holder's.
     viewer.caps = sessionCaps(d, token, deviceId, access, viewer);
     viewer.engine = engineMode(viewer.access, viewer.caps);
@@ -937,8 +726,7 @@ function attach(socket: WebSocket, token: string, deviceId: string, client: stri
       if (!isBinary && Buffer.isBuffer(input) && input.length === 8 && input.toString() === "keyframe") {
         const holder = host.viewer;
         if (!viewer.pending && now < viewer.until && holder && !holder.pending && now < holder.until) {
-          if (viewer.watcher) viewer.skipping = true;
-          askKeyframe(host, holder);
+          viewer.delivery.keyframe();
         }
         return;
       }
@@ -1066,7 +854,7 @@ function proceed(host: Host, viewer: Viewer, codec: string, options: string, dis
 
 /**
  * Joins a viewer to the running stream: records the session, sends the stream's codec, and asks the host for the
- * keyframe their picture starts from (sessions.ts watcherFrame). No engine starts.
+ * keyframe their picture starts from. No engine starts.
  */
 function watch(host: Host, viewer: Viewer) {
   const holder = host.viewer;
@@ -1088,17 +876,8 @@ function watch(host: Host, viewer: Viewer) {
     permissions: viewer.caps, liveTune: true, shared: true, secureDesktop: host.health?.secureDesktop ?? null, permissionPrompts: promptsWork(viewer.deviceId) }));
   if (uacLink(viewer.deviceId)?.prompt) showPrompt(viewer.deviceId, [viewer]);
   if (media?.color) viewer.socket.send(JSON.stringify({ colorFormat: media.color[1] === 1 ? "hdr" : media.color[1] === 2 ? "444" : "sdr" }));
-  viewer.skipping = true;
-  askKeyframe(host, holder);
+  viewer.delivery.keyframe();
   announce(host, `${viewer.user} joined as a viewer`);
-}
-
-/** Asks the host's engine for a keyframe. Recovery retries while waiting, as the host drops requests that come too soon. */
-function askKeyframe(host: Host, holder: Viewer) {
-  const now = Date.now();
-  if (!mayAskKeyframe(host.askedKeyframe, now) || host.socket.readyState !== WebSocket.OPEN) return;
-  host.askedKeyframe = now;
-  host.socket.send(JSON.stringify({ op: "keyframe", id: holder.id }));
 }
 
 /** Starts a stream the viewer may run now: records it, tells the viewer its mode and permissions, and starts the host. */
@@ -1161,7 +940,6 @@ function permitted(host: Host, viewer: Viewer): Capabilities | undefined {
 /** Ping every socket so dead connections close and both ends can reconnect. */
 // Sockets from handleUpgrade never emit "connection", so each one is first seen here: it gets its pong
 // listener and one interval to answer. Only a socket that missed a ping is closed.
-const HEARTBEAT_MS = Number(testValue("HEARTBEAT_MS")) || 15_000;
 function heartbeat(...servers: WebSocketServer[]) {
   const seen = new WeakSet<WebSocket>();
   const alive = new WeakSet<WebSocket>();

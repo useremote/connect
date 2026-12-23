@@ -20,6 +20,7 @@ import {
   Bucket, closeText, INPUT_BURST_BYTES, INPUT_BYTES_PER_SECOND, IDLE_MS, isCloseReason, LIFETIME_MS, MAX_CLIENT_BYTES, OPEN_MS,
   OUTPUT_CHUNK_BYTES, parseClient, utf8Bytes, type CloseReason,
 } from "@remote/shared/terminal";
+import { connectedHost, hosts, type Host } from "./host-state.ts";
 import { config } from "./config.ts";
 import { checkSameOrigin, cookies, HttpError, send, type Routes } from "./http.ts";
 import { authStamp, hashToken, identity, load, ownerUserId, pendingApproval, recentlyVerified, type AuthData } from "./store.ts";
@@ -48,9 +49,9 @@ const MESSAGE_BURST = 400;
 const RESIZE_EVERY_MS = 100;
 
 /** `limited`: the computer's capability level (apps/desktop/src/level.rs) is below Administrative, which the terminal needs. */
-type Link = { socket: WebSocket; credentialHash: string; available: boolean; limited?: "view" | "control"; terminal?: Term };
-type Term = {
-  id: string; deviceId: string; device: string; token: string; person: { id: string; name: string }; /** The activity journal's key: the Owner's id. */ journal: string; browser: WebSocket; link: Link;
+
+export type Term = {
+  id: string; deviceId: string; device: string; token: string; person: { id: string; name: string }; /** The activity journal's key: the Owner's id. */ journal: string; browser: WebSocket; link: Host;
   ip: string; client: string; started: number; lastInput: number; open: boolean; timer?: NodeJS.Timeout; input: Bucket; ended: boolean;
   messages: Bucket;
   /** The account file and session expiry the last full check saw: until either changes, it still holds. */
@@ -60,7 +61,6 @@ type Term = {
 };
 type Ticket = { session: string; deviceId: string; socket: WebSocket; expires: number };
 
-const links = new Map<string, Link>(); // by device id
 const terms = new Map<string, Term>(); // by terminal id
 const tickets = new Map<string, Ticket>(); // by ticket
 const opens = new Map<string, number[]>(); // ticket times by device id
@@ -96,46 +96,25 @@ function unavailable(d: AuthData, deviceId: string): { status: number; reason: s
   const device = d.devices.find(x => x.id === deviceId);
   if (!device) return { status: 404, reason: "Device not found." };
   if (d.server.native_host_enabled === false) return { status: 409, reason: "Hosting is turned off in settings." };
-  const link = links.get(deviceId);
-  if (!device.credentialHash || !link || link.credentialHash !== device.credentialHash || link.socket.readyState !== WebSocket.OPEN)
+  const link = connectedHost(device);
+  if (!link)
     return { status: 409, reason: "The computer is offline. It may be turned off, locked or disconnected in Remote on the computer." };
-  if (!link.available && link.limited)
-    return { status: 409, reason: `This computer allows ${link.limited === "view" ? "View only" : "Control"} at most. Change it in Remote Host on that computer.` };
-  if (!link.available) return { status: 409, reason: "The terminal is turned off on the computer. Someone there can allow it in Remote, under Remote terminal." };
+  const level = link.health?.level;
+  if (!link.terminalAvailable && (level === "view" || level === "control"))
+    return { status: 409, reason: `This computer allows ${level === "view" ? "View only" : "Control"} at most. Change it in Remote Host on that computer.` };
+  if (!link.terminalAvailable) return { status: 409, reason: "The terminal is turned off on the computer. Someone there can allow it in Remote, under Remote terminal." };
 }
 
-/** Called by devices.ts once a host has proved its credential. A new connection ends a terminal on the old one. */
-export function terminalHost(deviceId: string, socket: WebSocket, credentialHash: string) {
-  const old = links.get(deviceId);
-  if (old?.terminal) end(old.terminal, "disconnected");
-  const link: Link = { socket, credentialHash, available: false };
-  links.set(deviceId, link);
-  socket.once("close", () => {
-    if (link.terminal) end(link.terminal, "disconnected");
-    if (links.get(deviceId) === link) links.delete(deviceId);
-  });
+export function endTerminal(link: Host) {
+  if (link.terminal) end(link.terminal, "disconnected");
 }
 
 const BASE64 = /^[A-Za-z0-9+/]*={0,2}$/;
 
-/**
- * Reads what a host says about terminals. Health reports update whether it allows one and are left to devices.ts.
- * Returns true for a terminal message, which devices.ts then ignores.
- */
-export function terminalMessage(deviceId: string, socket: WebSocket, message: string): boolean {
-  const link = links.get(deviceId);
-  if (!link || link.socket !== socket || !message.startsWith("{")) return false;
-  let m: { op?: unknown; id?: unknown; terminal?: unknown; level?: unknown; data?: unknown; reason?: unknown; detail?: unknown };
-  try { m = JSON.parse(message); } catch { return false; }
-  if (m?.op === "health") {
-    link.available = m.terminal === true;
-    link.limited = m.level === "view" || m.level === "control" ? m.level : undefined;
-    return false;
-  }
-  if (typeof m?.op !== "string" || !m.op.startsWith("terminal-")) return false;
+export function terminalMessage(link: Host, m: { op: string; id?: unknown; data?: unknown; reason?: unknown; detail?: unknown }) {
   const term = link.terminal;
   // Anything about another terminal, or a terminal already ended, is dropped.
-  if (!term || term.ended || typeof m.id !== "string" || m.id !== term.id) return true;
+  if (!term || term.ended || typeof m.id !== "string" || m.id !== term.id) return;
   switch (m.op) {
     case "terminal-opened":
       if (!term.open && stillAllowed(term, Date.now())) opened(term);
@@ -153,7 +132,6 @@ export function terminalMessage(deviceId: string, socket: WebSocket, message: st
       end(term, isCloseReason(m.reason) ? m.reason : "error", hostDetail(m.detail), false);
       break;
   }
-  return true;
 }
 
 /** The computer's own words for a refusal or error: one short line of its fixed messages, or nothing. */
@@ -257,8 +235,8 @@ function stillAllowed(term: Term, now: number) {
 
 /** The checks that don't depend on the account file: the host connection, the computer's opt-in and time limits. */
 function live(term: Term, now: number) {
-  if (links.get(term.deviceId) !== term.link || term.link.socket.readyState !== WebSocket.OPEN) return end(term, "disconnected");
-  if (term.open && !term.link.available) return end(term, "disabled");
+  if (hosts.get(term.deviceId) !== term.link || term.link.socket.readyState !== WebSocket.OPEN) return end(term, "disconnected");
+  if (term.open && !term.link.terminalAvailable) return end(term, "disabled");
   if (term.open && now - term.lastInput >= IDLE_MS) return end(term, "idle");
   if (term.open && now - term.started >= LIFETIME_MS) return end(term, "lifetime");
 }
@@ -299,7 +277,7 @@ function attach(browser: WebSocket, token: string, deviceId: string, ip: string,
     const ticket = tickets.get(first.ticket);
     // Used up by this attempt whatever follows, so a ticket is never replayed.
     tickets.delete(first.ticket);
-    const link = links.get(deviceId);
+    const link = hosts.get(deviceId);
     const refuse = (reason: string, code = DENIED) => {
       refused(d, owner.name, "person " + owner.id, reason, device?.name ?? "", deviceId, ip);
       browser.close(code, reason.slice(0, 120));
@@ -388,7 +366,7 @@ const memberTerminalRoutes: Routes = {
       if (device) refused(d, o.name, "person " + o.id, why.reason, device.name, device.id, ip);
       throw new HttpError(why.status, why.reason);
     }
-    const link = links.get(params.id!)!;
+    const link = hosts.get(params.id!)!;
     if (link.terminal) throw new HttpError(409, "A terminal is already open on this computer. End it first.");
     const now = Date.now();
     revalidateTerminals();
@@ -411,7 +389,7 @@ export const terminalRoutes: Routes = {
     const { d } = owner(req, params.id);
     if (!d.devices.some(x => x.id === params.id)) throw new HttpError(404, "Device not found.");
     const why = unavailable(d, params.id!);
-    const active = links.get(params.id!)?.terminal;
+    const active = hosts.get(params.id!)?.terminal;
     send(res, 200, { available: !why, reason: why?.reason, limits: { idleMinutes: IDLE_MS / 60_000, hours: LIFETIME_MS / 3_600_000 },
       active: active && !active.ended ? row(active) : undefined });
   },

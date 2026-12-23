@@ -17,11 +17,12 @@ import type { IncomingMessage } from "node:http";
 import type { Duplex } from "node:stream";
 import { WebSocket, WebSocketServer, type RawData } from "ws";
 import {
-  CHUNK_BYTES, FILE_MAX_BYTES, FRAME_DOWN, FRAME_UP, IDLE_MS, MAX_BROWSER_FRAME, MAX_REPLY_BYTES, MAX_REQUEST_BYTES, OPEN_MS, PENDING_MAX,
+  CHUNK_BYTES, FILE_MAX_BYTES, FRAME_UP, IDLE_MS, MAX_BROWSER_FRAME, MAX_REQUEST_BYTES, OPEN_MS, PENDING_MAX,
   REQUEST_MS, SESSIONS_MAX, WINDOW_BYTES, isReason, parseReply, parseRequest, parseRoots, type Reason, type Reply, type Request, type Root, type Where,
 } from "@remote/shared/files";
 import { OFFER_MS, STALL_MS, xidHex } from "@remote/shared/transfer";
 import { Bucket } from "@remote/shared/terminal";
+import { connectedHost, hosts, type Host } from "./host-state.ts";
 import { config } from "./config.ts";
 import { checkSameOrigin, cookies, HttpError, send, type Routes } from "./http.ts";
 import { authStamp, hashToken, identity, load, type AuthData } from "./store.ts";
@@ -50,20 +51,19 @@ const CLOSE_TEXT: Record<CloseReason, string> = {
   disabled: "file access was turned off on the computer", idle: "no activity for 30 minutes", error: "error", refused: "refused by the computer",
 };
 
-type Link = { restricted?: boolean; socket: WebSocket; credentialHash: string; read: boolean; write: boolean; input: () => boolean | undefined; sessions: Set<Sess> };
+export type FileState = { read: boolean; write: boolean; sessions: Set<Sess> };
 type Person = { id: string; name: string };
 type Job = { xid: string; up: boolean; name: string; label: string; size: number; offered: boolean; running: boolean; finishing: boolean;
   sent: number; acked: number; touched: number };
 type Sess = {
   admin: boolean;
-  id: string; prefix: Buffer; deviceId: string; device: string; token: string; person: Person; journal: string; browser: WebSocket; link: Link;
+  id: string; prefix: Buffer; deviceId: string; device: string; token: string; person: Person; journal: string; browser: WebSocket; link: Host;
   ip: string; client: string; started: number; lastInput: number; open: boolean; ended: boolean; timer?: NodeJS.Timeout;
   roots: Map<string, string>; pending: Map<string, { t: string; label: string; until: number }>; job?: Job; pipe: Pipe; messages: Bucket;
   checked: { stamp: string; until: number };
 };
 type Ticket = { session: string; deviceId: string; socket: WebSocket; expires: number };
 
-const links = new Map<string, Link>(); // by device id
 const sessions = new Map<string, Sess>(); // by session id
 const tickets = new Map<string, Ticket>();
 const opens = new Map<string, number[]>();
@@ -117,50 +117,33 @@ function unavailable(d: AuthData, token: string | undefined, deviceId: string): 
   if (denied) return denied;
   const device = d.devices.find(x => x.id === deviceId);
   if (!device) return { status: 404, reason: "Device not found.", code: DENIED };
-  const link = links.get(deviceId);
-  if (!device.credentialHash || !link || link.credentialHash !== device.credentialHash || link.socket.readyState !== WebSocket.OPEN)
+  const link = connectedHost(device);
+  if (!link)
     return { status: 409, reason: "The computer is offline. It may be turned off, locked or disconnected in Remote on the computer.", code: OFFLINE };
   // The computer's own input switch limits every session to viewing, and that never includes files, whatever the account allows.
-  if (!fullAccess(d, token, deviceId) && !link.restricted)
+  if (!fullAccess(d, token, deviceId) && !link.health?.restrictedFiles)
     return { status: 403, reason: "Update Remote on this computer to allow User file access.", code: DENIED };
-  if (link.input() === false)
+  if (link.health?.localAllow?.input === false)
     return { status: 403, reason: "The computer only allows viewing, which doesn't include files.", code: DENIED };
-  if (!link.read && !link.write)
+  if (!link.files.read && !link.files.write)
     return { status: 409, reason: "File access is turned off on the computer. Someone there can turn it on in Remote, under Clipboard and files.", code: DENIED };
 }
 
-/** Called by devices.ts once a host has proved its credential. A new connection ends file managers on the old one. */
-export function filesHost(deviceId: string, socket: WebSocket, credentialHash: string, input: () => boolean | undefined) {
-  const old = links.get(deviceId);
-  if (old) for (const s of [...old.sessions]) end(s, "disconnected");
-  const link: Link = { socket, credentialHash, read: false, write: false, input, sessions: new Set() };
-  links.set(deviceId, link);
-  socket.once("close", () => {
-    for (const s of [...link.sessions]) end(s, "disconnected");
-    if (links.get(deviceId) === link) links.delete(deviceId);
-  });
+export function endFiles(files: FileState) {
+  for (const s of [...files.sessions]) end(s, "disconnected");
 }
 
-/**
- * A host text frame. Health reports update the computer's switches and are left to devices.ts (false). File manager
- * messages are handled or dropped (true). Their own size limit: a listing can be larger than other host messages.
- */
-export function filesMessage(deviceId: string, socket: WebSocket, data: Buffer): boolean {
-  const link = links.get(deviceId);
-  if (!link || link.socket !== socket || data[0] !== 0x7b || data.length > MAX_REPLY_BYTES) return false;
-  let m: { op?: unknown; id?: unknown; files?: { restricted?: unknown; read?: unknown; write?: unknown }; roots?: unknown; reason?: unknown; detail?: unknown; msg?: unknown };
-  try { m = JSON.parse(data.toString()); } catch { return false; }
-  if (m?.op === "health") {
-    link.restricted = m.files?.restricted === true;
-    link.read = m.files?.read === true;
-    link.write = m.files?.write === true;
-    for (const s of [...link.sessions]) if (s.open && !link.read && !link.write) end(s, "disabled");
-    return false;
-  }
-  if (typeof m?.op !== "string" || !m.op.startsWith("files")) return false;
+export function filesHealth(files: FileState, value: unknown) {
+  const switches = value as { read?: unknown; write?: unknown } | undefined;
+  files.read = switches?.read === true;
+  files.write = switches?.write === true;
+  if (!files.read && !files.write) for (const s of [...files.sessions]) if (s.open) end(s, "disabled");
+}
+
+export function filesMessage(link: Host, m: { op: string; id?: unknown; roots?: unknown; reason?: unknown; detail?: unknown; msg?: unknown }) {
   const s = typeof m.id === "string" ? sessions.get(m.id) : undefined;
-  if (!s || s.ended || s.link !== link) return true;
-  if (!stillAllowed(s, Date.now())) return true;
+  if (!s || s.ended || s.link !== link) return;
+  if (!stillAllowed(s, Date.now())) return;
   switch (m.op) {
     case "files-opened": {
       const roots = parseRoots(m.roots);
@@ -179,27 +162,22 @@ export function filesMessage(deviceId: string, socket: WebSocket, data: Buffer):
       break;
     }
   }
-  return true;
 }
 
-/** A host binary frame `[session 16][FRAME_DOWN][xid 8][data]`. Returns true when it was a file manager frame. */
-export function filesFrame(deviceId: string, socket: WebSocket, frame: Buffer): boolean {
-  if (frame.length < 17 || frame[16] !== FRAME_DOWN) return false;
-  const link = links.get(deviceId);
-  if (!link || link.socket !== socket) return true;
+/** A host binary frame `[session 16][FRAME_DOWN][xid 8][data]`. */
+export function filesFrame(link: Host, frame: Buffer) {
   const s = sessions.get(frame.subarray(0, 16).toString("hex"));
   const job = s?.job;
-  if (!s || s.link !== link || s.ended || !s.open || !job || job.up || !job.running || job.finishing) return true;
-  if (!stillAllowed(s, Date.now())) return true;
+  if (!s || s.link !== link || s.ended || !s.open || !job || job.up || !job.running || job.finishing) return;
+  if (!stillAllowed(s, Date.now())) return;
   const chunk = frame.subarray(16);
-  if (chunk.length < 10 || chunk.length > CHUNK_BYTES + 9 || xidHex(chunk.subarray(1, 9)) !== job.xid) return true;
+  if (chunk.length < 10 || chunk.length > CHUNK_BYTES + 9 || xidHex(chunk.subarray(1, 9)) !== job.xid) return;
   const bytes = chunk.length - 9;
-  if (!link.read || job.sent + bytes > job.size || job.sent + bytes - job.acked > WINDOW_BYTES) return cancel(s, "failed"), true;
-  if (s.browser.bufferedAmount > BROWSER_BACKLOG) return cancel(s, "failed"), true;
+  if (!link.files.read || job.sent + bytes > job.size || job.sent + bytes - job.acked > WINDOW_BYTES) return cancel(s, "failed");
+  if (s.browser.bufferedAmount > BROWSER_BACKLOG) return cancel(s, "failed");
   job.sent += bytes;
   job.touched = Date.now();
   s.browser.send(Buffer.from(chunk), { binary: true });
-  return true;
 }
 
 const toBrowser = (s: Sess, msg: object) => { if (s.browser.readyState === WebSocket.OPEN) s.browser.send(JSON.stringify(msg)); };
@@ -217,7 +195,7 @@ function opened(s: Sess, roots: Root[]) {
   s.open = true;
   s.started = s.lastInput = Date.now();
   s.roots = new Map(roots.map(r => [r.id, r.name]));
-  toBrowser(s, { t: "ready", roots, read: s.link.read, write: s.link.write });
+  toBrowser(s, { t: "ready", roots, read: s.link.files.read, write: s.link.files.write });
 }
 
 function cancel(s: Sess, reason: Reason) {
@@ -315,13 +293,13 @@ function fromBrowser(s: Sess, msg: Request): boolean {
   switch (msg.t) {
     case "open": return false;
     case "end": end(s, "owner"); return true;
-    case "list": ask(msg.rid, "list", "", s.link.read); return true;
-    case "mkdir": ask(msg.rid, "mkdir", `New folder ${place(s, msg, msg.name)}`, s.link.write); return true;
-    case "rename": ask(msg.rid, "rename", `Renamed ${place(s, msg, msg.name)} to ${msg.to}`, s.link.write); return true;
+    case "list": ask(msg.rid, "list", "", s.link.files.read); return true;
+    case "mkdir": ask(msg.rid, "mkdir", `New folder ${place(s, msg, msg.name)}`, s.link.files.write); return true;
+    case "rename": ask(msg.rid, "rename", `Renamed ${place(s, msg, msg.name)} to ${msg.to}`, s.link.files.write); return true;
     case "get":
     case "put": {
       const up = msg.t === "put";
-      if (!(up ? s.link.write : s.link.read)) { toBrowser(s, { t: "error", xid: msg.xid, reason: "disabled" }); return true; }
+      if (!(up ? s.link.files.write : s.link.files.read)) { toBrowser(s, { t: "error", xid: msg.xid, reason: "disabled" }); return true; }
       if (job) { toBrowser(s, { t: "error", xid: msg.xid, reason: "busy" }); return true; }
       s.job = { xid: msg.xid, up, name: msg.name, label: place(s, msg, msg.name), size: up ? msg.size : 0, offered: up, running: false,
         finishing: false, sent: 0, acked: 0, touched: now };
@@ -367,10 +345,10 @@ function chunkFromBrowser(s: Sess, data: Buffer): boolean {
   // Chunks of a transfer that just ended can still be on the way: drop them.
   if (!job?.up || !job.running || job.finishing || xidHex(data.subarray(1, 9)) !== job.xid) return true;
   const bytes = data.length - 9;
-  if (!s.link.write || job.sent + bytes > job.size || job.sent + bytes - job.acked > WINDOW_BYTES) { cancel(s, "failed"); return true; }
+  if (!s.link.files.write || job.sent + bytes > job.size || job.sent + bytes - job.acked > WINDOW_BYTES) { cancel(s, "failed"); return true; }
   job.sent += bytes;
   job.touched = Date.now();
-  s.pipe.send(Buffer.concat([s.prefix, data]), () => s.job === job && s.link.write);
+  s.pipe.send(Buffer.concat([s.prefix, data]), () => s.job === job && s.link.files.write);
   return true;
 }
 
@@ -380,7 +358,7 @@ function end(s: Sess, reason: CloseReason, detail?: string, tellHost = true) {
   s.ended = true;
   clearTimeout(s.timer);
   sessions.delete(s.id);
-  s.link.sessions.delete(s);
+  s.link.files.sessions.delete(s);
   s.pipe.clear();
   if (tellHost && s.link.socket.readyState === WebSocket.OPEN) s.link.socket.send(JSON.stringify({ op: "files-close", id: s.id }));
   const words = CLOSE_TEXT[reason] + (detail ? `: ${detail}` : "");
@@ -432,7 +410,7 @@ function check(d: AuthData, s: Sess, now: number) {
 
 /** What doesn't depend on the account file: the connection, idle time, waiting requests and transfers. */
 function live(s: Sess, now: number) {
-  if (links.get(s.deviceId) !== s.link || s.link.socket.readyState !== WebSocket.OPEN) return end(s, "disconnected");
+  if (hosts.get(s.deviceId) !== s.link || s.link.socket.readyState !== WebSocket.OPEN) return end(s, "disconnected");
   if (!s.open) return;
   if (now - s.lastInput >= IDLE_MS) return end(s, "idle");
   for (const [rid, asked] of s.pending) {
@@ -441,7 +419,7 @@ function live(s: Sess, now: number) {
     toBrowser(s, { t: "error", rid, reason: "timeout" });
   }
   const job = s.job;
-  if (job && !(job.up ? s.link.write : s.link.read)) cancel(s, "disabled");
+  if (job && !(job.up ? s.link.files.write : s.link.files.read)) cancel(s, "disabled");
   else if (job && now - job.touched > (job.running ? STALL_MS : OFFER_MS)) cancel(s, "timeout");
 }
 
@@ -488,9 +466,9 @@ function attach(browser: WebSocket, token: string, deviceId: string, ip: string,
       return refuse("This request expired or was already used. Try again.");
     const why = unavailable(d, token, deviceId);
     if (why) return refuse(why.reason, why.code);
-    const link = links.get(deviceId)!;
+    const link = hosts.get(deviceId)!;
     if (link.socket !== ticket.socket) return refuse("The computer reconnected. Try again.", OFFLINE);
-    if (link.sessions.size >= SESSIONS_MAX) return refuse("Too many file managers are open on this computer. Close one first.");
+    if (link.files.sessions.size >= SESSIONS_MAX) return refuse("Too many file managers are open on this computer. Close one first.");
     const now = Date.now();
     const id = randomBytes(16).toString("hex");
     const s: Sess = { admin: fullAccess(d, token, deviceId), id, prefix: Buffer.from(id, "hex"), deviceId, device: device!.name, token, person: { id: person.id, name: person.name },
@@ -498,7 +476,7 @@ function attach(browser: WebSocket, token: string, deviceId: string, ip: string,
       pipe: undefined as unknown as Pipe, messages: new Bucket(MESSAGES_PER_SECOND, MESSAGE_BURST, now), checked: { stamp: "", until: 0 } };
     s.pipe = new Pipe(link.socket, () => end(s, "error", "the computer couldn't keep up"));
     sessions.set(id, s);
-    link.sessions.add(s);
+    link.files.sessions.add(s);
     s.timer = setTimeout(() => end(s, "error", "the computer didn't answer"), ANSWER_MS);
     browser.on("close", () => end(s, "owner"));
     browser.on("message", (raw, isBinary) => {
@@ -535,8 +513,8 @@ export const filesRoutes: Routes = {
     const { d, token } = caller(req);
     const why = unavailable(d, token, params.id!);
     if (why?.status === 404) throw new HttpError(404, why.reason);
-    const link = links.get(params.id!);
-    send(res, 200, { available: !why, reason: why?.reason, read: !why && !!link?.read, write: !why && !!link?.write, maxBytes: FILE_MAX_BYTES });
+    const link = hosts.get(params.id!);
+    send(res, 200, { available: !why, reason: why?.reason, read: !why && !!link?.files.read, write: !why && !!link?.files.write, maxBytes: FILE_MAX_BYTES });
   },
   "POST /api/devices/:id/files": async (req, res, params) => {
     const { d, token, person } = caller(req);
@@ -556,7 +534,7 @@ export const filesRoutes: Routes = {
     }
     opens.set(params.id!, [...times, now]);
     const ticket = randomBytes(16).toString("hex");
-    tickets.set(ticket, { session: hashToken(token), deviceId: params.id!, socket: links.get(params.id!)!.socket, expires: now + OPEN_MS });
+    tickets.set(ticket, { session: hashToken(token), deviceId: params.id!, socket: hosts.get(params.id!)!.socket, expires: now + OPEN_MS });
     send(res, 201, { ticket, expiresAt: new Date(now + OPEN_MS).toISOString() });
   },
 };

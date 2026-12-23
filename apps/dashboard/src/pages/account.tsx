@@ -5,7 +5,7 @@ import { Dialog } from "@cloudflare/kumo/components/dialog";
 import { DropdownMenu } from "@cloudflare/kumo/components/dropdown";
 import { Input } from "@cloudflare/kumo/components/input";
 import { DesktopIcon, DeviceMobileIcon, DotsThreeIcon, KeyIcon, PasswordIcon, PencilSimpleIcon, PlusIcon, ShieldCheckIcon, TrashIcon, UsbIcon, UserIcon, VaultIcon } from "@phosphor-icons/react";
-import { actions, failed, setState, toasts, useStore } from "../lib/store";
+import { actions, failed, getState, setState, toasts, useStore } from "../lib/store";
 import { call } from "../lib/remote-backend";
 import type { Passkey } from "../lib/types";
 import { Card, ConfirmDialog, Meta, Row, SectionHeading, req } from "../components/common";
@@ -450,7 +450,8 @@ export function AccountSettings() {
       <MethodDialog {...dialogProps("profile")}>{shown === "profile" && (primaryOwner ? <ProfileForm onDone={close} /> : member && <MemberProfileForm account={member} onDone={close}
         onSaved={account => {
           setMember(account);
-          if (me) setState({ me: { ...me, name: account.name, initials: initialsOf(account.name) } });
+          // Not if the save was answered after this person signed out.
+          if (me && getState().me?.id === me.id) setState({ me: { ...getState().me!, name: account.name, initials: initialsOf(account.name) } });
         }} />)}</MethodDialog>
       <MethodDialog {...dialogProps("password")}>{shown === "password" && <PasswordForm hasPassword={!!settings?.password} onDone={close} />}</MethodDialog>
       <MethodDialog {...dialogProps("passkey")}>{shown === "passkey" && <CredentialForm kind="passkey" onDone={close} />}</MethodDialog>

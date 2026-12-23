@@ -21,7 +21,6 @@
 import { randomBytes } from "node:crypto";
 import { createSocket } from "node:dgram";
 import { networkInterfaces } from "node:os";
-import { WebSocket } from "ws";
 import {
   broadcastAddress, magicPacket, normalizeMac, sameSubnet, validPrefix, WAKE_MAX_ADAPTERS, WAKE_MAX_MACS, WAKE_PORTS,
   type WakeAdapter, type WakeInfo, type WakeMedia, type WakeSupport,
@@ -29,6 +28,7 @@ import {
 import { HttpError, jsonBody, send, type Routes } from "./http.ts";
 import { load, update, type AuthData, type PairedDevice } from "./store.ts";
 import { manages } from "./access.ts";
+import { connectedHost, type Host } from "./host-state.ts";
 import { deviceManager } from "./power.ts";
 import { activity, clientAddress, powerRequested } from "./activity.ts";
 import { testValue } from "./testing.ts";
@@ -42,10 +42,8 @@ const WINDOW_MS = 600_000;
 
 type Answer = { result: "sent"; packets: number } | { result: "refused"; reason: string } | { result: "timeout" } | { result: "disconnected" };
 type Pending = { id: string; finish: (answer: Answer) => void };
-/** One per connected host. `relay` and `adapters` are what its last health report said. */
-type Link = { socket: WebSocket; credentialHash: string; relay: boolean; adapters: WakeAdapter[]; pending?: Pending };
+export type WakeState = { relay: boolean; adapters: WakeAdapter[]; pending?: Pending };
 
-const links = new Map<string, Link>(); // by device id
 const recent = new Map<string, number[]>(); // request times by device id, and "" for all of them
 /** What was last saved for each device and when, so an unchanged report doesn't rewrite the account file. */
 const saved = new Map<string, { key: string; at: number }>();
@@ -59,17 +57,6 @@ const SETTLE_MS = Number(testValue("WAKE_SETTLE_MS")) || 5 * 60_000;
 
 /** Whether this server may send magic packets itself. Read at each request so tests can change it. */
 const direct = () => process.env.REMOTE_WAKE_DIRECT === "1";
-
-/** Called by devices.ts once a host has proved its credential. */
-export function wakeHost(deviceId: string, socket: WebSocket, credentialHash: string) {
-  links.get(deviceId)?.pending?.finish({ result: "disconnected" });
-  const link: Link = { socket, credentialHash, relay: false, adapters: [] };
-  links.set(deviceId, link);
-  socket.once("close", () => {
-    if (links.get(deviceId) === link) links.delete(deviceId);
-    link.pending?.finish({ result: "disconnected" });
-  });
-}
 
 const SUPPORT: readonly WakeSupport[] = ["enabled", "disabled", "unsupported", "unknown"];
 const MEDIA: readonly WakeMedia[] = ["wired", "wifi", "other"];
@@ -134,57 +121,39 @@ function remember(deviceId: string, credentialHash: string, info: Omit<WakeInfo,
   } catch { /* busy or unreadable: the next health report tries again */ }
 }
 
-/**
- * Reads what a host says about wake. Health reports update its relay opt-in and network details and are left to
- * devices.ts. Returns true for a relay's answer, which devices.ts then ignores.
- */
-export function wakeMessage(deviceId: string, socket: WebSocket, message: string): boolean {
-  const link = links.get(deviceId);
-  if (!link || link.socket !== socket || !message.startsWith("{")) return false;
-  let m: { op?: unknown; wake?: unknown; id?: unknown; result?: unknown; reason?: unknown; packets?: unknown };
-  try { m = JSON.parse(message); } catch { return false; }
-  if (m?.op === "health") {
-    const report = readWakeReport(m.wake);
-    link.relay = report?.relay ?? false;
-    if (report?.adapters) link.adapters = report.adapters;
-    else if (!report) link.adapters = [];
-    // No details shared: removed. Null adapters (still asking Windows): kept. A finished list replaces them, and an
-    // empty one, the computer having no usable adapter now, clears them.
-    if (!report) remember(deviceId, link.credentialHash, undefined, true);
-    else if (report.adapters) remember(deviceId, link.credentialHash, report.adapters.length ? { adapters: report.adapters, fastStartup: report.fastStartup } : undefined);
-    return false;
-  }
-  if (m?.op !== "wake-result") return false;
-  const pending = link.pending;
+export function wakeHealth(deviceId: string, link: Host, report: ReturnType<typeof readWakeReport>) {
+  link.wake.relay = report?.relay ?? false;
+  if (report?.adapters) link.wake.adapters = report.adapters;
+  else if (!report) link.wake.adapters = [];
+  // Null adapters means Windows is still looking. An empty list clears the saved details.
+  if (!report) remember(deviceId, link.credentialHash, undefined, true);
+  else if (report.adapters) remember(deviceId, link.credentialHash, report.adapters.length ? { adapters: report.adapters, fastStartup: report.fastStartup } : undefined);
+}
+
+export function wakeMessage(wake: WakeState, m: { id?: unknown; result?: unknown; reason?: unknown; packets?: unknown }) {
+  const pending = wake.pending;
   if (pending && m.id === pending.id) {
     if (m.result === "sent" && Number.isSafeInteger(m.packets) && (m.packets as number) > 0) pending.finish({ result: "sent", packets: m.packets as number });
     else if (m.result === "refused") pending.finish({ result: "refused", reason: reasonText(m.reason) });
   }
-  return true;
 }
 
 const reasonText = (value: unknown) =>
   typeof value === "string" && value.trim() && value.length <= 120 && !/[\u0000-\u001f]/.test(value) ? value.trim() : "No reason given.";
 
-const online = (d: AuthData, id: string) => {
-  const dev = d.devices.find(x => x.id === id);
-  const link = links.get(id);
-  return !!dev?.credentialHash && !!link && link.credentialHash === dev.credentialHash && link.socket.readyState === WebSocket.OPEN;
-};
-
 /** Wired adapters first: few Wi-Fi adapters can wake a computer. Then those Windows says can. */
 const rank = (a: WakeAdapter) => (a.media === "wired" ? 0 : a.media === "other" ? 1 : 2) * 4 + (a.magic === "enabled" ? 0 : a.magic === "unknown" ? 1 : 2);
 
-type Plan = { relay: { id: string; name: string; link: Link }; broadcast: string; macs: string[] };
+type Plan = { relay: { id: string; name: string; link: Host }; broadcast: string; macs: string[] };
 
 /** Online relays this person manages on one of the target's networks, best first. Never the target itself. */
 export function relaysFor(d: AuthData, target: PairedDevice, person: string): Plan[] {
   const adapters = [...(target.wake?.adapters ?? [])].sort((a, b) => rank(a) - rank(b));
   const plans: Plan[] = [];
   for (const dev of [...d.devices].sort((a, b) => a.name.localeCompare(b.name))) {
-    const link = links.get(dev.id);
-    if (dev.id === target.id || !link?.relay || !online(d, dev.id) || !manages(d, person, dev.id)) continue;
-    const network = adapters.find(a => link.adapters.some(own => sameSubnet(own, a)));
+    const link = connectedHost(dev);
+    if (dev.id === target.id || !link?.wake.relay || !manages(d, person, dev.id)) continue;
+    const network = adapters.find(a => link.wake.adapters.some(own => sameSubnet(own, a)));
     if (!network) continue;
     // Every adapter of the target on that network, the best ranked first and as many as a relay accepts: a computer
     // with cable and Wi-Fi on one network gets both.
@@ -227,11 +196,11 @@ function directAdapter(target: PairedDevice): WakeAdapter | undefined {
 
 /** Why the computer can't be woken now, or undefined when it can be asked. */
 function blocked(d: AuthData, target: PairedDevice, plans: Plan[], person: string): string | undefined {
-  if (online(d, target.id)) return `${target.name} is already online.`;
+  if (connectedHost(target)) return `${target.name} is already online.`;
   if (!target.wake?.adapters.length)
     return `The dashboard doesn’t know ${target.name}’s network adapter. Connect it once with an up-to-date Remote and Share system details on.`;
   if (plans.length || directAdapter(target)) return;
-  const relays = d.devices.filter(x => x.id !== target.id && links.get(x.id)?.relay && online(d, x.id) && manages(d, person, x.id));
+  const relays = d.devices.filter(x => x.id !== target.id && connectedHost(x)?.wake.relay && manages(d, person, x.id));
   return relays.length
     ? `No relay is on ${target.name}’s network. ${relays.map(r => r.name).join(", ")} can wake computers, but on a different network.`
     : `No computer on ${target.name}’s network can send the wake packet. Turn on “Let this computer wake others on its network” in Remote on a computer there that stays on.`;
@@ -249,17 +218,17 @@ function recentTimes(key: string, now: number) {
 }
 
 /** Asks a relay to send the packet and waits for its answer. */
-function ask(link: Link, target: PairedDevice, broadcast: string, macs: string[]): Promise<Answer> {
+function ask(link: Host, target: PairedDevice, broadcast: string, macs: string[]): Promise<Answer> {
   const id = randomBytes(16).toString("hex");
   return new Promise(resolve => {
     const timer = setTimeout(() => finish({ result: "timeout" }), ANSWER_MS);
     function finish(answer: Answer) {
-      if (link.pending?.id !== id) return;
+      if (link.wake.pending?.id !== id) return;
       clearTimeout(timer);
-      delete link.pending;
+      delete link.wake.pending;
       resolve(answer);
     }
-    link.pending = { id, finish };
+    link.wake.pending = { id, finish };
     try {
       link.socket.send(JSON.stringify({ op: "wake", id, target: target.id, name: target.name, macs, broadcast,
         expiresAt: Date.now() + REQUEST_MS, ttlMs: REQUEST_MS }), err => { if (err) finish({ result: "disconnected" }); });
@@ -304,10 +273,10 @@ export const wakeRoutes: Routes = {
   "GET /api/devices/:id/wake": async (req, res, params) => {
     const { d, person } = deviceManager(req, params.id);
     const target = d.devices.find(x => x.id === params.id)!;
-    const plans = online(d, target.id) ? [] : relaysFor(d, target, person.id);
+    const plans = connectedHost(target) ? [] : relaysFor(d, target, person.id);
     const reason = blocked(d, target, plans, person.id);
     send(res, 200, {
-      available: !reason, ...(reason ? { reason } : {}), online: online(d, target.id),
+      available: !reason, ...(reason ? { reason } : {}), online: !!connectedHost(target),
       relays: plans.map(p => ({ id: p.relay.id, name: p.relay.name })), direct: !plans.length && !!directAdapter(target),
       info: pick(target.wake) ?? null, warnings: warnings(target.wake),
     });
@@ -324,10 +293,10 @@ export const wakeRoutes: Routes = {
       throw new HttpError(status, message);
     };
     if (body.confirm !== true) return refuse(400, "Confirm the request in the dialog first.");
-    const plans = online(d, target.id) ? [] : relaysFor(d, target, person.id);
+    const plans = connectedHost(target) ? [] : relaysFor(d, target, person.id);
     const reason = blocked(d, target, plans, person.id);
     if (reason) return refuse(409, reason);
-    const plan = plans.find(p => !p.relay.link.pending);
+    const plan = plans.find(p => !p.relay.link.wake.pending);
     if (plans.length && !plan) return refuse(409, "The relay is busy with another wake request. Try again in a few seconds.");
     const now = Date.now();
     if (recentTimes(target.id, now).length >= PER_DEVICE) return refuse(429, `Too many wake requests for ${target.name}. Wait ten minutes.`);

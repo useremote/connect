@@ -6,10 +6,10 @@
 import { createHash } from "node:crypto";
 import { WebSocket } from "ws";
 import { createUacPeer, generateUacKeyPair, newUacContextId, type UacChannel } from "./uac-channel.ts";
+import { UAC_TAG } from "./host-message.ts";
+import { hosts } from "./host-state.ts";
 import { load, update } from "./store.ts";
 
-/** Starts every record on Remote Host's socket, both ways. */
-const TAG = Buffer.from("remote-uac-relay");
 const CHALLENGE = Buffer.from("RUH1"), KEY = Buffer.from("RUK1");
 const OP = { hello: 1, ping: 2, pong: 3, answer: 4, input: 5, prompt: 6, closed: 7, refused: 8 } as const;
 /** How long a record of ours counts, measured from a time the helper's clock has already passed. */
@@ -194,17 +194,11 @@ export class UacLink {
   }
 }
 
-type Entry = { socket: WebSocket; hooks: UacHooks; up: boolean; link?: UacLink };
-const entries = new Map<string, Entry>(); // by device id
+export type UacState = { send: (data: string | Buffer) => void; close: () => void; hooks: UacHooks; up: boolean; link?: UacLink };
 /** Keys offered to a helper that is being installed, until the owner entered its code. Kept in memory. */
 const enrolling = new Map<string, { secret: Buffer; publicKey: Buffer; helper?: Buffer; tries: number; until: number }>();
 
-const relay = (entry: Entry, record: Buffer) => {
-  if (entry.socket.readyState === WebSocket.OPEN) entry.socket.send(Buffer.concat([TAG, record]));
-};
-const tell = (entry: Entry, message: string) => {
-  if (entry.socket.readyState === WebSocket.OPEN) entry.socket.send(message);
-};
+const relay = (entry: UacState, record: Buffer) => entry.send(Buffer.concat([UAC_TAG, record]));
 const waiting = (deviceId: string) => {
   const mine = enrolling.get(deviceId);
   if (mine && mine.until > Date.now()) return mine;
@@ -213,20 +207,19 @@ const waiting = (deviceId: string) => {
 };
 
 /** Remote Host connected for this device. */
-export function uacHost(deviceId: string, socket: WebSocket, hooks: UacHooks) {
-  entries.get(deviceId)?.link?.stop();
-  const entry: Entry = { socket, up: false, hooks: { ...hooks, ready: ready => { tell(entry, JSON.stringify({ op: "uac-ready", ready })); hooks.ready(ready); } } };
-  entries.set(deviceId, entry);
+export function uacHost(socket: WebSocket, hooks: UacHooks): UacState {
+  const send = (data: string | Buffer) => { if (socket.readyState === WebSocket.OPEN) socket.send(data); };
+  const entry: UacState = {
+    send, up: false,
+    hooks: { ...hooks, ready: ready => { send(JSON.stringify({ op: "uac-ready", ready })); hooks.ready(ready); } },
+    close() { clearInterval(timer); entry.link?.stop(); },
+  };
   const timer = setInterval(() => { if (entry.up) entry.link?.tick(); }, 1000).unref();
-  socket.on("close", () => {
-    clearInterval(timer);
-    entry.link?.stop();
-    if (entries.get(deviceId) === entry) entries.delete(deviceId);
-  });
+  return entry;
 }
 
 /** Starts over with the keys on file, or asks a new helper for its key. */
-function connect(deviceId: string, entry: Entry) {
+function connect(deviceId: string, entry: UacState) {
   entry.link?.stop();
   entry.link = undefined;
   if (!entry.up) return;
@@ -238,40 +231,30 @@ function connect(deviceId: string, entry: Entry) {
 }
 
 /** Remote Host's own messages: whether the helper's pipe is open, and that someone there turns the setting on. */
-export function uacMessage(deviceId: string, socket: WebSocket, message: string) {
-  if (!message.startsWith('{"op":"uac-') || message.length > 200) return false;
-  const entry = entries.get(deviceId);
-  if (entry?.socket !== socket) return true;
-  let m: { op?: unknown; up?: unknown };
-  try { m = JSON.parse(message); } catch { return true; }
+export function uacMessage(deviceId: string, entry: UacState, m: { op: string; up?: unknown }) {
   if (m.op === "uac-link") {
     entry.up = m.up === true;
     connect(deviceId, entry);
   } else if (m.op === "uac-begin") {
     enrolling.set(deviceId, { ...generateUacKeyPair(), tries: 0, until: Date.now() + ENROLL_MS });
-    tell(entry, JSON.stringify({ op: "uac-key", key: enrolling.get(deviceId)!.publicKey.toString("hex") }));
+    entry.send(JSON.stringify({ op: "uac-key", key: enrolling.get(deviceId)!.publicKey.toString("hex") }));
   }
-  return true;
 }
 
 /** A record from the helper. */
-export function uacFrame(deviceId: string, socket: WebSocket, data: Buffer) {
-  if (data.length < 16 || data.compare(TAG, 0, 16, 0, 16) !== 0) return false;
-  const entry = entries.get(deviceId);
-  if (entry?.socket !== socket) return true;
-  const record = data.subarray(16), mine = waiting(deviceId);
+export function uacFrame(deviceId: string, entry: UacState, record: Buffer) {
+  const mine = waiting(deviceId);
   if (record.length === 36 && record.subarray(0, 4).equals(KEY)) {
     // The first one stands: the owner's code says whether it is the right one.
     if (mine && !mine.helper) mine.helper = Buffer.from(record.subarray(4));
   } else entry.link?.receive(record);
-  return true;
 }
 
 /** Remote Host says the helper isn't installed: its keys are of no use any more. */
 export function uacRemoved(deviceId: string) {
   if (!load().devices.find(x => x.id === deviceId)?.uac) return;
   update(d => { delete d.devices.find(x => x.id === deviceId)?.uac; });
-  const entry = entries.get(deviceId);
+  const entry = hosts.get(deviceId)?.uac;
   if (entry) connect(deviceId, entry);
 }
 
@@ -290,11 +273,11 @@ export function uacEnroll(deviceId: string, code: string): "done" | "wrong" | "n
   });
   mine.secret.fill(0);
   enrolling.delete(deviceId);
-  const entry = entries.get(deviceId);
+  const entry = hosts.get(deviceId)?.uac;
   if (entry) connect(deviceId, entry);
   return "done";
 }
 
-export const uacLink = (deviceId: string) => entries.get(deviceId)?.link;
+export const uacLink = (deviceId: string) => hosts.get(deviceId)?.uac?.link;
 /** For the device's owner: whether it waits for the code, is set up, or neither. */
 export const uacState = (deviceId: string, keys: unknown): "code" | "on" | "off" => waiting(deviceId)?.helper ? "code" : keys ? "on" : "off";

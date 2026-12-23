@@ -4,6 +4,7 @@ import { EventEmitter } from "node:events";
 import { test } from "node:test";
 import type { WebSocket } from "ws";
 import { CHUNK_BYTES, CLIP_MAX_BYTES, FILE_MAX_BYTES, FRAME_DOWN, FRAME_UP, WINDOW_BYTES, parseMessage, safeName, utf8Length, validClip, xidBytes } from "@remote/shared/transfer";
+import { readHostMessage, recordKind } from "./host-message.ts";
 import { hostTransfer, hostTransferFrame, openRelay, transferBacklog, viewerTransfer, type Allowed } from "./transfer.ts";
 
 class Fake extends EventEmitter {
@@ -25,11 +26,11 @@ const XID = "0123456789abcdef";
 const ALL = { clipboardIn: true, clipboardOut: true, filesIn: true, filesOut: true };
 
 function setup(allowed: Allowed = { clipboard: true, files: true }) {
-  const viewer = new Fake(), host = new Fake(), session = {}, logs: string[] = [];
+  const viewer = new Fake(), host = new Fake(), session = { id: ID }, logs: string[] = [];
   let caps: Allowed = allowed;
   const relay = openRelay(session, { id: ID, viewer: viewer as unknown as WebSocket, host: host as unknown as WebSocket, allowed: () => caps, log: t => logs.push(t) });
   const fromViewer = (msg: unknown) => viewerTransfer(session, Buffer.from(JSON.stringify({ transfer: msg })), false);
-  const fromHost = (msg: unknown) => hostTransfer(session, ID, Buffer.from(JSON.stringify({ op: "transfer", id: ID, msg })));
+  const fromHost = (msg: unknown) => hostTransfer(session, { id: ID, msg });
   const hello = (abilities = ALL) => fromHost({ t: "hello", v: 1, ...abilities });
   return { viewer, host, session, logs, relay, fromViewer, fromHost, hello, setCaps: (c: Allowed) => { caps = c; } };
 }
@@ -148,7 +149,7 @@ test("a host file needs the viewer's consent, and losing the permission cancels 
   assert.equal(JSON.parse(host.sent.at(-1) as string).msg.t, "accept");
   hostTransferFrame(session, downFrame(10));
   assert.equal(viewer.sent.filter(Buffer.isBuffer).length, 1);
-  assert.equal(hostTransferFrame(session, Buffer.from([3, 1, 2])), false, "audio and video frames pass through as before");
+  assert.equal(recordKind(Buffer.concat([Buffer.from(ID, "hex"), Buffer.from([3, 1, 2])])) === "transfer", false, "audio and video frames pass through as before");
   setCaps({ clipboard: true, files: false });
   relay.tick();
   assert.deepEqual(viewer.json().filter(m => m.transfer?.t === "cancel").at(-1), { transfer: { t: "cancel", xid: XID, reason: "denied" } });
@@ -170,10 +171,16 @@ test("offers and stalled transfers time out", () => {
 test("host messages for another session, or malformed ones, are dropped", () => {
   const { viewer, session, hello } = setup();
   hello();
+  const receive = (data: Buffer) => {
+    const message = readHostMessage(data);
+    if (!message || message === "ignore" || message.op !== "transfer") return false;
+    hostTransfer(session, message);
+    return true;
+  };
   const before = viewer.sent.length;
-  assert.equal(hostTransfer(session, ID, Buffer.from(JSON.stringify({ op: "transfer", id: "cd".repeat(16), msg: { t: "clip", text: "x" } }))), true);
-  assert.equal(hostTransfer(session, ID, Buffer.from(JSON.stringify({ op: "transfer", id: ID, msg: { t: "offer", xid: "zz", name: "a", size: 1 } }))), true);
-  assert.equal(hostTransfer(session, ID, Buffer.from('{"op":"health"}')), false);
+  assert.equal(receive(Buffer.from(JSON.stringify({ op: "transfer", id: "cd".repeat(16), msg: { t: "clip", text: "x" } }))), true);
+  assert.equal(receive(Buffer.from(JSON.stringify({ op: "transfer", id: ID, msg: { t: "offer", xid: "zz", name: "a", size: 1 } }))), true);
+  assert.equal(receive(Buffer.from('{"op":"health"}')), false);
   assert.equal(viewer.sent.length, before);
 });
 

@@ -9,80 +9,32 @@ import {
   defaultServerSettings,
   defaultSessionSettings,
   normalizeSettings,
-  type AuditEvent,
-  type AuthSettings,
   type SignInMethods,
   type Device,
   type DevicePersonEdit,
-  type OtherDevice,
   type DevicePolicy,
   type DeviceSettings,
   type DeviceType,
   type PersonalSettings,
-  type HistoryEntry,
   type Me,
-  type Passkey,
-  type ReleaseCheck,
   type ServerSettings,
-  type Service,
   type Session,
   type SessionSettings,
-  type StreamStats,
   type UserPermissionEdit,
-  type User,
 } from "./types";
+import { createSnapshot, noAccount, type AccountData, type DialogKind, type ServerData } from "./snapshot";
+import { markReachable, markUnreachable } from "./reachability";
 
-export type DialogKind =
-  | "remove"
-  | "edit-device"
-  | "add-device"
-  | "invite"
-  | "disconnect"
-  | "share";
-
-export interface State {
+export interface State extends AccountData {
   /** False until the startup session check finishes, so the sign-in page never flashes for a signed-in user. */
   authReady: boolean;
-  me: Me | null;
   /** No account exists yet: the sign-in page opens in create-account mode. */
   setupNeeded: boolean;
   /** Creating the Owner needs the setup code from the Remote Server app (not from this computer in local mode). */
   setupCodeNeeded: boolean;
   /** Which sign-in methods are set up, for the signed-out page. */
   signInMethods: SignInMethods;
-  /** Password, authenticator app and single sign-on, for Account > Authentication. */
-  authSettings: AuthSettings | null;
-  devices: Device[];
-  /** Sent to the server Owner: devices they have no access to. */
-  otherDevices: OtherDevice[];
-  /** Whether this account may add devices: the Owner, or an Admin while the Owner allows it. */
-  mayAddDevices: boolean;
-  /** The Owner's server policies, sent to administrators only. */
-  policies?: { adminsAddDevices: boolean };
-  sessions: Session[];
-  users: User[];
-  /** Invitations this person can approve now. */
-  waiting: number;
-  events: AuditEvent[];
-  history: HistoryEntry[];
-  passkeys: Passkey[];
-  services: Service[];
-  /** Remote releases on GitHub newer than this dashboard. The update button shows while there are any. */
-  releases: ReleaseCheck | null;
-  /** Detected streaming setup on the host, as label and value pairs. */
-  hostInfo: [label: string, value: string][];
-  server: ServerSettings;
-  personal: PersonalSettings;
-  sessionDefaults: SessionSettings;
-  sessionSettings: Record<string, SessionSettings>;
-  streamStats: Record<string, StreamStats>;
-  /** The open dialog. `payload` stays after closing so the closing animation keeps its content. */
-  dialog: { kind: DialogKind | null; payload: Record<string, string> };
-  paletteOpen: boolean;
 }
-
-/** The parts of state that come from the backend. */
-export type ServerData = Omit<State, "authReady" | "setupNeeded" | "setupCodeNeeded" | "signInMethods" | "dialog" | "paletteOpen" | "sessionSettings">;
 
 // Pins and per-device stream preferences are this browser's choices, so they live in localStorage.
 const PINS = "remote.pins";
@@ -105,31 +57,11 @@ function readStreamPreferences(user: Me | null): Record<string, SessionSettings>
 const pins = new Set<string>(readPreference<string[]>(PINS, "relay.pins", []));
 
 let state: State = {
+  ...noAccount(),
   authReady: false,
-  me: null,
   setupNeeded: false,
   setupCodeNeeded: false,
   signInMethods: { passkey: false, key: false, password: false },
-  authSettings: null,
-  devices: [],
-  otherDevices: [],
-  mayAddDevices: false,
-  sessions: [],
-  users: [],
-  waiting: 0,
-  events: [],
-  history: [],
-  passkeys: [],
-  services: [],
-  releases: null,
-  hostInfo: [],
-  server: defaultServerSettings,
-  sessionDefaults: defaultSessionSettings,
-  personal: { ...defaultSessionSettings, theme: "system", check_updates: false, fullscreen_on_start: false },
-  sessionSettings: {},
-  streamStats: {},
-  dialog: { kind: null, payload: {} },
-  paletteOpen: false,
 };
 
 const listeners = new Set<() => void>();
@@ -142,6 +74,7 @@ export function setState(patch: Partial<State> | ((s: State) => Partial<State>))
   const next = typeof patch === "function" ? patch(state) : patch;
   const previousUser = state.me;
   state = { ...state, ...next };
+  if (previousUser?.id !== state.me?.id) availability.clear();
   if (previousUser?.id !== state.me?.id || previousUser?.pendingApproval !== state.me?.pendingApproval)
     state.sessionSettings = readStreamPreferences(state.me);
   if ("sessionSettings" in next && state.me) {
@@ -213,6 +146,17 @@ export function hydrate(data: Partial<ServerData>) {
     };
   setState(data);
 }
+
+/** The session's data: loading, polling and clearing. */
+export const snapshot = createSnapshot({
+  fetch: (path, init) => fetch(path, init),
+  every: (ms, run) => {
+    const timer = setInterval(run, ms);
+    return () => clearInterval(timer);
+  },
+  visible: () => document.visibilityState === "visible",
+  page: { write: setState, hydrate, reachable: (ok) => (ok ? markReachable() : markUnreachable()) },
+});
 
 function subscribe(cb: () => void) {
   listeners.add(cb);
@@ -327,8 +271,7 @@ export const actions = {
 
   async updateProfile(name: string) {
     try {
-      const me = await backend.updateProfile(name);
-      setState({ me });
+      await snapshot.keep(backend.updateProfile(name), (me) => ({ me }));
       toasts.add({ title: "Profile saved", timeout: 5000 });
       return true;
     } catch (e) {
@@ -358,10 +301,7 @@ export const actions = {
   disableAuthenticator: () => run(() => backend.disableAuthenticator(), "Couldn't turn off the authenticator app", "Authenticator app is off"),
 
   async signOut() {
-    if (await run(() => backend.signOut(), "Couldn't sign out")) {
-      setState({ me: null, paletteOpen: false, dialog: { kind: null, payload: {} }, authSettings: null, otherDevices: [], waiting: 0 });
-      void actions.refreshAuthStatus();
-    }
+    if (await run(() => backend.signOut(), "Couldn't sign out")) void actions.refreshAuthStatus();
   },
 
   togglePin(id: string) {
@@ -470,19 +410,17 @@ export const actions = {
 
   /** `quiet` leaves the "saved" toast to a page that saves several things at once. */
   async saveServer(next: ServerSettings, quiet = false) {
-    if (!(await run(() => backend.saveServer(next), "Couldn't save the settings", quiet ? undefined : "Settings saved"))) return false;
-    setState({ server: next });
-    return true;
+    return snapshot.keep(run(() => backend.saveServer(next), "Couldn't save the settings", quiet ? undefined : "Settings saved"),
+      (saved) => (saved ? { server: next } : {}));
   },
 
   /** A failed check still shows the update button, which then says what went wrong. */
   async checkForUpdates() {
     if (!state.me || state.me.pendingApproval || !state.personal.check_updates) return;
-    try {
-      setState({ releases: await backend.checkForUpdates() });
-    } catch (e) {
-      setState({ releases: { current: "", releases: [], error: e instanceof NotConnectedError ? "No backend is connected yet." : e instanceof Error ? e.message : String(e) } });
-    }
+    await snapshot.keep(
+      backend.checkForUpdates().catch((e) => ({ current: "", releases: [], error: e instanceof NotConnectedError ? "No backend is connected yet." : e instanceof Error ? e.message : String(e) })),
+      (releases) => ({ releases }),
+    );
   },
 
   setSessionSetting<K extends keyof SessionSettings>(deviceId: string, key: K, value: SessionSettings[K]) {

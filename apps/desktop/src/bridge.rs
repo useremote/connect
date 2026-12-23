@@ -6,6 +6,10 @@
 //! with it and reconnects by itself after any drop. Removing the device in the dashboard revokes
 //! the credential, and the host forgets it. No shared key exists, and nothing secret reaches the
 //! window.
+mod engine;
+mod gate;
+mod stream;
+
 use crate::{credstore::DeviceCredential, revocations::Queue, secure_desktop};
 use crate::policy::Permissions;
 use crate::pairing_code::PairingCode;
@@ -19,9 +23,8 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+use stream::Stream;
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    process::Command,
     sync::{Notify, mpsc, watch},
     time::{sleep, timeout},
 };
@@ -277,7 +280,7 @@ enum Control {
     /// Send a health report now: the displays changed (virtual_display.rs).
     Refresh,
     /// The person here turns on remote answers to permission prompts: ask the dashboard for its key (uac.rs).
-    UacBegin,
+    UacBegin(tokio::sync::oneshot::Sender<String>),
     DisplaysChanged(String, Option<String>),
 }
 
@@ -418,9 +421,12 @@ impl Bridge {
         s.control.as_ref().ok_or("Not connected to the dashboard.")?.send(Control::EndParticipant(id.to_owned())).map_err(|_| "Not connected to the dashboard.".to_owned())
     }
 
-    /// Asks the dashboard for the key a new helper is to trust (uac.rs await_key).
-    pub fn begin_uac(&self) -> Result<(), String> {
-        self.state.lock().unwrap().control.as_ref().ok_or("Not connected to the dashboard.")?.send(Control::UacBegin).map_err(|_| "Not connected to the dashboard.".to_owned())
+    /// Asks the dashboard for the key a new helper is to trust. Only this connection can answer.
+    pub async fn uac_key(&self) -> Result<String, String> {
+        let (tx, key) = tokio::sync::oneshot::channel();
+        self.state.lock().unwrap().control.as_ref().and_then(|c| c.send(Control::UacBegin(tx)).ok()).ok_or("Not connected to the dashboard.")?;
+        timeout(Duration::from_secs(10), key).await.ok().and_then(Result::ok)
+            .ok_or_else(|| "The dashboard didn't answer. Update it, then try again.".into())
     }
 
     /// Saves a revocation before bringing down the current host link.
@@ -839,34 +845,6 @@ fn codec_report(raw: &str) -> Option<Value> {
     Some(out)
 }
 
-/// The engine's answer to `stats` (a type 5 record, engine README "Stream statistics", version 1), cut to the fields
-/// the dashboard reads: whole numbers or decimals, never negative, null only where the engine may report none.
-/// Anything else, or a report from another version, is dropped, so nothing else the engine writes reaches the dashboard.
-fn engine_stats(raw: &[u8]) -> Option<String> {
-    const NUMBERS: [&str; 14] = ["windowMs", "captured", "encoded", "capturedFps", "encodedFps", "captureDuplicates",
-        "captureTimeouts", "encodedRepeats", "preEncodeDrops", "cadenceSkips", "encoderDrops", "encoderQueueOverflows",
-        "encoderQueueDepth", "encodeSamples"];
-    const NULLABLE: [&str; 4] = ["captureMissed", "encodeMsAvg", "encodeMsP95", "hostInputToEncodeMs"];
-    if raw.len() > ENGINE_STATS_MAX { return None; }
-    let report: Value = serde_json::from_slice(raw).ok()?;
-    let count = |v: &Value| v.as_f64().filter(|n| n.is_finite() && (0.0..=1e12).contains(n)).map(|_| v.clone());
-    if report.get("version")?.as_u64()? != 1 { return None; }
-    let display = report.get("displayId")?.as_i64().filter(|d| (-1..=1_000_000).contains(d))?;
-    let mut out = serde_json::Map::new();
-    out.insert("version".into(), json!(1));
-    out.insert("displayId".into(), json!(display));
-    for key in NUMBERS {
-        out.insert(key.into(), count(report.get(key)?)?);
-    }
-    for key in NULLABLE {
-        let value = match report.get(key) { None | Some(Value::Null) => Value::Null, Some(v) => count(v)? };
-        out.insert(key.into(), value);
-    }
-    Some(Value::Object(out).to_string())
-}
-/// The longest statistics record forwarded. Keep it equal to ENGINE_STATS_MAX in packages/engine-client.
-const ENGINE_STATS_MAX: usize = 2048;
-
 fn settings_refusal(open: bool, op: &str, id: &str) -> Option<Message> {
     if !open { return None; }
     let reason = "Settings are open on this computer";
@@ -924,73 +902,19 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
     let mut pending_power: Option<crate::power::Scheduled> = None;
     // Outbound frames and health reports must never reset the inbound watchdog.
     let mut deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    let mut privacy = crate::tray::Privacy::default();
-    let mut process: Option<Engine> = None;
-    // "Ask me before each connection" (consent.rs): the request waiting for the person here, and what they allowed.
-    let mut consent_task = None::<tokio::sync::oneshot::Receiver<crate::consent::Decision>>;
-    let mut consent_until = None;
-    let mut consent_request = None::<Asked>;
-    let mut consent = None::<Allowed>;
-    // What the person here allowed for the active stream: a later access change from the dashboard stays within it.
-    let mut stream_consent = None::<Permissions>;
-    let mut options = String::new();
-    let mut recovering = None::<Instant>;
-    // What the active stream may do. Set at each start, before the engine launches.
-    let mut allowed = Permissions::NONE;
-    // The access the dashboard sent with the start, to read a later permissions change the same way.
-    let mut granted_access = String::new();
-    let mut admin = false;
-    let (out, mut frames) = mpsc::channel::<Frame>(4);
-    // Clipboard and file transfer for the active stream (transfer.rs). It checks the dashboard's permissions, this
-    // computer's own switches and the lock on every message, and ends with the stream.
-    let mut transfers = crate::transfer::Transfers::new(crate::settings::locked);
+    let mut stream = Stream::new(state.clone(), hold.clone(), tx.clone(), desktop);
     // The owner's terminal (terminal.rs). It ends when this session does, whatever the reason.
     let mut terminals = crate::terminal::Terminals::new(crate::settings::locked);
     // The dashboard's file manager (files.rs). Dropping it with this session removes partial uploads.
     let mut files = crate::files::Files::new();
-    // Windows' own secure screens, which remote input can't reach (secure_desktop.rs). Watched while a stream runs.
-    let mut desktop = secure_desktop::Watch::new(desktop);
-    // While the person here is asked about a connection, and for a moment after, remote input waits: whoever is
-    // already connected could answer for them.
-    let mut asking = false;
-    let mut quiet_until = None::<Instant>;
     // The helper for Windows permission prompts (uac.rs). What it lets people do ends with this connection.
     let mut uac = crate::uac::Relay::start();
     let _uac = crate::uac::Connection;
     loop {
-        if std::mem::replace(&mut asking, consent_request.is_some()) && !asking {
-            quiet_until = Some(Instant::now() + CONSENT_QUIET);
+        while let Some(message) = stream.settle() {
+            if !sent(&mut socket, message).await { return dropped(LOST); }
         }
-        // Whatever ended the stream (stop, removal, hold, a failed engine) ends its transfer and removes partial files.
-        if process.is_none() {
-            recovering = None;
-            privacy = Default::default();
-            if desktop.stream_ended() {
-                set(state, |s| s.secure_desktop = None);
-                if !matches!(timeout(Duration::from_secs(5), socket.send(secure_desktop_message(None))).await, Ok(Ok(()))) {
-                    return dropped(LOST);
-                }
-            }
-        }
-        transfers.sync(process.as_ref().map(|p| p.id.as_str()));
         let reply = tokio::select! {
-            decision = async { consent_task.as_mut().unwrap().await }, if consent_task.is_some() => {
-                consent_task = None;
-                consent_until = None;
-                let Some(asked) = consent_request.take() else { continue };
-                let granted = decision.ok().flatten();
-                let id = asked.id.clone();
-                // An answer holds for a short while, and only for the stream it was asked about.
-                consent = granted.map(|granted| Allowed { asked, granted, until: Instant::now() + CONSENT_HOLD });
-                Message::text(consent_reply(&id, granted))
-            }
-            _ = async { tokio::time::sleep_until(consent_until.unwrap()).await }, if consent_until.is_some() => {
-                consent_until = None;
-                consent_task = None;
-                let Some(asked) = consent_request.take() else { continue };
-                crate::consent::withdraw(&asked.id);
-                Message::text(consent_reply(&asked.id, None))
-            }
             _ = tokio::time::sleep_until(deadline) => return dropped("Dashboard timed out. Reconnecting..."),
             // The guard from wait_for is released inside the block, so releasing a hold never waits on this task.
             true = async { hold.wait_for(|h| *h).await.is_ok() } => {
@@ -998,9 +922,7 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                 // dashboard hears it.
                 let reason = if crate::settings::locked() { crate::terminal::Reason::Locked } else { crate::terminal::Reason::Disconnected };
                 terminals.end(reason, None);
-                if let Some(p) = process.take() {
-                    let ended = Message::text(format!("ended {}", p.id));
-                    drop(p);
+                if let Some(ended) = stream.end() {
                     let _ = timeout(Duration::from_secs(1), socket.send(ended)).await;
                 }
                 for msg in terminals.drain() {
@@ -1014,59 +936,22 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                     Control::Enabled(on) => {
                         enabled = on;
                         if !on {
-                            if let Some(p) = process.take() {
-                                let ended = Message::text(format!("ended {}", p.id));
-                                drop(p);
-                                if !matches!(timeout(Duration::from_secs(5), socket.send(ended)).await, Ok(Ok(()))) {
-                                    return dropped("Dashboard disconnected.");
-                                }
+                            if let Some(ended) = stream.end() {
+                                if !sent(&mut socket, ended).await { return dropped("Dashboard disconnected."); }
                             }
                         }
                         health(enabled, state)
                     }
                     Control::DisplaysChanged(id, device) => {
-                        if process.as_ref().is_some_and(|p| p.id == id) && !*hold.borrow() && !crate::settings::locked() {
-                            // A capture can still be waiting for a removed output. Probe again on the
-                            // same session, preserving its codec and falling back to the primary display.
-                            recovering = Some(Instant::now());
-                            if let Some(device) = device {
-                                let monitors = crate::platform::monitors();
-                                let display = remap_output(&device, monitors.iter().map(|m| m.device.as_str()));
-                                options = select_output(&options, display);
-                            }
-                            let replaced = Engine::replace(process.take(), &id, allowed, &granted_access, &options, out.clone()).await;
-                            process = keep(replaced, state);
-                            if process.is_none() {
-                                if socket.send(Message::text(format!("ended {id}"))).await.is_err() {
-                                    return dropped("Dashboard disconnected.");
-                                }
-                            }
+                        if let Some(ended) = stream.displays_changed(&id, device).await {
+                            if socket.send(ended).await.is_err() { return dropped("Dashboard disconnected."); }
                         }
                         health(enabled, state)
                     }
                     Control::Narrowed => {
                         if !validated { continue; }
-                        let local = state.lock().unwrap().policy.allow;
-                        let next = allowed.and(local);
-                        if let (true, Some(id)) = (next != allowed, process.as_ref().map(|p| p.id.clone())) {
-                            // The engine is given its input and sound rights when it starts, so it is replaced under the
-                            // same stream. Everything else is checked on each message.
-                            let engine = (next.input, next.elevated, next.audio) != (allowed.input, allowed.elevated, allowed.audio);
-                            allowed = next;
-                            transfers.permissions(&id, &json!({ "admin": admin, "clipboard": allowed.clipboard, "files": allowed.files }));
-                            let access = allowed.engine_access_for(&granted_access);
-                            if engine {
-                                let replaced = match privacy.apply(access).await {
-                                    Ok(()) => Engine::replace(process.take(), &id, allowed, &granted_access, &options, out.clone()).await,
-                                    Err(_) => Err(COVER.into()),
-                                };
-                                process = keep(replaced, state);
-                            }
-                            if process.is_none() {
-                                if socket.send(Message::text(format!("ended {id}"))).await.is_err() { return dropped(LOST); }
-                            } else {
-                                set(state, |s| { s.access = Some(access.to_owned()); s.permissions = Some(allowed); });
-                            }
+                        if let Some(ended) = stream.narrowed().await {
+                            if socket.send(ended).await.is_err() { return dropped(LOST); }
                         }
                         health(enabled, state)
                     }
@@ -1074,8 +959,9 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                         if !validated { continue; }
                         health(enabled, state)
                     }
-                    Control::UacBegin => {
+                    Control::UacBegin(key) => {
                         if !validated { continue; }
+                        uac.awaits_key(key);
                         Message::text(json!({ "op": "uac-begin" }).to_string())
                     }
                     Control::EndParticipant(id) => {
@@ -1086,23 +972,6 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                 }
             }
             _ = heartbeat.tick(), if validated => health(enabled, state),
-            _ = desktop.due(), if process.is_some() => {
-                let was = desktop.blocked();
-                let change = desktop.look();
-                // Whatever the viewer holds goes up before anything else, so no key stays down behind the screen or after it.
-                if desktop.blocked() != was {
-                    if let Err(ended) = release_held(&mut process, &mut desktop, state).await {
-                        if !matches!(timeout(Duration::from_secs(5), socket.send(ended)).await, Ok(Ok(()))) { return dropped(LOST); }
-                        continue;
-                    }
-                }
-                let Some(change) = change else { continue };
-                set(state, |s| {
-                    s.secure_desktop = change.map(secure_desktop::Reason::name);
-                    crate::log::line(change.map_or("remote input goes on", secure_desktop::Reason::event));
-                });
-                secure_desktop_message(change)
-            }
             _ = async { tokio::time::sleep_until(pending_power.as_ref().unwrap().ready).await },
                 if pending_power.is_some() => {
                 let request = pending_power.take().unwrap();
@@ -1127,35 +996,10 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                 crate::transfer::Out::Text(text) => Message::text(text),
                 crate::transfer::Out::Binary(bytes) => Message::binary(bytes),
             },
-            frame = transfers.next(), if validated && process.is_some() => match frame {
-                crate::transfer::Out::Text(text) => Message::text(text),
-                crate::transfer::Out::Binary(bytes) => Message::binary(bytes),
+            event = stream.next() => match stream.on(event).await {
+                Some(message) => message,
+                None => continue,
             },
-            Some((id, frame)) = frames.recv() => {
-                if process.as_ref().is_none_or(|p| !Arc::ptr_eq(&p.generation, &id)) { continue; }
-                let said = match frame {
-                    // The first picture: streaming works.
-                    Ok(bytes) => {
-                        if bytes.get(16) == Some(&1) { set(state, |s| s.engine_problem = None); }
-                        if !matches!(timeout(Duration::from_secs(5), socket.send(Message::binary(bytes))).await, Ok(Ok(()))) { return dropped(LOST); }
-                        continue;
-                    }
-                    Err(said) => said,
-                };
-                if recovering.is_some_and(|at| at.elapsed() < Duration::from_secs(20)) &&
-                    !*hold.borrow() && !crate::settings::locked() {
-                    sleep(Duration::from_millis(500)).await;
-                    let replaced = Engine::replace(process.take(), &id, allowed, &granted_access, &options, out.clone()).await;
-                    process = keep(replaced, state);
-                    if process.is_some() { continue; }
-                } else if let Some(engine) = process.take() {
-                    let (code, why) = engine.why_ended(&said).await;
-                    crate::log::line(&format!("the streaming engine ended (exit code {})", code.map_or("unknown".into(), |c| c.to_string())));
-                    let why = desktop.shown().map_or(why, |screen| screen.ended().into());
-                    set(state, |s| s.engine_failed(why));
-                }
-                Message::text(format!("ended {id}"))
-            }
             msg = socket.next() => {
                 if validated { deadline = tokio::time::Instant::now() + SILENCE; }
                 let msg = match msg {
@@ -1180,30 +1024,15 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                         }
                         match data["op"].as_str() {
                             Some("consent-request") if validated => {
-                                let policy = state.lock().unwrap().policy;
-                                if !policy.ask_first {
-                                    // Not asking here: the dashboard's grant stands, narrowed by this computer as always.
-                                    Message::text(consent_reply(id, Some(Permissions { clipboard: true, elevated: true, ..policy.allow })))
-                                } else if consent_request.is_some() || id.is_empty()
-                                    // A stream starts only when none runs. Joining a running stream as a viewer (join) needs one.
-                                    || process.is_some() != (data["join"] == true)
-                                    || process.as_ref().is_some_and(|p| p.id == id) {
-                                    Message::text(consent_reply(id, None))
-                                } else {
-                                    if let Err(ended) = release_held(&mut process, &mut desktop, state).await {
-                                        if !matches!(timeout(Duration::from_secs(5), socket.send(ended)).await, Ok(Ok(()))) { return dropped(LOST); }
-                                        if !matches!(timeout(Duration::from_secs(5), socket.send(Message::text(consent_reply(id, None)))).await, Ok(Ok(()))) { return dropped(LOST); }
-                                        continue;
-                                    }
-                                    consent_request = Some(Asked::from(id, &data));
-                                    consent = None;
-                                    consent_task = Some(crate::consent::request(id, &data, policy.allow));
-                                    consent_until = Some(tokio::time::Instant::now() + crate::consent::WAIT);
-                                    continue;
+                                let (ended, reply) = stream.ask(id, &data).await;
+                                if let Some(ended) = ended {
+                                    if !sent(&mut socket, ended).await { return dropped(LOST); }
                                 }
+                                let Some(reply) = reply else { continue };
+                                reply
                             }
                             Some("uac-key") if validated => {
-                                crate::uac::key_arrived(data["key"].as_str().unwrap_or_default());
+                                uac.key_arrived(data["key"].as_str().unwrap_or_default());
                                 continue;
                             }
                             Some("uac-ready") if validated => {
@@ -1242,196 +1071,30 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                                 health(enabled, state)
                             }
                             Some("start") => {
-                                let (running, mut local, ask_first) = { let s = state.lock().unwrap(); (s.running, s.policy.allow, s.policy.ask_first) };
-                                // A start while a stream runs, or one this computer can't run now, is refused before
-                                // anything about the running stream (its consent, its limits) is touched.
-                                // Asking first, a stream starts only for the request the person here allowed, with no
-                                // more than they chose, within moments of the answer. Anything else is refused.
-                                let asked = consent.as_ref().is_some_and(|c| c.matches(id, &data));
-                                if process.is_some() || !validated || !enabled || !running || crate::settings::locked() || (ask_first && !asked) {
-                                    Message::text(format!("ended {id}"))
-                                } else {
-                                    let granted = consent.take().filter(|_| asked).map(|c| c.granted);
-                                    if let Some(granted) = granted { local = local.intersect(granted); }
-                                    stream_consent = None;
-                                    // The dashboard's grant, narrowed by this computer. Anything it can't read counts as refused.
-                                    admin = data["admin"] == true && (!asked || local.elevated);
-                                    granted_access = data["access"].as_str().unwrap_or_default().to_owned();
-                                    allowed = Permissions::for_account(&granted_access, &data["permissions"], admin).and(local);
-                                    if asked { allowed = allowed.intersect(local); }
-                                    let access = allowed.engine_access_for(&granted_access);
-                                    options = data["options"].as_str().unwrap_or_default().to_owned();
-                                    let started = match privacy.apply(access).await {
-                                        Ok(()) => Engine::replace(None, id, allowed, &granted_access, &options, out.clone()).await,
-                                        Err(_) => Err(COVER.into()),
-                                    };
-                                    process = keep(started, state);
-                                    // Always shown here, whatever the dashboard asks: the person at this computer must know.
-                                    set(state, |s| {
-                                        if process.is_some() && s.running {
-                                            s.streaming = true;
-                                            s.viewer = data["viewer"].as_str().map(str::to_owned);
-                                            s.access = Some(access.to_owned());
-                                            s.permissions = Some(allowed);
-                                        }
-                                    });
-                                    if process.is_some() {
-                                        stream_consent = granted;
-                                        // What the stream may do after this computer's limits, not the dashboard's raw grant.
-                                        transfers.begin(id, &json!({ "admin": admin, "clipboard": allowed.clipboard, "files": allowed.files }));
-                                        continue;
-                                    }
-                                    Message::text(format!("ended {id}"))
-                                }
+                                let Some(message) = stream.start(id, &data, validated && enabled).await else { continue };
+                                message
                             }
-                            Some("stop") => {
-                                if consent_request.as_ref().is_some_and(|a| a.id == id) {
-                                    consent_request = None;
-                                    consent_until = None;
-                                    consent_task = None;
-                                    crate::consent::withdraw(id);
-                                }
-                                if consent.as_ref().is_some_and(|c| c.asked.id == id) { consent = None; }
-                                if process.as_ref().is_some_and(|p| p.id == id) {
-                                    process = None;
-                                    set(state, LinkState::clear_stream);
-                                }
-                                continue;
-                            }
-                            Some("input") => {
-                                if let Some(p) = process.as_mut().filter(|p| p.id == id) {
-                                    let Some(line) = data["line"].as_str() else { continue; };
-                    // The owner switching the virtual display. Handled here, never passed to the engine.
-                    if line.starts_with("virtual ") {
-                        let held = *hold.borrow();
-                        let admitted = crate::virtual_display::Request::parse(line)
-                            .ok_or("Unknown request.")
-                            .and_then(|r| crate::virtual_display::admit_remote(r, allowed.displays, held));
-                        match admitted {
-                            Ok(job) => {
-                                recovering = Some(Instant::now());
-                                let session = id.to_owned();
-                                let device = options.split_whitespace().nth(6).and_then(|n| n.parse::<usize>().ok())
-                                    .map(|index| crate::platform::monitors().get(index).map(|m| m.device.clone()).unwrap_or_default());
-                                crate::log::line(job.0.event());
-                                let tx = tx.clone();
-                                tokio::task::spawn_blocking(move || {
-                                    if job.run().is_ok() {
-                                        let _ = tx.send(Control::DisplaysChanged(session, device));
-                                        return;
-                                    }
-                                    crate::log::line("virtual display change failed");
-                                    // The display list changed: the dashboard hears it now, not at the next heartbeat.
-                                    let _ = tx.send(Control::Refresh);
-                                });
-                            }
-                            Err(reason) => {
-                                crate::virtual_display::record_error(Some(reason.into()));
-                                crate::log::line("virtual display request refused");
-                                let _ = tx.send(Control::Refresh);
-                            }
-                        }
-                        continue;
-                    }
-                                    if let Some(display) = line.strip_prefix("display ").and_then(|s| s.parse::<i32>().ok()) {
-                                        if allowed.displays { options = select_output(&options, display); }
-                                    }
-                                    // Input this stream may not send is dropped here, before the engine sees it.
-                                    // Nothing queued behind an emergency lock or Disconnect reaches the engine.
-                                    if !allowed.allows_line(line) || *hold.borrow() || crate::settings::locked() { continue; }
-                                    // Behind one of Windows' secure screens, or while the person here is asked about a
-                                    // connection, no input reaches it. Choosing a display still may.
-                                    let waits = desktop.blocked() || consent_request.is_some() || quiet_until.is_some_and(|until| Instant::now() < until);
-                                    if waits && !line.starts_with("display ") { continue; }
-                                    if line.len() > 64 || line.contains(['\n', '\r']) || !matches!(timeout(Duration::from_secs(1), p.input.write_all(format!("{line}\n").as_bytes())).await, Ok(Ok(()))) {
-                                        p.give_up();
-                                    } else { desktop.sent(line); }
-                                }
-                                continue;
-                            }
+                            Some("stop") => { stream.stop(id); continue; }
+                            Some("input") => { stream.input(id, &data).await; continue; }
                             Some("participants") if validated => {
                                 // Shown in the window and the tray. A malformed list shows nobody rather than a guess.
                                 let list = read_participants(&data["list"]).unwrap_or_default();
                                 set(state, |s| s.participants = if s.streaming { list } else { Vec::new() });
                                 continue;
                             }
-                            Some("keyframe") => {
-                                // A viewer needs a fresh keyframe: ask the engine for one, at most once
-                                // a second. The engine sends none by itself. The dashboard asks again until one arrives.
-                                if let Some(p) = process.as_mut().filter(|p| p.id == id) {
-                                    if p.asked_keyframe.is_some_and(|at| at.elapsed() < Duration::from_secs(1)) { continue; }
-                                    p.asked_keyframe = Some(Instant::now());
-                                    let _ = timeout(Duration::from_secs(1), p.input.write_all(b"keyframe\n")).await;
-                                }
-                                continue;
-                            }
-                            Some("stats") => {
-                                // The owner's stats overlay asks about once a second (devices.ts limits who and how
-                                // often). Asked of the engine only with Share system details on, at most twice a second.
-                                // Older engines ignore the line and the overlay shows nothing from the host.
-                                let share = state.lock().unwrap().policy.share_health;
-                                if let Some(p) = process.as_mut().filter(|p| p.id == id) {
-                                    if !share || *hold.borrow() || crate::settings::locked()
-                                        || p.asked_stats.is_some_and(|at| at.elapsed() < Duration::from_millis(500)) { continue; }
-                                    p.asked_stats = Some(Instant::now());
-                                    if !matches!(timeout(Duration::from_secs(1), p.input.write_all(b"stats\n")).await, Ok(Ok(()))) { p.give_up(); }
-                                }
-                                continue;
-                            }
-                            Some("tune") => {
-                                // The viewer's runtime quality (bitrate, frame rate, picture size), passed on as one
-                                // checked line. Not input and not private: any stream may ask, at most about five times
-                                // a second. Engines from before it ignore the line and the stream keeps its quality.
-                                if let Some(p) = process.as_mut().filter(|p| p.id == id) {
-                                    let Some(line) = tune_line(&data, &options) else { continue; };
-                                    if *hold.borrow() || crate::settings::locked()
-                                        || p.asked_tune.is_some_and(|at| at.elapsed() < Duration::from_millis(200)) { continue; }
-                                    p.asked_tune = Some(Instant::now());
-                                    if !matches!(timeout(Duration::from_secs(1), p.input.write_all(format!("{line}\n").as_bytes())).await, Ok(Ok(()))) {
-                                        p.give_up();
-                                    } else { p.tune = Some(line); }
-                                }
-                                continue;
-                            }
+                            Some("keyframe") => { stream.keyframe(id).await; continue; }
+                            Some("stats") => { stream.stats(id).await; continue; }
+                            Some("tune") => { stream.tune(id, &data).await; continue; }
                             Some("access") => {
-                                if !validated || *hold.borrow() || crate::settings::locked()
-                                    || !process.as_ref().is_some_and(|p| p.id == id) { continue; }
-                                let mut local = state.lock().unwrap().policy.allow;
-                                if let Some(granted) = stream_consent { local = local.intersect(granted); }
-                                admin = data["admin"] == true && stream_consent.is_none_or(|g| g.elevated);
-                                granted_access = data["access"].as_str().unwrap_or_default().to_owned();
-                                allowed = Permissions::for_account(&granted_access, &data["permissions"], admin).and(local);
-                                if stream_consent.is_some() { allowed = allowed.intersect(local); }
-                                let access = allowed.engine_access_for(&granted_access);
-                                transfers.permissions(id, &json!({ "admin": admin, "clipboard": allowed.clipboard, "files": allowed.files }));
-                                let replaced = match privacy.apply(access).await {
-                                    Ok(()) => Engine::replace(process.take(), id, allowed, &granted_access, &options, out.clone()).await,
-                                    Err(_) => Err(COVER.into()),
-                                };
-                                process = keep(replaced, state);
-                                if process.is_some() {
-                                    set(state, |s| {
-                                        s.access = Some(access.to_owned());
-                                        s.permissions = Some(allowed);
-                                    });
-                                    continue;
-                                }
-                                Message::text(format!("ended {id}"))
+                                let Some(message) = stream.access(id, &data).await else { continue };
+                                message
                             }
                             Some("permissions") => {
-                                // A live change to this stream's permissions, applied at once: a transfer it no longer
-                                // allows stops before the next message is read.
-                                // It can only narrow what the stream started with, and is read against this computer's limits now.
-                                if process.as_ref().is_some_and(|p| p.id == id) {
-                                    let local = state.lock().unwrap().policy.allow;
-                                    allowed = allowed.intersect(Permissions::for_account(&granted_access, &data["permissions"], admin).and(local));
-                                    set(state, |s| if s.streaming { s.permissions = Some(allowed); });
-                                    transfers.permissions(id, &json!({ "admin": admin, "clipboard": allowed.clipboard, "files": allowed.files }));
-                                }
-                                continue;
+                                let Some(message) = stream.permissions(id, &data).await else { continue };
+                                message
                             }
                             Some("transfer") => {
-                                if validated { transfers.on_text(id, &data["msg"]); }
+                                if validated { stream.transfer(id, &data["msg"]); }
                                 continue;
                             }
                             Some(op @ ("files-open" | "files-close" | "files")) => {
@@ -1455,7 +1118,7 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                                 // One of three fixed actions, checked by power.rs against the opt-in, the lock and replay.
                                 // Schedule only after sending the answer. This connection owns the grace period.
                                 let (answer, action) = crate::power::handle(&data, validated && !*hold.borrow() && !asks_first(state), pending_power.is_some());
-                                if !matches!(timeout(Duration::from_secs(5), socket.send(Message::text(answer))).await, Ok(Ok(()))) {
+                                if !sent(&mut socket, Message::text(answer)).await {
                                     return dropped(LOST);
                                 }
                                 if let Some(action) = action {
@@ -1469,7 +1132,7 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                     }
                     Message::Binary(frame) => {
                         if validated && !uac.take(&frame) {
-                            if frame.get(16) == Some(&0x12) { files.on_binary(&frame); } else { transfers.on_binary(&frame); }
+                            if frame.get(16) == Some(&0x12) { files.on_binary(&frame); } else { stream.transfer_data(&frame); }
                         }
                         continue;
                     }
@@ -1477,10 +1140,15 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                 }
             }
         };
-        if !matches!(timeout(Duration::from_secs(5), socket.send(reply)).await, Ok(Ok(()))) {
+        if !sent(&mut socket, reply).await {
             return dropped(LOST);
         }
     }
+}
+
+/// Sends a message, unless the dashboard takes none for 5 seconds.
+async fn sent(socket: &mut Socket, message: Message) -> bool {
+    matches!(timeout(Duration::from_secs(5), socket.send(message)).await, Ok(Ok(())))
 }
 
 /// What the dashboard may ask of this computer over the bridge, whoever is signed in there. Checking for and
@@ -1492,322 +1160,15 @@ const DASHBOARD_OPS: &[&str] = &[
     "participants", "keyframe", "uac-key", "uac-ready",
 ];
 
-/// Tells the dashboard that a Windows screen paused remote input, or with None that input goes on.
-fn secure_desktop_message(reason: Option<secure_desktop::Reason>) -> Message {
-    Message::text(json!({ "op": "secure-desktop", "reason": reason.map(secure_desktop::Reason::name) }).to_string())
-}
-
 const LOST: &str = "Lost the connection to the dashboard. Reconnecting…";
-const COVER: &str = "The privacy cover couldn't be shown, so the stream didn't start. Restart Remote Host and try again.";
-
-/// The engine for the stream, or the reason it has none in the state.
-fn keep(engine: Result<Engine, String>, state: &Shared) -> Option<Engine> {
-    engine.map_err(|why| {
-        crate::log::line(&format!("stream failed: {why}"));
-        set(state, |s| s.engine_failed(why));
-    }).ok()
-}
-
-/// Releases what the viewer holds down. An engine that doesn't take it is ended, which releases it too: closing its
-/// input does, and it is killed if it hangs. Err is what the dashboard then hears.
-async fn release_held<S: secure_desktop::Source>(process: &mut Option<Engine>, desktop: &mut secure_desktop::Watch<S>, state: &Shared) -> Result<(), Message> {
-    let lines = desktop.releases();
-    let Some(engine) = process.as_mut().filter(|_| !lines.is_empty()) else { return Ok(()) };
-    let text = lines.join("\n") + "\n";
-    // Flushed, because on Windows a write only reports an earlier one's failure.
-    let written = async { engine.input.write_all(text.as_bytes()).await?; engine.input.flush().await };
-    if matches!(timeout(Duration::from_secs(1), written).await, Ok(Ok(()))) {
-        desktop.released();
-        return Ok(());
-    }
-    let ended = Message::text(format!("ended {}", engine.id));
-    *process = None;
-    crate::log::line("the streaming engine took no more input, so it was ended");
-    set(state, |s| s.engine_failed(engine_reason(None, "")));
-    Err(ended)
-}
-
-/// How long remote input still waits after a consent prompt closed, so a click meant for it lands nowhere.
-const CONSENT_QUIET: Duration = Duration::from_millis(500);
-
-/// How long an answer to "Ask me before each connection" holds for the stream it was about.
-const CONSENT_HOLD: Duration = Duration::from_secs(15);
-
-/// A consent request shown to the person here: the stream id, who asked, for what access and settings.
-#[derive(Clone, Debug)]
-struct Asked { id: String, viewer: String, access: String, options: String }
-
-impl Asked {
-    fn from(id: &str, data: &Value) -> Self {
-        let text = |key: &str| data[key].as_str().unwrap_or_default().to_owned();
-        Self { id: id.to_owned(), viewer: text("viewer"), access: text("access"), options: text("options") }
-    }
-}
-
-/// What the person here allowed, bound to the request they saw and only for a short while.
-#[derive(Clone, Debug)]
-struct Allowed { asked: Asked, granted: Permissions, until: Instant }
-
-impl Allowed {
-    /// Whether a `start` is the stream the person allowed: same id, viewer and settings, no more access than they saw
-    /// asked for, before the answer lapses.
-    fn matches(&self, id: &str, start: &Value) -> bool {
-        // The request names the session's access (view, user, full); the start names the engine's, where Control with
-        // elevated keys runs "elevated". Elevated keys themselves stay within what the person allowed (granted).
-        let level = |access: Option<&str>| match access { Some("view") => Some(0), Some("user" | "elevated") => Some(1), Some("full") => Some(2), _ => None };
-        let within = matches!((level(start["access"].as_str()), level(Some(self.asked.access.as_str()))), (Some(a), Some(b)) if a <= b);
-        Instant::now() < self.until && self.asked.id == id && within
-            && start["viewer"].as_str() == Some(self.asked.viewer.as_str())
-            && start["options"].as_str() == Some(self.asked.options.as_str())
-    }
-}
-
 /// While this computer asks before each connection, the terminal, the file manager, power actions and wake requests
 /// are off: they open without a stream, so there is no connection for the person here to allow.
 fn asks_first(state: &Shared) -> bool {
     state.lock().unwrap().policy.ask_first
 }
 
-/// The answer to a consent request: what the person here allowed, or a refusal.
-fn consent_reply(id: &str, granted: Option<Permissions>) -> String {
-    json!({ "op": "consent", "id": id, "allow": granted.is_some(),
-        "clipboard": granted.is_some_and(|p| p.clipboard), "elevated": granted.is_some_and(|p| p.elevated) }).to_string()
-}
-
 fn dashboard_may(op: Option<&str>) -> bool {
     op.is_some_and(|op| DASHBOARD_OPS.contains(&op))
-}
-
-/// What an engine wrote, for the stream it belongs to: a packet, or at its end the last line it said.
-type Frame = (Arc<str>, Result<Vec<u8>, String>);
-
-/// The last line of `text` worth showing: printable and short.
-fn last_line(text: &[u8]) -> String {
-    let text = String::from_utf8_lossy(text);
-    let line = text.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or_default();
-    line.chars().filter(|c| !c.is_control()).take(200).collect()
-}
-
-/// Why the engine ended, for the person here. It exits with 2 when a stream can't start and 3 when a running one
-/// stops, and says why (its README). Anything else is a crash, whatever it wrote.
-fn engine_reason(code: Option<i32>, said: &str) -> String {
-    let said = said.trim_start_matches("The stream stopped on the host.").trim();
-    match code {
-        Some(2) if !said.is_empty() => format!("Streaming couldn't start. {said}"),
-        Some(3) if !said.is_empty() => format!("Streaming stopped. {said}"),
-        _ => "The streaming engine stopped unexpectedly. Connect again. If it keeps happening, update the graphics driver.".into(),
-    }
-}
-
-// Dropping the session kills capture, including on disconnect, Stop and app exit.
-struct Engine {
-    id: String,
-    generation: Arc<str>,
-    child: Option<tokio::process::Child>,
-    input: tokio::process::ChildStdin,
-    /// When the engine was last asked for statistics.
-    asked_stats: Option<Instant>,
-    /// When the engine was last asked for a keyframe for a joining viewer.
-    asked_keyframe: Option<Instant>,
-    /// The viewer's last runtime quality line (`adapt <kbps> <fps> <scale>`), written again to an engine that replaces this one.
-    tune: Option<String>,
-    /// When the engine was last given one, so a viewer cannot flood it.
-    asked_tune: Option<Instant>,
-}
-
-impl Drop for Engine {
-    fn drop(&mut self) {
-        // Closing stdin lets the native session restore the host audio and release keys.
-        // Keep kill_on_drop as a backstop for a blocked encoder.
-        if let Some(mut child) = self.child.take() {
-            tokio::spawn(async move {
-                let _ = timeout(Duration::from_secs(2), child.wait()).await;
-            });
-        }
-    }
-}
-
-fn remap_output<'a>(device: &str, mut outputs: impl Iterator<Item = &'a str>) -> i32 {
-    outputs.position(|name| name == device).map_or(-1, |index| index as i32)
-}
-
-#[test]
-fn follow_display_across_reordering_or_removal() {
-    assert_eq!(remap_output("A", ["B", "A"].into_iter()), 1);
-    assert_eq!(remap_output("A", ["B"].into_iter()), -1);
-    assert_eq!(select_output("1 2 3 4 5 6 1 h264", -1), "1 2 3 4 5 6 -1 h264");
-}
-
-/// The engine line for the viewer's runtime quality change, or nothing when the request asks for more than the stream
-/// started with or is out of range. The dashboard checks the same limits first; this keeps the engine safe from a
-/// dashboard that does not. The start options are the settings line: field 2 is the frame rate, field 3 the bitrate.
-fn tune_line(data: &Value, options: &str) -> Option<String> {
-    let fields: Vec<&str> = options.split_whitespace().collect();
-    let start_fps: u64 = fields.get(2)?.parse().ok()?;
-    let start_kbps: u64 = fields.get(3)?.parse().ok()?;
-    let kbps = data["kbps"].as_u64().filter(|n| (500..=start_kbps.min(250_000)).contains(n))?;
-    let fps = match data["fps"].as_u64()? {
-        0 => 0,
-        n if (5..=240).contains(&n) && (start_fps == 0 || n <= start_fps) => n,
-        _ => return None,
-    };
-    let scale = data["scale"].as_u64().filter(|n| (25..=100).contains(n))?;
-    Some(format!("adapt {kbps} {fps} {scale}"))
-}
-
-#[test]
-fn tune_lines_stay_inside_the_stream_settings() {
-    let options = "1920 1080 60 20000 1 1 -1 h264";
-    let line = |v: Value| tune_line(&v, options);
-    assert_eq!(line(json!({"kbps": 6000, "fps": 30, "scale": 50})).as_deref(), Some("adapt 6000 30 50"));
-    assert_eq!(line(json!({"kbps": 20000, "fps": 0, "scale": 100})).as_deref(), Some("adapt 20000 0 100"));
-    assert_eq!(line(json!({"kbps": 20001, "fps": 30, "scale": 50})), None, "more than the stream started with");
-    assert_eq!(line(json!({"kbps": 499, "fps": 30, "scale": 50})), None);
-    assert_eq!(line(json!({"kbps": 6000, "fps": 61, "scale": 50})), None, "faster than the stream started");
-    assert_eq!(line(json!({"kbps": 6000, "fps": 4, "scale": 50})), None);
-    assert_eq!(line(json!({"kbps": 6000, "fps": 30, "scale": 24})), None);
-    assert_eq!(line(json!({"kbps": 6000, "fps": 30, "scale": 101})), None);
-    assert_eq!(line(json!({"kbps": "6000", "fps": 30, "scale": 50})), None);
-    assert_eq!(line(json!({"kbps": 6000, "fps": 30})), None);
-    // A stream that follows the display (0 fps) may be capped at any rate in range.
-    assert_eq!(tune_line(&json!({"kbps": 6000, "fps": 144, "scale": 50}), "1920 1080 0 20000 1 1").as_deref(), Some("adapt 6000 144 50"));
-    assert_eq!(tune_line(&json!({"kbps": 6000, "fps": 30, "scale": 50}), "bad"), None);
-}
-
-fn select_output(options: &str, display: i32) -> String {
-    let mut fields: Vec<_> = options.split_whitespace().collect();
-    let number = display.to_string();
-    if let Some(output) = fields.get_mut(6) { *output = &number; }
-    fields.join(" ")
-}
-
-impl Engine {
-    async fn replace(old: Option<Self>, id: &str, allowed: Permissions, granted: &str, options: &str,
-        out: mpsc::Sender<Frame>) -> Result<Self, String> {
-        const SETTINGS: &str = "The dashboard asked for a stream this version can't make. Update Remote Host and the dashboard.";
-        let mut tune = None;
-        if let Some(mut old) = old {
-            tune = old.tune.take();
-            let child = old.child.take();
-            drop(old); // EOF releases held keys before another engine can read input.
-            if let Some(mut child) = child {
-                if timeout(Duration::from_secs(1), child.wait()).await.is_err() { let _ = child.kill().await; }
-            }
-        }
-        let mut options = allowed.engine_options(options).ok_or(SETTINGS)?;
-        if !allowed.elevated {
-            let mut fields: Vec<_> = options.split_whitespace().collect();
-            fields[10] = "0";
-            options = fields.join(" ");
-        }
-        let mut engine = Self::launch(&engine_path()?, id, allowed.engine_access_for(granted), &options, out).await?;
-        // The quality the viewer had settled on survives the engine being replaced under the same stream.
-        if let Some(line) = tune {
-            if matches!(timeout(Duration::from_secs(1), engine.input.write_all(format!("{line}\n").as_bytes())).await, Ok(Ok(()))) {
-                engine.tune = Some(line);
-            }
-        }
-        Ok(engine)
-    }
-
-    /// Ends an engine that takes no more input. The reader then reports the end, with the reason if it gave one.
-    fn give_up(&mut self) {
-        if let Some(child) = &mut self.child { let _ = child.start_kill(); }
-    }
-
-    /// Its exit code, and why it ended by itself from that and the last thing it said.
-    async fn why_ended(mut self, said: &str) -> (Option<i32>, String) {
-        let status = match self.child.take() {
-            Some(mut child) => timeout(Duration::from_secs(1), child.wait()).await.ok().and_then(Result::ok),
-            None => None,
-        };
-        let code = status.and_then(|s| s.code());
-        (code, engine_reason(code, said))
-    }
-
-    async fn launch(
-        path: &Path,
-        id: &str,
-        access: &str,
-        options: &str,
-        out: mpsc::Sender<Frame>,
-    ) -> Result<Self, String> {
-        const BLOCKED: &str = "Windows couldn't start the streaming engine. Check that antivirus software didn't block remote-engine.exe, or run the installer again.";
-        if !matches!(access, "full" | "elevated" | "user" | "view")
-            || id.len() != 32
-            || !id.is_ascii()
-            || options.len() > 1024
-            || options.contains(['\r', '\n'])
-        {
-            return Err("The dashboard sent a stream request this app can't read.".into());
-        }
-        let mut prefix = Vec::new();
-        for offset in (0..32).step_by(2) {
-            prefix.push(u8::from_str_radix(&id[offset..offset + 2], 16).map_err(|_| "The dashboard sent a stream request this app can't read.")?);
-        }
-        let mut cmd = Command::new(path);
-        #[cfg(windows)]
-        cmd.creation_flags(0x08000000);
-        cmd.arg(access);
-        // Older engines reject the extra argument. A restricted stream needs both the cover and input filter.
-        #[cfg(windows)]
-        if access != "full" { cmd.arg(std::process::id().to_string()); }
-        cmd.env_remove("REMOTE_UPDATE_TOKEN")
-            .env_remove("GITHUB_TOKEN")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        let mut child = crate::tray::spawn_engine(&mut cmd).map_err(|_| BLOCKED)?;
-        let (Some(mut input), Some(mut stdout), Some(mut stderr)) = (child.stdin.take(), child.stdout.take(), child.stderr.take()) else {
-            return Err(BLOCKED.into());
-        };
-        input.write_all(format!("{options}\n").as_bytes()).await.map_err(|_| engine_reason(None, ""))?;
-        // Read to its end so the engine never waits on it. Only the tail matters.
-        let said = tokio::spawn(async move {
-            let (mut tail, mut chunk) = (Vec::new(), [0; 1024]);
-            while let Ok(n @ 1..) = stderr.read(&mut chunk).await {
-                tail.extend_from_slice(&chunk[..n]);
-                tail.drain(..tail.len().saturating_sub(2048));
-            }
-            last_line(&tail)
-        });
-        let stream: Arc<str> = Arc::from(id);
-        let generation = stream.clone();
-        tokio::spawn(async move {
-            while let Ok(n) = stdout.read_u32().await {
-                if !(2..=16_777_217).contains(&n) {
-                    break;
-                }
-                let mut packet = vec![0; 16 + n as usize];
-                packet[..16].copy_from_slice(&prefix);
-                if stdout.read_exact(&mut packet[16..]).await.is_err() {
-                    break;
-                }
-                // Statistics travel on only as the known fields (engine_stats). A malformed report is skipped.
-                if packet[16] == 5 {
-                    let Some(report) = engine_stats(&packet[17..]) else { continue };
-                    packet.truncate(17);
-                    packet.extend_from_slice(report.as_bytes());
-                }
-                if out.send((stream.clone(), Ok(packet))).await.is_err() {
-                    break;
-                }
-            }
-            let said = timeout(Duration::from_secs(1), said).await.ok().and_then(Result::ok).unwrap_or_default();
-            let _ = out.send((stream, Err(said))).await;
-        });
-        Ok(Self {
-            id: id.to_owned(),
-            generation,
-            input,
-            child: Some(child),
-            asked_stats: None,
-            asked_keyframe: None,
-            tune: None,
-            asked_tune: None,
-        })
-    }
 }
 
 #[cfg(test)]
@@ -2110,23 +1471,6 @@ pub(crate) mod tests {
         ] { assert!(read_participants(&bad).is_none(), "{bad}"); }
     }
 
-    #[test]
-    fn a_consent_answer_holds_only_for_the_request_it_was_about() {
-        let request = json!({ "viewer": "Ada", "access": "user", "options": "1920 1080 60 20000" });
-        let allowed = |until: Instant| Allowed { asked: Asked::from("s1", &request), granted: Permissions::NONE, until };
-        let fresh = allowed(Instant::now() + CONSENT_HOLD);
-        let start = |id: &str, viewer: &str, access: &str, options: &str| json!({ "id": id, "viewer": viewer, "access": access, "options": options });
-        assert!(fresh.matches("s1", &start("s1", "Ada", "user", "1920 1080 60 20000")));
-        assert!(fresh.matches("s1", &start("s1", "Ada", "elevated", "1920 1080 60 20000")), "Control with elevated keys runs elevated");
-        assert!(fresh.matches("s1", &start("s1", "Ada", "view", "1920 1080 60 20000")), "less than asked is fine");
-        assert!(!fresh.matches("s1", &start("s1", "Ada", "full", "1920 1080 60 20000")), "more access than the person saw");
-        assert!(!fresh.matches("s2", &start("s2", "Ada", "user", "1920 1080 60 20000")), "another stream");
-        assert!(!fresh.matches("s1", &start("s1", "Bob", "user", "1920 1080 60 20000")), "another viewer");
-        assert!(!fresh.matches("s1", &start("s1", "Ada", "user", "3840 2160 60 20000")), "other settings");
-        assert!(!fresh.matches("s1", &start("s1", "Ada", "bogus", "1920 1080 60 20000")));
-        assert!(!allowed(Instant::now()).matches("s1", &start("s1", "Ada", "user", "1920 1080 60 20000")), "the answer lapsed");
-    }
-
     #[tokio::test]
     async fn asking_first_turns_off_power_and_wake() {
         // Shared::default() asks first, like a fresh install: power and wake refuse without looking at the request.
@@ -2160,8 +1504,8 @@ pub(crate) mod tests {
         pub static ENGINE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
     }
 
-    const STREAM: &str = "0123456789abcdef0123456789abcdef";
-    const OPTIONS: &str = "1920 1080 60 20000 1 1 0 h264 0 0 1 focused 1 0 0 0 50 0 -1 0 0 0 0 0 -1";
+    pub(super) const STREAM: &str = "0123456789abcdef0123456789abcdef";
+    pub(super) const OPTIONS: &str = "1920 1080 60 20000 1 1 0 h264 0 0 1 focused 1 0 0 0 50 0 -1 0 0 0 0 0 -1";
 
     /// Runs `script` as the engine of a session whose dashboard side is `play`.
     #[cfg(windows)]
@@ -2242,7 +1586,7 @@ pub(crate) mod tests {
             crate::consent::consent_answer(joining.clone(), false, false, false).unwrap();
             assert!(next_text(&mut server).await.contains("\"allow\":false"));
             server.send(input("press 2")).await.unwrap();
-            sleep(CONSENT_QUIET + Duration::from_millis(100)).await;
+            sleep(gate::CONSENT_QUIET + Duration::from_millis(100)).await;
             server.send(input("down 66")).await.unwrap();
             server.send(Message::text(json!({ "op": "stop", "id": STREAM }).to_string())).await.unwrap();
             let lines = loop {
@@ -2254,23 +1598,6 @@ pub(crate) mod tests {
         }).await;
     }
 
-    #[cfg(windows)]
-    #[tokio::test]
-    async fn an_engine_that_takes_no_release_is_ended() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("engine.cmd");
-        std::fs::write(&path, "@exit 3\r\n").unwrap();
-        let (out, mut frames) = mpsc::channel(4);
-        let mut process = Some(Engine::launch(&path, STREAM, "full", OPTIONS, out).await.unwrap());
-        assert!(frames.recv().await.unwrap().1.is_err(), "it exited");
-        let mut desktop = secure_desktop::Watch::new(secure_desktop::tests::Fake::new());
-        let state = Shared::default();
-        assert!(release_held(&mut process, &mut desktop, &state).await.is_ok() && process.is_some(), "nothing held, nothing to write");
-        desktop.sent("down 17");
-        assert_eq!(release_held(&mut process, &mut desktop, &state).await, Err(Message::text(format!("ended {STREAM}"))));
-        assert!(process.is_none() && state.lock().unwrap().engine_problem.is_some());
-        assert_eq!(desktop.releases(), ["up 17"], "not forgotten, since it was never written");
-    }
 
     #[test]
     fn an_elevated_release_build_ignores_the_engine_override() {
@@ -2288,14 +1615,6 @@ pub(crate) mod tests {
             s.participants = vec![Participant { id: "a".repeat(32), name: "Ottoline Marr".into(), seat: "view", access: "view" }];
         });
         assert_eq!(crate::redact::redact("Quentin Vexley and Ottoline Marr"), "<person> and <person>");
-    }
-
-    #[test]
-    fn engine_endings_read_plainly() {
-        assert_eq!(engine_reason(Some(2), "No encoder"), "Streaming couldn't start. No encoder");
-        assert!(engine_reason(Some(-1073741819), "0xdeadbeef").starts_with("The streaming engine stopped unexpectedly."), "a crash shows no internals");
-        assert_eq!(last_line(b"one\r\ntwo\x07\r\n\r\n"), "two");
-        assert_eq!(last_line(b""), "");
     }
 
     #[test]
@@ -2416,30 +1735,6 @@ pub(crate) mod tests {
             &format!(r#"[{{"name":"{long}","number":1,"codecs":["h264"]}}]"#)] {
             let report = codec_report(&format!(r#"{{{base},"gpus":{gpus}}}"#)).expect("codecs survive a bad GPU list");
             assert!(report.get("gpus").is_none(), "{gpus}");
-        }
-    }
-
-    #[test]
-    fn engine_stats_keeps_only_known_fields() {
-        let full = r#"{"version":1,"displayId":0,"windowMs":1002,"captured":3600,"encoded":3610,"capturedFps":59.9,
-            "encodedFps":60.1,"captureMissed":4,"captureDuplicates":0,"captureTimeouts":12,"encodedRepeats":10,
-            "preEncodeDrops":2,"cadenceSkips":1,"encoderDrops":0,"encoderQueueOverflows":3,"encoderQueueDepth":1,
-            "encodeSamples":60,"encodeMsAvg":2.5,"encodeMsP95":4.75,"hostInputToEncodeMs":null,"path":"C:\\x"}"#;
-        let report: Value = serde_json::from_str(&engine_stats(full.as_bytes()).unwrap()).unwrap();
-        assert_eq!(report["encodedFps"], json!(60.1));
-        assert_eq!(report["encodeMsP95"], json!(4.75));
-        assert_eq!(report["hostInputToEncodeMs"], Value::Null);
-        assert_eq!(report["captureMissed"], json!(4));
-        assert!(report.get("path").is_none(), "unknown fields stay on this computer");
-        assert_eq!(report.as_object().unwrap().len(), 20);
-        // Nullable fields may be missing; the rest may not.
-        let sparse = full.replace(r#""captureMissed":4,"#, "");
-        assert_eq!(serde_json::from_str::<Value>(&engine_stats(sparse.as_bytes()).unwrap()).unwrap()["captureMissed"], Value::Null);
-        for bad in [String::new(), "null".into(), "[]".into(), full.replace(r#""version":1"#, r#""version":2"#),
-            full.replace(r#""encoded":3610,"#, ""), full.replace(r#""encoderDrops":0"#, r#""encoderDrops":-1"#),
-            full.replace(r#""encodeMsAvg":2.5"#, r#""encodeMsAvg":"2.5""#), full.replace(r#""displayId":0"#, r#""displayId":-2"#),
-            format!("{{\"version\":1,\"pad\":\"{}\"}}", "x".repeat(ENGINE_STATS_MAX))] {
-            assert!(engine_stats(bad.as_bytes()).is_none(), "{bad}");
         }
     }
 

@@ -14,7 +14,8 @@
 // Wake is separate (wake.ts): an offline computer has no host connection, so another computer on its network sends it.
 import { randomBytes } from "node:crypto";
 import type { IncomingMessage } from "node:http";
-import { WebSocket } from "ws";
+import type { WebSocket } from "ws";
+import { connectedHost, type Host } from "./host-state.ts";
 import { config } from "./config.ts";
 import { cookies, HttpError, jsonBody, send, text, type Routes } from "./http.ts";
 import { hashToken, identity, load, type AuthData } from "./store.ts";
@@ -37,46 +38,23 @@ const WINDOW_MS = 600_000;
 
 type Answer = { result: "accepted" } | { result: "refused"; reason: string } | { result: "timeout" } | { result: "disconnected" };
 type Pending = { id: string; finish: (answer: Answer) => void };
-/** One per connected host, replaced when the host reconnects. `actions` is what its last health report offered. */
-type Link = { socket: WebSocket; credentialHash: string; actions: PowerAction[]; pending?: Pending };
+export type PowerState = { actions: PowerAction[]; pending?: Pending };
 type Intent = { session: string; deviceId: string; action: PowerAction; socket: WebSocket; credentialHash: string; expires: number };
 
-const links = new Map<string, Link>(); // by device id
 const intents = new Map<string, Intent>(); // by intent id
 const recent = new Map<string, number[]>(); // request times by device id
 
-/** Called by devices.ts once a host has proved its credential. */
-export function powerHost(deviceId: string, socket: WebSocket, credentialHash: string) {
-  links.get(deviceId)?.pending?.finish({ result: "disconnected" });
-  const link: Link = { socket, credentialHash, actions: [] };
-  links.set(deviceId, link);
-  socket.once("close", () => {
-    if (links.get(deviceId) === link) links.delete(deviceId);
-    link.pending?.finish({ result: "disconnected" });
-  });
+export function readPower(value: unknown) {
+  return Array.isArray(value) && value.length <= POWER_ACTIONS.length ? POWER_ACTIONS.filter(a => value.includes(a)) : [];
 }
 
-/**
- * Reads what a host says about power. Health reports update the actions it offers and are left to devices.ts.
- * Returns true for a power answer, which devices.ts then ignores.
- */
-export function powerMessage(deviceId: string, socket: WebSocket, message: string): boolean {
-  const link = links.get(deviceId);
-  if (!link || link.socket !== socket || !message.startsWith("{")) return false;
-  let m: { op?: unknown; power?: unknown; id?: unknown; result?: unknown; reason?: unknown };
-  try { m = JSON.parse(message); } catch { return false; }
-  if (m?.op === "health") {
-    link.actions = Array.isArray(m.power) && m.power.length <= POWER_ACTIONS.length ? POWER_ACTIONS.filter(a => (m.power as unknown[]).includes(a)) : [];
-    return false;
-  }
-  if (m?.op !== "power-result") return false;
+export function powerMessage(power: PowerState, m: { id?: unknown; result?: unknown; reason?: unknown }) {
   // An answer to nothing waiting is dropped: it cannot confirm a request it doesn't match.
-  const pending = link.pending;
+  const pending = power.pending;
   if (pending && m.id === pending.id) {
     if (m.result === "accepted") pending.finish({ result: "accepted" });
     else if (m.result === "refused") pending.finish({ result: "refused", reason: reasonText(m.reason) });
   }
-  return true;
 }
 
 const reasonText = (value: unknown) =>
@@ -97,8 +75,8 @@ function target(d: AuthData, deviceId: string) {
   const device = d.devices.find(x => x.id === deviceId);
   if (!device) throw new HttpError(404, "Device not found.");
   if (d.server.native_host_enabled === false) throw new HttpError(409, "Hosting is turned off in settings.");
-  const link = links.get(deviceId);
-  if (!device.credentialHash || !link || link.credentialHash !== device.credentialHash || link.socket.readyState !== WebSocket.OPEN)
+  const link = connectedHost(device);
+  if (!link)
     throw new HttpError(409, "The computer is offline.");
   return { device, link };
 }
@@ -107,7 +85,7 @@ function target(d: AuthData, deviceId: string) {
 function unavailable(d: AuthData, deviceId: string, action: PowerAction) {
   try {
     const { link } = target(d, deviceId);
-    return link.actions.includes(action) ? undefined : `${LABEL[action]} is unavailable. Check Remote power and the emergency lock on the computer.`;
+    return link.power.actions.includes(action) ? undefined : `${LABEL[action]} is unavailable. Check Remote power and the emergency lock on the computer.`;
   } catch (e) {
     return e instanceof HttpError ? e.message : "Unavailable.";
   }
@@ -122,17 +100,17 @@ function prune(now: number) {
 }
 
 /** Sends one request and waits for the host's answer. The host acts only after it has answered. */
-function ask(link: Link, action: PowerAction): Promise<Answer> {
+function ask(link: Host, action: PowerAction): Promise<Answer> {
   const id = randomBytes(16).toString("hex");
   return new Promise(resolve => {
     const timer = setTimeout(() => finish({ result: "timeout" }), ANSWER_MS);
     function finish(answer: Answer) {
-      if (link.pending?.id !== id) return;
+      if (link.power.pending?.id !== id) return;
       clearTimeout(timer);
-      delete link.pending;
+      delete link.power.pending;
       resolve(answer);
     }
-    link.pending = { id, finish };
+    link.power.pending = { id, finish };
     try {
       link.socket.send(JSON.stringify({ op: "power", id, action, expiresAt: Date.now() + REQUEST_MS, ttlMs: REQUEST_MS }), err => {
         if (err) finish({ result: "disconnected" });
@@ -159,7 +137,7 @@ export const powerRoutes: Routes = {
     const { d, token } = deviceManager(req, params.id);
     if (!isAction(body.action)) throw new HttpError(400, "Unknown action.");
     const { link } = target(d, params.id!);
-    if (!link.actions.includes(body.action)) throw new HttpError(409, `${LABEL[body.action]} isn't allowed on this computer.`);
+    if (!link.power.actions.includes(body.action)) throw new HttpError(409, `${LABEL[body.action]} isn't allowed on this computer.`);
     const now = Date.now();
     prune(now);
     if (intents.size >= MAX_INTENTS) throw new HttpError(429, "Too many open requests. Try again in a few minutes.");
@@ -188,15 +166,15 @@ export const powerRoutes: Routes = {
     if (!intent || intent.expires <= now || intent.session !== hashToken(token) || intent.deviceId !== device.id || intent.action !== body.action) {
       return refuse(409, "This confirmation expired or was already used. Try again.", "confirmation expired or already used");
     }
-    let link: Link;
+    let link: Host;
     try { ({ link } = target(d, device.id)); }
     catch (e) {
       if (e instanceof HttpError) return refuse(e.status, e.message);
       throw e;
     }
     if (link.socket !== intent.socket || link.credentialHash !== intent.credentialHash) return refuse(409, "The computer reconnected. Try again.");
-    if (!link.actions.includes(body.action)) return refuse(409, `${LABEL[body.action]} isn't allowed on this computer.`);
-    if (link.pending) return refuse(409, "Another power request is waiting for this computer.");
+    if (!link.power.actions.includes(body.action)) return refuse(409, `${LABEL[body.action]} isn't allowed on this computer.`);
+    if (link.power.pending) return refuse(409, "Another power request is waiting for this computer.");
     prune(now);
     const times = recent.get(device.id) ?? [];
     if (times.length >= PER_DEVICE) return refuse(429, "Too many power requests for this computer. Wait ten minutes.");

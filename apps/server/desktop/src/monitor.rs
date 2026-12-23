@@ -37,35 +37,46 @@ struct Live {
     report: Value,
 }
 
-fn age(path: &Path) -> Option<Duration> {
-    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
-    Some(SystemTime::now().duration_since(modified).unwrap_or_default())
+fn modified(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).ok()?.modified().ok()
 }
 
-fn read_json(path: &Path) -> Option<Value> {
-    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+struct Record {
+    modified: SystemTime,
+    body: Value,
 }
 
-/// The server's state as lifecycle.ts serverState reads it: a fresh lock held by a live process on this computer,
-/// and a recent report from that process.
-fn observe(dir: &Path) -> Live {
+fn read(path: &Path) -> Option<Record> {
+    Some(Record {
+        modified: modified(path)?,
+        body: serde_json::from_slice(&std::fs::read(path).ok()?).ok()?,
+    })
+}
+
+fn process_id(record: &Record) -> Option<u32> {
+    u32::try_from(record.body["pid"].as_u64()?).ok().filter(|&pid| pid != 0)
+}
+
+fn state_of(lock: Option<Record>, report: Option<Record>, now: SystemTime, host: &str, living: bool) -> Live {
     let stopped = Live { state: "stopped", ..Default::default() };
-    let file = dir.join("dashboard.lock");
-    if age(&file).is_none_or(|a| a > LOCK_STALE) {
+    let age = |r: &Record| now.duration_since(r.modified).unwrap_or_default();
+    let Some(lock) = lock else { return stopped };
+    let Some(pid) = process_id(&lock) else { return stopped };
+    let here = lock.body["host"].as_str().is_some_and(|h| h.eq_ignore_ascii_case(host));
+    if !living || !here || age(&lock) > LOCK_STALE {
         return stopped;
     }
-    let Some(holder) = read_json(&file) else { return stopped };
-    let pid = holder["pid"].as_u64().unwrap_or(0) as u32;
-    let here = holder["host"].as_str().is_some_and(|h| h.eq_ignore_ascii_case(&sys::hostname()));
-    if pid == 0 || !here || !sys::alive(pid) {
-        return stopped;
-    }
-    let report = dir.join("server-status.json");
-    let fresh = age(&report).is_some_and(|a| a <= STATUS_STALE);
-    match fresh.then(|| read_json(&report)).flatten().filter(|r| r["pid"].as_u64() == Some(pid.into())) {
-        Some(report) => Live { state: "running", pid, report },
+    match report.filter(|r| age(r) <= STATUS_STALE && process_id(r) == Some(pid)) {
+        Some(r) => Live { state: "running", pid, report: r.body },
         None => Live { state: "starting", pid, report: Value::Null },
     }
+}
+
+fn observe(dir: &Path) -> Live {
+    let lock = read(&dir.join("dashboard.lock"));
+    let pid = lock.as_ref().and_then(process_id);
+    let report = pid.and_then(|_| read(&dir.join("server-status.json")));
+    state_of(lock, report, SystemTime::now(), &sys::hostname(), pid.is_some_and(sys::alive))
 }
 
 /// What makes the CLI's last answer out of date.
@@ -78,19 +89,26 @@ struct Key {
 }
 
 fn key(dir: &Path, live: &Live, value: &Value) -> Key {
-    let modified = |name: &str| std::fs::metadata(dir.join(name)).ok().and_then(|m| m.modified().ok());
+    cache_key(live, value, |name| modified(&dir.join(name)))
+}
+
+fn cache_key(live: &Live, value: &Value, time: impl Fn(&str) -> Option<SystemTime>) -> Key {
     Key {
         state: live.state,
         pid: live.pid,
         origin: live.report["origin"].as_str().unwrap_or_default().into(),
         files: [
-            modified("server.json"),
-            modified("server-exit.json"),
-            modified("address.json"),
-            // The setup code goes once the dashboard has an Owner, which writes auth.json.
-            if value["setupCode"].is_null() { None } else { modified("auth.json") },
+            time("server.json"),
+            time("server-exit.json"),
+            time("address.json"),
+            if value["setupCode"].is_null() { None } else { time("auth.json") },
         ],
     }
+}
+
+// The server can stop between the first CLI answer and the first file read.
+fn reusable(known: &Key, now: &Key, value: &Value) -> bool {
+    now == known && (now.state != "stopped" || value["state"] == "stopped")
 }
 
 fn percent(part: f64, whole: f64) -> Value {
@@ -119,7 +137,7 @@ pub fn status() -> Result<Value, String> {
         let dir = Path::new(value["dataDir"].as_str().unwrap_or_default());
         let live = observe(dir);
         let now = key(dir, &live, value);
-        if now == *known {
+        if reusable(known, &now, value) {
             return Ok(patched(value, &live, dir));
         }
         before = Some(now);
@@ -422,6 +440,65 @@ mod sys {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fixture() -> Value {
+        serde_json::from_str(include_str!("../../server-state.json")).unwrap()
+    }
+
+    #[test]
+    fn shared_server_states() {
+        let data = fixture();
+        assert_eq!(LOCK_STALE.as_millis() as u64, data["lockStaleMs"]);
+        assert_eq!(STATUS_STALE.as_millis() as u64, data["statusStaleMs"]);
+        for row in data["cases"].as_array().unwrap() {
+            let mut f = data["defaults"].clone();
+            f.as_object_mut().unwrap().extend(row.as_object().unwrap().clone());
+            let time = |key: &str| SystemTime::UNIX_EPOCH + Duration::from_millis(f[key].as_u64().unwrap());
+            let record = |key: &str, stamp| {
+                let body = match &f[key] {
+                    Value::Null => return None,
+                    Value::String(raw) => serde_json::from_str(raw).ok()?,
+                    body => body.clone(),
+                };
+                Some(Record { modified: time(stamp), body })
+            };
+            let live = state_of(record("lock", "lockTime"), record("report", "reportTime"),
+                time("now"), f["host"].as_str().unwrap(), f["living"].as_bool().unwrap());
+            let expected = row.get("window").unwrap_or(&row["state"]);
+            assert_eq!(live.state, expected, "{}", row["name"]);
+            assert_eq!(live.pid, if expected == "stopped" { 0 } else { f["lock"]["pid"].as_u64().unwrap() as u32 });
+            if row["exit"]["requested"] == true {
+                let mut keeper = Keeper::default();
+                let now = Instant::now();
+                keeper.step(seen("running", false), now);
+                assert_eq!(keeper.step(seen(live.state, false), now), Do::Nothing);
+            }
+            assert_eq!(live.report, if expected == "running" { f["report"].clone() } else { Value::Null });
+        }
+    }
+
+    #[test]
+    fn changes_that_need_another_cli_answer() {
+        for row in fixture()["cache"].as_array().unwrap() {
+            let mut live = Live { state: "running", pid: 7, report: json!({"origin": "home"}) };
+            let known = cache_key(&live, row, |_| None);
+            if row["state"] == "starting" { live.state = "starting"; }
+            if let Some(pid) = row["pid"].as_u64() { live.pid = pid as u32; }
+            for field in ["origin", "connected"] {
+                if !row[field].is_null() { live.report[field] = row[field].clone(); }
+            }
+            let now = cache_key(&live, row, |name| (row["file"] == name).then_some(SystemTime::UNIX_EPOCH));
+            assert_eq!(!reusable(&known, &now, &json!({"state": "running"})), row["refresh"], "{row}");
+        }
+    }
+
+    #[test]
+    fn stopped_before_the_first_cache_read() {
+        let live = Live { state: "stopped", ..Default::default() };
+        let key = cache_key(&live, &Value::Null, |_| None);
+        assert!(!reusable(&key, &key, &json!({"state": "running"})));
+        assert!(reusable(&key, &key, &json!({"state": "stopped"})));
+    }
 
     fn seen(state: &'static str, crashed: bool) -> Seen<'static> {
         Seen { state, crashed, address_gone: false, address_new: None }

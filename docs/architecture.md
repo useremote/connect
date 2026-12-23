@@ -63,11 +63,11 @@ The host app's window reads `status` when the host says something changed, so no
 One person controls a computer and any number of others watch the same stream (`sessions.ts`, `devices.ts`). The engine encodes once and the server copies the video to each viewer.
 
 - **Joining.** A new viewer gets no video until a keyframe arrives, since it has nothing to decode against. The server asks the host with `{"op":"keyframe","id"}` until one comes. The host passes on at most one request a second, as the engine line `keyframe`.
-- **Falling behind.** A viewer with more than 4 MB of unsent video skips ahead: it gets nothing until it has caught up and the next keyframe arrives. Nobody else is slowed down.
+- **Falling behind.** A watcher with more than 4 MB of unsent video skips ahead, and so does the person in control past about a quarter second of it: no video goes out until they have caught up and the next keyframe arrives. Nobody else is slowed down (`viewer-delivery.ts`).
 - **Who is there.** The server sends the host `{"op":"participants","list"}` with each person's id, name, seat (`control` or `view`) and `access`, what they can do now (`view`, `control` or `administrative`). It sends the list again when that changes. The window and the notification area show them, and the person at the computer can disconnect anyone with `participant-end`.
 - **Changing seats.** When the controller leaves or is taken over, the stream restarts and the others are told to rejoin.
 
-The server closes a WebSocket with one of these codes (`Close` in `devices.ts`):
+The server closes a WebSocket with one of these codes (`Close` in `host-state.ts`):
 
 | Code | Sent to | Meaning |
 | --- | --- | --- |
@@ -98,7 +98,7 @@ Input also waits, with held keys released first, while the window asks about a c
 
 ## Modules
 
-Dashboard server (`apps/dashboard/server`), beyond sign-in and the device relay in `devices.ts`:
+Dashboard server (`apps/dashboard/server`), beyond sign-in, the device relay in `devices.ts` and the host connection in `host-link.ts`, which reads each host message once and gives every feature its part:
 
 - `pairing.ts`, `pairing-code.ts`, `pairing-pin.ts`: Add device's one-time codes, the `/api/enroll` exchange, temporary devices and the policy on who may add devices. See [pairing](security.md#pairing-and-device-credentials).
 - `permissions.ts`: access modes, per-device privacy policy, per-person permissions, roles and temporary overrides.
@@ -114,7 +114,7 @@ Dashboard server (`apps/dashboard/server`), beyond sign-in and the device relay 
 - `browsers.ts`: a signed-in person's own browser sessions, which they can sign out.
 - `server-config.ts`, `tls.ts`, `backup.ts`, `managed.ts`, `diagnostics.ts`, `diagnostics-routes.ts`: Remote Server's `server.json`, the `lan` mode certificate, `.rsbak` backups, what a running server does for the CLI (log file, status file, stop request, daily backup), and the checks and repairs shared with the CLI and the owner's `/api/diagnostics`.
 
-Host app (`apps/desktop/src`): `policy.rs` (viewer permissions), `power.rs` (power actions), `wake.rs` (adapter reports and magic packets), `terminal.rs` (PowerShell terminal in a pseudoconsole), `settings.rs` (`settings.json` and the lock behind Block all connections), `transfer.rs` (clipboard and files), `virtual_display.rs` (the virtual display, see [below](#virtual-display)) and `tray.rs` (notification area icon, notifications, single instance), `pairing_code.rs` and `deeplink.rs` (pairing codes and links), `consent.rs` (ask before each connection), `secure_desktop.rs` and `elevation.rs` (see [above](#windows-own-screens-and-local-prompts)), `awake.rs` (keeps the computer awake while it is plugged in and takes connections, if that is on), `log.rs`, `redact.rs` and `report.rs` (a small local log and Copy report, both without names, addresses and secrets), beside `bridge.rs`, `credstore.rs`, `platform.rs` and `updates.rs`.
+Host app (`apps/desktop/src`): `policy.rs` (viewer permissions), `power.rs` (power actions), `wake.rs` (adapter reports and magic packets), `terminal.rs` (PowerShell terminal in a pseudoconsole), `settings.rs` (`settings.json` and the lock behind Block all connections), `transfer.rs` (clipboard and files), `virtual_display.rs` (the virtual display, see [below](#virtual-display)) and `tray.rs` (notification area icon, notifications, single instance), `pairing_code.rs` and `deeplink.rs` (pairing codes and links), `consent.rs` (ask before each connection), `secure_desktop.rs` and `elevation.rs` (see [above](#windows-own-screens-and-local-prompts)), `awake.rs` (keeps the computer awake while it is plugged in and takes connections, if that is on), `log.rs`, `redact.rs` and `report.rs` (a small local log and Copy report, both without names, addresses and secrets), beside `bridge.rs` (the dashboard link), `bridge/stream.rs` (the running stream and its limits), `bridge/gate.rs` (when remote input may pass) and `bridge/engine.rs` (the engine process), `credstore.rs`, `platform.rs` and `updates.rs`.
 
 Dashboard page (`apps/dashboard/src`): `pages/` for devices, sessions, the connect and session pages, history, files, terminal, users, settings and account; `lib/stream.ts` and `lib/stream-adapt.ts` for the viewer and its adaptation; `lib/shortcuts.ts` (custom shortcuts), `lib/native-touch.ts`, `lib/preferences.ts` (viewer settings backup) and `lib/vt.ts` (the terminal's small VT emulator).
 
@@ -145,7 +145,7 @@ An update runs the installer quietly (`/P /UPDATE /R`): it shows progress, asks 
 
 ## Where the engine attaches
 
-Streams are carried by the dashboard. `apps/dashboard/src/lib/remote-backend.ts` implements the `Backend` interface in `apps/dashboard/src/lib/backend.ts` against the server API, and `connect` there starts a viewer stream with `connectStream` in `src/lib/stream.ts`. The server relays frames and checked input between the viewer's WebSocket and the host app (`devices.ts`).
+Streams are carried by the dashboard. `apps/dashboard/src/lib/remote-backend.ts` implements the `Backend` interface in `apps/dashboard/src/lib/backend.ts` against the server API, and `connect` there starts a viewer stream with `connectStream` in `src/lib/stream.ts`. `src/lib/snapshot.ts` owns the page's account data from sign-in to sign-out: loading, polling, dropping late answers and clearing. The server relays frames and checked input between the viewer's WebSocket and the host app (`devices.ts`).
 
 The page loads real data from the server through `hydrate()` in `src/lib/store.ts`, which accepts any subset of state, and never guesses device status. The data shapes are in `src/lib/types.ts`.
 

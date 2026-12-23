@@ -2,7 +2,9 @@
 //! and takes the input of Administrative sessions. This app only passes sealed records between the helper's pipe and
 //! the dashboard: it can lose them, never read, change or make one.
 
-use std::sync::{atomic::{AtomicBool, Ordering}, mpsc, Mutex};
+use crate::{Host, Status, level};
+use std::sync::{atomic::{AtomicBool, Ordering}, mpsc};
+use tokio::sync::oneshot;
 
 /// Starts every record on the dashboard's socket, both ways (apps/dashboard/server/uac.ts).
 pub const TAG: &[u8; 16] = b"remote-uac-relay";
@@ -61,22 +63,52 @@ fn on_disk() -> bool {
 /// Whether the helper is installed and this computer still allows what it is for. A level lowered without the
 /// administrator who could remove it leaves the helper behind, and unreachable.
 pub fn installed() -> bool {
-    crate::level::current() == crate::level::Level::Administrative && on_disk()
+    level::current() == level::Level::Administrative && on_disk()
 }
 
-/// The dashboard's key for a new helper, asked for by the setting (main.rs set_permission_prompts).
-static KEY: Mutex<Option<tokio::sync::oneshot::Sender<String>>> = Mutex::new(None);
-
-pub fn await_key() -> tokio::sync::oneshot::Receiver<String> {
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    *KEY.lock().unwrap() = Some(tx);
-    rx
+/// "Answer Windows permission prompts remotely" (docs/uac.md): installs or removes the helper after one UAC prompt.
+/// Turned on, it works once the owner entered the code the helper shows here.
+pub async fn set_helper(host: &Host, on: bool) -> Result<Status, String> {
+    crate::check_local_edit(!on, host.occupied())?;
+    let source = if on {
+        let sha256 = HELPER_SHA256.ok_or("This build came without the helper for permission prompts.")?;
+        if level::current() != level::Level::Administrative { return Err("Choose the Administrative level first.".into()); }
+        let bridge = host.current().filter(|b| b.state().connected).ok_or("Connect to the dashboard first.")?;
+        let device = host.revocations.active(bridge.origin()).ok_or("Pair this computer first.")?.device_id;
+        let helper = std::env::current_exe().map_err(|e| e.to_string())?.with_file_name("remote-uac-helper.exe");
+        if !helper.is_file() { return Err("The helper for permission prompts is missing. Install Remote Host again.".into()); }
+        let key = bridge.uac_key().await?;
+        // Somebody may have connected meanwhile.
+        host.require_nobody()?;
+        Some(install_source(helper.to_str().ok_or("Remote Host is in a folder with an unusual name.")?, sha256, &device, &key))
+    } else { None };
+    run_installer(source).await?;
+    crate::log::line(if on { "permission helper installed" } else { "permission helper removed" });
+    crate::apply_policy();
+    if let Some(bridge) = host.current() { bridge.refresh(); }
+    Ok(host.status())
 }
 
-pub fn key_arrived(key: &str) {
-    let valid = key.len() == 64 && key.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-    if !valid { return; }
-    if let Some(tx) = KEY.lock().unwrap().take() { let _ = tx.send(key.to_owned()); }
+/// The elevated step: installs from `source`, or removes the helper without one.
+#[cfg(all(windows, not(test)))]
+async fn run_installer(source: Option<String>) -> Result<(), String> {
+    match crate::rt::spawn_blocking(move || crate::vdd::set_uac_helper(source.as_deref())).await.map_err(|e| e.to_string())?? {
+        0 => Ok(()),
+        1223 => Err("Windows didn't get an administrator's permission, so nothing changed.".into()),
+        170 => Err("Another change is running. Try again in a moment.".into()),
+        4 => Err("The helper isn't the one this version came with. Install Remote Host again.".into()),
+        code => Err(format!("Couldn't change the helper for permission prompts (code {code}).")),
+    }
+}
+
+#[cfg(not(all(windows, not(test))))]
+async fn run_installer(_: Option<String>) -> Result<(), String> {
+    Err("Answering permission prompts needs Windows.".into())
+}
+
+/// What the elevated step gets (installer-level.ps1 uac-install), one value a line.
+fn install_source(helper: &str, sha256: &str, device: &str, key: &str) -> String {
+    [helper, sha256, device, key].join("\n")
 }
 
 pub enum Event {
@@ -89,6 +121,8 @@ pub enum Event {
 pub struct Relay {
     to_helper: mpsc::SyncSender<Vec<u8>>,
     pub events: tokio::sync::mpsc::Receiver<Event>,
+    /// Waits for the dashboard's key for a new helper (set_helper). It goes with the connection it was asked on.
+    key: Option<oneshot::Sender<String>>,
 }
 
 impl Relay {
@@ -101,7 +135,17 @@ impl Relay {
         std::thread::spawn(move || pipe::relay(from_dashboard, tx));
         #[cfg(not(all(windows, not(test))))]
         drop((from_dashboard, tx));
-        Self { to_helper, events }
+        Self { to_helper, events, key: None }
+    }
+
+    pub fn awaits_key(&mut self, key: oneshot::Sender<String>) {
+        self.key = Some(key);
+    }
+
+    pub fn key_arrived(&mut self, key: &str) {
+        let valid = key.len() == 64 && key.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        if !valid { return; }
+        if let Some(tx) = self.key.take() { let _ = tx.send(key.to_owned()); }
     }
 
     /// A frame from the dashboard. False when it isn't for the helper.
@@ -201,11 +245,6 @@ mod pipe {
     }
 }
 
-/// What the elevated step gets (installer-level.ps1 uac-install), one value a line.
-pub fn install_source(helper: &str, sha256: &str, device: &str, key: &str) -> String {
-    [helper, sha256, device, key].join("\n")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -213,7 +252,7 @@ mod tests {
     #[test]
     fn only_tagged_records_are_for_the_helper() {
         let (to_helper, got) = mpsc::sync_channel(1);
-        let relay = Relay { to_helper, events: tokio::sync::mpsc::channel(1).1 };
+        let relay = Relay { to_helper, events: tokio::sync::mpsc::channel(1).1, key: None };
         let tagged = |body: &[u8]| [TAG.as_slice(), body].concat();
         assert!(!relay.take(b"remote-uac-relax record"));
         assert!(relay.take(&tagged(b"")) && relay.take(&tagged(&vec![0; MAX_RECORD + 1])));
@@ -224,14 +263,20 @@ mod tests {
 
     #[test]
     fn a_key_is_taken_once_and_only_when_asked_for() {
+        let mut relay = Relay::start();
         let key = "0a".repeat(32);
-        key_arrived(&key);
-        let mut asked = await_key();
-        key_arrived("not a key");
-        key_arrived(&key.to_uppercase());
+        relay.key_arrived(&key);
+        let (tx, mut asked) = oneshot::channel();
+        relay.awaits_key(tx);
+        relay.key_arrived("not a key");
+        relay.key_arrived(&key.to_uppercase());
         assert!(asked.try_recv().is_err());
-        key_arrived(&key);
+        relay.key_arrived(&key);
         assert_eq!(asked.try_recv().unwrap(), key);
+        let (tx, mut asked) = oneshot::channel();
+        relay.awaits_key(tx);
+        drop(relay);
+        assert_eq!(asked.try_recv(), Err(oneshot::error::TryRecvError::Closed), "a lost connection ends the wait");
     }
 
     #[test]

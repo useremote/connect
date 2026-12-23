@@ -1,5 +1,5 @@
 // Whether the dashboard's background refresh still reaches the server. The page keeps showing the last snapshot during
-// an outage (remote-backend.ts), so the shell says so and when it was last updated, instead of letting stale data pass
+// an outage (snapshot.ts), so the shell says so and when it was last updated, instead of letting stale data pass
 // for "nobody is connected" or "no devices".
 import { useSyncExternalStore } from "react";
 
