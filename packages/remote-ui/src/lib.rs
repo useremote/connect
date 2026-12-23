@@ -178,7 +178,12 @@ pub fn title_bar<M: Clone>(cx: &mut Cx<M>, title: &str, badge: Option<&str>, max
     title_bar_with(cx, "text-kumo-default", title, badge, maximized, close_label, msgs)
 }
 
-/// The title bar with the logo in another color (`logo_class`) and any badge.
+/// An app's name without the "(Dev)" a build from the dev branch carries, and whether it had one.
+pub fn split_dev(name: &str) -> (&str, bool) {
+    name.strip_suffix(" (Dev)").map_or((name, false), |n| (n, true))
+}
+
+/// The title bar with the logo in another color (`logo_class`) and any badge. "(Dev)" in the name shows as a pill.
 pub fn title_bar_with<M: Clone>(cx: &mut Cx<M>, logo_class: &str, title: &str, badge: Option<Node>, maximized: bool, close_label: &str, msgs: TitleMsgs<M>) -> Node {
     cx.drag_region("titlebar");
     cx.on_double_click("titlebar", msgs.maximize.clone());
@@ -200,7 +205,8 @@ pub fn title_bar_with<M: Clone>(cx: &mut Cx<M>, logo_class: &str, title: &str, b
         el("header")
             .class("flex h-[58px] shrink-0 items-center gap-2.5 border-b border-kumo-line pr-3 pl-6")
             .child(span().class("inline-flex size-6 shrink-0 items-center justify-center").child(logo(logo_class)))
-            .child(span().class("text-base font-semibold text-kumo-default").text(title))
+            .child(span().class("text-base font-semibold text-kumo-default").text(split_dev(title).0))
+            .child_opt(split_dev(title).1.then(|| Badge::new("Dev").variant(BadgeVariant::Orange).render()))
             .child(div().class("flex-1 self-stretch"))
             .child_opt(badge)
             .child_opt(divider)
@@ -231,6 +237,57 @@ pub fn section(title: &str, action: Option<Node>, rows: Vec<Node>) -> Node {
         )
         .child(card(rows))
         .into()
+}
+
+/// A page's title with an optional quiet note, a back button and actions on the right.
+pub fn page_heading<M: Clone>(cx: &mut Cx<M>, title: &str, meta: Option<String>, back: Option<M>, actions: Vec<Node>) -> Node {
+    let mut head = div().class("flex min-h-9 items-center gap-2");
+    if let Some(back) = back {
+        cx.on_click("back", back);
+        cx.tooltip("back", "Back");
+        head = head.child(btn(
+            "back",
+            Button::icon_only("arrow-left", "Back").variant(ButtonVariant::Ghost).icon_el(icon("arrow-left").class("size-4")).class("-ml-2 text-kumo-subtle"),
+        ));
+    }
+    head.child(
+        div()
+            .class("flex min-w-0 flex-1 items-baseline gap-3")
+            .child(keyed("page-heading", el("h1").class("text-kumo-default font-semibold min-w-0 truncate rounded-sm text-2xl leading-8 outline-none").text(title)))
+            .child_opt(meta.map(|m| span().class("truncate text-sm text-kumo-subtle tabular-nums").text(m))),
+    )
+    .children(actions)
+    .into()
+}
+
+/// A row that opens another page, with how things stand there. `tone` puts a green or amber dot before it.
+pub fn nav_row<M: Clone>(cx: &mut Cx<M>, key: &str, label: &str, value: &str, tone: Option<bool>, go: M) -> Node {
+    cx.on_click(key, go);
+    keyed(
+        key,
+        el("button")
+            .attr("type", "button")
+            .class("flex min-h-12 w-full cursor-pointer items-center gap-4 border-t border-kumo-hairline px-4 py-2.5 text-left first:border-t-0 hover:bg-kumo-tint focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-kumo-brand")
+            .child(span().class("w-32 shrink-0 text-sm text-kumo-default").text(label))
+            .child(
+                span()
+                    .class("flex min-w-0 flex-1 items-center gap-2 text-sm text-kumo-subtle")
+                    .child_opt(tone.map(dot))
+                    .child(span().class("truncate").text(value)),
+            )
+            .child(icon("caret-right").class("size-4 shrink-0 text-kumo-subtle")),
+    )
+}
+
+/// The small green (fine) or amber dot before a status.
+pub fn dot(fine: bool) -> El {
+    span().class(if fine { "size-1.5 shrink-0 rounded-full bg-kumo-success" } else { "size-1.5 shrink-0 rounded-full bg-kumo-warning" })
+}
+
+/// A percentage as Kumo's Meter, or `missing` in words without one.
+pub fn meter(label: &str, value: Option<f64>, missing: &str) -> Node {
+    let m = kumo_native::kumo::components::Meter::new(label, value.unwrap_or(0.0) as f32);
+    m.custom_value(value.map_or_else(|| missing.to_string(), |v| format!("{}%", v.round()))).render()
 }
 
 /// Kumo's LayerCard with no padding, holding rows.

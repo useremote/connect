@@ -106,7 +106,7 @@ pub fn finish_setup(dir: Option<&Path>) -> Result<(), String> {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
-    /// Allow connections: people the dashboard lets in can start a stream. Kept after a restart.
+    /// Started: people the dashboard lets in can start a stream. Kept after a restart.
     #[serde(alias = "autoEngine")]
     pub allow_connections: bool,
     pub lock_shortcut: Option<String>,

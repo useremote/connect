@@ -523,7 +523,7 @@ fn finish_setup(host: &Host) -> Result<Status, String> {
     Ok(host.status())
 }
 
-/// Allow connections, on or off. Turning them off ends the session at once.
+/// Start and Stop. Stopping ends the session at once.
 fn set_connections(host: &Host, enabled: bool) -> Result<Status, String> {
     if let Some(bridge) = host.current() {
         bridge.enable(enabled)?;
@@ -587,7 +587,7 @@ fn unlock(host: &Host) -> Result<Status, String> {
 /// Saves this computer's choices. They apply at once, to someone connected too.
 fn save_settings(host: &Host, settings: Settings) -> Result<Status, String> {
     let now = host.settings.lock().unwrap().clone();
-    // Allow connections has its own command, which also starts and stops them.
+    // Start and Stop have their own command, which also starts and stops them.
     let settings = Settings { allow_connections: now.allow_connections, ..settings };
     check_local_edit(now.narrows_to(&settings), host.occupied())?;
     host.save(settings)?;
@@ -1612,6 +1612,7 @@ fn dispatch(host: &'static Host, cmd: &str, a: Value) -> Result<Value, String> {
         "set_permission_prompts" => reply(rt::block_on(set_permission_prompts(host, arg(&a, "enabled")?))),
         "lock_level" => reply(rt::block_on(lock_level(host))),
         "answer_level_offer" => reply(rt::block_on(answer_level_offer(host, arg(&a, "apply")?))),
+        "health" => ok(platform::health()),
         "run_checks" => reply(rt::block_on(run_checks(host))),
         "apply_fix" => reply(rt::block_on(apply_fix(host, arg(&a, "id")?))),
         "check_update" => reply(rt::block_on(check_update(host))),
@@ -1656,6 +1657,11 @@ fn unpair_for_uninstall() {
 fn main() {
     if obsolete_install_request(std::env::args_os().skip(1)) {
         std::process::exit(2);
+    }
+    // One step as administrator (elevation.rs), before anything reads or writes this user's data.
+    if std::env::args().nth(1).as_deref() == Some(elevation::ARG) {
+        let mut args = std::env::args().skip(2);
+        std::process::exit(elevation::main(&args.next().unwrap_or_default(), &args.next().unwrap_or_default()));
     }
     if std::env::args().skip(1).eq([UNPAIR_ARG.to_string()]) {
         return unpair_for_uninstall();

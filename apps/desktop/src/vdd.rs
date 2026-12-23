@@ -33,7 +33,7 @@ static BUSY: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[cfg(all(windows, not(test)))]
 pub fn restart_device(instance: &str) -> Result<u32, String> {
     let Ok(_guard) = BUSY.try_lock() else { return Ok(170); };
-    elevate(r"\pnputil.exe", &format!("/restart-device \"{instance}\""))
+    crate::elevation::run("restart-device", instance)
         .or_else(|e| e.raw_os_error().map(|code| code as u32).ok_or_else(|| e.to_string()))
 }
 
@@ -68,100 +68,35 @@ fn result(code: u32, install: bool) -> Value {
     json!({"status":status, "code":code, "restart":code == 3010})
 }
 
-#[cfg(windows)]
-fn arguments(install: bool, src: &std::path::Path) -> String {
-    script_arguments(include_str!("../installer-vdd.ps1"), if install { "install" } else { "uninstall" }, src.as_os_str())
-}
-
-/// An embedded script (installer-vdd.ps1, installer-level.ps1) with `$verb` and `$src` in front, as PowerShell
-/// arguments. `src` reaches PowerShell only as base64 of its UTF-16, so no character in it can end the string or add code.
-#[cfg(windows)]
-fn script_arguments(source: &str, verb: &'static str, src: &std::ffi::OsStr) -> String {
-    use base64::{engine::general_purpose::STANDARD, Engine};
-    use std::os::windows::ffi::OsStrExt;
-    let path = STANDARD.encode(src.encode_wide().flat_map(u16::to_le_bytes).collect::<Vec<_>>());
-    let mut script = format!("$verb='{verb}';$src=[Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('{path}'))\n");
-    for line in source.lines().map(str::trim) {
-        if !line.is_empty() && !line.starts_with('#') && !line.starts_with("//") {
-            script.push_str(line);
-            script.push('\n');
-        }
-    }
-    let encoded = STANDARD.encode(script.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>());
-    format!("-NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand {encoded}")
-}
-
 /// Installs the helper for Windows permission prompts (uac.rs) with `source`, or removes it with None, through the same
 /// script as the level. Its exit code: 0 done, 4 not this release's helper, 5 the helper failed, 1223 declined. Never
 /// compiled into tests.
 #[cfg(all(windows, not(test)))]
 pub fn set_uac_helper(source: Option<&str>) -> Result<u32, String> {
     let Ok(_guard) = BUSY.try_lock() else { return Ok(170); };
-    let arguments = script_arguments(include_str!("../installer-level.ps1"), if source.is_some() { "uac-install" } else { "uac-remove" },
-        std::ffi::OsStr::new(source.unwrap_or_default()));
-    elevate(r"\WindowsPowerShell\v1.0\powershell.exe", &arguments)
+    crate::elevation::run(if source.is_some() { "uac-install" } else { "uac-remove" }, source.unwrap_or_default())
         .or_else(|e| e.raw_os_error().map(|code| code as u32).ok_or_else(|| e.to_string()))
 }
 
-/// Writes the machine-wide capability level (level.rs) with installer-level.ps1, run the same way: one UAC prompt for
-/// Windows PowerShell from System32, never a program from this user's folders. Its exit code: 0 done, 3 unsafe folder, 1223
-/// declined. Never compiled into tests, so they never prompt.
+/// Writes the machine-wide capability level (level.rs) with installer-level.ps1, run the same way after one UAC prompt.
+/// Its exit code: 0 done, 3 unsafe folder, 1223 declined. Never compiled into tests, so they never prompt.
 #[cfg(all(windows, not(test)))]
 pub fn set_level(level: crate::level::Level) -> Result<u32, String> {
     let Ok(_guard) = BUSY.try_lock() else { return Ok(170); };
-    elevate(r"\WindowsPowerShell\v1.0\powershell.exe", &level_arguments(level.name()))
+    crate::elevation::run("level", level.name())
         .or_else(|e| e.raw_os_error().map(|code| code as u32).ok_or_else(|| e.to_string()))
-}
-
-#[cfg(windows)]
-fn level_arguments(level: &str) -> String {
-    script_arguments(include_str!("../installer-level.ps1"), "level", std::ffi::OsStr::new(level))
 }
 
 #[cfg(windows)]
 fn run(install: bool) -> std::io::Result<u32> {
     let src = std::env::current_exe()?.with_file_name("vdd");
-    elevate(r"\WindowsPowerShell\v1.0\powershell.exe", &arguments(install, &src))
+    let src = src.to_str().ok_or(std::io::ErrorKind::InvalidFilename)?;
+    crate::elevation::run(if install { "install" } else { "uninstall" }, src)
 }
 
-/// Runs a program from the system folder as administrator, hidden, after the UAC prompt, and waits for its exit code.
-/// A declined prompt is the error ERROR_CANCELLED (1223).
-#[cfg(windows)]
-fn elevate(program: &str, arguments: &str) -> std::io::Result<u32> {
-    use std::{io::Error, os::windows::ffi::OsStrExt};
-    use windows_sys::{core::w, Win32::{Foundation::{CloseHandle, WAIT_OBJECT_0}, System::{SystemInformation::GetSystemDirectoryW, Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE}}, UI::Shell::{ShellExecuteExW, SHELLEXECUTEINFOW, SEE_MASK_NOCLOSEPROCESS, SEE_MASK_NOASYNC}}};
-    let args: Vec<_> = arguments.encode_utf16().chain(Some(0)).collect();
-    let mut dir = vec![0u16; 32768];
-    // All strings live through ShellExecuteExW. Only a successful launch owns a process handle.
-    unsafe {
-        let n = GetSystemDirectoryW(dir.as_mut_ptr(), dir.len() as u32) as usize;
-        if n == 0 || n >= dir.len() { return Err(Error::last_os_error()); }
-        let exe: Vec<_> = dir[..n].iter().copied().chain(std::ffi::OsStr::new(program).encode_wide()).chain(Some(0)).collect();
-        if exe.len() + args.len() + 3 >= 32767 { return Ok(206); }
-        let mut info = SHELLEXECUTEINFOW {
-            cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
-            fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
-            lpVerb: w!("runas"), lpFile: exe.as_ptr(), lpParameters: args.as_ptr(), lpDirectory: dir.as_ptr(),
-            ..Default::default()
-        };
-        if ShellExecuteExW(&mut info) == 0 { return Err(Error::last_os_error()); }
-        let mut code = 1;
-        let result = if WaitForSingleObject(info.hProcess, INFINITE) == WAIT_OBJECT_0 && GetExitCodeProcess(info.hProcess, &mut code) != 0 {
-            Ok(code)
-        } else { Err(Error::last_os_error()) };
-        CloseHandle(info.hProcess);
-        result
-    }
-}
-
-#[cfg(all(test, windows))]
+#[cfg(test)]
 #[test]
-fn embedded_setup_encodes_paths_and_reports_uac() {
-    let args = arguments(true, std::path::Path::new(r"C:\Users\Name's folder\vdd"));
-    assert!(!args.contains("Name"));
-    let level = level_arguments("administrative");
-    assert!(level.len() < 32500 && !level.contains("administrative"));
-    assert!(args.len() < 32500);
+fn setup_reports_what_windows_answered() {
     assert_eq!(result(1223, true)["status"], "declined");
     assert_eq!(result(3010, false)["status"], "uninstalled");
     assert_eq!(result(5, true)["status"], "failed");

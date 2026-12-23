@@ -3,8 +3,8 @@
 //! the app and in tests with fixtures.
 //!
 //! The host says when something changed and the window then reads its status, so nothing runs on a timer except the
-//! countdown of a consent prompt and an update check every 30 minutes, both only while the window is shown. Settings
-//! apply as they are switched, one after another.
+//! countdown of a consent prompt, an update check every 30 minutes and the load on Home, all only while the window is
+//! shown. Settings apply as they are switched, one after another.
 
 pub mod notes;
 pub mod types;
@@ -45,6 +45,7 @@ pub trait Spawn: 'static {
 /// Keep in step with NAME_LIMIT in src/main.rs.
 pub const NAME_LIMIT: usize = 60;
 const CHECK_EVERY: Duration = Duration::from_secs(30 * 60);
+const MEASURE_EVERY: Duration = Duration::from_secs(3);
 const TOAST_TIME: Duration = Duration::from_secs(5);
 
 pub const LEVELS: [(&str, &str, &str); 3] = [
@@ -111,6 +112,7 @@ pub enum Op {
     LevelLock,
     LevelRemoveDriver,
     Checks,
+    Health,
     Fix,
     Report,
 }
@@ -133,6 +135,7 @@ pub enum Msg {
     // Timers and the window.
     ConsentTick,
     UpdateTick,
+    MeasureTick,
     ToastTick,
     CloseToast(u64),
     Minimize,
@@ -146,7 +149,11 @@ pub enum Msg {
     OpenSettings,
     BackHome,
     // Home.
+    /// Start or stop taking connections.
     Connections,
+    /// Stop, after asking when someone is connected.
+    StopAsk,
+    StopCancel,
     Reconnect,
     EditOpen(bool),
     PairOpen(bool),
@@ -301,8 +308,13 @@ pub struct Level {
 
 #[derive(Clone, Debug, Default)]
 pub struct Checks {
+    /// The Diagnostics page is shown.
     pub open: bool,
     pub results: Option<Vec<TestResult>>,
+    /// When they finished.
+    pub at: Option<(u32, u32)>,
+    /// What the results say may have changed: test again once the window is shown.
+    stale: bool,
     pub busy: Option<&'static str>,
     pub asking: Option<Fix>,
 }
@@ -367,6 +379,9 @@ pub struct HostView {
     pub level: Level,
     pub checks: Checks,
     pub report: Report,
+    pub health: Health,
+    measuring: bool,
+    pub stop_open: bool,
     pub consent: Consent,
     pub toasts: Vec<Toast>,
     next_toast: u64,
@@ -428,6 +443,9 @@ impl HostView {
             level: Level::default(),
             checks: Checks::default(),
             report: Report::default(),
+            health: Health::default(),
+            measuring: false,
+            stop_open: false,
             consent: Consent { now, ..Default::default() },
             toasts: vec![],
             next_toast: 0,
@@ -461,6 +479,16 @@ impl HostView {
         }
         self.updates.timer = true;
         ctl.after((CHECK_EVERY - age).max(Duration::from_secs(1)), Msg::UpdateTick);
+    }
+
+    /// The load while Home is on screen.
+    fn keep_measuring(&mut self, ctl: &mut Ctl<Msg>) {
+        if !self.measuring && ctl.is_visible() && self.status.is_some() && !self.settings_open && !self.checks.open && !self.show_setup() {
+            self.measuring = true;
+            self.call(Op::Health, "health", json!({}), false);
+            // The processor's load takes two readings.
+            ctl.after(if self.health.cpu.is_some() { MEASURE_EVERY } else { Duration::from_secs(1) }, Msg::MeasureTick);
+        }
     }
 
     // ------------------------------------------------------------ calls
@@ -546,6 +574,11 @@ impl HostView {
     fn set_status(&mut self, s: Status) {
         let was = self.streaming_before;
         self.streaming_before = Some(s.streaming);
+        let tested = |s: &Status| (s.paired, s.connected, s.held, s.locked, s.level.clone());
+        if self.status.as_ref().map(tested) != Some(tested(&s)) {
+            self.checks.stale = true;
+        }
+        self.stop_open &= s.settings.allow_connections;
         if let Some(was) = was {
             if was != s.streaming {
                 if s.streaming {
@@ -579,6 +612,16 @@ impl HostView {
     /// (the host refuses that too). `allows` is what the switch does when used.
     pub fn held_back(&self, allows: bool) -> bool {
         self.status.as_ref().is_none_or(|s| s.occupied && allows)
+    }
+
+    /// Settings is on screen: Diagnostics covers it.
+    pub fn on_settings(&self) -> bool {
+        self.settings_open && !self.checks.open
+    }
+
+    /// How many tests didn't pass, once they have run.
+    pub fn issues(&self) -> Option<usize> {
+        self.checks.results.as_ref().map(|r| r.iter().filter(|t| matches!(t.status.as_str(), "warn" | "fail")).count())
     }
 
     pub fn show_setup(&self) -> bool {
@@ -703,6 +746,12 @@ impl HostView {
         }
     }
 
+    fn run_checks(&mut self) {
+        self.checks.busy = Some("run");
+        self.checks.stale = false;
+        self.call(Op::Checks, "run_checks", json!({}), true);
+    }
+
     fn run_update_check(&mut self, manual: bool) {
         self.updates.runs += 1;
         self.updates.started = Some(Instant::now());
@@ -743,6 +792,7 @@ impl HostView {
             Op::Act { failure, success } => {
                 self.busy = None;
                 self.unlock_open = false;
+                self.stop_open = false;
                 match r {
                     Ok(v) => {
                         self.status_from(v);
@@ -798,6 +848,7 @@ impl HostView {
                 Ok(_) => {
                     if change == self.view_change {
                         self.settings_open = open;
+                        self.checks.open &= !open;
                     }
                 }
                 Err(e) => self.fail(if open { "Couldn't open settings" } else { "Couldn't return to Home" }, e),
@@ -851,6 +902,7 @@ impl HostView {
                     next.current = self.updates.check.as_ref().unwrap().current.clone();
                 }
                 self.updates.check = Some(next);
+                self.checks.stale |= self.updates.checked_at.is_none();
                 self.updates.checked_at = Some(self.host.clock());
                 self.updates.checking = false;
                 if manual {
@@ -1053,10 +1105,15 @@ impl HostView {
             Op::Checks => {
                 self.checks.busy = None;
                 match r {
-                    Ok(v) => self.checks.results = serde_json::from_value(v).ok(),
-                    Err(e) => self.fail("Couldn't run the tests", e),
+                    Ok(v) => {
+                        self.checks.results = serde_json::from_value(v).ok();
+                        self.checks.at = Some(self.host.clock());
+                    }
+                    Err(e) if self.checks.open => self.fail("Couldn't run the tests", e),
+                    Err(_) => {}
                 }
             }
+            Op::Health => self.health = Health { read: true, ..r.ok().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default() },
             Op::Report => match r {
                 Ok(v) => self.report.text = v.as_str().map(String::from),
                 Err(e) => {
@@ -1073,6 +1130,8 @@ impl HostView {
                         }
                         if let Some(c) = v.get("checks") {
                             self.checks.results = serde_json::from_value(c.clone()).ok();
+                            self.checks.at = Some(self.host.clock());
+                            self.checks.stale = false;
                         }
                         if let Some(e) = v.get("error").and_then(|e| e.as_str()) {
                             self.fail("Couldn't fix that", e.to_string());
@@ -1170,6 +1229,10 @@ impl App for HostView {
         let previous_toast = self.next_toast;
         self.handle(msg, ctl);
         self.reconcile();
+        if self.checks.stale && self.checks.busy.is_none() && ctl.is_visible() && !self.show_setup() {
+            self.run_checks();
+        }
+        self.keep_measuring(ctl);
         if std::mem::take(&mut self.consent_new) {
             ctl.effect(Effect::Show);
             ctl.after(Duration::from_secs(1), Msg::ConsentTick);
@@ -1213,6 +1276,7 @@ impl HostView {
                 self.updates.timer = false;
                 self.keep_checking(ctl);
             }
+            Msg::MeasureTick => self.measuring = false,
             Msg::ToastTick => {
                 let now = Instant::now();
                 self.toasts.retain(|t| t.until.is_none_or(|u| u > now));
@@ -1227,8 +1291,16 @@ impl HostView {
             Msg::BackHome => self.navigate(false),
             Msg::Connections => {
                 let on = !self.status.as_ref().is_some_and(|s| s.settings.allow_connections);
-                self.act(Busy::Connections, "set_connections", if on { "Couldn't allow connections" } else { "Couldn't turn connections off" }, json!({ "enabled": on }), None);
+                self.act(Busy::Connections, "set_connections", if on { "Couldn't start" } else { "Couldn't stop" }, json!({ "enabled": on }), None);
             }
+            Msg::StopAsk => {
+                if self.status.as_ref().is_some_and(|s| s.occupied || s.streaming) {
+                    self.stop_open = true;
+                } else {
+                    self.handle(Msg::Connections, ctl);
+                }
+            }
+            Msg::StopCancel => self.stop_open = false,
             Msg::Reconnect => self.act(Busy::Reconnect, "reconnect", "Couldn't reconnect", json!({}), None),
             Msg::EditOpen(o) => self.edit_open = o,
             Msg::PairOpen(o) => {
@@ -1466,8 +1538,9 @@ impl HostView {
             }
             Msg::ChecksOpen(o) => {
                 self.checks.open = o;
+                self.focus_next = Some(if o { "page-heading" } else { "open-diagnostics" });
                 if o && self.checks.busy.is_none() {
-                    self.handle(Msg::RunChecks, ctl);
+                    self.run_checks();
                 }
             }
             Msg::ReportOpen(o) => {
@@ -1483,10 +1556,7 @@ impl HostView {
                     self.tell("Report copied", None);
                 }
             }
-            Msg::RunChecks => {
-                self.checks.busy = Some("run");
-                self.call(Op::Checks, "run_checks", json!({}), true);
-            }
+            Msg::RunChecks => self.run_checks(),
             Msg::FixQuick => {
                 let quick = view::quick_fixes(self);
                 if !quick.is_empty() {

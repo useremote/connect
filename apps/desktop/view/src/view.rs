@@ -8,8 +8,8 @@ use remote_ui::kumo::components::{
 use remote_ui::kumo::node::{div, el, icon, span, Component, Node, States};
 use remote_ui::kumo_native::ui::{keyed, Cx};
 use remote_ui::{
-    action_row, banner, banner_action, banner_btn, btn, button, card, destructive, dialog, dialog_actions, dialog_heading, dialog_title, fact,
-    ghost_icon, icon_button, primary, required, row, section, setting_row, title_bar, warning_line, DialogSize, TitleMsgs, Tone,
+    action_row, banner, banner_action, banner_btn, btn, button, card, destructive, dialog, dialog_actions, dialog_heading, dialog_title, dot, fact,
+    ghost_icon, icon_button, meter, nav_row, primary, required, row, section, setting_row, title_bar, warning_line, DialogSize, TitleMsgs, Tone,
 };
 
 /// The same icon set, order and labels as the dashboard's Edit device dialog.
@@ -103,7 +103,7 @@ pub fn root(v: &HostView, cx: &mut Cx<Msg>) -> Node {
     );
     let show_setup = v.show_setup();
     let mut col = div().class("flex h-full flex-col").child(bar);
-    if v.settings_open {
+    if v.on_settings() {
         cx.on_click("settings-back", Msg::BackHome);
         cx.tooltip("settings-back", "Back");
         cx.focusable("settings-heading");
@@ -127,10 +127,10 @@ pub fn root(v: &HostView, cx: &mut Cx<Msg>) -> Node {
             ),
         );
     }
-    let main_key = if v.settings_open { "main-settings" } else { "main-home" };
+    let main_key = if v.checks.open { "main-diagnostics" } else if v.settings_open { "main-settings" } else { "main-home" };
     cx.scroll(main_key);
     let mut main = el("main").attr("data-key", main_key).class("grid min-h-0 flex-1 content-start gap-6 overflow-y-auto px-8 pb-8");
-    main = if v.settings_open {
+    main = if v.on_settings() {
         main.attr("data-kumo-scrollbar", "stable-both").class("grid-cols-1 pt-4")
     } else {
         main.class("grid-cols-1 pt-6")
@@ -167,17 +167,17 @@ pub fn root(v: &HostView, cx: &mut Cx<Msg>) -> Node {
             ));
         }
     }
-    if show_setup {
+    if v.checks.open {
+        items.extend(diagnostics(v, cx));
+    } else if show_setup {
         items.push(setup(v, cx));
-    }
-    if !v.settings_open && !show_setup {
+    } else if v.settings_open {
+        items.extend(settings(v, cx));
+    } else {
         items.extend(home(v, cx));
     }
-    if v.settings_open {
-        items.extend(settings(v, cx));
-    }
     // `.settings-width`: one column of at most 800px, centered.
-    col = col.child(if v.settings_open { main.child(div().class("mx-auto grid w-full max-w-[800px] min-w-0 content-start gap-6").children(items)) } else { main.children(items) });
+    col = col.child(if v.on_settings() { main.child(div().class("mx-auto grid w-full max-w-[800px] min-w-0 content-start gap-6").children(items)) } else { main.children(items) });
     let mut root = div().class("relative h-full w-full bg-kumo-canvas text-kumo-default").child(col);
     for d in dialogs(v, cx) {
         root = root.child(d);
@@ -185,7 +185,9 @@ pub fn root(v: &HostView, cx: &mut Cx<Msg>) -> Node {
     if let Some(t) = remote_ui::toasts(cx, &v.toasts, Msg::CloseToast) {
         root = root.child(t);
     }
-    if v.settings_open {
+    if v.checks.open {
+        cx.on_escape(Msg::ChecksOpen(false));
+    } else if v.settings_open {
         cx.on_escape(Msg::BackHome);
     }
     root.into()
@@ -220,6 +222,26 @@ fn participants(cx: &mut Cx<Msg>, s: &Status) -> Node {
 
 // ------------------------------------------------------------------ home
 
+/// The one button for whether people can connect: Pair first, then Start or Stop.
+fn power(v: &HostView, cx: &mut Cx<Msg>, s: &Status) -> Node {
+    let (says, msg, b) = if s.held && !s.locked {
+        ("Reconnect to the dashboard", Msg::Reconnect, primary("Reconnect").icon("play"))
+    } else if !s.paired {
+        ("Pair with a dashboard", Msg::PairOpen(true), primary("Pair").icon("link"))
+    } else if s.settings.allow_connections && !s.locked {
+        ("Stop connections to this computer", Msg::StopAsk, destructive("Stop").icon("stop-circle"))
+    } else {
+        ("Start connections to this computer", Msg::Connections, primary("Start").icon("play"))
+    };
+    if s.locked {
+        cx.tooltip("power", "Unlock this computer first");
+    } else {
+        cx.on_click("power", msg);
+    }
+    let busy = matches!(v.busy, Some(Busy::Connections | Busy::Reconnect));
+    btn("power", b.aria_label(says).loading(busy).disabled(s.locked || busy))
+}
+
 fn home(v: &HostView, cx: &mut Cx<Msg>) -> Vec<Node> {
     let s = v.status.as_ref();
     let mut head = div().class("flex min-h-9 items-center gap-2");
@@ -233,6 +255,9 @@ fn home(v: &HostView, cx: &mut Cx<Msg>) -> Vec<Node> {
                 .child(btn("edit-device", ghost_icon(icon("pencil-simple"), "Edit device").disabled(s.occupied))),
         );
     }
+    if let Some(s) = s {
+        head = head.child(power(v, cx, s));
+    }
     cx.on_click("open-settings", Msg::OpenSettings);
     cx.tooltip("open-settings", "Settings");
     head = head.child(btn("open-settings", secondary_square("gear-six", "Settings")));
@@ -242,13 +267,11 @@ fn home(v: &HostView, cx: &mut Cx<Msg>) -> Vec<Node> {
     let problem = v.problem();
     if let Some(p) = &problem {
         let mut actions = vec![];
-        if p.reconnect {
-            cx.on_click("reconnect", Msg::Reconnect);
-            actions.push(banner_btn("reconnect", Tone::Alert, banner_action(Tone::Alert, true, "Reconnect", None, v.busy == Some(Busy::Reconnect), false)));
-        } else {
+        // Reconnect is the button at the top.
+        if !p.reconnect {
             cx.on_click("open-checks", Msg::ChecksOpen(true));
             cx.on_click("open-report", Msg::ReportOpen(true));
-            actions.push(banner_btn("open-checks", Tone::Alert, banner_action(Tone::Alert, false, "Run tests", None, false, false)));
+            actions.push(banner_btn("open-checks", Tone::Alert, banner_action(Tone::Alert, false, "Diagnostics", None, false, false)));
             actions.push(banner_btn("open-report", Tone::Alert, banner_action(Tone::Alert, false, "Copy report", None, false, false)));
         }
         out.push(banner(Tone::Alert, "warning-circle", p.title, Some(text(p.detail.clone())), actions));
@@ -257,20 +280,12 @@ fn home(v: &HostView, cx: &mut Cx<Msg>) -> Vec<Node> {
         cx.on_click("view-notes", Msg::LogOpen(true));
         out.push(card(vec![action_row(&format!("Remote Host {} is available", r.version), None, vec![btn("view-notes", button("View update"))])]));
     }
-    if !s.paired {
-        cx.on_click("pair", Msg::PairOpen(true));
-        out.push(card(vec![action_row(
-            "Not paired with a dashboard",
-            Some("Pair it to reach this computer from your other devices."),
-            vec![btn("pair", primary("Pair").icon("link").disabled(s.held))],
-        )]));
-    }
     let state = if s.locked {
         "Nobody can connect until you unlock this computer."
-    } else if !s.settings.allow_connections {
-        "Nobody can connect."
     } else if !s.paired {
-        "Nobody can connect until you pair it."
+        "Not paired. Pair it to reach this computer from your other devices."
+    } else if !s.settings.allow_connections {
+        "Stopped. Nobody can connect."
     } else if s.held {
         "Nobody can connect until you reconnect."
     } else if s.streaming {
@@ -282,8 +297,62 @@ fn home(v: &HostView, cx: &mut Cx<Msg>) -> Vec<Node> {
     } else {
         "Ready."
     };
-    let connections = v.busy == Some(Busy::Connections);
-    let mut rows = vec![setting_row(cx, "connections", "Allow connections", Some(state), s.settings.allow_connections, s.locked || connections, Msg::Connections)];
+    let mut status = vec![];
+    if s.paired && s.settings.allow_connections && !s.held {
+        status.push(dot(s.connected).into());
+    }
+    status.push(text(state));
+    let mut rows = vec![fact("Status", status)];
+    if let Some(d) = s.dashboard.as_deref().filter(|_| s.paired) {
+        cx.selectable("dashboard-origin");
+        rows.push(fact("Dashboard", vec![keyed("dashboard-origin", span().class("min-w-0 truncate").text(d))]));
+    }
+    let people = match (s.participants.len(), s.streaming) {
+        (0, false) => "Nobody".to_string(),
+        (0, true) => s.viewer.clone().unwrap_or_else(|| "Someone".into()),
+        (1, _) => s.participants[0].name.clone(),
+        (n, _) => format!("{n} people"),
+    };
+    rows.push(fact("Connected now", vec![text(people)]));
+    rows.push(fact("Access", vec![text(format!("{} at most", level_label(&s.level)))]));
+    out.push(section("Connection", None, rows));
+
+    let h = &v.health;
+    let missing = if h.read { "Unknown" } else { "Measuring" };
+    let engine = if s.engine_problem.is_some() {
+        "Stopped by a problem"
+    } else if s.streaming {
+        "Streaming"
+    } else if s.running {
+        "Ready"
+    } else {
+        "Off"
+    };
+    out.push(section(
+        "This computer",
+        None,
+        vec![
+            row(vec![div()
+                .class("grid flex-1 grid-cols-3 gap-6 py-1")
+                .child(meter("CPU", h.cpu, missing))
+                .child(meter("Memory", h.memory, missing))
+                .child(meter("Disk", h.disk, missing))
+                .into()]),
+            fact("Streaming engine", vec![text(engine)]),
+            fact("Running for", vec![text(h.uptime.map_or_else(|| missing.to_string(), format_uptime))]),
+            fact("Version", vec![span().class("tabular-nums").text(v.installed.clone()).into()]),
+        ],
+    ));
+
+    let issues = v.issues();
+    let tests = match issues {
+        _ if v.checks.busy == Some("run") => "Testing".to_string(),
+        None => "Not tested yet".into(),
+        Some(0) => "All tests passed".into(),
+        Some(1) => "1 issue".into(),
+        Some(n) => format!("{n} issues"),
+    };
+    let mut rows = vec![nav_row(cx, "open-diagnostics", "Diagnostics", &tests, issues.map(|n| n == 0), Msg::ChecksOpen(true))];
     // Blocked already: the banner says so and unlocks.
     if !s.locked {
         cx.on_click("lock", Msg::LockNow);
@@ -295,20 +364,18 @@ fn home(v: &HostView, cx: &mut Cx<Msg>) -> Vec<Node> {
         ));
     }
     out.push(card(rows));
-    if problem.as_ref().is_none_or(|p| p.reconnect) {
-        out.push(card(vec![trouble_row(cx)]));
-    }
     out
 }
 
-fn trouble_row(cx: &mut Cx<Msg>) -> Node {
-    cx.on_click("open-checks", Msg::ChecksOpen(true));
-    cx.on_click("open-report", Msg::ReportOpen(true));
-    action_row(
-        "Something wrong?",
-        Some("Test this computer and its connection, or copy a report to send to someone who can help."),
-        vec![btn("open-checks", button("Run tests")), btn("open-report", button("Copy report"))],
-    )
+/// "3 days 4 hours", in the two largest units.
+fn format_uptime(seconds: u64) -> String {
+    let unit = |n: u64, name: &str| format!("{n} {name}{}", if n == 1 { "" } else { "s" });
+    let (d, h, m) = (seconds / 86400, seconds / 3600 % 24, seconds / 60 % 60);
+    match (d, h) {
+        (0, 0) => unit(m, "minute"),
+        (0, _) => format!("{} {}", unit(h, "hour"), unit(m, "minute")),
+        _ => format!("{} {}", unit(d, "day"), unit(h, "hour")),
+    }
 }
 
 fn format_clock((h, m): (u32, u32)) -> String {
@@ -447,7 +514,6 @@ fn settings(v: &HostView, cx: &mut Cx<Msg>) -> Vec<Node> {
         ));
     }
     out.push(updates_section(v, cx));
-    out.push(section("Help", None, vec![trouble_row(cx)]));
     cx.on_click("advanced", Msg::Advanced);
     let (label, caret) = if v.advanced { ("Hide advanced settings", "caret-up") } else { ("Show advanced settings", "caret-down") };
     out.push(div().child(btn("advanced", button(label).icon(caret))).into());
@@ -671,60 +737,71 @@ fn narrowed(s: &Status) -> bool {
     (s.level != "view" && !a.input) || (s.level == "administrative" && !a.elevated)
 }
 
-/// The tests' results, or that they are running.
-fn checks_dialog(v: &HostView, cx: &mut Cx<Msg>) -> Node {
+/// What was tested and how it went: what needs attention first, then the rest.
+fn diagnostics(v: &HostView, cx: &mut Cx<Msg>) -> Vec<Node> {
     let c = &v.checks;
-    let summary = match &c.results {
-        _ if c.busy == Some("run") => "Testing this computer and its connection to the dashboard.",
-        None => "The tests couldn't run.",
-        Some(r) if r.iter().any(|c| c.status == "fail") => "Some tests failed.",
-        Some(r) if r.iter().any(|c| c.status == "warn") => "Some things need attention.",
-        Some(_) => "Everything passed.",
-    };
-    let mut rows = vec![];
-    for t in c.results.iter().flatten() {
-        let ic = match t.status.as_str() {
-            "pass" => icon("check-circle").class("text-kumo-success"),
-            "warn" => icon("warning-circle").class("text-kumo-warning"),
-            "fail" => icon("x-circle").class("text-kumo-danger"),
-            _ => icon("minus-circle").class("text-kumo-subtle"),
-        };
-        let mut r = vec![span()
-            .class("flex min-w-0 flex-1 items-start gap-2 text-sm")
-            .child(span().class("flex h-lh items-center").child(ic))
-            .child(
-                span()
-                    .class("grid min-w-0 gap-0.5")
-                    .child(span().class("text-kumo-default").text(t.title.clone()))
-                    .child(span().class("text-kumo-subtle").text(t.detail.clone())),
-            )
-            .into()];
-        if let Some(f) = t.fix.as_ref().filter(|_| t.status != "pass") {
-            let key = format!("fix-{}", t.id);
-            cx.on_click(&key, if f.needs_confirmation { Msg::Ask(Some(f.clone())) } else { Msg::FixOne(f.id.clone()) });
-            r.push(btn(&key, sm(button(&f.label)).disabled(c.busy.is_some())));
+    let fixes = quick_fixes(v);
+    let idle = c.busy.is_none();
+    cx.focusable("page-heading");
+    cx.on_click("open-report", Msg::ReportOpen(true));
+    if idle {
+        cx.on_click("run-checks", Msg::RunChecks);
+        if !fixes.is_empty() {
+            cx.on_click("fix-issues", Msg::FixQuick);
         }
-        rows.push(row(r));
     }
-    cx.on_click("run-checks", Msg::RunChecks);
-    cx.on_click("checks-report", Msg::ReportOpen(true));
-    cx.on_click("checks-close", Msg::ChecksOpen(false));
-    let mut actions = div()
-        .class("flex flex-wrap items-center gap-2")
-        .child(btn("checks-report", button("Copy report").variant(ButtonVariant::Ghost)))
-        .child(div().class("flex-1"))
-        .child(btn("checks-close", button("Close")))
-        .child(btn("run-checks", button("Run again").loading(c.busy == Some("run")).disabled(c.busy.is_some())));
-    if !quick_fixes(v).is_empty() {
-        cx.on_click("fix-issues", Msg::FixQuick);
-        actions = actions.child(btn("fix-issues", primary("Fix issues").loading(c.busy == Some("fix")).disabled(c.busy.is_some())));
+    let mut actions = vec![btn("open-report", button("Copy report").icon("copy"))];
+    if !fixes.is_empty() {
+        actions.push(btn("fix-issues", button("Fix issues").icon("wrench").loading(c.busy == Some("fix")).disabled(!idle)));
     }
-    let mut kids = vec![dialog_heading("Tests", Some(text(summary)))];
-    if !rows.is_empty() {
-        kids.push(scroll_box(cx, "checks-list", rows));
+    actions.push(btn("run-checks", primary("Run tests").icon("arrow-clockwise").loading(c.busy == Some("run")).disabled(!idle)));
+    let meta = c.at.map(|t| format!("Tested at {}", format_clock(t)));
+    let mut out = vec![remote_ui::page_heading(cx, "Diagnostics", meta, Some(Msg::ChecksOpen(false)), actions)];
+    let Some(results) = &c.results else {
+        let state = if idle { "The tests couldn't run." } else { "Testing this computer and its connection to the dashboard." };
+        out.push(card(vec![row(vec![span().class("text-sm text-kumo-subtle").text(state).into()])]));
+        return out;
+    };
+    let of = |wanted: &'static [&'static str]| results.iter().filter(move |t| wanted.contains(&t.status.as_str()));
+    let groups: [(&str, Vec<&TestResult>); 3] = [
+        ("Needs attention", of(&["fail"]).chain(of(&["warn"])).collect()),
+        ("Passed", of(&["pass"]).collect()),
+        ("Not tested", results.iter().filter(|t| !matches!(t.status.as_str(), "fail" | "warn" | "pass")).collect()),
+    ];
+    for (title, tests) in groups {
+        if !tests.is_empty() {
+            let rows = tests.into_iter().map(|t| test_row(cx, t, idle)).collect();
+            out.push(section(title, None, rows));
+        }
     }
-    kids.push(actions.into());
-    dialog(cx, "checks-dialog", DialogSize::Lg, DIALOG, Some(Msg::ChecksOpen(false)), kids)
+    out
+}
+
+fn test_row(cx: &mut Cx<Msg>, t: &TestResult, idle: bool) -> Node {
+    let ic = match t.status.as_str() {
+        "pass" => icon("check-circle").class("text-kumo-success"),
+        "warn" => icon("warning-circle").class("text-kumo-warning"),
+        "fail" => icon("x-circle").class("text-kumo-danger"),
+        _ => icon("minus-circle").class("text-kumo-subtle"),
+    };
+    let mut r = vec![span()
+        .class("flex min-w-0 flex-1 items-start gap-2 text-sm")
+        .child(span().class("flex h-lh items-center").child(ic))
+        .child(
+            span()
+                .class("grid min-w-0 gap-0.5")
+                .child(span().class("text-kumo-default").text(t.title.clone()))
+                .child(span().class("text-kumo-subtle").text(t.detail.clone())),
+        )
+        .into()];
+    if let Some(f) = t.fix.as_ref().filter(|_| t.status != "pass") {
+        let key = format!("fix-{}", t.id);
+        if idle {
+            cx.on_click(&key, if f.needs_confirmation { Msg::Ask(Some(f.clone())) } else { Msg::FixOne(f.id.clone()) });
+        }
+        r.push(btn(&key, sm(button(&f.label)).disabled(!idle)));
+    }
+    row(r)
 }
 
 /// A list or text that scrolls inside a dialog.
@@ -934,8 +1011,20 @@ fn dialogs(v: &HostView, cx: &mut Cx<Msg>) -> Vec<Node> {
             ],
         ));
     }
-    if v.checks.open {
-        out.push(checks_dialog(v, cx));
+    if v.stop_open {
+        cx.on_click("stop-cancel", Msg::StopCancel);
+        cx.on_click("stop-confirm", Msg::Connections);
+        out.push(dialog(
+            cx,
+            "stop-dialog",
+            DialogSize::Base,
+            DIALOG,
+            Some(Msg::StopCancel),
+            vec![
+                dialog_heading("Stop connections?", Some(text("This disconnects everyone now. Nobody can connect again until someone selects Start on this computer."))),
+                dialog_actions(vec![btn("stop-cancel", button("Cancel")), btn("stop-confirm", destructive("Stop").loading(v.busy == Some(Busy::Connections)))]),
+            ],
+        ));
     }
     if v.report.open {
         out.push(report_dialog(v, cx));

@@ -1,11 +1,9 @@
-# Installs or removes Virtual Display Driver. Runs from Remote or its installer, elevated, as an
-# inline -EncodedCommand of Windows PowerShell from System32. Never saved to disk.
-# The installer puts a line in front setting $verb ('install' or 'uninstall') and $src (the bundled copy in the
+# Installs or removes Virtual Display Driver. Compiled into Remote Host, which runs it hidden after a UAC prompt that
+# names Remote Host (src/elevation.rs). Never saved to disk.
+# A line in front, from Remote Host, sets $verb ('install' or 'uninstall') and $src (the bundled copy in the
 # per-user install folder, which the signed-in user can write, so nothing is trusted until it is hashed in $dst).
 # $src arrives as base64 of UTF-16 and is decoded here, so no path text is ever parsed as PowerShell.
 # Only built-in language and .NET calls: no module cmdlets, so nothing loads from the user's PSModulePath.
-# installer-vdd.nsh is generated from this file: `cargo test installer_script` checks it, and
-# REMOTE_WRITE_INSTALLER_SCRIPT=1 rewrites it.
 # Exit codes: 0 done, 3010 done and Windows wants a restart, 2 hash mismatch, 3 unsafe folder or file,
 # 4 not 64-bit Windows, 5 pnputil failed, 1 anything else.
 $PSModuleAutoloadingPreference = 'None'
@@ -26,7 +24,7 @@ if (-not [Environment]::Is64BitOperatingSystem) { exit 4 }
 if (-not [Environment]::Is64BitProcess) {
   # Started as 32-bit: run the same command again in 64-bit PowerShell, which device installation needs.
   $ps = [IO.Path]::Combine([IO.Path]::GetDirectoryName([Environment]::SystemDirectory), 'Sysnative\WindowsPowerShell\v1.0\powershell.exe')
-  # The command's text includes the line the installer added.
+  # The command's text includes the line added in front.
   $self = $MyInvocation.MyCommand.ScriptBlock.ToString()
   & $ps -NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand ([Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($self)))
   exit $LASTEXITCODE

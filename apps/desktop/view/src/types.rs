@@ -222,6 +222,19 @@ pub struct ReleaseCheck {
     pub check: Option<u64>,
 }
 
+/// How busy this computer is (src/platform.rs), in percent, and how long Windows has run in seconds.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Health {
+    pub cpu: Option<f64>,
+    pub memory: Option<f64>,
+    pub disk: Option<f64>,
+    pub uptime: Option<u64>,
+    /// It has been read at least once.
+    #[serde(skip)]
+    pub read: bool,
+}
+
 /// A connection waiting for the person here (src/consent.rs).
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]

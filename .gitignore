@@ -28,6 +28,7 @@ dist/
 gitleaks-report*
 apps/desktop/target/
 apps/desktop/view/target/
+packages/remote-ui/target/
 apps/desktop/view/kumo/
 apps/desktop/gen/
 credentials/

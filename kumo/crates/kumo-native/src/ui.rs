@@ -326,6 +326,22 @@ struct Stamp {
     time: f32,
 }
 
+impl Stamp {
+    /// Whether `next` differs only in what needs no new layout: scroll offsets, the thumbs and animation time.
+    fn same_layout(&self, next: &Stamp) -> bool {
+        self.size == next.size
+            && self.scale == next.scale
+            && self.mode == next.mode
+            && self.generation == next.generation
+            && self.scrolling == next.scrolling
+            && self.overflowing == next.overflowing
+            && self.edit == next.edit
+            && self.window_focused == next.window_focused
+            && self.tooltip == next.tooltip
+            && self.node == next.node
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Edit {
     key: String,
@@ -391,6 +407,9 @@ struct Shown {
     generation: u64,
     time: f32,
     laid: Laid,
+    /// Which layout `laid` came from, and how far it is scrolled.
+    layout: u64,
+    scroll: HashMap<String, f32>,
     overlays: Vec<Overlay>,
 }
 
@@ -466,6 +485,11 @@ pub struct Ui<A: App> {
     cache: Cache,
     last_modal: Option<String>,
     window_focused: bool,
+    /// Counts layouts. Scrolling keeps the last one.
+    layout: u64,
+    /// The time between animation frames, and when the last one was made.
+    frame_time: Duration,
+    frame_at: Instant,
     /// Counts frames built, so the accessibility tree is read again only after one changed.
     version: u64,
     /// The elements the last accessibility tree's nodes stand for.
@@ -516,6 +540,9 @@ impl<A: App> Ui<A> {
             cache: Cache::default(),
             last_modal: None,
             window_focused: true,
+            layout: 0,
+            frame_time: Duration::from_millis(16),
+            frame_at: Instant::now(),
             version: 0,
             a11y_keys: HashMap::new(),
         }
@@ -527,6 +554,10 @@ impl<A: App> Ui<A> {
             self.scale = scale;
             self.dirty = true;
         }
+    }
+    /// How long the monitor shows one frame.
+    pub fn set_frame_time(&mut self, t: Duration) {
+        self.frame_time = t;
     }
     pub fn size(&self) -> (f32, f32) {
         self.size
@@ -666,7 +697,8 @@ impl<A: App> Ui<A> {
         let mut at = |i: Instant| next = Some(next.map_or(i, |n| n.min(i)));
         let spinning = !self.reduced_motion && self.frame.as_ref().is_some_and(|f| f.animating);
         if spinning || !self.smooth.is_empty() {
-            at(Instant::now() + Duration::from_millis(16));
+            // From the last frame's start, so the time it took to draw doesn't slow the motion.
+            at(self.frame_at + self.frame_time);
         }
         if let Some(e) = &self.edit {
             if self.window_focused {
@@ -833,18 +865,51 @@ impl<A: App> Ui<A> {
             self.post_process(&mut node, &mut HashMap::new(), &mut Vec::new(), &mut vec![], false);
             let frame = self.frame.as_ref().expect("checked");
             let stamp = self.stamp(node, &handlers, &frame.laid, frame.animating);
-            if stamp == frame.stamp {
-                // The same picture, but what the elements do may have changed.
+            if frame.stamp.same_layout(&stamp) {
                 let frame = self.frame.as_mut().expect("checked");
                 frame.handlers = handlers;
                 frame.escape = escape;
                 self.dirty = false;
-                return !frame.painted;
+                self.frame_at = Instant::now();
+                self.rescroll(stamp.time);
+                return self.frame.as_ref().is_some_and(|f| !f.painted);
             }
         }
+        self.frame_at = Instant::now();
         self.build();
         self.dirty = false;
         self.frame.as_ref().is_some_and(|f| !f.painted)
+    }
+
+    /// Move the last layout to the current scroll offsets, which needs no new one.
+    fn rescroll(&mut self, time: f32) {
+        let Some(mut frame) = self.frame.take() else { return };
+        let mut moved = false;
+        for (key, off) in &mut self.scroll {
+            let was = frame.stamp.scroll.get(key).copied().unwrap_or(0.0);
+            if *off == was {
+                continue;
+            }
+            if let Some(l) = find_key_mut(&mut frame.laid, key) {
+                *off = snap(*off, l.scroll.1, self.scale);
+                if *off != was {
+                    l.children.iter_mut().for_each(|c| shift(c, 0.0, was - *off));
+                    moved = true;
+                }
+            }
+        }
+        let lit = self.lit_thumbs(&frame.laid);
+        if moved || lit != frame.stamp.lit_thumbs || time != frame.stamp.time {
+            frame.painted = false;
+        }
+        if moved {
+            // Assistive technology reads where things are.
+            self.version += 1;
+        }
+        frame.stamp.scroll = self.scroll.clone();
+        frame.stamp.lit_thumbs = lit;
+        frame.stamp.time = time;
+        self.frame = Some(frame);
     }
 
     /// [`Ui::render`] into a pixmap that still holds the last frame painted into it: nothing to do, and false,
@@ -964,7 +1029,7 @@ impl<A: App> Ui<A> {
         }
         // Scroll offsets, clamped to what each container can scroll now.
         self.advance_scrolls();
-        apply_scroll(&mut laid, &mut self.scroll);
+        apply_scroll(&mut laid, &mut self.scroll, self.scale);
         let modal = topmost_modal(&order, &handlers);
         let modal_changed = modal != self.last_modal;
         let eligible = |key: &str| {
@@ -1026,6 +1091,7 @@ impl<A: App> Ui<A> {
             }
         }
         self.version += 1;
+        self.layout += 1;
         let stamp = self.stamp(processed, &handlers, &laid, animating);
         let painted = self.frame.as_ref().is_some_and(|f| f.painted && f.stamp == stamp);
         self.frame = Some(Frame { laid, handlers, infos, order, escape, animating, stamp, painted });
@@ -1051,36 +1117,47 @@ impl<A: App> Ui<A> {
             generation: self.generation,
             time: frame.stamp.time,
             laid: frame.laid.clone(),
+            layout: self.layout,
+            scroll: frame.stamp.scroll.clone(),
             overlays,
         };
-        let changed = self.shown.as_ref().filter(|_| keep).and_then(|last| damage(last, &next));
-        let canvas = paint::color(kumo::Theme::get(self.mode).utility_color("bg", "kumo-canvas").unwrap_or(Color::BLACK));
-        match changed {
-            Some(r) => {
-                let ts = Transform::from_scale(self.scale, self.scale);
-                let (pw, ph) = (pixmap.width(), pixmap.height());
-                let around = Rect { x: r.x - REPAINT_MARGIN, y: r.y - REPAINT_MARGIN, w: r.w + 2.0 * REPAINT_MARGIN, h: r.h + 2.0 * REPAINT_MARGIN };
-                let regions = paint::device_region(r, ts, pw, ph).zip(paint::device_region(around, ts, pw, ph));
-                if let Some(((x, y, w, h), (ox, oy, ow, oh))) = regions {
-                    // A change over most of the window costs less painted in place.
-                    if (ow as u64 * oh as u64) * 10 < pw as u64 * ph as u64 * 7 {
-                        if let Some(mut part) = Pixmap::new(ow, oh) {
-                            part.fill(canvas);
-                            self.scene(&mut part, (ox, oy), &next);
-                            paint::paste_part(pixmap, &part, (ox, oy), (x, y, w, h));
-                        }
-                    } else {
-                        pixmap.fill(canvas);
-                        self.scene(pixmap, (0, 0), &next);
-                    }
-                }
+        if let Some(rest) = self.shown.as_ref().filter(|_| keep).and_then(|last| scrolled(last, &next, pixmap)) {
+            for r in rest {
+                self.repaint(pixmap, r, &next);
             }
+            self.shown = Some(next);
+            return;
+        }
+        let changed = self.shown.as_ref().filter(|_| keep).and_then(|last| damage(last, &next));
+        match changed {
+            Some(r) => self.repaint(pixmap, r, &next),
             None => {
-                pixmap.fill(canvas);
+                pixmap.fill(self.canvas());
                 self.scene(pixmap, (0, 0), &next);
             }
         }
         self.shown = Some(next);
+    }
+
+    fn canvas(&self) -> tiny_skia::Color {
+        paint::color(kumo::Theme::get(self.mode).utility_color("bg", "kumo-canvas").unwrap_or(Color::BLACK))
+    }
+
+    /// Paint the part `r` of the window anew.
+    fn repaint(&mut self, pixmap: &mut Pixmap, r: Rect, shown: &Shown) {
+        let ts = Transform::from_scale(self.scale, self.scale);
+        let (pw, ph) = (pixmap.width(), pixmap.height());
+        let around = Rect { x: r.x - REPAINT_MARGIN, y: r.y - REPAINT_MARGIN, w: r.w + 2.0 * REPAINT_MARGIN, h: r.h + 2.0 * REPAINT_MARGIN };
+        let Some(((x, y, w, h), (ox, oy, ow, oh))) = paint::device_region(r, ts, pw, ph).zip(paint::device_region(around, ts, pw, ph)) else { return };
+        // A change over most of the window costs less painted in place.
+        if (ow as u64 * oh as u64) * 10 >= pw as u64 * ph as u64 * 7 {
+            pixmap.fill(self.canvas());
+            self.scene(pixmap, (0, 0), shown);
+        } else if let Some(mut part) = Pixmap::new(ow, oh) {
+            part.fill(self.canvas());
+            self.scene(&mut part, (ox, oy), shown);
+            paint::paste_part(pixmap, &part, (ox, oy), (x, y, w, h));
+        }
     }
 
     /// Draw the tree and what lies over it into `pixmap`, whose top left is at device pixel `origin`.
@@ -1947,10 +2024,15 @@ fn shift(l: &mut Laid, dx: f32, dy: f32) {
     }
 }
 
-fn apply_scroll(l: &mut Laid, offsets: &mut HashMap<String, f32>) {
+/// A scroll offset within `range` that moves content by whole device pixels, so what was drawn can be moved too.
+fn snap(off: f32, range: f32, scale: f32) -> f32 {
+    ((off * scale).round().min((range * scale).floor()) / scale).max(0.0)
+}
+
+fn apply_scroll(l: &mut Laid, offsets: &mut HashMap<String, f32>, scale: f32) {
     if let Some(k) = key_of(l).map(String::from) {
         if let Some(off) = offsets.get_mut(&k) {
-            *off = off.clamp(0.0, l.scroll.1.max(0.0));
+            *off = snap(*off, l.scroll.1, scale);
             let d = *off;
             if d != 0.0 {
                 for c in &mut l.children {
@@ -1960,7 +2042,7 @@ fn apply_scroll(l: &mut Laid, offsets: &mut HashMap<String, f32>) {
         }
     }
     for c in &mut l.children {
-        apply_scroll(c, offsets);
+        apply_scroll(c, offsets, scale);
     }
 }
 
@@ -2056,6 +2138,71 @@ fn topmost_modal<M>(order: &[String], handlers: &HashMap<String, Handlers<M>>) -
 
 /// The part of the window that differs between two painted frames, in layout pixels. None when everything has to
 /// be painted again; an empty rectangle when nothing changed.
+/// When all that changed is one scroll offset: moves the pixels already drawn and returns what is left to paint.
+/// None when they can't simply be moved, because something else lies over or under them.
+fn scrolled(last: &Shown, next: &Shown, pixmap: &mut Pixmap) -> Option<Vec<Rect>> {
+    if last.layout != next.layout || last.time != next.time || (last.pixels, last.scale, last.generation) != (next.pixels, next.scale, next.generation) {
+        return None;
+    }
+    let thumbs = |s: &Shown| s.overlays.iter().all(|o| matches!(o, Overlay::Thumb(..)));
+    if !thumbs(last) || !thumbs(next) {
+        return None;
+    }
+    let mut moved = next.scroll.iter().filter(|(k, v)| last.scroll.get(*k).copied().unwrap_or(0.0) != **v);
+    let ((key, to), None) = (moved.next()?, moved.next()) else { return None };
+    let area = plain_viewport(&next.laid, key)?;
+    let scale = next.scale;
+    let by = (to - last.scroll.get(key).copied().unwrap_or(0.0)) * scale;
+    let down = by.round() as i32;
+    if (by - down as f32).abs() > 0.02 {
+        return None;
+    }
+    let (x, y, w, h) = paint::device_region(area, Transform::from_scale(scale, scale), next.pixels.0, next.pixels.1)?;
+    // More than half is new: painting it once costs less.
+    if down.unsigned_abs() * 2 > h {
+        return None;
+    }
+    let (stride, from, row) = (next.pixels.0 as usize * 4, x as usize * 4, w as usize * 4);
+    let mut copy = |to: i32| {
+        let (src, dst) = ((to + down) as usize * stride + from, to as usize * stride + from);
+        pixmap.data_mut().copy_within(src..src + row, dst);
+    };
+    let n = down.abs();
+    if down > 0 {
+        (y..y + h as i32 - n).for_each(&mut copy);
+    } else {
+        (y + n..y + h as i32).rev().for_each(&mut copy);
+    }
+    // The new strip, the edges where content was cut before, and the scrollbar.
+    let edge = 3.0 / scale;
+    let strip = n as f32 / scale + edge;
+    let (top, bottom) = if down > 0 { (edge, strip) } else { (strip, edge) };
+    Some(vec![
+        Rect { h: top, ..area },
+        Rect { y: area.y + area.h - bottom, h: bottom, ..area },
+        Rect { x: area.x + area.w - SCROLLBAR - 1.0, w: SCROLLBAR + 1.0, ..area },
+    ])
+}
+
+/// The box of the scroll container `key`, when nothing but plain color shows around its content and nothing lies over it.
+fn plain_viewport(l: &Laid, key: &str) -> Option<Rect> {
+    let Kind::Box(b) = &l.kind else { return None };
+    if b.opacity < 0.999 || b.backdrop_blur > 0.0 || b.gradient.is_some() || paint::box_transform(l.rect, b, Transform::identity()) != Transform::identity() {
+        return None;
+    }
+    if b.key.as_deref() == Some(key) {
+        let bare = b.radius == [0.0; 4] && b.border == [0.0; 4] && b.ring == 0.0 && b.shadows.is_empty();
+        return bare.then_some(l.rect);
+    }
+    let (at, area) = l.children.iter().enumerate().find_map(|(i, c)| find_key(c, key).map(|_| (i, plain_viewport(c, key))))?;
+    let area = area?;
+    let clear = l.children.iter().enumerate().all(|(i, c)| {
+        let over = intersect(paint::bounds(c), area);
+        i == at || over.w <= 0.0 || over.h <= 0.0
+    });
+    clear.then_some(area)
+}
+
 fn damage(last: &Shown, next: &Shown) -> Option<Rect> {
     if (last.pixels, last.size, last.generation) != (next.pixels, next.size, next.generation) || last.scale != next.scale || last.mode != next.mode {
         return None;

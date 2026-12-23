@@ -107,6 +107,11 @@ impl Host for Fixture {
             "save_settings" => Some(("settings", args["settings"].clone())),
             "set_transfer_policy" => Some(("transfer", args["policy"].clone())),
             "set_permission_prompts" => Some(("permissionPrompts", args["enabled"].clone())),
+            "set_connections" => {
+                let mut settings = self.status()["settings"].clone();
+                settings["allowConnections"] = args["enabled"].clone();
+                Some(("settings", settings))
+            }
             "set_startup" => Some(("startup", args["enabled"].clone())),
             "finish_setup" => Some(("setupComplete", json!(true))),
             _ => None,
@@ -120,6 +125,7 @@ impl Host for Fixture {
         Ok(match cmd {
             "status" | "finish_setup" | "edit_device" | "save_settings" | "set_startup" | "set_permission_prompts" | "set_transfer_policy" | "set_connections" | "set_power_permission" | "set_terminal_permission" => self.status(),
             "report" => json!(REPORT),
+            "health" => json!({ "cpu": 12, "memory": 47, "disk": 63, "uptime": 273_840 }),
             "check_update" => json!({
                 "current": "0.4.2", "buildChannel": "stable", "installable": true, "check": 1,
                 "releases": if self.has("update") { json!([{ "version": "0.5.0", "name": "Remote 0.5.0", "url": "https://example.com", "publishedAt": "2026-12-10T10:00:00Z",

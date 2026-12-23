@@ -37,7 +37,8 @@ const SCENARIOS: &[(&str, &str, &[Msg])] = &[
     ("dialog-level-streaming", "streaming", &[Msg::LevelOpen(true)]),
     ("dialog-consent", "consent", &[]),
     ("dialog-update", "update", &[Msg::LogOpen(true)]),
-    ("dialog-tests", "home", &[Msg::ChecksOpen(true)]),
+    ("diagnostics", "home", &[Msg::ChecksOpen(true)]),
+    ("dialog-stop", "running+streaming+participants", &[Msg::StopAsk]),
     ("dialog-report", "engine", &[Msg::ReportOpen(true)]),
 ];
 

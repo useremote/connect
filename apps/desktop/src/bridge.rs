@@ -61,7 +61,7 @@ fn certificate_refused(error: &tungstenite::Error) -> bool {
 }
 
 const UNTRUSTED: &str = "Windows doesn't trust this dashboard's certificate. Get a new pairing code from its Add device, which names the certificate.";
-const WRONG_KEY: &str = "This dashboard's certificate isn't the one this computer paired with. If the dashboard was reinstalled, open Settings, choose Run tests, then Forget this pairing, and pair again with a new code from Add device.";
+const WRONG_KEY: &str = "This dashboard's certificate isn't the one this computer paired with. If the dashboard was reinstalled, open Diagnostics in Remote Host, choose Forget this pairing, and pair again with a new code from Add device.";
 const LINK_KEY: &str = "This dashboard's certificate doesn't match the pairing code, so nothing was sent. Someone may be in the way, or the dashboard has a new certificate: get a new code from Add device.";
 const BAD_CERTIFICATE: &str = "The dashboard's certificate couldn't be read. Check that the address is the dashboard's.";
 const UNTRUSTED_PUBLIC: &str = "Windows doesn't trust this dashboard's certificate. Give the dashboard a certificate Windows trusts, or pair using its address on this network, such as 192.168.1.20:8443.";
@@ -207,7 +207,7 @@ pub struct Policy {
     pub share_health: bool,
     /// Ask the person here before each stream (consent.rs): their setting, or always for a temporary pairing.
     pub ask_first: bool,
-    /// Allow connections. Starts sharing when the dashboard confirms this computer, after a launch, Reconnect or Unlock.
+    /// Start and Stop. Starts sharing when the dashboard confirms this computer, after a launch, Reconnect or Unlock.
     pub accept: bool,
 }
 

@@ -129,13 +129,59 @@ fn while_someone_is_connected_only_what_allows_less_can_be_switched() {
 }
 
 #[test]
-fn nothing_runs_while_idle_but_the_update_check() {
+fn nothing_runs_while_idle_but_the_load_on_home() {
     let mut h = Harness::new("home");
     let wait = h.ui.next_wake().unwrap().duration_since(std::time::Instant::now());
-    assert!(wait > std::time::Duration::from_secs(29 * 60), "the window wakes in {wait:?}");
+    assert!(wait > std::time::Duration::from_millis(500), "the window wakes in {wait:?}");
     let before = h.host.calls.lock().unwrap().len();
     h.send(Msg::Changed);
     assert_eq!(h.host.calls.lock().unwrap().len(), before + 1, "one status read when the host says something changed");
+}
+
+#[test]
+fn one_button_pairs_starts_and_stops() {
+    fn pressed(h: &mut Harness) -> Vec<serde_json::Value> {
+        click(h, "power");
+        calls(h, "set_connections")
+    }
+    let mut h = Harness::new("unpaired");
+    assert!(pressed(&mut h).is_empty() && h.ui.app.pair_open, "not paired: Pair");
+    let mut h = Harness::new("closed");
+    assert_eq!(pressed(&mut h)[0]["enabled"], true);
+    assert_eq!(pressed(&mut h)[1]["enabled"], false, "nobody is connected: it stops at once");
+    // Someone would be cut off: it asks first.
+    let mut h = Harness::new("running+streaming");
+    assert!(pressed(&mut h).is_empty() && h.ui.app.stop_open);
+    click(&mut h, "stop-confirm");
+    assert_eq!(calls(&h, "set_connections")[0]["enabled"], false);
+    assert!(!h.ui.app.stop_open);
+    // Locked: only Unlock helps.
+    let mut h = Harness::new("locked");
+    assert!(pressed(&mut h).is_empty());
+    let mut h = Harness::new("held+offline");
+    click(&mut h, "power");
+    assert_eq!(calls(&h, "reconnect").len(), 1);
+}
+
+#[test]
+fn diagnostics_is_a_page_and_home_knows_the_result() {
+    let mut h = Harness::new("home");
+    assert!(!calls(&h, "run_checks").is_empty(), "tested when the window opens");
+    assert_eq!(h.ui.app.issues(), Some(2));
+    assert!(h.ui.app.health.cpu.is_some());
+    click(&mut h, "open-diagnostics");
+    assert!(h.ui.app.checks.open);
+    let tree = h.ui.accessibility("Remote Host");
+    assert!(!tree.nodes.iter().any(|(_, n)| n.role() == remote_ui::kumo_native::accesskit::Role::Dialog), "no dialog");
+    press(&mut h, Key::Escape);
+    h.settle();
+    assert!(!h.ui.app.checks.open);
+    // A change the tests look at tests again.
+    let before = calls(&h, "run_checks").len();
+    let mut status = h.host.status();
+    status["connected"] = serde_json::json!(false);
+    h.send(Msg::Reply(Op::Act { failure: "", success: None }, Ok(status)));
+    assert_eq!(calls(&h, "run_checks").len(), before + 1);
 }
 
 #[test]

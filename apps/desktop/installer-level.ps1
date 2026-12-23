@@ -1,14 +1,12 @@
 # Writes what people may do on this computer at most (src/level.rs): %ProgramData%\Remote\host-policy.json, or
 # removes it for Control, the level without one. Also installs and removes the helper that answers Windows permission
 # prompts remotely (helper/, docs/uac.md), which goes with any level below Administrative.
-# Runs from Remote or its installer, elevated, as an inline -EncodedCommand of Windows PowerShell from System32, like
-# installer-vdd.ps1. Never saved to disk. A line in front sets $verb and $src, as base64 of UTF-16 like a path:
+# Compiled into Remote Host, which runs it hidden after a UAC prompt that names Remote Host (src/elevation.rs). Never
+# saved to disk. A line in front sets $verb and $src, as base64 of UTF-16 like a path:
 #   level         view, control or administrative
 #   uac-install   four lines: the bundled helper's path, its SHA-256, the device's id and the server's public key
 #   uac-remove    nothing
 # Only built-in language and .NET calls.
-# installer-level.nsh is generated from this file: `cargo test installer_script` checks it, and
-# REMOTE_WRITE_INSTALLER_SCRIPT=1 rewrites it.
 # Exit codes: 0 done, 3 unsafe folder, 4 not the helper of this release, 5 the helper failed, 1 anything else.
 $PSModuleAutoloadingPreference = 'None'
 $ErrorActionPreference = 'Stop'

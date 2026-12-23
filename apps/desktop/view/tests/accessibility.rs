@@ -62,7 +62,7 @@ fn dialogs_are_modal_named_and_hold_the_focus() {
         ("home", Msg::EditOpen(true)),
         ("settings", Msg::UnpairOpen(true)),
         ("home", Msg::LevelOpen(true)),
-        ("home", Msg::ChecksOpen(true)),
+        ("running+streaming", Msg::StopAsk),
     ] {
         let tree = tree(flags, &[step]);
         let (id, dialog) = tree.nodes.iter().find(|(_, n)| n.role() == Role::Dialog).unwrap_or_else(|| panic!("{flags}: no dialog"));

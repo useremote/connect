@@ -2,11 +2,11 @@
 //! window, so both look the same.
 
 use crate::*;
-use remote_ui::kumo::components::{input_classes, Badge, BadgeVariant, Button, ButtonVariant, Meter, Radio, RadioAppearance, RadioItem, Size};
+use remote_ui::kumo::components::{input_classes, Badge, BadgeVariant, Button, ButtonVariant, Radio, RadioAppearance, RadioItem, Size};
 use remote_ui::kumo::node::{div, el, icon, span, Component, El, Node};
-use remote_ui::kumo_native::ui::{keyed, Cx};
+use remote_ui::kumo_native::ui::Cx;
 use remote_ui::{
-    banner, banner_action, banner_btn, btn, button, destructive, dialog, dialog_actions, dialog_heading, ghost_icon, icon_button, primary,
+    banner, banner_action, banner_btn, btn, button, destructive, dialog, dialog_actions, dialog_heading, ghost_icon, icon_button, meter, nav_row, primary,
     row, section, switch, title_bar_with, DialogSize, TitleMsgs, Tone,
 };
 
@@ -21,11 +21,6 @@ fn text(t: impl Into<String>) -> Node {
 
 fn sm(b: Button) -> Button {
     b.size(Size::Sm)
-}
-
-/// A number as JavaScript prints it: no ".0" on whole numbers.
-fn num(v: f64) -> String {
-    if v.fract() == 0.0 { format!("{}", v as i64) } else { format!("{v}") }
 }
 
 fn kind_label(kind: &str) -> &'static str {
@@ -68,41 +63,7 @@ fn setting_row(cx: &mut Cx<Msg>, key: &str, label: &str, checked: bool, toggle: 
 }
 
 fn page_heading(cx: &mut Cx<Msg>, title: &str, meta: Option<String>, back: bool, actions: Vec<Node>) -> Node {
-    let mut head = div().class("flex min-h-9 items-center gap-2");
-    if back {
-        cx.on_click("back", Msg::Back);
-        cx.tooltip("back", "Back");
-        head = head.child(btn(
-            "back",
-            Button::icon_only("arrow-left", "Back").variant(ButtonVariant::Ghost).icon_el(icon("arrow-left").class("size-4")).class("-ml-2 text-kumo-subtle"),
-        ));
-    }
-    head.child(
-        div()
-            .class("flex min-w-0 flex-1 items-baseline gap-3")
-            .child(el("h1").class("text-kumo-default font-semibold min-w-0 truncate text-2xl leading-8").text(title))
-            .child_opt(meta.map(|m| span().class("truncate text-sm text-kumo-subtle tabular-nums").text(m))),
-    )
-    .children(actions)
-    .into()
-}
-
-fn nav_row(cx: &mut Cx<Msg>, key: &str, label: &str, value: &str, tone: Option<bool>, go: Page) -> Node {
-    cx.on_click(key, Msg::Go(go));
-    keyed(
-        key,
-        el("button")
-            .attr("type", "button")
-            .class("flex min-h-12 w-full cursor-pointer items-center gap-4 border-t border-kumo-hairline px-4 py-2.5 text-left first:border-t-0 hover:bg-kumo-tint focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-kumo-brand")
-            .child(span().class("w-36 shrink-0 text-sm text-kumo-default").text(label))
-            .child(
-                span()
-                    .class("flex min-w-0 flex-1 items-center gap-2 text-sm text-kumo-subtle")
-                    .child_opt(tone.map(|ok| span().class(if ok { "size-1.5 shrink-0 rounded-full bg-kumo-success" } else { "size-1.5 shrink-0 rounded-full bg-kumo-warning" })))
-                    .child(span().class("truncate").text(value)),
-            )
-            .child(icon("caret-right").class("size-4 shrink-0 text-kumo-subtle")),
-    )
+    remote_ui::page_heading(cx, title, meta, back.then_some(Msg::Back), actions)
 }
 
 fn copy_button(v: &ServerView, cx: &mut Cx<Msg>, key: &str, copy: &str) -> Node {
@@ -314,11 +275,6 @@ fn about(v: &ServerView, cx: &mut Cx<Msg>, version: &str) -> Vec<Node> {
 
 // ------------------------------------------------------------------ overview
 
-fn meter(label: &str, value: Option<f64>, stopped: &str) -> Node {
-    let m = Meter::new(label, value.unwrap_or(0.0) as f32);
-    m.custom_value(value.map_or_else(|| stopped.to_string(), |v| format!("{}%", num(v)))).render()
-}
-
 fn restart_banner(v: &ServerView, cx: &mut Cx<Msg>) -> Option<Node> {
     (v.restart_needed && v.running()).then(|| {
         cx.on_click("apply-now", Msg::RestartServer);
@@ -459,8 +415,8 @@ fn overview(v: &ServerView, cx: &mut Cx<Msg>, s: &Status) -> Vec<Node> {
     out.push(layer(
         "overflow-hidden p-0",
         vec![
-            nav_row(cx, "nav-backups", "Backups", &last_backup, None, Page::Backups),
-            nav_row(cx, "nav-help", "Something wrong?", &help, problems.map(|n| n == 0), Page::Help),
+            nav_row(cx, "nav-backups", "Backups", &last_backup, None, Msg::Go(Page::Backups)),
+            nav_row(cx, "nav-help", "Something wrong?", &help, problems.map(|n| n == 0), Msg::Go(Page::Help)),
         ],
     ));
     out
@@ -470,7 +426,7 @@ fn overview(v: &ServerView, cx: &mut Cx<Msg>, s: &Status) -> Vec<Node> {
 
 fn setup(v: &ServerView, cx: &mut Cx<Msg>, c: &ConfigInfo) -> Node {
     cx.scroll("main-setup");
-    let mut items = vec![page_heading(cx, &format!("Set up {}", v.name), None, false, vec![])];
+    let mut items = vec![page_heading(cx, &format!("Set up {}", remote_ui::split_dev(v.name).0), None, false, vec![])];
     if let Some(r) = &v.setup.result {
         cx.on_click("setup-open", Msg::OpenDashboard(r.setup_url.clone().unwrap_or_else(|| r.origin.clone())));
         cx.on_click("setup-done", Msg::SetupDone);

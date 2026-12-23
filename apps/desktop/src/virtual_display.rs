@@ -1000,68 +1000,9 @@ pub(crate) mod tests {
         assert!(!choices(Some(dir.path())).dashboard);
     }
 
-    /// installer-vdd.nsh as generated from installer-vdd.ps1: comment and blank lines dropped, then whole lines in
-    /// NSIS strings short enough for NSIS's 1024-character limit, appended to the buffer in $R1.
-    fn installer_nsh(ps1: &str) -> String {
-        installer_nsh_for(ps1, "installer-vdd.ps1", "RemoteVddScript")
-    }
-
-    fn installer_nsh_for(ps1: &str, source: &str, macro_name: &str) -> String {
-        fn push(out: &mut String, chunk: &str) {
-            let escaped: String = chunk.chars().map(|c| match c {
-                '$' => "$$".into(),
-                '"' => "$\\\"".into(),
-                '\n' => "$\\n".into(),
-                '\t' => "$\\t".into(),
-                c => c.to_string(),
-            }).collect();
-            out.push_str(&format!("  StrCpy $R0 \"{escaped}\"\n  System::Call 'kernel32::lstrcatW(p R1, t R0)'\n"));
-        }
-        let mut out = format!("; Generated from {source}. Do not edit: see that file.\n!macro {macro_name}\n");
-        let mut chunk = String::new();
-        for line in ps1.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with("//")) {
-            assert!(line.len() < 800, "line too long for NSIS: {line}");
-            if chunk.len() + line.len() >= 800 {
-                push(&mut out, &chunk);
-                chunk.clear();
-            }
-            chunk.push_str(line);
-            chunk.push('\n');
-        }
-        push(&mut out, &chunk);
-        out.push_str("!macroend\n");
-        out
-    }
-
     #[test]
-    fn installer_script_is_generated_and_fits_one_command_line() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let ps1 = fs::read_to_string(root.join("installer-vdd.ps1")).unwrap().replace("\r\n", "\n");
-        let nsh = installer_nsh(&ps1);
-        if std::env::var_os("REMOTE_WRITE_INSTALLER_SCRIPT").is_some() {
-            fs::write(root.join("installer-vdd.nsh"), &nsh).unwrap();
-        }
-        assert_eq!(fs::read_to_string(root.join("installer-vdd.nsh")).unwrap().replace("\r\n", "\n"), nsh,
-            "installer-vdd.nsh is stale: run with REMOTE_WRITE_INSTALLER_SCRIPT=1");
-        // UTF-16 in base64, the PowerShell arguments and a long install path must fit Windows' 32767 characters.
-        let script: usize = ps1.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with("//"))
-            .map(|l| l.len() + 1).sum::<usize>() + 300;
-        assert!(script * 2 * 4 / 3 + 200 < 32767, "the script is too long for one command line");
-    }
-
-    #[test]
-    fn installer_script_for_the_level_is_generated_too() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let ps1 = fs::read_to_string(root.join("installer-level.ps1")).unwrap().replace("\r\n", "\n");
-        let nsh = installer_nsh_for(&ps1, "installer-level.ps1", "RemoteLevelScript");
-        if std::env::var_os("REMOTE_WRITE_INSTALLER_SCRIPT").is_some() {
-            fs::write(root.join("installer-level.nsh"), &nsh).unwrap();
-        }
-        assert_eq!(fs::read_to_string(root.join("installer-level.nsh")).unwrap().replace("\r\n", "\n"), nsh,
-            "installer-level.nsh is stale: run with REMOTE_WRITE_INSTALLER_SCRIPT=1");
-        let script: usize = ps1.lines().map(str::trim).filter(|l| !l.starts_with('#')).map(|l| l.len() + 1).sum::<usize>();
-        assert!((script + 1200) * 8 / 3 + 200 < 32767, "the script and the helper's path are too long for one command line");
-        // Only the three levels, and nothing that loads modules or follows a link.
+    fn the_level_script_takes_only_the_three_levels_and_protects_the_file() {
+        let ps1 = include_str!("../installer-level.ps1");
         assert!(ps1.contains("$l -notin 'view','control','administrative'") && ps1.contains("$PSModuleAutoloadingPreference = 'None'"));
         assert!(ps1.contains("O:BAG:SYD:PAI(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;BU)"), "users may only read the policy");
     }

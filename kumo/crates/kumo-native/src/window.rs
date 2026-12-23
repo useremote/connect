@@ -262,6 +262,9 @@ impl<A: App> Shell<A> {
         }
         self.ui.resize((p.width as f32 / s, p.height as f32 / s), s);
         self.ui.set_maximized(w.is_maximized());
+        // As often as this monitor shows a frame, up to 144 times a second.
+        let hz = w.current_monitor().and_then(|m| m.refresh_rate_millihertz()).map_or(60.0, |r| r as f64 / 1000.0);
+        self.ui.set_frame_time(std::time::Duration::from_secs_f64(1.0 / hz.clamp(30.0, 144.0)));
     }
 
     fn apply_effects(&mut self, event_loop: &ActiveEventLoop) {

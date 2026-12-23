@@ -28,7 +28,7 @@ Without the administrator's permission nothing is removed, and the setting stays
 - Windows has no way to bind typed or clicked input to one window. If the screen changes in the few milliseconds between the check and the event, the event lands on what came next. The sender is an authenticated administrator, and the sign-in screen still asks for its password. Approve and Deny don't have this gap.
 - The server decides who may answer, so whoever controls the server or its key can answer prompts on devices that turned this on. The server also reads what is typed into a prompt in a session.
 - If the server runs under the same Windows account as Remote Host on the same computer, other programs of that account can read its key.
-- A computer that was already taken over when the setting was turned on can't be protected by it. The local prompt names Windows PowerShell, not Remote.
+- A computer that was already taken over when the setting was turned on can't be protected by it. The local prompt names Remote Host, but with an unknown publisher until releases are code-signed.
 - Remote Host can hold records back, so it can stop the feature. It can't use it.
 
 ## How it works
