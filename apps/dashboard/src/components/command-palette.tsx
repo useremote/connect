@@ -1,23 +1,26 @@
+import { Keys } from "@remote/ui/keys";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { CommandPalette } from "@cloudflare/kumo/components/command-palette";
 import {
-  CellSignalHighIcon,
   ClockCounterClockwiseIcon,
   GearSixIcon,
-  KeyIcon,
+  DesktopIcon,
   PlusIcon,
+  PowerIcon,
+  UserGearIcon,
   UserPlusIcon,
   UsersIcon,
 } from "@phosphor-icons/react";
 import { navigate } from "../lib/router";
+import { accessLabel, isAdmin, mainAccess } from "../lib/access";
 import { getState, openDialog, setState, useStore } from "../lib/store";
-import { deviceIcon } from "../lib/icons";
-import { startConnect } from "../pages/connect";
+import { connectModeUnavailable, startConnect } from "../pages/connect";
 
 interface Item {
   id: string;
   title: string;
   hint: string;
+  unavailable?: string;
   icon: ReactNode;
   run: () => void;
 }
@@ -30,7 +33,7 @@ interface Group {
 export function AppCommandPalette() {
   const open = useStore((s) => s.paletteOpen);
   const devices = useStore((s) => s.devices);
-  const isOwner = useStore((s) => s.me?.role === "Admin");
+  const isOwner = useStore((s) => isAdmin(s.me));
   const [search, setSearch] = useState("");
 
   useEffect(() => {
@@ -45,28 +48,33 @@ export function AppCommandPalette() {
   }, []);
 
   const groups = useMemo<Group[]>(() => {
-    const Icon = (I: ReturnType<typeof deviceIcon>) => <I size={16} />;
     const all: Group[] = [
       {
         id: "devices",
         label: "Devices",
-        items: devices.map((d) => ({
-          id: d.id,
-          title: d.name,
-          hint: d.status === "connected" ? "In use" : d.status === "online" ? "Online" : "Offline, wake and connect",
-          icon: Icon(deviceIcon(d.type)),
-          run: () => startConnect(d.id),
-        })),
+        // One entry per device, at what its Connect button asks for.
+        items: devices.map((d) => {
+          const access = mainAccess(d.access);
+          return {
+            id: d.id,
+            title: `Connect to ${d.name}`,
+            hint: accessLabel[access],
+            unavailable: connectModeUnavailable(d, access),
+            // The same icon as the Connect button.
+            icon: <PowerIcon size={16} />,
+            run: () => startConnect(d.id, access),
+          };
+        }),
       },
       {
         id: "pages",
         label: "Pages",
         items: [
-          { id: "p-sessions", title: "Sessions", hint: "Page", icon: <CellSignalHighIcon size={16} />, run: () => navigate("/sessions") },
+          { id: "p-devices", title: "Devices", hint: "Page", icon: <DesktopIcon size={16} />, run: () => navigate("/devices") },
           { id: "p-users", title: "Users", hint: "Page", icon: <UsersIcon size={16} />, run: () => navigate("/users") },
           { id: "p-history", title: "History", hint: "Page", icon: <ClockCounterClockwiseIcon size={16} />, run: () => navigate("/history") },
           { id: "p-settings", title: "Settings", hint: "Page", icon: <GearSixIcon size={16} />, run: () => navigate("/settings") },
-          { id: "p-auth", title: "Authentication", hint: "Page", icon: <KeyIcon size={16} />, run: () => navigate("/account/authentication") },
+          { id: "p-auth", title: "Account", hint: "Page", icon: <UserGearIcon size={16} />, run: () => navigate("/settings/account") },
         ],
       },
       {
@@ -74,7 +82,7 @@ export function AppCommandPalette() {
         label: "Actions",
         items: [
           ...(isOwner ? [{ id: "a-add", title: "Add device", hint: "Action", icon: <PlusIcon size={16} />, run: () => openDialog("add-device") }] : []),
-          ...(isOwner ? [{ id: "a-invite", title: "Invite user", hint: "Action", icon: <UserPlusIcon size={16} />, run: () => openDialog("invite") }] : []),
+          ...(isOwner ? [{ id: "a-invite", title: "Invite someone", hint: "Action", icon: <UserPlusIcon size={16} />, run: () => openDialog("invite") }] : []),
         ],
       },
     ];
@@ -88,6 +96,7 @@ export function AppCommandPalette() {
     setSearch("");
   };
   const select = (item: Item) => {
+    if (item.unavailable) return;
     close();
     item.run();
   };
@@ -110,15 +119,23 @@ export function AppCommandPalette() {
             <CommandPalette.Group key={group.id} items={group.items}>
               <CommandPalette.GroupLabel>{group.label}</CommandPalette.GroupLabel>
               <CommandPalette.Items>
-                {(item: Item) => (
-                  <CommandPalette.Item key={item.id} value={item} onClick={() => select(item)}>
+                {(item: Item) => {
+                  const label = (
                     <span className="flex w-full items-center gap-3">
                       <span className="text-kumo-subtle">{item.icon}</span>
-                      <span className="flex-1">{item.title}</span>
-                      <span className="text-sm text-kumo-subtle">{item.hint}</span>
+                      <span className="grid flex-1 gap-0.5">
+                        <span>{item.title}</span>
+                        {item.unavailable && <span className="text-sm">{item.unavailable}</span>}
+                      </span>
+                      <span className="shrink-0 text-sm text-kumo-subtle">{item.hint}</span>
                     </span>
-                  </CommandPalette.Item>
-                )}
+                  );
+                  return (
+                    <CommandPalette.Item key={item.id} value={item} disabled={!!item.unavailable} onClick={() => select(item)}>
+                      {label}
+                    </CommandPalette.Item>
+                  );
+                }}
               </CommandPalette.Items>
             </CommandPalette.Group>
           )}
@@ -127,15 +144,15 @@ export function AppCommandPalette() {
       </CommandPalette.List>
       <CommandPalette.Footer>
         <span className="flex items-center gap-2">
-          <kbd className="kbd">↑ ↓</kbd>
+          <Keys keys={["↑", "↓"]} />
           <span>Move</span>
         </span>
         <span className="flex items-center gap-2">
-          <kbd className="kbd">Enter</kbd>
+          <Keys keys="Enter" />
           <span>Open</span>
         </span>
         <span className="flex items-center gap-2">
-          <kbd className="kbd">Esc</kbd>
+          <Keys keys="Esc" />
           <span>Close</span>
         </span>
       </CommandPalette.Footer>

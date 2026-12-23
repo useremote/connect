@@ -3,7 +3,7 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, dev]
   workflow_dispatch:
 
 permissions:
@@ -28,7 +28,9 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run check
-      - run: node --test apps/dashboard/server/*.test.ts
+      - run: node --test --test-reporter=spec --test-reporter-destination=stdout --test-reporter=./.github/scripts/annotate.mjs --test-reporter-destination=stderr apps/dashboard/server/*.test.ts
+      # The Remote Server installer bundle's checksum, import and package closure rules.
+      - run: node --test --test-reporter=spec --test-reporter-destination=stdout --test-reporter=./.github/scripts/annotate.mjs --test-reporter-destination=stderr apps/server/desktop/scripts/*.test.mjs
       - run: npm run build
 
   desktop:
@@ -38,20 +40,113 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # The installer test hashes the signed driver files in the engine submodule.
+          submodules: true
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 26
           cache: npm
       - run: npm ci
-      # The host embeds apps/desktop/ui/dist, so the UI is built first.
-      - run: npm run build -w apps/desktop/ui
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: apps/desktop
+          workspaces: |
+            apps/desktop
+            apps/desktop/view
+            apps/server/desktop
+            apps/server/desktop/view
+            packages/update
+      # The updater both apps share, then every kind of release through it and the dashboard's verifier.
+      - run: cargo test --locked
+        working-directory: packages/update
+      - run: node apps/desktop/tests/update-verification/run.mjs
+      # The windows are native Kumo (packages/remote-ui over kumo/): their views and behavior are tested on their own.
+      - run: bash "$GITHUB_WORKSPACE/.github/scripts/cargo-test.sh"
+        shell: bash
+        working-directory: kumo
+      - run: bash "$GITHUB_WORKSPACE/.github/scripts/cargo-test.sh"
+        shell: bash
+        working-directory: packages/remote-ui
+      - run: bash "$GITHUB_WORKSPACE/.github/scripts/cargo-test.sh"
+        shell: bash
+        working-directory: apps/desktop/view
       - run: cargo check --locked
         working-directory: apps/desktop
-      - run: cargo test --locked
+      - run: bash "$GITHUB_WORKSPACE/.github/scripts/cargo-test.sh"
+        shell: bash
         working-directory: apps/desktop
+      # The server doesn't start without the page.
+      - run: npm run build
+      # Remote Server: the CLI starts and stops a real server and checks Windows file permissions.
+      - run: node --test --test-reporter=spec --test-reporter-destination=stdout --test-reporter=./.github/scripts/annotate.mjs --test-reporter-destination=stderr apps/server/cli/*.test.ts
+      - run: bash "$GITHUB_WORKSPACE/.github/scripts/cargo-test.sh"
+        shell: bash
+        working-directory: apps/server/desktop/view
+      - run: cargo check --locked
+        working-directory: apps/server/desktop
+      - run: bash "$GITHUB_WORKSPACE/.github/scripts/cargo-test.sh"
+        shell: bash
+        working-directory: apps/server/desktop
+
+  uac-helper:
+    name: Windows UAC helper service
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # The server code imports files of the engine.
+          submodules: true
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+          cache: npm
+      - run: npm ci
+      - run: cargo test --locked
+        working-directory: apps/desktop/helper
+      - run: node --test apps/desktop/helper/uac-channel.test.mts
+      - run: cargo build --locked --target-dir target
+        working-directory: apps/desktop/helper
+      # The real service, on this throwaway computer only: installed and removed by the script Remote Host runs elevated.
+      - shell: bash
+        run: .github/scripts/show.sh node apps/desktop/helper/smoke-service.mts apps/desktop/helper/target/debug/remote-uac-helper.exe
+
+  # Builds both installers and runs them silently on the throwaway runner: install, start, upgrade, uninstall. This is
+  # the only place the installers and their hooks run before a release.
+  installers:
+    name: Installers
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+          cache: npm
+      - run: npm ci
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            apps/desktop
+            apps/server/desktop
+      - name: Build the Remote Host installer
+        shell: bash
+        run: .github/scripts/show.sh npm run host -- --installer
+      - name: Build the Remote Server installer
+        # Runs even when the Host's build failed, so one run shows both results.
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          npm run build
+          .github/scripts/show.sh node apps/server/desktop/scripts/bundle.mjs --installer
+      - name: Install, start, upgrade and uninstall both
+        shell: bash
+        run: |
+          .github/scripts/show.sh node .github/scripts/installer-test.mjs apps/server/desktop/target/release/bundle/nsis/Remote-Server_*-setup.exe \
+            apps/desktop/target/release/bundle/nsis/Remote-Host_*-setup.exe
 
   engine-pin:
     name: Engine submodule
@@ -68,14 +163,11 @@ jobs:
             echo "A submodule is missing, modified or conflicted." >&2
             exit 1
           fi
-      - name: Pinned commit is on remote-engine main
+      # remote-engine is public, so no token is needed to fetch the submodule. The API token below only
+      # raises the rate limit for the branch comparisons.
+      - name: Pinned commit is on a remote-engine branch this target may use
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          sha=$(git rev-parse HEAD:engine)
-          status=$(gh api "repos/useremote/remote-engine/compare/main...$sha" --jq .status)
-          echo "engine $sha is $status relative to remote-engine main"
-          case "$status" in
-            behind|identical) ;;
-            *) echo "The pinned engine commit is not in the history of remote-engine main." >&2; exit 1 ;;
-          esac
+          # Pull requests are judged by the branch they merge into; pushes by the branch pushed.
+          TARGET: ${{ github.base_ref || github.ref_name }}
+        run: .github/scripts/engine-pin.sh "$TARGET"

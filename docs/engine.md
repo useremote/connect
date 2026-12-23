@@ -2,20 +2,29 @@
 
 ## Relationship to Moonlight Web
 
-The engine is [Moonlight Web](https://github.com/linckosz/moonlight-web) by Bruno Martin (linckosz), a GPL-3.0 streaming server written in Qt and C++. It streams to browsers over WebRTC or WebSockets.
+The engine is built from [Moonlight Web](https://github.com/linckosz/moonlight-web) by Bruno Martin (linckosz), a GPL-3.0 streaming server written in Qt and C++.
 
-[useremote/remote-engine](https://github.com/useremote/remote-engine) is a public fork of it. It is currently unmodified. Remote's customizations to the engine will live on its `main` branch.
+[useremote/remote-engine](https://github.com/useremote/remote-engine) is a public fork of it, with Remote's changes on its `main` branch. The Remote target is a **headless** executable, `remote-engine.exe`, that uses the native capture backend directly, without the Qt application or a Sunshine server. It has no listener, web assets, account database or tray. Remote owns sign-in, pairing and authorization. The upstream protocol libraries and configuration sources stay in the tree so upstream changes can be merged.
 
 ## Submodule
 
-This repository contains the fork as the submodule `engine/`, pinned to commit `27610d1d3f4897918a04917964b953da2c15a2e9` (`git describe`: `v0.5.0-144-g27610d1d`). The engine has nested submodules of its own, so use:
+This repository contains the fork as the submodule `engine/`, pinned to a single commit, which `git submodule status` shows. Updating it is a normal commit that moves the pointer. The engine has nested submodules of its own, so use:
 
 ```sh
 git clone --recurse-submodules https://github.com/useremote/remote.git
 git submodule update --init --recursive   # for an existing clone
 ```
 
-Do not edit files inside `engine/` from this repository. Engine changes go to `remote-engine` first and arrive here as a new pin. Nothing in this repository builds or runs the engine yet, and no code talks to it. See [architecture.md](architecture.md#where-the-engine-attaches) for the planned seam.
+Do not edit files inside `engine/` from this repository. Engine changes go to `remote-engine` first and arrive here as a new pin.
+
+## How Remote uses it
+
+- **Build.** `npm run host` builds the engine with CMake into `apps/desktop/target/engine` and copies `remote-engine.exe` beside the host app. The installer bundles it with `ENGINE_COMMIT.txt`. See [development.md](development.md#windows-installer). `REMOTE_ENGINE` points a development build at another binary.
+- **Process contract.** The host app starts one child per stream. The only argument is `full`, `user`, `view` or `probe`. The host writes one settings line, then display switches, live tuning, statistics requests and input lines, and reads length-prefixed video, audio, display and statistics records from stdout. The engine's own [README](https://github.com/useremote/remote-engine#process-contract) has the exact fields.
+- **Probe.** `remote-engine probe` captures nothing and reports the codecs, hardware encoding, 4:4:4 and HDR support the machine's encoders offer. The host includes it in its health report so the dashboard offers only codecs that can work.
+- **Input.** The dashboard and host check access and permissions before forwarding input. The engine uses `view`, `user` or `full` for the resulting input scope. See [session access modes](security.md#session-access-modes).
+- **Statistics.** The engine answers a statistics request with capture and encode rates, drop counters, encode time and host-side input-to-encode time, which the host forwards only with Share system details on. See [security.md](security.md#host-controls).
+- **Dashboard seam.** See [architecture.md](architecture.md#where-the-engine-attaches).
 
 ## Update pipeline
 
@@ -64,12 +73,16 @@ git -C engine checkout <sha>
 git add engine && git commit -m "chore: update engine"
 ```
 
-The pin check in `ci.yml` fails when the pinned commit is not in the history of `remote-engine` `main`.
+Engine work lands on `remote-engine` `dev` first. `remote` `dev` pins the `remote-engine` `dev` head so Dev builds run the newest engine; move it by hand with the commands above after pushing to `remote-engine` `dev`. `main` pins only commits that `remote-engine` `main` contains, so an engine change reaches Stable after a person merges `remote-engine` `dev` into its `main`, and `update-engine.yml` or a manual pin then proposes it for `remote` `main`.
+
+The pin check in `ci.yml` (`.github/scripts/engine-pin.sh`) judges a pull request by the branch it merges into and a push by the branch pushed. For `main` the pinned commit must be in the history of `remote-engine` `main`. For `dev` and any other target it may also come from `remote-engine` `dev`.
+
+`npm run host` refuses to build when the `engine/` checkout is not exactly the pinned commit or has local changes, and checks again after the engine build, so `ENGINE_COMMIT.txt` always names the engine that was built.
 
 ## Licensing
 
-Original Remote code is MIT licensed. The engine and the patch that binds its HTTP and HTTPS listeners to loopback are GPL-3.0. See [LICENSE](../LICENSE). The engine's `COPYRIGHT` file asks anyone who forks or redistributes it to keep the notice and credit the original author.
+Original Remote code is MIT licensed. The engine is GPL-3.0. See [LICENSE](../LICENSE). The engine's `COPYRIGHT` file asks anyone who forks or redistributes it to keep the notice and credit the original author.
 
-Open question, to settle with legal review before any public distribution: shipping the engine in one installer with the host app, and having the dashboard embed the engine's stream UI, might create a combined work under the GPL, or the pieces might be separate programs that communicate over HTTP. Separate repositories and submodules do not decide this. This document makes no conclusion.
+Open question, not yet settled by legal review: shipping the engine in one installer with the host app, and having the dashboard embed the engine's stream UI, might create a combined work under the GPL, or the pieces might be separate programs that communicate over HTTP. Separate repositories and submodules do not decide this. This document makes no conclusion.
 
-Third-party packages keep their own licenses. The dashboard and host UI builds copy the Inter font's license file into their assets as `inter-license.txt`. `@cloudflare/kumo` (MIT) is a dependency of both UIs, and Inter (`@fontsource-variable/inter`) is OFL-1.1 licensed.
+Third-party packages keep their own licenses. The dashboard and host UI builds copy the Inter font's license file into their assets as `inter-license.txt`. `@cloudflare/kumo` (MIT) is a dependency of both UIs, and Inter (`@fontsource-variable/inter`) is OFL-1.1 licensed. The installer bundles Virtual Display Driver (MIT) from `engine/backend/installer/drivers/vdd`, with its `LICENSE`, installed under `%ProgramFiles%\Remote Virtual Display Driver`. See [architecture.md](architecture.md#virtual-display).

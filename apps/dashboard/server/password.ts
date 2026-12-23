@@ -33,5 +33,5 @@ export async function verifyPassword(password: string, stored: string): Promise<
   return actual.length === expected.length && timingSafeEqual(actual, expected);
 }
 
-/** Hashing a throwaway password when the email is wrong keeps response times alike. */
+/** Hashing a throwaway password when the username is wrong keeps response times alike. */
 export const DUMMY_HASH = await hashPassword(randomBytes(16).toString("hex"));

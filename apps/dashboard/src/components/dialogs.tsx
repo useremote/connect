@@ -3,64 +3,64 @@ import { Button } from "@cloudflare/kumo/components/button";
 import { Dialog } from "@cloudflare/kumo/components/dialog";
 import { DropdownMenu } from "@cloudflare/kumo/components/dropdown";
 import { Input } from "@cloudflare/kumo/components/input";
-import { InputGroup } from "@cloudflare/kumo/components/input-group";
-import { Select } from "@cloudflare/kumo/components/select";
+import { Tooltip } from "@cloudflare/kumo/components/tooltip";
 import {
-  ArrowClockwiseIcon,
-  CheckIcon,
-  CopyIcon,
-  DotsThreeVerticalIcon,
+  DotsThreeIcon,
   FolderIcon,
-  MoonIcon,
-  PowerIcon,
-  LinkIcon,
-  SunHorizonIcon,
   TerminalWindowIcon,
-  TrashIcon,
+  GearIcon,
 } from "@phosphor-icons/react";
-import type { Access, Device, DeviceType } from "../lib/types";
+import type { Device, DeviceType } from "../lib/types";
 import { navigate } from "../lib/router";
-import { actions, closeDialog, deviceById, openDialog, useStore } from "../lib/store";
-import { backend } from "../lib/backend";
+import { actions, closeDialog, deviceById, useStore } from "../lib/store";
 import { deviceIcons } from "../lib/icons";
-import { ConfirmDialog, CopyButton, cx, req } from "./common";
+import { ConfirmDialog, cx, req } from "./common";
+import { DevicePowerDialog, DevicePowerItems } from "./device-power";
+import { DeviceWakeDialog } from "./device-wake";
+import { StepUpDialog } from "./confirm-identity";
+import { PairingSetupProgress } from "./pairing-setup";
+import { InviteDialog } from "./invite-dialog";
+import { ShareDialog } from "./share-computer";
+
+// ---------- features Remote doesn't have yet ----------
+
+const NOT_AVAILABLE = "Not available yet in Remote.";
+
+/**
+ * A control that does nothing yet. It is disabled and says why on hover and keyboard focus.
+ * Disabled elements fire no pointer events, so the tooltip hangs off a focusable wrapper.
+ */
+export function NotAvailable({ children, reason = NOT_AVAILABLE }: { children: React.ReactNode; reason?: string }) {
+  return (
+    <Tooltip content={reason} render={<span tabIndex={0} className="inline-flex rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-kumo-brand" />}>
+      {children}
+    </Tooltip>
+  );
+}
 
 // ---------- the More menu used in rows and the device header ----------
 
 export function DeviceMenu({ device, trigger = "ghost" }: { device: Device; trigger?: "ghost" | "secondary" }) {
-  const owner = useStore(s => s.me?.role === "Admin");
-  if (device.access !== "full") return null;
-  const offline = device.status === "offline";
+  if (!device.manages && !device.terminal && !device.fileTransfer) return null;
   return (
     <DropdownMenu>
-      <DropdownMenu.Trigger render={<Button variant={trigger} shape="square" aria-label={`More actions for ${device.name}`} icon={<DotsThreeVerticalIcon weight="bold" />} />} />
-      <DropdownMenu.Content align="end" className="w-56">
-        <DropdownMenu.Item icon={<TerminalWindowIcon />} disabled={offline} onClick={() => actions.openTool(device.id, "terminal")}>
-          Open terminal
-        </DropdownMenu.Item>
-        <DropdownMenu.Item icon={<FolderIcon />} disabled={offline} onClick={() => actions.openTool(device.id, "files")}>
-          Transfer files
-        </DropdownMenu.Item>
-        <DropdownMenu.Separator />
-        {offline ? (
-          <DropdownMenu.Item icon={<SunHorizonIcon />} onClick={() => openDialog("wake", { deviceId: device.id })}>
-            Wake
-          </DropdownMenu.Item>
-        ) : (
-          <DropdownMenu.Item icon={<ArrowClockwiseIcon />} onClick={() => openDialog("restart", { deviceId: device.id })}>
-            Restart
-          </DropdownMenu.Item>
-        )}
-        <DropdownMenu.Item icon={<MoonIcon />} disabled={offline} onClick={() => openDialog("power", { deviceId: device.id, what: "Sleep" })}>
-          Sleep
-        </DropdownMenu.Item>
-        <DropdownMenu.Item icon={<PowerIcon />} disabled={offline} onClick={() => openDialog("power", { deviceId: device.id, what: "Shut down" })}>
-          Shut down
-        </DropdownMenu.Item>
-        {owner && <DropdownMenu.Separator />}
-        {owner && <DropdownMenu.Item icon={<TrashIcon />} variant="danger" onClick={() => openDialog("remove", { deviceId: device.id })}>
-          Remove device
+      <DropdownMenu.Trigger render={<Button variant={trigger} shape="square" aria-label={`More actions for ${device.name}`} icon={<DotsThreeIcon />} />} />
+      <DropdownMenu.Content align="end" className="max-h-[75dvh] w-64 overflow-y-auto">
+        {/* The terminal page says whether this device allows it now (server/terminal.ts). */}
+        {device.terminal && <DropdownMenu.Item icon={<TerminalWindowIcon />} onClick={() => navigate(`/devices/${device.id}/terminal`)}>
+          Terminal
         </DropdownMenu.Item>}
+        {(device.fileTransfer || device.manages) && <DropdownMenu.Item icon={<FolderIcon />} disabled={device.policy?.privacy.files === false} onClick={() => navigate(`/devices/${device.id}/files`)}>
+          {device.policy?.privacy.files === false ? "Files (turned off for this device)" : "Files"}
+        </DropdownMenu.Item>}
+        {device.manages && <>
+          <DropdownMenu.Separator />
+          <DevicePowerItems device={device} />
+          <DropdownMenu.Separator />
+          <DropdownMenu.Item icon={<GearIcon />} onClick={() => navigate(`/devices/${device.id}/settings`)}>
+            Device settings
+          </DropdownMenu.Item>
+        </>}
       </DropdownMenu.Content>
     </DropdownMenu>
   );
@@ -89,54 +89,22 @@ function Actions({ children }: { children: React.ReactNode }) {
 
 function DeviceConfirms() {
   const devices = useStore((s) => s.devices);
-  const sessions = useStore((s) => s.sessions);
-  const restart = useDialog("restart");
-  const wake = useDialog("wake");
   const remove = useDialog("remove");
-  const inUse = useDialog("in-use");
-
-  const rd = devices.find((d) => d.id === restart.payload.deviceId);
-  const rs = sessions.find((s) => s.deviceId === rd?.id);
-  const wd = devices.find((d) => d.id === wake.payload.deviceId);
-  const xd = devices.find((d) => d.id === remove.payload.deviceId) ?? deviceById(remove.payload.deviceId);
-  const ud = devices.find((d) => d.id === inUse.payload.deviceId);
-  const us = sessions.find((s) => s.deviceId === ud?.id);
+  const other = useStore((s) => s.otherDevices.find((d) => d.id === remove.payload.deviceId));
+  const xd = devices.find((d) => d.id === remove.payload.deviceId) ?? deviceById(remove.payload.deviceId) ?? other;
 
   return (
     <>
       <ConfirmDialog
-        {...restart}
-        title={`Restart ${rd?.name ?? "device"}?`}
-        description={rs ? `${rs.user} is connected and will be disconnected. The device usually comes back in about a minute.` : "The device usually comes back in about a minute."}
-        confirm="Restart"
-        onConfirm={() => rd && actions.restart(rd.id)}
-      />
-      <ConfirmDialog
-        {...wake}
-        tone="primary"
-        title={`Wake ${wd?.name ?? "device"}?`}
-        description={`Remote sends a Wake-on-LAN packet from ${wd?.wakeRelay ?? "another online device"}, which is on the same network. Wake-on-LAN must be turned on in the device's firmware.`}
-        confirm="Send wake signal"
-        onConfirm={() => wd && actions.wake(wd.id)}
-      />
-      <ConfirmDialog
         {...remove}
-        title="Remove device?"
-        description="The device leaves this server and any active session ends. You can pair it again later."
+        title={xd ? `Remove ${xd.name}?` : "Remove device?"}
+        description="Any active session ends and everyone loses access. To use it again, pair it from Remote Host."
         confirm="Remove device"
         onConfirm={() => {
           if (!xd) return;
-          if (window.location.pathname.startsWith(`/devices/${xd.id}`)) navigate("/devices");
-          actions.removeDevice(xd.id);
-        }}
-      />
-      <ConfirmDialog
-        {...inUse}
-        title={`${ud?.name ?? "This device"} is in use`}
-        description={us ? `${us.user} has been connected for ${us.minutes} minutes. Taking over ends their session.` : "Someone is connected. Taking over ends their session."}
-        confirm="Take over"
-        onConfirm={async () => {
-          if (ud && (await actions.takeOver(ud.id))) navigate(`/connect/${ud.id}`);
+          return actions.removeDevice(xd.id).then(ok => {
+            if (ok && window.location.pathname.startsWith(`/devices/${xd.id}`)) navigate("/devices");
+          });
         }}
       />
     </>
@@ -170,14 +138,14 @@ function EditDeviceDialog() {
 
   return (
     <Dialog.Root open={d.open} onOpenChange={d.onOpenChange}>
-      <Dialog size="lg" className="grid gap-6 p-8">
+      <Dialog size="lg" className="grid max-h-[calc(100dvh-2rem)] gap-6 overflow-y-auto p-6 sm:p-8">
         <DialogHeader title="Edit device" />
         <form
           id="edit-device"
           className="grid gap-5"
           onSubmit={async (e) => {
             e.preventDefault();
-            if (device && (await actions.editDevice(device.id, name, type))) closeDialog();
+            if (device && (await actions.editDevice(device.id, name, type, device.organization))) closeDialog();
           }}
         >
           <Input label={req("Name")} value={name} onChange={(e) => setName(e.currentTarget.value)} required maxLength={60} />
@@ -226,201 +194,14 @@ function EditDeviceDialog() {
 
 // ---------- add device, invite, revoke, disconnect ----------
 
-/** A read-only value with a copy button inside the field. */
-function CopyField({ label, value, secret = false }: { label: string; value: string; secret?: boolean }) {
-  const [copied, setCopied] = useState(false);
-  useLayoutEffect(() => {
-    if (!copied) return;
-    const t = setTimeout(() => setCopied(false), 1500);
-    return () => clearTimeout(t);
-  }, [copied]);
-  const name = "Copy " + label.toLowerCase();
-  return (
-    <InputGroup label={label}>
-      <InputGroup.Input type={secret ? "password" : "text"} value={value} readOnly placeholder="Loading" />
-      <InputGroup.Addon align="end">
-        <InputGroup.Button
-          icon={copied ? <CheckIcon className="text-kumo-success" /> : <CopyIcon />}
-          aria-label={name}
-          tooltip={copied ? "Copied" : name}
-          disabled={!value}
-          onClick={() => navigator.clipboard?.writeText(value).then(() => setCopied(true), () => {})}
-        />
-      </InputGroup.Addon>
-    </InputGroup>
-  );
-}
-
 function AddDeviceDialog() {
   const d = useDialog("add-device");
-  const [name, setName] = useState("");
-  const [code, setCode] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [host, setHost] = useState<{ address: string; key: string } | null>(null);
-  const [hostError, setHostError] = useState("");
-  useLayoutEffect(() => {
-    if (d.open) {
-      setName("");
-      setCode("");
-      setHostError("");
-      backend.hostConnection().then(setHost, () => setHostError("Couldn't load the host key. Close this dialog and try again."));
-    }
-  }, [d.open]);
   return (
     <Dialog.Root open={d.open} onOpenChange={d.onOpenChange}>
-      <Dialog size="lg" className="grid gap-6 p-8">
-        <DialogHeader title="Add device" description="In the Remote app on the computer, select Dashboard and paste this address and host key. Then select Start and Pair, and enter the code it shows here." />
-        <div className="grid gap-3">
-          <CopyField label="Dashboard address" value={host?.address ?? ""} />
-          <CopyField label="Host key" value={host?.key ?? ""} secret />
-          {hostError && <p role="alert" className="text-base text-kumo-danger">{hostError}</p>}
-        </div>
-        <form
-          id="add-device"
-          className="grid gap-4"
-          onSubmit={async (e) => {
-            e.preventDefault();
-            setBusy(true);
-            const ok = await actions.addDevice(name.trim(), code.trim());
-            setBusy(false);
-            if (ok) closeDialog();
-          }}
-        >
-          <Input label={req("Device name")} placeholder="Living room PC" value={name} onChange={(e) => setName(e.currentTarget.value)} required />
-          <Input
-            label={req("Pairing code")}
-            placeholder="000-000"
-            value={code}
-            onChange={(e) => setCode(e.currentTarget.value)}
-            description="Codes expire 10 minutes after they appear."
-            inputMode="numeric"
-            pattern="[0-9]{3}-?[0-9]{3}"
-            required
-          />
-        </form>
-        <Actions>
-          <Button onClick={closeDialog}>Cancel</Button>
-          <Button variant="primary" type="submit" form="add-device" loading={busy}>
-            Pair device
-          </Button>
-        </Actions>
-      </Dialog>
-    </Dialog.Root>
-  );
-}
-
-const accessChoices: Record<Access, string> = { full: "Full Access", user: "User Access", view: "View Only" };
-
-const MAX_HOURS = 8760;
-
-function InviteDialog() {
-  const d = useDialog("invite");
-  const isOwner = useStore((s) => s.me?.role === "Admin");
-  const devices = useStore((s) => s.devices);
-  const [email, setEmail] = useState("");
-  const [deviceId, setDeviceId] = useState("");
-  const [access, setAccess] = useState<Access | null>(null);
-  const [hours, setHours] = useState("");
-  const [busy, setBusy] = useState<"email" | "copy" | null>(null);
-  const [link, setLink] = useState<string | null>(null);
-  const formRef = useRef<HTMLFormElement>(null);
-  useLayoutEffect(() => {
-    if (d.open) {
-      setEmail("");
-      setDeviceId(d.payload.deviceId || devices[0]?.id || "");
-      setAccess(null);
-      setHours("");
-      setLink(null);
-    }
-  }, [d.open]);
-
-  const trimmed = hours.trim();
-  const hoursValue = trimmed === "" ? undefined : Number(trimmed);
-  const hoursBad = hoursValue !== undefined && (!Number.isInteger(hoursValue) || hoursValue < 1 || hoursValue > MAX_HOURS);
-  const ready = !!email.trim() && !!deviceId && !!access && !hoursBad;
-
-  const submit = async (delivery: "email" | "copy") => {
-    if (!access || !formRef.current?.reportValidity() || !ready) return;
-    setBusy(delivery);
-    const result = await actions.inviteUser({ email: email.trim(), deviceId, access, hours: hoursValue, delivery });
-    setBusy(null);
-    if (!result) return;
-    if (delivery === "email") return closeDialog();
-    if (result.url) {
-      setLink(result.url);
-      void navigator.clipboard?.writeText(result.url).catch(() => undefined);
-    } else closeDialog();
-  };
-
-  return (
-    <Dialog.Root open={d.open && isOwner} onOpenChange={d.onOpenChange}>
-      <Dialog size="lg" className="grid gap-4 p-5 sm:px-6">
-        {link ? (
-          <>
-            <DialogHeader title="Invite link ready" description={`Send it to ${email.trim()}. You can revoke their access from Users at any time.`} />
-            <div className="flex items-center gap-2">
-              <Input aria-label="Invite link" value={link} readOnly className="flex-1" onFocus={(e) => e.currentTarget.select()} />
-              <CopyButton text={link} label="Copy link" />
-            </div>
-            <Actions>
-              <Button variant="primary" onClick={closeDialog}>
-                Done
-              </Button>
-            </Actions>
-          </>
-        ) : (
-          <>
-            <DialogHeader title="Invite user" />
-            <form
-              ref={formRef}
-              id="invite"
-              className="grid gap-3"
-              onSubmit={(e) => {
-                e.preventDefault();
-                void submit("email");
-              }}
-            >
-              <Input label={req("Email")} type="email" placeholder="name@example.com" value={email} onChange={(e) => setEmail(e.currentTarget.value)} required />
-              <div className="grid gap-3 sm:grid-cols-2">
-                <Select
-                  className="w-full min-w-0" label={req("Device")}
-                  value={deviceId}
-                  disabled={devices.length === 0}
-                  onValueChange={(v) => setDeviceId(v as string)}
-                  items={Object.fromEntries(devices.map((x) => [x.id, x.name]))}
-                  description={devices.length === 0 ? "Add a device first." : undefined}
-                />
-                <Select
-                  className="w-full min-w-0"
-                  label={req("Access")}
-                  placeholder="Choose access"
-                  value={access}
-                  onValueChange={(v) => setAccess(v as Access)}
-                  items={accessChoices}
-                />
-                <InputGroup label="Access duration" error={hoursBad ? { message: `Enter a whole number of hours from 1 to ${MAX_HOURS}.`, match: true } : undefined}>
-                  <InputGroup.Input
-                    inputMode="numeric"
-                    pattern="[0-9]*"
-                    autoComplete="off"
-                    value={hours}
-                    onChange={(e) => setHours(e.currentTarget.value)}
-                  />
-                  <InputGroup.Addon align="end">hours</InputGroup.Addon>
-                </InputGroup>
-              </div>
-            </form>
-            <div className="sticky bottom-0 flex flex-wrap justify-end gap-2 border-t border-kumo-line bg-kumo-base pt-3">
-              <Button onClick={closeDialog}>Cancel</Button>
-              <Button icon={<LinkIcon />} disabled={!ready} loading={busy === "copy"} onClick={() => void submit("copy")}>
-                Copy link
-              </Button>
-              <Button variant="primary" type="submit" form="invite" disabled={!ready} loading={busy === "email"}>
-                Send invite
-              </Button>
-            </div>
-          </>
-        )}
+      <Dialog size="lg" className="grid max-h-[calc(100dvh-2rem)] grid-cols-[minmax(0,1fr)] gap-5 overflow-y-auto p-5 sm:p-8">
+        <DialogHeader title="Add device" description="The device you add needs Remote Host, a small app that lets it accept connections." />
+        <PairingSetupProgress open={d.open} where={d.payload.where === "another" ? "another" : "this"} onClose={closeDialog} />
+        <Actions><Button onClick={closeDialog}>Close</Button></Actions>
       </Dialog>
     </Dialog.Root>
   );
@@ -428,29 +209,19 @@ function InviteDialog() {
 
 function SimpleConfirms() {
   const disconnect = useDialog("disconnect");
-  const power = useDialog("power");
   const sessions = useStore((s) => s.sessions);
   const devices = useStore((s) => s.devices);
   const ses = sessions.find((s) => s.id === disconnect.payload.sessionId);
   const dev = devices.find((x) => x.id === ses?.deviceId);
-  const powerDev = devices.find((x) => x.id === power.payload.deviceId);
-  const sleep = power.payload.what === "Sleep";
-  const inUse = sessions.some((s) => s.deviceId === power.payload.deviceId);
-  const canWake = !!powerDev?.details.some(([k, v]) => k === "Wake-on-LAN" && v.startsWith("On"));
   return (
     <>
       <ConfirmDialog
-        {...power}
-        title={`${sleep ? "Put" : "Shut down"} ${powerDev?.name ?? "this device"}${sleep ? " to sleep" : ""}?`}
-        description={`${inUse ? "Active sessions on it end. " : ""}${sleep ? (canWake ? "Wake it from the device menu when you need it again." : "Wake-on-LAN is off, so wake it at the device.") : canWake ? "You can wake it again with Wake-on-LAN." : "Someone has to turn it back on at the device."}`}
-        confirm={sleep ? "Sleep" : "Shut down"}
-        onConfirm={() => actions.power(power.payload.deviceId, sleep ? "Sleep" : "Shut down")}
-      />
-      <ConfirmDialog
         {...disconnect}
-        title={`Disconnect ${ses?.user ?? "this session"}?`}
-        description={`Their session on ${dev?.name ?? "the device"} ends right away. They can connect again if they still have access.`}
-        confirm="Disconnect"
+        title={ses?.pending ? `Deny ${ses.user}'s connection request?` : `Disconnect ${ses?.user ?? "this session"}?`}
+        description={ses?.pending
+          ? `${ses.user} will need a new approval to connect to ${dev?.name ?? "the device"}.`
+          : `Their session on ${dev?.name ?? "the device"} ends right away. They can connect again if they still have access.`}
+        confirm={ses?.pending ? "Deny request" : "Disconnect"}
         onConfirm={() => actions.disconnect(disconnect.payload.sessionId)}
       />
     </>
@@ -460,10 +231,14 @@ function SimpleConfirms() {
 export function GlobalDialogs() {
   return (
     <>
+      <DevicePowerDialog />
+      <DeviceWakeDialog />
       <DeviceConfirms />
       <EditDeviceDialog />
       <AddDeviceDialog />
+      <StepUpDialog />
       <InviteDialog />
+      <ShareDialog />
       <SimpleConfirms />
     </>
   );

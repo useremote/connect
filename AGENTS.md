@@ -5,11 +5,11 @@ Remote is a self-hosted remote desktop product: a desktop host app, a web dashbo
 ## Layout and boundaries
 
 - `apps/dashboard` is the web dashboard: Preact UI in `src/`, Node server in `server/`.
-- `apps/desktop` is the Tauri host app: Rust in `src/`, its window UI in `ui/`.
+- `apps/desktop` and `apps/server/desktop` are the native Host and Server apps. Each has Rust in `src/` and its window in `view/`, using `packages/remote-ui` and the Kumo port in `kumo/`.
 - `packages/ui` holds the shared theme and list motion. `packages/shared` holds shared non-UI logic (release checks). Add to a package only when both apps use the code.
-- `engine/` is a Git submodule of `useremote/remote-engine`, pinned to one commit. Do not edit files inside it or apply `deploy/moonlight-web-loopback.patch` outside an engine task. The engine and the loopback patch are GPL-3.0. Original Remote code is MIT, and third-party code keeps its own license.
+- `engine/` is a Git submodule of `useremote/remote-engine`, pinned to one commit. Do not edit files inside it outside an engine task. The engine is GPL-3.0. Original Remote code is MIT, and third-party code keeps its own license.
 - The only engine seam today is the `Backend` interface in `apps/dashboard/src/lib/backend.ts`. There is no `engine-client` package yet; create it when real engine communication code exists.
-- Deployment examples live in `deploy/`. Never commit settings, credentials, `.data/` or tunnel configuration.
+- Never commit settings, credentials, `.data/` or tunnel configuration.
 
 ## Engine updates
 
@@ -19,8 +19,9 @@ Upstream changes reach `useremote/remote-engine` through a pull request from `.g
 
 Run from the repository root after `git submodule update --init --recursive` and `npm ci`.
 
-- `npm run check` type-checks the dashboard (page and server) and the desktop UI.
-- `npm run build` builds both UIs. Build the desktop UI before compiling the host: `cd apps/desktop && cargo check --locked && cargo test --locked`.
+- `npm run check` type-checks the dashboard (page and server).
+- `npm run build` builds the dashboard.
+- Run `cargo test --locked` in each desktop app and its `view/` folder.
 - `npm run dashboard` starts the dashboard dev server.
 
 ## Design
@@ -29,4 +30,4 @@ All UI follows the Kumo design system (`@cloudflare/kumo`, real components, neve
 
 ## Documentation
 
-English, concise, no emojis, badges, screenshots or community sections. Each topic has one home in `docs/`; link instead of repeating.
+English, concise, no emojis, screenshots or community sections. Badges only in the README header. Each topic has one home in `docs/`; link instead of repeating.

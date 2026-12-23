@@ -4,13 +4,17 @@
   "license": "MIT",
   "workspaces": [
     "apps/dashboard",
-    "apps/desktop/ui",
+    "apps/server",
     "packages/*"
   ],
   "scripts": {
-    "build": "npm run build -w apps/dashboard -w apps/desktop/ui",
-    "check": "npm run check -w apps/dashboard -w apps/desktop/ui",
+    "build": "npm run build -w apps/dashboard",
+    "check": "npm run check -w apps/dashboard -w apps/server",
     "dashboard": "npm run dev -w apps/dashboard",
-    "host": "node apps/desktop/build-host.mjs"
+    "host": "node apps/desktop/build-host.mjs",
+    "server": "node apps/server/cli/main.ts"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "2.13.1"
   }
 }

@@ -1,161 +1,136 @@
 import { useEffect, useState } from "react";
-import { Badge } from "@cloudflare/kumo/components/badge";
-import { Banner } from "@cloudflare/kumo/components/banner";
-import { Button, LinkButton } from "@cloudflare/kumo/components/button";
+import { Button } from "@cloudflare/kumo/components/button";
+import { Switch } from "@cloudflare/kumo/components/switch";
 import { Tabs } from "@cloudflare/kumo/components/tabs";
-import { DownloadSimpleIcon, WarningIcon } from "@phosphor-icons/react";
-import type { ServerSettings, Service } from "../lib/types";
-import { navigate } from "../lib/router";
-import { actions, useStore } from "../lib/store";
-import { changeSetting, globalFields } from "../lib/settings";
-import { Card, ConfirmDialog, PageHeader, Row, SearchInput, SectionHeading } from "../components/common";
+import { StethoscopeIcon } from "@phosphor-icons/react";
+import { defaultGlobalSettings, defaultSessionSettings, type PersonalSettings, type ServerSettings, type SettingValue } from "../lib/types";
+import { actions, run, useStore } from "../lib/store";
+import { isAdmin } from "../lib/access";
+import { isOwnerAccount } from "../lib/owner";
+import { automaticReset, changeSetting, globalFields, overrideNotes, personalFields, QUALITY, sessionFields } from "../lib/settings";
+import { backend } from "../lib/backend";
+import { navigate, Redirect } from "../lib/router";
+import { AdvancedSection, PageHeader, SaveBar, SettingRow, SettingsSection } from "../components/common";
 import { ScopeSettings } from "../components/scope-settings";
+import { UpdateChannelSection } from "../components/update";
+import { TransferOwnership } from "../components/transfer-ownership";
 import { AppShell } from "../components/shell";
+import { AccountSettings } from "./account";
 
-type Tab = "general" | "health";
+export type SettingsTab = "preferences" | "account" | "server";
+const paths: Record<SettingsTab, string> = { preferences: "/settings", account: "/settings/account", server: "/settings/server" };
 
-export function SettingsPage({ tab }: { tab: Tab }) {
+/** Everything about you and, for admins, the server. */
+export function SettingsPage({ tab }: { tab: SettingsTab }) {
+  const admin = useStore(s => isAdmin(s.me));
+  if (tab === "server" && !admin) return <Redirect to="/settings" />;
   return (
     <AppShell crumbs={[{ label: "Settings" }]}>
-      <PageHeader title="Settings" description="Applies to every device and user on this server." />
-      <Tabs
-        variant="underline"
-        value={tab}
-        onValueChange={(v) => navigate(v === "general" ? "/settings" : `/settings/${v}`)}
-        tabs={[
-          { value: "general", label: "General" },
-          { value: "health", label: "Health" },
-        ]}
-        listClassName="w-full border-b border-kumo-line"
-      />
-      {tab === "general" ? <General /> : <Health />}
+      <PageHeader title="Settings" />
+      <Tabs variant="underline" value={tab} onValueChange={v => navigate(paths[v as SettingsTab])} listClassName="w-full border-b border-kumo-line"
+        tabs={[{ value: "preferences", label: "Preferences" }, { value: "account", label: "Account" }, ...(admin ? [{ value: "server", label: "Server" }] : [])]} />
+      <div className="mx-auto grid w-full max-w-[800px] grid-cols-[minmax(0,1fr)] gap-8">
+        {tab === "account" ? <AccountSettings /> : tab === "server" ? <Server /> : <Preferences />}
+      </div>
     </AppShell>
   );
 }
 
-// ---------- general ----------
+// ---------- preferences ----------
 
-function General() {
-  const saved = useStore((s) => s.server);
-  const isOwner = useStore((s) => s.me?.role === "Admin");
+const preferenceFields = [
+  ...personalFields.filter(f => f.key === "theme").map(f => ({ ...f, section: "Appearance" })),
+  // Your starting point for every device. The controls in a session change one device in one browser.
+  ...sessionFields.filter(f => f.section === QUALITY).map(f => ({ ...f, section: "Streaming" })),
+];
+const preferenceDefaults: Record<string, SettingValue> = { ...defaultSessionSettings, theme: "system" };
+
+function Preferences() {
+  const saved = useStore(s => s.personal);
   const [draft, setDraft] = useState(saved);
-  const [query, setQuery] = useState("");
+  const [saving, setSaving] = useState(false);
   useEffect(() => setDraft(saved), [saved]);
-  const dirty = (Object.keys(draft) as (keyof ServerSettings)[]).some((k) => draft[k] !== saved[k]);
-  const fields = isOwner ? globalFields : [];
-
+  const edits = Object.fromEntries(Object.entries(draft).filter(([key, value]) => value !== saved[key as keyof PersonalSettings]));
+  const dirty = Object.keys(edits).length > 0;
   return (
     <>
-      {fields.length > 0 && <SearchInput label="Search settings" value={query} onChange={setQuery} className="w-full max-w-80" />}
-      <ScopeSettings fields={fields} values={draft} query={query} onChange={(k, v) => setDraft(changeSetting(draft, k, v))} />
-      {fields.length > 0 && (
-        <div className="flex justify-end gap-2">
-          <Button disabled={!dirty} onClick={() => setDraft(saved)}>
-            Cancel
-          </Button>
-          <Button variant="primary" disabled={!dirty} onClick={() => actions.saveServer(draft)}>
-            Save changes
-          </Button>
-        </div>
-      )}
+      <ScopeSettings fields={preferenceFields} values={draft}
+        onChange={(key, value) => setDraft(d => changeSetting(d, key, value))}
+        notes={overrideNotes(draft)} sectionResets={{ Streaming: automaticReset }}
+        descriptions={{ Streaming: "Used for every device you connect to. You can change one device from the toolbar while connected." }}
+        defaults={preferenceDefaults} onResetMany={entries => setDraft(d => ({ ...d, ...entries }))} />
+      <SaveBar dirty={dirty} saving={saving} onDiscard={() => setDraft(saved)} onSave={async () => {
+        setSaving(true);
+        await actions.savePreferences(edits);
+        setSaving(false);
+      }} />
     </>
   );
 }
 
-// ---------- health ----------
+// ---------- server ----------
 
-function Nothing({ text }: { text: string }) {
-  return <div className="px-4 py-8 text-center text-base text-kumo-subtle">{text}</div>;
-}
+const pick = (key: string, section: string) => globalFields.filter(f => f.key === key).map(f => ({ ...f, section }));
+const advancedFields = [
+  ...pick("session_idle_timeout_minutes", "Sessions"),
+  ...["max_allowed_stream_resolution", "max_allowed_frame_rate", "max_allowed_bitrate"].flatMap(key => pick(key, "Limit bandwidth")),
+];
 
-function Health() {
-  const services = useStore((s) => s.services);
-  const update = useStore((s) => s.update);
-  const hostInfo = useStore((s) => s.hostInfo);
-  const [restart, setRestart] = useState<Service | null>(null);
-  const [restartOpen, setRestartOpen] = useState(false);
-  const [updateOpen, setUpdateOpen] = useState(false);
-  const statusBadge = { running: ["success", "Running"], stopped: ["neutral", "Stopped"], error: ["error", "Error"] } as const;
+function Server() {
+  const saved = useStore(s => s.server);
+  const owner = useStore(s => isOwnerAccount(s.me));
+  const [draft, setDraft] = useState(saved);
+  const [saving, setSaving] = useState(false);
+  useEffect(() => setDraft(saved), [saved]);
+  const dirty = (Object.keys(draft) as (keyof ServerSettings)[]).some(k => draft[k] !== saved[k]);
+  const change = (key: string, value: SettingValue) => setDraft(d => changeSetting(d, key, value));
+  // Desktop streaming is on unless an older version turned it off: only then is there anything to choose.
+  const general = [...pick("instance_name", "General"), ...(saved.native_host_enabled ? [] : pick("native_host_enabled", "General"))];
+  const settings = { values: draft, onChange: change, defaults: defaultGlobalSettings,
+    onResetMany: (entries: Record<string, SettingValue>) => setDraft(d => ({ ...d, ...entries })) };
   return (
     <>
-      {update && (
-        <Banner
-          variant="alert"
-          icon={<WarningIcon weight="fill" />}
-          title={`${update.name} ${update.available} is available`}
-          description={`You're on ${update.current}. Active sessions end when it restarts.`}
-          action={
-            <span className="flex gap-2">
-              {update.releaseNotesUrl && (
-                <LinkButton variant="ghost" href={update.releaseNotesUrl} external>
-                  What's new
-                </LinkButton>
-              )}
-              <Button icon={<DownloadSimpleIcon />} onClick={() => setUpdateOpen(true)}>
-                Update
-              </Button>
-            </span>
-          }
-        />
-      )}
-      <section className="grid grid-cols-[minmax(0,1fr)] gap-3">
-        <SectionHeading title="Services" description="Everything Remote runs on this server." />
-        <Card>
-          {services.length === 0 && <Nothing text="No service status yet. It appears once the backend reports it." />}
-          {services.map((s) => (
-            <Row key={s.id} className="flex-wrap py-3">
-              <div className="grid min-w-48 flex-1 gap-0.5">
-                <span className="text-base font-medium text-kumo-default">{s.name}</span>
-                <span className="text-sm text-kumo-subtle">{s.detail}</span>
-              </div>
-              <span className="w-28">
-                <Badge appearance="dot" variant={statusBadge[s.status][0]}>
-                  {statusBadge[s.status][1]}
-                </Badge>
-              </span>
-              <span className="w-24 text-base text-kumo-subtle tabular-nums">{s.version}</span>
-              <span className="w-28 text-base text-kumo-subtle">{s.uptime && `Up ${s.uptime}`}</span>
-              <Button
-                variant="ghost"
-                onClick={() => {
-                  setRestart(s);
-                  setRestartOpen(true);
-                }}
-              >
-                Restart
-              </Button>
-            </Row>
-          ))}
-        </Card>
-      </section>
-      <section className="grid grid-cols-[minmax(0,1fr)] gap-3">
-        <SectionHeading title="Streaming" description="Detected on this host. Change it in Settings, General." />
-        <Card>
-          {hostInfo.length === 0 && <Nothing text="Nothing detected yet." />}
-          {hostInfo.map(([k, v]) => (
-            <Row key={k}>
-              <span className="w-48 shrink-0 text-base text-kumo-subtle">{k}</span>
-              <span className="text-base text-kumo-default">{v}</span>
-            </Row>
-          ))}
-        </Card>
-      </section>
-      <ConfirmDialog
-        open={restartOpen}
-        onOpenChange={setRestartOpen}
-        title={`Restart ${restart?.name ?? "service"}?`}
-        description={restart?.restartWarning ?? ""}
-        confirm="Restart"
-        onConfirm={() => restart && actions.restartService(restart.id, restart.name)}
-      />
-      <ConfirmDialog
-        open={updateOpen}
-        onOpenChange={setUpdateOpen}
-        title={`Update ${update?.name ?? "service"} now?`}
-        description="It restarts to finish, so its active sessions end."
-        confirm="Update and restart"
-        onConfirm={() => update && actions.updateService(update.serviceId, update.name)}
-      />
+      <ScopeSettings fields={general} {...settings} />
+      {owner && <>
+        <SettingsSection title="Adding devices">
+          <AdminsAddDevices />
+        </SettingsSection>
+        <SettingsSection title="Troubleshooting">
+          <SettingRow label="Diagnostics" help="Check that Remote Server is set up correctly and can be reached, and copy a report if you need help.">
+            <Button icon={<StethoscopeIcon />} onClick={() => navigate("/settings/diagnostics")}>Run tests</Button>
+          </SettingRow>
+        </SettingsSection>
+      </>}
+      <AdvancedSection>
+        <ScopeSettings fields={advancedFields} {...settings} />
+        <UpdateChannelSection />
+        {owner && <SettingsSection title="Ownership">
+          <SettingRow label="Transfer ownership">
+            <TransferOwnership />
+          </SettingRow>
+        </SettingsSection>}
+      </AdvancedSection>
+      <SaveBar dirty={dirty} saving={saving} onDiscard={() => setDraft(saved)} onSave={async () => {
+        setSaving(true);
+        await actions.saveServer(draft);
+        setSaving(false);
+      }} />
     </>
+  );
+}
+
+/** The Owner's choice, applied at once: whether Admins may create pairing codes. Turning it off withdraws theirs. */
+function AdminsAddDevices() {
+  const on = useStore(s => s.policies?.adminsAddDevices ?? true);
+  const [saving, setSaving] = useState(false);
+  return (
+    <SettingRow label="Admins can add devices" help="Admins can create pairing codes in Add device. Off, only you can.">
+      <Switch aria-label="Admins can add devices" checked={on} disabled={saving} onCheckedChange={async checked => {
+        setSaving(true);
+        await run(() => backend.savePolicies({ adminsAddDevices: checked }), "Couldn't change who can add devices",
+          checked ? "Admins can add devices" : "Only you can add devices");
+        setSaving(false);
+      }} />
+    </SettingRow>
   );
 }

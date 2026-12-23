@@ -1,24 +1,102 @@
 // Data shapes for every screen. The app starts with no records: real data arrives through
 // `hydrate()` in store.ts, filled by your Backend implementation (see backend.ts).
 
+import { migrateStreamSettings } from "./stream-policy.ts";
+
 export type DeviceType = "desktop" | "laptop" | "server" | "mini-pc" | "monitor" | "tv" | "console" | "tablet" | "phone" | "vm";
 export type DeviceStatus = "online" | "connected" | "offline";
 
+export type SecureDesktop = "uac" | "locked" | "other";
+/** An open Windows permission prompt. `consent` is a plain Yes or No; `other` needs an Administrative session. Only those sessions get the rest. */
+export type UacPrompt = { kind: "consent" | "other"; id?: string; version?: number };
+
 export interface Health {
-  cpu: number;
-  memory: [used: number, total: number];
-  disk: [used: number, total: number, unit: string];
-  gpu?: { load: number; note: string };
+  enabled: boolean;
+  /** What the computer allows at most, set by an administrator there (owner only): View only, Control or Administrative. */
+  level?: "view" | "control" | "administrative";
+  /** Seconds since the host computer started. */
+  uptime?: number;
+  /** Seconds since the engine was started, only while it runs. */
+  engineUptime?: number;
+  /** Seconds since the Remote host app started. */
+  appUptime?: number;
+  cpu?: number;
+  memory?: number;
+  /** What the engine encodes (owner only). `gpus` lists the GPUs that encode, from engines that report them. */
+  codecs?: import("@remote/engine-client").EncoderReport;
+  /** The host changes a running stream's bitrate, frame rate and picture size, so the viewer adapts without reconnecting. */
+  liveTune?: boolean;
+  /** The host's virtual display, when the owner may switch it (owner only). Modes are `WIDTHxHEIGHT@HZ`. `driver` is how
+   * Windows has the host's driver; `restart` is whether the host restarts its failed driver if asked now. */
+  /** A secure screen (a Windows permission prompt, or the lock screen) is up and remote input is paused. */
+  secureDesktop?: SecureDesktop | null;
+  /** The computer's helper for permission prompts and administrator windows can be reached, so Administrative sessions work. */
+  adminInput?: boolean;
+  virtualDisplay?: { state: "on" | "off" | "unavailable"; mode?: string; savedMode?: string; modes: string[]; screens?: import("@remote/shared/displays").Screen[]; reason?: string; error?: string;
+    driver?: "ready" | "missing" | "failed" | "disabled" | "restart" };
+}
+
+export interface EncoderGpu {
+  name: string;
+  /** Rank among GPUs of the same name, 1 when it is the only one. */
+  number: number;
+  codecs: string[];
 }
 
 export interface Display {
   id: string;
   label: string;
   resolution?: string;
+  /** A virtual display, as opposed to a physical monitor. */
+  virtual?: boolean;
+  primary?: boolean;
+  /** Its place and size on the computer, as every viewer may see them. */
+  x?: number;
+  y?: number;
+  width?: number;
+  height?: number;
+  rotation?: number;
+}
+
+/** Someone who was given access to a device. Sent to people who manage it. */
+export interface Person {
+  accountId: string;
+  name: string;
+  username?: string;
+  role: Role;
+  access: Access;
+  permissions?: GrantPermissions;
+  grantId: string;
+  /** When their access ends (ISO), or null. */
+  expires?: string | null;
+  status: string;
 }
 
 export interface Device {
+  /** This person paired it, or received it by transfer. */
+  owns?: boolean;
+  /** Owns it, or is an Admin with access to it: may change it, share it and end its sessions. */
+  manages?: boolean;
+  /** Who owns it, when this person manages it or is the server Owner. */
+  owner?: { id: string; name: string };
+  /** Who else has access, sent to people who manage it. */
+  people?: Person[];
+  /** When a computer paired for a limited time is removed (ISO), or null. */
+  expiresAt?: string | null;
+  /** Remote Host asks the person there before each connection. */
+  askFirst?: boolean;
+  /** Remote answers to Windows permission prompts, for its owner while it is online: off, waiting for the code, or on. */
+  permissionPrompts?: "off" | "code" | "on";
+  organization?: { group: string; notes: string; notify: boolean };
   access: Access;
+  /** Account ceiling before Remote Host restrictions. */
+  accountAccess?: Access;
+  /** What this person may do on the device: Admins everything, Users what they were given. Absent from older servers. */
+  permissions?: StreamPermissions;
+  /** Whether this person may open a terminal on it. */
+  terminal?: boolean;
+  /** Whether this person's account includes file transfer on it. Admins and the Owner always have it. */
+  fileTransfer?: boolean;
   id: string;
   name: string;
   os: string;
@@ -32,8 +110,7 @@ export interface Device {
   pinned: boolean;
   path: "Direct" | "Relayed";
   needsApproval?: boolean;
-  /** Name of the device that relays Wake-on-LAN for this one, if any. */
-  wakeRelay?: string;
+  policy?: DevicePolicy;
   health?: Health;
   details: [label: string, value: string, tone?: "warning"][];
   activity: [text: string, when: string][];
@@ -41,12 +118,61 @@ export interface Device {
   settings: DeviceSettings;
 }
 
-export type Role = "Admin" | "User" | "Temporary User";
+/** A device on this server that its Owner can't reach: enough to recognize it, remove it and end its sessions. */
+export interface OtherDevice {
+  id: string;
+  name: string;
+  type: DeviceType;
+  status: DeviceStatus;
+  owner: { id: string; name: string };
+}
 
-/** What an invited person may do: everything, everything a user does, or watching only. */
+/** What one person may do on one device, as the device page and the Share dialog save it. */
+export interface DevicePersonEdit {
+  access: Access;
+  permissions: GrantPermissions;
+  expiresInMinutes?: number | null;
+}
+
+/** What the permissions panel saves in one call. Left out, a field stays as it is. */
+export interface UserPermissionEdit {
+  /** Only the Owner changes a role. */
+  role?: "Admin" | "User";
+  /** Control is "user", View only is "view". Admins have every permission on every device. */
+  access?: "user" | "view";
+  permissions?: GrantPermissions;
+  /** The devices this person is given, of those the caller manages. */
+  devices?: string[];
+  /** Minutes from now until the account loses access, or null for no end. Never for the Owner. */
+  expiresInMinutes?: number | null;
+}
+
+/** Exactly one account is the Owner. A role never gives access to a device: pairing it or being given it does. */
+export type Role = "Owner" | "Admin" | "User";
+
+/** Remote desktop access, independent of dashboard ownership. */
 export type Access = "full" | "user" | "view";
 
+export type GrantPermissions = Partial<Pick<StreamPermissions, "clipboard" | "files" | "elevated">> & { terminal?: boolean };
+
+export interface DevicePolicy {
+  requireApproval: boolean;
+  privacy: Required<Pick<StreamPermissions, "clipboard" | "files" | "elevated">> & Pick<StreamPermissions, "audio">;
+}
+
+export interface StreamPermissions {
+  input: boolean;
+  elevated: boolean;
+  displays: boolean;
+  clipboard: boolean;
+  files: boolean;
+  audio: boolean;
+}
+
 export interface Session {
+  username?: string;
+  /** Whether the signed-in person may end this session. The server decides again when they try. */
+  canDisconnect?: boolean;
   id: string;
   deviceId: string;
   userId?: string;
@@ -57,31 +183,75 @@ export interface Session {
   ip: string;
   minutes: number;
   since: string;
-  latency: number;
+  access: Access;
+  pending?: boolean;
+  /** Waiting for the person at the computer to allow it (Ask me before each connection), not an administrator. */
+  waitingForComputer?: boolean;
+  /** The stream ended because the tab stayed away. The device is held for this person until it is released. */
+  held?: boolean;
+  /** Whether this participant controls the shared stream or watches it. */
+  seat?: "control" | "view";
+}
+
+export interface Grant {
+  id: string;
+  deviceId: string;
+  device?: string;
+  access: Access;
+  expires?: string;
+  hours?: number;
+  inviteUntil?: string;
+  pendingApproval?: boolean;
+  status: string;
+  permissions?: GrantPermissions;
 }
 
 export interface User {
+  accountId?: string;
+  primaryOwner?: boolean;
+  canChangeRole?: boolean;
   id: string;
   name: string;
   initials: string;
-  email: string;
+  username?: string;
   role: Role;
   /** Absent for the owner and for accounts made before invitations carried access. */
   access?: Access;
-  /** Human-readable end of a Temporary User's access, for example "In 3 days". */
+  /** Human-readable end of this grant's access, for example "In 3 days". */
   expires?: string;
-  methods: string;
-  lastActive: string;
+  /** When this account loses access, as an ISO time. Null or absent: it doesn't. The Owner never has one. */
+  expiresAt?: string | null;
+  /** Hours the access will last from approval, for a person who hasn't been approved yet. */
+  pendingHours?: number;
+  /** Devices this account paired or received, as far as this viewer may know them. */
+  owns?: { id: string; name: string; type: DeviceType }[];
+  /** Devices that deleting this account would unpair. */
+  unpairs?: { id: string; name: string; type: DeviceType }[];
+  /** Whether this viewer has something of theirs to approve now. */
+  canApprove?: boolean;
+  methods?: string;
+  /** ISO time of the last sign-in, when known. */
+  lastActive?: string;
   you?: boolean;
+  status?: string;
+  grants?: Grant[];
+  pendingApproval?: boolean;
+  device?: string;
+  inviteUntil?: string;
+  hours?: number;
 }
 
 /** The signed-in user. */
 export interface Me {
+  primaryOwner?: boolean;
+  pendingApproval?: boolean;
   id: string;
   name: string;
   initials: string;
-  email: string;
+  username: string;
   role: Role;
+  /** When this account loses access, as an ISO time. Null: it doesn't. */
+  expiresAt?: string | null;
   /** For example "Last changed Sep 14". */
   passwordDetail?: string;
 }
@@ -90,10 +260,12 @@ export interface AuditEvent {
   id: string;
   time: string;
   user: string;
-  tag: "Invite" | "Session" | "Power" | "Sign-in" | "Settings" | "User";
+  tag: "Invite" | "Session" | "Device" | "Pairing" | "Sign-in" | "Settings" | "User" | "History" | "Power" | "Files";
   text: string;
   target: string;
   ip: string;
+  /** Security covers sign-ins, pairing, access changes and history deletions. */
+  kind: "activity" | "security";
 }
 
 export interface HistoryEntry {
@@ -103,7 +275,10 @@ export interface HistoryEntry {
   started: string;
   duration: string;
   client: string;
-  result: "Connected" | "Ended" | "Ended by admin";
+  ended: string;
+  result: string;
+  /** The mode the session ran with. Empty for sessions recorded before it was kept. */
+  access: Access | "";
 }
 
 export interface Passkey {
@@ -128,6 +303,23 @@ export interface Service {
 
 export type { Release, ReleaseCheck } from "@remote/shared/releases";
 
+/**
+ * An invitation link nobody has used yet, as Users lists it. The Owner sees every one, an Admin only their own. The link
+ * and PIN are never part of it: copying one asks the server, after a recent confirmation.
+ */
+export interface OutgoingInvitation {
+  id: string;
+  role: "Admin" | "User";
+  createdBy: { id: string; name: string; you: boolean };
+  createdAt?: string;
+  expiresAt: string;
+  devices: string[];
+  /** Wrong PINs so far. */
+  pinTries: number;
+  /** False for invitations made before links and PINs were kept: they can still be used, but not copied again. */
+  copyable: boolean;
+}
+
 export interface UpdateInfo {
   serviceId: string;
   name: string;
@@ -148,7 +340,7 @@ export interface StreamStats {
   decoder?: string;
 }
 
-export type ConnectPhase = "waking" | "approval" | "connecting";
+export type ConnectPhase = "approval" | "connecting";
 
 // ---------- settings ----------
 // Every setting uses the key and the default of the Moonlight Web engine (linckosz/moonlight-web,
@@ -156,61 +348,32 @@ export type ConnectPhase = "waking" | "approval" | "connecting";
 // supported. The labels, options and limits that draw the controls live in settings.ts.
 
 export type SettingValue = string | number | boolean;
-export type SettingScope = "global" | "device" | "session";
+export type PersonalSettings = SessionSettings & {
+  check_updates: boolean;
+  fullscreen_on_start: boolean;
+  theme: "dark" | "light" | "system";
+};
+
 
 /**
  * Global scope: the server's `server.json`, owner only. Saved with `backend.saveServer`.
- * The last block holds the defaults a new browser or device starts from; they also seed
- * `defaultSessionSettings` and `defaultDeviceSettings` when saved.
  */
 export const defaultGlobalSettings = {
   // Server
   instance_name: "",
   session_idle_timeout_minutes: 30,
+  // A tab that stays in the background gets a lighter stream, then a paused one, then lets the device go (stream-focus.ts).
+  focus_throttle_after_seconds: 15,
+  focus_pause_after_seconds: 60,
+  focus_release_after_minutes: 5,
   max_allowed_frame_rate: 0,
   max_allowed_bitrate: 0,
   max_allowed_stream_resolution: "0x0",
   native_host_enabled: true,
-  http_port: 80,
-  https_port: 443,
-  autostart_enabled: false,
-  cert_auth_enabled: false,
-  pair_request_internet: false,
-  // Network
-  internet_access_enabled: false,
-  upnp_enabled: true,
-  ice_udp_mux: true,
-  stun_server: "",
-  transport_mode: "auto",
-  packet_marking: true,
-  auto_ip_detection: true,
-  lan_http_short_approval: true,
-  lan_http_short_hours: 8,
-  // Sessions
-  multi_session_enabled: false,
-  multi_session_level: "full",
-  viewer_mic_allowed: true,
-  stream_notifications: true,
-  virtual_display_exclusive: false,
-  remote_desktop_return: true,
-  keyboard_host_layout: false,
-  // Diagnostics
-  debug_mode: false,
-  verbose_logs: false,
-  // Defaults for new browsers and devices
-  stream_preset: "balanced",
-  stream_resolution: "auto-balanced",
-  stream_fps: 0,
-  stream_bitrate_auto: true,
-  video_enhancement: "on",
-  video_codec: "auto",
-  hdr_enabled: false,
-  chroma_444_enabled: false,
-  mute_host_audio: true,
-  gaming_mode: false,
-  show_performance_stats: false,
   // Remote's own key: not part of the engine.
   check_updates: true,
+  /** Minutes a confirmation stays valid for sensitive actions. 0 asks every time. */
+  reverify_minutes: 5,
 };
 
 export type GlobalSettings = typeof defaultGlobalSettings;
@@ -224,17 +387,18 @@ export const defaultServerSettings = defaultGlobalSettings;
  */
 export const defaultDeviceSettings = {
   native_video_pipeline: "auto",
+  encoder_gpu: "auto",
   native_tuning: "",
   displayId: -1,
   intra_refresh: false,
   governor_floor_percent: 20,
+  /** Lower the stream while the viewer's tab is in the background, pause it, then release the device. */
+  focus_throttle: true,
   video_codec: "auto",
-  hdr_enabled: false,
-  chroma_444_enabled: false,
-  mute_host_audio: true,
+  hdr_enabled: true,
+  chroma_444_enabled: true,
+  mute_host_audio: false,
   audio_source: "all",
-  quit_app_on_stop: false,
-  others_off: false,
 };
 
 export type DeviceSettings = typeof defaultDeviceSettings;
@@ -242,7 +406,7 @@ export type DeviceSettings = typeof defaultDeviceSettings;
 /** Session scope: this browser's choices for one device, kept in localStorage. */
 export const defaultSessionSettings = {
   stream_preset: "balanced",
-  stream_resolution: "auto-balanced",
+  stream_resolution: "device",
   video_enhancement_algo: "auto",
   stream_bitrate_preset: "balanced",
   stream_aspect: "auto",
@@ -252,26 +416,21 @@ export const defaultSessionSettings = {
   stream_fps: 0,
   stream_bitrate: 20000,
   stream_bitrate_auto: true,
+  // Remote's own keys, not the engine's: adaptation, its delay budget, scaling and local playback.
+  stream_adaptive: true,
+  stream_latency: "auto",
+  stream_scale: "fit",
+  playback_volume: 100,
+  playback_muted: false,
   video_enhancement: "on",
   tearing_enabled: true,
   show_performance_stats: false,
-  fullscreen_on_start: false,
   hide_fs_handle: false,
-  gaming_mode: false,
   mouse_sensitivity: 1,
   invert_wheel: false,
   cmd_ctrl_swap: false,
   fullscreen_all_keys: false,
-  touch_screen: false,
-  touch_sensitivity: 2.2,
-  touch_pad_mode: "auto",
-  touch_pad_scale: 0.85,
-  touch_pad_opacity: 0.7,
-  touch_pad_vibrate: true,
-  touch_pad_outside: "mouse",
   power_save: false,
-  mic_enabled: false,
-  mic_quality: "voice",
 };
 
 export type SessionSettings = typeof defaultSessionSettings;
@@ -279,30 +438,24 @@ export type SessionSettings = typeof defaultSessionSettings;
 /** Keep only the known keys of a stored object, with the right type, filling gaps from `defaults`. */
 export function normalizeSettings<T extends Record<string, SettingValue>>(defaults: T, raw: unknown): T {
   const out: Record<string, SettingValue> = { ...defaults };
+  // Stream settings saved before presets were priorities are brought forward first (stream-policy.ts).
   if (raw && typeof raw === "object")
-    for (const [k, v] of Object.entries(raw as Record<string, unknown>)) if (Object.hasOwn(defaults, k) && typeof v === typeof defaults[k]) out[k] = v as SettingValue;
+    for (const [k, v] of Object.entries(migrateStreamSettings(raw as Record<string, unknown>))) if (Object.hasOwn(defaults, k) && typeof v === typeof defaults[k]) out[k] = v as SettingValue;
   return out as T;
 }
 
 /** Which ways of signing in exist, as the signed-out sign-in page needs to know. */
 export interface SignInMethods {
   passkey: boolean;
+  /** Security keys, signed in with separately from passkeys. */
+  key: boolean;
   password: boolean;
-  sso: boolean;
+  /** False where the server knows passkeys cannot work: its own certificate, or a numeric address. */
+  passkeysWork?: boolean;
 }
 
 /** What Account > Authentication shows besides the passkey list. Dates are ISO strings. */
 export interface AuthSettings {
   password: { changedAt: string } | null;
   totp: { enabledAt: string } | null;
-  sso: { issuer: string; clientId: string; linked: boolean } | null;
-  /** The redirect URI to give the identity provider. */
-  redirectUri: string;
-}
-
-export interface SsoConfig {
-  issuer: string;
-  clientId: string;
-  /** Empty keeps the saved secret. */
-  clientSecret: string;
 }

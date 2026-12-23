@@ -1,175 +1,162 @@
 import { Button } from "@cloudflare/kumo/components/button";
 import { Empty } from "@cloudflare/kumo/components/empty";
-import { Select } from "@cloudflare/kumo/components/select";
-import { Table } from "@cloudflare/kumo/components/table";
-import { ArrowUpRightIcon, DesktopIcon, PlusIcon, PowerIcon } from "@phosphor-icons/react";
-import type { Device } from "../lib/types";
+import { Text } from "@cloudflare/kumo/components/text";
+import { DesktopIcon, DownloadSimpleIcon, LaptopIcon, PlusIcon } from "@phosphor-icons/react";
+import type { Device, OtherDevice } from "../lib/types";
 import { AppLink, navigate, useLocation } from "../lib/router";
 import { actions, openDialog, useStore } from "../lib/store";
+import { isAdmin } from "../lib/access";
 import { deviceIcon } from "../lib/icons";
-import { Card, CopyButton, PageHeader, PinToggle, SearchInput, StatusBadge } from "../components/common";
+import { Card, DashboardRefreshButton, LocalTimestamp, PinToggle, SearchInput, StatusBadge } from "../components/common";
 import { DeviceMenu } from "../components/dialogs";
 import { AppShell } from "../components/shell";
-import { startConnect } from "./connect";
+import { DeviceAction } from "../components/device-action";
+import { DeviceActivity, useTerminals } from "../components/device-activity";
+import { HOST_DOWNLOAD } from "../components/pairing-setup";
 
-export function ConnectButton({ device }: { device: Device }) {
-  const offline = device.status === "offline";
-  return (
-    <Button
-      variant={offline ? "outline" : "primary"}
-      icon={<PowerIcon />}
-      className={offline ? "!text-kumo-brand ring-kumo-brand not-disabled:hover:!text-kumo-brand not-disabled:hover:ring-kumo-brand" : undefined}
-      onClick={() => startConnect(device.id)}
-      aria-label={`Connect to ${device.name}${offline ? " (wakes it first)" : ""}`}
-    >
-      Connect
-    </Button>
-  );
-}
+/** A search box is only worth its space once the list is long. */
+const SEARCH_FROM = 6;
 
-const statusFilter: Record<string, string> = { all: "All statuses", online: "Online", connected: "Connected", offline: "Offline" };
-
-function setQuery(key: string, value: string) {
-  const url = new URL(window.location.href);
-  if (!value || value === "all") url.searchParams.delete(key);
-  else url.searchParams.set(key, value);
-  navigate(url.pathname + url.search, { replace: true });
+function setSearch(value: string) {
+  navigate(value ? `/devices?q=${encodeURIComponent(value)}` : "/devices", { replace: true });
 }
 
 export function DevicesPage() {
-  const owner = useStore(s => s.me?.role === "Admin");
-  const devices = useStore((s) => s.devices);
-  const { query } = useLocation();
-  const status = query.get("status") ?? "all";
-  const q = query.get("q") ?? "";
+  const admin = useStore(s => isAdmin(s.me));
+  const devices = useStore(s => s.devices);
+  const others = useStore(s => s.otherDevices);
+  const sessions = useStore(s => s.sessions);
+  const mayAdd = useStore(s => s.mayAddDevices);
+  const terminals = useTerminals(admin || devices.some(d => d.terminal));
+  const q = useLocation().query.get("q") ?? "";
+  const filtered = devices.filter(d => !q || [d.name, d.os, d.address].some(v => v.toLowerCase().includes(q.toLowerCase())));
 
-  const filtered = devices.filter(
-    (d) => (status === "all" || d.status === status) && (!q || [d.name, d.os, d.address].some((v) => v.toLowerCase().includes(q.toLowerCase()))),
-  );
-  const available = filtered.filter((d) => d.status === "online").length;
-  const connected = filtered.filter((d) => d.status === "connected").length;
+  // Only what needs saying: nothing when every device is simply on and idle.
+  const inUse = devices.filter(d => d.status === "connected").length;
+  const offline = devices.filter(d => d.status === "offline").length;
+  const waiting = sessions.filter(s => s.pending && !s.waitingForComputer).length;
+  const summary = [
+    inUse > 0 && `${inUse} in use`,
+    offline > 0 && `${offline} offline`,
+    waiting > 0 && `${waiting} waiting for your approval`,
+  ].filter(Boolean).join(", ");
 
   return (
     <AppShell crumbs={[{ label: "Devices" }]}>
-      <PageHeader
-        title="Devices"
-        actions={owner && (
-          <Button variant="primary" icon={<PlusIcon />} onClick={() => openDialog("add-device")}>
-            Add device
-          </Button>
-        )}
-      />
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-3 text-base text-kumo-subtle">
-          <span>
-            {filtered.length} {filtered.length === 1 ? "device" : "devices"}
-          </span>
-          <span aria-hidden className="h-3 w-px bg-kumo-line" />
-          <span className="flex items-center gap-1.5">
-            <span aria-hidden className="size-1.5 rounded-full bg-kumo-success" />
-            {available} available
-          </span>
-          <span className="flex items-center gap-1.5">
-            <span aria-hidden className="size-1.5 rounded-full bg-kumo-warning" />
-            {connected} connected
-          </span>
+      <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-3">
+        <div className="grid gap-1.5">
+          <Text as="h1" variant="heading" size="lg" DANGEROUS_className="text-2xl leading-8">Devices</Text>
+          {summary && <Text variant="secondary">{summary}</Text>}
         </div>
-        <div className="flex w-full items-center gap-2 sm:w-auto">
-          <SearchInput label="Search devices" value={q} onChange={(v) => setQuery("q", v)} className="min-w-0 flex-1 sm:w-60 sm:flex-none" />
-          <Select aria-label="Filter by status" className="w-36 shrink-0 sm:w-40" value={status} onValueChange={(v) => setQuery("status", v as string)} items={statusFilter} />
+        <div className="flex flex-wrap items-center gap-2">
+          <DashboardRefreshButton />
+          {mayAdd && (
+            <Button id="add-computer" variant="primary" icon={<PlusIcon />} onClick={() => openDialog("add-device")}>
+              Add device
+            </Button>
+          )}
         </div>
       </div>
+      {(devices.length >= SEARCH_FROM || q) && <SearchInput label="Search devices" value={q} onChange={setSearch} className="w-full sm:w-72" />}
 
       <Card>
-        {filtered.length === 0 ? (
+        {devices.length === 0 ? (
           <Empty
             size="sm"
             icon={<DesktopIcon size={32} className="text-kumo-inactive" />}
-            title={devices.length === 0 ? "No devices yet" : "No devices match"}
-            description={devices.length === 0 ? owner ? "Add a computer to start connecting to it." : "Accept an invitation to see a device here." : "Try another search or status."}
-            contents={
-              owner && devices.length === 0 ? (
-                <Button variant="primary" icon={<PlusIcon />} onClick={() => openDialog("add-device")}>
-                  Add device
-                </Button>
-              ) : undefined
-            }
+            title="No devices yet"
+            description={mayAdd ? "Add the device you want to reach. It needs Remote Host, a small app that lets it accept connections."
+              : admin ? "Ask the Owner to add a device or share one with you." : "Ask an Admin to share a device with you."}
+            contents={mayAdd ? (
+              <div className="grid justify-items-center gap-4">
+                <div className="flex flex-wrap justify-center gap-2">
+                  <Button icon={<DesktopIcon />} onClick={() => openDialog("add-device", { where: "this" })}>
+                    This computer
+                  </Button>
+                  <Button icon={<LaptopIcon />} onClick={() => openDialog("add-device", { where: "another" })}>
+                    Another computer
+                  </Button>
+                </div>
+                <a className="flex items-center gap-1.5 text-base text-kumo-link hover:underline" href={HOST_DOWNLOAD} target="_blank" rel="noreferrer">
+                  <DownloadSimpleIcon aria-hidden />Download Remote Host
+                </a>
+              </div>
+            ) : undefined}
             className="py-12"
           />
+        ) : filtered.length === 0 ? (
+          <Empty size="sm" icon={<DesktopIcon size={32} className="text-kumo-inactive" />} title="No devices match"
+            contents={<Button onClick={() => setSearch("")}>Clear search</Button>} className="py-12" />
         ) : (
-          <div className="overflow-x-auto whitespace-nowrap">
-            <Table>
-              <Table.Header>
-                <Table.Row>
-                  <Table.Head>Name</Table.Head>
-                  {/* Phones keep name, status and actions in view. Status moves under the name. */}
-                  <Table.Head className="hidden sm:table-cell">Status</Table.Head>
-                  <Table.Head className="hidden lg:table-cell">Address</Table.Head>
-                  <Table.Head className="hidden xl:table-cell">Activity</Table.Head>
-                  <Table.Head>
-                    <span className="sr-only">Actions</span>
-                  </Table.Head>
-                </Table.Row>
-              </Table.Header>
-              <Table.Body data-motion-list="">
-                {filtered.map((d) => (
-                  <DeviceRow key={d.id} device={d} />
-                ))}
-              </Table.Body>
-            </Table>
-          </div>
+          <ul className="divide-y divide-kumo-line" data-motion-list="">
+            {filtered.map(d => <DeviceRow key={d.id} device={d} terminals={terminals} />)}
+          </ul>
         )}
       </Card>
+      {others.length > 0 && <OtherDevices devices={others} terminals={terminals} />}
     </AppShell>
   );
 }
 
-function DeviceRow({ device: d }: { device: Device }) {
+function Status({ device }: { device: Pick<Device, "status"> & { lastUsed?: string } }) {
+  if (device.status !== "offline") return <span className="py-0.5"><StatusBadge status={device.status} /></span>;
+  if (!device.lastUsed || !Number.isFinite(Date.parse(device.lastUsed))) return <StatusBadge status="offline" />;
+  return <span className="text-base text-kumo-subtle">Offline, last seen <LocalTimestamp timestamp={device.lastUsed} /></span>;
+}
+
+function DeviceRow({ device: d, terminals }: { device: Device; terminals: ReturnType<typeof useTerminals> }) {
   const Icon = deviceIcon(d.type);
   return (
-    <Table.Row>
-      <Table.Cell>
-        <div className="flex items-center gap-3">
-          <Icon size={16} className="shrink-0 text-kumo-subtle" aria-hidden />
-          <div className="grid min-w-0">
-            <div className="flex items-center gap-1">
-              <AppLink href={`/devices/${d.id}`} className="truncate text-base font-medium text-kumo-default hover:underline focus-visible:underline focus-visible:outline-none">
-                {d.name}
-              </AppLink>
-              <PinToggle pinned={d.pinned} name={d.name} onToggle={() => actions.togglePin(d.id)} />
-            </div>
-            <span className="hidden text-base text-kumo-subtle sm:inline">{d.os}</span>
-            <span className="pt-1 sm:hidden">
-              <StatusBadge status={d.status} />
-            </span>
-          </div>
+    // Name and actions share a line; who is connected runs the full width under them, so phones keep it readable.
+    <li className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-start gap-x-3 gap-y-2 px-4 py-3">
+      <span className="flex h-lh items-center text-base"><Icon size={16} className="text-kumo-subtle" aria-hidden /></span>
+      <div className="grid min-w-0 justify-items-start gap-0.5">
+        <div className="flex min-w-0 items-center gap-1">
+          <AppLink href={`/devices/${d.id}`} className="min-w-0 text-base font-medium text-kumo-default [overflow-wrap:anywhere] hover:underline focus-visible:underline focus-visible:outline-none">
+            {d.name}
+          </AppLink>
+          <span className="hidden shrink-0 sm:inline-flex"><PinToggle pinned={d.pinned} name={d.name} onToggle={() => actions.togglePin(d.id)} /></span>
         </div>
-      </Table.Cell>
-      <Table.Cell className="hidden sm:table-cell">
-        <StatusBadge status={d.status} />
-      </Table.Cell>
-      <Table.Cell className="hidden lg:table-cell">
-        <div className="flex items-center gap-1">
-          <span className="text-base text-kumo-default tabular-nums">{d.address}</span>
-          <CopyButton text={d.address} />
-        </div>
-      </Table.Cell>
-      <Table.Cell className="hidden xl:table-cell">
-        {d.status === "connected" ? (
-          <Button variant="ghost" size="sm" className="-ml-2 text-base font-normal !text-kumo-muted" onClick={() => navigate(`/sessions?highlight=${d.id}`)}>
-            In use
-            <ArrowUpRightIcon size={14} aria-hidden />
-          </Button>
-        ) : (
-          <span className="text-base text-kumo-subtle">Last used {d.lastUsed}</span>
-        )}
-      </Table.Cell>
-      <Table.Cell>
-        <div className="flex items-center justify-end gap-2">
-          <ConnectButton device={d} />
-          <DeviceMenu device={d} />
-        </div>
-      </Table.Cell>
-    </Table.Row>
+        {!d.owns && d.owner && <span className="text-base text-kumo-subtle">Owned by {d.owner.name}</span>}
+        {d.expiresAt && <span className="text-base text-kumo-subtle" data-testid="device-expires">Paired until <LocalTimestamp timestamp={d.expiresAt} /></span>}
+        <Status device={d} />
+      </div>
+      <div className="flex items-start justify-end gap-1 sm:gap-2">
+        <DeviceAction device={d} />
+        <DeviceMenu device={d} />
+      </div>
+      <div className="col-span-2 col-start-2 empty:hidden"><DeviceActivity device={d} terminals={terminals} /></div>
+    </li>
+  );
+}
+
+/** The server Owner sees every device on the server, and may remove one or end its sessions, but not open it. */
+function OtherDevices({ devices, terminals }: { devices: OtherDevice[]; terminals: ReturnType<typeof useTerminals> }) {
+  return (
+    <section className="grid gap-3" aria-labelledby="other-devices">
+      <div className="grid gap-0.5">
+        <Text as="h2" variant="heading"><span id="other-devices">Other devices</span></Text>
+        <Text variant="secondary">Paired by other people. You can remove them, but not connect to them.</Text>
+      </div>
+      <Card>
+        <ul className="divide-y divide-kumo-line">
+          {devices.map(d => {
+            const Icon = deviceIcon(d.type);
+            return (
+              <li key={d.id} className="flex items-start gap-3 px-4 py-3">
+                <span className="flex h-lh shrink-0 items-center text-base"><Icon size={16} className="text-kumo-subtle" aria-hidden /></span>
+                <div className="grid min-w-0 flex-1">
+                  <span className="text-base text-kumo-default [overflow-wrap:anywhere]">{d.name}</span>
+                  <span className="text-base text-kumo-subtle">Owned by {d.owner.name}</span>
+                  <Status device={d} />
+                  <DeviceActivity device={{ id: d.id, name: d.name, manages: false }} terminals={terminals} />
+                </div>
+                <Button variant="secondary-destructive" aria-label={`Remove ${d.name}`} onClick={() => openDialog("remove", { deviceId: d.id })}>Remove</Button>
+              </li>
+            );
+          })}
+        </ul>
+      </Card>
+    </section>
   );
 }

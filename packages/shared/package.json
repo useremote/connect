@@ -3,6 +3,11 @@
   "private": true,
   "type": "module",
   "exports": {
-    "./releases": "./releases.ts"
+    "./displays": "./displays.ts",
+    "./files": "./files.ts",
+    "./releases": "./releases.ts",
+    "./transfer": "./transfer.ts",
+    "./terminal": "./terminal.ts",
+    "./wake": "./wake.ts"
   }
 }

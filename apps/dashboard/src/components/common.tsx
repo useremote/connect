@@ -1,19 +1,23 @@
-import { Children, Fragment, createContext, useContext, useEffect, useState, type ReactNode } from "react";
+import { Children, Fragment, useEffect, useState, type ReactNode } from "react";
 import { Badge } from "@cloudflare/kumo/components/badge";
-import { Button } from "@cloudflare/kumo/components/button";
+import { Button, RefreshButton } from "@cloudflare/kumo/components/button";
 import { Dialog } from "@cloudflare/kumo/components/dialog";
 import { InputGroup } from "@cloudflare/kumo/components/input-group";
+import { Label } from "@cloudflare/kumo/components/label";
 import { LayerCard } from "@cloudflare/kumo/components/layer-card";
 import { Text } from "@cloudflare/kumo/components/text";
 import { Tooltip } from "@cloudflare/kumo/components/tooltip";
-import { CheckIcon, CopyIcon, MagnifyingGlassIcon, StarIcon } from "@phosphor-icons/react";
+import { Collapsible } from "@cloudflare/kumo/components/collapsible";
+import { CaretRightIcon, CheckIcon, CopyIcon, MagnifyingGlassIcon, StarIcon } from "@phosphor-icons/react";
 import type { DeviceStatus } from "../lib/types";
+import { actions, failed } from "../lib/store";
+import { formatDateTime } from "../lib/clock";
 
 export function cx(...c: (string | false | null | undefined)[]) {
   return c.filter(Boolean).join(" ");
 }
 
-const statusLabel: Record<DeviceStatus, string> = { online: "Online", connected: "Connected", offline: "Offline" };
+export const statusLabel: Record<DeviceStatus, string> = { online: "Online", connected: "In use", offline: "Offline" };
 
 /** A field label with a red asterisk. Pair it with `required` on the input, which tells screen readers. */
 export function req(label: string) {
@@ -37,6 +41,36 @@ export function StatusBadge({ status }: { status: DeviceStatus }) {
   );
 }
 
+export function LocalTimestamp({ timestamp }: { timestamp: string }) {
+  return <time dateTime={timestamp}>{formatDateTime(timestamp)}</time>;
+}
+
+export function DashboardRefreshButton() {
+  const [refreshing, setRefreshing] = useState(false);
+
+  async function refresh() {
+    setRefreshing(true);
+    try {
+      await actions.refreshDashboard();
+    } catch (error) {
+      failed("Couldn't refresh devices", error);
+    } finally {
+      setRefreshing(false);
+    }
+  }
+
+  return (
+    <RefreshButton
+      variant="secondary"
+      aria-label="Refresh devices"
+      title={refreshing ? "Refreshing devices" : "Refresh devices"}
+      disabled={refreshing}
+      aria-busy={refreshing}
+      onClick={refresh}
+    />
+  );
+}
+
 /** Run-on metadata separated by 1×12 px vertical rules, never dots. */
 export function Meta({ children, className }: { children: ReactNode; className?: string }) {
   const items = Children.toArray(children).filter(Boolean);
@@ -54,8 +88,8 @@ export function Meta({ children, className }: { children: ReactNode; className?:
 
 export function PageHeader({ title, description, actions, children }: { title: ReactNode; description?: ReactNode; actions?: ReactNode; children?: ReactNode }) {
   return (
-    <div className="flex items-start justify-between gap-4">
-      <div className="grid min-w-0 gap-1.5">
+    <div className="flex flex-wrap items-start justify-between gap-4">
+      <div className="grid min-w-0 flex-1 basis-48 gap-1.5">
         <Text as="h1" variant="heading" size="lg" DANGEROUS_className="text-2xl leading-8">
           {title}
         </Text>
@@ -120,6 +154,30 @@ export function CopyButton({ text, label = "Copy address" }: { text: string; lab
   );
 }
 
+/**
+ * A page with no sidebar, such as sign in: its content sits in the middle and the page scrolls when the window is too
+ * short. Auto margins center the content only when the viewport has room.
+ */
+export function PageCenter({ children, className }: { children: ReactNode; className?: string }) {
+  return (
+    <main className="h-dvh overflow-y-auto bg-kumo-canvas">
+      <div className={cx("flex min-h-dvh flex-col items-center p-4", className)}>
+        <div className="my-auto grid w-full justify-items-center">{children}</div>
+      </div>
+    </main>
+  );
+}
+
+/** A value in a bordered monospace box with a copy button, like the name Cloudflare asks you to copy before a delete. */
+export function CopyableValue({ value, label, className }: { value: string; label: string; className?: string }) {
+  return (
+    <div className={cx("flex min-w-0 items-center justify-between gap-2 rounded-lg border border-kumo-line bg-kumo-recessed py-1.5 pr-1.5 pl-3", className)}>
+      <code className="min-w-0 flex-1 font-mono text-sm break-all text-kumo-default select-all">{value}</code>
+      <CopyButton text={value} label={label} />
+    </div>
+  );
+}
+
 export function PinToggle({ pinned, onToggle, size = "sm", name }: { pinned: boolean; onToggle: () => void; size?: "sm" | "base"; name: string }) {
   const label = pinned ? `Unpin ${name}` : `Pin ${name} to the sidebar`;
   return (
@@ -176,19 +234,19 @@ export function ConfirmDialog({
   open: boolean;
   onOpenChange: (o: boolean) => void;
   title: string;
-  description: ReactNode;
+  description?: ReactNode;
   confirm: string;
   tone?: "destructive" | "primary";
   onConfirm: () => void;
 }) {
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
-      <Dialog size="base" className="grid gap-6 p-8">
+      <Dialog size="base" className="max-h-[calc(100dvh-2rem)] overflow-y-auto grid gap-6 p-5 sm:p-8">
         <div className="grid gap-1.5">
           <Dialog.Title className="text-lg font-semibold">{title}</Dialog.Title>
-          <Dialog.Description className="text-base text-kumo-subtle">{description}</Dialog.Description>
+          {description && <Dialog.Description className="text-base text-kumo-subtle">{description}</Dialog.Description>}
         </div>
-        <div className="flex justify-end gap-2">
+        <div className="flex flex-wrap justify-end gap-2">
           <Button onClick={() => onOpenChange(false)}>Cancel</Button>
           <Button
             variant={tone}
@@ -205,54 +263,69 @@ export function ConfirmDialog({
   );
 }
 
-// ---------- settings search ----------
-// Rows register their label; sections hide when none of their rows match.
+// ---------- settings ----------
 
-const SearchContext = createContext("");
-
-export function SettingsSearchScope({ query, children }: { query: string; children: ReactNode }) {
-  return <SearchContext.Provider value={query.trim().toLowerCase()}>{children}</SearchContext.Provider>;
-}
-
-export function useSettingsMatch(...labels: (string | undefined)[]) {
-  const q = useContext(SearchContext);
-  return !q || labels.some((l) => l?.toLowerCase().includes(q));
-}
-
-export function SettingsSection({ title, labels, children }: { title: string; labels: string[]; children: ReactNode }) {
-  const q = useContext(SearchContext);
-  const sectionMatch = !q || title.toLowerCase().includes(q);
-  const anyRow = labels.some((l) => l.toLowerCase().includes(q));
-  if (!sectionMatch && !anyRow) return null;
+export function SettingsSection({ title, description, children, action }: { title: string; description?: string; children: ReactNode; action?: ReactNode }) {
   return (
-    <section className="grid grid-cols-[minmax(0,1fr)] gap-2.5">
-      <Text as="h2" variant="heading">
-        {title}
-      </Text>
-      <SearchContext.Provider value={sectionMatch ? "" : q}>
-        <Card>{children}</Card>
-      </SearchContext.Provider>
+    <section className="grid grid-cols-[minmax(0,1fr)] gap-3">
+      <div className="flex min-h-7 items-end justify-between gap-2">
+        <div className="grid gap-0.5">
+          <Text as="h3" variant="heading">
+            {title}
+          </Text>
+          {description && <Text variant="secondary">{description}</Text>}
+        </div>
+        {action}
+      </div>
+      <Card>{children}</Card>
     </section>
   );
 }
 
-export function SettingRow({ label, help, children }: { label: string; help?: string; children: ReactNode }) {
-  if (!useSettingsMatch(label, help)) return null;
+export function SettingRow({ label, help, tip, children }: { label: string; help?: string; tip?: string; children: ReactNode }) {
   return (
-    <Row className="min-h-12 flex-wrap justify-between">
-      <div className="grid min-w-0 flex-1 basis-32 gap-0.5">
-        <span className="text-base text-kumo-default">{label}</span>
+    <Row className="min-h-12 flex-wrap justify-between gap-x-4 gap-y-2">
+      <div className="grid min-w-0 flex-1 basis-48 gap-0.5">
+        {tip ? (
+          <Label tooltip={tip} tooltipAriaLabel={`About ${label}`} className="font-normal text-kumo-default">{label}</Label>
+        ) : (
+          <span className="text-base text-kumo-default">{label}</span>
+        )}
         {help && <span className="text-sm text-kumo-subtle">{help}</span>}
       </div>
-      <div className="flex shrink-0 items-center gap-2">{children}</div>
+      <div className="ml-auto flex max-w-full shrink-0 flex-wrap items-center justify-end gap-2">{children}</div>
     </Row>
   );
 }
 
-export function NoMatches({ query }: { query: string }) {
+/**
+ * The one Save for a settings page. It stays at the bottom of the window, in line with the content column, and appears while something is unsaved. `problem` explains why saving is blocked.
+ */
+export function SaveBar({ dirty, saving, problem, onSave, onDiscard }: { dirty: boolean; saving?: boolean; problem?: string; onSave: () => void; onDiscard: () => void }) {
+  if (!dirty && !saving && !problem) return null;
   return (
-    <div className="rounded-lg border border-dashed border-kumo-line px-6 py-10 text-center text-base text-kumo-subtle">
-      No settings match “{query}”.
+    <div className="sticky bottom-0 z-10 -mb-10 flex flex-wrap items-center justify-end gap-x-4 gap-y-2 border-t border-kumo-line bg-kumo-canvas py-4">
+      <span role="status" className={cx("min-w-0 flex-1 text-base", problem ? "text-kumo-danger" : "text-kumo-subtle")}>
+        {problem ?? "You have unsaved changes."}
+      </span>
+      <div className="flex gap-2">
+        <Button disabled={saving} onClick={onDiscard}>Discard</Button>
+        <Button variant="primary" loading={saving} disabled={saving || !!problem} onClick={onSave}>Save changes</Button>
+      </div>
     </div>
   );
 }
+
+/** Rarely needed options, closed until opened. */
+export function AdvancedSection({ children }: { children: ReactNode }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <Collapsible.Root open={open} onOpenChange={setOpen} className="grid gap-4">
+      <Collapsible.Trigger render={<Button variant="ghost" className="justify-self-start" icon={<CaretRightIcon className={open ? "rotate-90" : undefined} />} />}>
+        Advanced
+      </Collapsible.Trigger>
+      <Collapsible.Panel className="grid gap-6">{children}</Collapsible.Panel>
+    </Collapsible.Root>
+  );
+}
+

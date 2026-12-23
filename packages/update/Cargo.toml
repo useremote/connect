@@ -1,0 +1,25 @@
+[package]
+name = "remote-update"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# The verified updater Remote Host and Remote Server share: release channels, the signed manifest and the installer.
+[dependencies]
+base64 = "0.22"
+# Allow AWS-LC bundled assembly objects when NASM is missing on Windows.
+aws-lc-rs = { version = "1.20.0", features = ["prebuilt-nasm"] }
+ed25519-dalek = "3"
+sha2 = "0.10"
+tempfile = "3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+rustls = { version = "0.23.31", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-platform-verifier = "0.6"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "macros"] }
+
+# Its own lockfile, so CI can test it on its own.
+[workspace]

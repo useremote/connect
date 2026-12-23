@@ -7,7 +7,20 @@ import { HttpError, cookie, cookies } from "./http.ts";
 import { load, requireRevision, type Owner } from "./store.ts";
 
 export interface Pending {
-  kind: "login" | "first" | "add" | "code" | "totp-setup";
+  kind: "login" | "reverify" | "first" | "add" | "code" | "totp-setup" | "register";
+  /** Re-verification belongs to one existing owner session. */
+  session?: string;
+  /** The id of the member account signing in; none for the Owner's own sign-in. */
+  member?: string;
+  passwordHash?: string;
+  /** For the code step after a passkey or security key: the credential that was just used, so removing it ends the step. */
+  credentialId?: string;
+  /** How the first step went: the code step is asked for after every method. */
+  method?: "password" | "passkey" | "key";
+  /** For registering through an invitation: the invitation's digest, the username and name chosen, and the new account's id. */
+  digest?: string;
+  username?: string;
+  userId?: string;
   revision: string;
   expiresAt: number;
   /** WebAuthn challenge. */

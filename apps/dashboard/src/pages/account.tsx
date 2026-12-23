@@ -4,13 +4,18 @@ import { Button } from "@cloudflare/kumo/components/button";
 import { Dialog } from "@cloudflare/kumo/components/dialog";
 import { DropdownMenu } from "@cloudflare/kumo/components/dropdown";
 import { Input } from "@cloudflare/kumo/components/input";
-import { DesktopIcon, DeviceMobileIcon, DotsThreeIcon, IdentificationCardIcon, KeyIcon, PasswordIcon, PencilSimpleIcon, PlusIcon, ShieldCheckIcon, TrashIcon, UsbIcon, VaultIcon } from "@phosphor-icons/react";
-import { actions, toasts, useStore } from "../lib/store";
+import { DesktopIcon, DeviceMobileIcon, DotsThreeIcon, KeyIcon, PasswordIcon, PencilSimpleIcon, PlusIcon, ShieldCheckIcon, TrashIcon, UsbIcon, UserIcon, VaultIcon } from "@phosphor-icons/react";
+import { actions, failed, getState, setState, toasts, useStore } from "../lib/store";
+import { call } from "../lib/remote-backend";
 import type { Passkey } from "../lib/types";
-import { Card, ConfirmDialog, Meta, PageHeader, Row, SectionHeading, req } from "../components/common";
-import { AppShell } from "../components/shell";
+import { Card, ConfirmDialog, Meta, Row, SectionHeading, req } from "../components/common";
+import { BrowserSessions } from "../components/browser-sessions";
+import { RoleBadge } from "../components/role-badge";
+import { AccessCountdown } from "../components/access-countdown";
+import { formatDate } from "../lib/clock";
+import { passkeysUsable } from "../lib/passkeys";
+import { DeleteAccountDialog, UsernameDialog } from "../components/account-dialogs";
 
-const dateFormat = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", year: "numeric" });
 
 function Method({ icon, name, detail, status, action }: { icon: ReactNode; name: string; detail: string; status?: ReactNode; action: ReactNode }) {
   return (
@@ -39,7 +44,7 @@ const on = (label = "On") => (
 function MethodDialog({ open, onOpenChange, children }: { open: boolean; onOpenChange: (open: boolean) => void; children: ReactNode }) {
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
-      <Dialog size="base" className="p-8">
+      <Dialog size="base" className="max-h-[calc(100dvh-2rem)] overflow-y-auto p-8">
         {children}
       </Dialog>
     </Dialog.Root>
@@ -58,7 +63,7 @@ function DialogForm({
   children,
 }: {
   title: string;
-  description: ReactNode;
+  description?: ReactNode;
   submit: string;
   busy: boolean;
   onSubmit: () => void;
@@ -77,7 +82,7 @@ function DialogForm({
     >
       <div className="grid gap-1.5">
         <Dialog.Title className="text-lg font-semibold">{title}</Dialog.Title>
-        <Dialog.Description className="text-base text-kumo-subtle">{description}</Dialog.Description>
+        {description && <Dialog.Description className="text-base text-kumo-subtle">{description}</Dialog.Description>}
       </div>
       {children && <div className="grid gap-4">{children}</div>}
       <div className="flex flex-wrap items-center gap-2">
@@ -105,12 +110,12 @@ function PasswordForm({ hasPassword, onDone }: { hasPassword: boolean; onDone: (
   return (
     <DialogForm
       title={hasPassword ? "Change password" : "Set a password"}
-      description={hasPassword ? "Use at least 12 characters. Passkeys stay as they are." : "Use at least 12 characters. You'll sign in with your email and this password."}
+      description={hasPassword ? "Use at least 12 characters. Passkeys stay as they are." : "Use at least 12 characters. You'll sign in with your username and this password."}
       submit={hasPassword ? "Update password" : "Set password"}
       busy={busy}
       onCancel={onDone}
       onSubmit={async () => {
-        if (next !== again) return toasts.add({ title: "The new passwords don't match", timeout: 4000 });
+        if (next !== again) return toasts.add({ title: "The new passwords don't match", timeout: 5000 });
         setBusy(true);
         const ok = await actions.changePassword(hasPassword ? current : "", next);
         setBusy(false);
@@ -164,7 +169,6 @@ function CredentialForm({ kind, onDone }: { kind: "passkey" | "key"; onDone: () 
       <Input
         label={key ? "Key name" : "Passkey name"}
         placeholder={key ? "YubiKey 5C" : "Work laptop"}
-        description={key ? undefined : "Helps you tell your passkeys apart later."}
         value={name}
         onChange={(e) => setName(e.currentTarget.value)}
         maxLength={64}
@@ -229,69 +233,109 @@ function AuthenticatorForm({ onDone }: { onDone: () => void }) {
   );
 }
 
-function SsoForm({ onDone }: { onDone: () => void }) {
-  const settings = useStore((s) => s.authSettings);
-  const saved = settings?.sso;
-  const [issuer, setIssuer] = useState(saved?.issuer ?? "");
-  const [clientId, setClientId] = useState(saved?.clientId ?? "");
-  const [clientSecret, setClientSecret] = useState("");
+// ---------- profile ----------
+
+/** Mounts each time the dialog opens, so it always starts from the saved profile. */
+function ProfileForm({ onDone }: { onDone: () => void }) {
+  const me = useStore((s) => s.me);
+  const [name, setName] = useState(me?.name ?? "");
   const [busy, setBusy] = useState(false);
   return (
     <DialogForm
-      title="Configure single sign-on"
-      description="Sign in with your identity provider. The first time, your email there must match your Remote email."
+      title="Edit profile"
       submit="Save"
       busy={busy}
       onCancel={onDone}
       onSubmit={async () => {
         setBusy(true);
-        const ok = await actions.saveSso({ issuer: issuer.trim(), clientId: clientId.trim(), clientSecret: clientSecret.trim() });
+        const saved = await actions.updateProfile(name.trim());
         setBusy(false);
-        if (ok) onDone();
+        if (saved) onDone();
       }}
-      extra={
-        saved && (
-          <Button
-            type="button"
-            variant="ghost"
-            onClick={async () => {
-              if (await actions.disableSso()) onDone();
-            }}
-          >
-            Turn off
-          </Button>
-        )
-      }
     >
-      <Input label={req("Issuer URL")} type="url" placeholder="https://auth.example.com/application/o/remote/" value={issuer} onChange={(e) => setIssuer(e.currentTarget.value)} required autoFocus />
-      <Input label={req("Client ID")} placeholder="remote" value={clientId} onChange={(e) => setClientId(e.currentTarget.value)} required autoComplete="off" />
-      <Input
-        label={saved ? "Client secret" : req("Client secret")}
-        type="password"
-        placeholder={saved ? "Saved. Paste a new one to replace it" : "Paste the client secret"}
-        value={clientSecret}
-        onChange={(e) => setClientSecret(e.currentTarget.value)}
-        required={!saved || undefined}
-        autoComplete="off"
-        description={`Redirect URI: ${settings?.redirectUri ?? `${window.location.origin}/auth/oidc/callback`}`}
-      />
+      <Input label={req("Name")} autoComplete="name" value={name} onChange={(e) => setName(e.currentTarget.value)} maxLength={80} required autoFocus />
+      <Input label="Username" value={me?.username ?? ""} readOnly disabled />
     </DialogForm>
   );
 }
 
+function ProfileSection({ onEdit, onUsername }: { onEdit: () => void; onUsername: () => void }) {
+  const me = useStore((s) => s.me);
+  return (
+    <section className="grid grid-cols-[minmax(0,1fr)] gap-3">
+      <SectionHeading title="Profile" />
+      <Card>
+        <Method
+          icon={<UserIcon />}
+          name={me?.name ?? ""}
+          detail={me?.username ?? ""}
+          status={me && <><RoleBadge role={me.role} /><AccessCountdown expiresAt={me.expiresAt} /></>}
+          action={<span className="flex flex-wrap gap-2"><Button onClick={onUsername}>Change username</Button><Button icon={<PencilSimpleIcon />} onClick={onEdit}>Edit profile</Button></span>}
+        />
+      </Card>
+    </section>
+  );
+}
+
+// ---------- members ----------
+
+type MemberAccount = { name: string; username: string; password: { changedAt: string } | null };
+
+function MemberProfileForm({ account, onSaved, onDone }: { account: MemberAccount; onSaved: (a: MemberAccount) => void; onDone: () => void }) {
+  const [name, setName] = useState(account.name);
+  const [busy, setBusy] = useState(false);
+  return (
+    <DialogForm
+      title="Edit profile"
+      submit="Save"
+      busy={busy}
+      onCancel={onDone}
+      onSubmit={async () => {
+        setBusy(true);
+        try {
+          onSaved(await call<MemberAccount>("PATCH", "/api/member/profile", { name: name.trim() }));
+          toasts.add({ title: "Profile saved", timeout: 5000 });
+          onDone();
+        } catch (e) {
+          failed("Couldn't save your profile", e);
+        } finally {
+          setBusy(false);
+        }
+      }}
+    >
+      <Input label={req("Name")} autoComplete="name" value={name} onChange={(e) => setName(e.currentTarget.value)} maxLength={80} required autoFocus />
+    </DialogForm>
+  );
+}
+
+const initialsOf = (name: string) => name.split(/\s+/).filter(Boolean).slice(0, 2).map((w) => w[0]!.toUpperCase()).join("") || "?";
+
 // ---------- page ----------
 
-type Open = "password" | "passkey" | "key" | "totp" | "sso" | null;
+type Open = "profile" | "password" | "passkey" | "key" | "totp" | null;
 
-export function AccountPage() {
+/** Your own account: profile, sign-in methods, signed-in browsers and deletion. A tab of Settings. */
+export function AccountSettings() {
+  const me = useStore(s => s.me);
+  const primaryOwner = me?.primaryOwner === true;
+  const [member, setMember] = useState<MemberAccount | null>(null);
+  useEffect(() => {
+    if (!primaryOwner) void call<MemberAccount>("GET", "/api/member/account").then(setMember, e => failed("Couldn't load your account", e));
+  }, [primaryOwner, me?.id, me?.username]);
   const all = useStore((s) => s.passkeys);
   const settings = useStore((s) => s.authSettings);
+  const methods = useStore((s) => s.signInMethods);
+  const usable = passkeysUsable(methods);
   const [open, setOpen] = useState<Open>(null);
   const [shown, setShown] = useState<Open>(null); // keeps the closing dialog's content while it animates out
   const [target, setTarget] = useState<{ id: string; name: string } | null>(null);
   const [renameOpen, setRenameOpen] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [totpOffOpen, setTotpOffOpen] = useState(false);
+  const [usernameOpen, setUsernameOpen] = useState(false);
+  const [deleteAccountOpen, setDeleteAccountOpen] = useState(false);
+  const devices = useStore(s => s.devices);
+  const ownDevices = devices.filter(d => d.owns).map(d => d.name);
   const [draft, setDraft] = useState("");
   const passkeys = all.filter((p) => p.kind !== "key");
   const keys = all.filter((p) => p.kind === "key");
@@ -317,7 +361,7 @@ export function AccountPage() {
           </Meta>
         </div>
         <DropdownMenu>
-          <DropdownMenu.Trigger render={<Button variant="ghost" size="sm" shape="square" aria-label={`More for ${p.name}`} icon={<DotsThreeIcon weight="bold" />} />} />
+          <DropdownMenu.Trigger render={<Button variant="ghost" size="sm" shape="square" aria-label={`More for ${p.name}`} icon={<DotsThreeIcon />} />} />
           <DropdownMenu.Content align="end">
             <DropdownMenu.Item
               icon={<PencilSimpleIcon />}
@@ -345,72 +389,77 @@ export function AccountPage() {
       </Row>
     ));
 
-  const sso = settings?.sso;
-  const ssoHost = sso ? new URL(sso.issuer).host : "";
-
   return (
-    <AppShell crumbs={[{ label: "Account" }, { label: "Authentication" }]}>
-      <PageHeader title="Authentication" description="How you sign in to Remote." />
+    <>
+      <div className="grid grid-cols-[minmax(0,1fr)] gap-8">
+      <ProfileSection onEdit={() => (primaryOwner || member) && show("profile")} onUsername={() => setUsernameOpen(true)} />
       <section className="grid grid-cols-[minmax(0,1fr)] gap-3">
         <SectionHeading title="Sign-in methods" />
         <Card>
           <Method
             icon={<PasswordIcon />}
             name="Password"
-            detail={settings?.password ? `Last changed ${dateFormat.format(new Date(settings.password.changedAt))}` : "Not set up. Sign in with your email and a password."}
+            detail={settings?.password ? `Last changed ${formatDate(settings.password.changedAt)}` : "Not set up."}
             status={settings?.password && on()}
             action={<Button onClick={() => show("password")}>{settings?.password ? "Change password" : "Set password"}</Button>}
           />
           <Method
             icon={<KeyIcon />}
             name="Passkeys"
-            detail="Sign in with your fingerprint, face or screen lock."
+            detail={usable ? "Sign in with your fingerprint, face or screen lock." : "Passkeys don't work at this address. Sign in with your password here."}
             status={passkeys.length > 0 && on(`${passkeys.length} added`)}
-            action={
-              <Button icon={<PlusIcon />} onClick={() => show("passkey")}>
-                Add passkey
-              </Button>
-            }
+            action={usable ? <Button icon={<PlusIcon />} onClick={() => show("passkey")}>Add passkey</Button> : null}
           />
           {credentialRows(passkeys)}
           <Method
             icon={<ShieldCheckIcon />}
             name="Authenticator app"
-            detail={settings?.password ? "Asks for a code from an app like 1Password or Google Authenticator after your password." : "Set a password first. Then this asks for a code after it."}
+            detail="Asks for a code from the app after you sign in."
             status={settings?.totp && on()}
             action={settings?.totp ? <Button onClick={() => setTotpOffOpen(true)}>Turn off</Button> : <Button onClick={() => show("totp")}>Set up</Button>}
           />
-          <Method
+          {(usable || keys.length > 0) && <Method
             icon={<UsbIcon />}
             name="Security key"
-            detail="A hardware key such as a YubiKey."
+            detail="A hardware key, such as a YubiKey."
             status={keys.length > 0 && on(`${keys.length} added`)}
-            action={<Button onClick={() => show("key")}>Add key</Button>}
-          />
+            action={usable ? <Button onClick={() => show("key")}>Add key</Button> : null}
+          />}
           {credentialRows(keys)}
         </Card>
       </section>
+
+      <BrowserSessions />
       <section className="grid grid-cols-[minmax(0,1fr)] gap-3">
-        <SectionHeading title="Server sign-in" description="Admins only. Applies to everyone on this server." />
+        <SectionHeading title="Delete account" />
         <Card>
           <Method
-            icon={<IdentificationCardIcon />}
-            name="Single sign-on (OIDC)"
-            detail={sso ? (sso.linked ? `Signs in through ${ssoHost}.` : `Set up with ${ssoHost}. Sign in with it once to link your account.`) : "Let people sign in with your identity provider."}
-            status={sso && on()}
-            action={<Button onClick={() => show("sso")}>Configure</Button>}
+            icon={<TrashIcon />}
+            name="Delete your account"
+            detail={me?.role === "Owner" ? "You are the Owner. Transfer ownership to someone else in Server settings first." : "Deletes your sign-in methods and your access to every device. History keeps a record."}
+            action={<Button variant="secondary-destructive" disabled={!me || me.role === "Owner"} onClick={() => setDeleteAccountOpen(true)}>Delete account</Button>}
           />
         </Card>
       </section>
+      </div>
 
+      <UsernameDialog open={usernameOpen} onOpenChange={setUsernameOpen} current={me?.username ?? ""} onSave={username => actions.changeUsername(username)} />
+      <DeleteAccountDialog open={deleteAccountOpen} onOpenChange={setDeleteAccountOpen} own devices={ownDevices} username={me?.username ?? ""} name={me?.name ?? ""}
+        onDelete={typed => actions.deleteOwnAccount(typed)} />
+
+      <MethodDialog {...dialogProps("profile")}>{shown === "profile" && (primaryOwner ? <ProfileForm onDone={close} /> : member && <MemberProfileForm account={member} onDone={close}
+        onSaved={account => {
+          setMember(account);
+          // Not if the save was answered after this person signed out.
+          if (me && getState().me?.id === me.id) setState({ me: { ...getState().me!, name: account.name, initials: initialsOf(account.name) } });
+        }} />)}</MethodDialog>
       <MethodDialog {...dialogProps("password")}>{shown === "password" && <PasswordForm hasPassword={!!settings?.password} onDone={close} />}</MethodDialog>
       <MethodDialog {...dialogProps("passkey")}>{shown === "passkey" && <CredentialForm kind="passkey" onDone={close} />}</MethodDialog>
       <MethodDialog {...dialogProps("key")}>{shown === "key" && <CredentialForm kind="key" onDone={close} />}</MethodDialog>
       <MethodDialog {...dialogProps("totp")}>{shown === "totp" && <AuthenticatorForm onDone={close} />}</MethodDialog>
-      <MethodDialog {...dialogProps("sso")}>{shown === "sso" && <SsoForm onDone={close} />}</MethodDialog>
 
       <Dialog.Root open={renameOpen} onOpenChange={setRenameOpen}>
-        <Dialog size="base" className="p-8">
+        <Dialog size="base" className="max-h-[calc(100dvh-2rem)] overflow-y-auto p-8">
           <form
             className="grid gap-6"
             onSubmit={(e) => {
@@ -421,7 +470,6 @@ export function AccountPage() {
           >
             <div className="grid gap-1.5">
               <Dialog.Title className="text-lg font-semibold">Rename</Dialog.Title>
-              <Dialog.Description className="text-base text-kumo-subtle">Pick a name you'll recognise later.</Dialog.Description>
             </div>
             <Input label={req("Name")} value={draft} onChange={(e) => setDraft(e.currentTarget.value)} maxLength={64} required autoFocus />
             <div className="flex justify-end gap-2">
@@ -447,10 +495,10 @@ export function AccountPage() {
         open={totpOffOpen}
         onOpenChange={setTotpOffOpen}
         title="Turn off the authenticator app?"
-        description="Signing in with your password won't ask for a code any more."
+        description="Signing in won't ask for an app code any more."
         confirm="Turn off"
         onConfirm={() => actions.disableAuthenticator()}
       />
-    </AppShell>
+    </>
   );
 }

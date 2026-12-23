@@ -1,8 +1,39 @@
-# Foundation for source-based releases. Manual only. It builds from the pinned source and uploads
-# the result as a workflow artifact with checksums. It does not publish a GitHub release.
+# Source-based Windows release build. Manual only. It builds the engine, Remote Host and Remote Server from the
+# pinned source, bundles each app into a per-user NSIS installer and uploads the installers with
+# checksums as a workflow artifact. On a release branch it then prepares a draft GitHub release, which a
+# maintainer reviews and publishes. Nothing is published by the workflow itself.
 #
-# Not yet part of the build: the streaming engine. The engine is not integrated with the app, so
-# this builds the desktop host only. Extend it when the engine build is defined (see docs/engine.md).
+# The release channel comes from the branch the run is started on, never from an input:
+#   main          stable        v<version>                        a full release
+#   dev           dev          v<version>-dev.<run number>      a pre-release
+#   anything else development   no channel: built and uploaded, never signed or drafted
+# The build stamps the channel into the app (npm run host -- --channel-stamp) and the manifest, and the engine pin is
+# checked for the same branch: stable may only ship engine commits from remote-engine main
+# (.github/scripts/engine-pin.sh), so a stable build can never carry a dev engine.
+#
+# It also writes remote-release.json and remote-server-release.json, the manifests each app's update check requires.
+# Two jobs:
+# - build compiles everything and never sees the signing key. It writes the manifests unsigned, so a run
+#   from any branch works and never waits for the release environment. An unsigned manifest is one no
+#   copy of Remote treats as installable.
+# - sign runs only for main and dev, with one of two key sets. A run from main uses the GitHub Environment
+#   `release` (main only, required reviewer), which holds the stable keys; a run from dev uses
+#   `release-prerelease` (dev only, required reviewer), which holds the pre-release keys. Both name their
+#   secrets REMOTE_RELEASE_SIGNING_KEY and REMOTE_RELEASE_MLDSA65_SIGNING_KEY. Apps accept a stable release only when
+#   the stable keys signed it, and Dev releases only with the pre-release keys, so dev code can
+#   never produce a stable release. The environments' branch rules are what enforce this: branch checks in this file are
+#   a second line only, because anyone who can push a branch can rewrite this file there. sign derives the channel from
+#   github.ref_name before it reads anything from the branch, verifies the build's attestation, checks out the same
+#   commit, runs no npm install and no build, rebuilds the manifests from the built files, stops unless they match the ones
+#   build wrote and attested and name the derived channel, and replaces the artifact with the signed copy.
+#   Setup: docs/security.md#release-signing.
+# - draft creates a draft release tagged v<version> from the signed artifact (marked as a pre-release for Dev), never a published one: it uploads only the files it lists and fails (deleting the release) unless
+#   GitHub reports a draft. Publishing the draft, by a maintainer, creates the tag. See .github/release-manifest.mjs.
+#
+# The build is `npm run host -- --installer`, the same command used locally: it initializes the engine
+# submodule and its openh264 and opus submodules, builds remote-engine.exe with CMake (Visual Studio 2022)
+# and bundles it beside the app with ENGINE_COMMIT.txt. Remote Server's is `npm run build`, which stamps the channel
+# into the dashboard, then apps/server/desktop/scripts/bundle.mjs --installer.
 name: Release build
 
 on:
@@ -13,12 +44,30 @@ permissions:
 
 jobs:
   build:
-    runs-on: windows-latest
+    runs-on: windows-2022
     permissions:
       contents: read
       id-token: write
       attestations: write
     steps:
+      # The channel is derived from the branch only, so a run can't stamp a build with another branch's channel. It runs
+      # first, before npm ci or any other script from the branch.
+      - name: Release channel for this branch
+        id: channel
+        shell: bash
+        env:
+          BRANCH: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          RUN: ${{ github.run_number }}
+        run: |
+          case "$REF_TYPE/$BRANCH" in
+            branch/main) channel=stable; prerelease= ;;
+            branch/dev) channel=dev; prerelease="$RUN" ;;
+            *) channel=development; prerelease= ;;
+          esac
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
+          echo "Building the $channel channel from $BRANCH."
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: recursive
@@ -28,27 +77,260 @@ jobs:
           node-version: 26
           cache: npm
       - run: npm ci
-      - run: npm run build -w apps/desktop/ui
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: apps/desktop
-      - run: cargo build --release --locked
-        working-directory: apps/desktop
+          workspaces: |
+            apps/desktop
+            apps/server/desktop
+      # Same rule as CI: a stable (main) release only ships engine code from remote-engine main.
+      - name: Pinned engine commit is allowed for this branch
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET: ${{ github.ref_name }}
+        run: .github/scripts/engine-pin.sh "$TARGET"
+      - name: Build the engine and the installer
+        env:
+          # Every build embeds both key sets' public pins: stable releases verify only against the first pair, Dev releases only against the second.
+          REMOTE_RELEASE_PUBLIC_KEY: ${{ vars.REMOTE_RELEASE_PUBLIC_KEY }}
+          REMOTE_RELEASE_MLDSA65_PUBLIC_KEY: ${{ vars.REMOTE_RELEASE_MLDSA65_PUBLIC_KEY }}
+          REMOTE_PRERELEASE_PUBLIC_KEY: ${{ vars.REMOTE_PRERELEASE_PUBLIC_KEY }}
+          REMOTE_PRERELEASE_MLDSA65_PUBLIC_KEY: ${{ vars.REMOTE_PRERELEASE_MLDSA65_PUBLIC_KEY }}
+          REMOTE_CHANNEL_STAMP: ${{ steps.channel.outputs.channel }}
+          REMOTE_PRERELEASE: ${{ steps.channel.outputs.prerelease }}
+        run: npm run host -- --installer
+      - name: Build the Remote Server installer
+        env:
+          REMOTE_RELEASE_PUBLIC_KEY: ${{ vars.REMOTE_RELEASE_PUBLIC_KEY }}
+          REMOTE_RELEASE_MLDSA65_PUBLIC_KEY: ${{ vars.REMOTE_RELEASE_MLDSA65_PUBLIC_KEY }}
+          REMOTE_PRERELEASE_PUBLIC_KEY: ${{ vars.REMOTE_PRERELEASE_PUBLIC_KEY }}
+          REMOTE_PRERELEASE_MLDSA65_PUBLIC_KEY: ${{ vars.REMOTE_PRERELEASE_MLDSA65_PUBLIC_KEY }}
+          REMOTE_CHANNEL_STAMP: ${{ steps.channel.outputs.channel }}
+          REMOTE_PRERELEASE: ${{ steps.channel.outputs.prerelease }}
+        run: |
+          npm run build
+          node apps/server/desktop/scripts/bundle.mjs --installer
       - name: Collect and checksum
         shell: bash
         run: |
           mkdir out
-          cp apps/desktop/target/release/remote-host.exe out/
-          echo "$(git rev-parse HEAD:engine)" > out/ENGINE_COMMIT.txt
-          (cd out && sha256sum remote-host.exe ENGINE_COMMIT.txt > SHA256SUMS.txt)
+          cp apps/desktop/target/release/bundle/nsis/*-setup.exe out/
+          cp apps/server/desktop/target/release/bundle/nsis/Remote-Server_*-setup.exe out/
+          cp apps/desktop/target/installer/ENGINE_COMMIT.txt out/
+          test "$(tr -d '[:space:]' < out/ENGINE_COMMIT.txt)" = "$(git rev-parse HEAD:engine)"
+          (cd out && sha256sum *-setup.exe ENGINE_COMMIT.txt > SHA256SUMS.txt)
+          cat out/SHA256SUMS.txt
+      # Versions in both apps' tauri.conf.json, Cargo.toml and the dashboard's package.json must agree, or this fails.
+      # This job has no signing key, so the manifests are unsigned here. The sign job signs these same manifests, unless both
+      # public keys of the channel's key set are empty: then sign is skipped and this step warns that the build is unsigned.
+      - name: Write the release manifests
+        shell: bash
+        env:
+          REMOTE_RELEASE_SIGN_LATER: "1"
+          REMOTE_RELEASE_PUBLIC_KEY: ${{ vars.REMOTE_RELEASE_PUBLIC_KEY }}
+          REMOTE_RELEASE_MLDSA65_PUBLIC_KEY: ${{ vars.REMOTE_RELEASE_MLDSA65_PUBLIC_KEY }}
+          REMOTE_PRERELEASE_PUBLIC_KEY: ${{ vars.REMOTE_PRERELEASE_PUBLIC_KEY }}
+          REMOTE_PRERELEASE_MLDSA65_PUBLIC_KEY: ${{ vars.REMOTE_PRERELEASE_MLDSA65_PUBLIC_KEY }}
+          REMOTE_PRERELEASE: ${{ steps.channel.outputs.prerelease }}
+        run: |
+          node .github/release-manifest.mjs out
+          cat out/remote-release.json out/remote-server-release.json
       # Build attestations need a public repository (or GitHub Enterprise Cloud).
       - name: Attest build provenance
         if: github.event.repository.private == false
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: out/remote-host.exe
+          subject-path: |
+            out/*-setup.exe
+            out/remote-release.json
+            out/remote-server-release.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: remote-host-windows
+          name: remote-windows-installer
           path: out/
           if-no-files-found: error
+
+  # Skipped, without asking for an environment, on every other branch and when the channel's key set has no public key.
+  sign:
+    needs: build
+    if: (github.ref == 'refs/heads/main' && (vars.REMOTE_RELEASE_PUBLIC_KEY != '' || vars.REMOTE_RELEASE_MLDSA65_PUBLIC_KEY != '')) || (github.ref == 'refs/heads/dev' && (vars.REMOTE_PRERELEASE_PUBLIC_KEY != '' || vars.REMOTE_PRERELEASE_MLDSA65_PUBLIC_KEY != ''))
+    runs-on: ubuntu-24.04
+    # Stable keys only in `release` (main only); pre-release keys only in `release-prerelease` (dev).
+    environment: ${{ github.ref == 'refs/heads/main' && 'release' || 'release-prerelease' }}
+    permissions:
+      contents: read
+      attestations: read
+    steps:
+      # Derived from github.ref_name alone, first, before any file from the branch is read or run. What makes this
+      # trustworthy is the environments' branch rules, not this file (which the branch can rewrite): only a run from main
+      # can reach the stable keys in `release`. See docs/security.md#release-signing.
+      - name: Release channel for this branch
+        id: channel
+        shell: bash
+        env:
+          BRANCH: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          case "$REF_TYPE/$BRANCH" in
+            branch/main) channel=stable ;;
+            branch/dev) channel=dev ;;
+            *) echo "::error::Only main and dev releases are signed."; exit 1 ;;
+          esac
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: remote-windows-installer
+          path: out
+      # The installers and the unsigned manifests must be the ones this workflow built from this commit and branch on a
+      # GitHub-hosted runner, as the build job attested. Any mismatch fails the run before a key is used. Attestations
+      # need a public repository (or GitHub Enterprise Cloud), like the build job's attest step.
+      - name: Verify the build's attestation
+        if: github.event.repository.private == false
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          for file in out/*-setup.exe out/remote-release.json out/remote-server-release.json; do
+            gh attestation verify "$file" --repo "$REPO" --signer-workflow "$REPO/.github/workflows/release.yml" \
+              --source-digest "$SHA" --source-ref "$REF" --deny-self-hosted-runners
+          done
+      # The key reaches only this step. Each manifest must be byte for byte the one the build job wrote
+      # and attested, so this job signs nothing the build did not produce.
+      - name: Sign the release manifests
+        shell: bash
+        env:
+          CHANNEL: ${{ steps.channel.outputs.channel }}
+          REMOTE_RELEASE_PUBLIC_KEY: ${{ vars.REMOTE_RELEASE_PUBLIC_KEY }}
+          REMOTE_RELEASE_MLDSA65_PUBLIC_KEY: ${{ vars.REMOTE_RELEASE_MLDSA65_PUBLIC_KEY }}
+          REMOTE_PRERELEASE_PUBLIC_KEY: ${{ vars.REMOTE_PRERELEASE_PUBLIC_KEY }}
+          REMOTE_PRERELEASE_MLDSA65_PUBLIC_KEY: ${{ vars.REMOTE_PRERELEASE_MLDSA65_PUBLIC_KEY }}
+          REMOTE_RELEASE_SIGNING_KEY: ${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') && secrets.REMOTE_RELEASE_SIGNING_KEY || '' }}
+          REMOTE_RELEASE_MLDSA65_SIGNING_KEY: ${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') && secrets.REMOTE_RELEASE_MLDSA65_SIGNING_KEY || '' }}
+          # The same pre-release number as the build job, so both write the same manifest.
+          REMOTE_PRERELEASE: ${{ github.ref != 'refs/heads/main' && github.run_number || '' }}
+        run: |
+          manifests="remote-release.json remote-server-release.json"
+          for name in $manifests; do
+            cp "out/$name" "$RUNNER_TEMP/$name"
+            if [ "$(jq -r .channel "$RUNNER_TEMP/$name")" != "$CHANNEL" ]; then
+              echo "::error::$name isn't for the $CHANNEL channel this branch releases to."
+              exit 1
+            fi
+            rm -f "out/$name.sig" "out/$name.mldsa65.sig"
+          done
+          node .github/release-manifest.mjs out
+          for name in $manifests; do
+            cmp "$RUNNER_TEMP/$name" "out/$name"
+            if [ ! -s "out/$name.sig" ] || [ ! -s "out/$name.mldsa65.sig" ]; then
+              echo "::error::Both signatures are required. Store both signing keys as secrets of the $CHANNEL channel's environment. See docs/security.md#release-signing."
+              exit 1
+            fi
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: remote-windows-installer
+          path: out/
+          if-no-files-found: error
+          overwrite: true
+
+  # Prepares a draft release from the signed artifact, never a published one. Publishing the draft (a maintainer, on
+  # GitHub) creates the tag. Dev drafts are marked as pre-releases. It checks
+  # out no code and runs nothing from the branch; contents: write is the least permission that creates a release.
+  draft:
+    needs: sign
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      # Derived from github.ref_name alone, first, before any file from the branch is read or run. What makes this
+      # trustworthy is the environments' branch rules, not this file (which the branch can rewrite): only a run from main
+      # can reach the stable keys in `release`. See docs/security.md#release-signing.
+      - name: Release channel for this branch
+        id: channel
+        shell: bash
+        env:
+          BRANCH: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          case "$REF_TYPE/$BRANCH" in
+            branch/main) channel=stable ;;
+            branch/dev) channel=dev ;;
+            *) echo "::error::Only main and dev releases are signed."; exit 1 ;;
+          esac
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: remote-windows-installer
+          path: out
+      - name: Create the draft release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          GH_PROMPT_DISABLED: "1"
+          SHA: ${{ github.sha }}
+          CHANNEL: ${{ steps.channel.outputs.channel }}
+        run: |
+          set -euo pipefail
+          channel=$(jq -r .channel out/remote-release.json)
+          version=$(jq -r .version out/remote-release.json)
+          server="$(jq -r '.channel + " " + .version' out/remote-server-release.json)"
+          if [ "$server" != "$channel $version" ]; then
+            echo "::error::Remote Server's manifest is for $server, not $channel $version."
+            exit 1
+          fi
+          if [ "$channel" != "$CHANNEL" ]; then
+            echo "::error::The signed manifest is for $channel, but this branch releases $CHANNEL."
+            exit 1
+          fi
+          case "$channel/$version" in
+            stable/*-*) echo "::error::A stable release has no pre-release part: $version."; exit 1 ;;
+            stable/*) flags=() ;;
+            dev/*-dev.*) flags=(--prerelease) ;;
+            *) echo "::error::Unexpected channel $channel for $version."; exit 1 ;;
+          esac
+          case "$version" in *[!0-9A-Za-z.-]*) echo "::error::Invalid version $version."; exit 1 ;; esac
+          # Only these files are uploaded, whatever else the artifact holds.
+          files=("out/Remote-Host_${version}_x64-setup.exe" out/ENGINE_COMMIT.txt out/SHA256SUMS.txt out/remote-release.json \
+            out/remote-release.json.sig out/remote-release.json.mldsa65.sig "out/Remote-Server_${version}_x64-setup.exe" \
+            out/remote-server-release.json out/remote-server-release.json.sig out/remote-server-release.json.mldsa65.sig)
+          for file in "${files[@]}"; do test -s "$file"; done
+          if gh release view "v$version" > /dev/null 2>&1; then
+            echo "::error::A release v$version already exists."
+            exit 1
+          fi
+          # Both apps share one release and version. The links tell their downloads apart.
+          url="https://github.com/$GH_REPO/releases/download/v$version"
+          cat > notes.md <<NOTES
+          ## Download
+
+          - [**Remote Server**]($url/Remote-Server_${version}_x64-setup.exe) for one computer that stays on
+          - [**Remote Host**]($url/Remote-Host_${version}_x64-setup.exe) for each Windows PC you want to control
+
+          ## What it does
+
+          - Control your Windows PCs from any browser
+          - Low latency video and sound
+          - Files, terminal, restart and wake
+          - Passkeys, invited users and access per device
+          - Self-hosted, with signed updates
+          NOTES
+          gh release create "v$version" --draft "${flags[@]}" --target "$SHA" --title "Remote $version" \
+            --notes-file notes.md "${files[@]}"
+          # Pinned: this job only ever leaves a draft. Anything else is deleted and fails the run.
+          if [ "$(gh release view "v$version" --json isDraft --jq .isDraft)" != "true" ]; then
+            gh release delete "v$version" --yes
+            echo "::error::v$version was not created as a draft, so it was deleted."
+            exit 1
+          fi

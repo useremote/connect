@@ -1,32 +1,33 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Remote",
-  "version": "0.1.0",
+  "productName": "Remote Host",
+  "version": "1.0.0",
   "identifier": "dev.remote.host",
-  "build": {
-    "frontendDist": "ui/dist"
-  },
+  "mainBinaryName": "Remote",
   "app": {
-    "windows": [
-      {
-        "label": "main",
-        "title": "Remote",
-        "width": 960,
-        "height": 680,
-        "minWidth": 560,
-        "minHeight": 420,
-        "center": true,
-        "decorations": false,
-        "shadow": true,
-        "backgroundColor": "#000000"
-      }
-    ],
-    "security": {
-      "csp": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src ipc: http://ipc.localhost; base-uri 'none'; form-action 'none'; object-src 'none'"
-    }
+    "windows": [],
+    "withGlobalTauri": false
   },
   "bundle": {
-    "active": false,
-    "icon": ["icons/icon.ico"]
+    "active": true,
+    "targets": [
+      "nsis"
+    ],
+    "icon": [
+      "icons/icon.ico"
+    ],
+    "publisher": "Remote",
+    "shortDescription": "Remote Host",
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "displayLanguageSelector": false,
+        "installerIcon": "icons/icon.ico",
+        "installerHooks": "installer-hooks.nsh"
+      },
+      "webviewInstallMode": {
+        "type": "skip"
+      }
+    }
   }
 }

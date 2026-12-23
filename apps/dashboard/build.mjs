@@ -1,12 +1,19 @@
 // Builds the Remote dashboard into dist/.
 //   node build.mjs          production build
 //   node build.mjs --serve  rebuild on change and serve the app and its auth API on http://localhost:5173
+//   --channel-stamp <stable|dev|development> [--prerelease <N>]
+//                           what the build is made as, written to dist/build-info.json with its version (1.2.3, or
+//                           1.2.3-dev.N). Also REMOTE_CHANNEL_STAMP and REMOTE_PRERELEASE. Without either, a checkout
+//                           of a release tag (v1.2.3 or v1.2.3-dev.N) is stamped as that release,
+//                           a build on the dev branch as dev (packages/shared/local-stamp.mjs), and anything else
+//                           is a development build, which is never offered updates.
 import * as esbuild from "esbuild";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { copyFile, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
+import { localStamp } from "../../packages/shared/local-stamp.mjs";
 
 const serve = process.argv.includes("--serve");
 const root = new URL(".", import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1");
@@ -54,16 +61,42 @@ async function buildCss(metafile) {
   return name;
 }
 
+// The build stamp: what this build is and which release channel it came from (server/config.ts reads it).
+async function buildStamp() {
+  const { channelOfVersion, stampVersion } = await import("../../packages/shared/releases.ts");
+  const base = JSON.parse(await readFile(join(root, "package.json"), "utf8")).version;
+  const flag = (name) => {
+    const i = process.argv.indexOf(name);
+    return i > 0 ? process.argv[i + 1] : undefined;
+  };
+  const channel = flag("--channel-stamp") ?? process.env.REMOTE_CHANNEL_STAMP;
+  const prerelease = flag("--prerelease") ?? process.env.REMOTE_PRERELEASE;
+  if (channel) return { channel, version: stampVersion(base, channel, prerelease) };
+  if (serve) return { channel: "development", version: base };
+  try {
+    const tags = execFileSync("git", ["tag", "--points-at", "HEAD"], { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).split(/\s+/);
+    for (const tag of tags) {
+      const version = tag.replace(/^v/, "");
+      const channel = channelOfVersion(tag);
+      if (tag.startsWith("v") && channel && version.split("-")[0] === base) return { channel, version };
+    }
+  } catch {}
+  const local = localStamp(root);
+  return { channel: local.channel, version: stampVersion(base, local.channel, local.prerelease) };
+}
+const stamp = await buildStamp();
+const brand = "Remote";
+
 async function writeHtml(jsName, cssName, preload = []) {
   const html = `<!doctype html>
-<html lang="en" data-mode="dark" data-theme="kumo">
+<html lang="en" data-mode="dark" data-theme="kumo" data-build-channel="${stamp.channel}">
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="color-scheme" content="dark">
     <meta name="theme-color" content="#000000">
     <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; media-src 'self' blob:; base-uri 'none'; form-action 'self'; object-src 'none'">
-    <title>Remote</title>
+    <title>${brand}</title>
     <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
     <link rel="preload" href="/assets/inter.woff2" as="font" type="font/woff2" crossorigin>
     <link rel="stylesheet" href="/assets/${cssName}">
@@ -125,14 +158,24 @@ const options = {
   logLevel: "warning",
 };
 
+// The worker Firefox decodes and draws the stream in (src/lib/video-pipeline.ts), one file of its own. The app is told
+// its name, which changes with its contents like every other asset's.
+const worker = { ...options, entryPoints: { "video-worker": join(root, "src/lib/video-worker.ts") }, splitting: false, plugins: [] };
+const named = (url) => ({ ...options, define: { ...options.define, REMOTE_VIDEO_WORKER: JSON.stringify(url) } });
+
 await rm(dist, { recursive: true, force: true });
 await mkdir(assets, { recursive: true });
 await copyStatic();
+await writeFile(join(dist, "build-info.json"), JSON.stringify(stamp, null, 2) + "\n");
+console.log(`Remote dashboard ${stamp.version} (${stamp.channel})`);
 
 if (!serve) {
-  const result = await esbuild.build(options);
+  const built = await esbuild.build(worker);
+  const file = Object.keys(built.metafile.outputs).find((f) => f.endsWith(".js"));
+  const result = await esbuild.build(named("/assets/" + file.split("/").pop()));
   const outputs = result.metafile.outputs;
-  const [entry, meta] = Object.entries(outputs).find(([, o]) => o.entryPoint);
+  // Lazily loaded pages are entry points too, in whatever order their hashes give: pick the app's own.
+  const [entry, meta] = Object.entries(outputs).find(([, o]) => o.entryPoint?.replace(/\\/g, "/").endsWith("src/main.tsx"));
   const base = (f) => f.split("/").pop();
   // Preload what the entry imports up front, so chunks fetch in parallel instead of in a waterfall.
   const preload = meta.imports.filter((i) => i.kind === "import-statement").map((i) => base(i.path));
@@ -168,11 +211,14 @@ if (!serve) {
     },
   };
   await writeHtml("app.js", "app.css");
-  const ctx = await esbuild.context({ ...options, plugins: [trimPhosphor, rebuildCss] });
+  await (await esbuild.context(worker)).watch();
+  const ctx = await esbuild.context({ ...named("/assets/video-worker.js"), plugins: [trimPhosphor, rebuildCss] });
   await ctx.watch();
   // The auth server serves dist/ too, so the pages and /api share one origin, as in production.
   const { config } = await import("./server/config.ts");
+  const { prepareDataDir } = await import("./server/data-dir.ts");
   const { startServer } = await import("./server/app.ts");
+  prepareDataDir(config.authFile);
   await startServer({ dev: true });
   console.log(`Remote dashboard on ${config.origin}`);
 }

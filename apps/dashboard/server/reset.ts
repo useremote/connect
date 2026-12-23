@@ -2,7 +2,26 @@
 //   npm run reset-passkeys -- --yes
 // It removes the account and every sign-in method and session. The first person to complete setup becomes the owner.
 import { config } from "./config.ts";
+import { DataError, LockHeld, activityFile, checkActivitySchema, checkAuthSchema, prepareDataDir } from "./data-dir.ts";
 import { changeCredentials, load } from "./store.ts";
+
+// Never rewrite data from a newer dashboard. With no dashboard running, take the data folder as a server would (lock,
+// schema checks, migration), so none starts while this runs. While one runs here it holds the folder and has already
+// checked and migrated the file: check the schema only, and write through the same per-write lock (store.ts), so
+// resetting a running dashboard still works.
+try {
+  try {
+    prepareDataDir(config.authFile);
+  } catch (e) {
+    if (!(e instanceof LockHeld)) throw e;
+    checkAuthSchema(config.authFile);
+    checkActivitySchema(activityFile(config.authFile));
+  }
+} catch (e) {
+  if (!(e instanceof DataError)) throw e;
+  console.error(e.message);
+  process.exit(1);
+}
 
 if (!process.argv.includes("--yes")) {
   const { owner, passkeys } = load();
@@ -15,11 +34,12 @@ changeCredentials(load().revision, (d) => {
   d.passkeys = [];
   d.password = null;
   d.totp = null;
-  d.sso = null;
   d.sessions = {};
   d.devices = [];
+  delete d.devicePolicies;
+  delete d.removedDevices;
   d.grants = [];
+  d.members = [];
   d.server = {};
-  delete d.hostKey;
 });
 console.log(`Done. Open ${config.origin} to create the new account.`);

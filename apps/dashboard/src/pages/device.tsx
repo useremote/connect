@@ -1,27 +1,70 @@
 import { useEffect, useState } from "react";
-import { Badge } from "@cloudflare/kumo/components/badge";
 import { Button } from "@cloudflare/kumo/components/button";
 import { Empty } from "@cloudflare/kumo/components/empty";
-import { Input } from "@cloudflare/kumo/components/input";
+import { Switch } from "@cloudflare/kumo/components/switch";
+import { Badge } from "@cloudflare/kumo/components/badge";
 import { Meter } from "@cloudflare/kumo/components/meter";
 import { Tabs } from "@cloudflare/kumo/components/tabs";
 import { Text } from "@cloudflare/kumo/components/text";
-import { Tooltip } from "@cloudflare/kumo/components/tooltip";
-import { PencilSimpleIcon, SunHorizonIcon } from "@phosphor-icons/react";
+import { call } from "../lib/remote-backend";
+import { colorCapabilities, type DecoderReport } from "@remote/engine-client";
+import { decoderReport } from "../lib/stream";
 import type { Device, DeviceSettings } from "../lib/types";
 import { defaultDeviceSettings, normalizeSettings } from "../lib/types";
-import { deviceFields } from "../lib/settings";
+import { deviceFields, type Field } from "../lib/settings";
 import { navigate } from "../lib/router";
-import { actions, openDialog, useStore } from "../lib/store";
+import { actions, openDialog, toasts, useStore } from "../lib/store";
 import { deviceIcon } from "../lib/icons";
-import { Card, Meta, PinToggle, Row, SearchInput, SettingRow, SettingsSearchScope, SettingsSection, StatusBadge } from "../components/common";
+import { AdvancedSection, Card, DashboardRefreshButton, LocalTimestamp, Meta, PinToggle, Row, SaveBar, SettingRow, SettingsSection, StatusBadge } from "../components/common";
 import { DeviceMenu } from "../components/dialogs";
 import { ScopeSettings } from "../components/scope-settings";
 import { AppShell } from "../components/shell";
-import { ConnectButton } from "./devices";
+import { DeviceAction } from "../components/device-action";
+import { DeviceActivity, useTerminals } from "../components/device-activity";
+import { PeopleWithAccess } from "../components/people-access";
+import { DevicePolicySettings, policyFrom, policyValues, type PolicyKey, type PolicyValues } from "../components/device-policy";
+import { DeviceExpiry } from "../components/device-expiry";
+import { PermissionPromptCode } from "../components/permission-prompts";
+import { connectUnavailable } from "./connect";
+import { FileManager } from "./files";
 
-function DeviceHeader({ device, tab }: { device: Device; tab: "overview" | "settings" }) {
+type DeviceTab = "overview" | "files" | "terminal" | "settings";
+
+/**
+ * Whether a terminal can be offered for this device: to the Owner, Admins and Users who were given it (the server
+ * says which in `device.terminal`). The tab stays out while the answer is unknown, and goes away when someone turned
+ * the terminal off, either in this server's settings or on the computer.
+ */
+function useTerminalTab(id: string, owner: boolean) {
+  const [state, setState] = useState<"unknown" | "on" | "off">("unknown");
+  useEffect(() => {
+    if (!owner) return;
+    let live = true;
+    call<{ available: boolean; reason?: string }>("GET", `/api/devices/${id}/terminal`).then(
+      r => live && setState(!r.available && /^(Hosting|The terminal) is turned off/i.test(r.reason ?? "") ? "off" : "on"),
+      () => live && setState("on"),
+    );
+    return () => { live = false; };
+  }, [id, owner]);
+  return owner && state === "on";
+}
+
+export const filesAllowed = (device: Device) => device.policy?.privacy.files !== false;
+
+export function DeviceHeader({ device, tab }: { device: Device; tab: DeviceTab }) {
+  // People who manage a device have its files and settings; others only what their access includes.
+  const files = !!device.manages || device.fileTransfer === true;
+  const terminal = useTerminalTab(device.id, device.terminal === true);
   const Icon = deviceIcon(device.type);
+  // A tab appears only when it is allowed, except the one you are on.
+  const tabs = [
+    { value: "overview", label: "Overview" },
+    // Offered to whoever has file transfer; the tab says why files are unavailable when they are.
+    ...(files ? [{ value: "files", label: "Files" }] : []),
+    ...(terminal || tab === "terminal" ? [{ value: "terminal", label: "Terminal" }] : []),
+    ...(device.manages ? [{ value: "settings", label: "Settings" }] : []),
+  ];
+  const paths: Record<string, string> = { overview: "", files: "/files", terminal: "/terminal", settings: "/settings" };
   return (
     <>
       <div className="flex flex-wrap items-start justify-between gap-4">
@@ -31,10 +74,6 @@ function DeviceHeader({ device, tab }: { device: Device; tab: "overview" | "sett
             <Text as="h1" variant="heading" size="lg" truncate DANGEROUS_className="text-2xl leading-8">
               {device.name}
             </Text>
-            {device.access === "full" && <Tooltip
-              content="Edit name and icon"
-              render={<Button variant="ghost" size="sm" shape="square" aria-label={`Edit ${device.name}`} icon={<PencilSimpleIcon />} onClick={() => openDialog("edit-device", { deviceId: device.id })} />}
-            />}
             <StatusBadge status={device.status} />
           </div>
           <Meta>
@@ -44,21 +83,19 @@ function DeviceHeader({ device, tab }: { device: Device; tab: "overview" | "sett
           </Meta>
         </div>
         <div className="flex items-center gap-2">
+          {tab === "overview" && <DashboardRefreshButton />}
           <PinToggle size="base" pinned={device.pinned} name={device.name} onToggle={() => actions.togglePin(device.id)} />
           <DeviceMenu device={device} trigger="secondary" />
-          {tab === "overview" && <ConnectButton device={device} />}
+          {(tab === "overview" || tab === "files") && <DeviceAction device={device} />}
         </div>
       </div>
-      <Tabs
+      {tabs.length > 1 && <Tabs
         variant="underline"
         value={tab}
-        onValueChange={(v) => navigate(v === "overview" ? `/devices/${device.id}` : `/devices/${device.id}/settings`)}
-        tabs={[
-          { value: "overview", label: "Overview" },
-          { value: "settings", label: "Settings" },
-        ]}
+        onValueChange={(v) => navigate(`/devices/${device.id}${paths[v] ?? ""}`)}
+        tabs={tabs}
         listClassName="w-full border-b border-kumo-line"
-      />
+      />}
     </>
   );
 }
@@ -66,153 +103,218 @@ function DeviceHeader({ device, tab }: { device: Device; tab: "overview" | "sett
 function NotFound() {
   return (
     <AppShell crumbs={[{ label: "Devices", href: "/devices" }, { label: "Not found" }]}>
-      <Empty title="This device isn't on the server" description="It may have been removed." contents={<Button onClick={() => navigate("/devices")}>Back to devices</Button>} />
+      <Empty title="This device isn't on the server" contents={<Button onClick={() => navigate("/devices")}>Back to devices</Button>} />
     </AppShell>
   );
 }
 
-function HealthMeter({ label, value, display }: { label: string; value: number; display: string }) {
+function HealthMeter({ label, value }: { label: string; value: number }) {
   return (
     <Meter
       label={label}
       value={value}
-      customValue={display}
+      customValue={`${value}%`}
       indicatorClassName={value >= 85 ? "from-kumo-warning via-kumo-warning to-kumo-warning" : undefined}
     />
   );
 }
 
+function percentage(value: number | undefined) {
+  return typeof value === "number" && value >= 0 && value <= 100 ? value : undefined;
+}
+
+function formatUptime(seconds: number | undefined) {
+  if (seconds === undefined || !Number.isFinite(seconds) || seconds < 0) return;
+  const days = Math.floor(seconds / 86400);
+  const hours = Math.floor((seconds % 86400) / 3600);
+  const minutes = Math.floor((seconds % 3600) / 60);
+  if (days > 0) return `${days}d ${hours}h`;
+  if (hours > 0) return `${hours}h ${minutes}m`;
+  if (minutes > 0) return `${minutes}m`;
+  return `${Math.floor(seconds)}s`;
+}
+
+function Detail({ label, children, stacked }: { label: string; children: React.ReactNode; stacked?: boolean }) {
+  return (
+    <Row className={stacked ? "flex-col items-start gap-1 text-base" : "flex-wrap justify-between gap-y-1 text-base"}>
+      <span className="text-kumo-subtle">{label}</span>
+      <span className="min-w-0 break-words">{children}</span>
+    </Row>
+  );
+}
+
 export function DeviceOverviewPage({ id }: { id: string }) {
   const device = useStore((s) => s.devices.find((d) => d.id === id));
+  const terminals = useTerminals(!!device?.terminal);
   if (!device) return <NotFound />;
-  const h = device.health;
-  const online = device.status !== "offline" && h;
+  const offline = device.status === "offline";
+  const availability = connectUnavailable(device);
+  const health = offline ? undefined : device.health;
+  const cpu = percentage(health?.cpu);
+  const memory = percentage(health?.memory);
+  const running = formatUptime(health?.uptime);
+  const hasMeters = cpu !== undefined || memory !== undefined;
+  const hasLastSeen = Number.isFinite(Date.parse(device.lastUsed));
+  const displays = device.displays ?? [];
   return (
     <AppShell crumbs={[{ label: "Devices", href: "/devices" }, { label: device.name }]}>
       <DeviceHeader device={device} tab="overview" />
-      <div className="grid gap-6 lg:grid-cols-[1fr_300px]">
-        <div className="grid content-start gap-6">
-          <section className="grid grid-cols-[minmax(0,1fr)] gap-2.5">
-            <Text as="h2" variant="heading">
-              Health
-            </Text>
-            <Card>
-              {online ? (
-                <div className="grid gap-x-6 gap-y-4 px-5 py-4 sm:grid-cols-2">
-                  <HealthMeter label="CPU" value={h.cpu} display={`${h.cpu}%`} />
-                  <HealthMeter label="Memory" value={(h.memory[0] / h.memory[1]) * 100} display={`${h.memory[0]} of ${h.memory[1]} GB`} />
-                  <HealthMeter label="Disk" value={(h.disk[0] / h.disk[1]) * 100} display={`${h.disk[0]} of ${h.disk[1]} ${h.disk[2]}`} />
-                  {h.gpu ? (
-                    <HealthMeter label="GPU" value={h.gpu.load} display={`${h.gpu.load}%, ${h.gpu.note}`} />
-                  ) : (
-                    <HealthMeter label="Temperature" value={parseInt(device.details.find((x) => x[0] === "Temperature")?.[1] ?? "0")} display={device.details.find((x) => x[0] === "Temperature")?.[1] ?? ""} />
-                  )}
-                </div>
-              ) : (
-                <Empty
-                  size="sm"
-                  icon={<SunHorizonIcon size={24} className="text-kumo-subtle" />}
-                  title={`Health shows up when ${device.name} is online.`}
-                  contents={
-                    <Button icon={<SunHorizonIcon />} onClick={() => openDialog("wake", { deviceId: device.id })}>
-                      Wake
-                    </Button>
-                  }
-                  className="py-8"
-                />
-              )}
-            </Card>
-          </section>
-          <section className="grid grid-cols-[minmax(0,1fr)] gap-2.5">
-            <Text as="h2" variant="heading">
-              Recent activity
-            </Text>
-            <Card>
-              {device.activity.map(([text, when]) => (
-                <Row key={text + when} className="justify-between">
-                  <span className="text-base text-kumo-default">{text}</span>
-                  <span className="shrink-0 text-base text-kumo-subtle">{when}</span>
-                </Row>
-              ))}
-            </Card>
-          </section>
-        </div>
-        <section className="grid content-start gap-2.5">
-          <Text as="h2" variant="heading">
-            Details
-          </Text>
+      {offline ? (
+        <p className="text-base text-kumo-subtle">
+          Offline{hasLastSeen && <>, last seen <LocalTimestamp timestamp={device.lastUsed} /></>}. Open Remote Host on it and check its connection.
+        </p>
+      ) : availability && <p className="text-base text-kumo-subtle">{availability}</p>}
+      <PermissionPromptCode device={device} />
+      <DeviceActivity device={device} terminals={terminals} />
+      {device.manages && <PeopleWithAccess device={device} />}
+      {device.manages && (
+        <Card>
+          <SettingRow label="Online and offline alerts" help="Show a message in this dashboard when it comes online or goes offline.">
+            <Switch aria-label="Online and offline alerts" checked={!!device.organization?.notify}
+              onCheckedChange={notify => void actions.editDevice(device.id, device.name, device.type, { group: "", notes: "", ...device.organization, notify })} />
+          </SettingRow>
+        </Card>
+      )}
+      <section className="grid min-w-0 content-start gap-2.5">
+        <Text as="h2" variant="heading">Details</Text>
+        <Card>
+          {hasMeters ? (
+            <div className="grid gap-x-6 gap-y-4 px-5 py-4 sm:grid-cols-2">
+              {cpu !== undefined && <HealthMeter label="CPU" value={cpu} />}
+              {memory !== undefined && <HealthMeter label="Memory" value={memory} />}
+            </div>
+          ) : (
+            <Detail label="CPU and memory"><span className="text-kumo-subtle">{offline ? "Offline" : "Not reported"}</span></Detail>
+          )}
+          {device.details.map(([key, value]) => <Detail key={key} label={key}>{value}</Detail>)}
+          {health && <Detail label="Sharing"><Badge variant={health.enabled ? "success" : "neutral"}>{health.enabled ? "On" : "Off"}</Badge></Detail>}
+          {running && <Detail label="Running for">{running}</Detail>}
+          {displays.length > 0 && (
+            <Detail label="Displays">
+              <ul className="space-y-1.5 text-right">
+                {displays.map(display => (
+                  <li key={display.id}>
+                    {display.label}
+                    {display.resolution && <span className="text-kumo-subtle">, {display.resolution}</span>}
+                  </li>
+                ))}
+              </ul>
+            </Detail>
+          )}
+        </Card>
+      </section>
+      {device.activity.length > 0 && (
+        <section className="grid min-w-0 content-start gap-2.5">
+          <Text as="h2" variant="heading">Recent activity</Text>
           <Card>
-            {device.details.map(([k, v, tone]) => (
-              <Row key={k} className="justify-between">
-                <span className="text-base text-kumo-subtle">{k}</span>
-                {tone === "warning" ? <Badge variant="warning">{v}</Badge> : <span className="text-right text-base text-kumo-default">{v}</span>}
+            {device.activity.map(([text, when]) => (
+              <Row key={text + when} className="flex-wrap justify-between gap-y-1 text-base">
+                <span>{text}</span>
+                {Number.isFinite(Date.parse(when)) && (
+                  <span className="text-kumo-subtle"><LocalTimestamp timestamp={when} /></span>
+                )}
               </Row>
             ))}
           </Card>
         </section>
-      </div>
+      )}
     </AppShell>
   );
 }
 
-const generalLabels = ["Device name"];
-const dangerLabels = ["Remove from this server"];
-
-export function DeviceSettingsPage({ id }: { id: string }) {
-  const owner = useStore(s => s.me?.role === "Admin");
+export function DeviceFilesPage({ id }: { id: string }) {
   const device = useStore((s) => s.devices.find((d) => d.id === id));
-  const [draft, setDraft] = useState<DeviceSettings | undefined>(device && normalizeSettings(defaultDeviceSettings, device.settings));
-  const [name, setName] = useState(device?.name ?? "");
-  const [query, setQuery] = useState("");
-  useEffect(() => {
-    setDraft(device && normalizeSettings(defaultDeviceSettings, device.settings));
-    setName(device?.name ?? "");
-  }, [device?.id, device?.name, device?.settings]);
-  if (!device || !draft) return <NotFound />;
-
-  if (device.access !== "full") return (
-    <AppShell crumbs={[{ label: "Devices", href: "/devices" }, { label: device.name }]}>
-      <DeviceHeader device={device} tab="settings" />
-      <ScopeSettings fields={[]} values={{}} query="" onChange={() => {}} />
+  const allowed = !!device?.manages || device?.fileTransfer === true;
+  if (!device) return <NotFound />;
+  if (!allowed) return <DeviceOverviewPage id={id} />;
+  return (
+    <AppShell crumbs={[{ label: "Devices", href: "/devices" }, { label: device.name }, { label: "Files" }]}>
+      <DeviceHeader device={device} tab="files" />
+      <FileManager key={device.id} id={device.id} name={device.name} />
     </AppShell>
   );
+}
+
+// Video and sound settings most people never touch. The display is chosen while connected, and hidden-tab handling is
+// automatic, so neither has a control here.
+const advancedFields: Field[] = deviceFields
+  .filter(f => !["displayId", "focus_throttle", "mute_host_audio"].includes(f.key))
+  .map(f => ({ ...f, section: f.section === "Sound" ? "Sound" : "Video" }));
+
+export function DeviceSettingsPage({ id }: { id: string }) {
+  const device = useStore((s) => s.devices.find((d) => d.id === id));
+  const viewer = useStore(s => s.sessionSettings[id] ?? s.sessionDefaults);
+  const [draft, setDraft] = useState<DeviceSettings | undefined>(device && normalizeSettings(defaultDeviceSettings, device.settings));
+  const [policy, setPolicy] = useState<PolicyValues | undefined>(device && policyValues(device));
+  const [saving, setSaving] = useState(false);
+  const [decoders, setDecoders] = useState<DecoderReport>();
+  useEffect(() => {
+    let live = true;
+    void decoderReport(Math.round(innerWidth * devicePixelRatio), Math.round(innerHeight * devicePixelRatio),
+      viewer.stream_fps || 60, viewer.stream_bitrate).then(report => { if (live) setDecoders(report); });
+    return () => { live = false; };
+  }, [viewer.stream_fps, viewer.stream_bitrate]);
+  useEffect(() => {
+    setDraft(device && normalizeSettings(defaultDeviceSettings, device.settings));
+  }, [device?.id, device?.settings]);
+  useEffect(() => setPolicy(device && policyValues(device)), [device?.id, device?.policy]);
+  if (!device || !draft || !policy) return <NotFound />;
+  if (!device.manages) return <DeviceOverviewPage id={id} />;
+
+  const color = colorCapabilities(draft, device.health?.codecs, decoders);
+  const colorReason = (host: boolean, browser: boolean, feature: string) =>
+    !device.health?.codecs ? "Turn the device on to check what it can do."
+      : !host ? `The selected encoder and codec cannot stream ${feature}.`
+      : !decoders ? "Checking browser support."
+      : !browser ? `This browser cannot decode ${feature}.` : undefined;
+  const colorReasons = {
+    hdr_enabled: colorReason(color.hdrHost.length > 0, color.hdr.length > 0, "HDR"),
+    chroma_444_enabled: colorReason(color.chromaHost, color.chroma, "4:4:4 video"),
+  };
   const saved = normalizeSettings(defaultDeviceSettings, device.settings);
-  const dirty = name !== device.name || (Object.keys(draft) as (keyof DeviceSettings)[]).some((k) => draft[k] !== saved[k]);
+  const savedPolicy = policyValues(device);
+  const deviceChanged = (Object.keys(draft) as (keyof DeviceSettings)[]).some((k) => draft[k] !== saved[k]);
+  const policyChanged = (Object.keys(policy) as PolicyKey[]).some(k => policy[k] !== savedPolicy[k]);
+
+  async function save() {
+    if (!device || !draft || !policy) return;
+    setSaving(true);
+    let ok = true;
+    if (deviceChanged) ok = (await actions.saveDeviceSettings(device.id, draft, device.name, true)) && ok;
+    if (policyChanged) ok = (await actions.saveDevicePolicy(device.id, policyFrom(policy), true)) && ok;
+    setSaving(false);
+    if (ok) toasts.add({ title: "Settings saved", timeout: 5000 });
+  }
 
   return (
-    <AppShell crumbs={[{ label: "Devices", href: "/devices" }, { label: device.name }]}>
+    <AppShell crumbs={[{ label: "Devices", href: "/devices" }, { label: device.name, href: `/devices/${device.id}` }, { label: "Settings" }]}>
       <DeviceHeader device={device} tab="settings" />
-      <SearchInput label="Search device settings" value={query} onChange={setQuery} className="w-full max-w-80" />
-      <SettingsSearchScope query={query}>
-        <SettingsSection title="General" labels={generalLabels}>
-          <SettingRow label="Device name">
-            <Input aria-label="Device name" className="w-56" value={name} onChange={(e) => setName(e.currentTarget.value)} />
+      <div className="grid w-full max-w-[800px] grid-cols-[minmax(0,1fr)] gap-8">
+        <SettingsSection title="General">
+          <SettingRow label="Name and icon">
+            <Button onClick={() => openDialog("edit-device", { deviceId: device.id })}>Edit</Button>
+          </SettingRow>
+          <DeviceExpiry device={device} />
+          <SettingRow label="Require session approval" help="Each session waits until someone who manages this device approves it.">
+            <Switch aria-label="Require session approval" checked={policy.requireApproval} onCheckedChange={on => setPolicy(p => p && { ...p, requireApproval: on })} />
+          </SettingRow>
+          <SettingRow label="Mute the device while connected">
+            <Switch aria-label="Mute the device while connected" checked={draft.mute_host_audio} onCheckedChange={on => setDraft(d => d && { ...d, mute_host_audio: on })} />
           </SettingRow>
         </SettingsSection>
-      </SettingsSearchScope>
-      <ScopeSettings fields={deviceFields} values={draft} query={query} onChange={(k, v) => setDraft({ ...draft, [k]: v })} />
-      {owner && <SettingsSearchScope query={query}>
-        <SettingsSection title="Danger zone" labels={dangerLabels}>
-          <SettingRow label="Remove from this server">
-            <Button variant="secondary-destructive" onClick={() => openDialog("remove", { deviceId: device.id })}>
-              Remove device
-            </Button>
+        <AdvancedSection>
+          <ScopeSettings fields={advancedFields} gpus={device.health?.codecs?.gpus} disabledReasons={colorReasons} values={draft}
+            onChange={(k, v) => setDraft(d => d && { ...d, [k]: v })} defaults={defaultDeviceSettings} onResetMany={entries => setDraft(d => d && { ...d, ...entries })} />
+          <DevicePolicySettings values={policy} onChange={(key, on) => setPolicy(p => p && { ...p, [key]: on })} />
+        </AdvancedSection>
+        <SettingsSection title="Remove device">
+          <SettingRow label="Remove from this server" help="Any active session ends. It has to be paired again to come back.">
+            <Button variant="secondary-destructive" onClick={() => openDialog("remove", { deviceId: device.id })}>Remove device</Button>
           </SettingRow>
         </SettingsSection>
-      </SettingsSearchScope>}
-      <div className="flex justify-end gap-2">
-        <Button
-          disabled={!dirty}
-          onClick={() => {
-            setDraft(saved);
-            setName(device.name);
-          }}
-        >
-          Cancel
-        </Button>
-        <Button variant="primary" disabled={!dirty} onClick={() => actions.saveDeviceSettings(device.id, draft, name)}>
-          Save changes
-        </Button>
+        <SaveBar dirty={deviceChanged || policyChanged} saving={saving}
+          onSave={() => void save()}
+          onDiscard={() => { setDraft(saved); setPolicy(savedPolicy); }} />
       </div>
     </AppShell>
   );

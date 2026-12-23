@@ -1,25 +1,27 @@
 {
   "name": "remote-dashboard",
   "private": true,
-  "version": "0.1.0",
+  "version": "1.0.0",
   "type": "module",
   "scripts": {
     "build": "node build.mjs",
     "dev": "node build.mjs --serve",
     "start": "node server/main.ts",
     "reset-passkeys": "node server/reset.ts",
+    "demo-user": "node server/demo-user.ts",
     "check": "tsc --noEmit && tsc -p server"
   },
   "dependencies": {
     "@cloudflare/kumo": "2.20.0",
     "@fontsource-variable/inter": "5.3.1",
+    "@peculiar/asn1-schema": "2.11.1",
+    "@peculiar/asn1-x509": "2.11.1",
     "@phosphor-icons/react": "2.1.10",
     "@remote/engine-client": "*",
     "@remote/shared": "*",
     "@remote/ui": "*",
     "@simplewebauthn/browser": "14.2.0",
     "@simplewebauthn/server": "14.2.0",
-    "nodemailer": "10.6.6",
     "preact": "11.3.0",
     "qrcode": "1.5.4",
     "react": "19.3.1",
@@ -29,7 +31,6 @@
   "devDependencies": {
     "@tailwindcss/cli": "4.3.5",
     "@types/node": "26.6.12",
-    "@types/nodemailer": "8.0.2",
     "@types/qrcode": "1.5.6",
     "@types/react": "19.3.3",
     "@types/react-dom": "19.3.0",

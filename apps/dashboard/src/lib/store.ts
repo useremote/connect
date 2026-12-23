@@ -9,71 +9,32 @@ import {
   defaultServerSettings,
   defaultSessionSettings,
   normalizeSettings,
-  type AuditEvent,
-  type AuthSettings,
   type SignInMethods,
-  type SsoConfig,
   type Device,
+  type DevicePersonEdit,
+  type DevicePolicy,
   type DeviceSettings,
   type DeviceType,
-  type HistoryEntry,
+  type PersonalSettings,
   type Me,
-  type Passkey,
-  type ReleaseCheck,
   type ServerSettings,
-  type Service,
   type Session,
   type SessionSettings,
-  type StreamStats,
-  type UpdateInfo,
-  type User,
+  type UserPermissionEdit,
 } from "./types";
+import { createSnapshot, noAccount, type AccountData, type DialogKind, type ServerData } from "./snapshot";
+import { markReachable, markUnreachable } from "./reachability";
 
-export type DialogKind =
-  | "restart"
-  | "power"
-  | "wake"
-  | "remove"
-  | "in-use"
-  | "edit-device"
-  | "add-device"
-  | "invite"
-  | "disconnect";
-
-export interface State {
+export interface State extends AccountData {
   /** False until the startup session check finishes, so the sign-in page never flashes for a signed-in user. */
   authReady: boolean;
-  me: Me | null;
   /** No account exists yet: the sign-in page opens in create-account mode. */
   setupNeeded: boolean;
+  /** Creating the Owner needs the setup code from the Remote Server app (not from this computer in local mode). */
+  setupCodeNeeded: boolean;
   /** Which sign-in methods are set up, for the signed-out page. */
   signInMethods: SignInMethods;
-  /** Password, authenticator app and single sign-on, for Account > Authentication. */
-  authSettings: AuthSettings | null;
-  devices: Device[];
-  sessions: Session[];
-  users: User[];
-  events: AuditEvent[];
-  history: HistoryEntry[];
-  passkeys: Passkey[];
-  services: Service[];
-  update: UpdateInfo | null;
-  /** Remote releases on GitHub newer than this dashboard. The update button shows while there are any. */
-  releases: ReleaseCheck | null;
-  /** Detected streaming setup on the host, as label and value pairs. */
-  hostInfo: [label: string, value: string][];
-  server: ServerSettings;
-  sessionDefaults: SessionSettings;
-  sessionSettings: Record<string, SessionSettings>;
-  streamStats: Record<string, StreamStats>;
-  /** The open dialog. `payload` stays after closing so the closing animation keeps its content. */
-  dialog: { kind: DialogKind | null; payload: Record<string, string> };
-  paletteOpen: boolean;
-  endedBanner: string | null;
 }
-
-/** The parts of state that come from the backend. */
-export type ServerData = Omit<State, "authReady" | "setupNeeded" | "signInMethods" | "dialog" | "paletteOpen" | "endedBanner" | "sessionSettings">;
 
 // Pins and per-device stream preferences are this browser's choices, so they live in localStorage.
 const PINS = "remote.pins";
@@ -87,35 +48,20 @@ const readPreference = <T,>(key: string, legacyKey: string, fallback: T): T => {
   }
 };
 /** Stored per-device choices, kept only where they still name a known setting of the right type. */
-function readStreamPreferences(): Record<string, SessionSettings> {
-  const stored = readPreference<Record<string, unknown>>(STREAM_PREFS, STREAM_PREFS, {});
+function readStreamPreferences(user: Me | null): Record<string, SessionSettings> {
+  if (!user || user.pendingApproval) return {};
+  const key = STREAM_PREFS + "." + user.id;
+  const stored = readPreference<Record<string, unknown>>(key, user.primaryOwner ? STREAM_PREFS : key, {});
   return Object.fromEntries(Object.entries(stored).map(([id, raw]) => [id, normalizeSettings(defaultSessionSettings, raw)]));
 }
 const pins = new Set<string>(readPreference<string[]>(PINS, "relay.pins", []));
 
 let state: State = {
+  ...noAccount(),
   authReady: false,
-  me: null,
   setupNeeded: false,
-  signInMethods: { passkey: false, password: false, sso: false },
-  authSettings: null,
-  devices: [],
-  sessions: [],
-  users: [],
-  events: [],
-  history: [],
-  passkeys: [],
-  services: [],
-  update: null,
-  releases: null,
-  hostInfo: [],
-  server: defaultServerSettings,
-  sessionDefaults: defaultSessionSettings,
-  sessionSettings: readStreamPreferences(),
-  streamStats: {},
-  dialog: { kind: null, payload: {} },
-  paletteOpen: false,
-  endedBanner: null,
+  setupCodeNeeded: false,
+  signInMethods: { passkey: false, key: false, password: false },
 };
 
 const listeners = new Set<() => void>();
@@ -126,17 +72,91 @@ export function getState() {
 
 export function setState(patch: Partial<State> | ((s: State) => Partial<State>)) {
   const next = typeof patch === "function" ? patch(state) : patch;
+  const previousUser = state.me;
   state = { ...state, ...next };
-  if ("sessionSettings" in next) localStorage.setItem(STREAM_PREFS, JSON.stringify(state.sessionSettings));
+  if (previousUser?.id !== state.me?.id) availability.clear();
+  if (previousUser?.id !== state.me?.id || previousUser?.pendingApproval !== state.me?.pendingApproval)
+    state.sessionSettings = readStreamPreferences(state.me);
+  if ("sessionSettings" in next && state.me) {
+    localStorage.setItem(STREAM_PREFS + "." + state.me.id, JSON.stringify(state.sessionSettings));
+  }
   listeners.forEach((l) => l());
 }
 
 /** Load real data. Pass any subset; omitted keys keep their current value. Pins from this browser are applied to devices. */
+/** The old value when the new one is equal, so forms keyed on it keep their edits across a refresh. */
+function same<T>(old: T | undefined, next: T): T {
+  return old !== undefined && JSON.stringify(old) === JSON.stringify(next) ? old : next;
+}
+
+const availability = new Map<string, { online: boolean; changed: number; lastAlert: number }>();
+
+// Require two polls to agree, and coalesce flapping hosts for one minute.
+function observeAvailability(devices: Device[]) {
+  const now = Date.now();
+  const tracked = new Set<string>();
+  for (const d of devices) {
+    if (!d.organization?.notify) continue;
+    tracked.add(d.id);
+    const online = d.status !== "offline";
+    const prior = availability.get(d.id);
+    if (!prior) availability.set(d.id, { online, changed: 0, lastAlert: 0 });
+    else if (prior.online === online) prior.changed = 0;
+    else if (!prior.changed) prior.changed = now;
+    else if (now - prior.changed >= 4000 && now - prior.lastAlert >= 60000) {
+      toasts.add({ title: d.name + (online ? " is online" : " is offline"), timeout: 5000 });
+      availability.set(d.id, { online, changed: 0, lastAlert: now });
+    }
+  }
+  for (const id of availability.keys()) if (!tracked.has(id)) availability.delete(id);
+}
+
 export function hydrate(data: Partial<ServerData>) {
-  if (data.devices) data = { ...data, devices: data.devices.map((d) => ({ ...d, pinned: d.pinned || pins.has(d.id), settings: normalizeSettings(defaultDeviceSettings, d.settings) })) };
-  if (data.server) data = { ...data, server: normalizeSettings(defaultServerSettings, data.server), sessionDefaults: normalizeSettings(defaultSessionSettings, data.server) };
+  if (data.devices) {
+    observeAvailability(data.devices);
+    // A removed device (a temporary one that expired, too) takes its stream preferences with it.
+    const active = new Set(data.devices.map(d => d.id));
+    const ended = state.devices.filter(d => !active.has(d.id));
+    if (ended.length) {
+      const preferences = { ...state.sessionSettings };
+      for (const device of ended) delete preferences[device.id];
+      setState({ sessionSettings: preferences });
+    }
+  }
+  if (data.devices)
+    data = {
+      ...data,
+      devices: data.devices.map((d) => {
+        const old = state.devices.find((o) => o.id === d.id);
+        const next = { ...d, pinned: d.pinned || pins.has(d.id),
+          settings: same(old?.settings, normalizeSettings(defaultDeviceSettings, d.settings)), policy: same(old?.policy, d.policy) };
+        return same(old, next);
+      }),
+    };
+  if (data.server)
+    data = {
+      ...data,
+      server: same(state.server, normalizeSettings(defaultServerSettings, data.server)),
+    };
+  if (data.personal)
+    data = {
+      ...data,
+      personal: same(state.personal, data.personal),
+      sessionDefaults: same(state.sessionDefaults, normalizeSettings(defaultSessionSettings, data.personal)),
+    };
   setState(data);
 }
+
+/** The session's data: loading, polling and clearing. */
+export const snapshot = createSnapshot({
+  fetch: (path, init) => fetch(path, init),
+  every: (ms, run) => {
+    const timer = setInterval(run, ms);
+    return () => clearInterval(timer);
+  },
+  visible: () => document.visibilityState === "visible",
+  page: { write: setState, hydrate, reachable: (ok) => (ok ? markReachable() : markUnreachable()) },
+});
 
 function subscribe(cb: () => void) {
   listeners.add(cb);
@@ -169,7 +189,7 @@ export function failed(title: string, err: unknown) {
   toasts.add({
     title,
     description: err instanceof NotConnectedError ? "No backend is connected yet." : err instanceof Error ? err.message : String(err),
-    timeout: 5000,
+    timeout: 0,
   });
 }
 
@@ -177,7 +197,7 @@ export function failed(title: string, err: unknown) {
 export async function run(call: () => Promise<unknown>, onError: string, onSuccess?: string): Promise<boolean> {
   try {
     await call();
-    if (onSuccess) toasts.add({ title: onSuccess, timeout: 3000 });
+    if (onSuccess) toasts.add({ title: onSuccess, timeout: 5000 });
     return true;
   } catch (e) {
     failed(onError, e);
@@ -208,19 +228,18 @@ export const actions = {
   /** For the signed-out page: is there an account yet, and which methods are set up. */
   async refreshAuthStatus() {
     try {
-      const { setupNeeded, methods } = await backend.authStatus();
-      setState({ setupNeeded, signInMethods: methods });
+      const { setupNeeded, setupCodeNeeded, methods } = await backend.authStatus();
+      setState({ setupNeeded, setupCodeNeeded, signInMethods: methods });
     } catch {
       // Without a backend the page still shows every method; each one explains itself on use.
     }
   },
 
   /** Resolves to "ok", "code" when the authenticator code is needed next, or false. */
-  async signIn(method: "passkey" | "password" | "sso", email: string, password?: string): Promise<"ok" | "code" | false> {
+  async signIn(method: "passkey" | "key" | "password", username: string, password?: string): Promise<"ok" | "code" | false> {
     try {
-      const result = await backend.signIn(method, email, password);
+      const result = await backend.signIn(method, username, password);
       if (result === "needs-code") return "code";
-      if (result === "redirecting") return "ok";
       setState({ me: result });
       return "ok";
     } catch (e) {
@@ -239,10 +258,10 @@ export const actions = {
     }
   },
 
-  async createAccount(name: string, email: string, password?: string) {
+  async createAccount(name: string, username: string, password?: string, setupCode?: string) {
     try {
-      const me = await backend.createAccount(name, email, password);
-      setState({ me, setupNeeded: false });
+      const me = await backend.createAccount(name, username, password, setupCode);
+      setState({ me, setupNeeded: false, setupCodeNeeded: false });
       return true;
     } catch (e) {
       failed("Couldn't create your account", e);
@@ -250,11 +269,10 @@ export const actions = {
     }
   },
 
-  async updateProfile(name: string, email: string) {
+  async updateProfile(name: string) {
     try {
-      const me = await backend.updateProfile(name, email);
-      setState({ me });
-      toasts.add({ title: "Profile saved", timeout: 3000 });
+      await snapshot.keep(backend.updateProfile(name), (me) => ({ me }));
+      toasts.add({ title: "Profile saved", timeout: 5000 });
       return true;
     } catch (e) {
       failed("Couldn't save your profile", e);
@@ -281,14 +299,9 @@ export const actions = {
 
   confirmAuthenticator: (code: string) => run(() => backend.confirmAuthenticator(code), "Couldn't turn on the authenticator app", "Authenticator app is on"),
   disableAuthenticator: () => run(() => backend.disableAuthenticator(), "Couldn't turn off the authenticator app", "Authenticator app is off"),
-  saveSso: (config: SsoConfig) => run(() => backend.saveSso(config), "Couldn't save single sign-on", "Single sign-on saved"),
-  disableSso: () => run(() => backend.disableSso(), "Couldn't turn off single sign-on", "Single sign-on is off"),
 
   async signOut() {
-    if (await run(() => backend.signOut(), "Couldn't sign out")) {
-      setState({ me: null, paletteOpen: false, dialog: { kind: null, payload: {} }, authSettings: null });
-      void actions.refreshAuthStatus();
-    }
+    if (await run(() => backend.signOut(), "Couldn't sign out")) void actions.refreshAuthStatus();
   },
 
   togglePin(id: string) {
@@ -300,59 +313,90 @@ export const actions = {
     updateDevice(id, { pinned: !d.pinned });
   },
 
-  addDevice: (name: string, code: string) => run(() => backend.addDevice(name, code), "Couldn't pair the device", "Device paired"),
-
-  async editDevice(id: string, name: string, type: DeviceType) {
+  async editDevice(id: string, name: string, type: DeviceType, organization: Device["organization"]) {
     const d = deviceById(id);
-    if (!d) return false;
-    const ok = await run(() => backend.editDevice(id, name.trim() || d.name, type), "Couldn't update the device", "Device updated");
-    if (ok) updateDevice(id, { name: name.trim() || d.name, type });
+    if (!d?.manages) return false;
+    const ok = await run(() => backend.editDevice(id, name.trim() || d.name, type, organization), "Couldn't update the device", "Device updated");
+    if (ok) updateDevice(id, { name: name.trim() || d.name, type, organization });
     return ok;
   },
 
-  async saveDeviceSettings(id: string, settings: DeviceSettings, name: string) {
+  async saveDeviceSettings(id: string, settings: DeviceSettings, name: string, quiet = false) {
     const d = deviceById(id);
-    if (!d) return false;
-    const ok = await run(() => backend.saveDeviceSettings(id, settings, name.trim() || d.name), "Couldn't save the settings", "Settings saved");
+    if (!d?.manages) return false;
+    const ok = await run(() => backend.saveDeviceSettings(id, settings, name.trim() || d.name), "Couldn't save the settings", quiet ? undefined : "Settings saved");
     if (ok) updateDevice(id, { settings, name: name.trim() || d.name });
     return ok;
   },
 
   removeDevice: (id: string) => run(() => backend.removeDevice(id), "Couldn't remove the device", "Device removed"),
+  setDevicePerson: (id: string, accountId: string, edit: DevicePersonEdit) =>
+    run(() => backend.setDevicePerson(id, accountId, edit), "Couldn't save their access", "Access saved"),
+  removeDevicePerson: (id: string, accountId: string) => run(() => backend.removeDevicePerson(id, accountId), "Couldn't remove their access", "Access removed"),
+  transferDevice: (id: string, accountId: string, keepAccess: boolean) =>
+    run(() => backend.transferDevice(id, accountId, keepAccess), "Couldn't transfer the device", "Device transferred"),
+  saveDevicePolicy: (id: string, policy: DevicePolicy, quiet = false) => run(() => backend.saveDevicePolicy(id, policy), "Couldn't save the device policy", quiet ? undefined : "Device policy saved"),
 
-  restart: (id: string) => run(() => backend.restart(id), "Couldn't restart the device", `Restarting ${deviceById(id)?.name ?? "the device"}`),
-  wake: (id: string) => run(() => backend.wake(id), "Couldn't send the wake signal", `Wake signal sent to ${deviceById(id)?.name ?? "the device"}`),
-  power: (id: string, what: "Sleep" | "Shut down") =>
-    run(() => backend.power(id, what), what === "Sleep" ? "Couldn't put the device to sleep" : "Couldn't shut down the device", what === "Sleep" ? "Going to sleep" : "Shutting down"),
-  openTool: (id: string, tool: "terminal" | "files") => run(() => backend.openTool(id, tool), tool === "terminal" ? "Couldn't open a terminal" : "Couldn't open file transfer"),
+  async refreshDashboard() {
+    await run(() => backend.refreshDashboard(), "Couldn't refresh devices");
+  },
+  approveInvite: (id: string, userId: string) => run(() => backend.approveInvite(id, userId), "Couldn't approve access", "Access approved"),
+  declineInvite: (id: string, userId: string) => run(() => backend.declineInvite(id, userId), "Couldn't decline", "Declined"),
+  transferOwnership: (userId: string, confirm: string) => run(() => backend.transferOwnership(userId, confirm), "Couldn't hand over ownership", "Ownership handed over"),
+  changeUsername: (username: string) => run(() => backend.changeUsername(username), "Couldn't change the username", "Username changed"),
+  renameUser: (accountId: string, username: string) => run(() => backend.renameUser(accountId, username), "Couldn't change the username", "Username changed"),
+  deleteOwnAccount: (confirm: string) => run(() => backend.deleteOwnAccount(confirm), "Couldn't delete your account", "Your account was deleted"),
+  deleteUser: (accountId: string, confirm: string) => run(() => backend.deleteUser(accountId, confirm), "Couldn't delete the account", "Account deleted"),
+  /** Asks the server first: false means do nothing, and the page says why. The server checks again on the action itself. */
+  async allowed(deviceId: string, action: "terminal" | "files" | "clipboard" | "elevated" | "input", what = "do that") {
+    try {
+      if (await backend.checkAllowed(deviceId, action)) return true;
+    } catch { /* The server can't be reached: the action itself will fail clearly. */ return true; }
+    toasts.add({ title: "Your account can't " + what + " on this device any more", timeout: 6000 });
+    return false;
+  },
+  saveUserPermissions: (id: string, edits: UserPermissionEdit) =>
+    run(() => backend.saveUserPermissions(id, edits), "Couldn't save permissions", "Permissions saved"),
+  savePreferences: (settings: Partial<PersonalSettings>, quiet = false) =>
+    run(() => backend.savePreferences(settings), "Couldn't save preferences", quiet ? undefined : "Preferences saved"),
 
   async disconnect(sessionId: string) {
     const ses = state.sessions.find((s) => s.id === sessionId);
-    if (!ses) return;
+    if (!ses || !state.me || ses.canDisconnect === false) return;
     const d = deviceById(ses.deviceId);
-    if (await run(() => backend.disconnect(sessionId), "Couldn't disconnect the session")) {
-      setState((s) => ({ sessions: s.sessions.filter((x) => x.id !== sessionId), endedBanner: `${ses.user}'s session on ${d?.name ?? "the device"} ended.` }));
-    }
+    // The server decides who may end whose session; this only keeps buttons from asking for what can't work.
+    if (ses.canDisconnect === undefined && !d?.manages && (!isMine(ses) || ses.pending)) return;
+    const onError = ses.pending ? "Couldn't deny the request" : "Couldn't end the session";
+    if (await run(() => backend.disconnect(sessionId), onError, ses.pending ? "Connection denied" : "Session ended"))
+      setState((s) => ({ sessions: s.sessions.filter((x) => x.id !== sessionId) }));
+  },
+
+  approveSession(sessionId: string) {
+    const pending = state.sessions.find(s => s.id === sessionId && s.pending);
+    if (!pending || !deviceById(pending.deviceId)?.manages) return;
+    return run(() => backend.approveSession(sessionId), "Couldn't approve the session", "Session approved");
   },
 
   endOwnSession: (deviceId: string) => run(() => backend.endOwnSession(deviceId), "Couldn't end the session"),
-  takeOver: (deviceId: string) => run(() => backend.takeOver(deviceId), "Couldn't take over the session"),
-  sendKeys: (deviceId: string, combo: string) => run(() => backend.sendKeys(deviceId, combo), `Couldn't send ${combo}`),
-  sendClipboard: (deviceId: string) => run(() => backend.sendClipboard(deviceId), "Couldn't send the clipboard"),
+  deleteHistorySession: (id: string) => run(() => backend.deleteHistorySession(id), "Couldn't delete the session", "Session deleted from history"),
+  clearHistory: () => run(() => backend.clearHistory(), "Couldn't clear the session history", "Session history cleared"),
+  clearActivity: () => run(() => backend.clearActivity(), "Couldn't clear the activity", "Activity cleared"),
+  async sendKeys(deviceId: string, combo: string) {
+    // Elevated keys: asked first, and checked again by the server on the message itself.
+    if (!(await actions.allowed(deviceId, "elevated", "send elevated keys"))) return false;
+    return run(() => backend.sendKeys(deviceId, combo), `Couldn't send ${combo}`);
+  },
 
-  /** Resolves to the invitation result, or null when it failed. Email shows a toast; a copied link is for the dialog to show. */
-  async inviteUser(req: InviteRequest): Promise<{ url?: string } | null> {
+  /** Resolves to the invitation result, or null when it failed. The link is for the dialog to show. */
+  async inviteUser(req: InviteRequest): Promise<{ url: string } | null> {
     try {
       const result = await backend.inviteUser(req);
-      if (req.delivery === "email") toasts.add({ title: `Invite sent to ${req.email}`, timeout: 3000 });
       return result;
     } catch (e) {
-      failed(req.delivery === "email" ? "Couldn't send the invite" : "Couldn't create the invite link", e);
+      failed("Couldn't create the invite link", e);
       return null;
     }
   },
-
-  removeUser: (id: string) => run(() => backend.removeUser(id), "Couldn't revoke access", "Access revoked"),
 
   async renamePasskey(id: string, name: string) {
     if (!name.trim()) return;
@@ -364,62 +408,34 @@ export const actions = {
     if (await run(() => backend.deletePasskey(id), "Couldn't delete the passkey", "Passkey deleted")) setState((s) => ({ passkeys: s.passkeys.filter((p) => p.id !== id) }));
   },
 
-  async saveServer(next: ServerSettings) {
-    if (!(await run(() => backend.saveServer(next), "Couldn't save the settings", "Settings saved"))) return false;
-    // Keys that exist in both scopes are the defaults a session starts from, and what Reset restores.
-    setState((s) => ({
-      server: next,
-      sessionDefaults: { ...s.sessionDefaults, ...Object.fromEntries(Object.keys(s.sessionDefaults).filter((k) => k in next).map((k) => [k, next[k as keyof ServerSettings]])) },
-    }));
-    return true;
+  /** `quiet` leaves the "saved" toast to a page that saves several things at once. */
+  async saveServer(next: ServerSettings, quiet = false) {
+    return snapshot.keep(run(() => backend.saveServer(next), "Couldn't save the settings", quiet ? undefined : "Settings saved"),
+      (saved) => (saved ? { server: next } : {}));
   },
 
-  restartService: (id: string, name: string) => run(() => backend.restartService(id), `Couldn't restart ${name}`, `Restarting ${name}`),
   /** A failed check still shows the update button, which then says what went wrong. */
   async checkForUpdates() {
-    if (!state.me || !state.server.check_updates) return;
-    try {
-      setState({ releases: await backend.checkForUpdates() });
-    } catch (e) {
-      setState({ releases: { current: "", releases: [], error: e instanceof NotConnectedError ? "No backend is connected yet." : e instanceof Error ? e.message : String(e) } });
-    }
+    if (!state.me || state.me.pendingApproval || !state.personal.check_updates) return;
+    await snapshot.keep(
+      backend.checkForUpdates().catch((e) => ({ current: "", releases: [], error: e instanceof NotConnectedError ? "No backend is connected yet." : e instanceof Error ? e.message : String(e) })),
+      (releases) => ({ releases }),
+    );
   },
-  installUpdate: (version: string) => run(() => backend.installUpdate(version), "Couldn't update Remote", `Updating to ${version}`),
-  updateService: (id: string, name: string) => run(() => backend.updateService(id), `Couldn't update ${name}`, `Updating ${name}`),
 
   setSessionSetting<K extends keyof SessionSettings>(deviceId: string, key: K, value: SessionSettings[K]) {
     setState((s) => ({ sessionSettings: { ...s.sessionSettings, [deviceId]: changeSetting(s.sessionSettings[deviceId] ?? s.sessionDefaults, key, value) } }));
   },
 
-  restoreSessionSettings(deviceId: string, settings: SessionSettings) {
-    setState(s => ({ sessionSettings: { ...s.sessionSettings, [deviceId]: settings } }));
+
+  clearSessionSettings(deviceId: string) {
+    const sessionSettings = { ...state.sessionSettings };
+    delete sessionSettings[deviceId];
+    setState({ sessionSettings });
   },
 
-  resetSessionSettings(deviceId: string) {
-    const before = state.sessionSettings[deviceId];
-    setState((s) => ({ sessionSettings: { ...s.sessionSettings, [deviceId]: { ...s.sessionDefaults } } }));
-    toasts.add({
-      title: "Session settings reset",
-      timeout: 5000,
-      actions: [
-        {
-          children: "Undo",
-          variant: "secondary",
-          size: "sm",
-          onClick: () => {
-            setState((s) => ({ sessionSettings: { ...s.sessionSettings, [deviceId]: before } }));
-            toasts.close();
-          },
-        },
-      ],
-    });
-  },
 };
 
 export function sessionSettingsFor(deviceId: string) {
   return state.sessionSettings[deviceId] ?? state.sessionDefaults;
-}
-
-export function differsFromDefaults(settings: SessionSettings, defaults: SessionSettings) {
-  return (Object.keys(defaults) as (keyof SessionSettings)[]).filter((k) => settings[k] !== defaults[k]).length;
 }
