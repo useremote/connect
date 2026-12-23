@@ -5,6 +5,7 @@
 mod fixtures;
 use fixtures::Harness;
 use remote_server_view::{Check, Msg};
+use remote_ui::kumo::Mode;
 
 const SCENARIOS: [(&str, &str); 27] = [
     ("overview", "overview"),
@@ -80,6 +81,32 @@ fn diff(a: &[u8], b: &[u8], tol: u8) -> f64 {
         }
     }
     bad as f64 / (a.len() / 4) as f64
+}
+
+/// Every screen in both themes, at the window's first and smallest size.
+#[test]
+fn every_screen_draws_in_both_themes() {
+    let out = std::env::var_os("REMOTE_PARITY_OUT").map(std::path::PathBuf::from);
+    for (mode, theme) in [(Mode::Dark, ""), (Mode::Light, "light")] {
+        for (size, w, h) in [("", 960, 680), ("small", 560, 420)] {
+            for (name, hash) in SCENARIOS {
+                let mut screen = harness(name, hash);
+                screen.ui.set_mode(mode);
+                let mut png = screen.png_at(w, h);
+                // Laid out at this size once, so the scroll area knows its length.
+                if matches!(name, "settings-bottom" | "settings-update") {
+                    screen.ui.scroll_to("main-settings", 5000.0);
+                    png = screen.png_at(w, h);
+                }
+                assert!(png.len() > 3000, "{name} drew next to nothing at {w}x{h}");
+                if let Some(o) = &out {
+                    let dir = o.join(theme).join(size);
+                    std::fs::create_dir_all(&dir).unwrap();
+                    std::fs::write(dir.join(format!("{name}.png")), &png).unwrap();
+                }
+            }
+        }
+    }
 }
 
 #[test]

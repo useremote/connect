@@ -2,7 +2,7 @@
 // target/release/remote-host.exe and target/release/remote-engine.exe.
 // Needs Visual Studio Build Tools with C++ and CMake, and rustup. Run `npm run host` from the repo root.
 // `npm run host -- --installer` builds a per-user NSIS installer instead, with the engine and
-// ENGINE_COMMIT.txt bundled: apps/desktop/target/release/bundle/nsis/Remote_<version>_x64-setup.exe.
+// ENGINE_COMMIT.txt bundled: apps/desktop/target/release/bundle/nsis/Remote-Host_<version>_x64-setup.exe.
 // Each release uses the same installation identity (src/channel.rs). `--channel-stamp <channel>` stamps
 // what the build is made as: stable, dev or development, which takes no published updates. Without it, a build on the
 // dev branch is dev and any other is development (packages/shared/local-stamp.mjs). Dev builds also need `--prerelease <N>` and carry the version 1.2.3-dev.N. The release
@@ -146,7 +146,7 @@ if (installer) {
     process.exit(1);
   }
   // The release manifest and updater use the same artifact name on both channels.
-  const setup = join(dir, `Remote_${version}_x64-setup.exe`);
+  const setup = join(dir, `Remote-Host_${version}_x64-setup.exe`);
   if (bundled !== setup) renameSync(bundled, setup);
   console.log(`\nBuilt installer ${setup} (${productName} ${version}, ${channel}, engine ${commit}).`);
 } else {

@@ -1,7 +1,8 @@
 mod fixtures;
 use fixtures::Harness;
 use remote_server_view::{Msg, Page, Update};
-use remote_ui::kumo_native::ui::{Input, Key, KeyPress};
+use remote_ui::kumo_native::ui::{Effect, Input, Key, KeyPress};
+use remote_ui::Appearance;
 
 fn press(h: &mut Harness, key: Key) {
     h.ui.input(Input::Key(KeyPress { key, ctrl: false, shift: false, alt: false }));
@@ -138,6 +139,7 @@ fn a_domain_is_connected_only_after_it_reached_the_server() {
     assert_eq!(h.ui.app.domain.sign_in.as_ref().map(|s| s.0.as_str()), Some("Cloudflare Access"));
     assert!(h.ui.app.domain.busy);
     if let Some(out) = std::env::var_os("REMOTE_PARITY_OUT") {
+        std::fs::create_dir_all(&out).unwrap();
         h.ui.scroll_to("main-settings", 200.0);
         std::fs::write(std::path::Path::new(&out).join("settings-domain-sign-in.png"), h.png()).unwrap();
     }
@@ -152,4 +154,66 @@ fn setup_asks_nothing_and_runs_on_this_computer() {
     let calls = h.server.calls.lock().unwrap();
     let sent = calls.iter().find(|(_, a)| a["args"][0] == "setup").expect("a setup");
     assert_eq!(sent.1["args"], serde_json::json!(["setup", "--mode", "local", "--start", "--at-sign-in", "on"]));
+}
+
+fn effects(h: &mut Harness) -> Vec<Effect> {
+    h.ui.take_effects().into_iter().filter(|e| matches!(e, Effect::Appearance(_) | Effect::Show)).collect()
+}
+
+/// The commands sent that start with `first`.
+fn sent(h: &Harness, first: &str) -> usize {
+    h.server.calls.lock().unwrap().iter().filter(|(_, a)| a["args"][0] == first).count()
+}
+
+#[test]
+fn the_appearance_applies_at_once_and_is_saved_by_the_app() {
+    let saves = |h: &Harness| -> Vec<String> {
+        h.server.calls.lock().unwrap().iter().filter(|(c, _)| c == "set_appearance").map(|(_, a)| a["appearance"].as_str().unwrap().to_string()).collect()
+    };
+    let mut h = Harness::new("settings", "");
+    assert_eq!(h.ui.app.appearance, Appearance::System);
+    h.ui.send(Msg::Appearance(Appearance::Light));
+    assert_eq!(effects(&mut h), [Effect::Appearance(Appearance::Light)], "before it is saved");
+    // Changed again while the first is being saved: the last one wins.
+    h.ui.send(Msg::Appearance(Appearance::System));
+    h.ui.send(Msg::Appearance(Appearance::Dark));
+    h.settle();
+    assert_eq!(saves(&h), ["light", "dark"]);
+    assert_eq!(h.ui.app.appearance, Appearance::Dark);
+    assert_eq!(sent(&h, "config"), 1, "read once; the server's settings aren't changed");
+    // Refused: back to the saved one.
+    effects(&mut h);
+    *h.server.refuse.lock().unwrap() = Some("The disk is full.".into());
+    h.send(Msg::Appearance(Appearance::Light));
+    assert_eq!(effects(&mut h), [Effect::Appearance(Appearance::Light), Effect::Appearance(Appearance::Dark)]);
+    assert_eq!(h.ui.app.toasts.last().unwrap().title, "The appearance wasn't saved");
+}
+
+#[test]
+fn the_tray_starts_and_stops_as_the_button_does() {
+    // The window last saw it running with people connected. The menu knows better.
+    let mut h = Harness::new("overview", "");
+    h.ui.set_visible(false);
+    h.send(Msg::TrayPower(true));
+    assert_eq!((sent(&h, "start"), sent(&h, "stop")), (1, 0));
+    h.ui.send(Msg::TrayPower(false));
+    assert!(h.ui.app.busy() && !h.ui.app.stop_open);
+    h.ui.send(Msg::TrayPower(false));
+    h.settle();
+    assert_eq!((sent(&h, "start"), sent(&h, "stop")), (1, 1), "once, without a dialog in a hidden window");
+    assert_eq!(effects(&mut h), [], "it stays hidden");
+
+    *h.server.refuse.lock().unwrap() = Some("Port 5173 is in use.".into());
+    h.send(Msg::TrayPower(true));
+    assert_eq!(effects(&mut h), [Effect::Show], "the window says why it failed");
+    assert_eq!(h.ui.app.toasts.last().unwrap().title, "The server didn't start");
+}
+
+#[test]
+fn starting_from_the_tray_before_setup_opens_the_window() {
+    let mut h = Harness::new("overview", "setup");
+    h.ui.set_visible(false);
+    h.send(Msg::TrayPower(true));
+    assert_eq!(sent(&h, "start") + sent(&h, "setup"), 0);
+    assert_eq!(effects(&mut h), [Effect::Show]);
 }

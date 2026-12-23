@@ -1,8 +1,8 @@
 //! The notification area icon and its menu, Windows notifications, and the one running copy of Remote.
 //!
-//! The icon's tooltip says what Remote is doing, so a stream is visible even with the
-//! window closed. Locking works from the menu; unlocking only in the window, where it asks first.
-use std::cell::RefCell;
+//! The icon's tooltip says what Remote is doing, so a stream is visible even with the window closed. The menu holds
+//! Start or Stop, and Force Quit. Unlocking works only in the window, where it asks first.
+use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use tray_icon::{
@@ -13,8 +13,9 @@ use tray_icon::{
 /// Lives on the window's thread, which runs the message loop the icon needs (shell.rs).
 pub struct Tray {
     icon: TrayIcon,
-    /// Shows whether this computer asks before each connection. Read only: the setting is in the window.
-    ask_first: MenuItem,
+    /// Start or Stop, and what it does now.
+    power: MenuItem,
+    does: Cell<Power>,
 }
 
 thread_local! {
@@ -27,10 +28,35 @@ pub fn present() -> bool {
     PRESENT.load(Ordering::SeqCst)
 }
 
+/// What the menu's first entry does.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub enum Power {
+    Stop,
+    Start,
+    /// Start after Disconnect, as in the window.
+    Reconnect,
+    /// Start can't work now, or asks first: the window says why and what to do.
+    #[default]
+    Open,
+}
+
+impl Power {
+    fn label(self) -> &'static str {
+        if self == Power::Stop { "Stop" } else { "Start" }
+    }
+
+    /// While someone connected has limited access, only Stop works: it takes access away and shows nothing.
+    fn runs(self, restricted: bool) -> bool {
+        self == Power::Stop || !restricted
+    }
+}
+
 /// The facts the icon shows. The icon changes only when they do.
 #[derive(Clone, Default, PartialEq, Debug)]
 pub struct Shown {
     pub locked: bool,
+    /// People may connect: Start was chosen, not Stop.
+    pub allowed: bool,
     pub held: bool,
     pub paired: bool,
     pub connected: bool,
@@ -81,6 +107,25 @@ impl Shown {
         }
     }
 
+    /// The menu's first entry, as the button in the window has it (view.rs `power`). Someone who is here can always be
+    /// stopped, also after the dashboard is lost.
+    pub fn power(&self) -> Power {
+        let here = self.streaming || self.terminal.is_some() || self.asking;
+        if self.locked {
+            Power::Open
+        } else if self.held {
+            Power::Reconnect
+        } else if !self.paired {
+            Power::Open
+        } else if self.allowed && (self.connected || here) {
+            Power::Stop
+        } else if !self.connected {
+            Power::Open
+        } else {
+            Power::Start
+        }
+    }
+
     /// Windows cuts tooltips at 127 characters.
     pub fn tooltip(&self) -> String {
         let text = format!("{}: {}", crate::channel::display_name(), self.line());
@@ -88,26 +133,34 @@ impl Shown {
     }
 }
 
-const ASK_ON: &str = "Asks before each connection";
-const ASK_OFF: &str = "Connects without asking";
+/// The whole menu, and its Start or Stop entry.
+fn menu() -> Result<(Menu, MenuItem), String> {
+    let power = MenuItem::with_id("power", Power::default().label(), true, None);
+    let force_quit = MenuItem::with_id("force-quit", "Force Quit", true, None);
+    let menu = Menu::with_items(&[&power, &force_quit]).map_err(|e| e.to_string())?;
+    Ok((menu, power))
+}
+
+/// Start or Stop was chosen. Off the window's thread, which the change waits for.
+fn press(power: Power) {
+    if !power.runs(restricted()) {
+        return;
+    }
+    if power == Power::Open {
+        return crate::shell::show_main();
+    }
+    std::thread::spawn(move || crate::tray_power(power));
+}
 
 /// Adds the icon. Call on the window's thread, before its loop starts.
 pub fn build() -> Result<(), String> {
-    let open = MenuItem::with_id("open", "Open", true, None);
-    let settings = MenuItem::with_id("settings", "Settings", true, None);
-    let lock = MenuItem::with_id("lock", "Block all connections", true, None);
-    let force_quit = MenuItem::with_id("force-quit", format!("Force quit {}", crate::channel::display_name()), true, None);
-    let ask_first = MenuItem::with_id("ask-first", ASK_OFF, false, None);
-    let menu = Menu::with_items(&[&open, &settings, &ask_first, &lock, &force_quit]).map_err(|e| e.to_string())?;
+    let (menu, power) = menu()?;
     // Both handlers run on the window's thread, from its message loop.
     MenuEvent::set_event_handler(Some(std::sync::Arc::new(|event: MenuEvent| match event.id().as_ref() {
         // Force quit is never gated: a stream with limited access hides and protects the window, and that is
         // exactly when the person at this computer most needs a way out.
         "force-quit" => force_quit_now(),
-        _ if restricted() => {}
-        "open" => crate::shell::show_main(),
-        "settings" => crate::shell::show_settings(),
-        "lock" => crate::tray_lock(),
+        "power" => press(TRAY.with(|t| t.borrow().as_ref().map(|t| t.does.get()).unwrap_or_default())),
         _ => {}
     })));
     TrayIconEvent::set_event_handler(Some(|event: TrayIconEvent| {
@@ -124,7 +177,7 @@ pub fn build() -> Result<(), String> {
         builder = builder.with_icon(icon);
     }
     let icon = builder.build().map_err(|e| e.to_string())?;
-    TRAY.with(|t| *t.borrow_mut() = Some(Tray { icon, ask_first }));
+    TRAY.with(|t| *t.borrow_mut() = Some(Tray { icon, power, does: Cell::default() }));
     PRESENT.store(true, Ordering::SeqCst);
     Ok(())
 }
@@ -145,7 +198,8 @@ pub fn show(shown: &Shown) {
     let shown = shown.clone();
     crate::shell::on_main(move || TRAY.with(|t| {
         if let Some(tray) = t.borrow().as_ref() {
-            tray.ask_first.set_text(if shown.ask_first { ASK_ON } else { ASK_OFF });
+            tray.does.set(shown.power());
+            tray.power.set_text(shown.power().label());
             let _ = tray.icon.set_tooltip(Some(shown.tooltip()));
         }
     }));
@@ -155,7 +209,7 @@ pub fn show(shown: &Shown) {
 static ENGINE_JOB: std::sync::Mutex<Option<std::os::windows::io::OwnedHandle>> =
     std::sync::Mutex::new(None);
 
-/// Keep engine processes reachable for Force quit, including while a stream is winding down.
+/// Keep engine processes reachable for Force Quit, including while a stream is winding down.
 pub(crate) fn spawn_engine(
     command: &mut tokio::process::Command,
 ) -> std::io::Result<tokio::process::Child> {
@@ -479,6 +533,39 @@ mod tests {
         assert_eq!(terminal.line(), "Owner has a terminal open here", "a terminal is said before a stream");
         let long = Shown { streaming: true, viewer: Some("x".repeat(300)), ..Default::default() };
         assert_eq!(long.tooltip().chars().count(), 127);
+    }
+
+    #[test]
+    fn the_menu_is_start_or_stop_and_force_quit() {
+        let (menu, power) = menu().unwrap();
+        let labels: Vec<String> = menu.items().iter().map(|i| i.as_menuitem().expect("only plain entries").text()).collect();
+        assert_eq!(labels, ["Start", "Force Quit"]);
+        power.set_text(Power::Stop.label());
+        assert_eq!(menu.items()[0].as_menuitem().unwrap().text(), "Stop");
+    }
+
+    #[test]
+    fn start_and_stop_follow_the_window() {
+        let ready = Shown { allowed: true, paired: true, connected: true, running: true, ..Default::default() };
+        let entry = |change: fn(&mut Shown)| {
+            let mut s = ready.clone();
+            change(&mut s);
+            (s.power().label(), s.power())
+        };
+        assert_eq!(entry(|_| {}), ("Stop", Power::Stop));
+        assert_eq!(entry(|s| s.streaming = true), ("Stop", Power::Stop));
+        assert_eq!(entry(|s| s.allowed = false), ("Start", Power::Start));
+        assert_eq!(entry(|s| s.held = true), ("Start", Power::Reconnect));
+        // The lock comes off only in the window, whatever else is true.
+        assert_eq!(entry(|s| { s.locked = true; s.held = true; }), ("Start", Power::Open));
+        assert_eq!(entry(|s| s.paired = false), ("Start", Power::Open));
+        assert_eq!(entry(|s| s.connected = false), ("Start", Power::Open));
+        assert_eq!(entry(|s| { s.connected = false; s.streaming = true; }), ("Stop", Power::Stop));
+        // Someone with limited access is connected.
+        assert!(Power::Stop.runs(true));
+        for power in [Power::Start, Power::Reconnect, Power::Open] {
+            assert!(!power.runs(true) && power.runs(false), "{power:?}");
+        }
     }
 
     #[test]

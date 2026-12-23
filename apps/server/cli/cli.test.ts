@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { execFile, spawn, spawnSync } from "node:child_process";
 import { hostname } from "node:os";
 import { createServer } from "node:net";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -91,6 +91,18 @@ test("start, status, backup and restore while running, stop", { timeout: 120_000
     const list = (await rs(dir, "backup", "list")).backups as { kind: string }[];
     assert.deepEqual(list.map((b) => b.kind).sort(), ["before-restore", "manual"]);
     assert.equal((await rs(dir, "status")).state, "running");
+
+    // Force Quit while a restore runs: the data is restored in full, and the server stays down until the next start.
+    const quit = join(dir, "app.quit");
+    writeFileSync(join(dir, "auth.json"), JSON.stringify({ schema: 4, owner: null, marker: "after" }));
+    writeFileSync(quit, "{}");
+    utimesSync(quit, new Date(Date.now() + 60_000), new Date(Date.now() + 60_000));
+    const left = await rs(dir, "backup", "restore", made.backup.id, "--yes");
+    assert.match(left.error, /was restored, but Remote Server didn't start again.*Force Quit/);
+    assert.equal(JSON.parse(readFileSync(join(dir, "auth.json"), "utf8")).marker, "before");
+    assert.equal((await rs(dir, "status")).state, "stopped");
+    utimesSync(quit, new Date(), new Date());
+    assert.equal((await rs(dir, "start")).ok, true, "a command that begins later starts it");
 
     const logs = await rs(dir, "logs", "20");
     assert.ok(logs.entries.some((e: { text: string }) => e.text.includes(`http://localhost:${PORT}`)));

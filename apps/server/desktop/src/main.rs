@@ -3,8 +3,8 @@
 //! Every server action runs the CLI (apps/server/cli/main.ts) with `--json` and hands its one JSON answer to the
 //! window. The CLI is the single source of truth for starting, stopping, settings, diagnostics, backups and logs, and
 //! keeps working when this app isn't running. The app adds what a CLI can't: native file dialogs, showing files in the
-//! file manager, the notification area icon, and staying open when its window closes. The window never passes a file
-//! path: file actions are typed operations whose paths come from the CLI or a native dialog.
+//! file manager, the notification area icon, staying open when its window closes, and how the window looks. The window
+//! never passes a file path: file actions are typed operations whose paths come from the CLI or a native dialog.
 //!
 //! Node: REMOTE_SERVER_NODE, then `node/node.exe` beside the app (bundled by the installer, see docs/server.md), then
 //! `node` from PATH. The CLI: REMOTE_SERVER_CLI, then `server/apps/server/cli/main.ts` beside the app (bundled), then
@@ -14,7 +14,9 @@
 //! [`dispatch`], on threads of their own.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod look;
 mod monitor;
+mod quit;
 mod shell;
 mod update;
 
@@ -115,6 +117,11 @@ fn run_cli(args: Vec<String>) -> Result<Value, String> {
 
 /// Runs the CLI with arguments Rust built itself (paths from a native dialog), past the window's checks.
 fn run_cli_unchecked(args: Vec<String>) -> Result<Value, String> {
+    let working = monitor::changes_the_server(&args).then(monitor::Working::new);
+    // Force Quit stops the server: nothing starts it again behind its back.
+    if working.is_some() && QUITTING.load(Ordering::SeqCst) {
+        return Err(format!("{NAME} is closing."));
+    }
     let out = cli_command(&args)?.output().map_err(|e| format!("Couldn't run the remote-server CLI with Node ({e}). Install Node 26, or reinstall Remote Server."))?;
     let text = String::from_utf8_lossy(&out.stdout);
     let last = text.lines().rev().find(|l| l.trim_start().starts_with('{')).unwrap_or("");
@@ -331,7 +338,12 @@ fn install_update() -> Result<(), String> {
         k.stopped_on_request();
         wanted
     });
-    let done = update::install(|args| run_cli_unchecked(args.iter().map(|a| a.to_string()).collect()));
+    // From stopping the server until the installer runs. The download before it leaves the server alone.
+    let working = std::cell::OnceCell::new();
+    let done = update::install(|args| {
+        working.get_or_init(monitor::Working::new);
+        run_cli_unchecked(args.iter().map(|a| a.to_string()).collect())
+    });
     match done {
         Ok(()) => shell::exit(),
         Err(_) if wanted => monitor::with_keeper(|k| k.want(std::time::Instant::now())),
@@ -357,9 +369,9 @@ pub fn dispatch(cmd: &str, args: Value) -> Result<Value, String> {
             set_keep_running(args.get("on").and_then(Value::as_bool).unwrap_or(true));
             Ok(Value::Null)
         }
-        "quit" => {
-            shell::exit();
-            Ok(Value::Null)
+        "set_appearance" => {
+            let path = look::file().ok_or("Windows didn't say where app settings go.")?;
+            look::save(&path, remote_ui::Appearance::parse(&text("appearance")?)).map(|_| Value::Null)
         }
         "status" => monitor::status(),
         "recovery_status" => Ok(json!(monitor::with_keeper(|k| k.recovery()))),
@@ -462,7 +474,7 @@ fn main() {
     }
     // Installers from earlier updates.
     std::thread::spawn(|| remote_update::clean_stale(&remote_update::SERVER));
-    let started = shell::run(minimized, move || {
+    let started = shell::run(minimized, look::file().map(|f| look::load(&f)).unwrap_or_default(), move || {
         // Started at sign-in: bring the server up whether or not the window shows.
         std::thread::spawn(move || {
             // An upgrade that stopped the server and didn't get it running again. A failure is retried like any other.

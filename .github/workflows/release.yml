@@ -302,7 +302,7 @@ jobs:
           esac
           case "$version" in *[!0-9A-Za-z.-]*) echo "::error::Invalid version $version."; exit 1 ;; esac
           # Only these files are uploaded, whatever else the artifact holds.
-          files=("out/Remote_${version}_x64-setup.exe" out/ENGINE_COMMIT.txt out/SHA256SUMS.txt out/remote-release.json \
+          files=("out/Remote-Host_${version}_x64-setup.exe" out/ENGINE_COMMIT.txt out/SHA256SUMS.txt out/remote-release.json \
             out/remote-release.json.sig out/remote-release.json.mldsa65.sig "out/Remote-Server_${version}_x64-setup.exe" \
             out/remote-server-release.json out/remote-server-release.json.sig out/remote-server-release.json.mldsa65.sig)
           for file in "${files[@]}"; do test -s "$file"; done
@@ -310,8 +310,24 @@ jobs:
             echo "::error::A release v$version already exists."
             exit 1
           fi
+          # Both apps share one release and version. The links tell their downloads apart.
+          url="https://github.com/$GH_REPO/releases/download/v$version"
+          cat > notes.md <<NOTES
+          ## Download
+
+          - [**Remote Server**]($url/Remote-Server_${version}_x64-setup.exe) for one computer that stays on
+          - [**Remote Host**]($url/Remote-Host_${version}_x64-setup.exe) for each Windows PC you want to control
+
+          ## What it does
+
+          - Control your Windows PCs from any browser
+          - Low latency video and sound
+          - Files, terminal, restart and wake
+          - Passkeys, invited users and access per device
+          - Self-hosted, with signed updates
+          NOTES
           gh release create "v$version" --draft "${flags[@]}" --target "$SHA" --title "Remote $version" \
-            --notes "Remote $version ($channel channel)." "${files[@]}"
+            --notes-file notes.md "${files[@]}"
           # Pinned: this job only ever leaves a draft. Anything else is deleted and fails the run.
           if [ "$(gh release view "v$version" --json isDraft --jq .isDraft)" != "true" ]; then
             gh release delete "v$version" --yes

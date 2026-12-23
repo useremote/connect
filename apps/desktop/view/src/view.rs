@@ -8,9 +8,9 @@ use remote_ui::kumo::components::{
 use remote_ui::kumo::node::{div, el, icon, span, Component, Node, States};
 use remote_ui::kumo_native::ui::{keyed, Cx};
 use remote_ui::{
-    action_row, banner, banner_action, banner_btn, btn, button, card, control_row, destructive, dialog, dialog_actions, dialog_heading, dialog_title,
+    action_row, appearance_row, banner, banner_action, banner_btn, btn, button, card, control_row, destructive, dialog, dialog_actions, dialog_heading, dialog_title,
     detail, dot, fact, format_uptime, ghost_icon, icon_button, meter, nav_row, primary, required, row, section, setting_row, thirds, title_bar, value, warning_line, with_reason,
-    DialogSize, TitleMsgs, Tone,
+    Appearance, DialogSize, TitleMsgs, Tone,
 };
 
 /// The same icon set, order and labels as the dashboard's Edit device dialog.
@@ -483,6 +483,7 @@ fn settings(v: &HostView, cx: &mut Cx<Msg>) -> Vec<Node> {
         toggle(v, cx, "startup", "Start with Windows", s.startup, true, None, Msg::Startup),
         setting_row(cx, "keep-awake", "Keep this computer awake while plugged in", None, st.keep_awake, None, Msg::KeepAwake),
         toggle(v, cx, "notify", "Tell me when someone connects", st.notify_viewers, false, None, Msg::Notify),
+        appearance_row(cx, Appearance::parse(&st.appearance), Msg::Appearance),
     ];
 
     let view_only = s.level == "view";

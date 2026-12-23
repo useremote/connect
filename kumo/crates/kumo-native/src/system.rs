@@ -1,4 +1,4 @@
-//! What Windows' accessibility settings ask of a window: high contrast, text size and reduced motion.
+//! What Windows' settings ask of a window: the light or dark app theme, high contrast, text size and reduced motion.
 
 /// The system colors of a high contrast theme, as `#rrggbb`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -112,21 +112,55 @@ mod windows {
         Some(Contrast { window: color(5), window_text: color(8), highlight: color(13), highlight_text: color(14), gray_text: color(17), link: color(26) })
     }
 
-    /// The "Text size" accessibility setting, 1.0 to 2.25.
-    pub fn text_scale() -> f32 {
+    /// A number this Windows user's settings hold.
+    fn setting(key: &str, value: &str) -> Option<u32> {
         let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
-        let (key, value) = (wide("Software\\Microsoft\\Accessibility"), wide("TextScaleFactor"));
-        let (mut percent, mut size) = (100u32, 4u32);
+        let (key, value) = (wide(key), wide(value));
+        let (mut data, mut size) = (0u32, 4u32);
         const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as i32 as isize;
         const RRF_RT_REG_DWORD: u32 = 0x10;
-        // SAFETY: the names are NUL-terminated and `percent` holds the DWORD the flags allow.
-        let status = unsafe { RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), value.as_ptr(), RRF_RT_REG_DWORD, std::ptr::null_mut(), (&mut percent as *mut u32).cast(), &mut size) };
-        if status == 0 { percent.clamp(100, 225) as f32 / 100.0 } else { 1.0 }
+        // SAFETY: the names are NUL-terminated and `data` holds the DWORD the flags allow.
+        let status = unsafe { RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), value.as_ptr(), RRF_RT_REG_DWORD, std::ptr::null_mut(), (&mut data as *mut u32).cast(), &mut size) };
+        (status == 0).then_some(data)
+    }
+
+    /// The "Text size" accessibility setting, 1.0 to 2.25.
+    pub fn text_scale() -> f32 {
+        setting("Software\\Microsoft\\Accessibility", "TextScaleFactor").map_or(1.0, |percent| percent.clamp(100, 225) as f32 / 100.0)
+    }
+
+    /// The app theme in Windows' Personalization settings. Light where it was never set, as Windows itself takes it.
+    pub fn app_mode() -> kumo::Mode {
+        let light = setting("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", "AppsUseLightTheme");
+        if light == Some(0) { kumo::Mode::Dark } else { kumo::Mode::Light }
+    }
+
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmSetWindowAttribute(window: isize, attribute: u32, value: *const core::ffi::c_void, size: u32) -> i32;
+    }
+
+    fn set_flag(window: isize, attribute: u32, on: bool) {
+        let on = on as i32;
+        // SAFETY: both attributes used here take one BOOL, which lives through the call. A Windows without one refuses it.
+        unsafe { DwmSetWindowAttribute(window, attribute, (&on as *const i32).cast(), 4) };
+    }
+
+    /// Keeps a shown window off the screen while its next frame is painted.
+    pub fn cloak(window: isize, on: bool) {
+        const DWMWA_CLOAK: u32 = 13;
+        set_flag(window, DWMWA_CLOAK, on);
+    }
+
+    /// The thin edge Windows draws around the window, to match what is in it.
+    pub fn dark_edge(window: isize, dark: bool) {
+        const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+        set_flag(window, DWMWA_USE_IMMERSIVE_DARK_MODE, dark);
     }
 }
 
 #[cfg(windows)]
-pub use windows::{animations_enabled, high_contrast, text_scale};
+pub use windows::{animations_enabled, app_mode, cloak, dark_edge, high_contrast, text_scale};
 
 #[cfg(not(windows))]
 pub fn animations_enabled() -> bool {
@@ -140,3 +174,11 @@ pub fn high_contrast() -> Option<Contrast> {
 pub fn text_scale() -> f32 {
     1.0
 }
+#[cfg(not(windows))]
+pub fn app_mode() -> kumo::Mode {
+    kumo::Mode::Dark
+}
+#[cfg(not(windows))]
+pub fn cloak(_: isize, _: bool) {}
+#[cfg(not(windows))]
+pub fn dark_edge(_: isize, _: bool) {}

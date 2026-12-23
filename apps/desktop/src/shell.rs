@@ -12,17 +12,18 @@ use std::{
 
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState, hotkey::HotKey};
 use remote_host_view::{HostView, Msg};
-use remote_ui::kumo_native::{
-    ui::Effect,
-    window::{self, Proxy, WindowConfig},
+use remote_ui::{
+    Appearance,
+    kumo_native::{
+        ui::Effect,
+        window::{self, Proxy, WindowConfig},
+    },
 };
 use serde_json::Value;
 
 static PROXY: OnceLock<Proxy<Msg>> = OnceLock::new();
 static HWND: AtomicIsize = AtomicIsize::new(0);
 static MAIN_THREAD: OnceLock<std::thread::ThreadId> = OnceLock::new();
-// Keep a request made during startup until the view asks for it (take_settings_request).
-static SETTINGS_REQUESTED: AtomicBool = AtomicBool::new(false);
 static SETTINGS_TAB_ACTIVE: AtomicBool = AtomicBool::new(false);
 static MAIN_VISIBLE: AtomicBool = AtomicBool::new(false);
 
@@ -68,14 +69,6 @@ pub fn status_changed() {
     }
 }
 
-pub fn show_settings() {
-    show_main();
-    SETTINGS_REQUESTED.store(true, Ordering::SeqCst);
-    if let Some(p) = PROXY.get() {
-        p.send(Msg::SettingsRequested);
-    }
-}
-
 /// Flashes the taskbar button. `critical` keeps it flashing until the window is used.
 pub fn attention(critical: bool) {
     if let Some(p) = PROXY.get() {
@@ -97,10 +90,6 @@ pub fn set_settings_tab_active(active: bool) {
 
 pub fn settings_tab_visible() -> bool {
     MAIN_VISIBLE.load(Ordering::SeqCst) && SETTINGS_TAB_ACTIVE.load(Ordering::SeqCst)
-}
-
-pub fn take_settings_request() -> bool {
-    SETTINGS_REQUESTED.swap(false, Ordering::SeqCst)
 }
 
 /// A lock shortcut as saved, such as "Ctrl+Alt+L". None when unset; an error when it can't be used.
@@ -181,7 +170,7 @@ impl remote_host_view::Spawn for Threads {
     }
 }
 
-/// Closing hides the window to the notification area, where it can be quit, unless an update is quitting.
+/// Closing hides the window to the notification area, unless an update is quitting.
 fn close(ctl: &mut remote_ui::kumo_native::ui::Ctl<Msg>) -> bool {
     let quitting = crate::QUITTING.load(Ordering::SeqCst);
     if !quitting && crate::virtual_display::changing() {
@@ -212,7 +201,7 @@ pub fn start_shortcuts(saved: Option<&str>) -> Result<(), String> {
     let _ = MAIN_THREAD.set(std::thread::current().id());
     GlobalHotKeyEvent::set_event_handler(Some(|event: GlobalHotKeyEvent| {
         if event.state == HotKeyState::Pressed && !crate::settings::locked() {
-            crate::tray_lock();
+            crate::lock_by_shortcut();
         }
     }));
     let keys = GlobalHotKeyManager::new().map_err(|e| e.to_string())?;
@@ -223,7 +212,7 @@ pub fn start_shortcuts(saved: Option<&str>) -> Result<(), String> {
 }
 
 /// Opens the window, shown or hidden, and runs until it closes.
-pub fn run(visible: bool, on_start: impl FnOnce() + 'static) -> Result<(), String> {
+pub fn run(visible: bool, appearance: Appearance, on_start: impl FnOnce() + 'static) -> Result<(), String> {
     let _ = MAIN_THREAD.set(std::thread::current().id());
     remote_ui::init();
     MAIN_VISIBLE.store(visible, Ordering::SeqCst);
@@ -234,6 +223,7 @@ pub fn run(visible: bool, on_start: impl FnOnce() + 'static) -> Result<(), Strin
         visible,
         decorated: false,
         icon: window_icon(),
+        appearance,
         app_id: Some(crate::APP_ID.into()),
         ..Default::default()
     };

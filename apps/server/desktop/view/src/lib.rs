@@ -17,7 +17,7 @@ pub use types::*;
 pub use remote_ui;
 use remote_ui::kumo::node::Node;
 use remote_ui::kumo_native::ui::{App, Ctl, Cx, Effect};
-use remote_ui::Toast;
+use remote_ui::{Appearance, Toast};
 
 /// The app's side: `cli` with `{ args }` runs `remote-server <args> --json`; the others are the app's own file and
 /// window actions, as `src/main.rs` dispatches them.
@@ -42,6 +42,8 @@ pub trait Spawn: 'static {
 const POLL: Duration = Duration::from_secs(3);
 const TELL_TIME: Duration = Duration::from_secs(4);
 const FAIL_TIME: Duration = Duration::from_secs(8);
+/// Until a window that was asked to show has done so.
+const SHOWN_TIME: Duration = Duration::from_millis(50);
 const COPIED_TIME: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,6 +122,7 @@ pub enum Op {
     OpenDatabase,
     CheckUpdate,
     InstallUpdate(String),
+    Appearance(Appearance),
     /// Opening something: only a failure is said, with this title.
     Open(&'static str),
     Ignore,
@@ -149,6 +152,8 @@ pub enum Msg {
     StopConfirm,
     StopCancel,
     RestartServer,
+    /// The notification area's Start (true) or Stop.
+    TrayPower(bool),
     OpenDashboard(String),
     SetupAtSignIn,
     SetupGo,
@@ -184,6 +189,7 @@ pub enum Msg {
     DomainOff,
     DraftLan(String),
     SignIn,
+    Appearance(Appearance),
     Discard,
     SaveSettings,
     OpenDataFolder,
@@ -299,6 +305,10 @@ pub struct ServerView {
     pub toasts: Vec<Toast>,
     next_toast: u64,
     pub maximized: bool,
+    pub appearance: Appearance,
+    /// The one that was saved, while `appearance` may be ahead of it.
+    saved_appearance: Appearance,
+    saving_appearance: bool,
     on_close: Option<CloseHook>,
 }
 
@@ -347,6 +357,9 @@ impl ServerView {
             toasts: vec![],
             next_toast: 0,
             maximized: false,
+            appearance: Appearance::System,
+            saved_appearance: Appearance::System,
+            saving_appearance: false,
             on_close: None,
         }
     }
@@ -354,6 +367,13 @@ impl ServerView {
     /// What closing does. Without a hook the window closes.
     pub fn on_close(mut self, hook: impl FnMut(&mut Ctl<Msg>) -> bool + 'static) -> Self {
         self.on_close = Some(Box::new(hook));
+        self
+    }
+
+    /// The saved appearance, which the window already draws in.
+    pub fn appearance(mut self, appearance: Appearance) -> Self {
+        self.appearance = appearance;
+        self.saved_appearance = appearance;
         self
     }
 
@@ -467,6 +487,11 @@ impl ServerView {
     fn act(&mut self, kind: Power, args: &[&str], done: &'static str, failed: &'static str) {
         self.power = Some(kind);
         self.cli(Op::Act(kind, done, failed), args);
+    }
+
+    fn save_appearance(&mut self) {
+        self.saving_appearance = true;
+        self.call(Op::Appearance(self.appearance), "set_appearance", json!({ "appearance": self.appearance.name() }));
     }
 
     fn go(&mut self, next: Page) {
@@ -631,7 +656,14 @@ impl ServerView {
                             self.restart_needed = false;
                         }
                     }
-                    Err(e) => self.fail(failed, e),
+                    Err(e) => {
+                        self.fail(failed, e);
+                        // Started or stopped from the notification area: the window says what went wrong.
+                        if !ctl.is_visible() {
+                            ctl.effect(Effect::Show);
+                            ctl.after(SHOWN_TIME, Msg::Shown);
+                        }
+                    }
                 }
                 self.power = None;
                 self.refresh_status();
@@ -741,6 +773,22 @@ impl ServerView {
                     self.refresh_status();
                 }
             }
+            Op::Appearance(sent) => {
+                self.saving_appearance = false;
+                match r {
+                    Ok(_) => {
+                        self.saved_appearance = sent;
+                        if self.appearance != sent {
+                            self.save_appearance();
+                        }
+                    }
+                    Err(e) => {
+                        self.appearance = self.saved_appearance;
+                        ctl.effect(Effect::Appearance(self.appearance));
+                        self.fail("The appearance wasn't saved", e);
+                    }
+                }
+            }
             Op::BackupCreate => {
                 self.bk.creating = false;
                 match r {
@@ -786,7 +834,6 @@ impl ServerView {
                 }
             }
         }
-        let _ = ctl;
     }
 
     fn handle(&mut self, msg: Msg, ctl: &mut Ctl<Msg>) {
@@ -861,6 +908,22 @@ impl ServerView {
                     args.push("--firewall");
                 }
                 self.act(Power::Restarting, &args, "Server restarted", "The server didn't restart");
+            }
+            // The menu knows the server's state better than a hidden window, which doesn't look.
+            Msg::TrayPower(on) => {
+                if self.power.is_some() {
+                    return;
+                }
+                if !on {
+                    self.handle(Msg::StopConfirm, ctl);
+                } else if self.config.as_ref().is_some_and(|c| c.exists) {
+                    self.handle(Msg::StartServer, ctl);
+                } else {
+                    // Not set up yet: the window has its first steps.
+                    self.refresh_config();
+                    ctl.effect(Effect::Show);
+                    ctl.after(SHOWN_TIME, Msg::Shown);
+                }
             }
             Msg::OpenDashboard(url) => self.call(Op::Open("The dashboard didn't open"), "open_url", json!({ "url": url })),
             Msg::SetupAtSignIn => self.setup.manual_start = !self.setup.manual_start,
@@ -1009,6 +1072,14 @@ impl ServerView {
                     vec![("startup.atSignIn", on.to_string()), ("startup.minimized", yes.clone()), ("startup.keepRunningWhenClosed", yes)],
                     if on { "Starts with Windows".into() } else { "No longer starts with Windows".into() },
                 );
+            }
+            Msg::Appearance(a) => {
+                ctl.focus(Some(&format!("appearance-{}", a.name())));
+                self.appearance = a;
+                ctl.effect(Effect::Appearance(a));
+                if !self.saving_appearance {
+                    self.save_appearance();
+                }
             }
             Msg::Discard => {
                 self.st.draft = self.st.saved.clone();

@@ -31,7 +31,7 @@ pub mod tw;
 
 pub use layout::{layout, Laid, Opts};
 pub use node::{Component, El, Node, States};
-pub use theme::{Mode, Theme};
+pub use theme::{Appearance, Mode, Theme};
 
 /// Phosphor path data (256x256 viewBox) for an icon name and weight.
 pub fn gen_icon_path(name: &str, weight: node::IconWeight) -> Option<&'static str> {

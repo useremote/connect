@@ -1,20 +1,22 @@
+<p align="center"><img src="docs/assets/useremote-wordmark.svg" alt="useremote" width="320"></p>
+
 <p align="center">
-  <img src="docs/assets/useremote-wordmark.svg" alt="useremote" width="320">
+  <a href="https://github.com/useremote/remote/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/useremote/remote?label=release&style=flat-square"></a>
+  <a href="https://github.com/useremote/remote/actions/workflows/ci.yml"><img alt="CI workflow" src="https://img.shields.io/github/actions/workflow/status/useremote/remote/ci.yml?branch=main&label=build&style=flat-square"></a>
+  <a href="https://github.com/useremote/remote/actions/workflows/security.yml"><img alt="Security workflow" src="https://img.shields.io/github/actions/workflow/status/useremote/remote/security.yml?branch=main&label=security%20scans&style=flat-square"></a>
+  <a href="LICENSE"><img alt="License" src="https://img.shields.io/github/license/useremote/remote?style=flat-square"></a>
+  <a href="https://github.com/useremote/remote/commits/main"><img alt="Last commit" src="https://img.shields.io/github/last-commit/useremote/remote/main?style=flat-square"></a>
+  <img alt="Languages: Rust and TypeScript" src="https://img.shields.io/badge/language-Rust%20%2B%20TypeScript-B7410E?style=flat-square">
+  <img alt="Platform: Windows" src="https://img.shields.io/badge/platform-Windows-0078D4?style=flat-square">
+  <a href="https://github.com/useremote/remote-engine"><img alt="Engine: remote-engine" src="https://img.shields.io/badge/engine-remote--engine-8957E5?style=flat-square"></a>
 </p>
 
 <p align="center">
-  <b>Self-hosted remote desktop</b>
+  <em><b>Remote</b> is a <b>self-hosted remote desktop</b>: control your Windows PCs from any browser, through a server you run yourself.</em>
 </p>
 
 <p align="center">
-  <a href="#what-it-is">What it is</a> |
-  <a href="#install">Install</a> |
-  <a href="#features">Features</a> |
-  <a href="#architecture">Architecture</a> |
-  <a href="#build-from-source">Build from source</a> |
-  <a href="#documentation">Documentation</a> |
-  <a href="#streaming-engine-and-attribution">Engine</a> |
-  <a href="#license">License</a>
+  <a href="https://github.com/useremote/remote/releases/latest"><b>Download Remote Server and Remote Host</b></a>
 </p>
 
 ---
@@ -31,11 +33,11 @@ The host app connects **out** to the dashboard over an authenticated WebSocket, 
 
 ## Install
 
-Two kinds of computer: **the server**, one that stays on (usually at home), and **each Windows computer you want to control**. Both downloads are on the [releases page](https://github.com/useremote/remote/releases).
+Two kinds of computer: **the server**, one that stays on (usually at home), and **each Windows computer you want to control**. Both downloads are on the [latest release](https://github.com/useremote/remote/releases/latest).
 
 1. On the server, install **Remote Server** (`Remote-Server_<version>_x64-setup.exe`), open it, keep "Other devices at home" and choose **Start Remote Server**.
 2. Choose **Open dashboard** and create the owner account. At home the browser warns once about the server's own certificate.
-3. On each computer you want to control, install **Remote Host** (`Remote_<version>_x64-setup.exe`).
+3. On each computer you want to control, install **Remote Host** (`Remote-Host_<version>_x64-setup.exe`).
 4. In the dashboard choose **Add device**. Choose **Pair on this device**, or copy the pairing code and paste it under **Pair** in Remote Host.
 
 Both apps check for signed updates. Details are in [docs/server.md](docs/server.md).

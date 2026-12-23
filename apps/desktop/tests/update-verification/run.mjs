@@ -107,7 +107,7 @@ try {
     // Inert bytes with an MZ prefix, never executed. Big enough to arrive in several chunks.
     const installer = Buffer.alloc(size, 0x5a);
     installer.write(`MZ fake Remote ${version} installer for update tests, never executed\n`);
-    writeFileSync(join(out, `Remote_${version}_x64-setup.exe`), installer);
+    writeFileSync(join(out, `Remote-Host_${version}_x64-setup.exe`), installer);
     writeFileSync(join(out, `Remote-Server_${version}_x64-setup.exe`), Buffer.from(`MZ fake Remote Server ${version} installer, never executed\n`));
     writeFileSync(join(out, "ENGINE_COMMIT.txt"), marker);
     return out;
@@ -195,7 +195,7 @@ try {
   /** A GitHub release built from a CLI output folder, with damage applied by `edit`. */
   function release(name, out, version, expect, edit = () => {}) {
     const files = {};
-    for (const f of [`Remote_${version}_x64-setup.exe`, `Remote-Server_${version}_x64-setup.exe`, "ENGINE_COMMIT.txt",
+    for (const f of [`Remote-Host_${version}_x64-setup.exe`, `Remote-Server_${version}_x64-setup.exe`, "ENGINE_COMMIT.txt",
       ...["remote-release.json", "remote-server-release.json"].flatMap((m) => [m, `${m}.sig`, `${m}.mldsa65.sig`])]) {
       try { files[f] = read(out, f); } catch { /* unsigned */ }
     }
@@ -219,8 +219,8 @@ try {
   };
   const manifestOf = (a) => JSON.parse(a.byName("remote-release.json").data);
   const json = (m) => Buffer.from(JSON.stringify(m, null, 2) + "\n");
-  const inst = (a) => a.byName(`Remote_${a.version}_x64-setup.exe`);
-  const okDownload = (out, version) => ({ download: { expect: "ok", sha256: sha256(read(out, `Remote_${version}_x64-setup.exe`)) } });
+  const inst = (a) => a.byName(`Remote-Host_${a.version}_x64-setup.exe`);
+  const okDownload = (out, version) => ({ download: { expect: "ok", sha256: sha256(read(out, `Remote-Host_${version}_x64-setup.exe`)) } });
   const UNTRUSTED = "Untrusted release.";
 
   // dashboard: what apps/dashboard/server/update.ts verifyCandidate should decide.

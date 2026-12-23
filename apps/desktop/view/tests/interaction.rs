@@ -560,3 +560,25 @@ fn a_test_that_failed_says_what_is_wrong_on_its_one_line() {
     assert!(shown.contains("Streaming engine: The engine is older than this app\n"), "{shown}");
     assert!(shown.contains("Dashboard reachable\n") && !shown.contains("answered in 42 ms") && !shown.contains("Not needed"), "{shown}");
 }
+
+#[test]
+fn the_appearance_applies_at_once_and_is_saved_here() {
+    use remote_ui::{kumo_native::ui::Effect, Appearance};
+    let drawn = |h: &mut Harness| -> Vec<Appearance> {
+        h.ui.take_effects().into_iter().filter_map(|e| if let Effect::Appearance(a) = e { Some(a) } else { None }).collect()
+    };
+    let mut h = Harness::new("settings+streaming");
+    assert_eq!(drawn(&mut h), [Appearance::System], "settings from before it had the choice");
+    click(&mut h, "appearance-light");
+    assert_eq!(drawn(&mut h), [Appearance::Light], "also while someone is connected");
+    assert_eq!(calls(&h, "save_settings").last().unwrap()["settings"]["appearance"], "light");
+    press(&mut h, Key::Right);
+    h.settle();
+    assert_eq!(h.ui.app.status.as_ref().unwrap().settings.appearance, "dark", "arrows move on from the one picked");
+    assert_eq!(drawn(&mut h), [Appearance::Dark]);
+    // The host couldn't save it: back to what it has.
+    *h.host.refuse.lock().unwrap() = Some("No.".into());
+    h.send(Msg::Appearance(Appearance::System));
+    assert_eq!(drawn(&mut h), [Appearance::System, Appearance::Dark]);
+    assert!(h.ui.app.toasts.last().unwrap().error);
+}

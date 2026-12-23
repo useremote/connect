@@ -4,7 +4,7 @@
 
 **Settings** has three tabs. Click **Save changes** to apply the changes on a tab.
 
-- **Preferences** holds the theme (Automatic, Dark or Light) and your streaming defaults for every device. Times follow the browser's locale.
+- **Preferences** holds the theme (System, Light or Dark) and your streaming defaults for every device. Times follow the browser's locale.
 - **Account** holds your profile, sign-in methods, signed-in browsers and account deletion.
 - **Server** is for the Owner and Admins: the server name and, under **Advanced**, the idle timeout, stream limits and update channel. The Owner also sets **Admins can add devices**, runs diagnostics and transfers ownership.
 - A device's **Settings** tab is for people who manage it: name and icon, automatic removal, session approval, muting, removal and, under **Advanced**, video, sound and privacy settings.

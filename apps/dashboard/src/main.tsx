@@ -120,7 +120,7 @@ function SignedInOnly({ children }: { children: ReactNode }) {
 }
 
 function App() {
-  const choice = useStore(s => s.me && !s.me.pendingApproval ? s.personal.theme : "dark");
+  const choice = useStore(s => s.me && !s.me.pendingApproval ? s.personal.theme : "system");
   useEffect(() => {
     const dark = window.matchMedia("(prefers-color-scheme: dark)");
     const apply = () => {

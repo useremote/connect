@@ -3,6 +3,7 @@
 mod fixtures;
 use fixtures::Harness;
 use remote_host_view::Msg;
+use remote_ui::kumo::Mode;
 
 const SCENARIOS: &[(&str, &str, &[Msg])] = &[
     ("home", "home", &[]),
@@ -49,11 +50,24 @@ const SCENARIOS: &[(&str, &str, &[Msg])] = &[
     ("dialog-report", "engine", &[Msg::ReportOpen(true)]),
 ];
 
+/// Where to save what is drawn in a theme: the light theme's pictures go in a folder of their own.
+fn out(mode: Mode) -> Option<std::path::PathBuf> {
+    let out = std::path::PathBuf::from(std::env::var_os("REMOTE_PARITY_OUT")?);
+    Some(if mode == Mode::Light { out.join("light") } else { out })
+}
+
 #[test]
 fn every_screen_draws() {
-    let out = std::env::var_os("REMOTE_PARITY_OUT").map(std::path::PathBuf::from);
+    for mode in [Mode::Dark, Mode::Light] {
+        draw_every_screen(mode);
+    }
+}
+
+fn draw_every_screen(mode: Mode) {
+    let out = out(mode);
     for (name, flags, steps) in SCENARIOS {
         let mut h = Harness::new(flags);
+        h.ui.set_mode(mode);
         // As after a mouse click.
         h.ui.set_keyboard_mode(steps.is_empty());
         for m in *steps {
@@ -87,10 +101,17 @@ fn every_screen_draws() {
 /// The window's smallest size and a large one.
 #[test]
 fn screens_draw_at_other_sizes() {
-    let out = std::env::var_os("REMOTE_PARITY_OUT").map(std::path::PathBuf::from);
+    for mode in [Mode::Dark, Mode::Light] {
+        draw_at_other_sizes(mode);
+    }
+}
+
+fn draw_at_other_sizes(mode: Mode) {
+    let out = out(mode);
     for (name, flags, steps) in SCENARIOS.iter().filter(|s| !matches!(s.0, "settings-bottom" | "settings-advanced-bottom" | "dialog-pair-confirm")) {
         for (size, w, h) in [("small", 560, 420), ("tall", 560, 1400), ("large", 1600, 1000)] {
             let mut host = Harness::new(flags);
+            host.ui.set_mode(mode);
             for m in *steps {
                 host.send(m.clone());
             }

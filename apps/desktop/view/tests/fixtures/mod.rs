@@ -137,7 +137,6 @@ impl Host for Fixture {
             }),
             "virtual_display_status" | "set_virtual_display_dashboard" => json!({ "dashboard": true, "supported": true }),
             "vdd_status" => json!("installed"),
-            "take_settings_request" => json!(self.has("settings")),
             "take_pair_link" => Value::Null,
             "check_pairing_code" => json!({ "origin": "https://remote.example.com", "host": "remote.example.com", "confirmation": "x", "pinned": false }),
             "run_checks" => json!([
@@ -188,6 +187,9 @@ impl Harness {
         let mut h = Harness { ui: Ui::new(view, Mode::Dark, (960.0, 680.0), 1.0), queue, host };
         h.ui.set_reduced_motion(true);
         h.send(Msg::Start);
+        if h.host.has("settings") {
+            h.send(Msg::OpenSettings);
+        }
         h
     }
     /// Deliver a message and every answer it leads to.

@@ -6,12 +6,12 @@ use remote_ui::kumo::components::{input_classes, Button, ButtonVariant, Radio, R
 use remote_ui::kumo::node::{div, el, icon, span, El, Node};
 use remote_ui::kumo_native::ui::Cx;
 use remote_ui::{
-    banner, banner_action, banner_btn, btn, button, card, control_row, destructive, detail, dialog, dialog_actions, dialog_heading, dot, format_uptime,
+    appearance_row, banner, banner_action, banner_btn, btn, button, card, control_row, destructive, detail, dialog, dialog_actions, dialog_heading, dot, format_uptime,
     ghost_icon, icon_button, meter, nav_row, primary, row, section, thirds, title_bar_with, DialogSize, TitleMsgs, Tone,
 };
 
 const DIALOG: &str = "max-h-[calc(100dvh-4rem)] overflow-y-auto grid gap-6 p-8";
-const MAIN: &str = "grid min-h-0 flex-1 content-start gap-6 overflow-y-auto px-8 pt-6 pb-8";
+const MAIN: &str = "grid min-h-0 flex-1 grid-cols-1 content-start gap-6 overflow-y-auto px-8 pt-6 pb-8";
 /// `.settings-width`: one column of at most 800px, centered, with the scrollbar's room on both sides.
 const NARROW: &str = "grid-cols-[minmax(0,800px)] justify-center";
 
@@ -75,7 +75,10 @@ fn copy_button(v: &ServerView, cx: &mut Cx<Msg>, key: &str, copy: &str) -> Node 
 }
 
 fn setup_code(v: &ServerView, cx: &mut Cx<Msg>, code: &str) -> Node {
-    fact("Setup code", vec![span().class("font-mono text-sm tabular-nums").text(code).into()], Some(copy_button(v, cx, "setup-code", code)))
+    // In two halves, so a narrow window shows it on two lines instead of cutting it.
+    let half = code.match_indices('-').nth(3).map_or(code.len(), |(i, _)| i + 1);
+    let halves = [&code[..half], &code[half..]].into_iter().filter(|h| !h.is_empty()).map(|h| span().text(h).into()).collect::<Vec<Node>>();
+    fact("Setup code", vec![div().class("flex min-w-0 flex-wrap font-mono text-sm tabular-nums").children(halves).into()], Some(copy_button(v, cx, "setup-code", code)))
 }
 
 /// A text field as Kumo's Input, optionally with a label and an error under it.
@@ -114,8 +117,9 @@ fn confirm_dialog(cx: &mut Cx<Msg>, key: &str, title: &str, description: Option<
 }
 
 /// One column of at most 800px, centered, on every page, as in Remote Host.
-fn main_el(key: &str) -> El {
-    el("main").attr("data-key", key).class(MAIN).attr("data-kumo-scrollbar", "stable-both").class(NARROW)
+fn main_el(key: &str, items: Vec<Node>) -> El {
+    let column = div().class("mx-auto grid w-full max-w-[800px] min-w-0 grid-cols-1 content-start gap-6").children(items);
+    el("main").attr("data-key", key).class(MAIN).attr("data-kumo-scrollbar", "stable-both").child(column)
 }
 
 // ------------------------------------------------------------------ root
@@ -136,13 +140,9 @@ pub fn root(v: &ServerView, cx: &mut Cx<Msg>) -> Node {
     match (&v.status, &v.config) {
         (None, _) if !v.load_error.is_empty() => {
             cx.scroll("main-error");
-            body = body.child(main_el("main-error").child(page_heading(cx, "Remote Server", None, false, vec![])).child(banner(
-                Tone::Error,
-                "warning-circle",
-                "The remote-server command didn't answer",
-                Some(text(v.load_error.clone())),
-                vec![],
-            )));
+            let heading = page_heading(cx, "Remote Server", None, false, vec![]);
+            let problem = banner(Tone::Error, "warning-circle", "The remote-server command didn't answer", Some(text(v.load_error.clone())), vec![]);
+            body = body.child(main_el("main-error", vec![heading, problem]));
         }
         (Some(s), Some(c)) if !c.exists => {
             let _ = s;
@@ -160,7 +160,7 @@ pub fn root(v: &ServerView, cx: &mut Cx<Msg>) -> Node {
                     Page::Backups => backups(v, cx, s),
                     Page::Settings => vec![],
                 };
-                body = body.child(main_el(&key).children(items));
+                body = body.child(main_el(&key, items));
             }
             if v.stop_open {
                 let n = s.connected;
@@ -468,7 +468,7 @@ fn setup(v: &ServerView, cx: &mut Cx<Msg>, c: &ConfigInfo) -> Node {
                 .into(),
         );
     }
-    main_el("main-setup").children(items).into()
+    main_el("main-setup", items).into()
 }
 
 // ------------------------------------------------------------------ diagnostics
@@ -704,7 +704,10 @@ fn settings(v: &ServerView, cx: &mut Cx<Msg>, s: &Status, c: &ConfigInfo) -> Vec
 
     let at_sign_in = c.settings.startup.at_sign_in;
     let sign_in = if v.windows() { "Start with Windows" } else { "Start when I sign in" };
-    items.push(section("General", None, vec![setting_row(cx, "startup", sign_in, at_sign_in, Msg::SignIn)]));
+    items.push(section("General", None, vec![
+        setting_row(cx, "startup", sign_in, at_sign_in, Msg::SignIn),
+        appearance_row(cx, v.appearance, Msg::Appearance),
+    ]));
 
     let keep_opts: Vec<(String, String)> =
         [("7", "7 days"), ("14", "14 days"), ("30", "30 days"), ("custom", "Custom")].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
@@ -755,7 +758,7 @@ fn settings(v: &ServerView, cx: &mut Cx<Msg>, s: &Status, c: &ConfigInfo) -> Vec
                 .child(btn("save", primary("Save changes").loading(v.st.saving))),
         )
     });
-    let mut out: Vec<Node> = vec![main_el("main-settings").children(items).into()];
+    let mut out: Vec<Node> = vec![main_el("main-settings", items).into()];
     out.extend(footer.map(Node::from));
     out
 }

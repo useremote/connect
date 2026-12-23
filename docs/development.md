@@ -52,7 +52,7 @@ The windows are native: each app's `view/` crate holds its pages and behavior ov
 `npm run host -- --installer` builds the engine the same way (refusing an `engine/` checkout that differs from the pin, see [engine.md](engine.md#updating-the-engine)), writes the pinned engine commit to `apps/desktop/target/installer/ENGINE_COMMIT.txt`, and runs the Tauri CLI (`@tauri-apps/cli`, a root dev dependency) to produce a per-user NSIS installer:
 
 ```text
-apps/desktop/target/release/bundle/nsis/Remote_<version>_x64-setup.exe
+apps/desktop/target/release/bundle/nsis/Remote-Host_<version>_x64-setup.exe
 ```
 
 The version comes from `apps/desktop/tauri.conf.json`. The settings are in `bundle` there. `tauri.installer.conf.json` adds the bundled files, `remote-engine.exe`, `ENGINE_COMMIT.txt` and the Virtual Display Driver files under `vdd\`, and is only used by this command, so `cargo check` does not need the engine built. `installer-hooks.nsh` holds the NSIS hooks: the level page's result and the driver's removal on uninstall. Steps that need an administrator run `installer-vdd.ps1` and `installer-level.ps1`, compiled into the app; the installer starts the app with `--as-admin` for them. `cargo test` checks the script's pinned SHA-256 hashes against the bundled driver files. Installer switches: `/S` is silent (no level page, so Control or the level already saved). `/NOVDD` is accepted and does nothing, since the installer no longer installs the driver.
@@ -63,7 +63,7 @@ The version comes from `apps/desktop/tauri.conf.json`. The settings are in `bund
 | Install scope | Current user, no administrator prompt |
 | Default folder | `%LOCALAPPDATA%\Remote`, or the folder of a previous installer-made install, which the installer remembers in `HKCU\Software\Remote\Remote` |
 | Shortcuts | Start menu shortcut named Remote Host (Stable) or Remote Host (Dev). Silent and passive installs also create a desktop shortcut. Interactive installs offer one on the finish page. Upgrades rename existing shortcuts that target this installation. `/NS` skips shortcut creation |
-| Silent install | `Remote_<version>_x64-setup.exe /S`. Add `/D=<folder>` last on the command line, with no quotes, to choose the folder |
+| Silent install | `Remote-Host_<version>_x64-setup.exe /S`. Add `/D=<folder>` last on the command line, with no quotes, to choose the folder |
 | Uninstall | Add or remove programs, or `<folder>\uninstall.exe /S` |
 | Uninstall registry entry | `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Remote` |
 | User settings | `%APPDATA%\dev.remote.host` and the pairing credential in Credential Manager. Uninstalling keeps them unless "Delete the application data" is ticked (or `/DELETEAPPDATA` is passed), which removes both. Updates never remove them |
@@ -130,9 +130,9 @@ The repository workflow records GitHub settings for CodeQL default setup, secret
 | Where | Scan | Notes |
 | --- | --- | --- |
 | `remote`, `security.yml` | `npm audit --omit=dev --audit-level=high` | Fails on high or critical advisories in production dependencies, which are what the dashboard server and the bundled pages run. A second, non-blocking run covers build tools too |
-| `remote`, `security.yml` | `cargo audit` on `apps/desktop/Cargo.lock` | Fails on known vulnerabilities. Warnings such as unmaintained crates are listed only. The binary is downloaded from the RustSec release and checked against a pinned SHA-256 |
+| `remote`, `security.yml` | `cargo audit` on both apps' and the helper's `Cargo.lock` | Fails on known vulnerabilities. Warnings such as unmaintained crates are listed only. The binary is downloaded from the RustSec release and checked against a pinned SHA-256 |
 | both, `security.yml` | `gitleaks git` over the full history | The CLI from the gitleaks release, checked against a pinned SHA-256 and the release checksum file. `gitleaks-action` is not used because it needs a license for organizations. Reviewed false positives are allowed in `.github/gitleaks.toml` |
-| `remote-engine`, `security.yml` | CodeQL for `actions` and `c-cpp` | `c-cpp` builds only the headless engine target after initializing the openh264 and opus submodules |
+| both, repository settings | CodeQL default setup | A CodeQL job in a workflow is refused while it is on, so neither `security.yml` has one |
 | both, `dependabot.yml` | Weekly updates | npm and cargo (`remote` only), GitHub Actions and submodules, targeting `dev` |
 
 The scans also run every Monday. To run them locally, use `npm audit`, `cargo audit --file apps/desktop/Cargo.lock` and `gitleaks git --config .github/gitleaks.toml .`.

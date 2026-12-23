@@ -33,7 +33,7 @@ export const ML_SIGNATURE_NAME = "remote-release.json.mldsa65.sig";
 export const SIGNATURE_CONTEXT = "remote-release-manifest-v1\n";
 /** The apps a release carries, by the names packages/update checks. */
 export const PRODUCTS = [
-  { product: "remote", manifest: MANIFEST_NAME, installer: "Remote" },
+  { product: "remote", manifest: MANIFEST_NAME, installer: "Remote-Host" },
   { product: "remote-server", manifest: "remote-server-release.json", installer: "Remote-Server" },
 ];
 

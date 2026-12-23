@@ -9,7 +9,7 @@ updates:
       npm:
         patterns: ["*"]
   - package-ecosystem: cargo
-    directory: /apps/desktop
+    directories: [/apps/desktop, /apps/desktop/helper, /apps/server/desktop]
     target-branch: dev
     schedule:
       interval: weekly

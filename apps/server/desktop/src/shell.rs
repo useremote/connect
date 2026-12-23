@@ -2,7 +2,7 @@
 //! one winit window on the main thread, whose message loop also serves the icon. Commands from the view run on
 //! threads of their own through [`Commands`].
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     path::PathBuf,
     sync::{
         Arc, OnceLock,
@@ -15,6 +15,7 @@ use remote_ui::kumo_native::{
     ui::{Ctl, Effect},
     window::{self, Proxy, WindowConfig},
 };
+use remote_ui::Appearance;
 use serde_json::Value;
 use tray_icon::{
     MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
@@ -27,7 +28,15 @@ static TRAY_PRESENT: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     // Lives on the window's thread, whose message loop the icon needs.
-    static TRAY: RefCell<Option<TrayIcon>> = const { RefCell::new(None) };
+    static TRAY: RefCell<Option<Tray>> = const { RefCell::new(None) };
+}
+
+struct Tray {
+    /// Shown for as long as it lives.
+    _icon: TrayIcon,
+    /// Start or Stop, and which one it is now.
+    power: MenuItem,
+    starts: Cell<bool>,
 }
 
 /// The instance listener runs on its own thread. Keep its request here through startup,
@@ -76,7 +85,14 @@ pub fn notify(title: &str, body: &str) {
 #[cfg(not(windows))]
 pub fn notify(_: &str, _: &str) {}
 
-/// Ends the app. The server keeps running: it is a separate process, stopped only by Stop.
+/// Hides the window, also while closing the app.
+pub fn hide() {
+    if let Some(p) = PROXY.get() {
+        p.effect(Effect::Hide);
+    }
+}
+
+/// Ends the app. The server keeps running: it is a separate process.
 pub fn exit() {
     crate::QUITTING.store(true, Ordering::SeqCst);
     if let Some(p) = PROXY.get() {
@@ -151,14 +167,51 @@ fn close(ctl: &mut Ctl<Msg>) -> bool {
     true
 }
 
-/// The notification area icon: Open Remote Server and Quit; a click opens the window. On the window's thread.
+/// The menu's first entry follows the server. From any thread; it changes on the window's.
+pub fn show_power(power: crate::monitor::Power) {
+    if let Some(p) = PROXY.get() {
+        p.run(move || {
+            TRAY.with(|t| {
+                if let Some(t) = &*t.borrow() {
+                    t.power.set_text(power.label());
+                    t.power.set_enabled(power.enabled);
+                    t.starts.set(power.starts);
+                }
+            })
+        });
+    }
+}
+
+/// The whole menu, and its Start or Stop entry.
+fn tray_menu() -> Result<(Menu, MenuItem), String> {
+    let first = crate::monitor::power("", false);
+    let power = MenuItem::with_id("power", first.label(), first.enabled, None);
+    let force_quit = MenuItem::with_id("force-quit", "Force Quit", true, None);
+    let menu = Menu::with_items(&[&power, &force_quit]).map_err(|e| e.to_string())?;
+    Ok((menu, power))
+}
+
+#[cfg(test)]
+#[test]
+fn the_menu_holds_only_start_or_stop_and_force_quit() {
+    let (menu, power) = tray_menu().unwrap();
+    let texts: Vec<String> = menu.items().iter().map(|i| i.as_menuitem().expect("an entry, not a separator").text()).collect();
+    assert_eq!(texts, ["Start", "Force Quit"]);
+    assert!(!power.is_enabled(), "until the server's state is known");
+}
+
+/// The notification area icon and its menu; a click opens the window. On the window's thread.
 fn build_tray() -> Result<(), String> {
-    let open = MenuItem::with_id("open", format!("Open {}", crate::NAME), true, None);
-    let quit = MenuItem::with_id("quit", "Quit", true, None);
-    let menu = Menu::with_items(&[&open, &quit]).map_err(|e| e.to_string())?;
+    let (menu, power) = tray_menu()?;
     MenuEvent::set_event_handler(Some(Arc::new(|event: MenuEvent| match event.id().as_ref() {
-        "open" => show_main(),
-        "quit" => exit(),
+        // Through the window, as its own button.
+        "power" => {
+            let starts = TRAY.with(|t| t.borrow().as_ref().is_some_and(|t| t.starts.get()));
+            if let Some(p) = PROXY.get() {
+                p.send(Msg::TrayPower(starts));
+            }
+        }
+        "force-quit" => crate::quit::force(),
         _ => {}
     })));
     TrayIconEvent::set_event_handler(Some(|event: TrayIconEvent| {
@@ -171,7 +224,7 @@ fn build_tray() -> Result<(), String> {
         builder = builder.with_icon(icon);
     }
     let icon = builder.build().map_err(|e| e.to_string())?;
-    TRAY.with(|t| *t.borrow_mut() = Some(icon));
+    TRAY.with(|t| *t.borrow_mut() = Some(Tray { _icon: icon, power, starts: Cell::new(true) }));
     TRAY_PRESENT.store(true, Ordering::SeqCst);
     Ok(())
 }
@@ -196,7 +249,7 @@ fn window_icon() -> Option<(Vec<u8>, u32, u32)> {
 }
 
 /// Opens the window and runs until the app ends. `minimized` starts in the notification area when the icon is there.
-pub fn run(minimized: bool, on_start: impl FnOnce() + 'static) -> Result<(), String> {
+pub fn run(minimized: bool, appearance: Appearance, on_start: impl FnOnce() + 'static) -> Result<(), String> {
     #[cfg(windows)]
     {
         let id: Vec<u16> = crate::APP_ID.encode_utf16().chain([0]).collect();
@@ -211,11 +264,12 @@ pub fn run(minimized: bool, on_start: impl FnOnce() + 'static) -> Result<(), Str
         min_size: (560.0, 420.0),
         visible: !(minimized && tray),
         decorated: false,
+        appearance,
         icon: window_icon(),
         app_id: Some(crate::APP_ID.into()),
         ..Default::default()
     };
-    let view = ServerView::new(Arc::new(Commands), Box::new(Threads)).named(crate::NAME).on_close(close);
+    let view = ServerView::new(Arc::new(Commands), Box::new(Threads)).named(crate::NAME).appearance(appearance).on_close(close);
     let mut on_start = Some(on_start);
     window::run(
         config,

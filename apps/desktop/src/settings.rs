@@ -6,6 +6,7 @@
 //! keeps it on, and only Unlock in the window removes it. An unreadable settings file reads as the most
 //! restrictive choices, not the defaults.
 use crate::{channel::Channel, policy::Permissions};
+use remote_ui::Appearance;
 use serde::{Deserialize, Serialize};
 use std::{
     fs, io,
@@ -126,6 +127,18 @@ pub struct Settings {
     /// A value this build doesn't know reads as that default rather than making the whole file unreadable.
     #[serde(deserialize_with = "lenient_channel")]
     pub update_channel: Channel,
+    /// The window's theme. Only a look, so it isn't part of what `narrows_to` weighs, and the dashboard never sees it.
+    #[serde(serialize_with = "appearance_name", deserialize_with = "lenient_appearance")]
+    pub appearance: Appearance,
+}
+
+fn appearance_name<S: serde::Serializer>(a: &Appearance, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(a.name())
+}
+
+/// A value this build doesn't know follows Windows.
+fn lenient_appearance<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Appearance, D::Error> {
+    Ok(serde_json::Value::deserialize(d)?.as_str().map_or(Appearance::System, Appearance::parse))
 }
 
 fn lenient_channel<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Channel, D::Error> {
@@ -150,6 +163,7 @@ impl Default for Settings {
             allow: Permissions::ALL,
             ask_before_connect: false,
             update_channel: crate::channel::default_channel(),
+            appearance: Appearance::System,
         }
     }
 }
@@ -166,6 +180,7 @@ impl Settings {
         allow: Permissions { input: false, elevated: false, displays: false, clipboard: false, files: false, audio: false },
         ask_before_connect: true,
         update_channel: Channel::Stable,
+        appearance: Appearance::System,
     };
 
     pub fn path(dir: Option<&Path>) -> Option<PathBuf> {
@@ -272,6 +287,7 @@ mod tests {
     fn only_narrowing_changes_are_safe_while_someone_is_connected() {
         let now = Settings { update_channel: Channel::Stable, ..Settings::default() };
         let off = |change: fn(&mut Settings)| { let mut s = now.clone(); change(&mut s); s };
+        assert!(now.narrows_to(&off(|s| s.appearance = Appearance::Dark)), "a look gives nobody anything");
         let narrower: [fn(&mut Settings); 6] = [|s| s.allow.audio = false, |s| s.allow.input = false, |s| s.ask_before_connect = true,
             |s| s.share_health = false, |s| s.wake_others = false, |s| s.keep_awake = true];
         for change in narrower {
@@ -282,6 +298,23 @@ mod tests {
         let others: [fn(&mut Settings); 3] = [|s| s.notify_viewers = false, |s| s.lock_shortcut = Some("Ctrl+Alt+L".into()), |s| s.update_channel = Channel::Dev];
         for change in others { assert!(!now.narrows_to(&off(change))); }
         assert!(!now.narrows_to(&off(|s| { s.allow.audio = false; s.notify_viewers = false; })), "one narrower choice doesn't carry another");
+    }
+
+    #[test]
+    fn the_appearance_is_kept_and_unknown_values_follow_windows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = Settings::path(Some(dir.path()));
+        for appearance in Appearance::ALL {
+            let mine = Settings { appearance, ..Settings::default() };
+            mine.save(path.as_deref()).unwrap();
+            assert!(fs::read_to_string(path.as_ref().unwrap()).unwrap().contains(&format!("\"appearance\": \"{}\"", appearance.name())));
+            assert_eq!(Settings::load(path.as_deref()), (mine, None));
+        }
+        for odd in ["", r#","appearance":"sepia""#, r#","appearance":null"#, r#","appearance":{"mode":1}"#] {
+            fs::write(path.as_ref().unwrap(), format!(r#"{{"shareHealth":false{odd}}}"#)).unwrap();
+            let (loaded, problem) = Settings::load(path.as_deref());
+            assert_eq!((loaded.appearance, loaded.share_health, problem), (Appearance::System, false, None), "{odd}");
+        }
     }
 
     #[test]

@@ -13,7 +13,7 @@ const base = { schema: 1, product: "remote", channel: "stable", version: "1.2.3"
 test("release manifests record the bridge protocol and older ones read as protocol 1", () => {
   const dir = mkdtempSync(join(tmpdir(), "remote-protocol-"));
   try {
-    writeFileSync(join(dir, "Remote_1.2.3_x64-setup.exe"), "installer");
+    writeFileSync(join(dir, "Remote-Host_1.2.3_x64-setup.exe"), "installer");
     writeFileSync(join(dir, "ENGINE_COMMIT.txt"), "b".repeat(40));
     assert.equal(buildManifest({ dir, version: "1.2.3", commit: "a".repeat(40), engineCommit: "b".repeat(40) }).protocol, BRIDGE_PROTOCOL);
   } finally {

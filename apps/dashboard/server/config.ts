@@ -15,14 +15,14 @@
 //                         Settings. Default: the build's own channel, or stable.
 //   REMOTE_RELEASE_PUBLIC_KEY, REMOTE_RELEASE_MLDSA65_PUBLIC_KEY
 //                         The stable key set's raw public keys (base64): stable releases are listed only when both
-//                         verify. Default: RELEASE_SIGNING_KEYS in packages/shared/releases.ts.
+//                         verify. Default: the keys in packages/shared/releases.ts.
 //   REMOTE_PRERELEASE_PUBLIC_KEY, REMOTE_PRERELEASE_MLDSA65_PUBLIC_KEY
-//                         The pre-release key set, for Dev releases. Without it, they are never listed.
+//                         The pre-release key set, for Dev releases. Same default.
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join, resolve } from "node:path";
 import { authFilePath, dataDirOf, readSettings, resolveNetwork } from "./server-config.ts";
-import { CHANNELS, PRERELEASE_SIGNING_KEYS, RELEASE_SIGNING_KEYS, isChannel, type BuildChannel, type Channel, type KeySet } from "@remote/shared/releases";
+import { CHANNELS, PRERELEASE_MLDSA65_KEY, PRERELEASE_SIGNING_KEYS, RELEASE_MLDSA65_KEY, RELEASE_SIGNING_KEYS, isChannel, type BuildChannel, type Channel, type KeySet } from "@remote/shared/releases";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const packageVersion = (JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as { version?: string }).version ?? "0.0.0";
@@ -87,12 +87,13 @@ export const config = {
 
 /**
  * The release key sets' public pins, read from the environment each time (tests change it). A set's Ed25519 variable
- * replaces the built-in list; an empty one falls back to it.
+ * replaces the whole built-in set, its ML-DSA-65 key included; without it the built-in set applies.
  */
 export function releasePins(env: NodeJS.ProcessEnv = process.env): Record<KeySet, { ed: readonly string[]; ml?: string }> {
-  const pins = (ed: string, ml: string, builtIn: readonly string[]) => ({ ed: env[ed] ? [env[ed]] : builtIn, ml: env[ml] || undefined });
+  const pins = (ed: string, ml: string, builtIn: readonly string[], builtInMl: string) =>
+    env[ed] ? { ed: [env[ed]], ml: env[ml] || undefined } : { ed: builtIn, ml: env[ml] || builtInMl };
   return {
-    stable: pins("REMOTE_RELEASE_PUBLIC_KEY", "REMOTE_RELEASE_MLDSA65_PUBLIC_KEY", RELEASE_SIGNING_KEYS),
-    prerelease: pins("REMOTE_PRERELEASE_PUBLIC_KEY", "REMOTE_PRERELEASE_MLDSA65_PUBLIC_KEY", PRERELEASE_SIGNING_KEYS),
+    stable: pins("REMOTE_RELEASE_PUBLIC_KEY", "REMOTE_RELEASE_MLDSA65_PUBLIC_KEY", RELEASE_SIGNING_KEYS, RELEASE_MLDSA65_KEY),
+    prerelease: pins("REMOTE_PRERELEASE_PUBLIC_KEY", "REMOTE_PRERELEASE_MLDSA65_PUBLIC_KEY", PRERELEASE_SIGNING_KEYS, PRERELEASE_MLDSA65_KEY),
   };
 }

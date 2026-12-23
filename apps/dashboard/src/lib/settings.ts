@@ -126,7 +126,7 @@ export const globalFields: Field[] = [
 ];
 
 export const personalFields: Field[] = [
-  { section: "General", key: "theme", label: "Theme", control: "select", options: [["system", "Automatic"], ["dark", "Dark"], ["light", "Light"]] },
+  { section: "General", key: "theme", label: "Theme", control: "select", options: [["system", "System"], ["light", "Light"], ["dark", "Dark"]] },
   { section: "General", key: "check_updates", label: "Show available updates", control: "switch" },
   { section: "General", key: "fullscreen_on_start", label: "Start sessions in full screen", control: "switch" },
 ];

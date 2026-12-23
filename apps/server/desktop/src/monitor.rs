@@ -6,8 +6,8 @@
 
 use std::collections::VecDeque;
 use std::net::{Ipv4Addr, UdpSocket};
-use std::path::Path;
-use std::sync::{Mutex, MutexGuard, PoisonError, atomic::Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError, atomic::{AtomicUsize, Ordering}};
 use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Value, json};
@@ -130,6 +130,14 @@ fn patched(value: &Value, live: &Live, dir: &Path) -> Value {
 
 /// The answer to `remote-server status`, from the files when nothing changed since the CLI last said it.
 pub fn status() -> Result<Value, String> {
+    let value = look_up()?;
+    *lock(&DIR) = value["dataDir"].as_str().map(PathBuf::from);
+    *lock(&STATE) = value["state"].as_str().unwrap_or_default().into();
+    show_power();
+    Ok(value)
+}
+
+fn look_up() -> Result<Value, String> {
     static CACHE: Mutex<Option<(Key, Value)>> = Mutex::new(None);
     let mut cache = lock(&CACHE);
     let mut before = None;
@@ -148,6 +156,93 @@ pub fn status() -> Result<Value, String> {
     let known = before.unwrap_or_else(|| key(&dir, &observe(&dir), &value));
     *cache = Some((known, value.clone()));
     Ok(value)
+}
+
+// ---------- the notification area's Start or Stop ----------
+
+/// Where the server keeps its files, and what it was doing at the last look.
+static DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+static STATE: Mutex<String> = Mutex::new(String::new());
+/// Commands running now that start or stop the server.
+static WORKING: AtomicUsize = AtomicUsize::new(0);
+
+/// The menu's first entry.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Power {
+    /// Start rather than Stop.
+    pub starts: bool,
+    pub enabled: bool,
+}
+
+impl Power {
+    pub fn label(self) -> &'static str {
+        if self.starts { "Start" } else { "Stop" }
+    }
+}
+
+/// `state` is empty before the first look.
+pub fn power(state: &str, working: bool) -> Power {
+    Power { starts: state != "running", enabled: !working && matches!(state, "running" | "stopped") }
+}
+
+fn show_power() {
+    static SHOWN: Mutex<Option<Power>> = Mutex::new(None);
+    // Held while it is sent, so the last one sent is the newest.
+    let mut shown = lock(&SHOWN);
+    let now = power(&lock(&STATE), working() || crate::QUITTING.load(Ordering::SeqCst));
+    if *shown != Some(now) {
+        *shown = Some(now);
+        crate::shell::show_power(now);
+    }
+}
+
+/// Whether a command starts or stops the server.
+pub fn changes_the_server(args: &[String]) -> bool {
+    match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        ["start" | "stop" | "restart" | "resume", ..] | ["backup", "restore", ..] => true,
+        ["fix", "start-server" | "restart-server", ..] | ["domain", "disconnect", ..] => true,
+        ["diagnose", rest @ ..] => rest.contains(&"--fix"),
+        ["setup", rest @ ..] => rest.contains(&"--start"),
+        _ => false,
+    }
+}
+
+pub fn working() -> bool {
+    WORKING.load(Ordering::SeqCst) > 0
+}
+
+/// Held while the server is being started or stopped. The menu waits until the state after it is known.
+pub struct Working(());
+
+impl Working {
+    pub fn new() -> Self {
+        WORKING.fetch_add(1, Ordering::SeqCst);
+        show_power();
+        Working(())
+    }
+}
+
+impl Drop for Working {
+    fn drop(&mut self) {
+        std::thread::spawn(|| {
+            let _ = status();
+            WORKING.fetch_sub(1, Ordering::SeqCst);
+            show_power();
+        });
+    }
+}
+
+/// Tells commands still running not to start the server any more (lifecycle.ts `quitSince`).
+pub fn note_quit() {
+    if let Some(dir) = lock(&DIR).clone() {
+        let _ = std::fs::write(dir.join("app.quit"), "{}");
+    }
+}
+
+/// The server's process now, starting or running. None before the first look.
+pub fn server_process() -> Option<Option<u32>> {
+    let dir = lock(&DIR).clone()?;
+    Some(observe(&dir).pid).map(|pid| (pid != 0).then_some(pid))
 }
 
 // ---------- keeping it running ----------
@@ -489,6 +584,24 @@ mod tests {
             }
             let now = cache_key(&live, row, |name| (row["file"] == name).then_some(SystemTime::UNIX_EPOCH));
             assert_eq!(!reusable(&known, &now, &json!({"state": "running"})), row["refresh"], "{row}");
+        }
+    }
+
+    #[test]
+    fn the_menu_follows_the_server() {
+        let shown = |state, working| { let p = power(state, working); (p.label(), p.enabled) };
+        assert_eq!(shown("running", false), ("Stop", true));
+        assert_eq!(shown("stopped", false), ("Start", true));
+        assert_eq!(shown("running", true), ("Stop", false), "stopping");
+        assert_eq!(shown("stopped", true), ("Start", false), "starting");
+        assert_eq!(shown("starting", false), ("Start", false), "started outside the app");
+        assert_eq!(shown("", false), ("Start", false), "not known yet");
+        let changes = |a: &str| changes_the_server(&a.split(' ').map(String::from).collect::<Vec<_>>());
+        for command in ["start", "stop --json", "stop --remember --json", "restart --firewall", "resume --json", "setup --mode local --start", "backup restore x --yes", "fix restart-server --yes", "domain disconnect", "diagnose --fix"] {
+            assert!(changes(command), "{command}");
+        }
+        for command in ["status", "backup create", "setup --mode local", "config set port 1", "diagnose"] {
+            assert!(!changes(command), "{command}");
         }
     }
 

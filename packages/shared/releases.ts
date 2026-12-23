@@ -81,13 +81,15 @@ export const SIGNATURE_NAME = "remote-release.json.sig";
 /** Signed bytes are this prefix followed by the manifest file's exact bytes, so a signature can't be reused for anything else. */
 export const SIGNATURE_CONTEXT = "remote-release-manifest-v1\n";
 /**
- * Ed25519 public keys (base64 of the raw 32 bytes) whose signatures this build trusts. Empty until the
- * maintainers create a release signing key: with no key, no release can be verified and nothing installs.
- * The desktop embeds REMOTE_RELEASE_PUBLIC_KEY at build time.
+ * The public halves of the release signing keys (raw, base64): Ed25519 and ML-DSA-65 for each set. The dashboard trusts
+ * these unless its environment names others. The desktop apps embed the same keys from the repository variables at
+ * build time. The private halves are only in GitHub's release environments (docs/security.md#release-signing).
  */
-export const RELEASE_SIGNING_KEYS: readonly string[] = [];
-/** The pre-release set's Ed25519 keys, for Dev releases. The desktop embeds REMOTE_PRERELEASE_PUBLIC_KEY. */
-export const PRERELEASE_SIGNING_KEYS: readonly string[] = [];
+export const RELEASE_SIGNING_KEYS: readonly string[] = ["LaKuzDyDTnGHkgS5A+DFiHWhbv4dIZh1QMpi8dtYQ3M="];
+export const RELEASE_MLDSA65_KEY = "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";
+/** The pre-release set, for Dev releases. */
+export const PRERELEASE_SIGNING_KEYS: readonly string[] = ["THGHQ4dwu73OLqy1j8xiJjrcUAF8JGAvmjVHVWBEudw="];
+export const PRERELEASE_MLDSA65_KEY = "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";
 
 /** Which key set signs a channel's releases. */
 export type KeySet = "stable" | "prerelease";
@@ -100,7 +102,7 @@ export const keySetFor = (channel: Channel): KeySet => (channel === "stable" ? "
  */
 export const BRIDGE_PROTOCOL = 1;
 /** The host app's installer for a version, as `npm run host -- --installer` names it. */
-export const hostInstallerName = (version: string) => `Remote_${version}_x64-setup.exe`;
+export const hostInstallerName = (version: string) => `Remote-Host_${version}_x64-setup.exe`;
 
 export interface ReleaseFile {
   name: string;
@@ -389,14 +391,22 @@ export function isReleaseAsset(url: string, repo: string) {
 export type Inline = { text: string; code?: boolean };
 export type NoteBlock = { kind: "heading"; text: Inline[] } | { kind: "paragraph"; text: Inline[] } | { kind: "list"; items: Inline[][] };
 
+/** Removes tags until none is left, so taking one out can't leave another behind. */
+function withoutTags(text: string): string {
+  for (;;) {
+    const next = text.replace(/<[^<>]+>/g, "");
+    if (next === text) return text;
+    text = next;
+  }
+}
+
 function inline(source: string): Inline[] {
   const plain = (s: string) =>
-    s
+    withoutTags(s
       .replace(/!\[[^\]]*\]\([^)]*\)/g, "")
       .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
       .replace(/(\*\*|__)(.+?)\1/g, "$2")
-      .replace(/(^|\W)[*_](\S(?:.*?\S)?)[*_](?=\W|$)/g, "$1$2")
-      .replace(/<[^>]+>/g, "");
+      .replace(/(^|\W)[*_](\S(?:.*?\S)?)[*_](?=\W|$)/g, "$1$2"));
   return source
     .split(/(`[^`]+`)/)
     .filter(Boolean)

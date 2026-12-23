@@ -129,7 +129,7 @@ pub(crate) struct Host {
     pub(crate) settings: Mutex<Settings>,
     /// Why the saved settings couldn't be read. Cleared by the next save.
     settings_problem: Mutex<Option<String>>,
-    /// Disconnect in the window or the tray: the link stays down until Reconnect. Not kept after a restart.
+    /// Disconnect: the link stays down until Reconnect. Not kept after a restart.
     paused: AtomicBool,
 }
 
@@ -650,10 +650,6 @@ fn end_terminal(host: &Host) -> Status {
     host.status()
 }
 
-pub fn tray_end_terminal() {
-    terminal::end_local(terminal::Reason::Local);
-}
-
 /// The person at this computer turns clipboard and file transfer on or off. The dashboard cannot reach this.
 fn set_transfer_policy(host: &Host, policy: transfer::Policy) -> Result<Status, String> {
     let now = transfer::status().policy;
@@ -676,18 +672,21 @@ async fn send_file() -> Result<transfer::Status, String> {
     Ok(transfer::status())
 }
 
-#[allow(dead_code)]
-pub fn tray_disconnect() {
+/// Does what the window's Start and Stop do, for the tray menu. Stop ends a session without asking: the person here chose
+/// it, and the window that would ask may be hidden from them. Blocks, so never on the window's thread.
+pub fn tray_power(power: tray::Power) {
     let Some(host) = host() else { return };
-    if host.paused.load(Ordering::SeqCst) {
-        let _ = host.reconnect();
-    } else {
-        host.disconnect();
-    }
+    let (done, failure) = match power {
+        tray::Power::Stop => (set_connections(host, false), "Couldn't stop"),
+        tray::Power::Start => (set_connections(host, true), "Couldn't start"),
+        tray::Power::Reconnect => (reconnect(host), "Couldn't reconnect"),
+        tray::Power::Open => return,
+    };
+    if let Err(error) = done { tray::notify(failure.into(), error); }
 }
 
-/// Locks from the tray. Unlocking needs the window, where it asks first.
-pub fn tray_lock() {
+/// The lock shortcut. Unlocking needs the window, where it asks first.
+pub fn lock_by_shortcut() {
     if settings::locked() {
         shell::show_main();
     } else if let Some(host) = host() {
@@ -1471,8 +1470,11 @@ fn watch() {
                     problem = link.engine_problem.clone();
                     if let Some(problem) = &problem { tray::notify("This computer couldn't share its screen".into(), problem.clone()); }
                 }
+                // One read, before the literal: a lock taken inside it would last to its end, and policy() takes it again.
+                let policy = host.policy();
                 let shown = tray::Shown {
                     locked: settings::locked(),
+                    allowed: policy.accept,
                     held: host.paused.load(Ordering::SeqCst) || settings::locked(),
                     paired: link.paired,
                     connected: link.connected,
@@ -1481,7 +1483,7 @@ fn watch() {
                     viewer: link.viewer.clone(),
                     watching: link.participants.iter().filter(|p| p.seat == "view").map(|p| p.name.clone()).collect(),
                     terminal: terminal::active().map(|t| t.owner),
-                    ask_first: host.policy().ask_first,
+                    ask_first: policy.ask_first,
                     asking: consent::consent_status().is_some(),
                 };
                 if last.as_ref() != Some(&shown) {
@@ -1579,8 +1581,6 @@ fn dispatch(host: &'static Host, cmd: &str, a: Value) -> Result<Value, String> {
         "vdd_install" => rt::block_on(vdd::vdd_install(host)),
         "vdd_uninstall" => rt::block_on(vdd::vdd_uninstall(host)),
         "vdd_restart" => rt::block_on(vdd::vdd_restart()),
-        "open_settings" => { shell::show_settings(); ok(Value::Null) }
-        "take_settings_request" => ok(json!(shell::take_settings_request())),
         "set_settings_tab_active" => { shell::set_settings_tab_active(arg(&a, "active")?); ok(Value::Null) }
         _ => Err(format!("Unknown command {cmd}.")),
     }
@@ -1697,7 +1697,8 @@ fn main() {
     // Without a tray icon there is nowhere to come back from, so the window always shows then.
     let has_tray = !test_run && tray::build().is_ok();
     let visible = !test_run && !(minimized && has_tray);
-    if let Err(error) = shell::run(visible, watch) {
+    let appearance = host.settings.lock().unwrap().appearance;
+    if let Err(error) = shell::run(visible, appearance, watch) {
         datadir::refuse(&format!("Remote Host couldn't open its window ({error}). Restart this computer and update its graphics driver, then try again."));
     }
 }

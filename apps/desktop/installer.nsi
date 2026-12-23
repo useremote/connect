@@ -634,6 +634,10 @@ Section Install
     Call CreateOrUpdateDesktopShortcut
   ${EndIf}
 
+  ; The icon can change while the program's path stays the same, so Windows is told to read it again
+  ; (SHCNE_ASSOCCHANGED). Without this, launchers keep drawing the old icon from the icon cache.
+  System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
+
   !ifmacrodef NSIS_HOOK_POSTINSTALL
     !insertmacro NSIS_HOOK_POSTINSTALL
   !endif

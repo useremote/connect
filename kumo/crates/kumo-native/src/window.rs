@@ -4,7 +4,7 @@ pub use crate::system::animations_enabled;
 
 use crate::system;
 use crate::ui::{set_clipboard, App, Button, Cursor, Effect, Input, Key, KeyPress, ResizeEdge, Ui};
-use kumo::Mode;
+use kumo::{Appearance, Mode};
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -28,14 +28,15 @@ pub struct WindowConfig {
     pub decorated: bool,
     /// RGBA pixels, width, height.
     pub icon: Option<(Vec<u8>, u32, u32)>,
-    pub mode: Mode,
+    /// Light, dark, or whichever Windows uses for apps, followed while the window runs. A contrast theme wins over it.
+    pub appearance: Appearance,
     /// The Windows app id, for notifications and taskbar grouping.
     pub app_id: Option<String>,
 }
 
 impl Default for WindowConfig {
     fn default() -> Self {
-        WindowConfig { title: String::new(), size: (960.0, 680.0), min_size: (560.0, 420.0), visible: true, decorated: false, icon: None, mode: Mode::Dark, app_id: None }
+        WindowConfig { title: String::new(), size: (960.0, 680.0), min_size: (560.0, 420.0), visible: true, decorated: false, icon: None, appearance: Appearance::System, app_id: None }
     }
 }
 
@@ -154,7 +155,7 @@ where
         let adapter = accesskit_winit::Adapter::with_direct_handlers(event_loop, window, ask(), ask(), ask());
         Accessibility { adapter, pending, sent: None }
     });
-    let mut ui = Ui::new(app, config.mode, config.size, 1.0);
+    let mut ui = Ui::new(app, config.appearance.mode(system::app_mode()), config.size, 1.0);
     ui.set_visible(config.visible);
     let mut shell = Shell { config, ui, window: None, surface: None, pixmap: None, modifiers: ModifiersState::empty(), pointer: None, on_window: Some(Box::new(on_window)), cursor: Cursor::Default, ime: None, text_scale: 1.0, wake: Some(wake), accessibility: None, new_accessibility: Some(new_accessibility) };
     shell.apply_settings();
@@ -206,12 +207,41 @@ impl<A: App> Shell<A> {
         self.ime = area;
     }
 
-    /// Take on the Windows accessibility settings as they are now.
+    /// Draw in the chosen theme, or in Windows' own as it is now.
+    fn apply_appearance(&mut self) {
+        let mode = self.config.appearance.mode(system::app_mode());
+        self.ui.set_mode(mode);
+        // Every time: winit sets the edge to the system's theme when a Windows setting changes.
+        if let Some(w) = &self.window {
+            system::dark_edge(handle(w), mode == Mode::Dark);
+        }
+    }
+
+    /// Show the window with its current frame. A hidden window can't be painted, and shown it would first flash what it
+    /// held before, or nothing, so it is painted while Windows keeps it off the screen.
+    fn reveal(&mut self, w: &Window) {
+        let hidden = w.is_visible() != Some(true);
+        if hidden {
+            system::cloak(handle(w), true);
+        }
+        w.set_visible(true);
+        w.set_minimized(false);
+        self.ui.set_visible(true);
+        self.ui.invalidate();
+        self.present();
+        if hidden {
+            system::cloak(handle(w), false);
+        }
+        w.focus_window();
+    }
+
+    /// Take on the Windows settings as they are now.
     fn apply_settings(&mut self) {
         let contrast = system::high_contrast().map(|c| c.tokens());
         if kumo::theme::set_system_colors(contrast) {
             self.ui.invalidate();
         }
+        self.apply_appearance();
         self.ui.set_reduced_motion(!system::animations_enabled());
         let text_scale = system::text_scale();
         if text_scale != self.text_scale {
@@ -289,13 +319,7 @@ impl<A: App> Shell<A> {
                     w.set_visible(false);
                     self.ui.set_visible(false);
                 }
-                Effect::Show => {
-                    w.set_visible(true);
-                    w.set_minimized(false);
-                    w.focus_window();
-                    self.ui.set_visible(true);
-                    self.ui.invalidate();
-                }
+                Effect::Show => self.reveal(&w),
                 Effect::Exit => event_loop.exit(),
                 Effect::Attention(critical) => w.request_user_attention(Some(if critical {
                     winit::window::UserAttentionType::Critical
@@ -304,6 +328,10 @@ impl<A: App> Shell<A> {
                 })),
                 Effect::Title(t) => w.set_title(&t),
                 Effect::Copy(t) => set_clipboard(&t),
+                Effect::Appearance(a) => {
+                    self.config.appearance = a;
+                    self.apply_appearance();
+                }
             }
         }
     }
@@ -404,13 +432,10 @@ impl<A: App> ApplicationHandler<Event<A::Msg>> for Shell<A> {
         if let Some(f) = self.on_window.take() {
             f(&window);
         }
-        // First frame before showing, so the window never flashes empty.
-        self.present();
+        self.apply_appearance();
         if self.config.visible {
-            window.set_visible(true);
-            window.focus_window();
+            self.reveal(&window);
         }
-        self.ui.set_visible(self.config.visible);
     }
 
     fn new_events(&mut self, _: &ActiveEventLoop, cause: StartCause) {
@@ -534,6 +559,20 @@ impl<A: App> ApplicationHandler<Event<A::Msg>> for Shell<A> {
     }
 }
 
+#[cfg(windows)]
+fn handle(window: &Window) -> isize {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match window.window_handle().map(|h| h.as_raw()) {
+        Ok(RawWindowHandle::Win32(h)) => h.hwnd.get(),
+        _ => 0,
+    }
+}
+
+#[cfg(not(windows))]
+fn handle(_: &Window) -> isize {
+    0
+}
+
 fn direction(e: ResizeEdge) -> ResizeDirection {
     match e {
         ResizeEdge::N => ResizeDirection::North,
@@ -568,7 +607,6 @@ fn icon(c: Cursor) -> CursorIcon {
 mod settings {
     use std::cell::RefCell;
     use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
     static PREVIOUS: AtomicIsize = AtomicIsize::new(0);
     static CHANGED: AtomicBool = AtomicBool::new(false);
@@ -597,12 +635,14 @@ mod settings {
 
     /// Call on the window's thread.
     pub fn watch(window: &winit::window::Window, wake: Box<dyn Fn()>) {
-        let Ok(handle) = window.window_handle() else { return };
-        let RawWindowHandle::Win32(handle) = handle.as_raw() else { return };
+        let handle = super::handle(window);
+        if handle == 0 {
+            return;
+        }
         WAKE.with(|w| *w.borrow_mut() = Some(wake));
         const GWLP_WNDPROC: i32 = -4;
         // SAFETY: the handle is this thread's live window, and `procedure` forwards everything to the old one.
-        let previous = unsafe { SetWindowLongPtrW(handle.hwnd.get(), GWLP_WNDPROC, procedure as *const () as isize) };
+        let previous = unsafe { SetWindowLongPtrW(handle, GWLP_WNDPROC, procedure as *const () as isize) };
         PREVIOUS.store(previous, Ordering::SeqCst);
     }
 

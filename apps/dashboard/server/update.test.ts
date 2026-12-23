@@ -129,6 +129,14 @@ test("partly configured key sets are reported at startup (L-4)", () => {
   assert.deepEqual(trustWarnings({ stable: { ed: [] }, prerelease: { ed: [] } }), [], "nothing configured is reported by the check itself (NO_KEY)");
   const env = { REMOTE_RELEASE_PUBLIC_KEY: "a", REMOTE_PRERELEASE_PUBLIC_KEY: "b", REMOTE_PRERELEASE_MLDSA65_PUBLIC_KEY: "c" };
   assert.deepEqual(releasePins(env), { stable: { ed: ["a"], ml: undefined }, prerelease: { ed: ["b"], ml: "c" } });
+  // With nothing set, the built-in keys apply, both halves of each set and never one shared between them.
+  const built = releasePins({});
+  for (const set of [built.stable, built.prerelease]) {
+    assert.deepEqual(set.ed.map((k) => Buffer.from(k, "base64").length), [32]);
+    assert.equal(Buffer.from(set.ml!, "base64").length, 1952);
+  }
+  assert.notEqual(built.stable.ed[0], built.prerelease.ed[0]);
+  assert.notEqual(built.stable.ml, built.prerelease.ml);
 });
 
 // Review A-5: a check started for one channel must never answer a request made after the channel changed.

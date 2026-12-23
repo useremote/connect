@@ -5,9 +5,10 @@
 
 pub use kumo_native;
 pub use kumo_native::kumo;
-use kumo_native::kumo::components::{Badge, BadgeVariant, Button, ButtonShape, ButtonVariant, Radio, RadioAppearance, Size};
+use kumo_native::kumo::components::{Badge, BadgeVariant, Button, ButtonShape, ButtonVariant, Radio, RadioAppearance, RadioItem, Size};
 use kumo_native::kumo::node::{div, el, icon, span, Component, El, Icon, Node, Vector};
 use kumo_native::kumo::theme::Mode;
+pub use kumo_native::kumo::Appearance;
 use kumo_native::ui::{keyed, Cx, Key};
 use std::time::Instant;
 
@@ -65,19 +66,22 @@ pub fn init() {
 /// Remote Server's theme: the same with a purple accent instead of blue, to tell its window from Remote Host's.
 pub fn init_server() {
     theme(&[
-        ("color-kumo-brand", "#7c3aed"),
-        ("color-kumo-brand-hover", "#6d28d9"),
+        (None, "color-kumo-brand", "#7c3aed"),
+        (None, "color-kumo-brand-hover", "#6d28d9"),
         // Kumo's switch names its blues directly.
-        ("color-blue-600", "#7c3aed"),
-        ("color-blue-500", "#8b5cf6"),
-        ("color-blue-300", "#ddd6fe"),
-        ("text-color-kumo-brand", "#c4b5fd"),
+        (None, "color-blue-600", "#7c3aed"),
+        (None, "color-blue-500", "#8b5cf6"),
+        (None, "color-blue-300", "#ddd6fe"),
+        (Some(Mode::Dark), "text-color-kumo-brand", "#c4b5fd"),
+        (Some(Mode::Light), "text-color-kumo-brand", "#7c3aed"),
     ]);
 }
 
-fn theme(own: &[(&str, &str)]) {
+/// `own` is one app's colors, over the shared ones.
+fn theme(own: &[(Option<Mode>, &str, &str)]) {
     let both = |k: &str, v: &str| (None, k.to_string(), v.to_string());
     let dark = |k: &str, v: &str| (Some(Mode::Dark), k.to_string(), v.to_string());
+    let light = |k: &str, v: &str| (Some(Mode::Light), k.to_string(), v.to_string());
     let mut set = vec![
         both("color-kumo-muted", "#d4d4d4"),
         both("color-kumo-star", "#facc15"),
@@ -93,10 +97,16 @@ fn theme(own: &[(&str, &str)]) {
         dark("color-kumo-brand", "#056dff"),
         dark("text-color-kumo-brand", "#056dff"),
         dark("text-color-kumo-placeholder", "#8f8f8f"),
-        (Some(Mode::Light), "text-color-kumo-placeholder".into(), "#737373".into()),
+        light("text-color-kumo-placeholder", "#737373"),
+        // As the dashboard's app.css has them.
+        light("color-kumo-muted", "#555"),
+        light("text-color-kumo-subtle", "#686868"),
+        light("text-color-kumo-warning", "#994c00"),
+        // Kumo's brand text is Cloudflare's orange. Blue here too, as in the dark theme.
+        light("text-color-kumo-brand", "var(--color-kumo-brand)"),
     ];
-    set.retain(|(mode, key, _)| *mode != Some(Mode::Dark) || own.iter().all(|(k, _)| k != key));
-    set.extend(own.iter().map(|(k, v)| dark(k, v)));
+    // The last one set wins.
+    set.extend(own.iter().map(|(mode, k, v)| (*mode, k.to_string(), v.to_string())));
     kumo_native::kumo::theme::set_overrides(set);
     // Inter everywhere, including text Kumo would set in a monospace face.
     kumo_native::kumo::text::set_mono_is_sans(true);
@@ -357,6 +367,21 @@ pub fn with_reason<M: Clone>(cx: &mut Cx<M>, key: &str, label: &str, why: &str, 
             .class("inline-flex shrink-0 rounded-lg outline-none focus-visible:ring-2 focus-visible:ring-kumo-brand")
             .child(control),
     )
+}
+
+/// The Appearance setting. Each option is keyed `appearance-<name>`.
+pub fn appearance_row<M: Clone + 'static>(cx: &mut Cx<M>, now: Appearance, pick: impl Fn(Appearance) -> M) -> Node {
+    let options = Appearance::ALL.map(|a| RadioItem::new(a.label(), a.name())).to_vec();
+    let group = Radio::new(options).appearance(RadioAppearance::Segmented).horizontal().value(now.name());
+    let mut group = radio(cx, "appearance", group, |i| pick(Appearance::ALL[i]));
+    if let Node::El(fieldset) = &mut group {
+        for child in &mut fieldset.children {
+            if let Node::El(items) = child {
+                items.attrs.push(("aria-label".into(), "Appearance".into()));
+            }
+        }
+    }
+    action_row("Appearance", None, vec![group])
 }
 
 /// A short value on the right of a row.

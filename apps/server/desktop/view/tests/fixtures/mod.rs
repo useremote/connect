@@ -19,6 +19,8 @@ pub struct Fixture {
     flags: Vec<String>,
     started: AtomicBool,
     pub calls: Mutex<Vec<(String, Value)>>,
+    /// When set, starting, stopping and saving the appearance fail with this.
+    pub refuse: Mutex<Option<String>>,
 }
 
 fn iso(ago: f64) -> String {
@@ -31,7 +33,7 @@ fn iso(ago: f64) -> String {
 
 impl Fixture {
     pub fn new(flags: &str) -> Self {
-        Fixture { flags: flags.split('+').map(String::from).collect(), started: AtomicBool::new(false), calls: Mutex::new(vec![]) }
+        Fixture { flags: flags.split('+').map(String::from).collect(), started: AtomicBool::new(false), calls: Mutex::new(vec![]), refuse: Mutex::new(None) }
     }
     fn has(&self, f: &str) -> bool {
         self.flags.iter().any(|x| x == f)
@@ -98,6 +100,11 @@ impl Fixture {
 impl Server for Fixture {
     fn invoke(&self, cmd: &str, args: Value) -> Result<Value, String> {
         self.calls.lock().unwrap().push((cmd.to_string(), args.clone()));
+        if cmd == "set_appearance" || matches!(args["args"][0].as_str(), Some("start" | "stop")) {
+            if let Some(why) = &*self.refuse.lock().unwrap() {
+                return Err(why.clone());
+            }
+        }
         if cmd == "recovery_status" {
             return Ok(json!({ "problem": self.has("gaveup").then_some("Port 5173 is in use by another program. Close that program, or choose another port in Settings."), "retrying": false }));
         }
@@ -189,7 +196,11 @@ impl Harness {
         }
     }
     pub fn png(&mut self) -> Vec<u8> {
-        let mut pm = remote_ui::kumo_native::tiny_skia::Pixmap::new(960, 680).unwrap();
+        self.png_at(960, 680)
+    }
+    pub fn png_at(&mut self, w: u32, h: u32) -> Vec<u8> {
+        self.ui.resize((w as f32, h as f32), 1.0);
+        let mut pm = remote_ui::kumo_native::tiny_skia::Pixmap::new(w, h).unwrap();
         self.ui.render(&mut pm);
         pm.encode_png().unwrap()
     }

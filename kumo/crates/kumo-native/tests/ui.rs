@@ -327,3 +327,24 @@ fn keyboard_focus_shows_the_tooltip_and_escape_hides_it() {
     ui.render_if_changed(&mut pm);
     assert!(pm.data() == focused.data(), "Escape hides it");
 }
+
+#[test]
+fn switching_the_theme_repaints_everything_and_keeps_the_state() {
+    let new = |mode| Ui::new(Demo { rows: 30, name: "Study".into(), ..Default::default() }, mode, (400.0, 300.0), 1.0);
+    let light = frame(&mut new(Mode::Light));
+    let mut ui = new(Mode::Dark);
+    let mut shown = frame(&mut ui);
+    let dark = shown.clone();
+    assert_ne!(dark.data(), light.data());
+    ui.set_mode(Mode::Dark);
+    assert!(!ui.render_if_changed(&mut shown), "nothing to paint for the theme it has");
+    // Over the last frame, as the window paints it, also after a while hidden.
+    ui.set_suspended(true);
+    ui.set_mode(Mode::Light);
+    ui.set_suspended(false);
+    assert!(ui.render_if_changed(&mut shown));
+    assert!(shown.data() == light.data(), "every pixel is the light theme's");
+    ui.set_mode(Mode::Dark);
+    assert!(ui.render_if_changed(&mut shown) && shown.data() == dark.data());
+    assert_eq!(ui.app.name, "Study");
+}

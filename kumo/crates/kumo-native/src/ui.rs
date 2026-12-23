@@ -122,6 +122,8 @@ pub enum Effect {
     Attention(bool),
     Title(String),
     Copy(String),
+    /// Draw in this appearance from now on.
+    Appearance(kumo::Appearance),
 }
 
 /// What an app may ask for while handling a message.
@@ -570,6 +572,16 @@ impl<A: App> Ui<A> {
             self.maximized = m;
             self.dirty = true;
         }
+    }
+    /// Draw in the light or the dark theme from the next frame on.
+    pub fn set_mode(&mut self, mode: Mode) {
+        if mode != self.mode {
+            self.mode = mode;
+            self.dirty = true;
+        }
+    }
+    pub fn mode(&self) -> Mode {
+        self.mode
     }
     pub fn set_visible(&mut self, v: bool) {
         self.visible = v;

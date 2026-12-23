@@ -257,6 +257,19 @@ function noteAddress(dataDir: string, origin: string) {
   if (next && next !== known) writePrivateFile(join(dataDir, ADDRESS_FILE), JSON.stringify(next));
 }
 
+/**
+ * Written by the Remote Server app on Force Quit (apps/server/desktop/src/quit.rs). A command that began before it, such
+ * as a restore or a domain change, finishes its work but no longer starts the server. Commands that begin later may.
+ */
+export const QUIT_FILE = "app.quit";
+export function quitSince(dataDir: string, began = performance.timeOrigin): boolean {
+  try {
+    return statSync(join(dataDir, QUIT_FILE)).mtimeMs > began;
+  } catch {
+    return false;
+  }
+}
+
 /** Starts the server in the background and waits until it serves. Returns its status. */
 export async function startServer(paths: Paths, env: NodeJS.ProcessEnv = process.env): Promise<{ already: boolean; status: Status }> {
   const current = serverState(paths.dataDir);
@@ -295,6 +308,7 @@ export async function startServer(paths: Paths, env: NodeJS.ProcessEnv = process
   const err = openSync(startLog, "w", 0o600);
   let exited: number | null = null;
   try {
+    if (quitSince(paths.dataDir)) throw new CliError("Remote Server was closed with Force Quit, so it wasn't started.");
     const child = spawn(process.execPath, [main], {
       cwd: dirname(main),
       detached: true,
@@ -357,12 +371,14 @@ export async function stopServer(paths: Paths, graceMs = STOP_GRACE_MS, identify
     try {
       process.kill(pid, "SIGTERM");
     } catch {}
-    if (!(await gone(5000))) {
+    // Five seconds on, the pid may have a new owner, so the check is made again.
+    if (!(await gone(5000)) && sameServer(holder, identify(pid))) {
       try {
         process.kill(pid, "SIGKILL");
       } catch {}
-      if (!(await gone(5000))) throw new CliError(`Process ${pid} didn't stop. End it in Task Manager.`);
     }
+    const left = (await gone(5000)) ? null : { now: identify(pid) };
+    if (left && (!left.now || sameServer(holder, left.now))) throw new CliError(`Process ${pid} didn't stop. End it in Task Manager.`);
   }
   // Keep the request visible until the exit record replaces it.
   if (forced) recordRequestedExit(paths.dataDir, pid);

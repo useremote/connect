@@ -146,7 +146,7 @@ jobs:
         shell: bash
         run: |
           .github/scripts/show.sh node .github/scripts/installer-test.mjs apps/server/desktop/target/release/bundle/nsis/Remote-Server_*-setup.exe \
-            apps/desktop/target/release/bundle/nsis/Remote_*-setup.exe
+            apps/desktop/target/release/bundle/nsis/Remote-Host_*-setup.exe
 
   engine-pin:
     name: Engine submodule

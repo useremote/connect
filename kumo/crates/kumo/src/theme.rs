@@ -21,6 +21,49 @@ impl Mode {
     }
 }
 
+/// Which theme a person chose for an app: Windows' own, or always one of the two.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum Appearance {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl Appearance {
+    pub const ALL: [Appearance; 3] = [Appearance::System, Appearance::Light, Appearance::Dark];
+
+    /// As saved by [`Appearance::name`]. Anything else is System.
+    pub fn parse(name: &str) -> Self {
+        Self::ALL.into_iter().find(|a| a.name() == name).unwrap_or_default()
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Appearance::System => "system",
+            Appearance::Light => "light",
+            Appearance::Dark => "dark",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Appearance::System => "System",
+            Appearance::Light => "Light",
+            Appearance::Dark => "Dark",
+        }
+    }
+
+    /// The theme to draw while the system's is `system`.
+    pub fn mode(self, system: Mode) -> Mode {
+        match self {
+            Appearance::System => system,
+            Appearance::Light => Mode::Light,
+            Appearance::Dark => Mode::Dark,
+        }
+    }
+}
+
 /// A resolved theme: every Kumo custom property mapped to a concrete color.
 #[derive(Debug)]
 pub struct Theme {
@@ -186,6 +229,21 @@ pub const FONT_MONO: &str = "ui-monospace, SFMono-Regular, Menlo, Monaco, Consol
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn an_appearance_follows_the_system_or_stays() {
+        for system in [Mode::Light, Mode::Dark] {
+            assert_eq!(Appearance::System.mode(system), system);
+            assert_eq!(Appearance::Light.mode(system), Mode::Light);
+            assert_eq!(Appearance::Dark.mode(system), Mode::Dark);
+        }
+        for a in Appearance::ALL {
+            assert_eq!(Appearance::parse(a.name()), a);
+        }
+        for unknown in ["", "Dark", "sepia"] {
+            assert_eq!(Appearance::parse(unknown), Appearance::System);
+        }
+    }
+
     #[test]
     fn resolves_semantic_tokens() {
         let l = Theme::get(Mode::Light);

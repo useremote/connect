@@ -29,3 +29,10 @@ condition = "AND"
 targetRules = ["generic-api-key"]
 regexes = ['''77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a''', '''5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb''']
 paths = ['''apps/desktop/helper/channel-vectors\.json''']
+
+[[allowlists]]
+description = "Public halves of the release signing keys, which every copy of Remote carries"
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = ['''packages/shared/releases\.ts''']
+regexes = ['''LaKuzDyDTnGHkgS5A\+DF''', '''qMV5DcKK9WovXaszkYlU''', '''THGHQ4dwu73OLqy1j8xi''', '''kc7Rf2KfJ5uEJe2cWP\+9''']

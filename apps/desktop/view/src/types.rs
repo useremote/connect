@@ -37,6 +37,8 @@ pub struct Settings {
     pub wake_others: bool,
     pub allow: Permissions,
     pub update_channel: String,
+    /// "system", "light" or "dark".
+    pub appearance: String,
     #[serde(flatten)]
     pub other: serde_json::Map<String, serde_json::Value>,
 }

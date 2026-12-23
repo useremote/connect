@@ -32,7 +32,7 @@ pub const HOST: Product = Product {
     manifest: "remote-release.json",
     signature: "remote-release.json.sig",
     ml_signature: "remote-release.json.mldsa65.sig",
-    installer: "Remote",
+    installer: "Remote-Host",
     temp_prefix: "remote-update-",
     agent: "Remote-host",
 };
@@ -399,7 +399,7 @@ fn signed_metadata_and_file_integrity() {
     let bytes = serde_json::to_vec(&serde_json::json!({
         "schema":1,"product":"remote","version":"1.2.3","channel":"stable",
         "engineCommit":"a".repeat(40),"commit":"b".repeat(40),
-        "files":[{"name":"ENGINE_COMMIT.txt","size":1,"sha256":"a"},{"name":"Remote_1.2.3_x64-setup.exe","size":1,"sha256":"b"}]
+        "files":[{"name":"ENGINE_COMMIT.txt","size":1,"sha256":"a"},{"name":"Remote-Host_1.2.3_x64-setup.exe","size":1,"sha256":"b"}]
     })).unwrap();
     let signature = STANDARD.encode(signing.sign(&[b"remote-release-manifest-v1\n".as_slice(), &bytes].concat()).to_bytes());
     assert_eq!(authenticate(&HOST, &bytes, signature.as_bytes(), &key, None, "1.2.3", None).map(|(m, _)| (m.protocol, m.data_schema)), Some((1, 1)), "older manifests speak protocol 1 and read data schema 1");
@@ -460,7 +460,7 @@ fn signed_metadata_and_file_integrity() {
 fn node_signed_manifest_verifies_strictly() {
     use ed25519_dalek::{Signer, SigningKey, Verifier};
     const KEY: &str = "0EqyMnQrtKs6E2i9RhXk5tAiSrcaAWuvhSCjMsl3hzc=";
-    const SIG: &str = "rJ2MCbHRNeEmeSH3PJhv/2ilWFWNslWaAViSpmQqnbLKuNKa29PSe8XOD27NJaV3rLTG0xvF6xgfj69AOHTJAw==";
+    const SIG: &str = "28eTyWFgaAWSx5XWEa+5MYKkyZd8rQVeNsL2iS/MvgM5CLdtbx1iQaWi7yxV8jZjbb4INHJFMG2zdAJc6/f+Ag==";
     let bytes = concat!(
         "{\n",
         "  \"schema\": 1,\n",
@@ -472,7 +472,7 @@ fn node_signed_manifest_verifies_strictly() {
         "  \"protocol\": 1,\n",
         "  \"files\": [\n",
         "    {\n",
-        "      \"name\": \"Remote_1.2.3_x64-setup.exe\",\n",
+        "      \"name\": \"Remote-Host_1.2.3_x64-setup.exe\",\n",
         "      \"size\": 9,\n",
         "      \"sha256\": \"9c0d294c05fc1d88d698034609bb81c0c69196327594e4c69d2915c80fd9850c\"\n",
         "    },\n",

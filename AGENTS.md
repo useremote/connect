@@ -30,4 +30,4 @@ All UI follows the Kumo design system (`@cloudflare/kumo`, real components, neve
 
 ## Documentation
 
-English, concise, no emojis, badges, screenshots or community sections. Each topic has one home in `docs/`; link instead of repeating.
+English, concise, no emojis, screenshots or community sections. Badges only in the README header. Each topic has one home in `docs/`; link instead of repeating.

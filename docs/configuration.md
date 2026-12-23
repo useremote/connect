@@ -15,10 +15,10 @@ Read by `apps/dashboard/server/config.ts` from `server.json` in the data folder,
 | `REMOTE_UPDATE_REPO` | `useremote/remote` | GitHub repository whose releases the update check reads |
 | `REMOTE_UPDATE_TOKEN` | `GITHUB_TOKEN`, then none | Token that can read that repository's releases |
 | `REMOTE_UPDATE_CHANNEL` | the build's channel, or `stable` | `stable` or `dev`: the release channel to follow until the Owner or an Admin picks one in Settings > Server > Updates. The saved choice is kept in `auth.json` and wins |
-| `REMOTE_RELEASE_PUBLIC_KEY` | none | Read at run time. Base64 of the raw 32-byte Ed25519 public key that signs release manifests. Required for Stable releases |
-| `REMOTE_RELEASE_MLDSA65_PUBLIC_KEY` | none | Base64 of the raw 1,952-byte ML-DSA-65 public key. When set, both signatures are required. Ed25519 alone provides no post-quantum protection |
-| `REMOTE_PRERELEASE_PUBLIC_KEY` | none | Separate 32-byte Ed25519 public key in base64 for Dev. Without it, pre-releases are unavailable |
-| `REMOTE_PRERELEASE_MLDSA65_PUBLIC_KEY` | none | Separate 1,952-byte ML-DSA-65 public key in base64 for Dev. When set, both signatures are required |
+| `REMOTE_RELEASE_PUBLIC_KEY` | built in | Read at run time. Base64 of the raw 32-byte Ed25519 public key that signs release manifests. Required for Stable releases |
+| `REMOTE_RELEASE_MLDSA65_PUBLIC_KEY` | built in | Base64 of the raw 1,952-byte ML-DSA-65 public key. When set, both signatures are required. Ed25519 alone provides no post-quantum protection |
+| `REMOTE_PRERELEASE_PUBLIC_KEY` | built in | Separate 32-byte Ed25519 public key in base64 for Dev |
+| `REMOTE_PRERELEASE_MLDSA65_PUBLIC_KEY` | built in | Separate 1,952-byte ML-DSA-65 public key in base64 for Dev. When set, both signatures are required |
 | `REMOTE_ENROLL_SHARE` | `50` | The percentage (1–100) of the 500 waiting pairings that networks' second and later ones may hold together. Each network's first always fits. See [pairing limits](security.md#pairing-and-device-credentials) |
 | `REMOTE_WAKE_DIRECT` | off | `1` lets the dashboard server send Wake-on-LAN packets itself, to the computer's subnet broadcast address on UDP ports 9 and 7, when no relay computer is on that network. Set it only when the dashboard runs on the same network as the computers: routers don't forward broadcasts. See [host controls](security.md#host-controls) |
 | `REMOTE_LOG_FILE` | none | Set by `remote-server start`: the server writes its output to this file with a time and level, rotated at 5 MB |

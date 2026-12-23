@@ -19,7 +19,7 @@ pub use types::*;
 pub use remote_ui;
 use remote_ui::kumo_native::ui::{App, Ctl, Cx, Effect};
 use remote_ui::kumo::node::Node;
-use remote_ui::Toast;
+use remote_ui::{Appearance, Toast};
 
 /// The host's side: its commands by name with JSON arguments and answers, as `src/main.rs` dispatches them.
 pub trait Host: Send + Sync + 'static {
@@ -88,7 +88,6 @@ pub enum Op {
     EndParticipant(String),
     EndTerminal,
     SettingsTab(bool, u64),
-    SettingsRequest,
     PairLink,
     Change,
     UpdateCheck { id: u64, manual: bool },
@@ -141,8 +140,6 @@ pub enum Msg {
     Minimize,
     Maximize,
     Close,
-    /// The tray's Settings item: ask the host whether settings were requested.
-    SettingsRequested,
     /// A pairing link arrived (the host also sets `pendingLink` in the status).
     Reply(Op, Result<Value, String>),
     // Navigation.
@@ -168,6 +165,7 @@ pub enum Msg {
     Startup,
     KeepAwake,
     Notify,
+    Appearance(Appearance),
     Channel(String),
     AskFirst,
     Sound,
@@ -381,6 +379,8 @@ pub struct HostView {
     next_toast: u64,
     pub maximized: bool,
     // What was shown at the last update, to start and reset parts as they appear.
+    /// The appearance the window was last told to draw in.
+    appearance: Option<Appearance>,
     seen_main: Option<bool>,
     seen_driver: bool,
     seen_pair_open: bool,
@@ -444,6 +444,7 @@ impl HostView {
             toasts: vec![],
             next_toast: 0,
             maximized: false,
+            appearance: None,
             seen_main: None,
             seen_driver: false,
             seen_pair_open: false,
@@ -456,7 +457,6 @@ impl HostView {
 
     fn start(&mut self, ctl: &mut Ctl<Msg>) {
         self.call(Op::FirstStatus, "status", json!({}), false);
-        self.call(Op::SettingsRequest, "take_settings_request", json!({}), false);
         self.keep_checking(ctl);
         self.reconcile();
     }
@@ -862,11 +862,6 @@ impl HostView {
                 }
                 Err(e) => self.fail(if open { "Couldn't open settings" } else { "Couldn't return to Home" }, e),
             },
-            Op::SettingsRequest => match r {
-                Ok(v) if v.as_bool() == Some(true) => self.navigate(true),
-                Ok(_) => {}
-                Err(e) => self.fail("Couldn't open settings", e),
-            },
             Op::PairLink => {
                 self.taking_link = false;
                 match r {
@@ -1243,6 +1238,12 @@ impl App for HostView {
             self.run_checks();
         }
         self.keep_measuring(ctl);
+        // As the settings say, also after a change the host didn't take.
+        let appearance = self.status.as_ref().map(|s| Appearance::parse(&s.settings.appearance));
+        if appearance != self.appearance {
+            self.appearance = appearance;
+            appearance.into_iter().for_each(|a| ctl.effect(Effect::Appearance(a)));
+        }
         if std::mem::take(&mut self.consent_new) {
             ctl.effect(Effect::Show);
             ctl.after(Duration::from_secs(1), Msg::ConsentTick);
@@ -1295,7 +1296,6 @@ impl HostView {
             Msg::Minimize => ctl.effect(Effect::Minimize),
             Msg::Maximize => ctl.effect(Effect::ToggleMaximize),
             Msg::Close => ctl.effect(Effect::Close),
-            Msg::SettingsRequested => self.call(Op::SettingsRequest, "take_settings_request", json!({}), false),
             Msg::Reply(op, r) => self.reply(op, r, ctl),
             Msg::OpenSettings => self.navigate(true),
             Msg::BackHome => self.navigate(false),
@@ -1348,6 +1348,10 @@ impl HostView {
             }
             Msg::KeepAwake => self.change_settings(|s| s.keep_awake = !s.keep_awake),
             Msg::Notify => self.change_settings(|s| s.notify_viewers = !s.notify_viewers),
+            Msg::Appearance(a) => {
+                ctl.focus(Some(&format!("appearance-{}", a.name())));
+                self.change_settings(|s| s.appearance = a.name().into());
+            }
             Msg::Channel(c) => {
                 ctl.focus(Some(&format!("channel-{c}")));
                 self.change_settings(|s| s.update_channel = c);
