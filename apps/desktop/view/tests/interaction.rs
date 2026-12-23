@@ -412,3 +412,48 @@ fn people_are_listed_once_below_the_name_with_control_first() {
     click(&mut h, "end-terminal");
     assert_eq!(calls(&h, "end_terminal").len(), 1);
 }
+
+#[test]
+fn home_says_each_state_once() {
+    let mut h = Harness::new("held+offline");
+    assert_eq!(words(&mut h).matches("until you reconnect").count(), 1);
+    let mut h = Harness::new("locked+problem+offline");
+    assert_eq!(words(&mut h).matches("unlock it here").count(), 1);
+    let mut h = Harness::new("problem+offline");
+    let shown = words(&mut h);
+    assert!(shown.contains("Not reachable.\n") && shown.contains("Can't reach the dashboard."), "{shown}");
+    // The last stream failed: it isn't called ready.
+    let mut h = Harness::new("engine");
+    assert!(!words(&mut h).contains("Ready. "));
+}
+
+#[test]
+fn diagnostics_shows_without_scrolling_in_the_usual_window() {
+    for flags in ["home", "unpaired", "held+offline", "engine"] {
+        let mut h = Harness::new(flags);
+        let (_, y) = find(h.ui.laid().unwrap(), "open-diagnostics").unwrap();
+        assert!(y < 660.0, "{flags}: Diagnostics is at {y}");
+    }
+}
+
+#[test]
+fn every_dialog_can_be_answered_in_the_smallest_window() {
+    for (flags, step, last) in [
+        ("home", Msg::LevelAsk("administrative"), "level-save"),
+        ("home", Msg::EditOpen(true), "edit-save"),
+        ("engine", Msg::ReportOpen(true), "report-copy"),
+        ("update", Msg::LogOpen(true), "log-update"),
+        ("running+streaming", Msg::StopAsk, "stop-confirm"),
+    ] {
+        let mut h = Harness::new(flags);
+        h.send(step);
+        h.png_at(560, 420);
+        // Scrolled to the end, as the wheel does.
+        h.ui.input(Input::Move(280.0, 80.0));
+        for dialog in ["level-dialog", "edit-dialog", "report-dialog", "log-dialog"] {
+            h.ui.scroll_to(dialog, 5000.0);
+        }
+        let (_, y) = find(h.ui.laid().unwrap(), last).unwrap();
+        assert!(y < 400.0, "{last} is out of reach at {y}");
+    }
+}

@@ -342,7 +342,6 @@ pub struct Report {
 pub struct Problem {
     pub title: &'static str,
     pub detail: String,
-    pub reconnect: bool,
 }
 
 /// The whole window's state.
@@ -657,13 +656,11 @@ impl HostView {
         self.setup.as_ref().and_then(|s| s.keep_awake).unwrap_or_else(|| self.status.as_ref().is_some_and(|s| s.settings.keep_awake))
     }
 
-    /// What stands in the way right now, the most urgent first. The emergency lock has its own banner.
+    /// What stands in the way right now, the most urgent first. The emergency lock has its own banner, and after
+    /// Disconnect the status and the button at the top say it.
     pub fn problem(&self) -> Option<Problem> {
-        let s = self.status.as_ref().filter(|s| !s.locked)?;
-        let problem = |title, detail: &str| Some(Problem { title, detail: detail.into(), reconnect: false });
-        if s.held {
-            return Some(Problem { title: "Disconnected on this computer", detail: "Nobody can connect until you reconnect.".into(), reconnect: true });
-        }
+        let s = self.status.as_ref().filter(|s| !s.locked && !s.held)?;
+        let problem = |title, detail: &str| Some(Problem { title, detail: detail.into() });
         if let Some(e) = &s.engine_problem {
             return problem("This computer couldn't share its screen", e);
         }

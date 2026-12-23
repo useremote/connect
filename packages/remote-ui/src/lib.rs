@@ -253,7 +253,7 @@ pub fn section(title: &str, action: Option<Node>, rows: Vec<Node>) -> Node {
 
 /// A page's title with an optional quiet note, a back button and actions on the right.
 pub fn page_heading<M: Clone>(cx: &mut Cx<M>, title: &str, meta: Option<String>, back: Option<M>, actions: Vec<Node>) -> Node {
-    let mut head = div().class("flex min-h-9 items-center gap-2");
+    let mut head = div().class("flex min-w-72 flex-1 items-center gap-2");
     if let Some(back) = back {
         cx.on_click("back", back);
         cx.tooltip("back", "Back");
@@ -262,14 +262,18 @@ pub fn page_heading<M: Clone>(cx: &mut Cx<M>, title: &str, meta: Option<String>,
             Button::icon_only("arrow-left", "Back").variant(ButtonVariant::Ghost).icon_el(icon("arrow-left").class("size-4")).class("-ml-2 text-kumo-subtle"),
         ));
     }
-    head.child(
+    head = head.child(
         div()
             .class("flex min-w-0 flex-1 items-baseline gap-3")
             .child(keyed("page-heading", el("h1").class("text-kumo-default font-semibold min-w-0 truncate rounded-sm text-2xl leading-8 outline-none").text(title)))
             .child_opt(meta.map(|m| span().class("truncate text-sm text-kumo-subtle tabular-nums").text(m))),
-    )
-    .children(actions)
-    .into()
+    );
+    // In a narrow window the actions go under the title instead of cutting it short.
+    div()
+        .class("flex min-h-9 flex-wrap items-center gap-2")
+        .child(head)
+        .child_opt((!actions.is_empty()).then(|| div().class("flex shrink-0 items-center gap-2").children(actions)))
+        .into()
 }
 
 /// A row that opens another page, with how things stand there. `tone` puts a green or amber dot before it.
@@ -394,10 +398,11 @@ pub fn banner(tone: Tone, icon_name: &str, title: &str, description: Option<Node
         .child(span().class(format!("flex shrink-0 items-center h-[1.375em] fill-kumo-{tok}")).child(icon(icon_name)))
         .child(
             div()
-                .class("flex min-w-0 flex-1 items-center justify-between gap-3")
+                .class("flex min-w-0 flex-1 flex-wrap items-center justify-between gap-x-3 gap-y-2")
                 .child(
+                    // The actions go under the text where it would get too narrow to read.
                     div()
-                        .class("flex flex-col gap-0.5")
+                        .class("flex min-w-64 flex-1 flex-col gap-0.5")
                         .child(el("p").class("leading-snug font-medium").text(title))
                         .child_opt(description.map(|d| div().class("text-sm leading-snug").child(d))),
                 )

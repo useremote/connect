@@ -33,7 +33,8 @@ fn device_icon(kind: &str) -> &'static str {
 /// The host refuses the same (OCCUPIED in src/main.rs).
 const OCCUPIED: &str = "While someone is connected you can only allow less here, so a remote person can't give themselves more access.";
 
-const DIALOG: &str = "max-h-[calc(100dvh-2rem)] overflow-y-auto grid gap-6 p-8";
+/// A dialog scrolls when the window is too low for it, with the same space under it as above.
+const DIALOG: &str = "max-h-[calc(100dvh-4rem)] overflow-y-auto grid gap-6 p-8";
 
 fn text(t: impl Into<String>) -> Node {
     Node::Text(t.into())
@@ -108,7 +109,7 @@ pub fn root(v: &HostView, cx: &mut Cx<Msg>) -> Node {
         cx.tooltip("settings-back", "Back");
         cx.focusable("settings-heading");
         col = col.child(
-            div().attr("data-kumo-scrollbar", "stable-both").class("grid grid-cols-[minmax(0,800px)] justify-center shrink-0 overflow-hidden px-8 pt-4").child(
+            div().attr("data-kumo-scrollbar", "stable-both").class("grid grid-cols-[minmax(0,800px)] justify-center shrink-0 overflow-hidden px-8 pt-6").child(
                 el("header")
                     .class("grid gap-2")
                     .child(
@@ -121,7 +122,7 @@ pub fn root(v: &HostView, cx: &mut Cx<Msg>) -> Node {
                                     .icon_el(icon("arrow-left").class("size-4"))
                                     .class("-ml-2 text-kumo-subtle"),
                             ))
-                            .child(keyed("settings-heading", el("h1").class("w-fit rounded-sm text-xl font-semibold outline-none").text("Settings"))),
+                            .child(keyed("settings-heading", el("h1").class("w-fit rounded-sm text-2xl leading-8 font-semibold outline-none").text("Settings"))),
                     )
                     .child_opt(s.is_some_and(|s| s.occupied).then(|| el("p").class("text-sm text-kumo-default").text(OCCUPIED))),
             ),
@@ -130,11 +131,7 @@ pub fn root(v: &HostView, cx: &mut Cx<Msg>) -> Node {
     let main_key = if v.checks.open { "main-diagnostics" } else if v.settings_open { "main-settings" } else { "main-home" };
     cx.scroll(main_key);
     let mut main = el("main").attr("data-key", main_key).class("grid min-h-0 flex-1 content-start gap-6 overflow-y-auto px-8 pb-8");
-    main = if v.on_settings() {
-        main.attr("data-kumo-scrollbar", "stable-both").class("grid-cols-1 pt-4")
-    } else {
-        main.class("grid-cols-1 pt-6")
-    };
+    main = main.attr("data-kumo-scrollbar", "stable-both").class(if v.on_settings() { "grid-cols-1 pt-4" } else { "grid-cols-1 pt-6" });
     let mut items: Vec<Node> = vec![];
     if v.checks.open {
         items.extend(diagnostics(v, cx));
@@ -148,8 +145,8 @@ pub fn root(v: &HostView, cx: &mut Cx<Msg>) -> Node {
     } else {
         items.extend(home(v, cx));
     }
-    // `.settings-width`: one column of at most 800px, centered.
-    col = col.child(if v.on_settings() { main.child(div().class("mx-auto grid w-full max-w-[800px] min-w-0 content-start gap-6").children(items)) } else { main.children(items) });
+    // One column of at most 800px, centered, so nothing moves between pages and no row spans a maximized window.
+    col = col.child(main.child(div().class("mx-auto grid w-full max-w-[800px] min-w-0 grid-cols-1 content-start gap-6").children(items)));
     let mut root = div().class("relative h-full w-full bg-kumo-canvas text-kumo-default").child(col);
     for d in dialogs(v, cx) {
         root = root.child(d);
@@ -263,17 +260,14 @@ fn home(v: &HostView, cx: &mut Cx<Msg>) -> Vec<Node> {
     if s.locked {
         out.push(blocked(cx));
     }
-    let problem = v.problem();
-    if let Some(p) = &problem {
-        let mut actions = vec![];
-        // Reconnect is the button at the top.
-        if !p.reconnect {
-            cx.on_click("open-checks", Msg::ChecksOpen(true));
-            cx.on_click("open-report", Msg::ReportOpen(true));
-            actions.push(banner_btn("open-checks", Tone::Alert, banner_action(Tone::Alert, false, "Diagnostics", None, false, false)));
-            actions.push(banner_btn("open-report", Tone::Alert, banner_action(Tone::Alert, false, "Copy report", None, false, false)));
-        }
-        out.push(banner(Tone::Alert, "warning-circle", p.title, Some(text(p.detail.clone())), actions));
+    if let Some(p) = v.problem() {
+        cx.on_click("open-checks", Msg::ChecksOpen(true));
+        cx.on_click("open-report", Msg::ReportOpen(true));
+        let actions = vec![
+            banner_btn("open-checks", Tone::Alert, banner_action(Tone::Alert, false, "Diagnostics", None, false, false)),
+            banner_btn("open-report", Tone::Alert, banner_action(Tone::Alert, false, "Copy report", None, false, false)),
+        ];
+        out.push(banner(Tone::Alert, "warning-circle", p.title, Some(text(p.detail)), actions));
     }
     if let Some(r) = v.releases().first() {
         cx.on_click("view-notes", Msg::LogOpen(true));
@@ -286,26 +280,31 @@ fn home(v: &HostView, cx: &mut Cx<Msg>) -> Vec<Node> {
         out.push(level_offer(v, cx, s));
     }
     out.extend(people(cx, s));
+    // What a banner above says already isn't said again.
     let state = if s.locked {
-        "Nobody can connect until you unlock this computer."
+        "Blocked."
     } else if !s.paired {
-        "Not paired. Pair it to reach this computer from your other devices."
+        "Pair this computer to reach it from your other devices."
     } else if !s.settings.allow_connections {
         "Stopped. Nobody can connect."
     } else if s.held {
-        "Nobody can connect until you reconnect."
+        "Disconnected here. Nobody can connect until you reconnect."
     } else if s.streaming || s.terminal.as_ref().is_some_and(|t| t.active.is_some()) {
         "In use."
+    } else if !s.connected && s.problem.is_some() {
+        "Not reachable."
     } else if !s.connected {
         "Not reachable. It connects to your dashboard again by itself."
+    } else if s.engine_problem.is_some() {
+        "Reachable. Nobody is connected."
     } else if s.ask_first {
         "Ready. Nobody is connected, and you're asked before each connection."
     } else {
         "Ready. Nobody is connected."
     };
     let mut status = vec![];
-    if s.paired && s.settings.allow_connections && !s.held {
-        status.push(dot(s.connected).into());
+    if s.paired && s.settings.allow_connections && !s.locked {
+        status.push(dot(s.connected && !s.held && s.engine_problem.is_none()).into());
     }
     status.push(text(state));
     let mut rows = vec![fact("Status", status)];
@@ -327,22 +326,6 @@ fn home(v: &HostView, cx: &mut Cx<Msg>) -> Vec<Node> {
     } else {
         "Off"
     };
-    out.push(section(
-        "This computer",
-        None,
-        vec![
-            row(vec![div()
-                .class("grid flex-1 grid-cols-3 gap-6 py-1")
-                .child(meter("CPU", h.cpu, missing))
-                .child(meter("Memory", h.memory, missing))
-                .child(meter("Disk", h.disk, missing))
-                .into()]),
-            fact("Streaming engine", vec![text(engine)]),
-            fact("Running for", vec![text(h.uptime.map_or_else(|| missing.to_string(), format_uptime))]),
-            fact("Version", vec![span().class("tabular-nums").text(v.installed.clone()).into()]),
-        ],
-    ));
-
     let issues = v.issues();
     let tests = match issues {
         _ if v.checks.busy == Some("run") => "Testing".to_string(),
@@ -351,18 +334,40 @@ fn home(v: &HostView, cx: &mut Cx<Msg>) -> Vec<Node> {
         Some(1) => "1 issue".into(),
         Some(n) => format!("{n} issues"),
     };
-    let mut rows = vec![nav_row(cx, "open-diagnostics", "Diagnostics", &tests, issues.map(|n| n == 0), Msg::ChecksOpen(true))];
+    let three = || div().class("grid flex-1 grid-cols-3 gap-6 py-1");
+    let detail = |label: &str, value: String| {
+        div()
+            .class("grid min-w-0 content-start gap-0.5 text-sm")
+            .child(span().class("text-kumo-subtle").text(label))
+            .child(span().class("tabular-nums").text(value))
+    };
+    out.push(section(
+        "This computer",
+        None,
+        vec![
+            row(vec![three()
+                .child(meter("CPU", h.cpu, missing))
+                .child(meter("Memory", h.memory, missing))
+                .child(meter("Disk", h.disk, missing))
+                .into()]),
+            row(vec![three()
+                .child(detail("Streaming engine", engine.into()))
+                .child(detail("Running for", h.uptime.map_or_else(|| missing.to_string(), format_uptime)))
+                .child(detail("Version", v.installed.clone()))
+                .into()]),
+            nav_row(cx, "open-diagnostics", "Diagnostics", &tests, issues.map(|n| n == 0), Msg::ChecksOpen(true)),
+        ],
+    ));
     // Blocked already: the banner says so and unlocks.
     if !s.locked {
         cx.on_click("lock", Msg::LockNow);
         let block = button("Block").icon("lock").aria_label("Block all connections").loading(v.busy == Some(Busy::Lock));
-        rows.push(action_row(
+        out.push(card(vec![action_row(
             "Block all connections",
             Some("Ends every connection now and stays on after a restart, until you unlock it here."),
             vec![btn("lock", block)],
-        ));
+        )]));
     }
-    out.push(card(rows));
     out
 }
 
@@ -712,7 +717,7 @@ fn driver_row(v: &HostView, cx: &mut Cx<Msg>, disabled: bool) -> Node {
 fn level_rows(v: &HostView, cx: &mut Cx<Msg>, s: &Status) -> Vec<Node> {
     let mut hint = level_hint(&s.level).to_string();
     if s.level_saved != s.level {
-        hint = format!("{} after Remote Host restarts.", level_label(&s.level_saved));
+        hint += &format!(" {} after Remote Host restarts.", level_label(&s.level_saved));
     }
     if s.occupied {
         hint += " You can only lower it while someone is connected.";
@@ -1023,7 +1028,7 @@ fn dialogs(v: &HostView, cx: &mut Cx<Msg>) -> Vec<Node> {
             cx,
             "removal-dialog",
             DialogSize::Base,
-            "grid gap-6 p-8",
+            DIALOG,
             Some(Msg::OfferRemoval(false)),
             vec![
                 dialog_heading(
@@ -1251,7 +1256,7 @@ fn level_dialog(v: &HostView, cx: &mut Cx<Msg>) -> Node {
         cx,
         "level-dialog",
         DialogSize::Lg,
-        "grid gap-6 p-8",
+        DIALOG,
         Some(Msg::LevelCancel),
         vec![
             dialog_heading(
@@ -1259,7 +1264,7 @@ fn level_dialog(v: &HostView, cx: &mut Cx<Msg>) -> Node {
                 Some(text(if same && waiting != current {
                     "This is saved already. It applies after Remote Host restarts."
                 } else if occupied {
-                    "While someone is connected you can only choose a lower level, so a remote person can't give themselves more access. It applies at once."
+                    "While someone is connected you can only choose a lower level, so a remote person can't give themselves more access. It applies at once and ends connections it doesn't allow."
                 } else {
                     "This applies to everyone who connects. A lower level applies at once, a higher one after Remote Host restarts. Windows may ask for an administrator's permission."
                 })),
