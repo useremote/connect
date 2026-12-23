@@ -118,8 +118,7 @@ jobs:
           cp apps/server/desktop/target/release/bundle/nsis/Remote-Server_*-setup.exe out/
           cp apps/desktop/target/installer/ENGINE_COMMIT.txt out/
           test "$(tr -d '[:space:]' < out/ENGINE_COMMIT.txt)" = "$(git rev-parse HEAD:engine)"
-          (cd out && sha256sum *-setup.exe ENGINE_COMMIT.txt > SHA256SUMS.txt)
-          cat out/SHA256SUMS.txt
+          (cd out && sha256sum *-setup.exe ENGINE_COMMIT.txt)
       # Versions in both apps' tauri.conf.json, Cargo.toml and the dashboard's package.json must agree, or this fails.
       # This job has no signing key, so the manifests are unsigned here. The sign job signs these same manifests, unless both
       # public keys of the channel's key set are empty: then sign is skipped and this step warns that the build is unsigned.
@@ -302,7 +301,7 @@ jobs:
           esac
           case "$version" in *[!0-9A-Za-z.-]*) echo "::error::Invalid version $version."; exit 1 ;; esac
           # Only these files are uploaded, whatever else the artifact holds.
-          files=("out/Remote-Host_${version}_x64-setup.exe" out/ENGINE_COMMIT.txt out/SHA256SUMS.txt out/remote-release.json \
+          files=("out/Remote-Host_${version}_x64-setup.exe" out/ENGINE_COMMIT.txt out/remote-release.json \
             out/remote-release.json.sig out/remote-release.json.mldsa65.sig "out/Remote-Server_${version}_x64-setup.exe" \
             out/remote-server-release.json out/remote-server-release.json.sig out/remote-server-release.json.mldsa65.sig)
           for file in "${files[@]}"; do test -s "$file"; done
@@ -318,15 +317,25 @@ jobs:
           - [**Remote Server**]($url/Remote-Server_${version}_x64-setup.exe) for one computer that stays on
           - [**Remote Host**]($url/Remote-Host_${version}_x64-setup.exe) for each Windows PC you want to control
 
+          The other files are only for automatic updates. You don't need to download them.
+
           ## What it does
 
-          - Control your Windows PCs from any browser
-          - Low latency video and sound
-          - Files, terminal, restart and wake
-          - Passkeys, invited users and access per device
-          - Self-hosted, with signed updates
+          - See and control your Windows PCs from any browser, with nothing to install on the device you use
+          - Smooth, low latency video and sound, with stream quality you can adjust
+          - Switch between displays, or only watch without controlling
+          - Browse, upload and download files
+          - Copy and paste between your device and the PC
+          - Open a PowerShell terminal in the browser
+          - Restart, sleep, shut down or wake a PC
+          - Sign in with a password, passkey or security key, with an optional authenticator code
+          - Invite people and choose which PCs they can use and what they can do
+          - Have the PC ask before each connection, or block every connection at once
+          - See who is connected, end connections and look back through history
+          - Light, dark and system appearance in both apps and the dashboard
+          - Runs on your own computer, with daily backups and signed updates
           NOTES
-          gh release create "v$version" --draft "${flags[@]}" --target "$SHA" --title "Remote $version" \
+          gh release create "v$version" --draft "${flags[@]}" --target "$SHA" --title "v$version" \
             --notes-file notes.md "${files[@]}"
           # Pinned: this job only ever leaves a draft. Anything else is deleted and fails the run.
           if [ "$(gh release view "v$version" --json isDraft --jq .isDraft)" != "true" ]; then
