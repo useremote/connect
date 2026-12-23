@@ -3,7 +3,7 @@
 
 use crate::*;
 use remote_ui::kumo::components::{
-    input_classes, Badge, BadgeVariant, Button, ButtonVariant, Checkbox, Field, LayerCard, Radio, RadioAppearance, RadioItem, Size,
+    input_classes, Badge, BadgeVariant, Button, ButtonVariant, Checkbox, Field, Radio, RadioAppearance, RadioItem, Size,
 };
 use remote_ui::kumo::node::{div, el, icon, span, Component, Node, States};
 use remote_ui::kumo_native::ui::{keyed, Cx};
@@ -136,42 +136,14 @@ pub fn root(v: &HostView, cx: &mut Cx<Msg>) -> Node {
         main.class("grid-cols-1 pt-6")
     };
     let mut items: Vec<Node> = vec![];
-    if let Some(s) = s {
-        if s.locked {
-            cx.on_click("banner-unlock", Msg::UnlockOpen(true));
-            items.push(banner(
-                Tone::Error,
-                "lock",
-                "All connections are blocked",
-                Some(text("Nobody can connect to this computer until you unlock it here.")),
-                vec![banner_btn("banner-unlock", Tone::Error, banner_action(Tone::Error, false, "Unlock", Some("lock-open"), false, false))],
-            ));
-        }
-        if !s.level_notice.is_empty() {
-            items.push(level_notice(v, cx, s));
-        }
-        if s.level_offer.is_some() {
-            items.push(level_offer(v, cx, s));
-        }
-        if !s.participants.is_empty() {
-            items.push(participants(cx, s));
-        }
-        if let Some(a) = s.terminal.as_ref().and_then(|t| t.active.as_ref()) {
-            cx.on_click("end-terminal", Msg::EndTerminal);
-            items.push(banner(
-                Tone::Alert,
-                "terminal-window",
-                &format!("{} has a terminal open on this computer", a.owner),
-                None,
-                vec![banner_btn("end-terminal", Tone::Alert, banner_action(Tone::Alert, true, "End terminal", Some("x-circle"), false, false))],
-            ));
-        }
-    }
     if v.checks.open {
         items.extend(diagnostics(v, cx));
     } else if show_setup {
+        items.extend(s.filter(|s| s.locked).map(|_| blocked(cx)));
         items.push(setup(v, cx));
+        items.extend(s.and_then(|s| people(cx, s)));
     } else if v.settings_open {
+        items.extend(s.filter(|s| s.locked).map(|_| blocked(cx)));
         items.extend(settings(v, cx));
     } else {
         items.extend(home(v, cx));
@@ -193,31 +165,55 @@ pub fn root(v: &HostView, cx: &mut Cx<Msg>) -> Node {
     root.into()
 }
 
-fn participants(cx: &mut Cx<Msg>, s: &Status) -> Node {
-    let mut ul = el("ul").class("flex flex-col gap-2");
-    for p in &s.participants {
+/// The emergency lock, on every page but Diagnostics, whose own test says so and unlocks.
+fn blocked(cx: &mut Cx<Msg>) -> Node {
+    cx.on_click("banner-unlock", Msg::UnlockOpen(true));
+    banner(
+        Tone::Error,
+        "lock",
+        "All connections are blocked",
+        Some(text("Nobody can connect to this computer until you unlock it here.")),
+        vec![banner_btn("banner-unlock", Tone::Error, banner_action(Tone::Error, false, "Unlock", Some("lock-open"), false, false))],
+    )
+}
+
+/// Everyone on this computer now and what each is doing, whoever is in control first. None while nobody is here.
+fn people(cx: &mut Cx<Msg>, s: &Status) -> Option<Node> {
+    let person = |ic: &str, tone: &str, name: &str, doing: &str, end: Option<Node>| {
+        // A long name wraps. A word too long for a line can't be broken, so that one ends in an ellipsis.
+        let unbroken = name.split_whitespace().any(|w| w.chars().count() > 32);
+        row(vec![
+            icon(ic).class("size-5 shrink-0").class(tone).into(),
+            div()
+                .class("grid min-w-0 flex-1 grid-cols-1 gap-0.5 text-sm")
+                .child(span().class("min-w-0 font-medium text-kumo-default").class_if(unbroken, "truncate").text(name))
+                .child(span().class("text-kumo-subtle").text(doing))
+                .into(),
+            div().class("shrink-0").children(end).into(),
+        ])
+    };
+    let mut rows = vec![];
+    let (control, watch): (Vec<_>, Vec<_>) = s.participants.iter().partition(|p| p.seat == "control");
+    for p in control.into_iter().chain(watch) {
         let key = format!("disconnect-{}", p.id);
         cx.on_click(&key, Msg::EndParticipant(p.id.clone(), p.name.clone()));
-        ul = ul.child(
-            el("li")
-                .class("flex items-center justify-between gap-3")
-                .child(span().class("min-w-0 truncate").child(el("p").class("text-kumo-default text-base").text(p.name.clone())))
-                .child(
-                    span()
-                        .class("flex items-center gap-2")
-                        .child(
-                            Badge::new(if p.seat == "control" { "In control" } else { "Watching" })
-                                .variant(if p.seat == "control" { BadgeVariant::Primary } else { BadgeVariant::Secondary })
-                                .render(),
-                        )
-                        .child(btn(&key, sm(button("Disconnect")).aria_label(&format!("Disconnect {}", p.name)))),
-                ),
-        );
+        let end = btn(&key, sm(button("Disconnect")).aria_label(&format!("Disconnect {}", p.name)));
+        rows.push(if p.seat == "control" {
+            person("cursor-click", "text-kumo-default", &p.name, "Controls this computer", Some(end))
+        } else {
+            person("eye", "text-kumo-subtle", &p.name, "Watches the screen", Some(end))
+        });
     }
-    let mut c = LayerCard::new();
-    c.secondary = Some(vec![text("In this session")]);
-    c.primary = Some(vec![ul.into()]);
-    c.render()
+    // The dashboard hasn't said who yet. Stop still ends it.
+    if rows.is_empty() && s.streaming {
+        rows.push(person("eye", "text-kumo-subtle", s.viewer.as_deref().unwrap_or("Someone"), "Sees the screen", None));
+    }
+    if let Some(a) = s.terminal.as_ref().and_then(|t| t.active.as_ref()) {
+        cx.on_click("end-terminal", Msg::EndTerminal);
+        let end = btn("end-terminal", sm(button("End terminal")).aria_label(&format!("End {}'s terminal", a.owner)));
+        rows.push(person("terminal-window", "text-kumo-warning", &a.owner, "Has a terminal open and can run commands", Some(end)));
+    }
+    (!rows.is_empty()).then(|| section("Connected now", None, rows))
 }
 
 // ------------------------------------------------------------------ home
@@ -264,6 +260,9 @@ fn home(v: &HostView, cx: &mut Cx<Msg>) -> Vec<Node> {
     let mut out = vec![head.into()];
     let Some(s) = s else { return out };
 
+    if s.locked {
+        out.push(blocked(cx));
+    }
     let problem = v.problem();
     if let Some(p) = &problem {
         let mut actions = vec![];
@@ -280,6 +279,13 @@ fn home(v: &HostView, cx: &mut Cx<Msg>) -> Vec<Node> {
         cx.on_click("view-notes", Msg::LogOpen(true));
         out.push(card(vec![action_row(&format!("Remote Host {} is available", r.version), None, vec![btn("view-notes", button("View update"))])]));
     }
+    if !s.level_notice.is_empty() {
+        out.push(level_notice(v, cx, s));
+    }
+    if s.level_offer.is_some() {
+        out.push(level_offer(v, cx, s));
+    }
+    out.extend(people(cx, s));
     let state = if s.locked {
         "Nobody can connect until you unlock this computer."
     } else if !s.paired {
@@ -288,14 +294,14 @@ fn home(v: &HostView, cx: &mut Cx<Msg>) -> Vec<Node> {
         "Stopped. Nobody can connect."
     } else if s.held {
         "Nobody can connect until you reconnect."
-    } else if s.streaming {
-        "Someone is connected."
+    } else if s.streaming || s.terminal.as_ref().is_some_and(|t| t.active.is_some()) {
+        "In use."
     } else if !s.connected {
         "Not reachable. It connects to your dashboard again by itself."
     } else if s.ask_first {
-        "Ready. You're asked before each connection."
+        "Ready. Nobody is connected, and you're asked before each connection."
     } else {
-        "Ready."
+        "Ready. Nobody is connected."
     };
     let mut status = vec![];
     if s.paired && s.settings.allow_connections && !s.held {
@@ -307,14 +313,7 @@ fn home(v: &HostView, cx: &mut Cx<Msg>) -> Vec<Node> {
         cx.selectable("dashboard-origin");
         rows.push(fact("Dashboard", vec![keyed("dashboard-origin", span().class("min-w-0 truncate").text(d))]));
     }
-    let people = match (s.participants.len(), s.streaming) {
-        (0, false) => "Nobody".to_string(),
-        (0, true) => s.viewer.clone().unwrap_or_else(|| "Someone".into()),
-        (1, _) => s.participants[0].name.clone(),
-        (n, _) => format!("{n} people"),
-    };
-    rows.push(fact("Connected now", vec![text(people)]));
-    rows.push(fact("Access", vec![text(format!("{} at most", level_label(&s.level)))]));
+    rows.extend(level_rows(v, cx, s));
     out.push(section("Connection", None, rows));
 
     let h = &v.health;
@@ -484,7 +483,7 @@ fn settings(v: &HostView, cx: &mut Cx<Msg>) -> Vec<Node> {
     let off = view_only.then_some(WATCH_ONLY);
     let t = &s.transfer;
     let (clipboard, files) = (way(t.clipboard_in, t.clipboard_out), way(t.files_in, t.files_out));
-    let mut people = level_rows(v, cx, s);
+    let mut people: Vec<Node> = prompts_row(v, cx, s).into_iter().collect();
     people.push(toggle(
         v,
         cx,
@@ -548,13 +547,13 @@ fn advanced(v: &HostView, cx: &mut Cx<Msg>, s: &Status, clipboard: &str, files: 
     for (key, label, now, msg) in ways {
         if now != "off" && !view_only {
             let options = [("both", "Both ways"), ("in", "To this computer"), ("out", "From this computer")];
-            allowed.push(row(vec![span().class("min-w-0 flex-1 text-sm").text(label).into(), segmented(cx, key, &options, now, s.occupied && now != "both", msg)]));
+            allowed.push(row(vec![span().class("min-w-0 flex-1 text-sm").text(label).into(), segmented(cx, key, label, &options, now, |_| s.occupied && now != "both", msg)]));
         }
     }
     let terminal = s.terminal.as_ref();
     let administrative = s.level == "administrative";
     let hint = match terminal {
-        _ if !administrative => "Needs the Administrative level.",
+        _ if !administrative => "Needs Administrative as the maximum access on Home.",
         Some(t) if t.elevated => "Off while Remote Host runs as administrator.",
         Some(t) if !t.supported => "Not available on this computer.",
         _ => "The dashboard's owner can run commands with your Windows account.",
@@ -613,9 +612,10 @@ fn advanced(v: &HostView, cx: &mut Cx<Msg>, s: &Status, clipboard: &str, files: 
             segmented(
                 cx,
                 "channel",
+                "Update channel",
                 &[("stable", "Stable"), ("dev", "Dev")],
                 if st.update_channel.is_empty() { "stable" } else { &st.update_channel },
-                s.occupied,
+                |_| s.occupied,
                 |c| Msg::Channel(c.to_string()),
             ),
         ]),
@@ -649,11 +649,12 @@ fn wakes(wake: Option<&WakeStatus>) -> String {
     "It can be woken from sleep.".into()
 }
 
-/// Kumo's segmented Radio, each option keyed `<key>-<value>`.
-fn segmented(cx: &mut Cx<Msg>, key: &str, options: &[(&'static str, &str)], value: &str, disabled: bool, pick: impl Fn(&'static str) -> Msg) -> Node {
+/// Kumo's segmented Radio, each option keyed `<key>-<value>`. `label` names the group for assistive tech.
+#[allow(clippy::too_many_arguments)]
+fn segmented(cx: &mut Cx<Msg>, key: &str, label: &str, options: &[(&'static str, &str)], value: &str, disabled: impl Fn(&str) -> bool, pick: impl Fn(&'static str) -> Msg) -> Node {
     let r = Radio::new(options.iter().map(|(v, l)| {
         let mut it = RadioItem::new(*l, *v);
-        if disabled {
+        if disabled(v) {
             it = it.disabled();
         }
         it
@@ -661,7 +662,15 @@ fn segmented(cx: &mut Cx<Msg>, key: &str, options: &[(&'static str, &str)], valu
     .appearance(RadioAppearance::Segmented)
     .horizontal()
     .value(value);
-    remote_ui::radio(cx, key, r, |i| pick(options[i].0))
+    let mut group = remote_ui::radio(cx, key, r, |i| pick(options[i].0));
+    if let Node::El(fieldset) = &mut group {
+        for child in &mut fieldset.children {
+            if let Node::El(items) = child {
+                items.attrs.push(("aria-label".into(), label.to_string()));
+            }
+        }
+    }
+    group
 }
 
 fn driver_row(v: &HostView, cx: &mut Cx<Msg>, disabled: bool) -> Node {
@@ -698,43 +707,57 @@ fn driver_row(v: &HostView, cx: &mut Cx<Msg>, disabled: bool) -> Node {
     action_row("Virtual display driver", Some(&hint), actions)
 }
 
+/// The most access anyone gets here, and what goes with it. Picking a level asks first (`level_dialog`), so the
+/// control stays on the level in effect until it changes.
 fn level_rows(v: &HostView, cx: &mut Cx<Msg>, s: &Status) -> Vec<Node> {
-    let waiting = (s.level_saved != s.level).then_some(s.level_saved.as_str());
-    cx.on_click("level-change", Msg::LevelOpen(true));
-    let hint = match waiting {
-        Some(w) => format!("{} after Remote Host restarts.", level_label(w)),
-        None => level_hint(&s.level).to_string(),
-    };
-    let mut rows = vec![action_row(&format!("{} at most", level_label(&s.level)), Some(&hint), vec![btn("level-change", button("Change"))])];
+    let mut hint = level_hint(&s.level).to_string();
+    if s.level_saved != s.level {
+        hint = format!("{} after Remote Host restarts.", level_label(&s.level_saved));
+    }
+    if s.occupied {
+        hint += " You can only lower it while someone is connected.";
+    }
+    let options: Vec<_> = LEVELS.iter().map(|(level, label, _)| (*level, *label)).collect();
+    let pick = segmented(cx, "access", "Maximum access", &options, &s.level, |level| level != s.level && !v.level_pickable(level), Msg::LevelAsk);
+    // Side by side where both fit, the control under its words where they don't.
+    let mut rows = vec![div()
+        .class("flex min-h-12 flex-wrap items-center gap-x-4 gap-y-2 border-t border-kumo-hairline px-4 py-2.5 first:border-t-0")
+        .child(
+            span()
+                .class("grid min-w-72 flex-1 gap-0.5 text-sm")
+                .child(span().text("Maximum access"))
+                .child(span().class("text-kumo-subtle").text(hint)),
+        )
+        .child(pick)
+        .into()];
     if s.level_unlocked {
         cx.on_click("level-lock", Msg::LevelLock);
         rows.push(action_row(
             "Lowered, but not locked",
             Some("Someone with control of this computer could undo it. Locking it takes an administrator's permission from Windows."),
-            vec![btn("level-lock", button("Lock").loading(v.level.locking))],
+            vec![btn("level-lock", button("Lock").aria_label("Lock the maximum access").loading(v.level.locking))],
         ));
     }
-    if s.level == "administrative" && (s.permission_prompts || s.permission_prompts_available) {
-        let on = s.permission_prompts;
-        let hint = match (on, s.permission_prompts_ready) {
-            (true, true) => "The owner can approve or deny them, and people with Administrative access can use them.",
-            (true, false) if s.connected => "Waiting for the owner to enter the code in the dashboard. Lost the code? Turn this off and on again.",
-            (true, false) => "Works again once this computer is connected to the dashboard.",
-            _ => "When an app asks to make changes to this computer. Needs an administrator's permission once.",
-        };
-        let usable = (on || s.connected) && v.busy != Some(Busy::Prompts);
-        rows.push(toggle(v, cx, "prompts", "Answer Windows permission prompts remotely", Some(hint), on, true, usable, Msg::Prompts));
-    }
-    if narrowed(s) {
+    if s.narrowed() {
         rows.push(row(vec![warning_line("An earlier version turned some control off here. Choose the level again to turn it on.")]));
     }
     rows
 }
 
-/// Switches an earlier version had beside the level still take something away from it. Choosing the level clears them.
-fn narrowed(s: &Status) -> bool {
-    let a = &s.settings.allow;
-    (s.level != "view" && !a.input) || (s.level == "administrative" && !a.elevated)
+/// Remote answers to Windows permission prompts, which only the Administrative level allows.
+fn prompts_row(v: &HostView, cx: &mut Cx<Msg>, s: &Status) -> Option<Node> {
+    if s.level != "administrative" || !(s.permission_prompts || s.permission_prompts_available) {
+        return None;
+    }
+    let on = s.permission_prompts;
+    let hint = match (on, s.permission_prompts_ready) {
+        (true, true) => "The owner can approve or deny them, and people with Administrative access can use them.",
+        (true, false) if s.connected => "Waiting for the owner to enter the code in the dashboard. Lost the code? Turn this off and on again.",
+        (true, false) => "Works again once this computer is connected to the dashboard.",
+        _ => "When an app asks to make changes to this computer. Needs an administrator's permission once.",
+    };
+    let usable = (on || s.connected) && v.busy != Some(Busy::Prompts);
+    Some(toggle(v, cx, "prompts", "Answer Windows permission prompts remotely", Some(hint), on, true, usable, Msg::Prompts))
 }
 
 /// What was tested and how it went: what needs attention first, then the rest.
@@ -1218,22 +1241,24 @@ fn level_dialog(v: &HostView, cx: &mut Cx<Msg>) -> Node {
     let current = s.map_or("control", |s| s.level.as_str());
     let waiting = s.filter(|s| s.level_saved != s.level).map_or(current, |s| s.level_saved.as_str());
     let occupied = s.is_some_and(|s| s.occupied);
-    let same = v.level.choice == waiting && !s.is_some_and(narrowed);
+    let same = v.level.choice == waiting && !s.is_some_and(Status::narrowed);
     let raises = level_rank(&v.level.choice) >= level_rank(waiting);
     let r = Radio::new(LEVELS.iter().map(|(val, label, hint)| RadioItem::new(*label, *val).description(*hint)).collect()).appearance(RadioAppearance::Card).value(&v.level.choice);
     let n = remote_ui::radio(cx, "level", r, |i| Msg::LevelChoice(LEVELS[i].0));
-    cx.on_click("level-cancel", Msg::LevelOpen(false));
+    cx.on_click("level-cancel", Msg::LevelCancel);
     cx.on_click("level-save", Msg::LevelChange);
     dialog(
         cx,
         "level-dialog",
         DialogSize::Lg,
         "grid gap-6 p-8",
-        Some(Msg::LevelOpen(false)),
+        Some(Msg::LevelCancel),
         vec![
             dialog_heading(
                 "What may people do on this computer?",
-                Some(text(if occupied {
+                Some(text(if same && waiting != current {
+                    "This is saved already. It applies after Remote Host restarts."
+                } else if occupied {
                     "While someone is connected you can only choose a lower level, so a remote person can't give themselves more access. It applies at once."
                 } else {
                     "This applies to everyone who connects. A lower level applies at once, a higher one after Remote Host restarts. Windows may ask for an administrator's permission."

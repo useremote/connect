@@ -9,6 +9,12 @@ const SCENARIOS: &[(&str, &str, &[Msg])] = &[
     ("home-unpaired", "unpaired", &[]),
     ("home-closed", "closed", &[]),
     ("home-streaming", "running+streaming+participants+terminal+ask", &[]),
+    ("home-one-person", "running+streaming+one", &[]),
+    ("home-two-people", "running+streaming+participants", &[]),
+    ("home-many-people", "running+streaming+many", &[]),
+    ("home-viewer-unnamed", "running+streaming", &[]),
+    ("home-level-states", "admin+unlocked+narrowed", &[]),
+    ("home-level-waiting", "raised", &[]),
     ("home-locked", "locked+problem+offline", &[]),
     ("home-held", "held+offline", &[]),
     ("home-offline", "problem+offline", &[]),
@@ -33,8 +39,8 @@ const SCENARIOS: &[(&str, &str, &[Msg])] = &[
     ("dialog-edit", "home", &[Msg::EditOpen(true)]),
     ("dialog-unpair", "settings", &[Msg::UnpairOpen(true)]),
     ("dialog-unlock", "locked", &[Msg::UnlockOpen(true)]),
-    ("dialog-level", "home", &[Msg::LevelOpen(true)]),
-    ("dialog-level-streaming", "streaming", &[Msg::LevelOpen(true)]),
+    ("dialog-level", "home", &[Msg::LevelAsk("administrative")]),
+    ("dialog-level-streaming", "streaming", &[Msg::LevelAsk("view")]),
     ("dialog-consent", "consent", &[]),
     ("dialog-update", "update", &[Msg::LogOpen(true)]),
     ("diagnostics", "home", &[Msg::ChecksOpen(true)]),
@@ -73,6 +79,27 @@ fn every_screen_draws() {
         if let Some(o) = &out {
             std::fs::create_dir_all(o).unwrap();
             std::fs::write(o.join(format!("{name}.png")), &png).unwrap();
+        }
+    }
+}
+
+/// The window's smallest size and a large one.
+#[test]
+fn screens_draw_at_other_sizes() {
+    let out = std::env::var_os("REMOTE_PARITY_OUT").map(std::path::PathBuf::from);
+    for (name, flags, steps) in SCENARIOS.iter().filter(|s| !matches!(s.0, "settings-bottom" | "settings-advanced-bottom" | "dialog-pair-confirm")) {
+        for (size, w, h) in [("small", 560, 420), ("tall", 560, 1400), ("large", 1600, 1000)] {
+            let mut host = Harness::new(flags);
+            for m in *steps {
+                host.send(m.clone());
+            }
+            let png = host.png_at(w, h);
+            assert!(png.len() > 3000, "{name} at {w}x{h} drew next to nothing");
+            if let Some(o) = &out {
+                let dir = o.join(size);
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(dir.join(format!("{name}.png")), &png).unwrap();
+            }
         }
     }
 }

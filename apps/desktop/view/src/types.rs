@@ -135,6 +135,15 @@ pub struct Status {
     pub level_notice: Vec<String>,
 }
 
+impl Status {
+    /// Switches an earlier version had beside the level still take something away from it. Choosing the level clears
+    /// them.
+    pub fn narrowed(&self) -> bool {
+        let a = &self.settings.allow;
+        (self.level != "view" && !a.input) || (self.level == "administrative" && !a.elevated)
+    }
+}
+
 /// A pairing code or link checked by the host and held for "Pair with <host>?".
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]

@@ -42,12 +42,21 @@ fn icon_arrows_follow_selection_and_tab_leaves_the_grid() {
 }
 
 #[test]
-fn access_level_tab_starts_at_the_saved_choice_and_arrows_wrap() {
+fn access_level_arrows_ask_with_the_choice_picked_and_wrap() {
     let mut h = Harness::new("home");
-    h.send(Msg::LevelOpen(true));
-    press(&mut h, Key::Tab);
-    press(&mut h, Key::Down);
+    // From the control on Home, the arrow asks instead of changing the level.
+    for _ in 0..10 {
+        if focused(&mut h) == "Control" {
+            break;
+        }
+        press(&mut h, Key::Tab);
+    }
+    assert_eq!(focused(&mut h), "Control", "Tab reaches the level in effect");
+    press(&mut h, Key::Right);
+    h.settle();
+    assert!(h.ui.app.level.open && calls(&h, "set_level").is_empty());
     assert_eq!(h.ui.app.level.choice, "administrative");
+    assert!(focused(&mut h).starts_with("Administrative"));
     press(&mut h, Key::Right);
     assert_eq!(h.ui.app.level.choice, "view");
 }
@@ -63,20 +72,44 @@ fn unrelated_messages_do_not_rearm_toast_timers() {
     assert_eq!(h.ui.next_wake(), wake);
 }
 
+/// The middle of a control that can be used.
+fn find(l: &Laid, key: &str) -> Option<(f32, f32)> {
+    if matches!(&l.kind, Kind::Box(b) if b.key.as_deref() == Some(key)) {
+        return Some((l.rect.x + l.rect.w / 2.0, l.rect.y + l.rect.h / 2.0));
+    }
+    l.children.iter().find_map(|c| find(c, key))
+}
+
 /// Clicks a control as the mouse does, in a window tall enough to show the whole page.
 fn click(h: &mut Harness, key: &str) {
-    fn find(l: &Laid, key: &str) -> Option<(f32, f32)> {
-        if matches!(&l.kind, Kind::Box(b) if b.key.as_deref() == Some(key)) {
-            return Some((l.rect.x + l.rect.w / 2.0, l.rect.y + l.rect.h / 2.0));
-        }
-        l.children.iter().find_map(|c| find(c, key))
-    }
     h.ui.resize((960.0, 4000.0), 1.0);
     let (x, y) = h.ui.laid().and_then(|l| find(l, key)).unwrap_or_else(|| panic!("no {key}"));
     h.ui.input(Input::Move(x, y));
     h.ui.input(Input::Down(Button::Left, x, y));
     h.ui.input(Input::Up(Button::Left, x, y));
     h.settle();
+}
+
+/// The name of what has the keyboard.
+fn focused(h: &mut Harness) -> String {
+    let tree = h.ui.accessibility("Remote Host");
+    tree.nodes.iter().find(|(id, _)| *id == tree.focus).and_then(|(_, n)| n.label()).unwrap_or_default().to_string()
+}
+
+/// The words on screen.
+fn words(h: &mut Harness) -> String {
+    fn walk(l: &Laid, out: &mut String) {
+        if let Kind::Para(p) = &l.kind {
+            p.runs.iter().for_each(|r| out.push_str(&r.text));
+            out.push('\n');
+        }
+        l.children.iter().for_each(|c| walk(c, out));
+    }
+    let mut out = String::new();
+    if let Some(l) = h.ui.laid() {
+        walk(l, &mut out);
+    }
+    out
 }
 
 fn calls(h: &Harness, cmd: &str) -> Vec<serde_json::Value> {
@@ -280,4 +313,102 @@ fn the_shortcut_is_the_keys_pressed() {
     h.settle();
     assert!(!h.ui.app.recording);
     assert_eq!(calls(&h, "save_settings")[0]["settings"]["lockShortcut"], "Ctrl+Alt+Shift+L");
+}
+
+#[test]
+fn picking_a_level_asks_and_cancelling_leaves_the_real_one() {
+    for (from, to) in [("home", "administrative"), ("home", "view"), ("view", "control"), ("admin", "control")] {
+        let mut h = Harness::new(from);
+        let real = h.ui.app.status.as_ref().unwrap().level.clone();
+        click(&mut h, &format!("access-{to}"));
+        assert!(h.ui.app.level.open && h.ui.app.level.choice == to, "{from}: asks, with {to} picked");
+        assert!(words(&mut h).contains("What may people do on this computer?"));
+        assert!(calls(&h, "set_level").is_empty(), "{from}: nothing changes before the answer");
+        click(&mut h, "level-cancel");
+        assert!(!h.ui.app.level.open && calls(&h, "set_level").is_empty());
+        assert_eq!(h.ui.app.status.as_ref().unwrap().level, real);
+        assert_eq!(focused(&mut h), remote_host_view::level_label(&real), "back on the level in effect");
+        // Escape is the same as Cancel.
+        click(&mut h, &format!("access-{to}"));
+        press(&mut h, Key::Escape);
+        h.settle();
+        assert!(!h.ui.app.level.open && calls(&h, "set_level").is_empty());
+        click(&mut h, &format!("access-{to}"));
+        click(&mut h, "level-save");
+        assert_eq!(calls(&h, "set_level")[0]["level"], to);
+        assert!(!h.ui.app.level.open);
+    }
+}
+
+#[test]
+fn the_level_in_effect_asks_nothing_unless_it_would_change_something() {
+    let mut h = Harness::new("home");
+    click(&mut h, "access-control");
+    assert!(!h.ui.app.level.open);
+    // An earlier version turned something off beside it: choosing it again turns that on.
+    let mut h = Harness::new("narrowed");
+    assert!(words(&mut h).contains("Choose the level again to turn it on."));
+    click(&mut h, "access-control");
+    click(&mut h, "level-save");
+    assert_eq!(calls(&h, "set_level")[0]["level"], "control");
+    // A higher level waits for a restart: the control shows the real one, and picking that takes the raise back.
+    let mut h = Harness::new("raised");
+    assert!(words(&mut h).contains("Administrative after Remote Host restarts."));
+    click(&mut h, "access-control");
+    click(&mut h, "level-save");
+    assert_eq!(calls(&h, "set_level")[0]["level"], "control");
+}
+
+#[test]
+fn while_someone_is_connected_the_level_only_goes_down() {
+    let mut h = Harness::new("running+streaming+participants");
+    assert!(words(&mut h).contains("You can only lower it while someone is connected."));
+    let laid = h.ui.laid().unwrap();
+    assert!(find(laid, "access-view").is_some() && find(laid, "access-administrative").is_none(), "a higher level is disabled");
+    // Nor by another way in.
+    h.send(Msg::LevelAsk("administrative"));
+    h.send(Msg::LevelAsk("control"));
+    assert!(!h.ui.app.level.open);
+    click(&mut h, "access-view");
+    assert!(h.ui.app.level.open);
+    // Raised inside the dialog: it can't be confirmed.
+    click(&mut h, "level-administrative");
+    click(&mut h, "level-save");
+    assert!(calls(&h, "set_level").is_empty());
+    click(&mut h, "level-view");
+    click(&mut h, "level-save");
+    assert_eq!(calls(&h, "set_level")[0]["level"], "view");
+}
+
+#[test]
+fn a_lowered_level_can_be_locked_from_home_and_settings_has_no_second_control() {
+    let mut h = Harness::new("view+unlocked");
+    click(&mut h, "level-lock");
+    assert_eq!(calls(&h, "lock_level").len(), 1);
+    let mut h = Harness::new("settings+view+unlocked");
+    let shown = words(&mut h);
+    assert!(!shown.contains("Maximum access") && !shown.contains("Lowered, but not locked"), "{shown}");
+}
+
+#[test]
+fn people_are_listed_once_below_the_name_with_control_first() {
+    let mut h = Harness::new("home");
+    assert!(!words(&mut h).contains("Connected now"), "nobody: no empty list");
+    assert!(words(&mut h).contains("Nobody is connected."));
+
+    let mut h = Harness::new("running+streaming+many");
+    let shown = words(&mut h);
+    let at = |s: &str| shown.find(s).unwrap_or_else(|| panic!("no {s:?} in {shown}"));
+    assert!(at("LIVING-ROOM-PC") < at("Connected now") && at("Connected now") < at("Connection\n"));
+    assert!(at("Ada Lovelace") < at("Grace Hopper"), "whoever is in control comes first");
+    assert_eq!(shown.matches("Ada Lovelace").count(), 1);
+    assert_eq!((shown.matches("Controls this computer").count(), shown.matches("Watches the screen").count()), (1, 3));
+    click(&mut h, "disconnect-p2");
+    assert_eq!(calls(&h, "end_participant")[0]["id"], "p2");
+
+    // A terminal alone is someone on this computer too.
+    let mut h = Harness::new("terminal");
+    assert!(words(&mut h).contains("Has a terminal open") && !words(&mut h).contains("Nobody is connected."));
+    click(&mut h, "end-terminal");
+    assert_eq!(calls(&h, "end_terminal").len(), 1);
 }

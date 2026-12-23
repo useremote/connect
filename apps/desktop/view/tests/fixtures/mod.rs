@@ -62,7 +62,11 @@ impl Fixture {
             "paired": !has("unpaired"),
             "streaming": has("streaming"),
             "viewer": if has("streaming") { json!("Ada Lovelace") } else { Value::Null },
-            "participants": if has("participants") { json!([{ "id": "p1", "name": "Ada Lovelace", "seat": "control" }, { "id": "p2", "name": "Grace Hopper", "seat": "view" }]) } else { json!([]) },
+            "participants": if has("one") { json!([{ "id": "p1", "name": "Ada Lovelace", "seat": "control" }]) } else if has("many") {
+                json!([{ "id": "p1", "name": "Grace Hopper", "seat": "view" },
+                    { "id": "p2", "name": "Margarethe Featherstonehaugh of the night support team in Reykjavik", "seat": "view" },
+                    { "id": "p3", "name": "Ada Lovelace", "seat": "control" }, { "id": "p4", "name": "wolfeschlegelsteinhausenbergerdorff.featherstonehaugh@example.com", "seat": "view" }])
+            } else if has("participants") { json!([{ "id": "p1", "name": "Ada Lovelace", "seat": "control" }, { "id": "p2", "name": "Grace Hopper", "seat": "view" }]) } else { json!([]) },
             "startup": !has("setup"),
             "locked": has("locked"),
             "held": has("locked") || has("held"),
@@ -70,7 +74,7 @@ impl Fixture {
             "prompt": if has("consent") { json!({ "id": "c1", "viewer": "Ada Lovelace", "access": "control", "clipboard": true, "elevated": true, "expiresAt": self.unix_time() + 28.0 }) } else { Value::Null },
             "settings": {
                 "lockShortcut": if has("bare") { Value::Null } else { json!("Ctrl+Alt+Shift+L") }, "allowConnections": !has("closed"), "keepAwake": false, "notifyViewers": true, "askBeforeConnect": false, "shareHealth": true,
-                "wakeOthers": true, "allow": { "input": true, "elevated": true, "displays": true, "clipboard": true, "files": true, "audio": true }, "updateChannel": "stable"
+                "wakeOthers": true, "allow": { "input": !has("narrowed"), "elevated": true, "displays": true, "clipboard": true, "files": true, "audio": true }, "updateChannel": "stable"
             },
             "settingsProblem": null,
             "buildChannel": "stable",
@@ -204,6 +208,13 @@ impl Harness {
     }
     pub fn png(&mut self) -> Vec<u8> {
         let mut pm = remote_ui::kumo_native::tiny_skia::Pixmap::new(960, 680).unwrap();
+        self.ui.render(&mut pm);
+        pm.encode_png().unwrap()
+    }
+    /// The same at another window size.
+    pub fn png_at(&mut self, w: u32, h: u32) -> Vec<u8> {
+        self.ui.resize((w as f32, h as f32), 1.0);
+        let mut pm = remote_ui::kumo_native::tiny_skia::Pixmap::new(w, h).unwrap();
         self.ui.render(&mut pm);
         pm.encode_png().unwrap()
     }

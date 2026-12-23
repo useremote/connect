@@ -28,11 +28,12 @@ fn named<'a>(tree: &'a TreeUpdate, role: Role, name: &str) -> &'a Node {
 
 #[test]
 fn every_control_on_every_screen_has_a_name() {
-    let screens: [(&str, &[Msg]); 16] = [
+    let screens: [(&str, &[Msg]); 17] = [
         ("home", &[]),
         ("unpaired", &[]),
         ("running+streaming+participants+terminal+ask", &[]),
         ("locked+problem+offline", &[]),
+        ("notice+offer+unlocked+streaming+many", &[]),
         ("update", &[]),
         ("settings", &[]),
         ("settings+admin", &[Msg::Advanced]),
@@ -41,7 +42,7 @@ fn every_control_on_every_screen_has_a_name() {
         ("unpaired", &[Msg::PairOpen(true)]),
         ("home", &[Msg::EditOpen(true)]),
         ("settings", &[Msg::UnpairOpen(true)]),
-        ("home", &[Msg::LevelOpen(true)]),
+        ("home", &[Msg::LevelAsk("view")]),
         ("home", &[Msg::ChecksOpen(true)]),
         ("consent", &[]),
         ("update", &[Msg::LogOpen(true)]),
@@ -61,7 +62,7 @@ fn dialogs_are_modal_named_and_hold_the_focus() {
         ("unpaired", Msg::PairOpen(true)),
         ("home", Msg::EditOpen(true)),
         ("settings", Msg::UnpairOpen(true)),
-        ("home", Msg::LevelOpen(true)),
+        ("home", Msg::LevelAsk("view")),
         ("running+streaming", Msg::StopAsk),
     ] {
         let tree = tree(flags, &[step]);
@@ -114,9 +115,33 @@ fn text_fields_are_labelled() {
 
 #[test]
 fn the_access_choice_is_a_set_of_radio_buttons_with_one_picked() {
-    let tree = tree("home", &[Msg::LevelOpen(true)]);
-    let radios: Vec<_> = tree.nodes.iter().filter(|(_, n)| n.role() == Role::RadioButton).collect();
+    let tree = tree("home", &[Msg::LevelAsk("view")]);
+    // The dialog's own: Home behind it has the control that opened it.
+    let of = |id: NodeId| &tree.nodes.iter().find(|n| n.0 == id).unwrap().1;
+    let mut queue = vec![tree.nodes.iter().find(|(_, n)| n.role() == Role::Dialog).unwrap().0];
+    let mut radios = vec![];
+    while let Some(id) = queue.pop() {
+        if of(id).role() == Role::RadioButton {
+            radios.push((id, of(id)));
+        }
+        queue.extend(of(id).children());
+    }
     assert_eq!(radios.len(), 3, "{:?}", radios.iter().map(|r| r.1.label()).collect::<Vec<_>>());
     let picked = radios.iter().filter(|r| r.1.toggled() == Some(Toggled::True)).count();
     assert_eq!(picked, 1);
+}
+
+#[test]
+fn home_names_who_is_connected_and_the_access_control() {
+    let tree = tree("running+streaming+participants+terminal", &[]);
+    for name in ["Disconnect Ada Lovelace", "Disconnect Grace Hopper", "End Ada Lovelace's terminal"] {
+        assert!(named(&tree, Role::Button, name).supports_action(Action::Click));
+    }
+    named(&tree, Role::RadioGroup, "Maximum access");
+    let picked: Vec<_> = tree.nodes.iter().filter(|(_, n)| n.role() == Role::RadioButton && n.toggled() == Some(Toggled::True)).filter_map(|(_, n)| n.label()).collect();
+    assert_eq!(picked, ["Control"]);
+    assert_eq!(tree.nodes.iter().filter(|(_, n)| n.role() == Role::RadioButton).count(), 3);
+    // Someone is connected: more access can't be picked.
+    let more = named(&tree, Role::RadioButton, "Administrative");
+    assert!(more.is_disabled() && !more.supports_action(Action::Click));
 }

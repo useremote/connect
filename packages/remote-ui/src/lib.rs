@@ -5,7 +5,7 @@
 
 pub use kumo_native;
 pub use kumo_native::kumo;
-use kumo_native::kumo::components::{Badge, BadgeVariant, Button, ButtonShape, ButtonVariant, Radio, Size};
+use kumo_native::kumo::components::{Badge, BadgeVariant, Button, ButtonShape, ButtonVariant, Radio, RadioAppearance, Size};
 use kumo_native::kumo::node::{div, el, icon, span, Component, El, Icon, Node, Vector};
 use kumo_native::kumo::theme::Mode;
 use kumo_native::ui::{keyed, Cx, Key};
@@ -26,6 +26,18 @@ pub fn radio<M: Clone + 'static>(cx: &mut Cx<M>, key: &str, radio: Radio, pick: 
         }
         if part.get_attr("data-kumo-part") != Some("items") {
             continue;
+        }
+        // A segment's own radio is hidden and takes no room, so the segment says what it is to a screen reader.
+        if radio.appearance == RadioAppearance::Segmented {
+            for (item, child) in radio.items.iter().zip(&mut part.children) {
+                let Node::El(label) = child else { continue };
+                let checked = radio.value.as_ref() == Some(&item.value);
+                label.attrs.push(("role".into(), "radio".into()));
+                label.attrs.push(("aria-checked".into(), checked.to_string()));
+                if item.disabled {
+                    label.attrs.push(("aria-disabled".into(), "true".into()));
+                }
+            }
         }
         for (at, &i) in enabled.iter().enumerate() {
             let Some(Node::El(label)) = part.children.get_mut(i) else { continue };

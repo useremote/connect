@@ -50,8 +50,8 @@ const TOAST_TIME: Duration = Duration::from_secs(5);
 
 pub const LEVELS: [(&str, &str, &str); 3] = [
     ("view", "View only", "People can watch the screen. No keyboard, mouse, files, commands or power."),
-    ("control", "Control", "Keyboard, mouse, copy and paste, and files. No commands in the remote terminal."),
-    ("administrative", "Administrative", "Also commands in the remote terminal, and Windows permission prompts once you allow that."),
+    ("control", "Control", "Keyboard, mouse, copy and paste, and files. No administrator windows or remote terminal."),
+    ("administrative", "Administrative", "Everything Control allows, plus administrator windows. You can also turn on the remote terminal and Windows permission prompts in Settings."),
 ];
 
 pub fn level_label(level: &str) -> &'static str {
@@ -219,7 +219,9 @@ pub enum Msg {
     // Level.
     LevelNotice(bool),
     LevelOffer(bool),
-    LevelOpen(bool),
+    /// A level was picked on Home: ask before changing to it.
+    LevelAsk(&'static str),
+    LevelCancel,
     LevelChoice(&'static str),
     LevelChange,
     LevelLock,
@@ -612,6 +614,25 @@ impl HostView {
     /// (the host refuses that too). `allows` is what the switch does when used.
     pub fn held_back(&self, allows: bool) -> bool {
         self.status.as_ref().is_none_or(|s| s.occupied && allows)
+    }
+
+    /// Whether picking this level on Home leads anywhere. While someone is connected only a lower one does (the host
+    /// refuses the rest too), and the level already set only when it would clear what an earlier version left behind.
+    pub fn level_pickable(&self, level: &str) -> bool {
+        self.status.as_ref().is_some_and(|s| {
+            if s.occupied {
+                level_rank(level) < level_rank(&s.level_saved)
+            } else {
+                level != s.level || s.level != s.level_saved || s.narrowed()
+            }
+        })
+    }
+
+    /// Back to the level in effect, not the one that was picked.
+    fn focus_level(&self, ctl: &mut Ctl<Msg>) {
+        if let Some(s) = &self.status {
+            ctl.focus(Some(&format!("access-{}", s.level)));
+        }
     }
 
     /// Settings is on screen: Diagnostics covers it.
@@ -1063,6 +1084,7 @@ impl HostView {
                     Ok(v) => {
                         self.status_from(v);
                         self.level.open = false;
+                        self.focus_level(ctl);
                         if raising {
                             self.tell("Saved", Some("Restart Remote Host to apply it.".into()));
                         } else {
@@ -1503,13 +1525,16 @@ impl HostView {
                 self.level.offer_error.clear();
                 self.call(Op::LevelOffer { apply }, "answer_level_offer", json!({ "apply": apply }), false);
             }
-            Msg::LevelOpen(o) => {
-                if o {
-                    if let Some(s) = &self.status {
-                        self.level.choice = if s.level_saved != s.level { s.level_saved.clone() } else { s.level.clone() };
-                    }
+            Msg::LevelAsk(c) => {
+                if self.level_pickable(c) {
+                    self.level.choice = c.to_string();
+                    self.level.open = true;
+                    ctl.focus(Some(&format!("level-{c}")));
                 }
-                self.level.open = o;
+            }
+            Msg::LevelCancel => {
+                self.level.open = false;
+                self.focus_level(ctl);
             }
             Msg::LevelChoice(c) => {
                 ctl.focus(Some(&format!("level-{c}")));
