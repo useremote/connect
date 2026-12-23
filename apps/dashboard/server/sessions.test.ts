@@ -143,7 +143,7 @@ test("viewers share the controller's stream, start at a keyframe, and send no in
     assert.deepEqual((view.first?.permissions as Record<string, boolean>), { input: false, elevated: false, displays: false, clipboard: false, files: false, audio: true });
     assert.equal((await device.op("keyframe")).id, id, "the host is asked for a fresh keyframe");
     const listed = await device.take(m => m.op === "participants" && (m.list as unknown[]).length === 2);
-    assert.deepEqual((listed.list as { name: string; seat: string }[]).map(p => [p.name, p.seat]), [["ctl", "control"], ["watch", "view"]]);
+    assert.deepEqual((listed.list as { name: string; seat: string; access: string }[]).map(p => [p.name, p.seat, p.access]), [["ctl", "control", "control"], ["watch", "view", "view"]]);
     const seen = await view.take(m => Array.isArray(m.participants));
     assert.equal((seen.participants as { you?: boolean; seat: string }[]).find(p => p.you)?.seat, "view");
     await wait(50);

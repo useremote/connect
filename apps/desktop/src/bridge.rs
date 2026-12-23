@@ -244,19 +244,26 @@ impl LinkState {
     }
 }
 
-/// One person in the session, as the dashboard lists them. `seat` is "control" or "view".
+/// One person in the session, as the dashboard lists them. `seat` is "control" or "view". `access` is what they can
+/// do now: "view", "control" or "administrative".
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct Participant { pub id: String, pub name: String, pub seat: &'static str }
+pub struct Participant { pub id: String, pub name: String, pub seat: &'static str, pub access: &'static str }
 
 /// The dashboard's participants list, or None when it isn't well formed: at most 64 entries, 32-hex ids, short
-/// printable names, a known seat and at most one in control.
+/// printable names, a known seat and access, and at most one in control. Dashboards from before `access` send none: the
+/// seat says it then. Someone watching never has more than View only.
 fn read_participants(list: &Value) -> Option<Vec<Participant>> {
     let rows = list.as_array().filter(|rows| rows.len() <= 64)?;
     let read = rows.iter().map(|row| {
         let id = row["id"].as_str().filter(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))?;
         let name = row["name"].as_str().filter(|n| !n.is_empty() && n.chars().count() <= 80 && !n.chars().any(char::is_control))?;
         let seat = match row["seat"].as_str()? { "control" => "control", "view" => "view", _ => return None };
-        Some(Participant { id: id.to_owned(), name: name.to_owned(), seat })
+        let access = match &row["access"] {
+            Value::Null => seat,
+            Value::String(a) => match a.as_str() { "view" => "view", "control" => "control", "administrative" => "administrative", _ => return None },
+            _ => return None,
+        };
+        Some(Participant { id: id.to_owned(), name: name.to_owned(), seat, access: if seat == "view" { "view" } else { access } })
     }).collect::<Option<Vec<_>>>()?;
     (read.iter().filter(|p| p.seat == "control").count() <= 1).then_some(read)
 }
@@ -2084,6 +2091,12 @@ pub(crate) mod tests {
         let read = read_participants(&ok).unwrap();
         assert_eq!(read.iter().map(|p| (p.name.as_str(), p.seat)).collect::<Vec<_>>(), [("Ada", "control"), ("Bo", "view")]);
         assert!(read_participants(&json!([])).unwrap().is_empty());
+        assert_eq!(read.iter().map(|p| p.access).collect::<Vec<_>>(), ["control", "view"], "an older dashboard sends no access");
+        let access = |seat: &str, access: Value| read_participants(&json!([{ "id": id('a'), "name": "Ada", "seat": seat, "access": access }])).map(|l| l[0].access);
+        assert_eq!(access("control", json!("administrative")), Some("administrative"));
+        assert_eq!(access("control", json!("view")), Some("view"));
+        assert_eq!(access("view", json!("administrative")), Some("view"), "watching is View only");
+        assert_eq!((access("control", json!("owner")), access("control", json!(1))), (None, None));
         for bad in [
             json!([{ "id": id('a'), "name": "Ada", "seat": "control" }, { "id": id('b'), "name": "Bo", "seat": "control" }]),
             json!([{ "id": "short", "name": "Ada", "seat": "view" }]),
@@ -2272,7 +2285,7 @@ pub(crate) mod tests {
         let state = Shared::default();
         set(&state, |s| {
             s.viewer = Some("Quentin Vexley".into());
-            s.participants = vec![Participant { id: "a".repeat(32), name: "Ottoline Marr".into(), seat: "view" }];
+            s.participants = vec![Participant { id: "a".repeat(32), name: "Ottoline Marr".into(), seat: "view", access: "view" }];
         });
         assert_eq!(crate::redact::redact("Quentin Vexley and Ottoline Marr"), "<person> and <person>");
     }

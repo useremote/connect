@@ -463,11 +463,20 @@ test("only the Owner promotes or demotes Admins, and Admins edit Users but not t
     assert.equal((await api(`/api/devices/${id}/people/${other}`, "PUT", { access: "full" })).status, 204, "an Admin can be given Administrative access");
     const elevated = await connect(id, demoted, "full");
     assert.equal((await take("start")).admin, true);
+    // The host shows what each person can do now, and hears when that changes during the session.
+    const listed = async (access: string) => {
+      for (;;) {
+        const [p] = (await take("participants")).list as { name: string; access: string }[];
+        if (p?.name === other && p.access === access) return;
+      }
+    };
+    await listed("administrative");
     const reduced = receive(elevated.viewer);
     assert.equal((await api(path(other), "PUT", { role: "User" })).status, 204);
     assert.equal(load().members?.find(m => m.username === other)?.role, undefined);
     const hostChange = await take("access");
     assert.deepEqual([hostChange.admin, hostChange.access, (await reduced).permissions.elevated], [false, "user", false]);
+    await listed("control");
     elevated.viewer.close();
     await take("stop");
     const reconnect = await connect(id, demoted, "full");

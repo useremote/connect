@@ -64,7 +64,7 @@ One person controls a computer and any number of others watch the same stream (`
 
 - **Joining.** A new viewer gets no video until a keyframe arrives, since it has nothing to decode against. The server asks the host with `{"op":"keyframe","id"}` until one comes. The host passes on at most one request a second, as the engine line `keyframe`.
 - **Falling behind.** A viewer with more than 4 MB of unsent video skips ahead: it gets nothing until it has caught up and the next keyframe arrives. Nobody else is slowed down.
-- **Who is there.** The server sends the host `{"op":"participants","list"}` with each person's id, name and seat (`control` or `view`). The window and the notification area show them, and the person at the computer can disconnect anyone with `participant-end`.
+- **Who is there.** The server sends the host `{"op":"participants","list"}` with each person's id, name, seat (`control` or `view`) and `access`, what they can do now (`view`, `control` or `administrative`). It sends the list again when that changes. The window and the notification area show them, and the person at the computer can disconnect anyone with `participant-end`.
 - **Changing seats.** When the controller leaves or is taken over, the stream restarts and the others are told to rejoin.
 
 The server closes a WebSocket with one of these codes (`Close` in `devices.ts`):

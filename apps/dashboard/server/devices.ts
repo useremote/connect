@@ -432,7 +432,18 @@ function announce(host: Host, event?: string) {
     if (v.pending || v.socket.readyState !== WebSocket.OPEN) continue;
     v.socket.send(JSON.stringify({ participants: list.map(p => ({ ...p, you: p.id === v.id || undefined })), restricted, event }));
   }
-  if (host.socket.readyState === WebSocket.OPEN) host.socket.send(JSON.stringify({ op: "participants", list, event }));
+  tellHost(host, event);
+}
+
+/** What someone can do in the session right now, after the grant, the computer's own limits and any consent. */
+const accessNow = (host: Host, v: Viewer): HostLevel =>
+  seatOf(host, v) === "view" || !v.caps.input ? "view" : administrative(v) ? "administrative" : "control";
+
+/** The host's copy of the list, which also says what access each person has. */
+function tellHost(host: Host, event?: string) {
+  if (host.socket.readyState !== WebSocket.OPEN) return;
+  const list = participantsOf(host).filter(v => !v.pending).map(v => ({ id: v.id, name: v.user, seat: seatOf(host, v), access: accessNow(host, v) }));
+  host.socket.send(JSON.stringify({ op: "participants", list, event }));
 }
 
 /** What the host should run at: the quality the viewer asked for, lowered while its tab is away. */
@@ -499,6 +510,7 @@ function check(d: AuthData, host: Host, v: Viewer, idle: number) {
     const engine = engineMode(access, caps);
     Object.assign(v, { admin: false, access, caps, engine, inputGraceUntil: now + 1500 });
     host.socket.send(JSON.stringify({ op: "access", id: v.id, admin: false, access: engine, permissions: caps }));
+    tellHost(host);
     v.socket.send(JSON.stringify({ access, permissions: caps }));
     showPrompt(v.deviceId, [v]);
     uacLink(v.deviceId)?.tick();
@@ -527,6 +539,7 @@ function check(d: AuthData, host: Host, v: Viewer, idle: number) {
     if (v.socket.readyState === WebSocket.OPEN) v.socket.send(JSON.stringify({ permissions: caps }));
     showPrompt(v.deviceId, [v]);
     if (!v.watcher && host.socket.readyState === WebSocket.OPEN) host.socket.send(JSON.stringify({ op: "permissions", id: v.id, permissions: caps }));
+    tellHost(host);
   }
 }
 
@@ -1604,6 +1617,7 @@ export const deviceRoutes: Routes = {
       v.inputGraceUntil = rank(level) < rank(v.access) ? Date.now() + 1500 : undefined;
       Object.assign(v, { admin: max === "full", access: level, engine, caps, until, lastInput: Date.now() });
       host.socket.send(JSON.stringify({ op: "access", id: v.id, admin: v.admin, access: engine, permissions: caps }));
+      tellHost(host);
       v.socket.send(JSON.stringify({ access: level, permissions: caps }));
       activity(v.owner, v.user, "User", "Changed session access to " + level, v.device, v.deviceId, clientAddress(req));
     }
