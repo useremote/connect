@@ -32,7 +32,7 @@ const walk = (d) => {
     if (fs.statSync(p).isDirectory()) walk(p);
     else if (p.endsWith(".html"))
       for (const m of fs.readFileSync(p, "utf8").matchAll(/class="([^"]*)"/g))
-        for (const t of m[1].replace(/&amp;/g, "&").replace(/&gt;/g, ">").replace(/&lt;/g, "<").replace(/&quot;/g, '"').split(/\s+/)) if (t) candidates.add(t);
+        for (const t of m[1].replace(/&gt;/g, ">").replace(/&lt;/g, "<").replace(/&quot;/g, '"').replace(/&amp;/g, "&").split(/\s+/)) if (t) candidates.add(t);
   }
 };
 walk(exportsHtml);

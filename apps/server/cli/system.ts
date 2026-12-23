@@ -58,7 +58,8 @@ export function signInCommand(env: NodeJS.ProcessEnv, cliMain: string, minimized
   return [process.execPath, cliMain, "start"];
 }
 
-const quote = (a: string) => (/[\s"]/.test(a) ? `"${a.replace(/"/g, '\\"')}"` : a);
+// Windows reads backslashes as escapes only before a quote, so those are doubled.
+const quote = (a: string) => (/[\s"]/.test(a) ? `"${a.replace(/(\\*)("|$)/g, (_, slashes: string, end: string) => slashes + slashes + (end && '\\"'))}"` : a);
 
 /** The registry, desktop entry or launch agent change that turns start at sign-in on or off. */
 export function autostartPlan(on: boolean, command: string[], platform = process.platform, home = homedir()):

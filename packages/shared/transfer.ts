@@ -87,8 +87,10 @@ const RESERVED = /^(con|prn|aux|nul|conin\$|conout\$|(com|lpt)[0-9\u00b9\u00b2\u
  */
 /** Windows drops trailing dots and spaces when it creates a file, so strip every kind of blank and dot from the end. */
 function tidy(name: string) {
-  const out = name.replace(/^\s+/, "").replace(/[.\s]+$/, "");
-  return /^\.*$/.test(out) ? "" : out;
+  // By hand: a pattern for the end takes quadratic time on a long run of blanks, and names come from the other side.
+  let end = name.length;
+  while (end && /[.\s]/.test(name[end - 1]!)) end--;
+  return name.slice(0, end).replace(/^\s+/, "");
 }
 
 export function safeName(raw: unknown): string {

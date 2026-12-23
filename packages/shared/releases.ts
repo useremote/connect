@@ -182,7 +182,7 @@ export type Version = [major: number, minor: number, patch: number, pre: string]
 
 /** Finds 1.2.3 (or 1.2.3-dev.1) anywhere in a tag, so v1.2.3 and remote-1.2.3 both work. */
 export function parseVersion(tag: string): Version | null {
-  const m = /(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?/.exec(tag);
+  const m = /(?<!\d)(\d{1,9})\.(\d{1,9})\.(\d{1,9})(?!\d)(?:-([0-9A-Za-z.-]+))?/.exec(tag);
   return m ? [Number(m[1]), Number(m[2]), Number(m[3]), m[4] ?? ""] : null;
 }
 
