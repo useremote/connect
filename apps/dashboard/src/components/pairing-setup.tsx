@@ -144,7 +144,7 @@ export function PairingSetupProgress({ open, where: start, onClose }: { open: bo
         tabs={[{ value: "this", label: "This computer", className: "flex-1 justify-center" },
           { value: "another", label: "Another computer", className: "flex-1 justify-center" }]} />}
       {!added && blocked && <Banner variant="alert" title="This address only works on this computer"
-        description={'In Remote Server settings, choose "Other devices at home" or connect your own domain. Then open the dashboard at its new address.'} />}
+        description={'In Remote Server settings, turn on "Let devices on my home network connect directly" or connect your own domain. Then open the dashboard at its new address.'} />}
       {!added && where === "this" && (
         <div className="grid gap-3">
           <p className="text-base text-kumo-subtle">Install Remote Host, then pair. It asks you to confirm the dashboard address.</p>

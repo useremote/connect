@@ -106,7 +106,7 @@ The server trusts the last `X-Forwarded-For` hop for client addresses; it refuse
 
 Until the Owner account exists, whoever opens the dashboard first could create it. So the server makes a one-time setup code (160 random bits, shown in groups like `7K2M-QX4T-…`) in `<data>/setup-secret`, private to this account, and creating the Owner needs it. It is deleted once the Owner exists.
 
-- The app shows the code on its Overview while there is no Owner, and **Open dashboard** opens `https://<address>/#setup=<code>`. The code is in the URL fragment, which browsers never send to the server or put in its logs; the page reads it, keeps it for that tab only and removes it from the address bar. Nobody has to type it.
+- The app shows the code on its first page while there is no Owner, and **Open dashboard** opens `https://<address>/#setup=<code>`. The code is in the URL fragment, which browsers never send to the server or put in its logs; the page reads it, keeps it for that tab only and removes it from the address bar. Nobody has to type it.
 - `remote-server status` and `setup` show the code and that address too (`setupCode`, `setupUrl` with `--json`).
 - Opened any other way, the dashboard's first page asks for the setup code.
 - In `local` mode, the person at this computer doesn't need it: a request from loopback, to a loopback listener, with a `localhost` origin, no trusted proxy and no forwarding header (`X-Forwarded-For`, `Forwarded`, `CF-Connecting-IP` and similar) creates the Owner without it. A proxy or tunnel on the same computer also connects from loopback, which is why a trusted proxy, a public origin or any forwarding header turns this off.

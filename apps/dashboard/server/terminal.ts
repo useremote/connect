@@ -22,7 +22,7 @@ import {
 } from "@remote/shared/terminal";
 import { connectedHost, hosts, type Host } from "./host-state.ts";
 import { config } from "./config.ts";
-import { checkSameOrigin, cookies, HttpError, send, type Routes } from "./http.ts";
+import { checkSameOrigin, closeReason, cookies, HttpError, send, type Routes } from "./http.ts";
 import { authStamp, hashToken, identity, load, ownerUserId, pendingApproval, recentlyVerified, type AuthData } from "./store.ts";
 import { manages, mayEnd } from "./access.ts";
 import { accessUntil, mayTerminal, maxAccess } from "./permissions.ts";
@@ -186,7 +186,7 @@ function end(term: Term, reason: CloseReason, detail?: string, tellHost = true) 
   if (term.browser.readyState === WebSocket.OPEN || term.browser.readyState === WebSocket.CONNECTING) {
     const code = reason === "disconnected" || reason === "locked" ? OFFLINE : reason === "refused" || reason === "disabled" ? DENIED : CLOSED;
     // A close reason is limited to 123 bytes.
-    term.browser.close(code, Buffer.from(words).subarray(0, 120).toString().replace(/�+$/, ""));
+    term.browser.close(code, closeReason(words));
   }
   const text = term.open ? `Terminal closed: ${words}` : reason === "refused" ? `Terminal ${words}` : `Terminal not opened: ${words}`;
   activity(term.journal, term.person.name, "Terminal", text, term.device, term.deviceId, term.ip);
@@ -280,7 +280,7 @@ function attach(browser: WebSocket, token: string, deviceId: string, ip: string,
     const link = hosts.get(deviceId);
     const refuse = (reason: string, code = DENIED) => {
       refused(d, owner.name, "person " + owner.id, reason, device?.name ?? "", deviceId, ip);
-      browser.close(code, reason.slice(0, 120));
+      browser.close(code, closeReason(reason));
     };
     if (!ticket || ticket.expires <= Date.now() || ticket.session !== hashToken(token) || ticket.deviceId !== deviceId)
       return refuse("This request expired or was already used. Try again.");

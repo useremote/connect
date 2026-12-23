@@ -74,7 +74,7 @@ try {
     await dialog.getByTestId("setup-fallback").getByText("Remote Host didn't open?").waitFor();
     await capture("remote-host-did-not-open");
     await activate("Another computer");
-    await dialog.getByText(/Other devices at home/).waitFor();
+    await dialog.getByText(/Let devices on my home network connect directly/).waitFor();
     assert.equal(await dialog.getByTestId("setup-code").count(), 0);
     assert.equal(await dialog.getByTestId("setup-expires").count(), 0);
     const tabs = await dialog.getByRole("tab").all();

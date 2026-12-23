@@ -184,6 +184,8 @@ export interface AuthData {
   schema?: number;
   /** The release channel the owner follows (update.ts). Unset: REMOTE_UPDATE_CHANNEL, then the build's own. */
   updateChannel?: Channel;
+  /** Makes the stand-in passkey ids that sign-in offers for names without one (standInCredential in auth.ts). */
+  standInKey?: string;
   ownerPreferences?: Record<string, unknown>;
   /** The Owner's server policies. Missing values mean the default. */
   policies?: { adminsAddDevices?: boolean };

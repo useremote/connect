@@ -52,10 +52,10 @@ export const memberRoutes: Routes = {
     const { token, id } = signedInMember(req, d0);
     const before = memberAccount(d0, id)?.password?.hash;
     if (before) {
-      const release = reserve("Password");
+      const release = reserve("Password", id);
       try {
         if (!(await verifyPassword(typeof body.current === "string" ? body.current : "", before))) {
-          countFailure("Password");
+          countFailure("Password", id);
           throw new HttpError(401, "Your current password isn't right.");
         }
       } finally {

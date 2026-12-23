@@ -89,6 +89,9 @@ export function checkSameOrigin(req: IncomingMessage) {
   }
 }
 
+/** A WebSocket close reason is limited to 123 bytes, and closing with a longer one throws. Never cuts a character in half. */
+export const closeReason = (words: string) => Buffer.from(words).subarray(0, 120).toString().replace(/\uFFFD+$/, "");
+
 export const text = (value: unknown) => (typeof value === "string" ? value.trim() : "");
 
 /**

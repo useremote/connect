@@ -70,7 +70,7 @@ function headers(accept: string): Record<string, string> {
 }
 
 async function fetchReleases(): Promise<GitHubRelease[]> {
-  const res = await fetch(`https://api.github.com/repos/${config.updateRepo}/releases?per_page=30`, { headers: headers("application/vnd.github+json"), signal: AbortSignal.timeout(10_000) });
+  const res = await fetch(`https://api.github.com/repos/${config.updateRepo}/releases?per_page=100`, { headers: headers("application/vnd.github+json"), signal: AbortSignal.timeout(10_000) });
   // GitHub answers 404 for a private repository without a token that can read it.
   if (!res.ok) throw new Error(checkFailure(config.updateRepo, res.status, !!config.updateToken, "REMOTE_UPDATE_TOKEN on the dashboard server"));
   return (await res.json()) as GitHubRelease[];

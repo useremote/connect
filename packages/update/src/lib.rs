@@ -303,7 +303,7 @@ fn newer_than(current: &str, following: Channel, list: Vec<Listed>) -> Vec<(Stri
 /// exists and none could be verified, or the list couldn't be read.
 pub async fn newer(product: &'static Product, tls: Arc<ClientConfig>, repo: &str, current: &str, following: Channel,
     trust: &Trust<'_>, token: Option<&str>) -> Result<Option<Installer>, String> {
-    let url = format!("https://api.github.com/repos/{repo}/releases?per_page=30");
+    let url = format!("https://api.github.com/repos/{repo}/releases?per_page=100");
     let bytes = read(product, &tls, &url, "application/vnd.github+json", token, 4 * 1024 * 1024).await
         .map_err(|_| "Couldn't check for updates. Check the internet connection and try again.")?;
     let list: Vec<Listed> = serde_json::from_slice(&bytes).map_err(|_| "GitHub sent an answer that couldn't be read.")?;

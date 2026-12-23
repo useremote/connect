@@ -217,7 +217,12 @@ impl Settings {
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir).map_err(|e| format!("Couldn't save the setting: {e}"))?;
         }
-        let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        let mut json = serde_json::to_value(self).map_err(|e| e.to_string())?;
+        // Not a choice: a Dev build's own channel must not follow someone to a Stable install.
+        if self.update_channel == crate::channel::default_channel() {
+            json.as_object_mut().map(|o| o.remove("updateChannel"));
+        }
+        let json = serde_json::to_string_pretty(&json).map_err(|e| e.to_string())?;
         // Written beside and renamed, so a crash leaves the old file or the new one, never half of one.
         let temp = path.with_extension("json.tmp");
         fs::write(&temp, json).and_then(|()| fs::rename(&temp, path)).map_err(|e| format!("Couldn't save the setting: {e}"))
@@ -324,6 +329,9 @@ mod tests {
         let dev = Settings { update_channel: Channel::Dev, ..Settings::default() };
         dev.save(path.as_deref()).unwrap();
         assert!(fs::read_to_string(path.as_ref().unwrap()).unwrap().contains("\"updateChannel\": \"dev\""));
+        let own = path.as_ref().unwrap().with_file_name("own.json");
+        Settings::default().save(Some(&own)).unwrap();
+        assert!(!fs::read_to_string(&own).unwrap().contains("updateChannel"), "the build's own channel isn't a choice");
         assert_eq!(Settings::load(path.as_deref()), (dev, None));
         for legacy in ["beta", "experimental"] {
             fs::write(path.as_ref().unwrap(), serde_json::json!({"updateChannel": legacy}).to_string()).unwrap();

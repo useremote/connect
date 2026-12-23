@@ -3,7 +3,7 @@ import type { IncomingMessage, Server } from "node:http";
 import { WebSocket, WebSocketServer } from "ws";
 import { allowedInput, ENGINE_STATS_MAX, type EngineMode, readDecoders, readEngineStats, streamConfig, STREAM_RESTART_CLOSE } from "@remote/engine-client";
 import { config } from "./config.ts";
-import { checkSameOrigin, cookies, HttpError, jsonBody, send, text, type Routes } from "./http.ts";
+import { checkSameOrigin, closeReason, cookies, HttpError, jsonBody, send, text, type Routes } from "./http.ts";
 import { BRIDGE_PROTOCOL } from "@remote/shared/releases";
 import { administrator, active, approved, authStamp, hashToken, identity, isAdministrator, load, memberAccount, memberLabel, ownerUserId, pendingApproval, requireStepUp, reverifyMinutes, roleOf, accessEnd, update, type Access, type AuthData, type PairedDevice, type Grant } from "./store.ts";
 import { grantFor, grantPermissions, held, isAccess, lower, managersOf, manages, mayEnd, owns, rank, standing, type Standing } from "./access.ts";
@@ -174,8 +174,8 @@ export const holds = new Holds();
 /** The stream each hold kept, for the sessions list. Dropped once the hold ends. */
 const heldViewers = new Map<string, Viewer>();
 
-const closeText = (code: number, reason: string) => reason === "Settings are open on this computer" ? reason : code === Close.hostOffline ? "Host offline"
-  : code === Close.accessChanged ? "Access changed" : code === Close.away ? "Paused while away" : code === Close.rejoin ? reason : "Session ended";
+const closeText = (code: number, reason: string) => closeReason(reason === "Settings are open on this computer" ? reason : code === Close.hostOffline ? "Host offline"
+  : code === Close.accessChanged ? "Access changed" : code === Close.away ? "Paused while away" : code === Close.rejoin ? reason : "Session ended");
 
 /** Keeps a resumable entry for a participant whose stream was interrupted, not ended (see resumable). */
 function keepResumable(viewer: Viewer, code: number, reason: string, now: number) {

@@ -408,3 +408,67 @@ test("the enrollment holds a limited number of places in all, and gives them bac
   await new Promise(resolve => setTimeout(resolve, 100));
   (await enroll("198.51.100.33")).socket.terminate();
 });
+
+test("one account's wrong passwords and prompts never use up another's limit, and are recorded under its own name", async () => {
+  later();
+  update(d => { (d.members ??= []).push({ id: "limits-member", username: "limits", name: "Limits", role: "User", createdAt: new Date().toISOString() } as never); });
+  const member = "__Host-remote_session=" + memberSession("limits-member");
+  const verify = (cookie: string, wrong: string) => api("/api/auth/reverify/password", "POST", { password: wrong }, cookie);
+  for (let i = 0; i < 10; i++) assert.equal((await verify(member, "wrong guess")).status, 401);
+  assert.equal((await verify(member, "wrong guess")).status, 429);
+  assert.equal((await verify(owner, password)).status, 204, "the Owner still confirms");
+  assert.equal((await api("/api/auth/login/password", "POST", { username, password }, "")).status, 200, "and signs in");
+  for (let i = 0; i < 11; i++) await api("/api/auth/reverify/options", "POST", {}, member);
+  assert.notEqual((await api("/api/auth/reverify/options", "POST", {}, owner)).status, 429);
+  const events = ((await (await api("/api/dashboard")).json()) as { events: { text: string; user?: string }[] }).events;
+  const refused = events.filter(e => e.text === "Password re-verification failed");
+  assert.ok(refused.length && refused.every(e => JSON.stringify(e).includes("limits")), JSON.stringify(refused[0]));
+});
+
+test("only the Owner can use the Owner's password form, and wrong guesses there are limited", async () => {
+  later();
+  update(d => { d.members!.find(m => m.id === "limits-member")!.role = "Admin"; });
+  const admin = "__Host-remote_session=" + memberSession("limits-member");
+  const change = (cookie: string, current: string) => api("/api/password", "PUT", { current, next: "another good password" }, cookie);
+  const hash = load().password!.hash;
+  assert.equal((await change(admin, password)).status, 403, "even with the right password");
+  assert.equal((await change(admin, "wrong guess")).status, 403, "the same answer for a wrong one");
+  fresh();
+  for (let i = 0; i < 10; i++) assert.equal((await change(owner, "wrong guess")).status, 401);
+  assert.equal((await change(owner, password)).status, 429);
+  assert.equal(load().password!.hash, hash);
+  later();
+});
+
+test("wrong passwords for names nobody has are limited like real ones, with a ceiling for all of them", async () => {
+  later();
+  const { signInLimit } = await import("./reverify.ts");
+  const tries = (name: string) => api("/api/auth/login/password", "POST", { username: name, password: "wrong guess" }, "");
+  for (const name of ["nobody", "limits"]) {
+    for (let i = 0; i < 10; i++) assert.equal((await tries(name)).status, 401);
+    assert.equal((await tries(name)).status, 429);
+  }
+  const before = signInLimit.failures;
+  try {
+    signInLimit.failures = 21;
+    assert.equal((await tries("someone")).status, 401);
+    assert.equal((await tries("someone-else")).status, 429);
+  } finally { signInLimit.failures = before; later(); }
+});
+
+test("the sign-in prompt for an unknown name looks like a real one", async () => {
+  const prompt = async (name: string, method = "passkey") =>
+    ((await (await api("/api/auth/login/options", "POST", { username: name, method }, "")).json()) as { allowCredentials: { id: string; transports?: string[] }[] }).allowCredentials;
+  const [a, again, b, key] = [await prompt("nobody"), await prompt("Nobody"), await prompt("someone"), await prompt("nobody", "key")];
+  assert.deepEqual(a, again, "the same every time");
+  assert.equal(new Set([a[0]!.id, b[0]!.id, key[0]!.id]).size, 3, "different for each name and method");
+  for (const list of [a, b, key]) assert.ok(list.length === 1 && list[0]!.transports?.length);
+});
+
+test("a close reason with a long name fits the protocol's limit", async () => {
+  const { closeReason } = await import("./http.ts");
+  const words = closeReason("\u{1F600}".repeat(80) + " left the session");
+  assert.ok(Buffer.byteLength(words) <= 123);
+  assert.ok(!words.includes("\uFFFD"));
+  assert.equal(closeReason("Host offline"), "Host offline");
+});

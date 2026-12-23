@@ -35,7 +35,7 @@ The host app connects **out** to the dashboard over an authenticated WebSocket, 
 
 Two kinds of computer: **the server**, one that stays on (usually at home), and **each Windows computer you want to control**. Both downloads are on the [latest release](https://github.com/useremote/remote/releases/latest).
 
-1. On the server, install **Remote Server** (`Remote-Server_<version>_x64-setup.exe`), open it, keep "Other devices at home" and choose **Start Remote Server**.
+1. On the server, install **Remote Server** (`Remote-Server_<version>_x64-setup.exe`), open it, choose **Start Remote Server**, then **Done**. To use it from other computers at home, open Settings, turn on **Let devices on my home network connect directly** and choose **Save changes**. For access from anywhere, connect [your own domain](docs/server.md).
 2. Choose **Open dashboard** and create the owner account. At home the browser warns once about the server's own certificate.
 3. On each computer you want to control, install **Remote Host** (`Remote-Host_<version>_x64-setup.exe`).
 4. In the dashboard choose **Add device**. Choose **Pair on this device**, or copy the pairing code and paste it under **Pair** in Remote Host.

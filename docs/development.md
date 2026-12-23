@@ -14,7 +14,7 @@ cd remote
 npm ci
 ```
 
-Use `git submodule update --init --recursive` if the clone was not recursive. The repository is private for now, so cloning needs access to it. The dashboard imports modules from `engine/backend/headless` through `packages/engine-client`, so `npm run check` and `npm run build` need the submodule checked out. The host installer also builds it, which needs CMake and the Visual Studio C++ tools (see below).
+Use `git submodule update --init --recursive` if the clone was not recursive. The dashboard imports modules from `engine/backend/headless` through `packages/engine-client`, so `npm run check` and `npm run build` need the submodule checked out. The host installer also builds it, which needs CMake and the Visual Studio C++ tools (see below).
 
 ## Commands
 
@@ -41,7 +41,7 @@ cargo test --locked
 cargo build --release --locked   # target/release/remote-host.exe
 ```
 
-To build a host you can run, use `npm run host` from the repository root. It initializes the engine submodule, builds `remote-engine.exe` with CMake into `apps/desktop/target/engine`, builds the release app, and copies the engine beside `remote-host.exe` (and beside a debug build, if one exists). Start the dashboard with `npm run dashboard`, then open the app and select Start. It finds the dashboard on port 5173. Select Pair and enter the code in Add device.
+To build a host you can run, use `npm run host` from the repository root. It initializes the engine submodule, builds `remote-engine.exe` with CMake into `apps/desktop/target/engine`, builds the release app, and copies the engine beside `remote-host.exe` (and beside a debug build, if one exists). Start the dashboard with `npm run dashboard`, then open the app and select Start. It finds the dashboard on port 5173. In the dashboard, choose Add device and copy the pairing code, then select Pair in the app and paste it.
 
 Remote Server app, in `apps/server/desktop`: `cargo check`, `cargo test`, `cargo build --release`. Debug builds use `REMOTE_SERVER_NODE` when set, then bundled Node if present, then Node from `PATH`. Release builds use only bundled Node.
 
@@ -119,7 +119,7 @@ The project uses two long-lived branches, `dev` for Dev pre-releases and `main` 
 
 `remote-engine` is public, so the submodule needs no token.
 
-`.github/workflows/release.yml` is manual. It runs `npm run host -- --installer` on Windows Server 2022 with Visual Studio 2022 and CMake, so the engine is built from the pinned submodule and bundled into the installer. It uploads the installer, `SHA256SUMS.txt`, `ENGINE_COMMIT.txt` and an unsigned `remote-release.json` as the `remote-windows-installer` workflow artifact. The signing job uses independent Stable and pre-release keys in protected environments. On public repositories it verifies build provenance before signing. A successful signed build prepares a draft for manual publication. See [release signing](security.md#release-signing).
+`.github/workflows/release.yml` is manual. It runs `npm run host -- --installer` on Windows Server 2022 with Visual Studio 2022 and CMake, so the engine is built from the pinned submodule and bundled into the installer. It uploads both installers, `SHA256SUMS.txt`, `ENGINE_COMMIT.txt` and the unsigned `remote-release.json` and `remote-server-release.json` as the `remote-windows-installer` workflow artifact. The signing job uses independent Stable and pre-release keys in protected environments. On public repositories it verifies build provenance before signing. A successful signed build prepares a draft for manual publication. See [release signing](security.md#release-signing).
 
 The two engine update workflows are described in [engine.md](engine.md#update-pipeline).
 

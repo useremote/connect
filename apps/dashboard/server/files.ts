@@ -24,7 +24,7 @@ import { OFFER_MS, STALL_MS, xidHex } from "@remote/shared/transfer";
 import { Bucket } from "@remote/shared/terminal";
 import { connectedHost, hosts, type Host } from "./host-state.ts";
 import { config } from "./config.ts";
-import { checkSameOrigin, cookies, HttpError, send, type Routes } from "./http.ts";
+import { checkSameOrigin, closeReason, cookies, HttpError, send, type Routes } from "./http.ts";
 import { authStamp, hashToken, identity, load, type AuthData } from "./store.ts";
 import { accessUntil, capabilities, fullAccess, managesDevice, maxAccess, policy } from "./permissions.ts";
 import { activity, clientAddress, clientName, filesAudit } from "./activity.ts";
@@ -364,7 +364,7 @@ function end(s: Sess, reason: CloseReason, detail?: string, tellHost = true) {
   const words = CLOSE_TEXT[reason] + (detail ? `: ${detail}` : "");
   if (s.browser.readyState === WebSocket.OPEN || s.browser.readyState === WebSocket.CONNECTING) {
     const code = reason === "disconnected" ? OFFLINE : reason === "refused" || reason === "disabled" || reason === "denied" ? DENIED : CLOSED;
-    s.browser.close(code, Buffer.from(words).subarray(0, 120).toString().replace(/�+$/, ""));
+    s.browser.close(code, closeReason(words));
   }
   if (s.job) audit(s, `${s.job.up ? "Upload" : "Download"} stopped: ${s.job.label} (the file manager closed)`);
   audit(s, s.open ? `File manager closed: ${words}` : `File manager not opened: ${words}`);
@@ -460,7 +460,7 @@ function attach(browser: WebSocket, token: string, deviceId: string, ip: string,
     tickets.delete(first.ticket);
     const refuse = (reason: string, code = DENIED) => {
       refused(d, person, reason, device?.name ?? "", deviceId, ip);
-      browser.close(code, reason.slice(0, 120));
+      browser.close(code, closeReason(reason));
     };
     if (!ticket || ticket.expires <= Date.now() || ticket.session !== hashToken(token) || ticket.deviceId !== deviceId)
       return refuse("This request expired or was already used. Try again.");

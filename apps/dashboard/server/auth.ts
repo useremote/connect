@@ -28,7 +28,7 @@
 //   DELETE /api/totp                 turn the authenticator app off
 import { isIP } from "node:net";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { randomBytes } from "node:crypto";
+import { createHmac, randomBytes } from "node:crypto";
 import {
   generateAuthenticationOptions,
   generateRegistrationOptions,
@@ -37,7 +37,7 @@ import {
   type AuthenticationResponseJSON,
   type RegistrationResponseJSON,
 } from "@simplewebauthn/server";
-import { attempt, checkCodeRate, checkStart, countFailure, recordCodeFailure, recordFailure, reserve, reverified, sessionHash } from "./reverify.ts";
+import { attempt, checkCodeRate, checkStart, countFailure, countSignInFailure, recordCodeFailure, reserve, reserveSignIn, reverified, sessionHash, signedInPerson } from "./reverify.ts";
 import { config } from "./config.ts";
 import { HttpError, cookie, cookies, jsonBody, send, text, type Routes, site } from "./http.ts";
 import { clearPending, peekPending, startPending, takePending, type Pending } from "./pending.ts";
@@ -172,7 +172,17 @@ async function verifyNew(req: IncomingMessage, response: RegistrationResponseJSO
   };
 }
 
-const unknownCredential = randomBytes(32).toString("base64url");
+/**
+ * The credential offered for a username that has none for this method. It is made from the name with a key kept in the
+ * account file, so asking twice, or after a restart, gives the same answer, as a real account does. It looks like a real
+ * one too, so the prompt doesn't tell which usernames exist.
+ */
+function standInCredential(username: string, method: "passkey" | "key") {
+  const key = load().standInKey ?? update(d => d.standInKey ??= randomBytes(32).toString("base64url"));
+  const mac = (part: string) => createHmac("sha256", Buffer.from(key, "base64url")).update(JSON.stringify([part, method, username.toLowerCase()])).digest();
+  const kinds = method === "key" ? [["usb"], ["nfc", "usb"]] : [["internal"], ["hybrid", "internal"]];
+  return { id: mac("id").toString("base64url"), transports: kinds[mac("transports")[0]! % kinds.length] as StoredPasskey["transports"] };
+}
 
 /**
  * The browser's prompt. Signing in asks for a username and one method: a passkey or a security key, so each has its own
@@ -192,7 +202,7 @@ async function passkeyOptions(req: IncomingMessage, res: ServerResponse, session
   if (session && !passkeys.length) throw new HttpError(409, "No passkey is set up yet. Sign in another way, then add one in Account settings.");
   const options = await generateAuthenticationOptions({
     rpID: site(req).rpID,
-    allowCredentials: passkeys.length ? passkeys.map((p) => ({ id: p.id, transports: p.transports })) : [{ id: unknownCredential }],
+    allowCredentials: passkeys.length ? passkeys.map((p) => ({ id: p.id, transports: p.transports })) : [standInCredential(username, method === "key" ? "key" : "passkey")],
     userVerification: "required",
     timeout: config.ceremonyMs,
   });
@@ -239,7 +249,7 @@ async function verifyPasskey(req: IncomingMessage, res: ServerResponse, reverify
     const account = p.member === undefined ? data : memberAccount(data, p.member);
     if (account?.totp) {
       // A passkey or security key is the first step. An account with an authenticator app is asked for its code too.
-      checkCodeRate(req, owner.id);
+      checkCodeRate(req, p.member ?? ownerUserId(data));
       update(finish);
       return send(res, 200, { needsCode: true }, [startPending({ kind: "code", revision: p.revision, member: p.member, method: p.method ?? "passkey", credentialId: passkey.id })]);
     }
@@ -296,10 +306,12 @@ export const publicRoutes: Routes = {
   "POST /api/auth/login/password": async (req, res) => {
     const body = await jsonBody<{ username: string; password: string }>(req);
     // Hold a place in the limit before the slow hash, so simultaneous guesses count against it too.
-    const release = reserve("Password");
+    const username = normalizeUsername(body.username);
+    // A name nobody has is limited like a real one, so the limit doesn't tell which usernames exist.
+    const account = accountByUsername(load(), username)?.id ?? "name:" + username.slice(0, 100);
+    const release = reserveSignIn(account);
     let ok: boolean, owner: Owner | null, password: AuthData["password"], totp: AuthData["totp"], revision: string;
     let member: MemberAccount | undefined, anyPassword: boolean;
-    const username = normalizeUsername(body.username);
     try {
       let members: AuthData["members"];
       ({ owner, password, totp, revision, members } = load());
@@ -315,15 +327,15 @@ export const publicRoutes: Routes = {
       if (!ok && !member) {
         // Only the username that was tried is kept, never the password.
         // Counted whether or not there is an owner yet, so guessing can't go faster before setup or after a reset.
-        if (owner) recordFailure("Password", req, owner.id, username, "Password sign-in failed");
-        else countFailure("Password");
+        countSignInFailure(account);
+        if (owner) failedSignIn(owner.id, username, "Password sign-in failed", clientAddress(req));
       }
     } finally {
       release();
     }
     if (member) {
       if (member.totp) {
-        checkCodeRate(req, owner!.id);
+        checkCodeRate(req, member.id);
         requireRevision(load(), revision);
         return send(res, 200, { needsCode: true }, [startPending({ kind: "code", revision, member: member.id, method: "password", passwordHash: member.password!.hash })]);
       }
@@ -337,7 +349,7 @@ export const publicRoutes: Routes = {
     }
     if (totp) {
       // Wrong codes are limited across sign-ins too: while this network's or the account's limit is reached, no new code step starts.
-      checkCodeRate(req, owner!.id);
+      checkCodeRate(req, ownerUserId({ owner }));
       requireRevision(load(), revision);
       return send(res, 200, { needsCode: true }, [startPending({ kind: "code", revision, method: "password" })]);
     }
@@ -352,16 +364,17 @@ export const publicRoutes: Routes = {
     const auth = step.p.member === undefined ? data : memberAccount(data, step.p.member);
     const totp = auth?.totp;
     if (!owner || !totp) throw new HttpError(409, "The authenticator app was turned off. Sign in again.");
+    const account = step.p.member ?? ownerUserId(data);
     // One budget for wrong codes across every sign-in from this network, not only this one's five tries (reverify.ts).
     try {
-      checkCodeRate(req, owner.id);
+      checkCodeRate(req, account);
     } catch (e) {
       step.done();
       throw e;
     }
     const used = verifyCode(totp.secret, code, totp.lastStep);
     if (used === null) {
-      recordCodeFailure(req, owner.id, step.p.member === undefined ? owner.username : usernameOf(data, step.p.member) || "Unknown");
+      recordCodeFailure(req, owner.id, account, usernameOf(data, account) || "Unknown");
       step.fail("That code isn't right. Check your authenticator app and try again.");
     }
     step.done();
@@ -478,7 +491,7 @@ function changeAccount<T>(req: IncomingMessage, revision: string, change: (data:
 
 export const protectedRoutes: Routes = {
   "POST /api/auth/reverify/options": async (req, res) => {
-    checkStart("Passkey");
+    checkStart(signedInPerson(req).person.id);
     await attempt("Passkey", req, () => passkeyOptions(req, res, sessionHash(req)));
   },
 
@@ -572,9 +585,21 @@ export const protectedRoutes: Routes = {
 
   "PUT /api/password": async (req, res) => {
     const body = await jsonBody<{ current: string; next: string }>(req);
-    const { password, revision } = requireRecent(req);
-    if (password && !(await verifyPassword(typeof body.current === "string" ? body.current : "", password.hash))) {
-      throw new HttpError(401, "Your current password isn't right.");
+    const d0 = requireRecent(req);
+    const { person, member } = currentAccount(req, d0);
+    // Checked before the password: nobody else may use this to guess it.
+    if (member !== undefined) throw new HttpError(403, "Only the Owner can change this password.");
+    const { password, revision } = d0;
+    if (password) {
+      const release = reserve("Password", person.id);
+      try {
+        if (!(await verifyPassword(typeof body.current === "string" ? body.current : "", password.hash))) {
+          countFailure("Password", person.id);
+          throw new HttpError(401, "Your current password isn't right.");
+        }
+      } finally {
+        release();
+      }
     }
     const hash = await hashPassword(checkNewPassword(body.next));
     const d = changeAccount(req, revision, (d, token) => {

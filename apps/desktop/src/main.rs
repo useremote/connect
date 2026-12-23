@@ -1223,7 +1223,7 @@ async fn fetch_releases(repo: &str, token: Option<&str>) -> Result<Vec<GitHubRel
         .build()
         .map_err(|e| e.to_string())?;
     let mut request = client
-        .get(format!("https://api.github.com/repos/{repo}/releases?per_page=30"))
+        .get(format!("https://api.github.com/repos/{repo}/releases?per_page=100"))
         .header("Accept", "application/vnd.github+json")
         .header("X-GitHub-Api-Version", "2022-11-28");
     if let Some(token) = token {
