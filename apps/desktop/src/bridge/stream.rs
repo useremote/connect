@@ -309,8 +309,9 @@ impl<S: secure_desktop::Source> Stream<S> {
         }
     }
 
-    /// Ends capture at once: dropping the engine stops it.
+    /// Ends capture at once: dropping the engine stops it. A request waiting for the person here is refused.
     pub(super) fn end(&mut self) -> Option<Message> {
+        self.withdraw();
         self.engine.take().map(|engine| ended(&engine.id))
     }
 
@@ -452,6 +453,20 @@ impl<S: secure_desktop::Source> Stream<S> {
         crate::log::line("the streaming engine took no more input, so it was ended");
         set(&self.state, |s| s.engine_failed(engine_reason(None, "")));
         ended(&id)
+    }
+}
+
+impl<S> Stream<S> {
+    /// Takes the request off the person's screen. Its refusal follows as its answer (Event::Answered).
+    fn withdraw(&self) {
+        if let Some(w) = &self.waiting { crate::consent::withdraw(&w.asked.id); }
+    }
+}
+
+/// The prompt goes with the connection that asked.
+impl<S> Drop for Stream<S> {
+    fn drop(&mut self) {
+        self.withdraw();
     }
 }
 

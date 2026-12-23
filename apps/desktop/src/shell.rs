@@ -53,7 +53,11 @@ pub fn hwnd() -> isize {
     HWND.load(Ordering::SeqCst)
 }
 
+/// The window was asked for before it existed, so `run` shows it.
+static SHOW_WANTED: AtomicBool = AtomicBool::new(false);
+
 pub fn show_main() {
+    if PROXY.get().is_none() { SHOW_WANTED.store(true, Ordering::SeqCst); }
     if let Some(p) = PROXY.get() {
         MAIN_VISIBLE.store(true, Ordering::SeqCst);
         p.effect(Effect::Show);
@@ -232,6 +236,7 @@ pub fn run(visible: bool, appearance: Appearance, on_start: impl FnOnce() + 'sta
     window::run(config, view, move |proxy| {
         proxy.send(Msg::Start);
         let _ = PROXY.set(proxy);
+        if SHOW_WANTED.swap(false, Ordering::SeqCst) { show_main(); }
         if let Some(f) = on_start.take() { f(); }
     }, |window| {
         HWND.store(handle(window), Ordering::SeqCst);

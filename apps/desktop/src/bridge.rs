@@ -357,7 +357,8 @@ impl Bridge {
                 s.clear_stream();
             });
         }
-        if self.hold.send_replace(on) != on {
+        let changed = self.hold.send_if_modified(|held| std::mem::replace(held, on) != on);
+        if changed {
             crate::log::line(if on { "disconnected on this computer" } else { "reconnect requested" });
             crate::changed();
         }
@@ -632,8 +633,9 @@ async fn supervise(origin: String, state: Shared, wake: Arc<Notify>, mut hold: w
     let mut backoff = 1u64;
     loop {
         // Held (Disconnect or the lock): no connection at all until released. The lock is checked too, so a
-        // bridge never connects while it is on, whatever its own flag says.
-        if *hold.borrow() || crate::settings::locked() {
+        // bridge never connects while it is on, whatever its own flag says. Marked as seen, so the session ends on any
+        // later change, even one that was undone before it looked.
+        if *hold.borrow_and_update() || crate::settings::locked() {
             set(&state, |s| { s.connected = false; s.control = None; s.clear_stream(); s.set_running(false); });
             if *hold.borrow() {
                 if hold.wait_for(|h| !*h).await.is_err() { return; }
@@ -662,6 +664,8 @@ async fn supervise(origin: String, state: Shared, wake: Arc<Notify>, mut hold: w
                 set(&state, |s| {
                     s.paired = false;
                     s.set_running(false);
+                    // Pairing it again brings connections back, as the first pairing did.
+                    s.auto_pending = s.policy.accept;
                     s.problem = Some("This computer was removed from the dashboard. Pair it again with a new code from Add device.".into());
                 });
                 if !deleted {
@@ -921,8 +925,8 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
         }
         let reply = tokio::select! {
             _ = tokio::time::sleep_until(deadline) => return dropped("Dashboard timed out. Reconnecting..."),
-            // The guard from wait_for is released inside the block, so releasing a hold never waits on this task.
-            true = async { hold.wait_for(|h| *h).await.is_ok() } => {
+            // Any change: a hold released again before this task looked still ended what ran.
+            true = async { hold.changed().await.is_ok() } => {
                 // Capture and the terminal end first: dropping them stops the engine and the shell at once. Then the
                 // dashboard hears it.
                 let reason = if crate::settings::locked() { crate::terminal::Reason::Locked } else { crate::terminal::Reason::Disconnected };
@@ -1601,7 +1605,11 @@ pub(crate) mod tests {
                 sleep(Duration::from_millis(20)).await;
             };
             assert_eq!(lines.lines().skip(1).collect::<Vec<_>>(), ["down 17", "up 17", "down 66"], "released first, then nothing until it closed");
+            // A prompt nobody answered goes with the connection that asked.
+            server.send(Message::text(json!({ "op": "consent-request", "id": "e".repeat(32), "access": "view", "viewer": "Bo" }).to_string())).await.unwrap();
+            while crate::consent::consent_status().is_none() { sleep(Duration::from_millis(10)).await; }
         }).await;
+        assert!(crate::consent::consent_status().is_none(), "the prompt was left on the screen");
     }
 
 
@@ -1850,7 +1858,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn holding_drops_the_link_at_once_and_keeps_it_down() {
-        timeout(Duration::from_secs(10), async {
+        for released in [false, true] { timeout(Duration::from_secs(10), async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let origin = format!("http://{}", listener.local_addr().unwrap());
             let state = Shared::default();
@@ -1867,6 +1875,8 @@ pub(crate) mod tests {
             assert!(state.lock().unwrap().connected);
             let started = Instant::now();
             hold.send_replace(true);
+            // Released before the session looked: what ran has still ended.
+            if released { hold.send_replace(false); }
             assert!(matches!(task.await.unwrap(), Ended::Held));
             assert!(started.elapsed() < Duration::from_secs(2), "dropped at once");
             // The dashboard sees the connection end.
@@ -1878,7 +1888,7 @@ pub(crate) mod tests {
             }
         })
         .await
-        .unwrap();
+        .unwrap(); }
     }
 
     #[tokio::test]

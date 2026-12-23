@@ -1461,11 +1461,11 @@ fn watch() {
         loop {
             if let Some(host) = host() {
                 shell::status_changed();
-                {
-                    let settings = host.settings.lock().unwrap();
-                    awake::keep(settings.keep_awake && settings.allow_connections && host.link().paired && !settings::locked() && awake::plugged_in());
-                }
+                // Copied first: the bridge's lock is never taken while the settings are locked, as unpairing takes them the
+                // other way round.
+                let settings = host.settings.lock().unwrap().clone();
                 let link = host.link();
+                awake::keep(settings.keep_awake && settings.allow_connections && link.paired && !settings::locked() && awake::plugged_in());
                 if problem != link.engine_problem {
                     problem = link.engine_problem.clone();
                     if let Some(problem) = &problem { tray::notify("This computer couldn't share its screen".into(), problem.clone()); }
@@ -1488,7 +1488,7 @@ fn watch() {
                 };
                 if last.as_ref() != Some(&shown) {
                     tray::show(&shown);
-                    let notify = host.settings.lock().unwrap().notify_viewers;
+                    let notify = settings.notify_viewers;
                     let was = last.as_ref().is_some_and(|l| l.streaming);
                     // A stream that restarts for the same person is no news. Someone else taking over is.
                     if notify && shown.streaming && last.as_ref().is_none_or(|l| !l.streaming || l.viewer != shown.viewer) {
