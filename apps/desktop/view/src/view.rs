@@ -177,20 +177,28 @@ fn blocked(cx: &mut Cx<Msg>) -> Node {
     )
 }
 
-/// Everyone on this computer now and what each is doing, whoever is in control first. None while nobody is here.
+/// A person's avatar as the dashboard draws it: up to two initials in a circle.
+fn avatar(name: &str) -> Node {
+    let initials: String = name.split_whitespace().take(2).filter_map(|w| w.chars().next()).flat_map(char::to_uppercase).collect();
+    span()
+        .attr("aria-hidden", "true")
+        .class("inline-flex size-7 shrink-0 items-center justify-center rounded-full bg-kumo-tint text-xs font-medium text-kumo-default")
+        .text(if initials.is_empty() { "?".into() } else { initials })
+        .into()
+}
+
+/// Everyone on this computer now and the access each has, whoever is in control first. None while nobody is here.
 fn people(cx: &mut Cx<Msg>, s: &Status) -> Option<Node> {
-    let person = |ic: &str, tone: &str, name: &str, doing: &str, end: Option<Node>| {
+    let person = |name: &str, pill: Option<(&str, BadgeVariant)>, end: Option<Node>| {
         // A long name wraps. A word too long for a line can't be broken, so that one ends in an ellipsis.
         let unbroken = name.split_whitespace().any(|w| w.chars().count() > 32);
-        row(vec![
-            icon(ic).class("size-5 shrink-0").class(tone).into(),
-            div()
-                .class("grid min-w-0 flex-1 grid-cols-1 gap-0.5 text-sm")
-                .child(span().class("min-w-0 font-medium text-kumo-default").class_if(unbroken, "truncate").text(name))
-                .child(span().class("text-kumo-subtle").text(doing))
-                .into(),
-            div().class("shrink-0").children(end).into(),
-        ])
+        let mut c = vec![
+            avatar(name),
+            div().class("grid min-w-0 flex-1 grid-cols-1 py-1 text-sm").child(span().class("min-w-0 font-medium text-kumo-default").class_if(unbroken, "truncate").text(name)).into(),
+        ];
+        c.extend(pill.map(|(label, variant)| span().class("inline-flex shrink-0").child(Badge::new(label).variant(variant).render()).into()));
+        c.extend(end);
+        control_row(c)
     };
     let mut rows = vec![];
     let (control, watch): (Vec<_>, Vec<_>) = s.participants.iter().partition(|p| p.seat == "control");
@@ -198,20 +206,21 @@ fn people(cx: &mut Cx<Msg>, s: &Status) -> Option<Node> {
         let key = format!("disconnect-{}", p.id);
         cx.on_click(&key, Msg::EndParticipant(p.id.clone(), p.name.clone()));
         let end = btn(&key, sm(button("Disconnect")).aria_label(&format!("Disconnect {}", p.name)));
-        rows.push(if p.seat == "control" {
-            person("cursor-click", "text-kumo-default", &p.name, "Controls this computer", Some(end))
-        } else {
-            person("eye", "text-kumo-subtle", &p.name, "Watches the screen", Some(end))
-        });
+        let variant = match p.access.as_str() {
+            "administrative" => BadgeVariant::Warning,
+            "control" => BadgeVariant::Info,
+            _ => BadgeVariant::Secondary,
+        };
+        rows.push(person(&p.name, Some((level_label(&p.access), variant)), Some(end)));
     }
     // The dashboard hasn't said who yet. Stop still ends it.
     if rows.is_empty() && s.streaming {
-        rows.push(person("eye", "text-kumo-subtle", s.viewer.as_deref().unwrap_or("Someone"), "Sees the screen", None));
+        rows.push(person(s.viewer.as_deref().unwrap_or("Someone"), None, None));
     }
     if let Some(a) = s.terminal.as_ref().and_then(|t| t.active.as_ref()) {
         cx.on_click("end-terminal", Msg::EndTerminal);
         let end = btn("end-terminal", sm(button("End terminal")).aria_label(&format!("End {}'s terminal", a.owner)));
-        rows.push(person("terminal-window", "text-kumo-warning", &a.owner, "Has a terminal open and can run commands", Some(end)));
+        rows.push(person(&a.owner, Some(("Terminal", BadgeVariant::Warning)), Some(end)));
     }
     (!rows.is_empty()).then(|| section("Connected now", None, rows))
 }

@@ -12,6 +12,7 @@ const SCENARIOS: &[(&str, &str, &[Msg])] = &[
     ("home-one-person", "running+streaming+one", &[]),
     ("home-two-people", "running+streaming+participants", &[]),
     ("home-many-people", "running+streaming+many", &[]),
+    ("home-admin-person", "running+streaming+participants+admin+terminal", &[]),
     ("home-viewer-unnamed", "running+streaming", &[]),
     ("home-level-states", "admin+unlocked+narrowed", &[]),
     ("home-level-waiting", "raised", &[]),

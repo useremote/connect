@@ -62,11 +62,11 @@ impl Fixture {
             "paired": !has("unpaired"),
             "streaming": has("streaming"),
             "viewer": if has("streaming") { json!("Ada Lovelace") } else { Value::Null },
-            "participants": if has("one") { json!([{ "id": "p1", "name": "Ada Lovelace", "seat": "control" }]) } else if has("many") {
-                json!([{ "id": "p1", "name": "Grace Hopper", "seat": "view" },
-                    { "id": "p2", "name": "Margarethe Featherstonehaugh of the night support team in Reykjavik", "seat": "view" },
-                    { "id": "p3", "name": "Ada Lovelace", "seat": "control" }, { "id": "p4", "name": "wolfeschlegelsteinhausenbergerdorff.featherstonehaugh@example.com", "seat": "view" }])
-            } else if has("participants") { json!([{ "id": "p1", "name": "Ada Lovelace", "seat": "control" }, { "id": "p2", "name": "Grace Hopper", "seat": "view" }]) } else { json!([]) },
+            "participants": if has("one") { json!([{ "id": "p1", "name": "Ada Lovelace", "seat": "control", "access": if has("admin") { "administrative" } else { "control" } }]) } else if has("many") {
+                json!([{ "id": "p1", "name": "Grace Hopper", "seat": "view", "access": "view" },
+                    { "id": "p2", "name": "Margarethe Featherstonehaugh of the night support team in Reykjavik", "seat": "view", "access": "view" },
+                    { "id": "p3", "name": "Ada Lovelace", "seat": "control", "access": if has("admin") { "administrative" } else { "control" } }, { "id": "p4", "name": "wolfeschlegelsteinhausenbergerdorff.featherstonehaugh@example.com", "seat": "view", "access": "view" }])
+            } else if has("participants") { json!([{ "id": "p1", "name": "Ada Lovelace", "seat": "control", "access": if has("admin") { "administrative" } else { "control" } }, { "id": "p2", "name": "Grace Hopper", "seat": "view", "access": "view" }]) } else { json!([]) },
             "startup": !has("setup"),
             "locked": has("locked"),
             "held": has("locked") || has("held"),

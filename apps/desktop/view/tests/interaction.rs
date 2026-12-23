@@ -408,13 +408,20 @@ fn people_are_listed_once_below_the_name_with_control_first() {
     assert!(at("LIVING-ROOM-PC") < at("Connected now") && at("Connected now") < at("Connection\n"));
     assert!(at("Ada Lovelace") < at("Grace Hopper"), "whoever is in control comes first");
     assert_eq!(shown.matches("Ada Lovelace").count(), 1);
-    assert_eq!((shown.matches("Controls this computer").count(), shown.matches("Watches the screen").count()), (1, 3));
+    // Each with initials and what they can do now.
+    let list = &shown[at("Connected now")..at("Connection\n")];
+    assert_eq!((list.matches("Control\n").count(), list.matches("View only\n").count()), (1, 3), "{list}");
+    assert!(["AL\n", "GH\n", "MF\n", "W\n"].iter().all(|i| list.contains(i)), "{list}");
     click(&mut h, "disconnect-p2");
     assert_eq!(calls(&h, "end_participant")[0]["id"], "p2");
 
+    let mut admin = Harness::new("running+streaming+participants+admin");
+    let shown = words(&mut admin);
+    assert!(shown[..shown.find("Connection\n").unwrap()].contains("Administrative"), "{shown}");
+
     // A terminal alone is someone on this computer too.
     let mut h = Harness::new("terminal");
-    assert!(words(&mut h).contains("Has a terminal open") && !words(&mut h).contains("Nobody is connected."));
+    assert!(words(&mut h).contains("Terminal\n") && !words(&mut h).contains("Nobody is connected."));
     click(&mut h, "end-terminal");
     assert_eq!(calls(&h, "end_terminal").len(), 1);
 }

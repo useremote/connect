@@ -87,6 +87,8 @@ pub struct Participant {
     pub id: String,
     pub name: String,
     pub seat: String,
+    /// What they can do now: "view", "control" or "administrative".
+    pub access: String,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
