@@ -2,7 +2,7 @@
 //! through [`Server`]; the app adds file dialogs, folders, the browser and a status it reads without Node. Calls run off the window thread through
 //! [`Spawn`], so the same views run in the app and in tests with fixtures.
 //!
-//! Four pages: Home, Backups, Settings and "Something wrong?". Status every 3 seconds while the window shows,
+//! Four pages: Home, Backups, Settings and Diagnostics. Status every 3 seconds while the window shows,
 //! diagnostics at start, switches applied at once, network settings saved together, and toasts for what happened.
 
 pub mod fmt;
@@ -47,7 +47,7 @@ const COPIED_TIME: Duration = Duration::from_secs(2);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
     Overview,
-    /// "Something wrong?"
+    /// Diagnostics
     Help,
     Settings,
     Backups,

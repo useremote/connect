@@ -402,6 +402,111 @@ pub fn required(label: &str) -> El {
     span().text(label).child(span().class("ml-0.5 text-kumo-danger").text("*"))
 }
 
+/// A figure under its name, for a row of them.
+pub fn detail(label: &str, value: impl Into<String>) -> Node {
+    div()
+        .class("grid min-w-0 content-start gap-0.5 text-sm")
+        .child(span().class("text-kumo-subtle").text(label))
+        .child(span().class("tabular-nums").text(value.into()))
+        .into()
+}
+
+/// A row of three meters or details, in equal columns.
+pub fn thirds(children: Vec<Node>) -> Node {
+    row(vec![div().class("grid flex-1 grid-cols-3 gap-6 py-1").children(children).into()])
+}
+
+/// "3 days 4 hours", in the two largest units.
+pub fn format_uptime(seconds: u64) -> String {
+    let unit = |n: u64, name: &str| format!("{n} {name}{}", if n == 1 { "" } else { "s" });
+    let (d, h, m) = (seconds / 86400, seconds / 3600 % 24, seconds / 60 % 60);
+    match (d, h) {
+        (0, 0) => unit(m, "minute"),
+        (0, _) => format!("{} {}", unit(h, "hour"), unit(m, "minute")),
+        _ => format!("{} {}", unit(d, "day"), unit(h, "hour")),
+    }
+}
+
+// ------------------------------------------------------------------ diagnostics
+
+/// One test and its result, for [`tests`]. `status` is "pass", "warn", "fail" or anything else for not tested.
+pub struct Test<'a> {
+    pub status: &'a str,
+    pub title: &'a str,
+    pub detail: &'a str,
+    /// The button that fixes it.
+    pub fix: Option<Node>,
+}
+
+/// Every test by result: what needs attention first (failures, then warnings), then the rest.
+pub fn tests(list: Vec<Test>) -> Vec<Node> {
+    let (mut fail, mut warn, mut pass, mut other) = (vec![], vec![], vec![], vec![]);
+    for t in list {
+        match t.status {
+            "fail" => &mut fail,
+            "warn" => &mut warn,
+            "pass" => &mut pass,
+            _ => &mut other,
+        }
+        .push(test_row(t));
+    }
+    fail.append(&mut warn);
+    [("Needs attention", fail), ("Passed", pass), ("Not tested", other)]
+        .into_iter()
+        .filter(|(_, rows)| !rows.is_empty())
+        .map(|(title, rows)| section(title, None, rows))
+        .collect()
+}
+
+fn test_row(t: Test) -> Node {
+    let ic = match t.status {
+        "pass" => icon("check-circle").class("text-kumo-success"),
+        "warn" => icon("warning-circle").class("text-kumo-warning"),
+        "fail" => icon("x-circle").class("text-kumo-danger"),
+        _ => icon("minus-circle").class("text-kumo-subtle"),
+    };
+    // What is wrong is the result. A test that passed or didn't run has nothing to add to its name.
+    let says = if matches!(t.status, "warn" | "fail") && !t.detail.is_empty() { format!("{}: {}", t.title, t.detail) } else { t.title.to_string() };
+    let mut r = vec![span()
+        .class("flex min-w-0 flex-1 items-start gap-2 py-1 text-sm text-kumo-default")
+        .child(span().class("flex h-lh items-center").child(ic))
+        .child(span().class("min-w-0").text(says))
+        .into()];
+    r.extend(t.fix);
+    control_row(r)
+}
+
+/// The report as it will be copied, so nothing leaves the computer unseen. None while it is written.
+pub fn report_dialog<M: Clone>(cx: &mut Cx<M>, class: &str, report: Option<&str>, cancel: M, copy: M) -> Node {
+    cx.on_click("report-cancel", cancel.clone());
+    cx.on_click("report-copy", copy);
+    cx.selectable("report-text");
+    let body: Vec<Node> = match report {
+        // A blank line keeps its height.
+        Some(t) => t.lines().map(|l| div().class("whitespace-pre-wrap break-words").class_if(l.is_empty(), "h-lh").text(l).into()).collect(),
+        None => vec![div().class("text-kumo-subtle").text("Writing the report.").into()],
+    };
+    let shown = scroll_box(cx, "report-box", vec![keyed("report-text", div().class("grid grid-cols-1 px-4 py-3 text-sm text-kumo-default").children(body))]);
+    dialog(
+        cx,
+        "report-dialog",
+        DialogSize::Xl,
+        class,
+        Some(cancel),
+        vec![
+            dialog_heading("Copy report", Some(Node::Text("Names, addresses and secrets are replaced. Read it before you share it.".into()))),
+            shown,
+            dialog_actions(vec![btn("report-cancel", button("Cancel")), btn("report-copy", primary("Copy").icon("copy").disabled(report.is_none()))]),
+        ],
+    )
+}
+
+/// A list or text that scrolls inside a dialog.
+pub fn scroll_box<M: Clone>(cx: &mut Cx<M>, key: &str, kids: Vec<Node>) -> Node {
+    cx.scroll(key);
+    div().attr("data-key", key).class("max-h-[min(50vh,380px)] overflow-y-auto rounded-lg bg-kumo-recessed ring ring-kumo-line").children(kids).into()
+}
+
 // ------------------------------------------------------------------ banners
 
 #[derive(Clone, Copy, PartialEq, Eq)]

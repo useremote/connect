@@ -12,7 +12,7 @@ People, devices, invitations and sessions are managed in the dashboard. The app 
 
 Which computer: one that stays on while you want to connect, usually a desktop at home. It can also be one of the computers you control.
 
-Download `Remote-Server_<version>_x64-setup.exe` from the [releases](https://github.com/useremote/remote/releases), run it and open Remote Server. Its first page asks nothing about addresses: the server runs at `http://localhost:<port>` on a free port, and starts with Windows unless switched off. It has four pages: Home, Backups, Settings and "Something wrong?" (Run tests, Fix issues, and Copy report, which shows a report with secrets, names and addresses replaced before copying it).
+Download `Remote-Server_<version>_x64-setup.exe` from the [releases](https://github.com/useremote/remote/releases), run it and open Remote Server. Its first page asks nothing about addresses: the server runs at `http://localhost:<port>` on a free port, and starts with Windows unless switched off. It has four pages: Home, Backups, Settings and Diagnostics (every test with the failed ones first, Run tests, Fix issues, and Copy report, which shows a report with secrets, names and addresses replaced before copying it).
 
 From a checkout (Node 26):
 
@@ -181,7 +181,7 @@ Each check is `{ id, area, title, status: pass|warn|fail|skip, detail, fix?: { i
 | Check | Fix |
 | --- | --- |
 | `settings`: `server.json` is valid | `reset-settings`: moves the bad file aside as `server.json.bad-<time>` and writes the defaults (confirm) |
-| `process`: the server runs | `start-server` |
+| `process`: the server runs. Failed only after it stopped unexpectedly | `start-server` |
 | `lock`: no lock left by a server that stopped while starting | `clear-stale-lock` (confirm) |
 | `disk`: free space (warn under 1 GB, fail under 200 MB) | |
 | `port`: free, in use and by which program, or answering | `restart-server` when the server runs but doesn't answer (confirm) |

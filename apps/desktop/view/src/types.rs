@@ -119,6 +119,8 @@ pub struct Status {
     pub wake: Option<WakeStatus>,
     /// Why the dashboard can't be reached.
     pub problem: Option<String>,
+    /// Reconnect was chosen and is still trying.
+    pub retrying: bool,
     /// Why this computer couldn't share its screen.
     pub engine_problem: Option<String>,
     pub dashboard: Option<String>,

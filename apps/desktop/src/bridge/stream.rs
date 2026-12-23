@@ -19,6 +19,9 @@ const RECOVERY: Duration = Duration::from_secs(20);
 /// How long an answer to "Ask me before each connection" holds for the stream it was about.
 const CONSENT_HOLD: Duration = Duration::from_secs(15);
 
+/// How long a stream that restarts with other settings has to come back. The dashboard waits as long.
+const RETURN: Duration = Duration::from_secs(15);
+
 /// Something of the stream's own that is due. `Stream::on` deals with it.
 pub(super) enum Event {
     /// The person here answered the consent prompt.
@@ -29,6 +32,8 @@ pub(super) enum Event {
     Look,
     Transfer(Out),
     Engine(Frame),
+    /// The viewer whose stream was to start again with other settings didn't come back.
+    NotBack,
 }
 
 /// The fields drop in this order: transfers end first, and the cover goes last.
@@ -58,6 +63,9 @@ pub(super) struct Stream<S> {
     /// What they allowed for the running stream: a later access change from the dashboard stays within it.
     consented: Option<Permissions>,
     privacy: crate::tray::Privacy,
+    /// The dashboard stopped the stream only to start it again with other settings. Until then the same person counts as
+    /// connected, so the window and the notifications don't say they left and came back.
+    returning: Option<tokio::time::Instant>,
 }
 
 impl<S: secure_desktop::Source> Stream<S> {
@@ -77,6 +85,7 @@ impl<S: secure_desktop::Source> Stream<S> {
             consent: None,
             consented: None,
             privacy: Default::default(),
+            returning: None,
         }
     }
 
@@ -100,9 +109,11 @@ impl<S: secure_desktop::Source> Stream<S> {
     pub(super) async fn next(&mut self) -> Event {
         let until = self.waiting.as_ref().map(|w| w.until);
         let running = self.engine.is_some();
+        let returning = self.returning;
         tokio::select! {
             answer = async { (&mut self.waiting.as_mut().unwrap().answer).await }, if until.is_some() => Event::Answered(answer.ok().flatten()),
             _ = async { tokio::time::sleep_until(until.unwrap()).await }, if until.is_some() => Event::Unanswered,
+            _ = async { tokio::time::sleep_until(returning.unwrap()).await }, if returning.is_some() => Event::NotBack,
             _ = self.gate.due(), if running => Event::Look,
             out = self.transfers.next(), if running => Event::Transfer(out),
             Some(frame) = self.frames.recv() => Event::Engine(frame),
@@ -123,6 +134,11 @@ impl<S: secure_desktop::Source> Stream<S> {
                 let asked = self.waiting.take()?.asked;
                 crate::consent::withdraw(&asked.id);
                 Some(consent_reply(&asked.id, None))
+            }
+            Event::NotBack => {
+                self.returning = None;
+                if self.engine.is_none() { set(&self.state, LinkState::clear_stream); }
+                None
             }
             Event::Look => self.look().await,
             Event::Transfer(Out::Text(text)) => Some(Message::text(text)),
@@ -196,7 +212,11 @@ impl<S: secure_desktop::Source> Stream<S> {
     pub(super) async fn start(&mut self, id: &str, data: &Value, ready: bool) -> Option<Message> {
         let (running, mut local, ask_first) = { let s = self.state.lock().unwrap(); (s.running, s.policy.allow, s.policy.ask_first) };
         let asked = self.consent.as_ref().is_some_and(|c| c.matches(id, data));
-        if self.engine.is_some() || !ready || !running || crate::settings::locked() || (ask_first && !asked) { return Some(ended(id)); }
+        let returned = self.returning.take().is_some();
+        if self.engine.is_some() || !ready || !running || crate::settings::locked() || (ask_first && !asked) {
+            if returned && self.engine.is_none() { set(&self.state, LinkState::clear_stream); }
+            return Some(ended(id));
+        }
         let granted = self.consent.take().filter(|_| asked).map(|c| c.granted);
         if let Some(granted) = granted { local = local.intersect(granted); }
         self.consented = None;
@@ -212,7 +232,10 @@ impl<S: secure_desktop::Source> Stream<S> {
                 s.permissions = Some(self.allowed);
             }
         });
-        if self.engine.is_none() { return Some(ended(id)); }
+        if self.engine.is_none() {
+            if returned { set(&self.state, LinkState::clear_stream); }
+            return Some(ended(id));
+        }
         self.consented = granted;
         self.transfers.begin(id, &self.transfer_permissions());
         None
@@ -270,13 +293,19 @@ impl<S: secure_desktop::Source> Stream<S> {
         self.replace(id).await
     }
 
-    /// The dashboard stops the stream, or withdraws the request for it.
-    pub(super) fn stop(&mut self, id: &str) {
+    /// The dashboard stops the stream, or withdraws the request for it. `restart`: only to start it again with other
+    /// settings, for the same person.
+    pub(super) fn stop(&mut self, id: &str, restart: bool) {
         if self.waiting.take_if(|w| w.asked.id == id).is_some() { crate::consent::withdraw(id); }
         self.consent.take_if(|c| c.asked.id == id);
         if self.runs(id) {
             self.engine = None;
-            set(&self.state, LinkState::clear_stream);
+            if restart {
+                crate::log::line("stream settings changed, starting the stream again");
+                self.returning = Some(tokio::time::Instant::now() + RETURN);
+            } else {
+                set(&self.state, LinkState::clear_stream);
+            }
         }
     }
 
@@ -628,6 +657,30 @@ mod tests {
             "permissions": { "input": true, "elevated": true, "displays": true, "clipboard": true, "files": true, "audio": true } })
     }
 
+    /// Changing the stream's settings restarts it. The person counts as connected throughout, unless they don't come back.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_restart_for_other_settings_keeps_the_viewer_listed() {
+        with_stream(KEEPS, async |mut rig| {
+            assert_eq!(rig.stream.start(STREAM, &grant("user", false), true).await, None);
+            rig.stream.stop(STREAM, true);
+            assert!(rig.stream.engine.is_none() && rig.shown().is_some(), "the engine stops at once, the window doesn't say so");
+            assert_eq!(rig.stream.start(STREAM, &grant("user", false), true).await, None);
+            assert!(rig.shown().is_some() && rig.stream.returning.is_none());
+            // A start this computer refuses ends it.
+            rig.stream.stop(STREAM, true);
+            assert!(rig.stream.start(STREAM, &grant("user", false), false).await.is_some());
+            assert!(rig.shown().is_none());
+            // So does nobody coming back.
+            assert_eq!(rig.stream.start(STREAM, &grant("user", false), true).await, None);
+            rig.stream.stop(STREAM, true);
+            rig.stream.returning = Some(tokio::time::Instant::now());
+            let event = rig.stream.next().await;
+            assert_eq!(rig.stream.on(event).await, None);
+            assert!(rig.shown().is_none() && rig.stream.returning.is_none());
+        }).await;
+    }
+
     #[cfg(windows)]
     #[tokio::test]
     async fn each_trigger_keeps_the_engine_and_the_window_within_the_limits() {
@@ -744,12 +797,12 @@ mod tests {
             assert_eq!(rig.stream.access(STREAM, &request).await, None);
             assert_eq!(rig.shown(), Some(("user".into(), chosen)));
             // It ended, and the answer with it.
-            rig.stream.stop(STREAM);
+            rig.stream.stop(STREAM, false);
             assert_eq!(rig.stream.start(STREAM, &request, true).await, Some(ended(STREAM)));
             // The dashboard withdraws a request: the prompt goes, and nothing may start.
             assert_eq!(rig.stream.ask(STREAM, &request).await, (None, None));
             assert_eq!(rig.stream.ask(&"f".repeat(32), &request).await.1, Some(consent_reply(&"f".repeat(32), None)), "one at a time");
-            rig.stream.stop(STREAM);
+            rig.stream.stop(STREAM, false);
             assert_eq!(crate::consent::consent_status(), None);
         }).await;
     }

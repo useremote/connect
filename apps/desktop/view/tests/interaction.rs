@@ -197,6 +197,13 @@ fn one_button_pairs_starts_and_stops() {
     // Locked: only Unlock helps.
     let mut h = Harness::new("locked");
     assert!(pressed(&mut h).is_empty());
+    // The dashboard can't be reached: Start is off, and Reconnect tries at once.
+    for flags in ["offline+problem", "offline+problem+closed"] {
+        let mut h = Harness::new(flags);
+        assert!(pressed(&mut h).is_empty() && !h.ui.app.stop_open);
+        click(&mut h, "reconnect");
+        assert_eq!(calls(&h, "reconnect").len(), 1);
+    }
     let mut h = Harness::new("held+offline");
     click(&mut h, "power");
     assert_eq!(calls(&h, "reconnect").len(), 1);
@@ -492,6 +499,7 @@ fn the_reason_a_control_is_off_can_be_reached() {
         ("settings+temporary", "ask-first", "Ask me before each connection", "Always on while this computer is paired for a limited time."),
         ("settings+admin+offline", "prompts", "Answer Windows permission prompts remotely", "Connect to the dashboard first."),
         ("running+streaming", "edit-device", "Edit device", LATER),
+        ("offline+problem", "power", "Start connections to this computer", "This computer can't reach the dashboard."),
         ("locked", "power", "Start connections to this computer", "Unlock this computer first."),
     ] {
         let mut h = Harness::new(flags);

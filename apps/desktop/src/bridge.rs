@@ -189,6 +189,8 @@ pub struct LinkState {
     #[serde(skip)]
     control: Option<mpsc::UnboundedSender<Control>>,
     pub problem: Option<String>,
+    /// The person here asked to reconnect, and that try hasn't ended yet.
+    pub retrying: bool,
     /// Why streaming last failed on this computer: the engine couldn't start, or stopped by itself. Until a stream
     /// works again or sharing is turned off or on.
     pub engine_problem: Option<String>,
@@ -361,7 +363,10 @@ impl Bridge {
         }
         if !on {
             // The person here let the link come back, so connections do too when they are allowed.
-            set(&self.state, |s| s.auto_pending = s.policy.accept && !s.running);
+            set(&self.state, |s| {
+                s.auto_pending = s.policy.accept && !s.running;
+                s.retrying = s.paired && !s.connected;
+            });
             self.wake.notify_one();
         }
     }
@@ -648,7 +653,7 @@ async fn supervise(origin: String, state: Shared, wake: Arc<Notify>, mut hold: w
         set(&state, |s| s.paired = true);
         let started = Instant::now();
         let ended = session(&origin, &credential, &state, &mut hold, Some(&revocations), secure_desktop::Windows).await;
-        set(&state, |s| { s.connected = false; s.control = None; s.clear_stream(); });
+        set(&state, |s| { s.connected = false; s.retrying = false; s.control = None; s.clear_stream(); });
         match ended {
             Ended::Revoked => {
                 let deleted = revocations.clear_active(&origin, &credential.device_id);
@@ -1057,6 +1062,7 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                                 set(state, |s| {
                                     s.dashboard_protocol = protocol;
                                     s.connected = true;
+                                    s.retrying = false;
                                     s.problem = None;
                                     s.control = Some(tx.clone());
                                     // Start automatically: once per launch, only for a paired computer the
@@ -1074,7 +1080,7 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                                 let Some(message) = stream.start(id, &data, validated && enabled).await else { continue };
                                 message
                             }
-                            Some("stop") => { stream.stop(id); continue; }
+                            Some("stop") => { stream.stop(id, data["restart"] == true); continue; }
                             Some("input") => { stream.input(id, &data).await; continue; }
                             Some("participants") if validated => {
                                 // Shown in the window and the tray. A malformed list shows nobody rather than a guess.

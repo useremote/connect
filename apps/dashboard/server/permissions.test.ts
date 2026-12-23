@@ -11,7 +11,7 @@ import type { Grant } from "./store.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "remote-permissions-"));
 const origin = "http://localhost:5173";
-Object.assign(process.env, { REMOTE_ORIGIN: origin, REMOTE_TEST_ADMIN_INPUT: "1", REMOTE_AUTH_FILE: join(dir, "auth.json"), REMOTE_TEST_HEARTBEAT_MS: "100000", REMOTE_TEST_APPROVAL_MS: "2400", REMOTE_TEST_DENIAL_MS: "1500" });
+Object.assign(process.env, { REMOTE_ORIGIN: origin, REMOTE_TEST_ADMIN_INPUT: "1", REMOTE_AUTH_FILE: join(dir, "auth.json"), REMOTE_TEST_HEARTBEAT_MS: "100000", REMOTE_TEST_APPROVAL_MS: "2400", REMOTE_TEST_DENIAL_MS: "1500", REMOTE_TEST_RESTART_MS: "1000" });
 const { createApp } = await import("./app.ts");
 const { pairDevice } = await import("./pair-for-tests.ts");
 const { load, update, createSession, memberSession } = await import("./store.ts");
@@ -368,6 +368,31 @@ test("optional approval holds a member's stream until the owner decides, and sur
   const mine = await connect(id, owner, "full");
   assert.equal(mine.first.access, "full");
   mine.viewer.close();
+  host.terminate();
+  await api("/api/devices/" + id, "DELETE");
+});
+
+test("a restart for other stream settings is the same session, unless the viewer doesn't come back", { timeout: 15000 }, async () => {
+  const { host, id, take } = await pair("Restart");
+  const texts = async () => (await (await api("/api/dashboard")).json() as { events: { text: string; target: string }[] }).events.filter(e => e.target === "Restart").map(e => e.text);
+  const first = await connect(id, owner, "user");
+  await take("start");
+  await new Promise(r => setTimeout(r, 50));
+  const before = await texts();
+  const watch = () => { const seen: string[] = []; host.on("message", d => { const m = JSON.parse(d.toString()); if (m.op === "participants") seen.push(`${m.list.length} ${m.event ?? ""}`); }); return seen; };
+  const seen = watch();
+  first.viewer.close(STREAM_RESTART_CLOSE);
+  assert.equal((await take("stop")).restart, true, "Remote Host is told the stream starts again");
+  const back = await connect(id, owner, "user");
+  await take("start");
+  await new Promise(r => setTimeout(r, 50));
+  assert.deepEqual(await texts(), before, "nothing in the journal says they left or came");
+  assert.deepEqual(seen, ["1 "], "nobody is told they left or came");
+  back.viewer.close(STREAM_RESTART_CLOSE);
+  await take("stop");
+  await new Promise(r => setTimeout(r, 1200));
+  assert.equal((await texts())[0], "Viewer disconnected");
+  assert.equal(seen.at(-1)!.startsWith("0 "), true);
   host.terminate();
   await api("/api/devices/" + id, "DELETE");
 });

@@ -54,6 +54,7 @@ pub struct Status {
     pub mode: String,
     pub origin: String,
     pub connected: u32,
+    pub uptime_seconds: Option<u64>,
     pub address_changed_from: Option<String>,
     pub stopped_unexpectedly: bool,
     pub cpu_percent: Option<f64>,

@@ -9,7 +9,7 @@ use remote_ui::kumo::node::{div, el, icon, span, Component, Node, States};
 use remote_ui::kumo_native::ui::{keyed, Cx};
 use remote_ui::{
     action_row, banner, banner_action, banner_btn, btn, button, card, control_row, destructive, dialog, dialog_actions, dialog_heading, dialog_title,
-    dot, fact, ghost_icon, icon_button, meter, nav_row, primary, required, row, section, setting_row, title_bar, value, warning_line, with_reason,
+    detail, dot, fact, format_uptime, ghost_icon, icon_button, meter, nav_row, primary, required, row, section, setting_row, thirds, title_bar, value, warning_line, with_reason,
     DialogSize, TitleMsgs, Tone,
 };
 
@@ -36,6 +36,7 @@ const OCCUPIED: &str = "While someone is connected you can only allow less, so a
 const NOT_NOW: &str = "You can't change this while someone is connected.";
 const LOWER_ONLY: &str = "You can only lower it while someone is connected.";
 const LOCKED: &str = "Unlock this computer first.";
+const UNREACHABLE: &str = "This computer can't reach the dashboard.";
 const WATCH_ONLY: &str = "Off, because people may only watch. Change Maximum access on Home.";
 const UNAVAILABLE: &str = "Not available on this computer.";
 
@@ -227,21 +228,26 @@ fn people(cx: &mut Cx<Msg>, s: &Status) -> Option<Node> {
 
 // ------------------------------------------------------------------ home
 
-/// The one button for whether people can connect: Pair first, then Start or Stop.
+/// Whether people can't connect because the dashboard can't be reached. Reconnect tries again at once.
+fn unreachable(s: &Status) -> bool {
+    s.paired && !s.connected && !s.held && !s.locked
+}
+
+/// The one button for whether people can connect: Pair first, then Start or Stop. Neither works without the dashboard.
 fn power(v: &HostView, cx: &mut Cx<Msg>, s: &Status) -> Node {
     let (says, msg, b) = if s.held && !s.locked {
         ("Reconnect to the dashboard", Msg::Reconnect, primary("Reconnect").icon("play"))
     } else if !s.paired {
         ("Pair with a dashboard", Msg::PairOpen(true), primary("Pair").icon("link"))
-    } else if s.settings.allow_connections && !s.locked {
+    } else if s.settings.allow_connections && !s.locked && !unreachable(s) {
         ("Stop connections to this computer", Msg::StopAsk, destructive("Stop").icon("stop-circle"))
     } else {
         ("Start connections to this computer", Msg::Connections, primary("Start").icon("play"))
     };
-    let busy = matches!(v.busy, Some(Busy::Connections | Busy::Reconnect));
-    let b = btn("power", b.aria_label(says).loading(busy).disabled(s.locked || busy));
-    if s.locked {
-        return with_reason(cx, "power", says, LOCKED, b);
+    let busy = matches!(v.busy, Some(Busy::Connections | Busy::Reconnect)) && !unreachable(s);
+    let b = btn("power", b.aria_label(says).loading(busy).disabled(s.locked || busy || unreachable(s)));
+    if s.locked || unreachable(s) {
+        return with_reason(cx, "power", says, if s.locked { LOCKED } else { UNREACHABLE }, b);
     }
     cx.on_click("power", msg);
     b
@@ -280,10 +286,17 @@ fn home(v: &HostView, cx: &mut Cx<Msg>) -> Vec<Node> {
     if let Some(p) = v.problem() {
         cx.on_click("open-checks", Msg::ChecksOpen(true));
         cx.on_click("open-report", Msg::ReportOpen(true));
-        let actions = vec![
-            banner_btn("open-checks", Tone::Alert, banner_action(Tone::Alert, false, "Diagnostics", None, false, false)),
+        let mut actions = vec![
             banner_btn("open-report", Tone::Alert, banner_action(Tone::Alert, false, "Copy report", None, false, false)),
+            banner_btn("open-checks", Tone::Alert, banner_action(Tone::Alert, false, "Diagnostics", None, false, false)),
         ];
+        if unreachable(s) {
+            let trying = s.retrying || v.busy == Some(Busy::Reconnect);
+            if !trying {
+                cx.on_click("reconnect", Msg::Reconnect);
+            }
+            actions.push(banner_btn("reconnect", Tone::Alert, banner_action(Tone::Alert, true, "Reconnect", None, trying, trying)));
+        }
         out.push(banner(Tone::Alert, "warning-circle", &p, None, actions));
     }
     if let Some(r) = v.releases().first() {
@@ -351,27 +364,16 @@ fn home(v: &HostView, cx: &mut Cx<Msg>) -> Vec<Node> {
         Some(1) => "1 issue".into(),
         Some(n) => format!("{n} issues"),
     };
-    let three = || div().class("grid flex-1 grid-cols-3 gap-6 py-1");
-    let detail = |label: &str, value: String| {
-        div()
-            .class("grid min-w-0 content-start gap-0.5 text-sm")
-            .child(span().class("text-kumo-subtle").text(label))
-            .child(span().class("tabular-nums").text(value))
-    };
     out.push(section(
         "This computer",
         None,
         vec![
-            row(vec![three()
-                .child(meter("CPU", h.cpu, missing))
-                .child(meter("Memory", h.memory, missing))
-                .child(meter("Disk", h.disk, missing))
-                .into()]),
-            row(vec![three()
-                .child(detail("Streaming engine", engine.into()))
-                .child(detail("Running for", h.uptime.map_or_else(|| missing.to_string(), format_uptime)))
-                .child(detail("Version", v.installed.clone()))
-                .into()]),
+            thirds(vec![meter("CPU", h.cpu, missing), meter("Memory", h.memory, missing), meter("Disk", h.disk, missing)]),
+            thirds(vec![
+                detail("Streaming engine", engine),
+                detail("Running for", h.uptime.map_or_else(|| missing.to_string(), format_uptime)),
+                detail("Version", v.installed.clone()),
+            ]),
             nav_row(cx, "open-diagnostics", "Diagnostics", &tests, issues.map(|n| n == 0), Msg::ChecksOpen(true)),
         ],
     ));
@@ -383,17 +385,6 @@ fn home(v: &HostView, cx: &mut Cx<Msg>) -> Vec<Node> {
         out.push(card(vec![action_row("Block all connections until you unlock this computer", None, vec![btn("lock", block)])]));
     }
     out
-}
-
-/// "3 days 4 hours", in the two largest units.
-fn format_uptime(seconds: u64) -> String {
-    let unit = |n: u64, name: &str| format!("{n} {name}{}", if n == 1 { "" } else { "s" });
-    let (d, h, m) = (seconds / 86400, seconds / 3600 % 24, seconds / 60 % 60);
-    match (d, h) {
-        (0, 0) => unit(m, "minute"),
-        (0, _) => format!("{} {}", unit(h, "hour"), unit(m, "minute")),
-        _ => format!("{} {}", unit(d, "day"), unit(h, "hour")),
-    }
 }
 
 fn format_clock((h, m): (u32, u32)) -> String {
@@ -847,73 +838,25 @@ fn diagnostics(v: &HostView, cx: &mut Cx<Msg>) -> Vec<Node> {
         out.push(card(vec![row(vec![span().class("text-sm").text(state).into()])]));
         return out;
     };
-    let of = |wanted: &'static [&'static str]| results.iter().filter(move |t| wanted.contains(&t.status.as_str()));
-    let groups: [(&str, Vec<&TestResult>); 3] = [
-        ("Needs attention", of(&["fail"]).chain(of(&["warn"])).collect()),
-        ("Passed", of(&["pass"]).collect()),
-        ("Not tested", results.iter().filter(|t| !matches!(t.status.as_str(), "fail" | "warn" | "pass")).collect()),
-    ];
-    for (title, tests) in groups {
-        if !tests.is_empty() {
-            let rows = tests.into_iter().map(|t| test_row(cx, t, idle)).collect();
-            out.push(section(title, None, rows));
-        }
-    }
+    let tests = results
+        .iter()
+        .map(|t| {
+            let fix = t.fix.as_ref().filter(|_| t.status != "pass").map(|f| {
+                let key = format!("fix-{}", t.id);
+                if idle {
+                    cx.on_click(&key, if f.needs_confirmation { Msg::Ask(Some(f.clone())) } else { Msg::FixOne(f.id.clone()) });
+                }
+                btn(&key, sm(button(&f.label)).disabled(!idle))
+            });
+            remote_ui::Test { status: &t.status, title: &t.title, detail: &t.detail, fix }
+        })
+        .collect();
+    out.extend(remote_ui::tests(tests));
     out
 }
 
-fn test_row(cx: &mut Cx<Msg>, t: &TestResult, idle: bool) -> Node {
-    let ic = match t.status.as_str() {
-        "pass" => icon("check-circle").class("text-kumo-success"),
-        "warn" => icon("warning-circle").class("text-kumo-warning"),
-        "fail" => icon("x-circle").class("text-kumo-danger"),
-        _ => icon("minus-circle").class("text-kumo-subtle"),
-    };
-    // What is wrong is the result. A test that passed or didn't run has nothing to add to its name.
-    let says = if matches!(t.status.as_str(), "warn" | "fail") && !t.detail.is_empty() { format!("{}: {}", t.title, t.detail) } else { t.title.clone() };
-    let mut r = vec![span()
-        .class("flex min-w-0 flex-1 items-start gap-2 py-1 text-sm text-kumo-default")
-        .child(span().class("flex h-lh items-center").child(ic))
-        .child(span().class("min-w-0").text(says))
-        .into()];
-    if let Some(f) = t.fix.as_ref().filter(|_| t.status != "pass") {
-        let key = format!("fix-{}", t.id);
-        if idle {
-            cx.on_click(&key, if f.needs_confirmation { Msg::Ask(Some(f.clone())) } else { Msg::FixOne(f.id.clone()) });
-        }
-        r.push(btn(&key, sm(button(&f.label)).disabled(!idle)));
-    }
-    control_row(r)
-}
-
-/// A list or text that scrolls inside a dialog.
-fn scroll_box(cx: &mut Cx<Msg>, key: &str, kids: Vec<Node>) -> Node {
-    cx.scroll(key);
-    div().attr("data-key", key).class("max-h-[min(50vh,380px)] overflow-y-auto rounded-lg bg-kumo-recessed ring ring-kumo-line").children(kids).into()
-}
-
 fn report_dialog(v: &HostView, cx: &mut Cx<Msg>) -> Node {
-    cx.on_click("report-cancel", Msg::ReportOpen(false));
-    cx.on_click("report-copy", Msg::ReportCopy);
-    cx.selectable("report-text");
-    let body: Vec<Node> = match &v.report.text {
-        // A blank line keeps its height.
-        Some(t) => t.lines().map(|l| div().class("whitespace-pre-wrap break-words").class_if(l.is_empty(), "h-lh").text(l).into()).collect(),
-        None => vec![div().class("text-kumo-subtle").text("Writing the report.").into()],
-    };
-    let shown = scroll_box(cx, "report-box", vec![keyed("report-text", div().class("grid grid-cols-1 px-4 py-3 text-sm text-kumo-default").children(body))]);
-    dialog(
-        cx,
-        "report-dialog",
-        DialogSize::Xl,
-        DIALOG,
-        Some(Msg::ReportOpen(false)),
-        vec![
-            dialog_heading("Copy report", Some(text("Names, addresses and secrets are replaced. Read it before you share it."))),
-            shown,
-            dialog_actions(vec![btn("report-cancel", button("Cancel")), btn("report-copy", primary("Copy").icon("copy").disabled(v.report.text.is_none()))]),
-        ],
-    )
+    remote_ui::report_dialog(cx, DIALOG, v.report.text.as_deref(), Msg::ReportOpen(false), Msg::ReportCopy)
 }
 
 fn level_notice(v: &HostView, cx: &mut Cx<Msg>, s: &Status) -> Node {

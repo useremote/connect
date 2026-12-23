@@ -319,6 +319,11 @@ export function beginStream(owner: string, id: string, userId: string, user: str
     .run(id, owner, userId, user, device, started, client, access && MODES.includes(access) ? access : null, deviceId));
 }
 
+/** The ended session `from` goes on as `id`, as one record. Returns false when that record is gone. */
+export function continueStream(from: string, id: string, access: Mode) {
+  return journal(db => db.prepare("UPDATE streams SET id=?, access=?, ended=NULL, result=NULL WHERE id=?").run(id, access, from).changes) === 1;
+}
+
 /** Who removed history, and from where, for the event that records it. */
 type Actor = { user: string; ip: string };
 

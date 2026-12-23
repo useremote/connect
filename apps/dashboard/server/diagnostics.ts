@@ -90,7 +90,8 @@ function checkProcess(ctx: Context): Check {
     const how = crash.kind === "ended" ? "it crashed or something else ended it" : `it closed by itself with code ${crash.code ?? "unknown"}`;
     return { ...base, status: "fail", detail: `Remote Server stopped unexpectedly: ${how} (${new Date(crash.at).toLocaleString()}). See the logs`, fix: FIXES["start-server"] };
   }
-  return { ...base, status: "fail", detail: "Remote Server isn't running", fix: FIXES["start-server"] };
+  // Stopped by the person, or not started yet: nothing is wrong.
+  return { ...base, status: "skip", detail: "Remote Server isn't running" };
 }
 
 function checkLock(ctx: Context): Check {

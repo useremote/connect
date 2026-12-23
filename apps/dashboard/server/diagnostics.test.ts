@@ -20,8 +20,7 @@ test("every check has the shared shape, and a fresh folder needs only the obviou
     if (c.fix) assert.deepEqual(Object.keys(c.fix).sort(), ["id", "label", "needsAdmin", "needsConfirmation"]);
   }
   const by = Object.fromEntries(checks.map((c) => [c.id, c]));
-  assert.equal(by.process!.status, "fail");
-  assert.equal(by.process!.fix!.id, "start-server");
+  assert.equal(by.process!.status, "skip", "a server that merely isn't running is no problem");
   assert.equal(by.settings!.status, "pass");
   assert.equal(by.certificate!.status, "skip");
   assert.equal(by.owner!.status, "warn");

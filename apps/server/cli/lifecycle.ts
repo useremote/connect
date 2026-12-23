@@ -323,7 +323,7 @@ async function waitForStatus(dataDir: string, pid: number, exited: (() => number
     }
     await pause(200);
   }
-  throw new CliError(`Remote Server didn't finish starting in ${START_TIMEOUT_MS / 1000} seconds. Open "Something wrong?" to see why.`);
+  throw new CliError(`Remote Server didn't finish starting in ${START_TIMEOUT_MS / 1000} seconds. Open Diagnostics to see why.`);
 }
 
 /** Stops the server: asks first, then by force once it is sure the process is still the server. Returns false when it wasn't running. */

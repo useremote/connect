@@ -15,17 +15,25 @@ fn tree(page: &str, flags: &str, steps: Vec<Msg>) -> TreeUpdate {
 }
 
 #[test]
-fn setup_badge_reflects_whether_the_fixture_has_started() {
-    let mut h = Harness::new("overview", "setup");
-    let title = |h: &mut Harness, state: &str| {
+fn home_says_whether_the_server_runs() {
+    let says = |h: &mut Harness, state: &str| {
         let tree = h.ui.accessibility("Remote Server");
         tree.nodes.iter().any(|(_, node)| node.value() == Some(state))
     };
-    assert!(title(&mut h, "Stopped"));
-    assert!(!title(&mut h, "Running"));
-    h.send(Msg::SetupGo);
-    h.send(Msg::Tick);
-    assert!(title(&mut h, "Running"));
+    let mut h = Harness::new("overview", "stopped");
+    assert!(says(&mut h, "Stopped. Nobody can open the dashboard.") && !says(&mut h, "Running."));
+    let mut h = Harness::new("overview", "");
+    assert!(says(&mut h, "Running."));
+}
+
+/// Every test is listed, with what needs attention first.
+#[test]
+fn diagnostics_lists_every_test_with_failures_first() {
+    let tree = tree("help", "dbfail", vec![]);
+    let texts: Vec<_> = tree.nodes.iter().filter_map(|(_, n)| n.value().or(n.label())).collect();
+    let at = |text: &str| texts.iter().position(|t| t.starts_with(text)).unwrap_or_else(|| panic!("{text} is missing: {texts:?}"));
+    let order = ["Needs attention", "Database: ", "Windows Firewall: ", "Passed", "Settings file", "Server process", "Not tested", "Public address"].map(at);
+    assert!(order.is_sorted(), "{order:?}");
 }
 
 fn controls(tree: &TreeUpdate) -> impl Iterator<Item = &(NodeId, Node)> {

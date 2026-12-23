@@ -82,6 +82,7 @@ impl Fixture {
             "name": "LIVING-ROOM-PC", "state": if stopped { "stopped" } else { "running" },
             
             "mode": self.settings()["mode"], "origin": if self.has("proxy") { "https://remote.example.com" } else { "https://192.168.1.20:5173" },
+            "uptimeSeconds": if stopped { Value::Null } else { json!(273_900) },
             "connected": if self.has("setup") { 0 } else if self.has("one") { 1 } else { 3 },
             "stoppedUnexpectedly": self.has("crash"), "addressChangedFrom": self.has("moved").then_some("192.168.1.9"), "cpuPercent": if stopped { Value::Null } else { json!(12) },
             "memoryPercent": if stopped { Value::Null } else { json!(34) }, "diskPercent": 58, "version": "0.1.0",

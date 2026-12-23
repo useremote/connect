@@ -11,7 +11,7 @@ import { accessLapsed, deviceRevocationKey, expireAccess, removeDevice } from ".
 import { selfView } from "./auth.ts";
 import { mayManage } from "./accounts.ts";
 import { checkedSettings, preferences, viewerSettings } from "./settings.ts";
-import { activity, beginStream, clientAddress, clientName, finishStream, recoverStreams, records, recordEmergencyLock, type RecordsView } from "./activity.ts";
+import { activity, beginStream, clientAddress, clientName, continueStream, finishStream, recoverStreams, records, recordEmergencyLock, type RecordsView } from "./activity.ts";
 import { approvalRoutes, mayApprove, syncApprovals, waitingAccounts } from "./invites.ts";
 import { viewDisplays } from "@remote/shared/displays";
 import { Close, connectedHost, hosts, type Host } from "./host-state.ts";
@@ -47,7 +47,9 @@ type Viewer = { delivery: ReturnType<typeof viewerDelivery>; /** What the person
   /** A View only participant of someone else's stream (sessions.ts): it gets the stream's records and sends no input. */
   watcher?: true;
   /** The codec the host stream runs, set when it starts: joiners decode the same stream. */
-  codec?: string };
+  codec?: string;
+  /** The session this stream carries on after a restart to apply stream settings (see restarts). */
+  carriesOn?: Restart };
 /**
  * `viewer` holds the host stream: its id and prefix name the engine's stream, and it controls unless its mode is View.
  * `watchers` are View only participants sharing that stream. `media` is what a joiner is told about the picture, and
@@ -130,8 +132,39 @@ const RESUME_MS = 300_000;
  * Streams interrupted by a connection drop or restart, by session and device. A reconnect within five minutes keeps
  * the owner's approval and the time it had already been idle: an interruption is neither activity nor inactivity.
  */
-const resumable = new Map<string, { approved?: Access; grantId?: string; idleFor: number; until: number }>();
+const resumable = new Map<string, { approved?: Access; grantId?: string; idleFor: number; until: number; restart?: Restart }>();
 const resumeKey = (token: string, deviceId: string) => hashToken(token) + ":" + deviceId;
+const RESTART_MS = Number(testValue("RESTART_MS")) || 15_000;
+/**
+ * A stream stopped only to start again with other settings. It is the same session: nobody is told it ended or began,
+ * and its history record goes on. When the viewer isn't back in time, `timer` says they left.
+ */
+type Restart = { id: string; started: number; timer: ReturnType<typeof setTimeout> };
+/** The viewer's stream restarts: it counts as ended from now unless they are back within RESTART_MS. */
+function awaitRestart(host: Host, viewer: Viewer) {
+  finishStream(viewer.id, "Viewer disconnected");
+  const entry = resumable.get(resumeKey(viewer.token, viewer.deviceId));
+  if (!entry) return;
+  const restart: Restart = { id: viewer.id, started: viewer.started, timer: setTimeout(() => {
+    if (entry.restart === restart) delete entry.restart;
+    activity(viewer.owner, viewer.user, "Session", "Viewer disconnected", viewer.device, viewer.deviceId, viewer.ip);
+    announce(host, `${viewer.user} left`);
+  }, RESTART_MS) };
+  restart.timer.unref();
+  entry.restart = restart;
+}
+/** Records that a stream runs. Returns whether it carries on a session that only restarted. */
+function recordStream(viewer: Viewer) {
+  const { carriesOn } = viewer;
+  delete viewer.carriesOn;
+  if (carriesOn) {
+    clearTimeout(carriesOn.timer);
+    viewer.started = carriesOn.started;
+    if (continueStream(carriesOn.id, viewer.id, viewer.access)) return true;
+  }
+  beginStream(viewer.owner, viewer.id, viewer.person, viewer.user, viewer.device, viewer.started, viewer.client, viewer.access, viewer.deviceId);
+  return !!carriesOn;
+}
 /**
  * Devices held for the person whose live stream ended because their tab stayed in the background (stream-focus.ts).
  * Nobody else may stream a held device, and the person comes back to the same slot, until the hold ends: the
@@ -169,14 +202,16 @@ function stop(host: Host, code: number = Close.ended, reason = code === Close.ho
   const now = Date.now();
   // Everyone watching this stream connects again: a viewer of a host that went offline, anyone else to the next stream.
   const watcherCode = code === Close.hostOffline ? Close.hostOffline : reason === "Settings are open on this computer" ? Close.ended : Close.rejoin;
-  for (const w of [...host.watchers]) leave(host, w, watcherCode, watcherCode === Close.rejoin ? `${viewer.user} left the session` : reason, true);
+  const restarts = code === STREAM_RESTART_CLOSE && !viewer.pending;
+  for (const w of [...host.watchers]) leave(host, w, watcherCode, restarts ? `${viewer.user} changed the stream settings` : watcherCode === Close.rejoin ? `${viewer.user} left the session` : reason, true, restarts);
   keepResumable(viewer, code, reason, now);
   if (code === Close.away && viewer.holdUntil)
     {
     holds.hold({ deviceId: viewer.deviceId, person: viewer.person, sessionId: viewer.id, until: viewer.holdUntil, owner: viewer.owner, user: viewer.user, device: viewer.device, ip: viewer.ip });
     heldViewers.set(viewer.id, viewer);
   }
-  if (!viewer.pending?.local) {
+  if (restarts) awaitRestart(host, viewer);
+  else if (!viewer.pending?.local) {
     finishStream(viewer.id, reason);
     activity(viewer.owner, viewer.user, "Session", reason, viewer.device, viewer.deviceId, viewer.ip);
   } else if (viewer.pending.local) {
@@ -185,8 +220,8 @@ function stop(host: Host, code: number = Close.ended, reason = code === Close.ho
   viewer.socket.close(code, closeText(code, reason));
   // A request the computer is asking about is withdrawn there too.
   if ((!viewer.pending || viewer.pending.local) && host.socket.readyState === WebSocket.OPEN)
-    host.socket.send(JSON.stringify({ op: "stop", id: viewer.id }));
-  if (!viewer.pending) announce(host, `${viewer.user} ${code === Close.rejoin ? "handed over control" : "left"}`);
+    host.socket.send(JSON.stringify({ op: "stop", id: viewer.id, restart: restarts || undefined }));
+  if (!viewer.pending && !restarts) announce(host, `${viewer.user} ${code === Close.rejoin ? "handed over control" : "left"}`);
 }
 
 /** A request still waiting for an administrator ends with its connection: denied, or expired for everyone it was shown to. */
@@ -276,14 +311,18 @@ function presence(deviceId: string, name: string, online: boolean) {
   } catch { /* the account file is busy: presence is not worth failing for */ }
 }
 
-/** One watcher leaves; the stream goes on for the others. `quiet` when the whole stream ends, which announces once. */
-function leave(host: Host, viewer: Viewer, code: number, reason: string, quiet = false) {
+/**
+ * One watcher leaves; the stream goes on for the others. `quiet` when the whole stream ends, which announces once.
+ * `restarts` when it only starts again with other settings.
+ */
+function leave(host: Host, viewer: Viewer, code: number, reason: string, quiet = false, restarts = false) {
   if (!host.watchers.includes(viewer)) return;
   host.watchers = host.watchers.filter(w => w !== viewer);
   endApproval(viewer, code);
   const now = Date.now();
   keepResumable(viewer, code, reason, now);
-  if (!viewer.pending) {
+  if (restarts && !viewer.pending) awaitRestart(host, viewer);
+  else if (!viewer.pending) {
     finishStream(viewer.id, reason);
     activity(viewer.owner, viewer.user, "Session", reason, viewer.device, viewer.deviceId, viewer.ip);
   } else if (viewer.pending.local) {
@@ -680,7 +719,7 @@ function attach(socket: WebSocket, token: string, deviceId: string, client: stri
     const until = streamUntil(d, token, deviceId, access);
     const viewer: Viewer = { admin: max === "full", manager, grantId, prefix, user: person.name, person: person.id, primary: owns(d, person.id, deviceId), device: device.name, owner: d.owner!.id, id, socket, deviceId, token, access, started: now,
       lastInput: now - (resumed?.idleFor ?? 0), until, client, ip, caps: sessionCaps(d, token, deviceId, access), engine: access, ceiling: { kbps: 0, fps: 0 },
-      watcher: join ? true : undefined,
+      watcher: join ? true : undefined, carriesOn: resumed?.restart,
       delivery: viewerDelivery(socket, join ? undefined : () => viewer.ceiling.kbps, host.requestKeyframe,
         () => stop(host, Close.ended, "Viewer too slow", viewer)) };
     // Consent is this participant's own (none yet), never the previous holder's.
@@ -862,13 +901,14 @@ function watch(host: Host, viewer: Viewer) {
   if (viewer.pending) viewer.started = viewer.lastInput = Date.now();
   delete viewer.pending;
   resumable.delete(resumeKey(viewer.token, viewer.deviceId));
+  let restarted;
   try {
-    beginStream(viewer.owner, viewer.id, viewer.person, viewer.user, viewer.device, viewer.started, viewer.client, viewer.access, viewer.deviceId);
+    restarted = recordStream(viewer);
   } catch {
     host.watchers = host.watchers.filter(w => w !== viewer);
     return viewer.socket.close(1011, "Cannot record session");
   }
-  activity(viewer.owner, viewer.user, "Session", `Joined ${holder.user}'s session as a viewer`, viewer.device, viewer.deviceId, viewer.ip);
+  if (!restarted) activity(viewer.owner, viewer.user, "Session", `Joined ${holder.user}'s session as a viewer`, viewer.device, viewer.deviceId, viewer.ip);
   const media = host.media;
   const display = media?.display?.length === 5 ? media.display.readInt32BE(1) : undefined;
   // liveTune: true keeps the page from reconnecting to change quality; its tune lines go nowhere (the controller's settings apply).
@@ -877,7 +917,7 @@ function watch(host: Host, viewer: Viewer) {
   if (uacLink(viewer.deviceId)?.prompt) showPrompt(viewer.deviceId, [viewer]);
   if (media?.color) viewer.socket.send(JSON.stringify({ colorFormat: media.color[1] === 1 ? "hdr" : media.color[1] === 2 ? "444" : "sdr" }));
   viewer.delivery.keyframe();
-  announce(host, `${viewer.user} joined as a viewer`);
+  announce(host, restarted ? undefined : `${viewer.user} joined as a viewer`);
 }
 
 /** Starts a stream the viewer may run now: records it, tells the viewer its mode and permissions, and starts the host. */
@@ -888,13 +928,14 @@ function begin(host: Host, viewer: Viewer, codec: string, options: string, displ
   resumable.delete(resumeKey(viewer.token, viewer.deviceId));
   // Back from being away: the held slot is theirs again.
   if (holds.get(viewer.deviceId, Date.now())?.person === viewer.person) holds.release(viewer.deviceId);
+  let restarted;
   try {
-    beginStream(viewer.owner, viewer.id, viewer.person, viewer.user, viewer.device, viewer.started, viewer.client, viewer.access, viewer.deviceId);
+    restarted = recordStream(viewer);
   } catch {
     delete host.viewer;
     return viewer.socket.close(1011, "Cannot record session");
   }
-  activity(viewer.owner, viewer.user, "Session", viewer.access === "full" ? "Session started" : `Session started with ${viewer.access} access`, viewer.device, viewer.deviceId, viewer.ip);
+  if (!restarted) activity(viewer.owner, viewer.user, "Session", viewer.access === "full" ? "Session started" : `Session started with ${viewer.access} access`, viewer.device, viewer.deviceId, viewer.ip);
   viewer.codec = codec;
   host.media = {};
   viewer.socket.send(JSON.stringify({ codec, sessionId: viewer.id, access: viewer.access, displayId, permissions: viewer.caps, liveTune: host.health?.liveTune === true, secureDesktop: host.health?.secureDesktop ?? null, permissionPrompts: promptsWork(viewer.deviceId) }));
@@ -904,7 +945,7 @@ function begin(host: Host, viewer: Viewer, codec: string, options: string, displ
     // Asked for every clipboard message and file chunk: a revocation applies to the very next one, not at the next timer pass.
     allowed: () => permitted(host, viewer),
     log: text => activity(viewer.owner, viewer.user, "Session", text, viewer.device, viewer.deviceId, viewer.ip) });
-  announce(host, `${viewer.user} ${viewer.access === "view" ? "is watching" : "is in control"}`);
+  announce(host, restarted ? undefined : `${viewer.user} ${viewer.access === "view" ? "is watching" : "is in control"}`);
 }
 
 const idleLimit = (d: AuthData) => Number(d.server.session_idle_timeout_minutes ?? 30) * 60000;

@@ -1488,7 +1488,8 @@ fn watch() {
                     tray::show(&shown);
                     let notify = host.settings.lock().unwrap().notify_viewers;
                     let was = last.as_ref().is_some_and(|l| l.streaming);
-                    if notify && shown.streaming && !was {
+                    // A stream that restarts for the same person is no news. Someone else taking over is.
+                    if notify && shown.streaming && last.as_ref().is_none_or(|l| !l.streaming || l.viewer != shown.viewer) {
                         let who = shown.viewer.clone().unwrap_or_else(|| "Someone".into());
                         tray::notify("Someone is viewing this computer".into(), format!("{who} connected. {}", access_words(link.access.as_deref())));
                         shell::attention(false);
