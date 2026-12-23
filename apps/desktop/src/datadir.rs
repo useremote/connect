@@ -40,18 +40,18 @@ impl DataError {
     pub fn message(&self, dir: &Path) -> String {
         match self {
             Self::Newer { stored } => format!(
-                "Remote Host's settings were saved by a newer version of Remote Host (data version {stored}; this version reads up to \
+                "Remote Connect's settings were saved by a newer version of Remote Connect (data version {stored}; this version reads up to \
                  {DATA_SCHEMA}). To keep them safe, this version won't start.\n\nInstall the newer version again, or restore \
                  the backup in {} that was made before the upgrade.",
                 dir.join("backups").display()
             ),
             Self::Unreadable(why) => format!(
-                "Remote Host can't read {} ({why}), so it won't start, to keep your settings safe.\n\nRestore the settings folder \
-                 from a backup in {}, or install the newest version of Remote Host.",
+                "Remote Connect can't read {} ({why}), so it won't start, to keep your settings safe.\n\nRestore the settings folder \
+                 from a backup in {}, or install the newest version of Remote Connect.",
                 dir.join(MARKER).display(),
                 dir.join("backups").display()
             ),
-            Self::Io(why) => format!("Remote Host couldn't back up its settings before updating them ({why}), so it won't start. Check that {} is writable.", dir.display()),
+            Self::Io(why) => format!("Remote Connect couldn't back up its settings before updating them ({why}), so it won't start. Check that {} is writable.", dir.display()),
         }
     }
 }

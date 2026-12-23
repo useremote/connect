@@ -90,7 +90,7 @@ test("a code holds the version, origin, secret and pin, and any change to it is 
   assert.equal(decodeCode(forged), undefined);
   assert.throws(() => encodeCode({ origin: "https://a b", secret }));
   assert.throws(() => encodeCode({ origin: "https://a", secret: randomBytes(8) }));
-  // Pins only for origins on this network, as Remote Host decides (tls.rs pinnable).
+  // Pins only for origins on this network, as Remote Connect decides (tls.rs pinnable).
   for (const yes of ["https://192.168.1.20:8443", "https://10.0.0.1", "https://100.64.0.1", "https://[fd00::1]", "https://nas", "https://box.local", "https://x.home.arpa"])
     assert.ok(pinnable(yes), yes);
   for (const no of ["http://192.168.1.20", "https://remote.example.com", "https://8.8.8.8", "https://[2001:db8::1]", "https://100.128.0.1"])
@@ -151,14 +151,14 @@ test("a code expires after ten minutes, can be withdrawn, and a new one replaces
   offset += 600_001; // the failures above age out
 });
 
-test("a Remote Host from before pairing codes is told to update, and nothing is paired", async () => {
+test("a Remote Connect from before pairing codes is told to update, and nothing is paired", async () => {
   const socket = new WebSocket(ws + "/api/enroll");
   await once(socket, "open");
   const closed = once(socket, "close");
   socket.send(JSON.stringify({ op: "enroll", name: "Old", type: "desktop" }));
   const [code, reason] = await closed;
   assert.equal(code, 4426);
-  assert.match(String(reason), /Update Remote Host/);
+  assert.match(String(reason), /Update Remote Connect/);
   // Old shapes of the hello, including support redemption, are refused the same way.
   for (const hello of [{ op: "enroll", code: "K7QM2XPA4R" }, { op: "enroll", pinned: true }, { op: "enroll", support: true, code: "x" }]) {
     const old = new WebSocket(ws + "/api/enroll");

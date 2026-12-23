@@ -292,7 +292,7 @@ test("viewers reconnect when the controller leaves, and the person at the comput
     await device.op("start");
     const view = await connect(device.id, watcher, "view");
     assert.equal(view.first?.shared, true);
-    // Remote Host disconnects the viewer: its connection ends, the controller's goes on and hears of it.
+    // Remote Connect disconnects the viewer: its connection ends, the controller's goes on and hears of it.
     const viewEnded = closed(view.viewer);
     device.host.send(JSON.stringify({ op: "participant-end", id: view.first?.sessionId }));
     assert.equal(await viewEnded, 4001);

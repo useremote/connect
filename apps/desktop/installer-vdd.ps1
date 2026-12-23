@@ -1,6 +1,6 @@
-# Installs or removes Virtual Display Driver. Compiled into Remote Host, which runs it hidden after a UAC prompt that
-# names Remote Host (src/elevation.rs). Never saved to disk.
-# A line in front, from Remote Host, sets $verb ('install' or 'uninstall') and $src (the bundled copy in the
+# Installs or removes Virtual Display Driver. Compiled into Remote Connect, which runs it hidden after a UAC prompt that
+# names Remote Connect (src/elevation.rs). Never saved to disk.
+# A line in front, from Remote Connect, sets $verb ('install' or 'uninstall') and $src (the bundled copy in the
 # per-user install folder, which the signed-in user can write, so nothing is trusted until it is hashed in $dst).
 # $src arrives as base64 of UTF-16 and is decoded here, so no path text is ever parsed as PowerShell.
 # Only built-in language and .NET calls: no module cmdlets, so nothing loads from the user's PSModulePath.

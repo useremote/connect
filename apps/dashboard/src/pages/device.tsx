@@ -161,7 +161,7 @@ export function DeviceOverviewPage({ id }: { id: string }) {
       <DeviceHeader device={device} tab="overview" />
       {offline ? (
         <p className="text-base text-kumo-subtle">
-          Offline{hasLastSeen && <>, last seen <LocalTimestamp timestamp={device.lastUsed} /></>}. Open Remote Host on it and check its connection.
+          Offline{hasLastSeen && <>, last seen <LocalTimestamp timestamp={device.lastUsed} /></>}. Open Remote Connect on it and check its connection.
         </p>
       ) : availability && <p className="text-base text-kumo-subtle">{availability}</p>}
       <PermissionPromptCode device={device} />

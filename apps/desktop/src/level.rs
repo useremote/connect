@@ -14,7 +14,7 @@
 //! this user's narrowing changes. Otherwise the helper writes the machine file at the new level first.
 //!
 //! The installer never writes into a profile, since it may run as another account: it leaves its choice in
-//! `host-level.pending` beside the program, and Remote Host applies it as the signed-in user (installer_choice), a
+//! `host-level.pending` beside the program, and Remote Connect applies it as the signed-in user (installer_choice), a
 //! lower level at once and a higher one only after this user confirms in the window, the same rules as Settings.
 //!
 //! Everything else this user can change (the allow list in settings.json, terminal.json, power.json, transfer.json)
@@ -407,7 +407,7 @@ pub fn lost(level: Level, terminal_on: bool, elevated_on: bool) -> Vec<&'static 
 const NOTICE_FILE: &str = "level-notice";
 
 /// Decides once, at the first launch that knows about levels, whether to tell this user what the level turned off.
-/// Only installs from before levels (`existing`: this user had Remote Host data already) are told: a new install's
+/// Only installs from before levels (`existing`: this user had Remote Connect data already) are told: a new install's
 /// installer just asked. True the first time it is needed, so the caller also sends a Windows notification.
 pub fn first_launch_notice(dir: &Path, existing: bool, lost: bool) -> bool {
     let path = dir.join(NOTICE_FILE);

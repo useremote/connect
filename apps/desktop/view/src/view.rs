@@ -100,7 +100,7 @@ pub fn quick_fixes(v: &HostView) -> Vec<String> {
 
 pub fn root(v: &HostView, cx: &mut Cx<Msg>) -> Node {
     let s = v.status.as_ref();
-    let title = if s.is_some_and(|s| s.build_channel == "dev") { "Remote Host (Dev)" } else { "Remote Host" };
+    let title = if s.is_some_and(|s| s.build_channel == "dev") { "Remote Connect (Dev)" } else { "Remote Connect" };
     let bar = title_bar(
         cx,
         title,
@@ -284,7 +284,7 @@ fn home(v: &HostView, cx: &mut Cx<Msg>) -> Vec<Node> {
     }
     if let Some(r) = v.releases().first() {
         cx.on_click("view-notes", Msg::LogOpen(true));
-        out.push(card(vec![action_row(&format!("Remote Host {} is available", r.version), None, vec![btn("view-notes", button("View update"))])]));
+        out.push(card(vec![action_row(&format!("Remote Connect {} is available", r.version), None, vec![btn("view-notes", button("View update"))])]));
     }
     if !s.level_notice.is_empty() {
         out.push(level_notice(v, cx, s));
@@ -398,7 +398,7 @@ fn updates_section(v: &HostView, cx: &mut Cx<Msg>) -> Node {
         span()
             .class("flex items-center gap-2 text-sm font-medium text-kumo-default")
             .child(icon("arrow-circle-up").class("text-kumo-brand"))
-            .text(format!("Remote Host {} is available", r.version))
+            .text(format!("Remote Connect {} is available", r.version))
             .into()
     } else if let Some(c) = &u.check {
         span()
@@ -549,7 +549,7 @@ fn advanced(v: &HostView, cx: &mut Cx<Msg>, s: &Status, clipboard: &str, files: 
     let stopped = match terminal {
         Some(t) if t.editable && t.allowed => None,
         _ if !administrative => Some("Needs Administrative as the maximum access on Home."),
-        Some(t) if t.elevated => Some("Off while Remote Host runs as administrator."),
+        Some(t) if t.elevated => Some("Off while Remote Connect runs as administrator."),
         Some(t) if t.editable && t.supported => None,
         _ => Some(UNAVAILABLE),
     };
@@ -740,7 +740,7 @@ fn level_rows(v: &HostView, cx: &mut Cx<Msg>, s: &Status) -> Vec<Node> {
     let options: Vec<_> = LEVELS.iter().map(|(level, label, _)| (*level, *label)).collect();
     let waiting = (s.level_saved != s.level).then(|| level_label(&s.level_saved));
     if let Some(saved) = waiting {
-        cx.tooltip(&format!("access-{}", s.level), format!("Restart Remote Host to apply {saved}."));
+        cx.tooltip(&format!("access-{}", s.level), format!("Restart Remote Connect to apply {saved}."));
     }
     let pick = segmented(cx, "access", "Maximum access", &options, &s.level, |level| level != s.level && !v.level_pickable(level), LOWER_ONLY, Msg::LevelAsk);
     // Side by side where both fit, the control under its label where they don't.
@@ -766,7 +766,7 @@ fn level_rows(v: &HostView, cx: &mut Cx<Msg>, s: &Status) -> Vec<Node> {
         ));
     }
     if s.narrowed() {
-        rows.push(row(vec![warning_line("An older version of Remote Host turned off some permissions. Choose the level again to restore them.")]));
+        rows.push(row(vec![warning_line("An older version of Remote Connect turned off some permissions. Choose the level again to restore them.")]));
     }
     rows
 }
@@ -849,7 +849,7 @@ fn level_notice(v: &HostView, cx: &mut Cx<Msg>, s: &Status) -> Node {
     let b = v.level.notice_busy;
     cx.on_click("notice-keep", Msg::LevelNotice(false));
     cx.on_click("notice-allow", Msg::LevelNotice(true));
-    cx.tooltip("notice-allow", "Windows asks for an administrator's permission. It applies when Remote Host restarts.");
+    cx.tooltip("notice-allow", "Windows asks for an administrator's permission. It applies when Remote Connect restarts.");
     let error = (!v.level.notice_error.is_empty()).then(|| text(v.level.notice_error.clone()));
     banner(
         Tone::Alert,
@@ -958,7 +958,7 @@ fn setup(v: &HostView, cx: &mut Cx<Msg>) -> Node {
 const UNLOCK: (&str, &str) = ("Unlock this computer?", "People with access can connect again, if connections are allowed.");
 
 fn dialogs(v: &HostView, cx: &mut Cx<Msg>) -> Vec<Node> {
-    const RESTARTS: &str = "Remote Host restarts, which ends the connection to this computer.";
+    const RESTARTS: &str = "Remote Connect restarts, which ends the connection to this computer.";
     let mut out = vec![];
     let s = v.status.as_ref();
     let occupied = s.is_some_and(|s| s.occupied);
@@ -1222,7 +1222,7 @@ fn update_log(v: &HostView, cx: &mut Cx<Msg>) -> Node {
         DIALOG,
         Some(Msg::LogOpen(false)),
         vec![
-            dialog_title(&latest.map_or("Update available".into(), |r| format!("Remote Host {} is available", r.version))),
+            dialog_title(&latest.map_or("Update available".into(), |r| format!("Remote Connect {} is available", r.version))),
             log.into(),
             actions.into(),
         ],
@@ -1250,11 +1250,11 @@ fn level_dialog(v: &HostView, cx: &mut Cx<Msg>) -> Node {
             dialog_heading(
                 "What may people do on this computer?",
                 Some(text(if same && waiting != current {
-                    "This is saved already and applies after Remote Host restarts."
+                    "This is saved already and applies after Remote Connect restarts."
                 } else if occupied {
                     "While someone is connected you can only choose a lower level. It applies at once and ends connections it doesn't allow."
                 } else {
-                    "This applies to everyone who connects. A lower level applies at once, a higher one after Remote Host restarts."
+                    "This applies to everyone who connects. A lower level applies at once, a higher one after Remote Connect restarts."
                 })),
             ),
             n,

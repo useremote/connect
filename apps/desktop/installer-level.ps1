@@ -1,7 +1,7 @@
 # Writes what people may do on this computer at most (src/level.rs): %ProgramData%\Remote\host-policy.json, or
 # removes it for Control, the level without one. Also installs and removes the helper that answers Windows permission
 # prompts remotely (helper/, docs/uac.md), which goes with any level below Administrative.
-# Compiled into Remote Host, which runs it hidden after a UAC prompt that names Remote Host (src/elevation.rs). Never
+# Compiled into Remote Connect, which runs it hidden after a UAC prompt that names Remote Connect (src/elevation.rs). Never
 # saved to disk. A line in front sets $verb and $src, as base64 of UTF-16 like a path:
 #   level         view, control or administrative
 #   uac-install   four lines: the bundled helper's path, its SHA-256, the device's id and the server's public key

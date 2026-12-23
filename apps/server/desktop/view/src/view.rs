@@ -133,7 +133,7 @@ fn confirm_dialog(cx: &mut Cx<Msg>, key: &str, title: &str, description: Option<
     dialog(cx, key, DialogSize::Base, DIALOG, Some(cancel), children)
 }
 
-/// One column of at most 800px, centered, on every page, as in Remote Host.
+/// One column of at most 800px, centered, on every page, as in Remote Connect.
 fn main_el(key: &str, items: Vec<Node>) -> El {
     let column = div().class("mx-auto grid w-full max-w-[800px] min-w-0 grid-cols-1 content-start gap-6").children(items);
     el("main").attr("data-key", key).class(MAIN).attr("data-kumo-scrollbar", "stable-both").child(column)

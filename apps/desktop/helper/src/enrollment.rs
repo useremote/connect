@@ -66,7 +66,7 @@ impl Enrollment {
 }
 
 /// 60 bits over both keys, which the person at the computer types into the dashboard. It matches only when the server
-/// and the helper hold each other's real keys, whatever Remote Host passed on. No I, L, O or U to mix up.
+/// and the helper hold each other's real keys, whatever Remote Connect passed on. No I, L, O or U to mix up.
 fn code(device: &Device, server: &[u8; 32], helper: &[u8; 32]) -> String {
     const DIGITS: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
     let hash = Sha256::new()

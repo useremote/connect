@@ -162,9 +162,9 @@ fn updated(xml: &str, count: usize, modes: &[super::Mode]) -> Result<String, Str
 
 pub(super) fn repair_missing() -> Result<File, String> {
     let dir = Path::new(r"C:\VirtualDisplayDriver");
-    let guard = trusted_folder(dir).map_err(|_| "Reinstall the virtual display driver in Remote Host settings.")?;
+    let guard = trusted_folder(dir).map_err(|_| "Reinstall the virtual display driver in Remote Connect settings.")?;
     // Older installs left an empty, administrator-owned folder writable by interactive users.
-    ensure_settings(dir).map_err(|_| "Reinstall the virtual display driver in Remote Host settings.")?;
+    ensure_settings(dir).map_err(|_| "Reinstall the virtual display driver in Remote Connect settings.")?;
     Ok(guard)
 }
 

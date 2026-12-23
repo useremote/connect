@@ -65,7 +65,7 @@ export function DevicesPage() {
             size="sm"
             icon={<DesktopIcon size={32} className="text-kumo-inactive" />}
             title="No devices yet"
-            description={mayAdd ? "Add the device you want to reach. It needs Remote Host, a small app that lets it accept connections."
+            description={mayAdd ? "Add the device you want to reach. It needs Remote Connect, a small app that lets it accept connections."
               : admin ? "Ask the Owner to add a device or share one with you." : "Ask an Admin to share a device with you."}
             contents={mayAdd ? (
               <div className="grid justify-items-center gap-4">
@@ -78,7 +78,7 @@ export function DevicesPage() {
                   </Button>
                 </div>
                 <a className="flex items-center gap-1.5 text-base text-kumo-link hover:underline" href={HOST_DOWNLOAD} target="_blank" rel="noreferrer">
-                  <DownloadSimpleIcon aria-hidden />Download Remote Host
+                  <DownloadSimpleIcon aria-hidden />Download Remote Connect
                 </a>
               </div>
             ) : undefined}

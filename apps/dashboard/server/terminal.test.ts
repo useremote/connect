@@ -183,7 +183,7 @@ test("the computer's opt-in, the lock and an offline computer refuse, with a rea
   report(host, false, "control");
   await wait(50);
   state = await (await api(`/api/devices/${id}/terminal`)).json() as typeof state;
-  assert.equal(state.reason, "This computer allows Control at most. Change it in Remote Host on that computer.");
+  assert.equal(state.reason, "This computer allows Control at most. Change it in Remote Connect on that computer.");
 
   report(host, true, "administrative");
   await wait(50);

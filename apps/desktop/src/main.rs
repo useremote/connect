@@ -963,7 +963,7 @@ async fn apply_fix(host: &Host, id: String) -> Result<Status, String> {
         "reconnect" => {
             // Never undoes Disconnect: only Reconnect under Access does.
             if host.paused.load(Ordering::SeqCst) {
-                return Err("Disconnected on this computer. Choose Reconnect in Remote Host first.".into());
+                return Err("Disconnected on this computer. Choose Reconnect in Remote Connect first.".into());
             }
             host.reconnect()?;
             if let Some(bridge) = host.current() { bridge.hold(false); }
@@ -1079,36 +1079,21 @@ struct ReleaseCheck {
 
 type Version = (u64, u64, u64, String);
 
-/// Finds 1.2.3 (or 1.2.3-dev.1) anywhere in a tag, so v1.2.3 and remote-1.2.3 both work.
+/// Reads 1.2.3 or 1.2.3-dev.1.
 fn parse_version(tag: &str) -> Option<Version> {
-    let bytes = tag.as_bytes();
-    for start in 0..bytes.len() {
-        if !bytes[start].is_ascii_digit() || (start > 0 && bytes[start - 1].is_ascii_digit()) {
-            continue;
-        }
-        let rest = &tag[start..];
-        let mut parts = rest.splitn(3, '.');
-        let (Some(a), Some(b), Some(tail)) = (parts.next(), parts.next(), parts.next()) else { continue };
-        let digits = tail.bytes().take_while(u8::is_ascii_digit).count();
-        let (Ok(major), Ok(minor), Ok(patch)) = (a.parse(), b.parse(), tail[..digits].parse()) else { continue };
-        let pre = tail[digits..]
-            .strip_prefix('-')
-            .map(|p| p.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-').collect())
-            .unwrap_or_default();
-        return Some((major, minor, patch, pre));
-    }
-    None
+    let (core, pre) = tag.split_once('-').map_or((tag, None), |(core, pre)| (core, Some(pre)));
+    let mut parts = core.split('.').map(|p| p.parse().ok().filter(|_| p.bytes().all(|b| b.is_ascii_digit())));
+    let version = (parts.next()??, parts.next()??, parts.next()??, pre.unwrap_or_default().to_string());
+    (parts.next().is_none() && pre != Some("")).then_some(version)
 }
 
 fn format_version(v: &Version) -> String {
     if v.3.is_empty() { format!("{}.{}.{}", v.0, v.1, v.2) } else { format!("{}.{}.{}-{}", v.0, v.1, v.2, v.3) }
 }
 
-/// A release's version and channel, when its tag is exactly v<version> and the version names a channel.
+/// A release's version and channel, when its tag is exactly connect-v<version> and the version names a channel.
 fn release_version(tag: &str) -> Option<(Version, channel::Channel)> {
-    let v = parse_version(tag)?;
-    let text = tag.strip_prefix('v').unwrap_or(tag);
-    (channel::canonical_version(text) && text == format_version(&v)).then_some(())?;
+    let v = parse_version(remote_update::CONNECT.version_of(tag)?)?;
     let c = channel::of_version(&v.3)?;
     Some((v, c))
 }
@@ -1235,10 +1220,10 @@ async fn fetch_releases(repo: &str, token: Option<&str>) -> Result<Vec<GitHubRel
         // Same wording as checkFailure in packages/shared/releases.ts.
         let setting = "REMOTE_UPDATE_TOKEN in this computer's environment";
         return Err(match (status.as_u16(), token.is_some()) {
-            (404, false) => format!("The GitHub repository {repo} is private, so Remote Host can't read its releases. Set {setting} to a token that can read it."),
+            (404, false) => format!("The GitHub repository {repo} is private, so Remote Connect can't read its releases. Set {setting} to a token that can read it."),
             (404, true) => format!("GitHub couldn't find {repo}, or the token in {setting} can't read it."),
             (401, _) => format!("GitHub didn't accept the token in {setting}."),
-            (403 | 429, _) => "GitHub is limiting requests right now. Remote Host tries again in a few minutes.".into(),
+            (403 | 429, _) => "GitHub is limiting requests right now. Remote Connect tries again in a few minutes.".into(),
             (code, _) => format!("GitHub answered {code} for {repo}."),
         });
     }
@@ -1306,7 +1291,7 @@ async fn check_update(host: &Host) -> Result<ReleaseCheck, String> {
         Offer::Update(newer) => check.releases = newer.iter().filter_map(|&i| take(i)).collect(),
         Offer::Downgrade(i) => check.downgrade = take(*i),
         Offer::DowngradeBlocked(i) => {
-            check.blocked = Some(format!("{} {} can't read the settings this version saved, so Remote Host stays on {current} until {} has a newer version.",
+            check.blocked = Some(format!("{} {} can't read the settings this version saved, so Remote Connect stays on {current} until {} has a newer version.",
                 verified[*i].1.label(), format_version(&verified[*i].0), selected.label()));
         }
         Offer::Nothing => {}
@@ -1330,8 +1315,8 @@ async fn check_update(host: &Host) -> Result<ReleaseCheck, String> {
         check.blocked = if !trust.any() {
             Some("No release signing key is configured.".into())
         } else if offered.is_empty() && incompatible {
-            Some(if dashboard.is_some() { "A newer Remote Host needs a different dashboard version. Update the dashboard first." }
-                else { "A newer Remote Host needs a different dashboard version. Connect to the dashboard to check it." }.into())
+            Some(if dashboard.is_some() { "A newer Remote Connect needs a different dashboard version. Update the dashboard first." }
+                else { "A newer Remote Connect needs a different dashboard version. Connect to the dashboard to check it." }.into())
         } else if offered.is_empty() && rejected {
             Some("A newer release could not be verified. Check the release signature and installer files.".into())
         } else { None };
@@ -1354,9 +1339,9 @@ fn eligible(now: &Version, selected: channel::Channel, target: &Version, target_
         Equal => Err("That release isn't newer than this version.".into()),
         Less if !downgrade => Err("That release isn't newer than this version.".into()),
         Less if channel::of_version(&now.3).is_some_and(|c| selected.accepts(c)) =>
-            Err("Remote Host installs an older release only after you move to a more stable channel.".into()),
+            Err("Remote Connect installs an older release only after you move to a more stable channel.".into()),
         Less if !offered_downgrade => Err("That older release wasn't offered by the last check. Check for updates again.".into()),
-        Less if data_schema < datadir::DATA_SCHEMA => Err(format!("Remote Host {} can't read the settings this version saved.", format_version(target))),
+        Less if data_schema < datadir::DATA_SCHEMA => Err(format!("Remote Connect {} can't read the settings this version saved.", format_version(target))),
         Less => Ok(()),
     }
 }
@@ -1395,7 +1380,7 @@ async fn install_update(host: &Host, version: String, downgrade: Option<bool>, c
     if installer.protocol != link.dashboard_protocol.unwrap_or(bridge::BRIDGE_PROTOCOL) {
         return Err("Dashboard compatibility changed. Check for updates again.".into());
     }
-    // The person already confirmed it here: progress only, as an update, then Remote Host again.
+    // The person already confirmed it here: progress only, as an update, then Remote Connect again.
     std::process::Command::new(&file).args(["/P", "/UPDATE", "/R"]).current_dir(dir.path())
         .env_remove("REMOTE_UPDATE_TOKEN").env_remove("GITHUB_TOKEN")
         .spawn().map_err(|_| "Windows could not launch the verified installer.")?;
@@ -1503,7 +1488,7 @@ fn watch() {
                         let before = last.as_ref().map(|l| l.watching.clone()).unwrap_or_default();
                         let joined: Vec<_> = shown.watching.iter().filter(|n| !before.contains(n)).cloned().collect();
                         if !joined.is_empty() {
-                            tray::notify("Someone else is watching".into(), format!("{} joined as a viewer. You can disconnect anyone from Remote Host.", joined.join(", ")));
+                            tray::notify("Someone else is watching".into(), format!("{} joined as a viewer. You can disconnect anyone from Remote Connect.", joined.join(", ")));
                         }
                     }
                     // Always said, whatever the notification setting: a terminal can do anything this Windows user can.
@@ -1647,14 +1632,14 @@ fn main() {
     let dir = config_dir();
     #[cfg(debug_assertions)]
     let dir = std::env::var_os("REMOTE_TEST_DIR").map(PathBuf::from).or(dir);
-    // Data saved by a newer Remote Host is never touched: refuse to run before anything reads or writes it.
+    // Data saved by a newer Remote Connect is never touched: refuse to run before anything reads or writes it.
     if let Some(dir) = dir.as_deref() {
         if let Err(error) = datadir::prepare(dir) {
             datadir::refuse(&error.message(dir));
         }
         log::init(dir);
     }
-    log::line(&format!("Remote Host {VERSION} started{}", if elevation::is_elevated() { " as administrator" } else { "" }));
+    log::line(&format!("Remote Connect {VERSION} started{}", if elevation::is_elevated() { " as administrator" } else { "" }));
     // What people may do here, before anything reads the terminal, power or file switches, which it caps:
     // View only without this user's settings folder (level.rs). Then the installer's choice, as this user.
     level::init(dir.as_deref());
@@ -1674,8 +1659,8 @@ fn main() {
         let elevated = Settings::load(Settings::path(Some(d)).as_deref()).0.allow.elevated;
         let lost = level::lost(level::current(), terminal::switched_on(d), elevated);
         if level::first_launch_notice(d, existing, !lost.is_empty()) {
-            tray::notify("Remote Host now limits what people may do here".into(),
-                format!("This computer allows {} at most, so {} are off. Open Remote Host to allow administrative control.",
+            tray::notify("Remote Connect now limits what people may do here".into(),
+                format!("This computer allows {} at most, so {} are off. Open Remote Connect to allow administrative control.",
                     if level::current() == level::Level::View { "View only" } else { "Control" }, lost.join(" and ")));
         }
     }
@@ -1699,7 +1684,7 @@ fn main() {
     let visible = !test_run && !(minimized && has_tray);
     let appearance = host.settings.lock().unwrap().appearance;
     if let Err(error) = shell::run(visible, appearance, watch) {
-        datadir::refuse(&format!("Remote Host couldn't open its window ({error}). Restart this computer and update its graphics driver, then try again."));
+        datadir::refuse(&format!("Remote Connect couldn't open its window ({error}). Restart this computer and update its graphics driver, then try again."));
     }
 }
 
@@ -1795,11 +1780,12 @@ mod tests {
 
     #[test]
     fn reads_versions_from_tags() {
-        assert_eq!(parse_version("v1.2.3"), Some((1, 2, 3, String::new())));
-        assert_eq!(parse_version("remote-10.0.42"), Some((10, 0, 42, String::new())));
-        assert_eq!(parse_version("v2.0.0-dev.1"), Some((2, 0, 0, "dev.1".into())));
-        assert_eq!(parse_version("latest"), None);
-        assert_eq!(parse_version("v1.2"), None);
+        assert_eq!(release_version("connect-v1.2.3"), Some(((1, 2, 3, String::new()), Channel::Stable)));
+        assert_eq!(release_version("connect-v2.0.0-dev.1"), Some(((2, 0, 0, "dev.1".into()), Channel::Dev)));
+        for tag in ["server-v1.2.3", "v1.2.3", "1.2.3", "connect-1.2.3", "connect-v1.2", "connect-v01.2.3", "connect-v1.2.3 ", "latest"] {
+            assert_eq!(release_version(tag), None, "{tag}");
+        }
+        for version in ["v1.2.3", "1.2", "1.2.3x", "1.2.3-", ""] { assert_eq!(parse_version(version), None, "{version}"); }
     }
 
     #[test]
@@ -1815,31 +1801,31 @@ mod tests {
     #[test]
     fn keeps_only_newer_stable_releases_newest_first() {
         let list = vec![
-            release("v0.1.0", false, false),
-            release("v0.3.0", false, false),
-            release("v0.2.0", false, false),
-            release("v0.4.0", true, false),
-            release("v0.5.0-dev.1", false, true),
+            release("connect-v0.1.0", false, false),
+            release("connect-v0.3.0", false, false),
+            release("connect-v0.2.0", false, false),
+            release("connect-v0.4.0", true, false),
+            release("connect-v0.5.0-dev.1", false, true),
             release("nightly", false, false),
         ];
         let found = newer_releases("0.1.0", list, Channel::Stable);
         assert_eq!(found.iter().map(|r| r.version.as_str()).collect::<Vec<_>>(), ["0.3.0", "0.2.0"]);
-        assert_eq!(found[0].name, "v0.3.0");
+        assert_eq!(found[0].name, "connect-v0.3.0");
     }
 
     fn channel_list() -> Vec<GitHubRelease> {
         vec![
-            release("v1.0.0", false, false),
-            release("v1.1.0-dev.2", false, true),
-            release("v1.1.0-dev.10", false, true),
-            release("v1.2.0-experimental.1", false, true), // Retired channel.
-            release("v1.0.1", false, false),
+            release("connect-v1.0.0", false, false),
+            release("connect-v1.1.0-dev.2", false, true),
+            release("connect-v1.1.0-dev.10", false, true),
+            release("connect-v1.2.0-experimental.1", false, true), // Retired channel.
+            release("connect-v1.0.1", false, false),
             // Never offered: a dev published as a full release, a stable one marked as a pre-release, a tag that
-            // isn't exactly its version, and a suffix of no channel.
-            release("v1.3.0-dev.1", false, false),
-            release("v1.3.0", false, true),
-            release("remote-1.3.1", false, false),
-            release("v1.3.2-rc.1", false, true),
+            // isn't this app's, and a suffix of no channel.
+            release("connect-v1.3.0-dev.1", false, false),
+            release("connect-v1.3.0", false, true),
+            release("server-v1.3.1", false, false),
+            release("connect-v1.3.2-rc.1", false, true),
         ]
     }
 
@@ -1849,7 +1835,7 @@ mod tests {
         assert_eq!(versions(Channel::Stable), ["1.0.1"]);
         assert_eq!(versions(Channel::Dev), ["1.1.0-dev.10", "1.1.0-dev.2", "1.0.1"]);
         // The newest version wins across channels: a stable release newer than the dev replaces it.
-        assert_eq!(newer_releases("1.1.0-dev.10", vec![release("v1.1.0", false, false)], Channel::Dev)[0].version, "1.1.0");
+        assert_eq!(newer_releases("1.1.0-dev.10", vec![release("connect-v1.1.0", false, false)], Channel::Dev)[0].version, "1.1.0");
     }
 
     #[test]
@@ -1904,8 +1890,8 @@ mod tests {
 
     #[test]
     fn tags_are_canonical_versions() {
-        assert!(release_version("v1.2.3").is_some() && release_version("v1.2.3-dev.4").is_some());
-        for bad in ["v01.2.3", "v1.02.3", "v1.2.3-dev.01", "v1000000000.0.0", "v1.2.3-"] {
+        assert!(release_version("connect-v1.2.3").is_some() && release_version("connect-v1.2.3-dev.4").is_some());
+        for bad in ["connect-v01.2.3", "connect-v1.02.3", "connect-v1.2.3-dev.01", "connect-v1000000000.0.0", "connect-v1.2.3-"] {
             assert!(release_version(bad).is_none(), "{bad}");
         }
     }

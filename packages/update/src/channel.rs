@@ -1,10 +1,10 @@
-//! Release channels of Remote Host and Remote Server. Each app has one installation identity on every channel; the
+//! Release channels of Remote Connect and Remote Server. Each app has one installation identity on every channel; the
 //! build only stamps what it was made as.
 //!
-//! | Channel      | Branch       | Releases                                       | Takes                   |
-//! | ------------ | ------------ | ---------------------------------------------- | ----------------------- |
-//! | stable       | main         | v1.2.3                                         | stable                  |
-//! | dev         | dev          | v1.2.3-dev.N, a GitHub pre-release            | dev and stable         |
+//! | Channel | Branch | Versions                           | Takes          |
+//! | ------- | ------ | ---------------------------------- | -------------- |
+//! | stable  | main   | 1.2.3                              | stable         |
+//! | dev     | dev    | 1.2.3-dev.N, a GitHub pre-release  | dev and stable |
 //!
 //! The newest version among the accepted channels wins. A build from anywhere else is "development" and is never offered
 //! updates. packages/shared/releases.ts keeps the same rules for the dashboard.

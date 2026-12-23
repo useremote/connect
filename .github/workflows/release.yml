@@ -1,21 +1,18 @@
-# Source-based Windows release build. Manual only. It builds the engine, Remote Host and Remote Server from the
-# pinned source, bundles each app into a per-user NSIS installer and uploads the installers with
-# checksums as a workflow artifact. On a release branch it then prepares a draft GitHub release, which a
-# maintainer reviews and publishes. Nothing is published by the workflow itself.
+# Source-based Windows release build of one app, Remote Connect or Remote Server, chosen when the run is started. Manual
+# only. It builds the app from the pinned source, bundles it into a per-user NSIS installer and, on a release branch,
+# prepares a draft GitHub release for a maintainer to review and publish. Each app has its own version and releases, so a
+# change to one never releases the other. Nothing is published by the workflow itself.
 #
 # The release channel comes from the branch the run is started on, never from an input:
-#   main          stable        v<version>                        a full release
-#   dev           dev          v<version>-dev.<run number>      a pre-release
+#   main          stable        <app>-v<version>                    a full release
+#   dev           dev           <app>-v<version>-dev.<run number>   a pre-release
 #   anything else development   no channel: built and uploaded, never signed or drafted
-# The build stamps the channel into the app (npm run host -- --channel-stamp) and the manifest, and the engine pin is
-# checked for the same branch: stable may only ship engine commits from remote-engine main
-# (.github/scripts/engine-pin.sh), so a stable build can never carry a dev engine.
+# The build stamps the channel into the app and the manifest, and the engine pin is checked for the same branch: stable
+# may only ship engine commits from remote-engine main (.github/scripts/engine-pin.sh), so a stable build can never carry
+# a dev engine.
 #
-# It also writes remote-release.json and remote-server-release.json, the manifests each app's update check requires.
-# Two jobs:
-# - build compiles everything and never sees the signing key. It writes the manifests unsigned, so a run
-#   from any branch works and never waits for the release environment. An unsigned manifest is one no
-#   copy of Remote treats as installable.
+# - build compiles everything and never sees the signing key. It writes the manifest unsigned (release-manifest.mjs), so a
+#   run from any branch works and never waits for the release environment.
 # - sign runs only for main and dev, with one of two key sets. A run from main uses the GitHub Environment
 #   `release` (main only, required reviewer), which holds the stable keys; a run from dev uses
 #   `release-prerelease` (dev only, required reviewer), which holds the pre-release keys. Both name their
@@ -24,20 +21,23 @@
 #   never produce a stable release. The environments' branch rules are what enforce this: branch checks in this file are
 #   a second line only, because anyone who can push a branch can rewrite this file there. sign derives the channel from
 #   github.ref_name before it reads anything from the branch, verifies the build's attestation, checks out the same
-#   commit, runs no npm install and no build, rebuilds the manifests from the built files, stops unless they match the ones
-#   build wrote and attested and name the derived channel, and replaces the artifact with the signed copy.
+#   commit, runs no npm install and no build, rebuilds the manifest from the built installer, and stops unless it matches
+#   the one build wrote and attested and names the derived channel.
 #   Setup: docs/security.md#release-signing.
-# - draft creates a draft release tagged v<version> from the signed artifact (marked as a pre-release for Dev), never a published one: it uploads only the files it lists and fails (deleting the release) unless
-#   GitHub reports a draft. Publishing the draft, by a maintainer, creates the tag. See .github/release-manifest.mjs.
-#
-# The build is `npm run host -- --installer`, the same command used locally: it initializes the engine
-# submodule and its openh264 and opus submodules, builds remote-engine.exe with CMake (Visual Studio 2022)
-# and bundles it beside the app with ENGINE_COMMIT.txt. Remote Server's is `npm run build`, which stamps the channel
-# into the dashboard, then apps/server/desktop/scripts/bundle.mjs --installer.
+# - draft creates a draft release with the installer as its only file, and puts the signed record on the `updates` branch
+#   as <tag>.json, where the apps' update checks read it. Publishing the draft, by a maintainer, creates the tag. A record
+#   whose release isn't published offers nothing.
 name: Release build
+run-name: Release ${{ inputs.app }} from ${{ github.ref_name }}
 
 on:
   workflow_dispatch:
+    inputs:
+      app:
+        description: The app to release
+        type: choice
+        required: true
+        options: [connect, server]
 
 permissions:
   contents: read
@@ -89,7 +89,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TARGET: ${{ github.ref_name }}
         run: .github/scripts/engine-pin.sh "$TARGET"
-      - name: Build the engine and the installer
+      - name: Build the engine and the Remote Connect installer
+        if: inputs.app == 'connect'
         env:
           # Every build embeds both key sets' public pins: stable releases verify only against the first pair, Dev releases only against the second.
           REMOTE_RELEASE_PUBLIC_KEY: ${{ vars.REMOTE_RELEASE_PUBLIC_KEY }}
@@ -100,6 +101,7 @@ jobs:
           REMOTE_PRERELEASE: ${{ steps.channel.outputs.prerelease }}
         run: npm run host -- --installer
       - name: Build the Remote Server installer
+        if: inputs.app == 'server'
         env:
           REMOTE_RELEASE_PUBLIC_KEY: ${{ vars.REMOTE_RELEASE_PUBLIC_KEY }}
           REMOTE_RELEASE_MLDSA65_PUBLIC_KEY: ${{ vars.REMOTE_RELEASE_MLDSA65_PUBLIC_KEY }}
@@ -110,21 +112,26 @@ jobs:
         run: |
           npm run build
           node apps/server/desktop/scripts/bundle.mjs --installer
-      - name: Collect and checksum
-        shell: bash
-        run: |
-          mkdir out
-          cp apps/desktop/target/release/bundle/nsis/*-setup.exe out/
-          cp apps/server/desktop/target/release/bundle/nsis/Remote-Server_*-setup.exe out/
-          cp apps/desktop/target/installer/ENGINE_COMMIT.txt out/
-          test "$(tr -d '[:space:]' < out/ENGINE_COMMIT.txt)" = "$(git rev-parse HEAD:engine)"
-          (cd out && sha256sum *-setup.exe ENGINE_COMMIT.txt)
-      # Versions in both apps' tauri.conf.json, Cargo.toml and the dashboard's package.json must agree, or this fails.
-      # This job has no signing key, so the manifests are unsigned here. The sign job signs these same manifests, unless both
-      # public keys of the channel's key set are empty: then sign is skipped and this step warns that the build is unsigned.
-      - name: Write the release manifests
+      - name: Collect the installer
         shell: bash
         env:
+          APP: ${{ inputs.app }}
+        run: |
+          mkdir out
+          if [ "$APP" = connect ]; then
+            cp apps/desktop/target/release/bundle/nsis/Connect-Setup-*-x64.exe out/
+            test "$(tr -d '[:space:]' < apps/desktop/target/installer/ENGINE_COMMIT.txt)" = "$(git rev-parse HEAD:engine)"
+          else
+            cp apps/server/desktop/target/release/bundle/nsis/Server-Setup-*-x64.exe out/
+          fi
+          (cd out && sha256sum *.exe)
+      # The app's version files must agree, or this fails. This job has no signing key, so the manifest is unsigned here.
+      # The sign job signs this same manifest, unless both public keys of the channel's key set are empty: then sign is
+      # skipped and this step warns that the build is unsigned.
+      - name: Write the release manifest
+        shell: bash
+        env:
+          APP: ${{ inputs.app }}
           REMOTE_RELEASE_SIGN_LATER: "1"
           REMOTE_RELEASE_PUBLIC_KEY: ${{ vars.REMOTE_RELEASE_PUBLIC_KEY }}
           REMOTE_RELEASE_MLDSA65_PUBLIC_KEY: ${{ vars.REMOTE_RELEASE_MLDSA65_PUBLIC_KEY }}
@@ -132,17 +139,16 @@ jobs:
           REMOTE_PRERELEASE_MLDSA65_PUBLIC_KEY: ${{ vars.REMOTE_PRERELEASE_MLDSA65_PUBLIC_KEY }}
           REMOTE_PRERELEASE: ${{ steps.channel.outputs.prerelease }}
         run: |
-          node .github/release-manifest.mjs out
-          cat out/remote-release.json out/remote-server-release.json
+          node .github/release-manifest.mjs "$APP" out
+          cat out/manifest.json
       # Build attestations need a public repository (or GitHub Enterprise Cloud).
       - name: Attest build provenance
         if: github.event.repository.private == false
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
-            out/*-setup.exe
-            out/remote-release.json
-            out/remote-server-release.json
+            out/*.exe
+            out/manifest.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: remote-windows-installer
@@ -186,7 +192,7 @@ jobs:
         with:
           name: remote-windows-installer
           path: out
-      # The installers and the unsigned manifests must be the ones this workflow built from this commit and branch on a
+      # The installer and the unsigned manifest must be the ones this workflow built from this commit and branch on a
       # GitHub-hosted runner, as the build job attested. Any mismatch fails the run before a key is used. Attestations
       # need a public repository (or GitHub Enterprise Cloud), like the build job's attest step.
       - name: Verify the build's attestation
@@ -199,15 +205,16 @@ jobs:
           REF: ${{ github.ref }}
         run: |
           set -euo pipefail
-          for file in out/*-setup.exe out/remote-release.json out/remote-server-release.json; do
+          for file in out/*.exe out/manifest.json; do
             gh attestation verify "$file" --repo "$REPO" --signer-workflow "$REPO/.github/workflows/release.yml" \
               --source-digest "$SHA" --source-ref "$REF" --deny-self-hosted-runners
           done
-      # The key reaches only this step. Each manifest must be byte for byte the one the build job wrote
+      # The key reaches only this step. The manifest must be byte for byte the one the build job wrote
       # and attested, so this job signs nothing the build did not produce.
-      - name: Sign the release manifests
+      - name: Sign the release manifest
         shell: bash
         env:
+          APP: ${{ inputs.app }}
           CHANNEL: ${{ steps.channel.outputs.channel }}
           REMOTE_RELEASE_PUBLIC_KEY: ${{ vars.REMOTE_RELEASE_PUBLIC_KEY }}
           REMOTE_RELEASE_MLDSA65_PUBLIC_KEY: ${{ vars.REMOTE_RELEASE_MLDSA65_PUBLIC_KEY }}
@@ -218,23 +225,18 @@ jobs:
           # The same pre-release number as the build job, so both write the same manifest.
           REMOTE_PRERELEASE: ${{ github.ref != 'refs/heads/main' && github.run_number || '' }}
         run: |
-          manifests="remote-release.json remote-server-release.json"
-          for name in $manifests; do
-            cp "out/$name" "$RUNNER_TEMP/$name"
-            if [ "$(jq -r .channel "$RUNNER_TEMP/$name")" != "$CHANNEL" ]; then
-              echo "::error::$name isn't for the $CHANNEL channel this branch releases to."
-              exit 1
-            fi
-            rm -f "out/$name.sig" "out/$name.mldsa65.sig"
-          done
-          node .github/release-manifest.mjs out
-          for name in $manifests; do
-            cmp "$RUNNER_TEMP/$name" "out/$name"
-            if [ ! -s "out/$name.sig" ] || [ ! -s "out/$name.mldsa65.sig" ]; then
-              echo "::error::Both signatures are required. Store both signing keys as secrets of the $CHANNEL channel's environment. See docs/security.md#release-signing."
-              exit 1
-            fi
-          done
+          cp out/manifest.json "$RUNNER_TEMP/manifest.json"
+          if [ "$(jq -r .channel "$RUNNER_TEMP/manifest.json")" != "$CHANNEL" ]; then
+            echo "::error::The manifest isn't for the $CHANNEL channel this branch releases to."
+            exit 1
+          fi
+          rm -f out/record.json
+          node .github/release-manifest.mjs "$APP" out
+          cmp "$RUNNER_TEMP/manifest.json" out/manifest.json
+          if [ ! -s out/record.json ]; then
+            echo "::error::Both signatures are required. Store both signing keys as secrets of the $CHANNEL channel's environment. See docs/security.md#release-signing."
+            exit 1
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: remote-windows-installer
@@ -272,74 +274,88 @@ jobs:
         with:
           name: remote-windows-installer
           path: out
-      - name: Create the draft release
+      - name: Create the draft release and its signed record
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           GH_PROMPT_DISABLED: "1"
           SHA: ${{ github.sha }}
+          APP: ${{ inputs.app }}
           CHANNEL: ${{ steps.channel.outputs.channel }}
         run: |
           set -euo pipefail
-          channel=$(jq -r .channel out/remote-release.json)
-          version=$(jq -r .version out/remote-release.json)
-          server="$(jq -r '.channel + " " + .version' out/remote-server-release.json)"
-          if [ "$server" != "$channel $version" ]; then
-            echo "::error::Remote Server's manifest is for $server, not $channel $version."
+          manifest() { jq -r ".manifest | fromjson | $1" out/record.json; }
+          version=$(manifest .version)
+          case "$APP" in
+            connect) product=remote; title="Connect v$version"; file="Connect-Setup-$version-x64.exe" ;;
+            server) product=remote-server; title="Server v$version"; file="Server-Setup-$version-x64.exe" ;;
+            *) echo "::error::Unknown app."; exit 1 ;;
+          esac
+          if [ "$(manifest '.product + " " + .channel')" != "$product $CHANNEL" ]; then
+            echo "::error::The signed manifest isn't for $APP on the $CHANNEL channel."
             exit 1
           fi
-          if [ "$channel" != "$CHANNEL" ]; then
-            echo "::error::The signed manifest is for $channel, but this branch releases $CHANNEL."
-            exit 1
-          fi
-          case "$channel/$version" in
+          case "$CHANNEL/$version" in
             stable/*-*) echo "::error::A stable release has no pre-release part: $version."; exit 1 ;;
             stable/*) flags=() ;;
             dev/*-dev.*) flags=(--prerelease) ;;
-            *) echo "::error::Unexpected channel $channel for $version."; exit 1 ;;
+            *) echo "::error::Unexpected channel $CHANNEL for $version."; exit 1 ;;
           esac
           case "$version" in *[!0-9A-Za-z.-]*) echo "::error::Invalid version $version."; exit 1 ;; esac
-          # Only these files are uploaded, whatever else the artifact holds.
-          files=("out/Remote-Host_${version}_x64-setup.exe" out/ENGINE_COMMIT.txt out/remote-release.json \
-            out/remote-release.json.sig out/remote-release.json.mldsa65.sig "out/Remote-Server_${version}_x64-setup.exe" \
-            out/remote-server-release.json out/remote-server-release.json.sig out/remote-server-release.json.mldsa65.sig)
-          for file in "${files[@]}"; do test -s "$file"; done
-          if gh release view "v$version" > /dev/null 2>&1; then
-            echo "::error::A release v$version already exists."
+          test -s "out/$file"
+          tag="$APP-v$version"
+          if gh release view "$tag" > /dev/null 2>&1; then
+            echo "::error::A release $tag already exists."
             exit 1
           fi
-          # Both apps share one release and version. The links tell their downloads apart.
-          url="https://github.com/$GH_REPO/releases/download/v$version"
-          cat > notes.md <<NOTES
-          ## Download
-
-          - [**Remote Server**]($url/Remote-Server_${version}_x64-setup.exe) for one computer that stays on
-          - [**Remote Host**]($url/Remote-Host_${version}_x64-setup.exe) for each Windows PC you want to control
-
-          The other files are only for automatic updates. You don't need to download them.
+          if [ "$APP" = connect ]; then
+            cat > notes.md <<'NOTES'
+          Install Remote Connect on every Windows PC you want to control. It connects to your Remote Server, which runs on one computer that stays on.
 
           ## What it does
 
-          - See and control your Windows PCs from any browser, with nothing to install on the device you use
-          - Smooth, low latency video and sound, with stream quality you can adjust
-          - Switch between displays, or only watch without controlling
-          - Browse, upload and download files
-          - Copy and paste between your device and the PC
-          - Open a PowerShell terminal in the browser
-          - Restart, sleep, shut down or wake a PC
-          - Sign in with a password, passkey or security key, with an optional authenticator code
-          - Invite people and choose which PCs they can use and what they can do
-          - Have the PC ask before each connection, or block every connection at once
-          - See who is connected, end connections and look back through history
-          - Light, dark and system appearance in both apps and the dashboard
-          - Runs on your own computer, with daily backups and signed updates
+          - Lets you see and control this PC from any browser you're signed in to
+          - Sends smooth, low latency video and sound, with stream quality you can adjust
+          - Shares every display, and switches between them while you're connected
+          - Copies and pastes between your device and the PC
+          - Opens your files and a PowerShell terminal in the browser, when you allow it
+          - Restarts, sleeps, shuts down and wakes the PC from anywhere
+          - Adds a virtual display for PCs with no monitor
+          - Can ask you before each connection, or block every connection at once
+          - Shows who is connected and lets you end their connection
+          - Limits what people may do on the PC, whatever the dashboard allows
+          - Stays in the notification area with Start, Stop and Force Quit
+          - Follows light or dark mode, and installs signed updates
           NOTES
-          gh release create "v$version" --draft "${flags[@]}" --target "$SHA" --title "v$version" \
-            --notes-file notes.md "${files[@]}"
+          else
+            cat > notes.md <<'NOTES'
+          Install Remote Server on one computer that stays on. Every Windows PC you want to control also needs Remote Connect.
+
+          ## What it does
+
+          - Runs your own dashboard, so connections go through a server you control
+          - Shows all your PCs in one place, from any browser on a computer, phone or tablet
+          - Connects you to control a PC or only watch it
+          - Signs you in with a password, passkey or security key, with an optional authenticator code
+          - Lets you invite people and choose which PCs they can use and what they can do
+          - Lists who is connected, ends connections and keeps a history
+          - Browses, uploads and downloads files on your PCs
+          - Wakes a sleeping PC on your network
+          - Works at home right away, and from anywhere with your own domain
+          - Backs up your accounts and settings every day
+          - Stays in the notification area with Start, Stop and Force Quit
+          - Follows light or dark mode, and installs signed updates
+          NOTES
+          fi
+          gh release create "$tag" --draft "${flags[@]}" --target "$SHA" --title "$title" --notes-file notes.md "out/$file"
           # Pinned: this job only ever leaves a draft. Anything else is deleted and fails the run.
-          if [ "$(gh release view "v$version" --json isDraft --jq .isDraft)" != "true" ]; then
-            gh release delete "v$version" --yes
-            echo "::error::v$version was not created as a draft, so it was deleted."
+          if [ "$(gh release view "$tag" --json isDraft --jq .isDraft)" != "true" ]; then
+            gh release delete "$tag" --yes
+            echo "::error::$tag was not created as a draft, so it was deleted."
             exit 1
           fi
+          # Replaces the record of an earlier draft of this version that was never published.
+          old=$(gh api "repos/$GH_REPO/contents/$tag.json?ref=updates" --jq .sha 2> /dev/null) || old=
+          gh api -X PUT "repos/$GH_REPO/contents/$tag.json" -f branch=updates -f message="$title" \
+            -f content="$(base64 -w0 out/record.json)" ${old:+-f sha="$old"} --jq .commit.html_url

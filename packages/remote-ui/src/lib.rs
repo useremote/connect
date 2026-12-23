@@ -1,4 +1,4 @@
-//! Remote's look for its native windows, shared by Remote Host and Remote Server: the theme from
+//! Remote's look for its native windows, shared by Remote Connect and Remote Server: the theme from
 //! `packages/ui/theme.css` applied to Kumo, and the pieces both windows draw (title bar, sections, rows,
 //! dialogs, banners and toasts). Class strings match what `@cloudflare/kumo` 2.20 renders in the web apps,
 //! so the native windows look the same.
@@ -67,7 +67,7 @@ pub fn init() {
     theme(&[]);
 }
 
-/// Remote Server's theme: the same with a purple accent instead of blue, to tell its window from Remote Host's.
+/// Remote Server's theme: the same with a purple accent instead of blue, to tell its window from Remote Connect's.
 pub fn init_server() {
     theme(&[
         (None, "color-kumo-brand", "#7c3aed"),

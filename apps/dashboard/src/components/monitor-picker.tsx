@@ -179,7 +179,7 @@ export function MonitorPicker({ id, selected, reason, offer }: {
     return () => window.clearTimeout(timeout);
   }, [armed]);
   const addReason = disabled || (offer?.driver === "failed" ?
-    "The driver stopped. Restart it in Remote Host on this computer." : manageReason) || (full ? "Host display limit reached." : "");
+    "The driver stopped. Restart it in Remote Connect on this computer." : manageReason) || (full ? "Host display limit reached." : "");
   return (
     <>
       <DropdownMenu open={menuOpen} onOpenChange={open => { setMenuOpen(open); if (!open) setArmed(undefined); }}>

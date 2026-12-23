@@ -1,6 +1,6 @@
 // Release signature checks for the update check. Kept apart from update.ts so tests can call it
 // without the network. See packages/shared/releases.ts for what makes a release installable.
-import { createHash, createPublicKey, verify } from "node:crypto";
+import { createPublicKey, verify } from "node:crypto";
 import { KEY_SETS, SIGNATURE_CONTEXT, type KeySet } from "@remote/shared/releases";
 
 function rawKey(value: string, length: number, algorithm: "ed25519" | "ml-dsa-65") {
@@ -47,19 +47,17 @@ export function trustWarnings(pins: ReleasePins): string[] {
   return out;
 }
 
-function sidecar(text: string, length: number) {
-  const value = text.endsWith("\n") ? text.slice(0, -1) : text;
+/** A signature's bytes, when `value` is their canonical base64. */
+function decode(value: string, length: number) {
   if (value.length !== 4 * Math.ceil(length / 3)) return null;
   const bytes = Buffer.from(value, "base64");
   return bytes.length === length && bytes.toString("base64") === value ? bytes : null;
 }
 
 export function verifyManifest(manifest: Buffer, signature: string, keys: TrustedKeys, mlSignature?: string) {
-  const sig = sidecar(signature, 64);
+  const sig = decode(signature, 64);
   if (!sig) return false;
-  const mlSig = mlSignature && sidecar(mlSignature, 3309);
+  const mlSig = mlSignature && decode(mlSignature, 3309);
   const signed = Buffer.concat([Buffer.from(SIGNATURE_CONTEXT, "utf8"), manifest]);
   return keys.some(({ ed, ml }) => verify(null, signed, ed, sig) && (!ml || (!!mlSig && verify(null, signed, ml, mlSig))));
 }
-
-export const sha256 = (data: Buffer) => createHash("sha256").update(data).digest("hex");

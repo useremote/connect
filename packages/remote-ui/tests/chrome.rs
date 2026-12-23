@@ -22,7 +22,7 @@ impl App for Chrome {
     type Msg = Msg;
 
     fn view(&self, cx: &mut Cx<Msg>) -> Node {
-        let title = title_bar(cx, "Remote Host", self.badge, false, "Close", TitleMsgs { minimize: Msg::Noop, maximize: Msg::Noop, close: Msg::Noop });
+        let title = title_bar(cx, "Remote Connect", self.badge, false, "Close", TitleMsgs { minimize: Msg::Noop, maximize: Msg::Noop, close: Msg::Noop });
         let mut root = div()
             .class("relative flex h-full flex-col bg-black")
             .child(title)

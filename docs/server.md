@@ -2,7 +2,7 @@
 
 Remote Server is the computer that runs the dashboard. It is three pieces in `apps/server` and `apps/dashboard`:
 
-- The dashboard server (`apps/dashboard/server`), the Node process people's browsers and every Remote Host connect to.
+- The dashboard server (`apps/dashboard/server`), the Node process people's browsers and every copy of Remote Connect use.
 - The `remote-server` CLI (`apps/server/cli`), which starts, stops, configures, checks, repairs and backs up that process. It works whether or not the server is running.
 - The Remote Server app (`apps/server/desktop`, window in `view/`), a native window over the CLI with a notification area icon. Every button runs a CLI command with `--json`. The window never passes a file path to the app: opening or showing the database, the data and backups folders, exporting and restoring from a file are fixed operations whose paths the app gets from the CLI or from a native file dialog, and the CLI commands that take a path (`backup export`, `diagnose export`, `backup restore <file>`, `--data-dir`) are refused from the window.
 
@@ -12,7 +12,7 @@ People, devices, invitations and sessions are managed in the dashboard. The app 
 
 Which computer: one that stays on while you want to connect, usually a desktop at home. It can also be one of the computers you control.
 
-Download `Remote-Server_<version>_x64-setup.exe` from the [releases](https://github.com/useremote/remote/releases), run it and open Remote Server. Its first page asks nothing about addresses: the server runs at `http://localhost:<port>` on a free port, and starts with Windows unless switched off. It has four pages: Home, Backups, Settings and Diagnostics (every test with the failed ones first, Run tests, Fix issues, and Copy report, which shows a report with secrets, names and addresses replaced before copying it).
+Download `Server-Setup-<version>-x64.exe` from the [releases](https://github.com/useremote/remote/releases), run it and open Remote Server. Its first page asks nothing about addresses: the server runs at `http://localhost:<port>` on a free port, and starts with Windows unless switched off. It has four pages: Home, Backups, Settings and Diagnostics (every test with the failed ones first, Run tests, Fix issues, and Copy report, which shows a report with secrets, names and addresses replaced before copying it).
 
 From a checkout (Node 26):
 
@@ -40,7 +40,7 @@ The installer carries everything the server needs, so a fresh computer needs not
 ```sh
 npm ci
 npm run build -w apps/dashboard
-node apps/server/desktop/scripts/bundle.mjs --installer   # target/release/bundle/nsis/Remote-Server_<version>_x64-setup.exe
+node apps/server/desktop/scripts/bundle.mjs --installer   # target/release/bundle/nsis/Server-Setup-<version>-x64.exe
 ```
 
 The version and channel come from `dist/build-info.json` (see [release channels](development.md#release-channels)). CI installs, starts, upgrades and uninstalls both installers silently (`.github/scripts/installer-test.mjs`).
@@ -59,7 +59,7 @@ It installs to `%LOCALAPPDATA%\Remote Server`; data is in `%LOCALAPPDATA%\Remote
 
 ### Updates
 
-Settings > About > Check for updates looks for a newer release on the build's channel. Install update downloads it, checks its signed manifest (`remote-server-release.json`, the same keys and checks as Remote Host's, `packages/update`), stops the server, backs up, and runs the installer, which starts the server again. If the backup or the installer fails, the server starts again. A build not made by a release, or without release keys, doesn't update itself.
+Settings > About > Check for updates looks for a newer release on the build's channel. Install update downloads it, checks it against its signed manifest (the same keys and checks as Remote Connect's, `packages/update`), stops the server, backs up, and runs the installer, which starts the server again. If the backup or the installer fails, the server starts again. A build not made by a release, or without release keys, doesn't update itself.
 
 ## Choosing how it is reached
 
@@ -94,7 +94,7 @@ The app finds links by itself (`apps/dashboard/server/links.ts`, or `remote-serv
 
 A link that was found is never used without someone choosing it. The domain is saved only after a request through it has reached this server. The app asks for a one-time path under `/.well-known/remote-server/`, and only the server with this data folder can give the answer. Otherwise nothing changes, and the app says whether the name doesn't exist, nothing answers, another program answers or WebSockets are blocked. From `lan` mode the server restarts on the local address for the check, and goes back if it fails.
 
-With a sign-in page in front, such as Cloudflare Access, the app asks you to open the domain in a browser and sign in, and finishes when that request arrives. Remote Host on other computers can't sign in there, so let `/api/enroll` and `/api/host*` through without it. Both check the device's own code or credential.
+With a sign-in page in front, such as Cloudflare Access, the app asks you to open the domain in a browser and sign in, and finishes when that request arrives. Remote Connect on other computers can't sign in there, so let `/api/enroll` and `/api/host*` through without it. Both check the device's own code or credential.
 
 `http://localhost:<port>` keeps working on this computer, so a broken tunnel locks nobody out. A passkey works only at the address it was made at: add a password or a second passkey before relying on the new address.
 

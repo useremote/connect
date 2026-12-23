@@ -17,7 +17,7 @@ export function DeviceExpiry({ device }: { device: Device }) {
   const allowed = !!me && (isOwnerAccount(me) || !!device.owns);
   if (!allowed && !device.expiresAt) return null;
   const help = device.expiresAt
-    ? `Paired until ${formatDateTime(device.expiresAt)}, then removed. Remote Host asks before each connection.`
+    ? `Paired until ${formatDateTime(device.expiresAt)}, then removed. Remote Connect asks before each connection.`
     : "Stays paired until someone removes it.";
   return (
     <SettingRow label="Remove automatically" help={help}>

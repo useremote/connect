@@ -2,7 +2,7 @@
 //
 // The Owner, or an Admin while the "Admins can add devices" policy is on, asks for a code after a recent sign-in. The
 // code (pairing-code.ts) carries this dashboard's origin, a one-time 128-bit secret and, when this server presents its
-// own certificate on this network, its pin. Remote Host reads it from a pasted code or a remote-host://pair link,
+// own certificate on this network, its pin. Remote Connect reads it from a pasted code or a remote-host://pair link,
 // confirms "Pair with <host>?" and opens /api/enroll, where it proves it holds the secret without sending it.
 //
 // A code works once, for 10 minutes, and only while its issuer may still add devices. The secret stays in this process's
@@ -20,7 +20,7 @@ import { defaultDeviceSettings } from "../src/lib/types.ts";
 import { hashToken, identity, isAdministrator, load, memberAccount, ownerUserId, requireStepUp, update, type AuthData } from "./store.ts";
 import { notify } from "./notifications.ts";
 
-/** Close codes on /api/enroll, which Remote Host reads (apps/desktop/src/bridge.rs). */
+/** Close codes on /api/enroll, which Remote Connect reads (apps/desktop/src/bridge.rs). */
 export const EnrollClose = { refused: 4003, update: 4426 };
 
 export const CODE_MS = 600_000;
@@ -127,7 +127,7 @@ function readRemoveAfter(raw: unknown): RemoveAfter | null {
 }
 
 /**
- * Remote Host redeeming a code. It says hello, this server sends a fresh nonce, and the host answers with
+ * Remote Connect redeeming a code. It says hello, this server sends a fresh nonce, and the host answers with
  * HMAC(secret, nonce, origin, pin). A match pairs it at once, and the reply carries this server's own HMAC, which the host
  * checks before it saves anything. Behind a man in the middle with another key, the pin in the HMAC differs, so neither
  * side's MAC matches. Each attempt costs one HMAC per waiting code, and there are at most MAX_CODES.
@@ -140,8 +140,8 @@ function enroll(socket: WebSocket, ip: string) {
     let message: { op?: unknown; v?: unknown; name?: unknown; type?: unknown } | null = null;
     try { message = JSON.parse(data.toString()); } catch { /* refused below */ }
     if (binary || message?.op !== "enroll") return socket.close(EnrollClose.refused);
-    // Remote Host from before pairing codes: it can't pair here, and is told why.
-    if (message.v !== 2) return socket.close(EnrollClose.update, "Update Remote Host to pair with this dashboard");
+    // Remote Connect from before pairing codes: it can't pair here, and is told why.
+    if (message.v !== 2) return socket.close(EnrollClose.update, "Update Remote Connect to pair with this dashboard");
     if (failedRedeems.blocked(client)) return socket.close(1013, "Try again later");
     const name = text(message.name).replace(/[\x00-\x1f\x7f-\x9f]/g, "").slice(0, 60).trim() || "Computer";
     const type = typeof message.type === "string" && DEVICE_TYPES.includes(message.type) ? message.type : "desktop";
@@ -248,13 +248,13 @@ export const pairingRoutes: Routes = {
     sweep();
     withdrawCodes(who.id);
     if (codes.size >= MAX_CODES) throw new HttpError(429, "Too many pairing codes are waiting. Try again in a few minutes.");
-    // A pin only for an origin Remote Host may pin; any other needs a certificate Windows trusts.
+    // A pin only for an origin Remote Connect may pin; any other needs a certificate Windows trusts.
     const pin = pinnable(config.origin) ? serverPin() ?? undefined : undefined;
     const secret = randomBytes(SECRET_BYTES);
     const id = randomBytes(16).toString("hex");
     const code = encodeCode({ origin: config.origin, secret, pin });
     // Opened at the local address, "Pair on this device" stays on this computer: a sign-in page in front of the domain
-    // would stop Remote Host.
+    // would stop Remote Connect.
     const localOrigin = direct(req) ? config.localOrigin! : undefined;
     const link = pairLink(localOrigin ? encodeCode({ origin: localOrigin, secret }) : code);
     codes.set(id, { id, issuer: who.id, secret, origin: config.origin, localOrigin, pin, until: Date.now() + CODE_MS, removeAfter });

@@ -56,7 +56,7 @@ const owner = firstCookie(setup);
 const stale = () => update(d => { for (const s of Object.values(d.sessions)) delete s.verifiedAt; });
 const fresh = () => update(d => { for (const s of Object.values(d.sessions)) s.verifiedAt = Date.now(); });
 
-/** An open enrollment socket from this address, as a Remote Host about to redeem a code. */
+/** An open enrollment socket from this address, as a Remote Connect about to redeem a code. */
 async function enroll(from?: string) {
   const socket = new WebSocket(ws + "/api/enroll", { headers: from ? { "x-forwarded-for": from } : {} });
   await once(socket, "open");

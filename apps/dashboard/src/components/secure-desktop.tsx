@@ -11,7 +11,7 @@ const promptText = {
   consent: "The device's owner can approve or deny it from their notifications.",
   other: "It needs a password or can't be read. Someone in an Administrative session or at the computer has to answer it.",
   none: "Someone at the computer needs to answer the Windows permission prompt.",
-  off: "Someone at the computer needs to answer the Windows permission prompt. To answer prompts from elsewhere, turn on \"Answer Windows permission prompts remotely\" in Remote Host settings on that computer.",
+  off: "Someone at the computer needs to answer the Windows permission prompt. To answer prompts from elsewhere, turn on \"Answer Windows permission prompts remotely\" in Remote Connect settings on that computer.",
 };
 const text: Record<SecureDesktop, [title: string, body: string]> = {
   uac: ["Waiting for approval", promptText.none],

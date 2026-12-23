@@ -32,7 +32,7 @@ export function mainAccess(allowed: Access): Access {
 }
 
 /**
- * The other modes worth offering beside Connect. Administrative only when the computer says Remote Host runs with
+ * The other modes worth offering beside Connect. Administrative only when the computer says Remote Connect runs with
  * administrator rights, because without them it can't do more than Control.
  */
 export function otherAccess(device: { access: Access; health?: { adminInput?: boolean } }): Access[] {

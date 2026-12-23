@@ -1,5 +1,5 @@
-// Add device: one pairing code at a time, for Remote Host on the computer being added. For this computer, "Pair on this
-// device" opens it with a remote-host://pair link; for another one, the code is copied and pasted into Remote Host. The code carries this dashboard's address and a one-time secret, works once for ten minutes, and
+// Add device: one pairing code at a time, for Remote Connect on the computer being added. For this computer, "Pair on this
+// device" opens it with a remote-host://pair link; for another one, the code is copied and pasted into Remote Connect. The code carries this dashboard's address and a one-time secret, works once for ten minutes, and
 // is withdrawn when the dialog closes. It is never stored in the page beyond this dialog.
 import { useEffect, useState } from "react";
 import { Badge } from "@cloudflare/kumo/components/badge";
@@ -18,16 +18,16 @@ import { CopyButton } from "./common";
 
 type SetupStatus = { status: "waiting"; expiresIn: number } | { status: "expired" | "failed" } | { status: "added"; deviceId: string };
 
-/** Where Remote Host is installed from. */
+/** Where Remote Connect is installed from. */
 export const HOST_DOWNLOAD = "https://github.com/useremote/remote/releases/latest";
-/** How long "Pair on this device" waits for Remote Host before offering the other ways. */
+/** How long "Pair on this device" waits for Remote Connect before offering the other ways. */
 const OPEN_WAIT_MS = 4000;
 
 const clock = (seconds: number) => `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
 
 type Where = "this" | "another";
 
-function Download({ label = "Download Remote Host" }: { label?: string }) {
+function Download({ label = "Download Remote Connect" }: { label?: string }) {
   return (
     <a className="flex items-center gap-1.5 justify-self-start text-base text-kumo-link hover:underline" href={HOST_DOWNLOAD} target="_blank" rel="noreferrer">
       <DownloadSimpleIcon aria-hidden />{label}
@@ -45,7 +45,7 @@ export function PairingSetupProgress({ open, where: start, onClose }: { open: bo
   const [unreachable, setUnreachable] = useState(false);
   const [removeAfter, setRemoveAfter] = useState<RemoveAfter>("never");
   const [removeError, setRemoveError] = useState("");
-  // Pair on this device was chosen, and when Remote Host didn't answer in time, the other ways show.
+  // Pair on this device was chosen, and when Remote Connect didn't answer in time, the other ways show.
   const [opened, setOpened] = useState(false);
   const [notOpened, setNotOpened] = useState(false);
   const device = useStore(s => status?.status === "added" ? s.devices.find(d => d.id === status.deviceId) : undefined);
@@ -134,7 +134,7 @@ export function PairingSetupProgress({ open, where: start, onClose }: { open: bo
   const unavailable = device && connectUnavailable(device);
   const waiting = status?.status === "waiting";
   const added = status?.status === "added";
-  const progress = !status ? "" : waiting ? opened ? "Waiting for Remote Host to pair" : "Waiting for Remote Host"
+  const progress = !status ? "" : waiting ? opened ? "Waiting for Remote Connect to pair" : "Waiting for Remote Connect"
     : added ? online ? "Online" : "Device added"
     : status.status === "expired" ? "Code expired or replaced" : "Pairing failed";
 
@@ -147,9 +147,9 @@ export function PairingSetupProgress({ open, where: start, onClose }: { open: bo
         description={'In Remote Server settings, turn on "Let devices on my home network connect directly" or connect your own domain. Then open the dashboard at its new address.'} />}
       {!added && where === "this" && (
         <div className="grid gap-3">
-          <p className="text-base text-kumo-subtle">Install Remote Host, then pair. It asks you to confirm the dashboard address.</p>
+          <p className="text-base text-kumo-subtle">Install Remote Connect, then pair. It asks you to confirm the dashboard address.</p>
           <Download />
-          {/* A link, so the browser hands it to Remote Host. Nothing about it is sent anywhere else. */}
+          {/* A link, so the browser hands it to Remote Connect. Nothing about it is sent anywhere else. */}
           {waiting && setup && (
             <LinkButton variant="primary" className="justify-self-start" icon={<ArrowSquareOutIcon />} href={setup.link}
               onClick={() => { setNotOpened(false); setOpened(true); }}>
@@ -158,7 +158,7 @@ export function PairingSetupProgress({ open, where: start, onClose }: { open: bo
           )}
           {waiting && notOpened && (
             <div className="grid gap-1.5 rounded-lg bg-kumo-recessed p-4 ring ring-kumo-line" data-testid="setup-fallback">
-              <p className="text-base font-medium">Remote Host didn't open?</p>
+              <p className="text-base font-medium">Remote Connect didn't open?</p>
               <p className="text-base text-kumo-subtle">Install it with the link above, then choose Pair on this device again.</p>
             </div>
           )}
@@ -166,7 +166,7 @@ export function PairingSetupProgress({ open, where: start, onClose }: { open: bo
       )}
       {!added && where === "another" && !blocked && (
         <div className="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-3">
-          <p className="text-base text-kumo-subtle">On the other computer, install Remote Host, choose Pair and paste this code. It works once.</p>
+          <p className="text-base text-kumo-subtle">On the other computer, install Remote Connect, choose Pair and paste this code. It works once.</p>
           <Download />
           {waiting && setup && (
             <div className="grid gap-1.5">
@@ -185,7 +185,7 @@ export function PairingSetupProgress({ open, where: start, onClose }: { open: bo
             disabled={!setup} onValueChange={value => { if (typeof value === "string" && value in REMOVE_AFTER) void changeRemoveAfter(value as RemoveAfter); }} />
           <p className="text-sm text-kumo-subtle">{removeAfter === "never"
             ? "The device stays paired until you remove it."
-            : "The device is removed after this time. Remote Host asks its user before each connection."}</p>
+            : "The device is removed after this time. Remote Connect asks its user before each connection."}</p>
           {removeError && <p role="alert" className="text-sm text-kumo-danger">{removeError}</p>}
         </div>
       )}
@@ -195,7 +195,7 @@ export function PairingSetupProgress({ open, where: start, onClose }: { open: bo
           {added && device && <span className="min-w-0 break-all font-medium">{device.name}</span>}
         </div>}
         {!setup && !error && <p className="text-base text-kumo-subtle">Getting a pairing code</p>}
-        {added && !online && <p className="text-base text-kumo-subtle">Keep Remote Host open and connected. You can connect when the device comes online.</p>}
+        {added && !online && <p className="text-base text-kumo-subtle">Keep Remote Connect open and connected. You can connect when the device comes online.</p>}
         {online && unavailable && <p className="text-base text-kumo-subtle">{unavailable}</p>}
         {waiting && unreachable && <p className="text-base text-kumo-subtle">Can't check pairing right now. Trying again automatically.</p>}
       </div>}

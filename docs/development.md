@@ -52,7 +52,7 @@ The windows are native: each app's `view/` crate holds its pages and behavior ov
 `npm run host -- --installer` builds the engine the same way (refusing an `engine/` checkout that differs from the pin, see [engine.md](engine.md#updating-the-engine)), writes the pinned engine commit to `apps/desktop/target/installer/ENGINE_COMMIT.txt`, and runs the Tauri CLI (`@tauri-apps/cli`, a root dev dependency) to produce a per-user NSIS installer:
 
 ```text
-apps/desktop/target/release/bundle/nsis/Remote-Host_<version>_x64-setup.exe
+apps/desktop/target/release/bundle/nsis/Connect-Setup-<version>-x64.exe
 ```
 
 The version comes from `apps/desktop/tauri.conf.json`. The settings are in `bundle` there. `tauri.installer.conf.json` adds the bundled files, `remote-engine.exe`, `ENGINE_COMMIT.txt` and the Virtual Display Driver files under `vdd\`, and is only used by this command, so `cargo check` does not need the engine built. `installer-hooks.nsh` holds the NSIS hooks: the level page's result and the driver's removal on uninstall. Steps that need an administrator run `installer-vdd.ps1` and `installer-level.ps1`, compiled into the app; the installer starts the app with `--as-admin` for them. `cargo test` checks the script's pinned SHA-256 hashes against the bundled driver files. Installer switches: `/S` is silent (no level page, so Control or the level already saved). `/NOVDD` is accepted and does nothing, since the installer no longer installs the driver.
@@ -62,8 +62,8 @@ The version comes from `apps/desktop/tauri.conf.json`. The settings are in `bund
 | Installed program | `Remote.exe` (`mainBinaryName`), with `remote-engine.exe`, `ENGINE_COMMIT.txt` and `uninstall.exe` beside it |
 | Install scope | Current user, no administrator prompt |
 | Default folder | `%LOCALAPPDATA%\Remote`, or the folder of a previous installer-made install, which the installer remembers in `HKCU\Software\Remote\Remote` |
-| Shortcuts | Start menu shortcut named Remote Host (Stable) or Remote Host (Dev). Silent and passive installs also create a desktop shortcut. Interactive installs offer one on the finish page. Upgrades rename existing shortcuts that target this installation. `/NS` skips shortcut creation |
-| Silent install | `Remote-Host_<version>_x64-setup.exe /S`. Add `/D=<folder>` last on the command line, with no quotes, to choose the folder |
+| Shortcuts | Start menu shortcut named Remote Connect (Stable) or Remote Connect (Dev). Silent and passive installs also create a desktop shortcut. Interactive installs offer one on the finish page. Upgrades rename existing shortcuts that target this installation. `/NS` skips shortcut creation |
+| Silent install | `Connect-Setup-<version>-x64.exe /S`. Add `/D=<folder>` last on the command line, with no quotes, to choose the folder |
 | Uninstall | Add or remove programs, or `<folder>\uninstall.exe /S` |
 | Uninstall registry entry | `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Remote` |
 | User settings | `%APPDATA%\dev.remote.host` and the pairing credential in Credential Manager. Uninstalling keeps them unless "Delete the application data" is ticked (or `/DELETEAPPDATA` is passed), which removes both. Updates never remove them |
@@ -72,18 +72,20 @@ Installing a newer version over an existing one replaces the program files, the 
 
 ### Release channels
 
-Stable builds display **Remote Host** and **Remote Server**, and Dev builds **Remote Host (Dev)** and **Remote Server (Dev)**, in their windows, shortcuts and Add or Remove Programs. Installing one channel replaces the other. Remote Host's channels share the identifier `dev.remote.host`, one settings folder in `%APPDATA%`, one Credential Manager entry, one startup entry and one running copy (a second launch shows and focuses the first). Switching channels keeps accounts, pairing, the device credential, settings, permissions and history. Nothing is paired again.
+Stable builds display **Remote Connect** and **Remote Server**, and Dev builds **Remote Connect (Dev)** and **Remote Server (Dev)**, in their windows, shortcuts and Add or Remove Programs. Installing one channel replaces the other. Remote Connect's channels share the identifier `dev.remote.host`, one settings folder in `%APPDATA%`, one Credential Manager entry, one startup entry and one running copy (a second launch shows and focuses the first). Switching channels keeps accounts, pairing, the device credential, settings, permissions and history. Nothing is paired again.
 
 | Channel | Branch | Releases | Takes |
 | --- | --- | --- | --- |
-| Stable | `main` | `vX.Y.Z` | stable |
-| Dev | `dev` | `vX.Y.Z-dev.N`, a GitHub pre-release | dev and stable |
+| Stable | `main` | `<app>-vX.Y.Z` | stable |
+| Dev | `dev` | `<app>-vX.Y.Z-dev.N`, a GitHub pre-release | dev and stable |
+
+Remote Connect (`connect-v`) and Remote Server (`server-v`) have their own versions and releases, so a change to one doesn't release the other. Remote Connect's version is in `apps/desktop/tauri.conf.json` and `Cargo.toml`. Remote Server's is in `apps/server/desktop/tauri.conf.json` and `Cargo.toml`, `apps/server/package.json` and `apps/dashboard/package.json`. Raise the version in the README's download links with it; a test compares them. The bridge protocol (`BRIDGE_PROTOCOL`) decides which versions work together, and Remote Connect skips releases its server can't serve.
 
 The newest version among the channels a person follows wins. The channel is a setting: in the app's Updates section (saved in `settings.json`, defaulting to the build's own channel, or stable), and for the dashboard in Settings > Server > Updates (Owner or Admin, saved in `auth.json`, preset by `REMOTE_UPDATE_CHANNEL`). Both show the installed version and build channel. The dashboard header and desktop title also show the build channel. Existing saved Beta and Experimental preferences are read as Dev. The app installs verified updates; the dashboard only tells the owner about them. In the app, choosing a less stable channel is a widening change, so it waits until no dashboard link is up, like other permissions.
 
-Each build is stamped with what it was made as. `release.yml` derives it from the branch: `main` for Stable, `dev` for Dev (`X.Y.Z-dev.<run number>`), and other branches for Development, which is never offered updates. A local build on the `dev` branch is a Dev build numbered by its commits (`X.Y.Z-dev.<commit count>`, `packages/shared/local-stamp.mjs`), and on any other branch a development build. To stamp it yourself: `npm run host -- --installer --channel-stamp dev --prerelease 3`, or for the dashboard `npm run build -w apps/dashboard -- --channel-stamp stable`. Remote Server takes its stamp from the dashboard build. A dashboard built from a checkout of a release tag is stamped as that release by itself. The signed release manifest records the channel, and both verifiers refuse a manifest whose channel disagrees with its version's suffix or with GitHub's pre-release flag, so a signed dev can't be passed off as stable.
+Each build is stamped with what it was made as. `release.yml` derives it from the branch: `main` for Stable, `dev` for Dev (`X.Y.Z-dev.<run number>`), and other branches for Development, which is never offered updates. A local build on the `dev` branch is a Dev build numbered by its commits (`X.Y.Z-dev.<commit count>`, `packages/shared/local-stamp.mjs`), and on any other branch a development build. To stamp it yourself: `npm run host -- --installer --channel-stamp dev --prerelease 3`, or for the dashboard `npm run build -w apps/dashboard -- --channel-stamp stable`. Remote Server takes its stamp from the dashboard build. A dashboard built from a checkout of a `server-v` release tag is stamped as that release by itself. The signed release manifest records the channel, and both verifiers refuse a manifest whose channel disagrees with its version's suffix or with GitHub's pre-release flag, so a signed dev can't be passed off as stable.
 
-**Version order.** Versions are `X.Y.Z` with an optional `-dev.N`, with no leading zeros, and both the app and the dashboard refuse any other form. They compare as semantic versions: the numbers first, then a pre-release sorts before the release with the same numbers, and `N` compares as a number (`dev.10` is newer than `dev.9`). Bump `X.Y.Z` on `dev` after each Stable release so subsequent Dev builds sort above it. Each check reads at most the five newest releases of the followed channels.
+**Version order.** Versions are `X.Y.Z` with an optional `-dev.N`, with no leading zeros, and both the app and the dashboard refuse any other form. They compare as semantic versions: the numbers first, then a pre-release sorts before the release with the same numbers, and `N` compares as a number (`dev.10` is newer than `dev.9`). Bump an app's `X.Y.Z` on `dev` when work on its next release starts, so subsequent Dev builds sort above it. Each check reads at most the five newest releases of the followed channels.
 
 **Dashboards run from a branch.** A dashboard built from a branch other than `dev`, not a release tag, is a development build and lists no updates, so its owner won't hear of security releases. Stamp it for the channel you follow, for example `REMOTE_CHANNEL_STAMP=dev REMOTE_PRERELEASE=1 npm run build -w apps/dashboard`.
 
@@ -95,7 +97,7 @@ The app writes `data-version.json` (data schema N, `apps/desktop/src/datadir.rs`
 
 The dashboard also takes `dashboard.lock` in its data folder, so two dashboard servers never use the same `auth.json`. The lock is created atomically and records the process id, the computer and a random value; the running server touches it every 10 seconds. A lock whose process has ended, or that hasn't been touched for 60 seconds (so a process id reused after a crash doesn't keep it), is taken over, by one starting server at a time (`dashboard.lock.takeover` serializes it), so two servers starting together can't both run. A lock written on another computer (a shared folder) is never taken over: the error names that computer, and once no dashboard runs there, delete `dashboard.lock` by hand. A `dashboard.lock.takeover` older than a minute was left by a server that stopped while taking over; delete it when no dashboard is starting. The reset command takes the same lock when no dashboard runs, and otherwise writes beside the running one through the per-write lock.
 
-To roll back, install the previous version. If it refuses to start because the data is newer, either install the newer version again, or stop Remote Host and restore the backup made before the upgrade (copy the files from the backup folder over the settings folder, or the backup over `auth.json`), then start the older version. Changes made since that backup are lost.
+To roll back, install the previous version. If it refuses to start because the data is newer, either install the newer version again, or stop Remote Connect and restore the backup made before the upgrade (copy the files from the backup folder over the settings folder, or the backup over `auth.json`), then start the older version. Changes made since that backup are lost.
 
 ## Tests
 
@@ -119,7 +121,9 @@ The project uses two long-lived branches, `dev` for Dev pre-releases and `main` 
 
 `remote-engine` is public, so the submodule needs no token.
 
-`.github/workflows/release.yml` is manual. It runs `npm run host -- --installer` on Windows Server 2022 with Visual Studio 2022 and CMake, so the engine is built from the pinned submodule and bundled into the installer. It uploads both installers, `SHA256SUMS.txt`, `ENGINE_COMMIT.txt` and the unsigned `remote-release.json` and `remote-server-release.json` as the `remote-windows-installer` workflow artifact. The signing job uses independent Stable and pre-release keys in protected environments. On public repositories it verifies build provenance before signing. A successful signed build prepares a draft for manual publication. See [release signing](security.md#release-signing).
+`.github/workflows/release.yml` is manual and releases one app: choose the branch and `connect` or `server`. It builds that app's installer on Windows Server 2022 with Visual Studio 2022 and CMake, with the engine from the pinned submodule. The signing job uses independent Stable and pre-release keys in protected environments. On public repositories it verifies build provenance before signing. A successful signed build prepares a draft for manual publication, whose only file is the installer, and puts the signed record for the update check on the `updates` branch. Publish right after merging to `main`, since the README links the new version. See [release signing](security.md#release-signing).
+
+`.github/workflows/latest-release.yml` keeps Remote Connect's newest Stable release marked as the latest, which the dashboard's download link opens.
 
 The two engine update workflows are described in [engine.md](engine.md#update-pipeline).
 

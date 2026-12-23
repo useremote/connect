@@ -1,7 +1,7 @@
 //! The commands: install and uninstall, the enrollment code, the service, and the two processes it runs on.
 //!
 //! The service itself runs in session zero and touches no desktop. It keeps one worker in the console session, which
-//! talks to Remote Host's pipe (link.rs) and acts on the desktop (desktop.rs, prompt.rs).
+//! talks to Remote Connect's pipe (link.rs) and acts on the desktop (desktop.rs, prompt.rs).
 
 use remote_uac_helper::{
     desktop::{Console, real_pixels},
@@ -101,7 +101,7 @@ fn install(device: &OsStr, pin: &OsStr, digest: &OsStr) -> Result<()> {
     Ok(())
 }
 
-/// Shown by this elevated copy rather than by Remote Host, which any program of this Windows user could change.
+/// Shown by this elevated copy rather than by Remote Connect, which any program of this Windows user could change.
 fn show_code() -> Result<()> {
     let code = Enrollment::read(ProtectedDir::open()?.read(Name::Enrollment)?)?.code();
     let wide = |text: &str| -> Vec<u16> { text.encode_utf16().chain(Some(0)).collect() };

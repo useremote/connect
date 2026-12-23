@@ -276,7 +276,7 @@ test("a secure screen pauses input, everyone in the session is told, and only th
   }
 });
 
-test("Administrative needs a Remote Host that runs as administrator", { timeout: 15000 }, async () => {
+test("Administrative needs a Remote Connect that runs as administrator", { timeout: 15000 }, async () => {
   const device = await pair("Plain");
   const access = async () => ((await (await api("/api/dashboard")).json()) as { devices: { id: string; access: string }[] }).devices.find(d => d.id === device.id)!.access;
   try {

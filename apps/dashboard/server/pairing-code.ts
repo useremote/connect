@@ -7,8 +7,8 @@
 // the SHA-256 of everything before them, so a truncated or mistyped code is refused instead of naming another address.
 // apps/desktop/src/pairing_code.rs reads the same format; keep them equal.
 //
-// The secret never crosses the wire: Remote Host proves it holds it with an HMAC bound to a fresh nonce, the origin and
-// the pin, and the dashboard answers with its own HMAC before Remote Host saves anything.
+// The secret never crosses the wire: Remote Connect proves it holds it with an HMAC bound to a fresh nonce, the origin and
+// the pin, and the dashboard answers with its own HMAC before Remote Connect saves anything.
 import { createHash, createHmac } from "node:crypto";
 import { isIP } from "node:net";
 
@@ -57,14 +57,14 @@ export const pairLink = (code: string) => "remote-host://pair?k=" + code;
 const mac = (secret: Buffer, label: string, nonce: string, origin: string, pin: string | undefined) =>
   createHmac("sha256", secret).update(`${label}|${nonce}|${origin}|${pin ?? ""}`).digest("base64url");
 
-/** Sent by Remote Host: it holds the secret, bound to this connection's nonce, the code's origin and the pin it pinned. */
+/** Sent by Remote Connect: it holds the secret, bound to this connection's nonce, the code's origin and the pin it pinned. */
 export const enrollId = (secret: Buffer, nonce: string, origin: string, pin: string | undefined) => mac(secret, "remote-enroll-id-v2", nonce, origin, pin);
 /** Sent back with the credential: this server holds the secret too. */
 export const enrollProof = (secret: Buffer, nonce: string, origin: string, pin: string | undefined) => mac(secret, "remote-enroll-proof-v2", nonce, origin, pin);
 
 /**
- * Whether Remote Host may pin this origin's key: https on this network only, as apps/desktop/src/tls.rs `pinnable`
- * decides. A code for any other origin carries no pin, and Remote Host then needs a certificate Windows trusts.
+ * Whether Remote Connect may pin this origin's key: https on this network only, as apps/desktop/src/tls.rs `pinnable`
+ * decides. A code for any other origin carries no pin, and Remote Connect then needs a certificate Windows trusts.
  */
 export function pinnable(origin: string) {
   let url: URL;

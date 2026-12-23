@@ -3,7 +3,7 @@ name = "remote-host-view"
 version = "0.1.0"
 edition = "2024"
 publish = false
-description = "The Remote Host window, drawn natively with Kumo: views and behavior, with the host's commands behind a trait."
+description = "The Remote Connect window, drawn natively with Kumo: views and behavior, with the host's commands behind a trait."
 
 [dependencies]
 remote-ui = { path = "../../../packages/remote-ui" }

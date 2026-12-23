@@ -1,6 +1,6 @@
 // Windows permission prompts of a device, through the helper installed on it (apps/desktop/helper, docs/uac-internals.md).
 //
-// The helper and this server talk through Remote Host, which can only pass sealed records on or lose them. The server
+// The helper and this server talk through Remote Connect, which can only pass sealed records on or lose them. The server
 // checks who may do what. The helper checks the prompt on screen, and nothing older than a few seconds counts there.
 // Prompts and their pictures are kept in memory only.
 import { createHash } from "node:crypto";
@@ -34,7 +34,7 @@ export type UacHooks = {
   closed(prompt: Prompt, outcome: Outcome): void;
 };
 
-/** The code that proves the key relayed by Remote Host is the installed helper's (enrollment.rs code). */
+/** The code that proves the key relayed by Remote Connect is the installed helper's (enrollment.rs code). */
 export function enrollmentCode(device: string, server: Buffer, helper: Buffer) {
   const alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
   let bits = createHash("sha256").update("Remote UAC code v1\0").update(device, "ascii").update(server).update(helper).digest().readBigUInt64BE() >> 4n;
@@ -206,7 +206,7 @@ const waiting = (deviceId: string) => {
   return undefined;
 };
 
-/** Remote Host connected for this device. */
+/** Remote Connect came online for this device. */
 export function uacHost(socket: WebSocket, hooks: UacHooks): UacState {
   const send = (data: string | Buffer) => { if (socket.readyState === WebSocket.OPEN) socket.send(data); };
   const entry: UacState = {
@@ -230,7 +230,7 @@ function connect(deviceId: string, entry: UacState) {
   entry.link.start();
 }
 
-/** Remote Host's own messages: whether the helper's pipe is open, and that someone there turns the setting on. */
+/** Remote Connect's own messages: whether the helper's pipe is open, and that someone there turns the setting on. */
 export function uacMessage(deviceId: string, entry: UacState, m: { op: string; up?: unknown }) {
   if (m.op === "uac-link") {
     entry.up = m.up === true;
@@ -250,7 +250,7 @@ export function uacFrame(deviceId: string, entry: UacState, record: Buffer) {
   } else entry.link?.receive(record);
 }
 
-/** Remote Host says the helper isn't installed: its keys are of no use any more. */
+/** Remote Connect says the helper isn't installed: its keys are of no use any more. */
 export function uacRemoved(deviceId: string) {
   if (!load().devices.find(x => x.id === deviceId)?.uac) return;
   update(d => { delete d.devices.find(x => x.id === deviceId)?.uac; });

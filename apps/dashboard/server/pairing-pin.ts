@@ -1,4 +1,4 @@
-// Certificate pins: how a Remote Host pairs with a dashboard whose certificate no platform trusts, such as Remote
+// Certificate pins: how a Remote Connect pairs with a dashboard whose certificate no platform trusts, such as Remote
 // Server's own self-signed one on a home network (docs/security.md#pairing-and-device-credentials). The pairing code
 // carries the pin (pairing-code.ts).
 //

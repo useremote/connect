@@ -71,6 +71,7 @@ fn signed_release_fixtures() {
 
     let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
     let asset_api = format!("https://api.github.com/repos/{}/releases/assets/", f.repo);
+    let records = format!("https://api.github.com/repos/{}/contents/", f.repo);
     let mut failures: Vec<String> = Vec::new();
     for case in &f.cases {
         let release: GitHubRelease = serde_json::from_value(case.release.clone()).unwrap();
@@ -91,10 +92,15 @@ fn signed_release_fixtures() {
         let mut line = format!("{:<34} verify={outcome}", case.name);
         if outcome != case.verify { fail(&mut failures, &case.name, format!("verify gave {outcome:?}, expected {:?}", case.verify)); }
         let (agent, prefix) = if case.server { ("Remote-server", "remote-server-update-") } else { ("Remote-host", "remote-update-") };
+        let accepts = |r: &reqwest::Recorded, kind: &str| r.headers.iter().any(|(k, v)| k == "Accept" && v == kind);
         let check_requests = |stage: &str, failures: &mut Vec<String>| {
-            for r in reqwest::fake::requests() {
+            // The log keeps verify's one request, for the record, before the download's.
+            for r in reqwest::fake::requests().into_iter().skip(usize::from(stage != "verify")) {
                 if !r.https_only || r.user_agent.as_deref() != Some(agent) || r.bearer.as_deref() != Some(f.token.as_str())
-                    || !r.url.starts_with(&asset_api) || !r.headers.iter().any(|(k, v)| k == "Accept" && v == "application/octet-stream") {
+                    || !match stage {
+                        "verify" => r.url == format!("{records}{}.json?ref=updates", release.tag_name) && accepts(&r, "application/vnd.github.raw+json"),
+                        _ => r.url.starts_with(&asset_api) && accepts(&r, "application/octet-stream"),
+                    } {
                     failures.push(format!("{}: {stage} made an unexpected request {r:?}", case.name));
                 }
             }

@@ -339,7 +339,7 @@ async function checkPublicUrl(ctx: Context): Promise<Check> {
   if (r.state === "connected") return { ...base, status: "pass", detail: `${settings.publicUrl} answered in ${Date.now() - started} ms` };
   if (r.state === "failed") return { ...base, status: "fail", detail: r.detail.replace(/\.$/, "") };
   // Only a browser gets past a sign-in page, so what counts is that someone's did before.
-  if (verified(ctx.dataDir) === settings.publicUrl) return { ...base, status: "pass", detail: `${r.by} asks people to sign in first. Remote Host on other computers needs ${HOST_PATHS} let through` };
+  if (verified(ctx.dataDir) === settings.publicUrl) return { ...base, status: "pass", detail: `${r.by} asks people to sign in first. Remote Connect on other computers needs ${HOST_PATHS} let through` };
   return { ...base, status: "fail", detail: `${settings.publicUrl} was never seen to reach this server, because ${r.by} asks for a sign-in first. Connect it again in Remote Server settings` };
 }
 

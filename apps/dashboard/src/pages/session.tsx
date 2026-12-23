@@ -151,7 +151,7 @@ export function SessionPage({ id, requestedAccess = defaultConnectAccess }: { id
   });
   useEffect(() => {
     if (!cold) return;
-    toasts.add({ title: `${deviceById(id)?.name} is offline`, description: "You can connect once it is on and Remote Host is running.", timeout: 8000 });
+    toasts.add({ title: `${deviceById(id)?.name} is offline`, description: "You can connect once it is on and Remote Connect is running.", timeout: 8000 });
     navigate(`/devices/${id}`, { replace: true });
   }, []);
   const holdTimer = useRef<ReturnType<typeof setTimeout> | null>(null);

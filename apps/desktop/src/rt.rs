@@ -5,7 +5,7 @@ pub use tokio::task::JoinHandle;
 
 fn runtime() -> &'static tokio::runtime::Runtime {
     static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
-    RUNTIME.get_or_init(|| tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("Remote Host could not start its runtime"))
+    RUNTIME.get_or_init(|| tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("Remote Connect could not start its runtime"))
 }
 
 pub fn spawn<F>(future: F) -> JoinHandle<F::Output>

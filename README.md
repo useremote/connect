@@ -1,7 +1,7 @@
 <p align="center"><img src="docs/assets/useremote-wordmark.svg" alt="useremote" width="320"></p>
 
 <p align="center">
-  <a href="https://github.com/useremote/remote/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/useremote/remote?label=release&style=flat-square"></a>
+  <a href="https://github.com/useremote/remote/releases/latest"><img alt="Remote Connect release" src="https://img.shields.io/github/v/release/useremote/remote?filter=connect-v*&label=release&style=flat-square"></a>
   <a href="https://github.com/useremote/remote/actions/workflows/ci.yml"><img alt="CI workflow" src="https://img.shields.io/github/actions/workflow/status/useremote/remote/ci.yml?branch=main&label=build&style=flat-square"></a>
   <a href="https://github.com/useremote/remote/actions/workflows/security.yml"><img alt="Security workflow" src="https://img.shields.io/github/actions/workflow/status/useremote/remote/security.yml?branch=main&label=security%20scans&style=flat-square"></a>
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-97CA00?style=flat-square"></a>
@@ -16,7 +16,13 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/useremote/remote/releases/latest"><b>Download Remote Server and Remote Host</b></a>
+  <a href="https://github.com/useremote/remote/releases/download/connect-v1.0.0/Connect-Setup-1.0.0-x64.exe"><img alt="Download Remote Connect, for each PC you want to control" src="https://img.shields.io/badge/Download-Remote%20Connect-0B62D6?style=for-the-badge"></a>
+  &nbsp;
+  <a href="https://github.com/useremote/remote/releases/download/server-v1.0.0/Server-Setup-1.0.0-x64.exe"><img alt="Download Remote Server, for one computer that stays on" src="https://img.shields.io/badge/Download-Remote%20Server-6E40C9?style=for-the-badge"></a>
+</p>
+
+<p align="center">
+  <b>Remote Connect</b> goes on each PC you want to control. <b>Remote Server</b> goes on one computer that stays on.
 </p>
 
 ---
@@ -26,19 +32,19 @@
 **Remote** is a self-hosted remote desktop product made of three parts:
 
 - **Dashboard.** A web app and Node server you run yourself. It lists your computers, decides who may connect and how, and relays the stream to a browser.
-- **Remote Host.** A Windows desktop app (Rust, with a native Kumo window) that runs on each computer you want to reach. The person at that computer can always narrow what the dashboard allows.
+- **Remote Connect.** A Windows desktop app (Rust, with a native Kumo window) that runs on each computer you want to reach. The person at that computer can always narrow what the dashboard allows.
 - **Engine.** A headless C++ capture and encode process, a fork of [Moonlight Web](https://github.com/linckosz/moonlight-web), that the host app starts only while someone is streaming.
 
 The host app connects **out** to the dashboard over an authenticated WebSocket, so the computers need no inbound ports. The dashboard relays video, audio and checked input between the host and the viewer's browser.
 
 ## Install
 
-Two kinds of computer: **the server**, one that stays on (usually at home), and **each Windows computer you want to control**. Both downloads are on the [latest release](https://github.com/useremote/remote/releases/latest).
+Two kinds of computer: **the server**, one that stays on (usually at home), and **each Windows computer you want to control**. Each app has its own [releases](https://github.com/useremote/remote/releases).
 
-1. On the server, install **Remote Server** (`Remote-Server_<version>_x64-setup.exe`), open it, choose **Start Remote Server**, then **Done**. To use it from other computers at home, open Settings, turn on **Let devices on my home network connect directly** and choose **Save changes**. For access from anywhere, connect [your own domain](docs/server.md).
+1. On the server, install [**Remote Server**](https://github.com/useremote/remote/releases/download/server-v1.0.0/Server-Setup-1.0.0-x64.exe), open it, choose **Start Remote Server**, then **Done**. To use it from other computers at home, open Settings, turn on **Let devices on my home network connect directly** and choose **Save changes**. For access from anywhere, connect [your own domain](docs/server.md).
 2. Choose **Open dashboard** and create the owner account. At home the browser warns once about the server's own certificate.
-3. On each computer you want to control, install **Remote Host** (`Remote-Host_<version>_x64-setup.exe`).
-4. In the dashboard choose **Add device**. Choose **Pair on this device**, or copy the pairing code and paste it under **Pair** in Remote Host.
+3. On each computer you want to control, install [**Remote Connect**](https://github.com/useremote/remote/releases/download/connect-v1.0.0/Connect-Setup-1.0.0-x64.exe).
+4. In the dashboard choose **Add device**. Choose **Pair on this device**, or copy the pairing code and paste it under **Pair** in Remote Connect.
 
 Both apps check for signed updates. Details are in [docs/server.md](docs/server.md).
 
@@ -88,7 +94,7 @@ npm run server -- setup
 npm run server -- start
 ```
 
-Remote Host needs Windows with Visual Studio Build Tools (C++ workload), CMake and rustup:
+Remote Connect needs Windows with Visual Studio Build Tools (C++ workload), CMake and rustup:
 
 ```sh
 npm run host                  # builds the engine and the app
@@ -115,7 +121,7 @@ The dashboard binds to loopback by default (every interface, over HTTPS, only in
 - [Security](docs/security.md)
 - [Streaming engine](docs/engine.md)
 - [Dashboard app](apps/dashboard/README.md)
-- [Remote Host](apps/desktop/README.md)
+- [Remote Connect](apps/desktop/README.md)
 
 ## Streaming engine and attribution
 

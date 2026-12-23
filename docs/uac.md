@@ -13,8 +13,8 @@ It is off by default. Turn it on only if you trust everyone who controls your Re
 
 You need to be at the computer, with nobody connected to it.
 
-1. On Home in Remote Host, set **Maximum access** to **Administrative**.
-2. Restart Remote Host, open **Settings**, turn on **Answer Windows permission prompts remotely** and choose **Yes** when Windows asks. A window shows a 12-character code.
+1. On Home in Remote Connect, set **Maximum access** to **Administrative**.
+2. Restart Remote Connect, open **Settings**, turn on **Answer Windows permission prompts remotely** and choose **Yes** when Windows asks. A window shows a 12-character code.
 3. In the dashboard, open that device, choose **Enter code** and type it in. The code expires after 30 minutes.
 
 If the dashboard refuses a code you typed correctly, turn the setting off right away. Something on that computer may be tampering with it.
@@ -34,6 +34,6 @@ If all four work, it's set up correctly.
 
 ## Turn it off
 
-Switch the setting off in Remote Host and choose **Yes** when Windows asks. Choosing a lower level or uninstalling Remote Host turns it off too. After updating Remote Host, turn it off and on again to update this part.
+Switch the setting off in Remote Connect and choose **Yes** when Windows asks. Choosing a lower level or uninstalling Remote Connect turns it off too. After updating Remote Connect, turn it off and on again to update this part.
 
 How it works and what it protects against: [uac-internals.md](uac-internals.md).

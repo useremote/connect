@@ -62,7 +62,7 @@ impl Drop for Engine {
 impl Engine {
     pub(super) async fn replace(old: Option<Self>, id: &str, allowed: Permissions, granted: &str, options: &str,
         out: mpsc::Sender<Frame>) -> Result<Self, String> {
-        const SETTINGS: &str = "The dashboard asked for a stream this version can't make. Update Remote Host and the dashboard.";
+        const SETTINGS: &str = "The dashboard asked for a stream this version can't make. Update Remote Connect and the dashboard.";
         let mut tune = None;
         if let Some(mut old) = old {
             tune = old.tune.take();

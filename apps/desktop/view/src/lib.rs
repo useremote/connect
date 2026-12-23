@@ -1,4 +1,4 @@
-//! The Remote Host window, drawn natively with Kumo (kumo-native). It holds what the window shows and does; the
+//! The Remote Connect window, drawn natively with Kumo (kumo-native). It holds what the window shows and does; the
 //! host's commands sit behind [`Host`], called off the window thread through [`Spawn`], so the same views run in
 //! the app and in tests with fixtures.
 //!
@@ -921,7 +921,7 @@ impl HostView {
                 if let Ok(v) = &r {
                     self.status_from(v.clone());
                 } else if let Err(e) = r {
-                    self.fail("Couldn't update Remote Host", e);
+                    self.fail("Couldn't update Remote Connect", e);
                 }
                 self.updates.installing = false;
                 self.updates.log_open = false;
@@ -1055,7 +1055,7 @@ impl HostView {
                     Ok(v) => {
                         self.status_from(v);
                         if apply {
-                            self.tell("Saved. Restart Remote Host to apply it.");
+                            self.tell("Saved. Restart Remote Connect to apply it.");
                         }
                     }
                     Err(e) => self.level.offer_error = e,
@@ -1069,7 +1069,7 @@ impl HostView {
                         self.level.open = false;
                         self.focus_level(ctl);
                         if raising {
-                            self.tell("Saved. Restart Remote Host to apply it.");
+                            self.tell("Saved. Restart Remote Connect to apply it.");
                         } else {
                             self.tell("Saved. It applies now, also to people who are connected.");
                             // A lower level is a good moment to take the driver away again, when one is installed.

@@ -28,7 +28,7 @@ pub fn remember_dashboard(origin: &str) {
 }
 
 pub fn markdown(s: &Status, checks: &[Check], log: &[String]) -> String {
-    let mut out = String::from("# Remote Host report\n\nWhat I was trying to do: \n\n## Problem\n\n");
+    let mut out = String::from("# Remote Connect report\n\nWhat I was trying to do: \n\n## Problem\n\n");
     let problems: Vec<&String> = [&s.link.engine_problem, &s.link.problem, &s.settings_problem].into_iter().flatten().collect();
     if problems.is_empty() { out.push_str("No problem shown right now.\n"); }
     for problem in problems { out.push_str(&format!("- {problem}\n")); }
@@ -47,7 +47,7 @@ pub fn markdown(s: &Status, checks: &[Check], log: &[String]) -> String {
     out.push_str("\n## Versions\n\n");
     let engine = s.engine_version.as_deref().map_or("not found", |e| &e[..12]);
     for (name, value) in [
-        ("Remote Host", format!("{} ({})", crate::VERSION, s.build_channel)),
+        ("Remote Connect", format!("{} ({})", crate::VERSION, s.build_channel)),
         ("Engine", engine.into()),
         ("Windows", platform::os_name().unwrap_or_else(|| std::env::consts::OS.into())),
         ("Dashboard protocol", s.link.dashboard_protocol.map_or("not connected yet".into(), |p| format!("{p}, this app {}", bridge::BRIDGE_PROTOCOL))),

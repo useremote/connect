@@ -266,7 +266,7 @@ pub fn choices(dir: Option<&Path>) -> Choices {
 pub fn save(dir: Option<&Path>, choices: Choices) -> Result<(), String> {
     static SAVE: Mutex<()> = Mutex::new(());
     let _save = SAVE.lock().unwrap_or_else(|e| e.into_inner());
-    let dir = dir.ok_or("Remote Host cannot locate its settings.")?;
+    let dir = dir.ok_or("Remote Connect cannot locate its settings.")?;
     let file = File { dashboard: choices.dashboard, mode: choices.mode.name() };
     let write = || -> Result<(), Box<dyn std::error::Error>> {
         fs::create_dir_all(dir)?;
@@ -512,7 +512,7 @@ fn restart_with(system: &dyn System, instance: Option<String>, elevate: impl FnO
     if !matches!(before, Driver::Failed(_)) {
         return Err(before.reason().unwrap_or("The virtual display driver is working.").into());
     }
-    let id = instance.filter(|id| valid_instance(id)).ok_or("Remote Host can't find the virtual display driver's device.")?;
+    let id = instance.filter(|id| valid_instance(id)).ok_or("Remote Connect can't find the virtual display driver's device.")?;
     match elevate(&id)? {
         0 | 3010 => {}
         1223 => return Err("Administrator approval was declined.".into()),
@@ -527,7 +527,7 @@ fn restart_with(system: &dyn System, instance: Option<String>, elevate: impl FnO
     match system.driver() {
         Driver::Ready => Ok(state(system)),
         Driver::NeedsRestart => Err(Driver::NeedsRestart.reason().unwrap_or_default().into()),
-        Driver::Failed(_) => Err("The virtual display driver failed again. Restart this computer, or reinstall the driver in Remote Host settings.".into()),
+        Driver::Failed(_) => Err("The virtual display driver failed again. Restart this computer, or reinstall the driver in Remote Connect settings.".into()),
         other => Err(other.reason().unwrap_or_default().into()),
     }
 }

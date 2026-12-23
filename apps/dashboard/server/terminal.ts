@@ -101,7 +101,7 @@ function unavailable(d: AuthData, deviceId: string): { status: number; reason: s
     return { status: 409, reason: "The computer is offline. It may be turned off, locked or disconnected in Remote on the computer." };
   const level = link.health?.level;
   if (!link.terminalAvailable && (level === "view" || level === "control"))
-    return { status: 409, reason: `This computer allows ${level === "view" ? "View only" : "Control"} at most. Change it in Remote Host on that computer.` };
+    return { status: 409, reason: `This computer allows ${level === "view" ? "View only" : "Control"} at most. Change it in Remote Connect on that computer.` };
   if (!link.terminalAvailable) return { status: 409, reason: "The terminal is turned off on the computer. Someone there can allow it in Remote, under Remote terminal." };
 }
 

@@ -1,4 +1,4 @@
-//! Remote Server updates itself with the verified updater it shares with Remote Host (packages/update). The installer
+//! Remote Server updates itself with the verified updater it shares with Remote Connect (packages/update). The installer
 //! is downloaded and checked first; then the server is stopped, its data is backed up and the installer runs, which
 //! starts the server again. If the backup or starting the installer fails, the server is started again and nothing is
 //! installed. A copy of the app outside the install folder runs the installer, so a failed install reopens the app,
@@ -15,7 +15,7 @@ const VERSION: &str = env!("REMOTE_VERSION");
 /// The installer the last check offered.
 static FOUND: Mutex<Option<Installer>> = Mutex::new(None);
 
-/// The release key sets embedded at build time, as Remote Host embeds them.
+/// The release key sets embedded at build time, as Remote Connect embeds them.
 fn trust() -> Trust<'static> {
     Trust {
         stable: Trust::pins(option_env!("REMOTE_RELEASE_PUBLIC_KEY"), option_env!("REMOTE_RELEASE_MLDSA65_PUBLIC_KEY")),
