@@ -4,7 +4,7 @@
   <a href="https://github.com/useremote/remote/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/useremote/remote?label=release&style=flat-square"></a>
   <a href="https://github.com/useremote/remote/actions/workflows/ci.yml"><img alt="CI workflow" src="https://img.shields.io/github/actions/workflow/status/useremote/remote/ci.yml?branch=main&label=build&style=flat-square"></a>
   <a href="https://github.com/useremote/remote/actions/workflows/security.yml"><img alt="Security workflow" src="https://img.shields.io/github/actions/workflow/status/useremote/remote/security.yml?branch=main&label=security%20scans&style=flat-square"></a>
-  <a href="LICENSE"><img alt="License" src="https://img.shields.io/github/license/useremote/remote?style=flat-square"></a>
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-97CA00?style=flat-square"></a>
   <a href="https://github.com/useremote/remote/commits/main"><img alt="Last commit" src="https://img.shields.io/github/last-commit/useremote/remote/main?style=flat-square"></a>
   <img alt="Languages: Rust and TypeScript" src="https://img.shields.io/badge/language-Rust%20%2B%20TypeScript-B7410E?style=flat-square">
   <img alt="Platform: Windows" src="https://img.shields.io/badge/platform-Windows-0078D4?style=flat-square">
