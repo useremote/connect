@@ -337,13 +337,6 @@ pub struct Report {
     pub text: Option<String>,
 }
 
-/// What the banner on Home says, and what helps.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Problem {
-    pub title: &'static str,
-    pub detail: String,
-}
-
 /// The whole window's state.
 pub struct HostView {
     host: Arc<dyn Host>,
@@ -513,14 +506,15 @@ impl HostView {
         });
     }
 
-    fn tell(&mut self, title: impl Into<String>, description: Option<String>) {
+    fn tell(&mut self, title: impl Into<String>) {
         self.next_toast += 1;
-        self.toasts.push(Toast { id: self.next_toast, title: title.into(), description, error: false, until: Some(Instant::now() + TOAST_TIME) });
+        self.toasts.push(Toast { id: self.next_toast, title: title.into(), description: None, error: false, until: Some(Instant::now() + TOAST_TIME) });
     }
 
     fn fail(&mut self, title: impl Into<String>, error: impl Into<String>) {
         self.next_toast += 1;
-        self.toasts.push(Toast { id: self.next_toast, title: title.into(), description: Some(error.into()), error: true, until: None });
+        let title = format!("{}. {}", title.into(), error.into());
+        self.toasts.push(Toast { id: self.next_toast, title, description: None, error: true, until: None });
     }
 
     /// Reads the status, one read at a time, so an older answer never lands after a newer one.
@@ -583,9 +577,9 @@ impl HostView {
         if let Some(was) = was {
             if was != s.streaming {
                 if s.streaming {
-                    self.tell("Someone is viewing this computer", s.viewer.as_ref().map(|v| format!("{v} connected.")));
+                    self.tell(format!("{} is viewing this computer", s.viewer.as_deref().unwrap_or("Someone")));
                 } else {
-                    self.tell("Viewing ended", Some("No one is viewing this computer now.".into()));
+                    self.tell("Nobody is viewing this computer now");
                 }
             }
         }
@@ -658,16 +652,13 @@ impl HostView {
 
     /// What stands in the way right now, the most urgent first. The emergency lock has its own banner, and after
     /// Disconnect the status and the button at the top say it.
-    pub fn problem(&self) -> Option<Problem> {
+    pub fn problem(&self) -> Option<String> {
         let s = self.status.as_ref().filter(|s| !s.locked && !s.held)?;
-        let problem = |title, detail: &str| Some(Problem { title, detail: detail.into() });
         if let Some(e) = &s.engine_problem {
-            return problem("This computer couldn't share its screen", e);
+            return Some(format!("This computer couldn't share its screen. {e}"));
         }
-        if let Some(e) = &s.problem {
-            return problem(if s.paired { "Not connected to your dashboard" } else { "This computer isn't paired any more" }, e);
-        }
-        s.settings_problem.as_ref().and_then(|e| problem("Settings need a look", e))
+        // These name the dashboard, the pairing or the setting themselves.
+        s.problem.clone().or_else(|| s.settings_problem.clone())
     }
 
     /// Releases offered for install by the last check.
@@ -815,7 +806,7 @@ impl HostView {
                     Ok(v) => {
                         self.status_from(v);
                         if let Some(s) = success {
-                            self.tell(s, None);
+                            self.tell(s);
                         }
                     }
                     Err(e) => {
@@ -829,7 +820,7 @@ impl HostView {
                 match r {
                     Ok(v) => {
                         self.status_from(v);
-                        self.tell("All connections are blocked", Some("Nobody can connect until you unlock this computer here.".into()));
+                        self.tell("All connections are blocked until you unlock this computer");
                     }
                     Err(e) => {
                         self.fail("Connections are blocked for now, but that wasn't saved", e);
@@ -843,7 +834,7 @@ impl HostView {
                 match r {
                     Ok(_) => {
                         self.refresh();
-                        self.tell("Unpaired", None);
+                        self.tell("Unpaired");
                     }
                     Err(e) => self.fail("Couldn't unpair", e),
                 }
@@ -851,14 +842,14 @@ impl HostView {
             Op::EndParticipant(name) => match r {
                 Ok(v) => {
                     self.status_from(v);
-                    self.tell(format!("Disconnected {name}"), None);
+                    self.tell(format!("Disconnected {name}"));
                 }
                 Err(e) => self.fail(format!("Couldn't disconnect {name}"), e),
             },
             Op::EndTerminal => match r {
                 Ok(v) => {
                     self.status_from(v);
-                    self.tell("Terminal ended", None);
+                    self.tell("Terminal ended");
                 }
                 Err(e) => self.fail("Couldn't end the terminal", e),
             },
@@ -927,7 +918,7 @@ impl HostView {
                     if let Some(e) = result.error {
                         self.fail("Couldn't check for updates", e);
                     } else if result.releases.is_empty() {
-                        self.tell("No verified update is available", result.blocked);
+                        self.tell(result.blocked.map_or("No verified update is available".into(), |why| format!("No verified update is available. {why}")));
                     }
                 }
             }
@@ -1069,7 +1060,7 @@ impl HostView {
                     Ok(v) => {
                         self.status_from(v);
                         if apply {
-                            self.tell("Saved", Some("Restart Remote Host to apply it.".into()));
+                            self.tell("Saved. Restart Remote Host to apply it.");
                         }
                     }
                     Err(e) => self.level.offer_error = e,
@@ -1083,9 +1074,9 @@ impl HostView {
                         self.level.open = false;
                         self.focus_level(ctl);
                         if raising {
-                            self.tell("Saved", Some("Restart Remote Host to apply it.".into()));
+                            self.tell("Saved. Restart Remote Host to apply it.");
                         } else {
-                            self.tell("Saved", Some("It applies now, also to people who are connected.".into()));
+                            self.tell("Saved. It applies now, also to people who are connected.");
                             // A lower level is a good moment to take the driver away again, when one is installed.
                             self.call(Op::LevelDriver, "vdd_status", json!({}), false);
                         }
@@ -1112,9 +1103,9 @@ impl HostView {
                     }
                     Ok(res) => {
                         if res.status == "declined" {
-                            self.tell("The driver is still installed", Some("Administrator approval was declined.".into()));
+                            self.tell("The driver is still installed. Administrator approval was declined.");
                         } else {
-                            self.tell("Driver removed", (res.restart == Some(true)).then(|| "Restart Windows to finish.".into()));
+                            self.tell(if res.restart == Some(true) { "Driver removed. Restart Windows to finish." } else { "Driver removed" });
                         }
                         self.level.offer_removal = false;
                     }
@@ -1575,7 +1566,7 @@ impl HostView {
                 if let Some(text) = self.report.text.take() {
                     ctl.effect(Effect::Copy(text));
                     self.report.open = false;
-                    self.tell("Report copied", None);
+                    self.tell("Report copied");
                 }
             }
             Msg::RunChecks => self.run_checks(),

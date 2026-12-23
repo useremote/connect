@@ -323,19 +323,45 @@ pub fn fact(label: &str, value: Vec<Node>) -> Node {
     ])
 }
 
-/// A setting with a switch. `hint` is the quieter line under the label.
-pub fn setting_row<M: Clone>(cx: &mut Cx<M>, key: &str, label: &str, hint: Option<&str>, checked: bool, disabled: bool, toggle: M) -> Node {
-    if !disabled {
-        cx.on_click(key, toggle);
+/// A row around a control, as high with a button or a segmented control as with a switch. Its label brings `py-1` of its
+/// own, for when it wraps. The line above it comes on top of the 48px, so its text sits on whole pixels.
+pub fn control_row(children: Vec<Node>) -> Node {
+    div().class("flex min-h-[49px] items-center gap-4 border-t border-kumo-hairline px-4 py-1 first:min-h-12 first:border-t-0").children(children).into()
+}
+
+/// A setting with a switch. `state` is a short value or a Badge before the switch. `why` disables the switch and says
+/// why (see [`with_reason`]).
+pub fn setting_row<M: Clone>(cx: &mut Cx<M>, key: &str, label: &str, state: Option<Node>, checked: bool, why: Option<&str>, toggle: M) -> Node {
+    let mut control = switch(key, label, checked, why.is_some());
+    match why {
+        Some(why) => control = with_reason(cx, key, label, why, control),
+        None => cx.on_click(key, toggle),
     }
-    row(vec![
+    let mut c = vec![span().class("min-w-0 flex-1 py-1 text-sm").text(label).into()];
+    c.extend(state);
+    c.push(control);
+    control_row(c)
+}
+
+/// A disabled control keyed `key`, with the reason as its tooltip. Tab skips a disabled control, so the space around it
+/// takes the focus and shows the same tooltip. A screen reader finds the reason on both.
+pub fn with_reason<M: Clone>(cx: &mut Cx<M>, key: &str, label: &str, why: &str, control: Node) -> Node {
+    let stop = format!("{key}-why");
+    cx.tooltip(key, why);
+    cx.tooltip(&stop, why);
+    cx.focusable(&stop);
+    keyed(
+        &stop,
         span()
-            .class("grid min-w-0 flex-1 gap-0.5")
-            .child(span().class("text-sm").text(label))
-            .child_opt(hint.map(|h| span().class("text-sm text-kumo-subtle").text(h)))
-            .into(),
-        switch(key, label, checked, disabled),
-    ])
+            .attr("aria-label", label)
+            .class("inline-flex shrink-0 rounded-lg outline-none focus-visible:ring-2 focus-visible:ring-kumo-brand")
+            .child(control),
+    )
+}
+
+/// A short value on the right of a row.
+pub fn value(text: impl Into<String>) -> El {
+    span().class("min-w-0 max-w-[60%] truncate text-sm text-kumo-subtle tabular-nums").text(text.into())
 }
 
 /// Kumo's switch, keyed: a click toggles it.
@@ -354,15 +380,12 @@ pub fn switch(key: &str, label: &str, checked: bool, disabled: bool) -> Node {
     keyed(key, n)
 }
 
-/// A row with a label, an optional status line and actions.
-pub fn action_row(label: &str, hint: Option<&str>, actions: Vec<Node>) -> Node {
-    let mut c = vec![span()
-        .class("grid min-w-0 flex-1 gap-0.5 text-sm")
-        .child(span().text(label))
-        .child_opt(hint.filter(|h| !h.is_empty()).map(|h| span().class("text-kumo-subtle").text(h)))
-        .into()];
+/// A row with a label, an optional value on the right and actions.
+pub fn action_row(label: &str, value: Option<Node>, actions: Vec<Node>) -> Node {
+    let mut c = vec![span().class("min-w-0 flex-1 py-1 text-sm").text(label).into()];
+    c.extend(value);
     c.extend(actions);
-    row(c)
+    control_row(c)
 }
 
 /// A warning line with its icon, for a row.

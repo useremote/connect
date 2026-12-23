@@ -96,6 +96,12 @@ fn focused(h: &mut Harness) -> String {
     tree.nodes.iter().find(|(id, _)| *id == tree.focus).and_then(|(_, n)| n.label()).unwrap_or_default().to_string()
 }
 
+/// What a screen reader adds to the first control with this name.
+fn reason(h: &mut Harness, name: &str) -> Option<String> {
+    let tree = h.ui.accessibility("Remote Host");
+    tree.nodes.iter().find(|(_, n)| n.label() == Some(name) && n.is_disabled()).and_then(|(_, n)| n.description()).map(String::from)
+}
+
 /// The words on screen.
 fn words(h: &mut Harness) -> String {
     fn walk(l: &Laid, out: &mut String) {
@@ -142,7 +148,7 @@ fn a_refused_change_goes_back_and_says_why() {
     *h.host.refuse.lock().unwrap() = Some("The disk is full.".into());
     h.send(Msg::KeepAwake);
     assert!(!h.ui.app.status.as_ref().unwrap().settings.keep_awake);
-    assert_eq!(h.ui.app.toasts.last().unwrap().description.as_deref(), Some("The disk is full."));
+    assert!(h.ui.app.toasts.last().unwrap().title.ends_with("The disk is full."));
 }
 
 #[test]
@@ -353,7 +359,7 @@ fn the_level_in_effect_asks_nothing_unless_it_would_change_something() {
     assert_eq!(calls(&h, "set_level")[0]["level"], "control");
     // A higher level waits for a restart: the control shows the real one, and picking that takes the raise back.
     let mut h = Harness::new("raised");
-    assert!(words(&mut h).contains("Administrative after Remote Host restarts."));
+    assert!(words(&mut h).contains("Administrative after restart"));
     click(&mut h, "access-control");
     click(&mut h, "level-save");
     assert_eq!(calls(&h, "set_level")[0]["level"], "control");
@@ -362,7 +368,7 @@ fn the_level_in_effect_asks_nothing_unless_it_would_change_something() {
 #[test]
 fn while_someone_is_connected_the_level_only_goes_down() {
     let mut h = Harness::new("running+streaming+participants");
-    assert!(words(&mut h).contains("You can only lower it while someone is connected."));
+    assert_eq!(reason(&mut h, "Administrative").as_deref(), Some("You can only lower it while someone is connected."));
     let laid = h.ui.laid().unwrap();
     assert!(find(laid, "access-view").is_some() && find(laid, "access-administrative").is_none(), "a higher level is disabled");
     // Nor by another way in.
@@ -418,7 +424,7 @@ fn home_says_each_state_once() {
     let mut h = Harness::new("held+offline");
     assert_eq!(words(&mut h).matches("until you reconnect").count(), 1);
     let mut h = Harness::new("locked+problem+offline");
-    assert_eq!(words(&mut h).matches("unlock it here").count(), 1);
+    assert_eq!(words(&mut h).matches("until you unlock this computer").count(), 1);
     let mut h = Harness::new("problem+offline");
     let shown = words(&mut h);
     assert!(shown.contains("Not reachable.\n") && shown.contains("Can't reach the dashboard."), "{shown}");
@@ -456,4 +462,86 @@ fn every_dialog_can_be_answered_in_the_smallest_window() {
         let (_, y) = find(h.ui.laid().unwrap(), last).unwrap();
         assert!(y < 400.0, "{last} is out of reach at {y}");
     }
+}
+
+/// A control that can't be used says why to the mouse, to the keyboard, which skips the control itself, and to a
+/// screen reader.
+#[test]
+fn the_reason_a_control_is_off_can_be_reached() {
+    const LESS: &str = "While someone is connected you can only allow less, so a remote person can't give themselves more access.";
+    const LATER: &str = "You can't change this while someone is connected.";
+    const WATCH: &str = "Off, because people may only watch. Change Maximum access on Home.";
+    // One of each kind of control, as drawing each takes the time a tooltip does.
+    let drawn = |flags: &str, key: &str| [("settings+streaming", "terminal"), ("settings+streaming", "files-way"), ("running+streaming", "edit-device")].contains(&(flags, key));
+    for (flags, key, name, why) in [
+        ("settings+streaming", "terminal", "Remote terminal with your Windows account", "Needs Administrative as the maximum access on Home."),
+        ("settings+admin+streaming", "terminal", "Remote terminal with your Windows account", LESS),
+        ("settings+streaming", "files-way", "From this computer", LESS),
+        ("settings+streaming", "channel", "Stable", LATER),
+        ("settings+streaming", "shortcut", "Change", LATER),
+        ("settings+streaming", "driver-change", "Uninstall", LATER),
+        ("settings+view", "clipboard", "Copy and paste", WATCH),
+        ("settings+view", "power", "Restart, sleep or shut down this computer", WATCH),
+        ("settings+temporary", "ask-first", "Ask me before each connection", "Always on while this computer is paired for a limited time."),
+        ("settings+admin+offline", "prompts", "Answer Windows permission prompts remotely", "Connect to the dashboard first."),
+        ("running+streaming", "edit-device", "Edit device", LATER),
+        ("locked", "power", "Start connections to this computer", "Unlock this computer first."),
+    ] {
+        let mut h = Harness::new(flags);
+        h.send(Msg::Advanced);
+        h.ui.resize((960.0, 4000.0), 1.0);
+        assert_eq!(reason(&mut h, name).as_deref(), Some(why), "{flags}: {name}");
+        assert!(!words(&mut h).contains(why), "{flags}: {name} says it only when asked");
+        // The mouse, over the control.
+        let stop = format!("{key}-why");
+        let (x, y) = find(h.ui.laid().unwrap(), &stop).unwrap_or_else(|| panic!("no {stop}"));
+        h.ui.input(Input::Move(x, y));
+        assert!(!drawn(flags, key) || shows_a_tooltip(&mut h), "{flags}: nothing over {key}");
+        // The keyboard.
+        h.ui.input(Input::Move(1.0, 3000.0));
+        assert!(!drawn(flags, key) || !shows_a_tooltip(&mut h), "{flags}: a tooltip away from {key}");
+        for _ in 0..60 {
+            let tree = h.ui.accessibility("Remote Host");
+            let at = &tree.nodes.iter().find(|(id, _)| *id == tree.focus).unwrap().1;
+            if at.description() == Some(why) && find(h.ui.laid().unwrap(), &stop).is_some_and(|c| near(at, c)) {
+                break;
+            }
+            press(&mut h, Key::Tab);
+        }
+        let tree = h.ui.accessibility("Remote Host");
+        let at = &tree.nodes.iter().find(|(id, _)| *id == tree.focus).unwrap().1;
+        assert_eq!(at.description(), Some(why), "{flags}: Tab doesn't reach {key}");
+        assert!(!drawn(flags, key) || shows_a_tooltip(&mut h), "{flags}: nothing at {key} with the keyboard");
+    }
+    // Some options are off: the one in effect says why.
+    let mut h = Harness::new("running+streaming");
+    let tree = h.ui.accessibility("Remote Host");
+    let control = &tree.nodes.iter().find(|(_, n)| n.label() == Some("Control")).unwrap().1;
+    assert_eq!(control.description(), Some("You can only lower it while someone is connected."));
+}
+
+/// Whether the node is the control around this point.
+fn near(n: &remote_ui::kumo_native::accesskit::Node, (x, y): (f32, f32)) -> bool {
+    n.bounds().is_some_and(|b| b.x0 <= x as f64 && x as f64 <= b.x1 && b.y0 <= y as f64 && y as f64 <= b.y1)
+}
+
+/// Waits as long as a tooltip does, then whether drawing the window again changes it.
+fn shows_a_tooltip(h: &mut Harness) -> bool {
+    let mut pm = remote_ui::kumo_native::tiny_skia::Pixmap::new(960, 4000).unwrap();
+    h.ui.render(&mut pm);
+    let before = pm.data().to_vec();
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    h.ui.tick();
+    h.ui.render(&mut pm);
+    pm.data() != before
+}
+
+#[test]
+fn a_test_that_failed_says_what_is_wrong_on_its_one_line() {
+    let mut h = Harness::new("home");
+    h.send(Msg::ChecksOpen(true));
+    let shown = words(&mut h);
+    assert!(shown.contains("Virtual display driver: Windows stopped the driver\n"), "{shown}");
+    assert!(shown.contains("Streaming engine: The engine is older than this app\n"), "{shown}");
+    assert!(shown.contains("Dashboard reachable\n") && !shown.contains("answered in 42 ms") && !shown.contains("Not needed"), "{shown}");
 }
