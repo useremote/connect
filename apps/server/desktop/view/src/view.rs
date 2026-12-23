@@ -11,7 +11,11 @@ use remote_ui::{
 };
 
 const DIALOG: &str = "max-h-[calc(100dvh-4rem)] overflow-y-auto grid gap-6 p-8";
+/// Characters of an address that fit beside its label in the smallest window.
+const ADDRESS_LINE: usize = 34;
 const MAIN: &str = "grid min-h-0 flex-1 grid-cols-1 content-start gap-6 overflow-y-auto px-8 pt-6 pb-8";
+/// How the dashboard is reached from outside the home network.
+const ANYWHERE: &str = "To open it from anywhere, point a Cloudflare Tunnel, Tailscale or your own proxy at this address.";
 /// `.settings-width`: one column of at most 800px, centered, with the scrollbar's room on both sides.
 const NARROW: &str = "grid-cols-[minmax(0,800px)] justify-center";
 
@@ -41,6 +45,19 @@ fn fact(label: &str, value: Vec<Node>, action: Option<Node>) -> Node {
     ];
     c.extend(action);
     control_row(c)
+}
+
+/// An address in full. The layout breaks lines only at spaces, so a long one is split after a dot, a dash or a slash.
+fn address_text(address: &str) -> Node {
+    let mut parts: Vec<Node> = vec![];
+    let mut rest = address;
+    while let Some((limit, _)) = rest.char_indices().nth(ADDRESS_LINE) {
+        let cut = rest[..limit].rfind(['.', '-', '/']).map_or(limit, |i| i + 1);
+        parts.push(span().text(&rest[..cut]).into());
+        rest = &rest[cut..];
+    }
+    parts.push(span().text(rest).into());
+    div().class("flex min-w-0 flex-wrap text-sm tabular-nums").children(parts).into()
 }
 
 fn action_row(cx: &mut Cx<Msg>, label: &str, value: Option<String>, actions: Vec<Node>) -> Node {
@@ -252,9 +269,11 @@ fn about(v: &ServerView, cx: &mut Cx<Msg>, version: &str) -> Vec<Node> {
             btn("update", button("Check for updates").loading(busy).disabled(busy))
         }
     };
-    let mut value: Vec<Node> = vec![span().class("tabular-nums").text(version).into()];
-    value.extend(state.map(|s| span().attr("role", "status").class("text-kumo-subtle").text(s).into()));
-    vec![fact("Remote Server", value, Some(action))]
+    let value = div()
+        .class("grid min-w-0 flex-1 gap-0.5 py-1")
+        .child(span().class("tabular-nums").text(version))
+        .child_opt(state.map(|s| span().attr("role", "status").class("text-kumo-subtle").text(s)));
+    vec![fact("Remote Server", vec![value.into()], Some(action))]
 }
 
 // ------------------------------------------------------------------ overview
@@ -382,12 +401,17 @@ fn overview(v: &ServerView, cx: &mut Cx<Msg>, s: &Status) -> Vec<Node> {
         status.push(dot(running && v.power.is_none()).into());
     }
     status.push(span().attr("role", "status").text(state).into());
-    let mut origin: Vec<Node> = vec![span().class("min-w-0 truncate tabular-nums").text(if s.origin.is_empty() { "No address" } else { &s.origin }).into()];
+    let mut origin: Vec<Node> = vec![address_text(if s.origin.is_empty() { "No address" } else { &s.origin })];
     if !s.origin.is_empty() {
         origin.push(copy_button(v, cx, "origin", &s.origin));
     }
     let open = btn("open-dashboard", button("Open dashboard").icon("arrow-square-out").disabled(!running));
-    let mut dash = vec![fact("Status", status, None), fact("Dashboard", origin, Some(open))];
+    // The button goes under the address where both don't fit.
+    let dashboard = div()
+        .class("flex min-w-0 flex-1 flex-wrap items-center gap-x-4 gap-y-2 text-sm max-sm:py-1.5")
+        .child(div().class("flex max-w-full min-w-0 grow items-center gap-2").children(origin))
+        .child(open);
+    let mut dash = vec![fact("Status", status, None), fact("Dashboard", vec![dashboard.into()], None)];
     if let Some(code) = &s.setup_code {
         dash.push(setup_code(v, cx, code));
     }
@@ -433,7 +457,7 @@ fn setup(v: &ServerView, cx: &mut Cx<Msg>, c: &ConfigInfo) -> Node {
         let mut rows = vec![row(vec![
             span()
                 .class("flex min-w-0 flex-1 items-center gap-1")
-                .child(span().class("min-w-0 truncate text-sm tabular-nums").text(r.origin.clone()))
+                .child(address_text(&r.origin))
                 .child(copy_button(v, cx, "setup-origin", &r.origin))
                 .into(),
             btn("setup-open", primary("Open dashboard").icon("arrow-square-out")),
@@ -459,7 +483,7 @@ fn setup(v: &ServerView, cx: &mut Cx<Msg>, c: &ConfigInfo) -> Node {
             action_row(cx, "Runs on this computer at", Some(local), vec![]),
             setting_row(cx, "setup-startup", sign_in, !v.setup.manual_start, Msg::SetupAtSignIn),
         ]));
-        items.push(el("p").class("m-0 text-sm text-kumo-subtle").text("To open it from anywhere, point your own domain at that address. Remote Server finds the link by itself.").into());
+        items.push(el("p").class("m-0 text-sm text-kumo-subtle").text(format!("{ANYWHERE} The link shows up in Settings.")).into());
         cx.on_click("setup-go", Msg::SetupGo);
         items.push(
             div()
@@ -674,7 +698,7 @@ fn address(v: &ServerView, cx: &mut Cx<Msg>, c: &ConfigInfo) -> Vec<Node> {
     if !connected && found.is_empty() {
         rows.push(row(vec![span()
             .class("min-w-0 flex-1 text-sm text-kumo-subtle")
-            .text("To open it from anywhere, point a Cloudflare Tunnel, Tailscale or your own proxy at this address. The link shows up here.")
+            .text(format!("{ANYWHERE} The link shows up here."))
             .into()]));
     }
     // A link already decides who reaches the server.

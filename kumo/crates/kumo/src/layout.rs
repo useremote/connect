@@ -105,6 +105,15 @@ pub struct BoxPaint {
     pub color: Color,
 }
 
+impl BoxPaint {
+    /// Whether an outer shadow would be seen inside the box: it has one and no solid fill over it.
+    pub fn shadow_shows_through(&self) -> bool {
+        let solid = |c: &Color| c.a >= 0.999;
+        let filled = self.bg.as_ref().is_some_and(solid) || self.gradient.as_ref().is_some_and(|(_, stops)| stops.iter().all(solid));
+        !filled && self.shadows.iter().any(|s| !s.inset && !s.color.is_transparent())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Kind {
     Box(Box<BoxPaint>),

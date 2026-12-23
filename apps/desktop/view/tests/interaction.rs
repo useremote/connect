@@ -360,7 +360,7 @@ fn the_level_in_effect_asks_nothing_unless_it_would_change_something() {
     assert!(!h.ui.app.level.open);
     // An earlier version turned something off beside it: choosing it again turns that on.
     let mut h = Harness::new("narrowed");
-    assert!(words(&mut h).contains("Choose the level again to turn it on."));
+    assert!(words(&mut h).contains("Choose the level again to restore them."));
     click(&mut h, "access-control");
     click(&mut h, "level-save");
     assert_eq!(calls(&h, "set_level")[0]["level"], "control");
@@ -400,7 +400,7 @@ fn a_lowered_level_can_be_locked_from_home_and_settings_has_no_second_control() 
     assert_eq!(calls(&h, "lock_level").len(), 1);
     let mut h = Harness::new("settings+view+unlocked");
     let shown = words(&mut h);
-    assert!(!shown.contains("Maximum access") && !shown.contains("Lowered, but not locked"), "{shown}");
+    assert!(!shown.contains("Maximum access") && !shown.contains("isn't locked on this computer"), "{shown}");
 }
 
 #[test]

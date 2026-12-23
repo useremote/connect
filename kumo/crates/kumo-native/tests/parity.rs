@@ -61,3 +61,17 @@ fn native_paint_matches_the_svg_export() {
 fn paint_color(c: Option<kumo::color::Color>) -> tiny_skia::Color {
     c.map(|c| tiny_skia::Color::from_rgba(c.r, c.g, c.b, c.a).unwrap()).unwrap_or(tiny_skia::Color::WHITE)
 }
+
+/// As in CSS, a box you can see through has its shadow around it only.
+#[test]
+fn a_shadow_is_not_drawn_inside_a_see_through_box() {
+    use kumo::prelude::*;
+    let node: Node = div().class("p-10").child(div().class("h-10 w-20 rounded-lg shadow-lg")).into();
+    let laid = kumo::layout(&node, &Opts { mode: Mode::Light, width: Some(200.0), ..Default::default() });
+    let white = kumo::color::Color::WHITE;
+    let p = paint::render(&laid, 1.0, Mode::Light, Some(white), &mut Cache::default()).unwrap();
+    let at = |x, y| p.pixel(x, y).unwrap().red();
+    assert_eq!(at(60, 60), 255, "inside");
+    assert_eq!(at(60, 78), 255, "inside, by the bottom edge");
+    assert!(at(60, 84) < 250, "below the box: {}", at(60, 84));
+}

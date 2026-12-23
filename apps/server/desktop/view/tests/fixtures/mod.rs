@@ -83,7 +83,7 @@ impl Fixture {
         json!({
             "name": "LIVING-ROOM-PC", "state": if stopped { "stopped" } else { "running" },
             
-            "mode": self.settings()["mode"], "origin": if self.has("proxy") { "https://remote.example.com" } else { "https://192.168.1.20:5173" },
+            "mode": self.settings()["mode"], "origin": if self.has("proxy") { "https://remote.example.com" } else if self.has("long") { "https://living-room-pc-basement.tail1234ab.ts.net" } else { "https://192.168.1.20:5173" },
             "uptimeSeconds": if stopped { Value::Null } else { json!(273_900) },
             "connected": if self.has("setup") { 0 } else if self.has("one") { 1 } else { 3 },
             "stoppedUnexpectedly": self.has("crash"), "addressChangedFrom": self.has("moved").then_some("192.168.1.9"), "cpuPercent": if stopped { Value::Null } else { json!(12) },

@@ -2185,8 +2185,9 @@ fn scrolled(last: &Shown, next: &Shown, pixmap: &mut Pixmap) -> Option<Vec<Rect>
     } else {
         (y + n..y + h as i32).rev().for_each(&mut copy);
     }
-    // The new strip, the edges where content was cut before, and the scrollbar.
-    let edge = 3.0 / scale;
+    // The new strip, the edges where content was cut before, and the scrollbar. A cut corner is drawn slightly
+    // differently over its whole height, a card's 8px.
+    let edge = 8.0;
     let strip = n as f32 / scale + edge;
     let (top, bottom) = if down > 0 { (edge, strip) } else { (strip, edge) };
     Some(vec![

@@ -165,7 +165,13 @@ impl Painter {
             opened += 1;
         }
         if b.visible {
-            // Outer shadows (box-shadow paints below the background).
+            // Outer shadows (box-shadow paints below the background, and never inside the box).
+            let outside = b.shadow_shows_through();
+            if outside {
+                let id = self.id("c");
+                let _ = write!(self.defs, r#"<clipPath id="{id}"><path clip-rule="evenodd" d="{}{}"/></clipPath>"#, rrect(grow(r, 200.0), [0.0; 4]), rrect(r, b.radius));
+                let _ = write!(self.body, r#"<g clip-path="url(#{id})">"#);
+            }
             for s in b.shadows.iter().rev().filter(|s| !s.inset && !s.color.is_transparent()) {
                 let sr = grow(Rect { x: r.x + s.x, y: r.y + s.y, ..r }, s.spread);
                 let path = rrect(sr, grow_radii(b.radius, s.spread));
@@ -177,6 +183,9 @@ impl Painter {
                 } else {
                     let _ = write!(self.body, r#"<path d="{path}"{}/>"#, opacity_attr("fill", s.color));
                 }
+            }
+            if outside {
+                self.body.push_str("</g>");
             }
             // Ring: a box-shadow with spread, outside the border box.
             if b.ring > 0.0 && !b.ring_inset && !b.ring_color.is_transparent() {

@@ -691,7 +691,7 @@ impl HostView {
             self.recording = false;
             if main {
                 self.call(Op::VdPolicy, "virtual_display_status", json!({}), false);
-                self.focus_next = Some("settings-heading");
+                self.focus_next = Some("page-heading");
             } else if self.status.is_some() {
                 self.focus_next = Some("open-settings");
             }

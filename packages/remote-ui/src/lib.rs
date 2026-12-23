@@ -45,6 +45,10 @@ pub fn radio<M: Clone + 'static>(cx: &mut Cx<M>, key: &str, radio: Radio, pick: 
             let k = format!("{key}-{}", radio.items[i].value);
             label.attrs.push(("data-key".into(), k.clone()));
             label.class.push_str(" focus-visible:ring-2 focus-visible:ring-kumo-brand");
+            // Cards sit in a box that clips them, so their ring goes inside, with the box's corners.
+            if radio.appearance == RadioAppearance::Card {
+                label.class.push_str(" focus-visible:ring-inset first:rounded-t-lg last:rounded-b-lg");
+            }
             cx.on_radio(&k, at == selected, pick(i));
             let prev = pick(enabled[(at + enabled.len() - 1) % enabled.len()]);
             let next = pick(enabled[(at + 1) % enabled.len()]);
@@ -225,7 +229,8 @@ pub fn title_bar_with<M: Clone>(cx: &mut Cx<M>, logo_class: &str, title: &str, b
     keyed(
         "titlebar",
         el("header")
-            .class("flex h-[58px] shrink-0 items-center gap-2.5 border-b border-kumo-line pr-3 pl-6")
+            // Clipped, so its glyphs count as inside it and the page under it can scroll by moving what was drawn.
+            .class("flex overflow-hidden h-[58px] shrink-0 items-center gap-2.5 border-b border-kumo-line pr-3 pl-6")
             .child(span().class("inline-flex size-6 shrink-0 items-center justify-center").child(logo(logo_class)))
             .child(span().class("text-base font-semibold text-kumo-default").text(split_dev(title).0))
             .child_opt(split_dev(title).1.then(|| Badge::new("Dev").variant(BadgeVariant::Orange).render()))
@@ -542,25 +547,26 @@ pub enum Tone {
 
 /// Kumo's Banner as 2.20 draws it: tinted, an icon, a title, an optional description and actions.
 pub fn banner(tone: Tone, icon_name: &str, title: &str, description: Option<Node>, actions: Vec<Node>) -> Node {
-    let (tint, tok) = match tone {
-        Tone::Alert => ("bg-kumo-warning-tint text-kumo-warning", "warning"),
-        Tone::Error => ("bg-kumo-danger-tint text-kumo-danger", "danger"),
+    let tint = match tone {
+        Tone::Alert => "bg-kumo-warning-tint text-kumo-warning",
+        Tone::Error => "bg-kumo-danger-tint text-kumo-danger",
     };
     div()
-        .class(format!("flex w-full {tint} items-start gap-3 rounded-lg px-4 py-3 text-base"))
-        .child(span().class(format!("flex shrink-0 items-center h-[1.375em] fill-kumo-{tok}")).child(icon(icon_name)))
+        .class(format!("flex w-full {tint} flex-wrap items-center gap-y-2 rounded-lg px-4 py-3 text-base"))
         .child(
+            // The icon stays on the text's first line, however high the actions are. They go under the text where it
+            // would get too narrow to read, in line with it (`ml-7` is the icon and its gap).
             div()
-                .class("flex min-w-0 flex-1 flex-wrap items-center justify-between gap-x-3 gap-y-2")
+                .class("flex min-w-71 flex-1 items-start gap-3")
+                .child(span().class("flex shrink-0 items-center h-[1.375em]").child(icon(icon_name)))
                 .child(
-                    // The actions go under the text where it would get too narrow to read.
                     div()
-                        .class("flex min-w-64 flex-1 flex-col gap-0.5")
+                        .class("flex min-w-0 flex-1 flex-col gap-0.5")
                         .child(el("p").class("leading-snug font-medium").text(title))
                         .child_opt(description.map(|d| div().class("text-sm leading-snug").child(d))),
-                )
-                .child_opt((!actions.is_empty()).then(|| div().class("flex shrink-0 items-center gap-2").children(actions))),
+                ),
         )
+        .child_opt((!actions.is_empty()).then(|| div().class("ml-7 flex shrink-0 items-center gap-2").children(actions)))
         .into()
 }
 
@@ -582,21 +588,26 @@ pub fn banner_action(tone: Tone, primary: bool, label: &str, icon_name: Option<&
     }
 }
 
-/// Render a banner action, keyed. Primary banner actions take the banner's colour for their emphasis.
+/// Render a banner action, keyed. Primary banner actions take the banner's colour for their emphasis. Kumo's orange is
+/// too light for a white label, so Alert is filled with the light theme's text orange and shades of it: 4.5:1 or more,
+/// hovered (`bg` at the top) included.
 pub fn banner_btn(key: &str, tone: Tone, b: Button) -> Node {
-    let tok = match tone {
-        Tone::Alert => "var(--color-kumo-warning)",
-        Tone::Error => "var(--color-kumo-danger)",
+    let [ring, bg, start, end] = match tone {
+        Tone::Alert => ["#8a4400", "#b35a00", "#a65300", "#994c00"].map(String::from),
+        Tone::Error => {
+            let tok = "var(--color-kumo-danger)";
+            [format!("color-mix(in oklch, {tok}, black 10%)"), format!("color-mix(in oklch, {tok}, white 30%)"), format!("color-mix(in oklch, {tok}, white 15%)"), tok.into()]
+        }
     };
     let primary = b.variant == ButtonVariant::Primary;
     let mut n = b.render();
     if primary {
         if let Node::El(e) = &mut n {
             e.vars.retain(|(k, _)| !k.starts_with("kumo-button-emphasis"));
-            e.vars.push(("kumo-button-emphasis-ring".into(), format!("color-mix(in oklch, {tok}, black 10%)")));
-            e.vars.push(("kumo-button-emphasis-bg".into(), format!("color-mix(in oklch, {tok}, white 30%)")));
-            e.vars.push(("kumo-button-emphasis-gradient-start".into(), format!("color-mix(in oklch, {tok}, white 15%)")));
-            e.vars.push(("kumo-button-emphasis-gradient-end".into(), tok.to_string()));
+            e.vars.push(("kumo-button-emphasis-ring".into(), ring));
+            e.vars.push(("kumo-button-emphasis-bg".into(), bg));
+            e.vars.push(("kumo-button-emphasis-gradient-start".into(), start));
+            e.vars.push(("kumo-button-emphasis-gradient-end".into(), end));
         }
     }
     keyed(key, n)

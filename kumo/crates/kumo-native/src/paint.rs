@@ -521,6 +521,8 @@ impl Painter<'_> {
         }
         let ts = box_transform(r, b, ts);
         if b.visible {
+            // As in CSS, an outer shadow isn't drawn inside its box. A solid fill covers it there anyway.
+            let under = if b.shadow_shows_through() { self.region(r, ts).and_then(|(x, y, w, h)| crop(self.pixmap, x, y, w, h)) } else { None };
             for s in b.shadows.iter().rev().filter(|s| !s.inset && !s.color.is_transparent()) {
                 let sr = grow(Rect { x: r.x + s.x, y: r.y + s.y, ..r }, s.spread);
                 if let Some(path) = rrect(sr, grow_radii(b.radius, s.spread)) {
@@ -530,6 +532,9 @@ impl Painter<'_> {
                         self.fill(&path, s.color, FillRule::Winding, ts, mask);
                     }
                 }
+            }
+            if let Some(under) = under {
+                self.clipped(r, b.radius, ts, None, |p, _| paste(p.pixmap, &under, 0, 0));
             }
             if b.ring > 0.0 && !b.ring_inset && !b.ring_color.is_transparent() {
                 if let Some(path) = band((grow(r, b.ring), grow_radii(b.radius, b.ring)), (r, b.radius)) {

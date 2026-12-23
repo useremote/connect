@@ -217,3 +217,28 @@ fn starting_from_the_tray_before_setup_opens_the_window() {
     assert_eq!(sent(&h, "start") + sent(&h, "setup"), 0);
     assert_eq!(effects(&mut h), [Effect::Show]);
 }
+
+#[test]
+fn the_whole_dashboard_address_shows_in_the_smallest_window() {
+    use remote_ui::kumo::layout::{Kind, Laid};
+
+    /// Everything drawn, joined, and how far right it goes.
+    fn drawn(node: &Laid, text: &mut String, right: &mut f32) {
+        if let Kind::Para(p) = &node.kind {
+            for piece in &p.pieces {
+                text.push_str(&piece.text);
+                *right = right.max(piece.x + piece.width);
+            }
+        }
+        node.children.iter().for_each(|c| drawn(c, text, right));
+    }
+
+    for (flags, address) in [("", "https://192.168.1.20:5173"), ("long", "https://living-room-pc-basement.tail1234ab.ts.net")] {
+        let mut h = Harness::new("overview", flags);
+        h.ui.resize((560.0, 420.0), 1.0);
+        let (mut text, mut right) = (String::new(), 0.0);
+        drawn(h.ui.laid().unwrap(), &mut text, &mut right);
+        assert!(text.contains(address), "{address} is cut: {text}");
+        assert!(right <= 560.0 - 32.0, "{address} runs out of the card: {right}");
+    }
+}

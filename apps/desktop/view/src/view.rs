@@ -111,31 +111,12 @@ pub fn root(v: &HostView, cx: &mut Cx<Msg>) -> Node {
     );
     let show_setup = v.show_setup();
     let mut col = div().class("flex h-full flex-col").child(bar);
-    if v.on_settings() {
-        cx.on_click("settings-back", Msg::BackHome);
-        cx.tooltip("settings-back", "Back");
-        cx.focusable("settings-heading");
-        col = col.child(
-            div().attr("data-kumo-scrollbar", "stable-both").class("grid grid-cols-[minmax(0,800px)] justify-center shrink-0 overflow-hidden px-8 pt-6").child(
-                el("header").child(
-                        div()
-                            .class("flex items-center gap-1.5")
-                            .child(btn(
-                                "settings-back",
-                                Button::icon_only("arrow-left", "Back to Remote Host")
-                                    .variant(ButtonVariant::Ghost)
-                                    .icon_el(icon("arrow-left").class("size-4"))
-                                    .class("-ml-2 text-kumo-subtle"),
-                            ))
-                            .child(keyed("settings-heading", el("h1").class("w-fit rounded-sm text-2xl leading-8 font-semibold outline-none").text("Settings"))),
-                    ),
-            ),
-        );
-    }
     let main_key = if v.checks.open { "main-diagnostics" } else if v.settings_open { "main-settings" } else { "main-home" };
     cx.scroll(main_key);
-    let mut main = el("main").attr("data-key", main_key).class("grid min-h-0 flex-1 content-start gap-6 overflow-y-auto px-8 pb-8");
-    main = main.attr("data-kumo-scrollbar", "stable-both").class(if v.on_settings() { "grid-cols-1 pt-4" } else { "grid-cols-1 pt-6" });
+    let main = el("main")
+        .attr("data-key", main_key)
+        .attr("data-kumo-scrollbar", "stable-both")
+        .class("grid min-h-0 flex-1 grid-cols-1 content-start gap-6 overflow-y-auto px-8 pt-6 pb-8");
     let mut items: Vec<Node> = vec![];
     if v.checks.open {
         items.extend(diagnostics(v, cx));
@@ -144,6 +125,8 @@ pub fn root(v: &HostView, cx: &mut Cx<Msg>) -> Node {
         items.push(setup(v, cx));
         items.extend(s.and_then(|s| people(cx, s)));
     } else if v.settings_open {
+        cx.focusable("page-heading");
+        items.push(remote_ui::page_heading(cx, "Settings", None, Some(Msg::BackHome), vec![]));
         items.extend(s.filter(|s| s.locked).map(|_| blocked(cx)));
         items.extend(settings(v, cx));
     } else {
@@ -777,13 +760,13 @@ fn level_rows(v: &HostView, cx: &mut Cx<Msg>, s: &Status) -> Vec<Node> {
         cx.on_click("level-lock", Msg::LevelLock);
         cx.tooltip("level-lock", "Someone with control of this computer could undo it. Locking takes an administrator's permission from Windows.");
         rows.push(action_row(
-            "Lowered, but not locked",
+            "This level isn't locked on this computer",
             None,
             vec![btn("level-lock", button("Lock").aria_label("Lock the maximum access").loading(v.level.locking))],
         ));
     }
     if s.narrowed() {
-        rows.push(row(vec![warning_line("An earlier version turned some control off here. Choose the level again to turn it on.")]));
+        rows.push(row(vec![warning_line("An older version of Remote Host turned off some permissions. Choose the level again to restore them.")]));
     }
     rows
 }
@@ -1139,14 +1122,13 @@ fn consent(v: &HostView, cx: &mut Cx<Msg>, p: &Prompt) -> Node {
     cx.on_click(&refuse, Msg::ConsentAnswer(p.id.clone(), false));
     cx.on_click(&allow, Msg::ConsentAnswer(p.id.clone(), true));
     let mut kids = vec![
-        dialog_title(&format!("Allow {} to connect?", p.viewer)),
-        el("p")
-            .class("text-sm text-kumo-subtle")
-            .text(format!(
+        dialog_heading(
+            &format!("Allow {} to connect?", p.viewer),
+            Some(text(format!(
                 "{} Refused automatically in {left} seconds.",
                 if p.access == "control" { "They will see your screen and can use your keyboard and mouse." } else { "They will see your screen." }
-            ))
-            .into(),
+            ))),
+        ),
     ];
     if p.clipboard || p.elevated {
         let mut g = div().class("grid gap-2");
@@ -1164,13 +1146,22 @@ fn consent(v: &HostView, cx: &mut Cx<Msg>, p: &Prompt) -> Node {
         kids.push(el("p").class("m-0 text-sm text-kumo-danger").text(c.error.clone()).into());
     }
     kids.push(dialog_actions(vec![btn(&refuse, button("Refuse")), btn(&allow, primary("Allow"))]));
-    dialog(cx, &key("dialog"), DialogSize::Base, "grid gap-4 p-6", Some(Msg::ConsentAnswer(p.id.clone(), false)), kids)
+    dialog(cx, &key("dialog"), DialogSize::Base, DIALOG, Some(Msg::ConsentAnswer(p.id.clone(), false)), kids)
 }
 
 fn note_text(parts: &[notes::Inline]) -> Vec<Node> {
+    let mut spaced = false;
     parts
         .iter()
-        .map(|p| if p.code { el("code").class("rounded bg-kumo-tint px-1 py-px font-mono text-[0.9em]").text(p.text.clone()).into() } else { text(p.text.clone()) })
+        .map(|p| {
+            // A space at the end of a text is dropped where the chip follows it.
+            let after_space = std::mem::replace(&mut spaced, p.text.ends_with(' '));
+            if p.code {
+                el("code").class("rounded bg-kumo-fill px-1 py-px font-mono text-[0.9em]").class_if(after_space, "ml-1").text(p.text.clone()).into()
+            } else {
+                text(p.text.clone())
+            }
+        })
         .collect()
 }
 
@@ -1201,13 +1192,13 @@ fn update_log(v: &HostView, cx: &mut Cx<Msg>) -> Node {
     for (i, r) in u.shown.iter().enumerate() {
         log = log.child(
             el("section")
-                .class("grid gap-2 border-t border-kumo-hairline px-4 py-3 first:border-t-0")
+                .class("grid grid-cols-1 gap-2 border-t border-kumo-hairline px-4 py-3 first:border-t-0")
                 .child(
                     div()
                         .class("flex flex-wrap items-center gap-2")
                         .child(el("h3").class("m-0 text-base font-semibold text-kumo-default").text(r.name.clone()))
                         .child_opt((i == 0).then(|| Badge::new("Latest").variant(BadgeVariant::Info).render()))
-                        .child(span().class("flex-1"))
+                        .child(div().class("flex-1"))
                         .child_opt(r.published_at.as_deref().and_then(format_date).map(|d| span().class("text-sm text-kumo-subtle").text(d))),
                 )
                 .child(release_notes(&r.notes)),

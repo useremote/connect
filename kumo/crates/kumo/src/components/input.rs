@@ -283,8 +283,8 @@ impl Component for Checkbox {
             .attr_if(self.label.is_none(), "aria-label", "Checkbox")
             .class("relative flex h-4 w-4 shrink-0 items-center justify-center rounded-sm border-0 bg-kumo-base ring after:absolute after:-inset-x-3 after:-inset-y-2 focus:outline-hidden")
             .class_if(self.label.is_some(), "mt-0.5")
-            .class(if self.error { "ring-kumo-danger" } else { "ring-kumo-hairline" })
-            .class_if(!self.disabled, "hover:ring-kumo-hairline focus:ring-2 focus:ring-kumo-focus focus-visible:ring-2 focus-visible:ring-kumo-brand")
+            .class(if self.error { "ring-kumo-danger" } else { UNCHECKED })
+            .class_if(!self.disabled, "focus:ring-2 focus:ring-kumo-focus focus-visible:ring-2 focus-visible:ring-kumo-brand")
             .class("data-[checked]:bg-kumo-contrast data-[checked]:ring-kumo-contrast data-[indeterminate]:bg-kumo-contrast data-[indeterminate]:ring-kumo-contrast")
             .class_if(self.disabled, "cursor-not-allowed opacity-50")
             .state(self.states)
@@ -374,6 +374,10 @@ impl Radio {
     }
 }
 
+/// The outline of an unchecked checkbox or radio, stronger than Kumo's 1.2:1 so the control can be seen: 3:1 or
+/// more on every surface it sits on, hovered or not (WCAG 1.4.11).
+const UNCHECKED: &str = "ring-[#8a8a8a] dark:ring-[#707070]";
+
 fn radio_control(checked: bool, disabled: bool, error: bool, card: bool) -> El {
     el("button")
         .attr("type", "button")
@@ -384,8 +388,8 @@ fn radio_control(checked: bool, disabled: bool, error: bool, card: bool) -> El {
         .class("relative mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full border-0 bg-kumo-base ring")
         .class_if(!card, "after:absolute after:-inset-x-3 after:-inset-y-2 focus:outline-hidden")
         .class_if(card, "focus:ring-kumo-focus focus:outline-hidden focus-visible:ring-2 focus-visible:ring-kumo-brand")
-        .class(if error { "ring-kumo-danger" } else { "ring-kumo-line" })
-        .class_if(!disabled && !error, "group-hover:ring-kumo-hairline focus:ring-2 focus:ring-kumo-focus focus-visible:ring-2 focus-visible:ring-kumo-brand focus-visible:outline-offset-3")
+        .class(if error { "ring-kumo-danger" } else if checked { "ring-kumo-line" } else { UNCHECKED })
+        .class_if(!disabled && !error, "focus:ring-2 focus:ring-kumo-focus focus-visible:ring-2 focus-visible:ring-kumo-brand focus-visible:outline-offset-3")
         .class("data-checked:bg-kumo-contrast")
         .state_if(checked, States::CHECKED)
         .state_if(disabled, States::DISABLED)

@@ -7,8 +7,9 @@ use fixtures::Harness;
 use remote_server_view::{Check, Msg};
 use remote_ui::kumo::Mode;
 
-const SCENARIOS: [(&str, &str); 27] = [
+const SCENARIOS: [(&str, &str); 28] = [
     ("overview", "overview"),
+    ("overview-long-address", "overview+long"),
     ("overview-owner", "overview+owner"),
     ("overview-stopped", "overview+stopped+crash+gaveup"),
     ("overview-banners", "overview+settingserror+crash"),
