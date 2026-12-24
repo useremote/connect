@@ -6,6 +6,7 @@ mod awake;
 mod bridge;
 mod channel;
 mod checks;
+mod commands;
 mod credstore;
 mod dashboard;
 mod datadir;
@@ -62,7 +63,7 @@ pub static QUITTING: AtomicBool = AtomicBool::new(false);
 pub(crate) fn shared_protocol() -> Value {
     serde_json::from_str(include_str!("../protocol/protocol.json")).unwrap()
 }
-/// The version the app reports and its installer is named by (build.rs, from tauri.conf.json and the release stamp).
+/// The version the app and its installer report (build.rs, from tauri.conf.json and the release stamp).
 pub const VERSION: &str = env!("REMOTE_VERSION");
 /// The app id for notifications and taskbar grouping, and the name of its settings folder.
 pub const APP_ID: &str = env!("REMOTE_APP_ID");
@@ -186,6 +187,8 @@ struct Status {
     level_offer: Option<level::Level>,
     /// A pairing link waits for take_pair_link.
     pending_link: bool,
+    /// What the remote-connect command waits for the person here to confirm (commands.rs).
+    ask: Option<commands::Ask>,
     /// This computer asks before each connection: the setting, or always for a temporary pairing (consent.rs).
     ask_first: bool,
     /// Paired with "Remove automatically after", so asking first can't be turned off until paired again.
@@ -461,6 +464,7 @@ impl Host {
             permission_prompts_available: uac::HELPER_SHA256.is_some(),
             level_offer,
             pending_link,
+            ask: commands::asked(),
             level_notice,
         }
     }
@@ -1058,7 +1062,7 @@ struct GitHubRelease {
 struct Release {
     version: String,
     name: String,
-    /// The release body, in Markdown. The window renders it as plain text.
+    /// The release body, in Markdown. The window renders it as plain text, without the signed record in it.
     notes: String,
     url: String,
     published_at: String,
@@ -1235,16 +1239,23 @@ async fn fetch_releases(repo: &str, token: Option<&str>) -> Result<Vec<GitHubRel
     response.json().await.map_err(|e| format!("GitHub's answer wasn't readable: {e}"))
 }
 
+/// The window's check. What it offers can then be installed.
 async fn check_update(host: &Host) -> Result<ReleaseCheck, String> {
+    let id = { let mut offers = host.verified.lock().unwrap(); offers.started += 1; offers.started };
+    look_for_update(host, Some(id)).await
+}
+
+/// Looks for releases. Without an `id` it only tells what there is, and leaves the window's check and an install running
+/// from it alone.
+async fn look_for_update(host: &Host, id: Option<u64>) -> Result<ReleaseCheck, String> {
     let current = VERSION.to_string();
     let selected = host.settings.lock().unwrap().update_channel;
-    let id = { let mut offers = host.verified.lock().unwrap(); offers.started += 1; offers.started };
     let mut check = ReleaseCheck {
         current: current.clone(), channel: selected, build_channel: channel::build_id(),
-        releases: Vec::new(), installable: false, blocked: None, downgrade: None, check: id,
+        releases: Vec::new(), installable: false, blocked: None, downgrade: None, check: id.unwrap_or_default(),
     };
     if channel::build().is_none() {
-        host.verified.lock().unwrap().withdraw();
+        if id.is_some() { host.verified.lock().unwrap().withdraw(); }
         check.blocked = Some("This is a development build, which takes no published updates. Install a release to follow a channel.".into());
         return Ok(check);
     }
@@ -1255,7 +1266,8 @@ async fn check_update(host: &Host) -> Result<ReleaseCheck, String> {
     // Offer only releases the dashboard can serve. Until it has connected, keep this app's own protocol.
     let dashboard = host.bridge.lock().unwrap().as_ref().and_then(|b| b.state().dashboard_protocol);
     let protocol = dashboard.unwrap_or(bridge::BRIDGE_PROTOCOL);
-    let mut rejected = false;
+    // Why the newest release that failed its checks was refused.
+    let mut rejected: Option<String> = None;
     let mut incompatible = false;
     let mut valid = Vec::new();
     let mut installers = Vec::new();
@@ -1266,8 +1278,7 @@ async fn check_update(host: &Host) -> Result<ReleaseCheck, String> {
         // whose key set this build lacks are never accepted, so they are skipped unread.
         let moved = !channel::of_version(&now.3).is_some_and(|c| selected.accepts(c));
         let mut older = 0;
-        // At most five releases are read, newest first, like the dashboard: each costs GitHub requests, and a build
-        // far behind would otherwise run into GitHub's hourly limit and report releases as unverifiable (review N-2).
+        // At most five releases are read, newest first, like the dashboard.
         let mut read = 0;
         for (version, release_channel, release) in candidates(list, selected, &now) {
             if trust.for_channel(release_channel).is_none() { continue; }
@@ -1277,13 +1288,13 @@ async fn check_update(host: &Host) -> Result<ReleaseCheck, String> {
                 if !moved || !installers.is_empty() || older > 0 { break; }
                 older += 1;
             }
-            match updates::verify(&repo, &release, &format_version(&version), &trust, token.as_deref()).await {
+            match updates::verify(&repo, &release, &format_version(&version), &trust) {
                 Ok(installer) if installer.protocol != protocol => incompatible = true,
                 Ok(installer) => {
                     installers.push(installer);
                     valid.push((version, release));
                 }
-                Err(_) => rejected = true,
+                Err(e) => { rejected.get_or_insert_with(|| format!("Remote Connect {} could not be verified. {e}", format_version(&version))); }
             }
         }
     }
@@ -1304,7 +1315,7 @@ async fn check_update(host: &Host) -> Result<ReleaseCheck, String> {
     // Only what is offered can be installed, and only from this check while it is the newest and its channel is still
     // the one followed. A check overtaken by a newer one, or by a channel change, offers nothing (review A-2).
     let offered: Vec<String> = check.releases.iter().chain(&check.downgrade).map(|r| r.version.clone()).collect();
-    {
+    if let Some(id) = id {
         let mut offers = host.verified.lock().unwrap();
         if offers.started != id || host.settings.lock().unwrap().update_channel != selected {
             return Err("A newer update check replaced this one.".into());
@@ -1322,8 +1333,8 @@ async fn check_update(host: &Host) -> Result<ReleaseCheck, String> {
         } else if offered.is_empty() && incompatible {
             Some(if dashboard.is_some() { "A newer Remote Connect needs a different dashboard version. Update the dashboard first." }
                 else { "A newer Remote Connect needs a different dashboard version. Connect to the dashboard to check it." }.into())
-        } else if offered.is_empty() && rejected {
-            Some("A newer release could not be verified. Check the release signature and installer files.".into())
+        } else if offered.is_empty() {
+            rejected
         } else { None };
     }
     Ok(check)
@@ -1460,22 +1471,7 @@ fn watch() {
                     problem = link.engine_problem.clone();
                     if let Some(problem) = &problem { tray::notify("This computer couldn't share its screen".into(), problem.clone()); }
                 }
-                // One read, before the literal: a lock taken inside it would last to its end, and policy() takes it again.
-                let policy = host.policy();
-                let shown = tray::Shown {
-                    locked: settings::locked(),
-                    allowed: policy.accept,
-                    held: host.paused.load(Ordering::SeqCst) || settings::locked(),
-                    paired: link.paired,
-                    connected: link.connected,
-                    running: link.running,
-                    streaming: link.streaming,
-                    viewer: link.viewer.clone(),
-                    watching: link.participants.iter().filter(|p| p.seat == "view").map(|p| p.name.clone()).collect(),
-                    terminal: terminal::active().map(|t| t.owner),
-                    ask_first: policy.ask_first,
-                    asking: consent::consent_status().is_some(),
-                };
+                let shown = commands::shown(host, &link);
                 if last.as_ref() != Some(&shown) {
                     tray::show(&shown);
                     let notify = settings.notify_viewers;
@@ -1681,6 +1677,7 @@ fn main() {
     if let Err(error) = shell::start_shortcuts(saved.as_deref()) {
         *host.settings_problem.lock().unwrap() = Some(format!("Lock shortcut unavailable: {error}"));
     }
+    commands::listen(host);
     awake::watch_power();
     // Earlier versions could start with their window open.
     if platform::startup_mode() == Some(false) { let _ = platform::set_startup(true); }
@@ -1752,7 +1749,7 @@ mod tests {
             terminal: terminal::local_settings(None),
             wake: wake::local_status(),
             build_channel: "development",
-            level: level::Level::Control, level_saved: level::Level::Administrative, level_unlocked: false, level_offer: None, pending_link: false,
+            level: level::Level::Control, level_saved: level::Level::Administrative, level_unlocked: false, level_offer: None, pending_link: false, ask: None,
             ask_first: false, temporary: false, level_notice: vec![],
         };
         report::remember(&status);

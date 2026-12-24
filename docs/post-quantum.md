@@ -20,7 +20,7 @@ Two paths need no change. The engine is a child process that talks over pipes. T
 
 ## Pairing and the device credential
 
-The code's secret has 128 random bits, works once for 10 minutes and never crosses the wire. The device credential has 256 random bits, is kept in Windows Credential Manager and is sent as a bearer token inside TLS. Neither needs replacing. A session recorded over classical TLS could one day reveal a credential that is still valid, so pair a computer again if its server only recently gained hybrid TLS and that matters to you. See [pairing](security.md#pairing-and-device-credentials).
+The code's secret has 128 random bits, works once for 10 minutes and never crosses the wire. The device credential has 256 random bits, is kept in Windows Credential Manager and is sent as a bearer token inside TLS. Neither needs replacing. A session recorded over classical TLS could one day reveal a credential that is still valid, so pair a computer again if its server only recently gained hybrid TLS and that matters to you. See [the credential](security.md#the-credential).
 
 The permission prompt helper seals its records with X25519 keys, inside the TLS connection. That layer is classical. See [sealed records](uac-internals.md#sealed-records).
 

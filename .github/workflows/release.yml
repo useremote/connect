@@ -23,9 +23,9 @@
 #   commit, runs no npm install and no build, rebuilds the manifest from the built installer, and stops unless it matches
 #   the one build wrote and attested and names the derived channel.
 #   Setup: docs/security.md#release-signing.
-# - draft creates a draft release with the installer as its only file, and puts the signed record on the `updates` branch
-#   as <tag>.json, where the app's update check reads it. Publishing the draft, by a maintainer, creates the tag. A record
-#   whose release isn't published offers nothing.
+# - draft creates a draft release with the installer as its only file. The signed record is the last line of its notes, an
+#   HTML comment that GitHub doesn't show, where the app's update check reads it: keep that line when editing the notes.
+#   Publishing the draft, by a maintainer, creates the tag.
 name: Release build
 run-name: Release from ${{ github.ref_name }}
 
@@ -96,7 +96,7 @@ jobs:
         shell: bash
         run: |
           mkdir out
-          cp target/release/bundle/nsis/Connect-Setup-*-x64.exe out/
+          cp target/release/bundle/nsis/Remote-Connect-Setup-x64.exe out/
           test "$(tr -d '[:space:]' < target/installer/ENGINE_COMMIT.txt)" = "$(git rev-parse HEAD:engine)"
           (cd out && sha256sum *.exe)
       # The app's version files must agree, or this fails. This job has no signing key, so the manifest is unsigned here.
@@ -246,7 +246,7 @@ jobs:
         with:
           name: remote-windows-installer
           path: out
-      - name: Create the draft release and its signed record
+      - name: Create the draft release with its signed record
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -258,7 +258,7 @@ jobs:
           set -euo pipefail
           manifest() { jq -r ".manifest | fromjson | $1" out/record.json; }
           version=$(manifest .version)
-          file="Connect-Setup-$version-x64.exe"
+          file=Remote-Connect-Setup-x64.exe
           # Remote Connect's product id in signed manifests is `remote`.
           if [ "$(manifest '.product + " " + .channel')" != "remote $CHANNEL" ]; then
             echo "::error::The signed manifest isn't for Remote Connect on the $CHANNEL channel."
@@ -271,7 +271,13 @@ jobs:
             *) echo "::error::Unexpected channel $CHANNEL for $version."; exit 1 ;;
           esac
           case "$version" in *[!0-9A-Za-z.-]*) echo "::error::Invalid version $version."; exit 1 ;; esac
-          test -s "out/$file"
+          # The file's name says no version, so check that this is the installer the manifest signs.
+          echo "$(manifest '.files[0].sha256')  out/$file" | sha256sum --check --quiet
+          if [ "$(stat -c %s out/record.json)" -gt 65536 ]; then
+            echo "::error::The signed record is larger than apps read."
+            exit 1
+          fi
+          record="<!-- remote-release-record:$(base64 -w0 out/record.json) -->"
           tag="v$version"
           if gh release view "$tag" > /dev/null 2>&1; then
             echo "::error::A release $tag already exists."
@@ -284,25 +290,30 @@ jobs:
 
           - Lets you see and control this PC from any browser you're signed in to
           - Sends smooth, low latency video and sound, with stream quality you can adjust
-          - Shares every display, and switches between them while you're connected
+          - Shares every display, switches between them, and adds a virtual one for PCs with no monitor
           - Copies and pastes between your device and the PC
           - Opens your files and a PowerShell terminal in the browser, when you allow it
           - Restarts, sleeps, shuts down and wakes the PC from anywhere
-          - Adds a virtual display for PCs with no monitor
           - Can ask you before each connection, or block every connection at once
           - Shows who is connected and lets you end their connection
           - Limits what people may do on the PC, whatever the dashboard allows
           - Stays in the notification area with Start, Stop and Force Quit
+          - Works from a terminal too, with the `remote-connect` command
           - Follows light or dark mode, and installs signed updates
           NOTES
+          printf '\n%s\n' "$record" >> notes.md
           gh release create "$tag" --draft "${flags[@]}" --target "$SHA" --title "$tag" --notes-file notes.md "out/$file"
-          # Pinned: this job only ever leaves a draft. Anything else is deleted and fails the run.
-          if [ "$(gh release view "$tag" --json isDraft --jq .isDraft)" != "true" ]; then
+          # Pinned: this job only ever leaves a draft whose notes, as GitHub has them, hold exactly the record that sign
+          # made. Anything else is deleted and fails the run.
+          refuse() {
             gh release delete "$tag" --yes
-            echo "::error::$tag was not created as a draft, so it was deleted."
+            echo "::error::$1 It was deleted."
             exit 1
+          }
+          gh release view "$tag" --json isDraft,body > release.json || refuse "$tag couldn't be read back."
+          jq -r .body release.json | tr -d '\r' > body.md
+          if [ "$(jq -r .isDraft release.json | tr -d '\r')" != "true" ]; then refuse "$tag was not created as a draft."; fi
+          if [ "$({ grep -oi remote-release-record body.md || true; } | wc -l)" -ne 1 ] || ! grep -qxF -e "$record" body.md; then
+            refuse "The notes of $tag don't hold exactly the signed record."
           fi
-          # Replaces the record of an earlier draft of this version that was never published.
-          old=$(gh api "repos/$GH_REPO/contents/$tag.json?ref=updates" --jq .sha 2> /dev/null) || old=
-          gh api -X PUT "repos/$GH_REPO/contents/$tag.json" -f branch=updates -f message="$tag" \
-            -f content="$(base64 -w0 out/record.json)" ${old:+-f sha="$old"} --jq .commit.html_url
+          echo "Drafted $tag with its signed record."

@@ -10,8 +10,8 @@ export type BuildChannel = Channel | "development";
 
 /** `product` in the signed manifest. */
 export const PRODUCT = "remote";
-/** The one file of a release. */
-export const installerName = (version: string) => `Connect-Setup-${version}-x64.exe`;
+/** The one file of a release. It has the same name in every release, so a link to the newest one always works. */
+export const INSTALLER = "Remote-Connect-Setup-x64.exe";
 /** Signed bytes are this prefix followed by the manifest's exact bytes, so a signature can't be reused for anything else. */
 export const SIGNATURE_CONTEXT = "remote-release-manifest-v1\n";
 

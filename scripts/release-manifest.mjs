@@ -1,8 +1,8 @@
 // Writes the release manifest and, when both signing keys are given, its signed record.
 //   node scripts/release-manifest.mjs <dir>
 // <dir> holds the installer. manifest.json gives its size and SHA-256. record.json holds that manifest's exact text with
-// both signatures, and is what the app's update check reads: release.yml commits it to the `updates` branch as
-// <tag>.json, so a release itself carries nothing but the installer.
+// both signatures, and is what the app's update check reads: release.yml puts it in the release's notes as one line, an
+// HTML comment that GitHub doesn't show, so a release carries no file but the installer.
 //
 // The build stops when the files that carry the version disagree about it (VERSION_FILES).
 //
@@ -23,7 +23,7 @@ import { execFileSync } from "node:child_process";
 import { readFileSync, writeFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { PRODUCT, SIGNATURE_CONTEXT, channelForBranch, channelOfVersion, installerName, stampVersion } from "./releases.ts";
+import { PRODUCT, SIGNATURE_CONTEXT, channelForBranch, channelOfVersion, INSTALLER, stampVersion } from "./releases.ts";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 export const MANIFEST_FILE = "manifest.json";
@@ -55,7 +55,7 @@ function appConstant(file, name) {
 }
 
 export function buildManifest({ dir, version, commit, engineCommit, channel = "stable" }) {
-  const name = installerName(version);
+  const name = INSTALLER;
   const path = join(dir, name);
   if (!existsSync(path)) throw new Error(`${name} is missing from ${dir}.`);
   const data = readFileSync(path);

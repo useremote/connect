@@ -136,6 +136,8 @@ pub struct Status {
     pub permission_prompts_available: bool,
     pub level_offer: Option<String>,
     pub pending_link: bool,
+    /// What a remote-connect command in a terminal waits for the person here to confirm.
+    pub ask: Option<Ask>,
     pub ask_first: bool,
     pub temporary: bool,
     pub level_notice: Vec<String>,
@@ -148,6 +150,13 @@ impl Status {
         let a = &self.settings.allow;
         (self.level != "view" && !a.input) || (self.level == "administrative" && !a.elevated)
     }
+}
+
+/// A question from the remote-connect command: "pair", "unpair" or "unblock".
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct Ask {
+    pub id: u64,
+    pub what: String,
 }
 
 /// A pairing code or link checked by the host and held for "Pair with <host>?".

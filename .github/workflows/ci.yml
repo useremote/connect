@@ -36,6 +36,7 @@ jobs:
           workspaces: |
             .
             view
+            cli
             crates/update
       # The updater, then every kind of release through it.
       - run: cargo test --locked
@@ -51,6 +52,10 @@ jobs:
       - run: bash "$GITHUB_WORKSPACE/.github/scripts/cargo-test.sh"
         shell: bash
         working-directory: view
+      # The remote-connect command, its pipe to the app and the change to PATH.
+      - run: bash "$GITHUB_WORKSPACE/.github/scripts/cargo-test.sh"
+        shell: bash
+        working-directory: cli
       - run: cargo check --locked
       - run: bash "$GITHUB_WORKSPACE/.github/scripts/cargo-test.sh"
         shell: bash
@@ -99,7 +104,7 @@ jobs:
         run: .github/scripts/show.sh npm run build -- --installer
       - name: Install, start, upgrade and uninstall
         shell: bash
-        run: .github/scripts/show.sh node .github/scripts/installer-test.mjs target/release/bundle/nsis/Connect-Setup-*-x64.exe
+        run: .github/scripts/show.sh node .github/scripts/installer-test.mjs target/release/bundle/nsis/Remote-Connect-Setup-x64.exe
 
   shared-folders:
     name: Folders shared with Remote Server

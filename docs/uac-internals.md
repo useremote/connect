@@ -1,6 +1,8 @@
-# How remote permission prompts work
+# Permission prompt internals
 
-For people changing or reviewing the code. To use the feature, see [answering Windows permission prompts remotely](uac.md).
+How the helper that answers Windows permission prompts works, for people changing or reviewing the code. To use it, see [permission prompts](uac.md).
+
+## Overview
 
 Windows shows a permission prompt on a separate desktop that ordinary programs can't see or reach. A helper that runs as SYSTEM can, so Remote Connect installs one when the setting is turned on.
 
@@ -31,7 +33,7 @@ Without the administrator's permission nothing is removed, and the setting stays
 - A computer that was already taken over when the setting was turned on can't be protected by it. The local prompt names Remote Connect, but with an unknown publisher until releases are code-signed.
 - Remote Connect can hold records back, so it can stop the feature. It can't use it.
 
-## How it works
+## Processes and records
 
 | Process | Runs in | Does |
 | --- | --- | --- |

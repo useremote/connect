@@ -582,3 +582,45 @@ fn the_appearance_applies_at_once_and_is_saved_here() {
     assert_eq!(drawn(&mut h), [Appearance::System, Appearance::Dark]);
     assert!(h.ui.app.toasts.last().unwrap().error);
 }
+
+/// The status as the host sends it while a remote-connect command waits.
+fn asks(h: &mut Harness, ask: serde_json::Value) {
+    let mut status = h.host.status();
+    status["ask"] = ask;
+    h.ui.send(Msg::Reply(Op::FirstStatus, Ok(status)));
+}
+
+#[test]
+fn a_terminal_command_opens_its_question_and_hears_a_no() {
+    for (scenario, what, cancel, confirm, does) in [
+        ("home", "unpair", "unpair-cancel", "unpair-confirm", "unpair"),
+        ("locked", "unblock", "unlock-cancel", "unlock-confirm", "unlock"),
+    ] {
+        let mut h = Harness::new(scenario);
+        asks(&mut h, serde_json::json!({ "id": 7, "what": what }));
+        assert!(calls(&h, does).is_empty(), "{what} waits for the person");
+        click(&mut h, cancel);
+        assert_eq!(calls(&h, "decline_ask"), [serde_json::json!({ "id": 7 })]);
+        assert!(calls(&h, does).is_empty());
+        // The next one, confirmed.
+        asks(&mut h, serde_json::json!({ "id": 8, "what": what }));
+        click(&mut h, confirm);
+        assert_eq!(calls(&h, does).len(), 1);
+        assert_eq!(calls(&h, "decline_ask").len(), 1);
+    }
+}
+
+#[test]
+fn a_question_goes_with_its_command() {
+    let mut h = Harness::new("home");
+    asks(&mut h, serde_json::json!({ "id": 1, "what": "unpair" }));
+    assert!(h.ui.app.unpair_open);
+    asks(&mut h, serde_json::Value::Null);
+    assert!(!h.ui.app.unpair_open && calls(&h, "decline_ask").is_empty());
+    // Opened here, by the person: nobody else closes it or hears about it.
+    h.send(Msg::UnpairOpen(true));
+    asks(&mut h, serde_json::Value::Null);
+    assert!(h.ui.app.unpair_open);
+    h.send(Msg::UnpairOpen(false));
+    assert!(calls(&h, "decline_ask").is_empty());
+}

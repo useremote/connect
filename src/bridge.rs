@@ -945,6 +945,10 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                     Control::Enabled(on) => {
                         enabled = on;
                         if !on {
+                            // Stop means nobody: the terminal, the file manager and a planned restart end too.
+                            terminals.end(crate::terminal::Reason::Local, None);
+                            files.end();
+                            pending_power = None;
                             if let Some(ended) = stream.end() {
                                 if !sent(&mut socket, ended).await { return dropped("Dashboard disconnected."); }
                             }
@@ -1109,12 +1113,12 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                             }
                             Some(op @ ("files-open" | "files-close" | "files")) => {
                                 // Checked by files.rs against this computer's switches, the lock and its folder rules.
-                                files.on_text(op, &data, validated && !*hold.borrow() && !crate::settings::locked() && !asks_first(state));
+                                files.on_text(op, &data, validated && !*hold.borrow() && !crate::settings::locked() && opens_alone(state));
                                 continue;
                             }
                             Some(op @ ("terminal-open" | "terminal-input" | "terminal-resize" | "terminal-close")) => {
                                 // Checked by terminal.rs against the opt-in, the lock, replay and its limits.
-                                terminals.on_text(op, &data, validated && !*hold.borrow() && !asks_first(state));
+                                terminals.on_text(op, &data, validated && !*hold.borrow() && opens_alone(state));
                                 continue;
                             }
                             Some("wake") => {
@@ -1127,7 +1131,7 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                             Some("power") => {
                                 // One of three fixed actions, checked by power.rs against the opt-in, the lock and replay.
                                 // Schedule only after sending the answer. This connection owns the grace period.
-                                let (answer, action) = crate::power::handle(&data, validated && !*hold.borrow() && !asks_first(state), pending_power.is_some());
+                                let (answer, action) = crate::power::handle(&data, validated && !*hold.borrow() && opens_alone(state), pending_power.is_some());
                                 if !sent(&mut socket, Message::text(answer)).await {
                                     return dropped(LOST);
                                 }
@@ -1175,6 +1179,12 @@ const LOST: &str = "Lost the connection to the dashboard. Reconnecting…";
 /// are off: they open without a stream, so there is no connection for the person here to allow.
 fn asks_first(state: &Shared) -> bool {
     state.lock().unwrap().policy.ask_first
+}
+
+/// Whether what opens without a stream (the terminal, the file manager, power actions) may: not after Stop, and not while
+/// this computer asks first. Waking another computer gives no access to this one, so Stop leaves it on.
+fn opens_alone(state: &Shared) -> bool {
+    state.lock().unwrap().policy.accept && !asks_first(state)
 }
 
 fn dashboard_may(op: Option<&str>) -> bool {
@@ -1796,6 +1806,18 @@ pub(crate) mod tests {
             server.close(None).await.unwrap();
             assert!(matches!(host.await.unwrap(), Ended::Dropped(_)));
         }).await.unwrap();
+    }
+
+    #[test]
+    fn stop_and_ask_first_close_what_opens_without_a_stream() {
+        let state: Shared = Shared::default();
+        let may = |accept, ask_first| {
+            state.lock().unwrap().policy = Policy { accept, ask_first, ..Policy::default() };
+            opens_alone(&state)
+        };
+        assert!(may(true, false));
+        assert!(!may(false, false), "Stop refuses the terminal, files and power actions");
+        assert!(!may(true, true) && !may(false, true));
     }
 
     #[tokio::test]
