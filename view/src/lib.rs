@@ -89,6 +89,7 @@ pub enum Op {
     EndTerminal,
     SettingsTab(bool, u64),
     PairLink,
+    AskDeclined,
     Change,
     UpdateCheck { id: u64, manual: bool },
     Install,
@@ -360,6 +361,8 @@ pub struct HostView {
     pub unpair_open: bool,
     pub pair_link: Option<PairLink>,
     taking_link: bool,
+    /// The command in a terminal that waits for an answer here.
+    ask: Option<Ask>,
     streaming_before: Option<bool>,
     pub pair: PairState,
     pub edit: EditState,
@@ -426,6 +429,7 @@ impl HostView {
             unpair_open: false,
             pair_link: None,
             taking_link: false,
+            ask: None,
             streaming_before: None,
             pair: PairState::default(),
             edit: EditState::default(),
@@ -587,12 +591,43 @@ impl HostView {
             self.taking_link = true;
             self.call(Op::PairLink, "take_pair_link", json!({}), false);
         }
+        if s.ask != self.ask {
+            self.asked(s.ask.clone());
+        }
         let asked = |p: &Option<Prompt>| p.as_ref().map(|p| p.id.clone());
         if asked(&s.prompt) != asked(&self.consent.prompt) {
             self.consent = Consent { prompt: s.prompt.clone(), now: self.host.unix_time(), ..Default::default() };
             self.consent_new = s.prompt.is_some();
         }
         self.status = Some(s);
+    }
+
+    /// A command in a terminal asks for something, or stopped waiting: its question opens or closes. The host shows the
+    /// window, and a pairing opens through its link.
+    fn asked(&mut self, next: Option<Ask>) {
+        match self.ask.take().as_ref().map(|a| a.what.as_str()) {
+            Some("unpair") if self.busy != Some(Busy::Unpair) => self.unpair_open = false,
+            Some("unblock") if self.busy != Some(Busy::Lock) => self.unlock_open = false,
+            // An error stays to be read.
+            Some("pair") if !self.pair.busy && self.pair.error.is_empty() => {
+                self.pair_open = false;
+                self.pair_link = None;
+            }
+            _ => {}
+        }
+        match next.as_ref().map(|a| a.what.as_str()) {
+            Some("unpair") => self.unpair_open = true,
+            Some("unblock") => self.unlock_open = true,
+            _ => {}
+        }
+        self.ask = next;
+    }
+
+    /// The person closed a question without confirming it. A command waiting for it hears that.
+    fn declined(&self, what: &str) {
+        if let Some(a) = self.ask.as_ref().filter(|a| a.what == what) {
+            self.call(Op::AskDeclined, "decline_ask", json!({ "id": a.id }), false);
+        }
     }
 
     fn status_from(&mut self, v: Value) {
@@ -879,6 +914,7 @@ impl HostView {
                     Err(e) => self.fail("Couldn't use that link", e),
                 }
             }
+            Op::AskDeclined => {}
             Op::Change => {
                 self.saving = false;
                 match r {
@@ -1320,9 +1356,15 @@ impl HostView {
                 self.pair_open = o;
                 if !o {
                     self.pair_link = None;
+                    self.declined("pair");
                 }
             }
-            Msg::UnpairOpen(o) => self.unpair_open = o,
+            Msg::UnpairOpen(o) => {
+                self.unpair_open = o;
+                if !o {
+                    self.declined("unpair");
+                }
+            }
             Msg::UnpairConfirm => {
                 self.busy = Some(Busy::Unpair);
                 self.call(Op::Unpair, "unpair", json!({}), true);
@@ -1331,7 +1373,12 @@ impl HostView {
                 self.busy = Some(Busy::Lock);
                 self.call(Op::Lock, "lock", json!({}), false);
             }
-            Msg::UnlockOpen(o) => self.unlock_open = o,
+            Msg::UnlockOpen(o) => {
+                self.unlock_open = o;
+                if !o {
+                    self.declined("unblock");
+                }
+            }
             Msg::UnlockConfirm => self.act(Busy::Lock, "unlock", "Couldn't unlock", json!({}), Some("This computer is unlocked")),
             Msg::EndParticipant(id, name) => self.call(Op::EndParticipant(name), "end_participant", json!({ "id": id }), false),
             Msg::EndTerminal => self.call(Op::EndTerminal, "end_terminal", json!({}), false),

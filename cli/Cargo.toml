@@ -1,0 +1,38 @@
+[package]
+name = "remote-connect-cli"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "remote-connect, the terminal command for Remote Connect, and the local pipe it shares with the app."
+
+# The app uses the library half for its end of the pipe (src/commands.rs).
+[lib]
+name = "remote_connect_cli"
+
+[[bin]]
+name = "remote-connect"
+path = "src/main.rs"
+
+[build-dependencies]
+# Reads the version from ../tauri.conf.json (build.rs).
+serde_json = "1"
+
+[dependencies]
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Memory",
+    "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_RemoteDesktop", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+
+# Its own lockfile, so CI can test it on its own.
+[workspace]

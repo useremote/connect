@@ -462,15 +462,7 @@ pub fn claim_instance(minimized: bool, link: Option<&str>) -> bool {
         Foundation::{ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError},
         System::Threading::{CreateEventW, INFINITE, SetEvent, WaitForSingleObject},
     };
-    let mut name = String::from("Local\\dev.remote.host.open");
-    if cfg!(debug_assertions) {
-        if let Some(dir) = std::env::var_os("REMOTE_TEST_DIR") {
-            use std::hash::{Hash, Hasher};
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            dir.hash(&mut hasher);
-            name.push_str(&format!(".test.{:x}", hasher.finish()));
-        }
-    }
+    let name = remote_connect_cli::instance();
     let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
     // SAFETY: a NUL-terminated name and default security. The handle stays open for the life of the process.
     let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, wide.as_ptr()) };

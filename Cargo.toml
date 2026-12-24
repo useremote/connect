@@ -33,6 +33,8 @@ futures-util = "0.3"
 # The window: Kumo drawn natively (view/ and crates/remote-ui), shown by kumo-native's winit runtime (src/shell.rs).
 remote-host-view = { path = "view" }
 remote-ui = { path = "crates/remote-ui" }
+# The local pipe the remote-connect command talks to this app over (src/commands.rs).
+remote-connect-cli = { path = "cli" }
 # The verified updater shared with Remote Server.
 remote-update = { path = "crates/update" }
 # The notification area icon and its menu, and the emergency lock shortcut.

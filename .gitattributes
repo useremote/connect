@@ -1,2 +1,4 @@
 # Shell scripts run on Windows runners too, where Git would otherwise check them out with CRLF.
 *.sh text eol=lf
+# cmd.exe reads batch files with CRLF.
+*.cmd text eol=crlf

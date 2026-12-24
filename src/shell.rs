@@ -127,7 +127,7 @@ struct Commands;
 impl remote_host_view::Host for Commands {
     fn invoke(&self, cmd: &str, args: Value) -> Result<Value, String> {
         let host = crate::host().ok_or("Remote Connect is still starting.")?;
-        crate::dispatch(host, cmd, args)
+        crate::commands::from_window(host, cmd, args)
     }
 
     fn version(&self) -> String {
