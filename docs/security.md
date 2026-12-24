@@ -15,6 +15,16 @@ This describes what the code does today. It is not an audit.
 
 The window is drawn in the app's own process, with no web page, script engine or bridge to reach. The app connects to the dashboard it is paired with and to GitHub for updates, and opens a release page only if its address came from the last check.
 
+## Commands
+
+`remote-connect` talks to the running app over a local pipe, and does only what the window does by the same rules.
+
+- `pair`, `unpair` and `unblock` happen only after someone confirms in the window. `start` is refused while someone is connected.
+- No command changes the maximum access, or turns on the terminal, files or permission prompts.
+- Only the signed-in Windows user and SYSTEM can open the pipe, never over the network. Any program this user runs can use it, as it can use the window.
+- The pipe has a new random name at each start, and the command checks that the installed app is at the other end before it sends anything.
+- The pairing code is never logged or sent back.
+
 ## Host controls
 
 The person at the PC can disconnect people and limit what the dashboard allows. The dashboard can't change any of these.

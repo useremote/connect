@@ -4,7 +4,7 @@ Remote Connect is the Windows app on each PC you control with Remote, a self-hos
 
 ## Layout
 
-- The app is the repository root: Rust in `src/`, its window in `view/`, the permission prompt service in `helper/`. `docs/architecture.md` lists the files.
+- The app is the repository root: Rust in `src/`, its window in `view/`, the `remote-connect` command in `cli/`, the permission prompt service in `helper/`. `docs/architecture.md` lists the files.
 - `engine/` is a Git submodule of `useremote/engine`, pinned to one commit.
 - The dashboard and server are in [useremote/server](https://github.com/useremote/server).
 
@@ -22,7 +22,7 @@ Remote Connect is the Windows app on each PC you control with Remote, a self-hos
 
 Run from the repository root after `git submodule update --init --recursive` and `npm ci`.
 
-- `cargo test --locked` tests the app. Run it in `view/`, `helper/` and `crates/*` too when they change.
+- `cargo test --locked` tests the app. Run it in `view/`, `cli/`, `helper/` and `crates/*` too when they change.
 - `npm run check` type-checks the scripts.
 - `npm run build` builds the app with the engine, and `npm run build -- --installer` the installer.
 

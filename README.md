@@ -35,11 +35,11 @@
 ## Commands
 
 ```sh
-remote-connect status        # is this PC paired and reachable
+remote-connect status        # show who is connected
 remote-connect pair <code>   # pair with your dashboard
-remote-connect stop          # let nobody connect
+remote-connect stop          # disconnect everyone and let nobody connect
 remote-connect start         # let people connect again
-remote-connect update        # install the newest version
+remote-connect update        # check for a new version
 ```
 
 All commands are in [docs/commands.md](docs/commands.md).

@@ -61,11 +61,14 @@ Fast Startup in Windows can prevent waking after a shutdown. Waking never works 
 
 ## The commands aren't found
 
-Open a new terminal after installing. If `remote-connect` still isn't found, install Remote Connect again. It adds `bin`, in its install folder, to your PATH.
+Open a new terminal after installing. If `remote-connect` still isn't found, install Remote Connect again. It adds `bin`, in its install folder, to your PATH. It can't when the folder's name contains `;` or `%`, or when your PATH is already as long as Windows allows. The commands then still work from that folder.
+
+If a command says that Remote Connect isn't running, run `remote-connect open` from a normal terminal, not one that runs as administrator.
 
 ## An update doesn't install
 
 - **Someone is connected.** End the session first.
+- **The release could not be verified.** The message says why. Remote Connect never installs such a release. Check again later, and [report it](../SECURITY.md) if it stays.
 - **No update is offered.** Remote Connect offers only versions that work with your dashboard. Update Remote Server first.
 - **The program is a development build.** It takes no updates. Install a [release](https://github.com/useremote/connect/releases/latest).
 

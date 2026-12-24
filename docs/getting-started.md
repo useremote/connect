@@ -18,7 +18,7 @@ It installs for your Windows account and needs no administrator, unless you choo
 ## Pair
 
 1. In the dashboard, choose **Add device**.
-2. If you're at the PC you're adding, open **This computer** and choose **Pair on this device**. If not, open **Another computer** and copy the pairing code. On the PC, choose **Pair** in Remote Connect and paste it, or run `remote-connect pair <code>`.
+2. If you're at the PC you're adding, open **This computer** and choose **Pair on this device**. If not, open **Another computer** and copy the pairing code. On the PC, choose **Pair** in Remote Connect and paste it, or run `remote-connect pair <code>` there.
 3. Check the address Remote Connect shows, and confirm it. Continue only if it's your own dashboard.
 
 A code works once, for 10 minutes. Closing **Add device** or getting a new code withdraws it. Treat it like a password, since anyone who has it can pair a PC.
@@ -45,7 +45,7 @@ Every other switch is in [configuration](configuration.md#settings).
 
 ## Update
 
-Remote Connect checks for a new version every 30 minutes while it's open. Choose **View update**, then **Update**, or run `remote-connect update`. It keeps your settings and pairing. It doesn't install an update while someone is connected.
+Remote Connect checks for a new version every 30 minutes while it's open. Choose **View update**, then **Update**. It keeps your settings and pairing. It doesn't install an update while someone is connected.
 
 ## Uninstall
 

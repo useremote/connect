@@ -10,22 +10,28 @@ The installer adds the commands to your PATH. Open a new terminal after installi
 remote-connect <command> [--json]
 ```
 
+The commands ask the running app to do what its window does, by the same rules. If it isn't running, `open` and `start` open it.
+
 ## Commands
 
 | Command | What it does |
 | --- | --- |
-| `status` | Shows whether this PC is paired, reachable and in use |
+| `status` | Shows whether people can connect and who is connected |
 | `open` | Opens the Remote Connect window |
-| `start` | Lets people connect to this PC |
-| `stop` | Lets nobody connect, and ends the current connection |
-| `pair <code>` | Pairs this PC with the dashboard that made the code |
+| `start` | Lets people connect, like **Start** in the window. It also connects to the dashboard again after `disconnect` |
+| `stop` | Disconnects everyone and takes no connections until `start` |
+| `pair <code>` | Pairs with the dashboard that made the code in **Add device** |
 | `unpair` | Removes this PC from its dashboard |
-| `disconnect` | Ends the current connection |
-| `block` | Blocks all connections until you unblock them, also after a restart |
+| `disconnect` | Disconnects from the dashboard until `start` |
+| `block` | Blocks all connections, also after a restart, until `unblock` |
 | `unblock` | Allows connections again after `block` |
-| `update` | Installs the newest version |
-| `version` | Shows the installed version |
-| `help` | Lists the commands |
+| `update` | Checks for a new version. You install it in the window |
+| `version` | Shows the version |
+| `help` | Shows this list |
+
+`pair`, `unpair` and `unblock` open the window and wait up to two minutes for you to confirm there. `start` is refused while someone is connected, so nobody in a session can use it to allow more.
+
+No command changes the maximum access, or turns on the terminal, files or permission prompts.
 
 ## Output
 
@@ -41,6 +47,21 @@ remote-connect status --json
 | --- | --- |
 | It worked | `{ "ok": true, ... }` |
 | It didn't | `{ "ok": false, "error": "..." }` |
+
+`status` adds these fields. When Remote Connect isn't running, it adds only `running` and `version`, and still exits with code `0`.
+
+| Field | Value |
+| --- | --- |
+| `running` | Whether Remote Connect is running |
+| `version` | Its version |
+| `state` | `ready`, `connected`, `terminal`, `asking`, `stopped`, `blocked`, `disconnected`, `reconnecting` or `unpaired` |
+| `status` | The same in words |
+| `allowed`, `blocked`, `paired`, `connected` | Whether it is started, blocked, paired, and connected to the dashboard |
+| `dashboard` | The dashboard's address, or `null` |
+| `access` | `View only`, `Control` or `Administrative` |
+| `problem` | What is wrong, or `null` |
+
+`update` adds `current` and `available`, the newer version or `null`. `pair` adds `dashboard`.
 
 ## remote-engine
 

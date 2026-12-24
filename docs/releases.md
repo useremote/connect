@@ -29,8 +29,8 @@ The version is in `tauri.conf.json` and `Cargo.toml`. Raise it on `dev` when wor
 
 ## How an update is found
 
-1. Remote Connect asks GitHub for the repository's releases every 30 minutes, and when you choose **Check for updates**.
-2. It reads the signed record from the newest releases of the followed channel, and offers only those whose [record verifies](security.md#release-signing).
+1. Remote Connect asks GitHub for the repository's releases every 30 minutes, and when you choose **Check for updates** or run `remote-connect update`.
+2. It reads the signed record in the notes of up to five of the newest releases of the followed channel, and offers only those whose [record verifies](security.md#release-signing).
 3. The record's protocol must be the one the dashboard uses, or Remote Connect's own (`BRIDGE_PROTOCOL` in `src/bridge.rs`) until the dashboard has connected.
 4. **Update** downloads the installer, checks its size and SHA-256, and runs it. It is refused while someone is connected.
 
@@ -48,7 +48,7 @@ The record is the last line of a release's notes. It is an HTML comment, so GitH
 
 `record.json` holds the manifest's exact text and two base64 signatures, `ed25519` and `mldsa65` (pure ML-DSA-65 with an empty context), over the UTF-8 text `remote-release-manifest-v1\n` followed by the manifest. The manifest names the product (`remote`), version, channel, protocol, data version, commits and the installer's name, size and SHA-256.
 
-The notes must contain exactly one record, alone on its line. Otherwise the release is refused, and the reason is shown. You can edit the rest of the notes after publishing. Don't change that line, and don't write `remote-release-record` anywhere else in them. The format and its test cases are in [protocol/](../protocol/README.md).
+The notes must contain exactly one record, alone on its line, of at most 64 KB. Otherwise the release is refused, and the reason is shown. You can edit the rest of the notes after publishing. Don't change that line, and don't write `remote-release-record` anywhere else in them. The format and its test cases are in [protocol/](../protocol/README.md).
 
 ## Publish a release
 
@@ -63,7 +63,7 @@ The workflow never publishes anything itself:
 | --- | --- |
 | `build` | Stops if the shared folders differ from Remote Server's or the engine pin isn't [allowed for the branch](engine.md#the-pin-check). Builds the installer on Windows Server 2022, writes the unsigned manifest and attests both. It has no keys |
 | `sign` | Runs only on `main` and `dev`. Verifies the attestations against the workflow, branch and commit, rebuilds the manifest, stops unless it is the same, and signs it. Only this step receives private keys |
-| `draft` | Makes the draft with the installer, and puts the signed record in its notes |
+| `draft` | Makes the draft with the installer, and puts the signed record in its notes. It checks that GitHub returns exactly that record, and deletes the draft if not |
 
 Without public keys for the branch, signing and the draft are skipped.
 

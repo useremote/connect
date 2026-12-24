@@ -42,8 +42,9 @@ To try a build, run a [Remote Server](https://github.com/useremote/server), star
 | `cargo test --locked` in `view/`, `crates/remote-ui/` and `kumo/` | The window and its components, drawn without a screen |
 | `cargo test --locked` in `crates/update/` | The updater |
 | `node tests/update-verification/run.mjs` | The updater and `src/updates.rs` against a fake GitHub: good, altered, stripped and misplaced releases |
+| `cargo test --locked` in `cli/` | The `remote-connect` command, its pipe and the change to PATH |
 | `cargo test --locked` in `helper/`, and `node --test helper/uac-channel.test.mts` | The permission prompt helper. See [its tests](uac-internals.md#tests) |
-| `node --test "scripts/*.test.mjs"` | The release scripts, and the README's download link |
+| `node --test "scripts/*.test.mjs"` | The release scripts, and the README's download link, and the draft job of the release workflow |
 
 - No test touches the real startup entry or settings folder. One runs `echo` in a real pseudoconsole.
 - The parity test in `view/` draws each screen to PNG files when `REMOTE_PARITY_OUT` names a folder.

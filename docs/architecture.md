@@ -8,6 +8,7 @@ How Remote Connect is put together, and how it talks to the dashboard, the engin
 | --- | --- | --- |
 | App | `src/` | State, commands, the link to the dashboard and every check this PC makes |
 | Window | `view/` | The app's pages, drawn natively with Kumo |
+| Commands | `cli/` | `remote-connect`, which asks the running app, and the installer's change to PATH |
 | Permission prompt helper | `helper/` | Windows service that answers permission prompts remotely, off by default. See [permission prompt internals](uac-internals.md) |
 | Streaming engine | `engine/` | `remote-engine.exe`, a fork of Moonlight Web, started for each session. See [streaming engine](engine.md) |
 | Window parts | `crates/remote-ui`, `kumo/` | Kumo components in Rust, drawn with winit, softbuffer and tiny-skia, and the parts shared with Remote Server's window |
@@ -30,7 +31,7 @@ Window, remote-connect  ---->  App  ---- HTTPS ---->  api.github.com (updates)
 ```
 
 - **The window** is native code in the app's own process and calls its commands by name (`dispatch` in `src/main.rs`). It reads the state when the app says something changed, so nothing polls while it is hidden or idle.
-- **The `remote-connect` command** asks the running app to do the same things. See [commands](commands.md).
+- **The `remote-connect` command** (`cli/`) asks the running app over a local pipe. The app does what the window's buttons do, by the same rules (`src/commands.rs`). See [commands](commands.md).
 - **The dashboard** gets one outgoing WebSocket. The server relays frames from the app to the viewer's browser, and checked input back.
 - **The engine** runs only while someone is connected.
 
@@ -43,6 +44,7 @@ A dropped connection comes back by itself. The installer registers `remote-host:
 | File | Contents |
 | --- | --- |
 | `src/main.rs` | Commands, device storage, dashboard setup, update check, tests |
+| `src/commands.rs` | The app's end of the `remote-connect` command |
 | `src/bridge.rs` | Dashboard connection, pairing, engine relay |
 | `src/bridge/stream.rs` | The running session and its limits |
 | `src/bridge/gate.rs` | When remote input may pass |
