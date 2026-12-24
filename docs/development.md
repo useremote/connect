@@ -69,7 +69,7 @@ To try a build, run a [Remote Server](https://github.com/useremote/server), star
 
 | Scan | Notes |
 | --- | --- |
-| `cargo audit` on the app's and the helper's `Cargo.lock` | Fails on known vulnerabilities. Warnings such as unmaintained crates are only listed |
+| `cargo audit` on the `Cargo.lock` of the app, the helper and the commands | Fails on known vulnerabilities. Warnings such as unmaintained crates are only listed |
 | `npm audit` | Fails on high or critical advisories in production dependencies, of which there are none. Build tools are only listed |
 | `gitleaks git` over the full history | Reviewed false positives are in `.github/gitleaks.toml` |
 
