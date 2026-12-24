@@ -1,110 +1,257 @@
 # Security
 
-What Remote Connect protects on the computer it runs on, and what it doesn't. Sign-in, accounts, invitations, roles and the activity log are the server's: see [Remote Server's security page](https://github.com/useremote/server/blob/main/docs/security.md).
+What Remote Connect protects on the PC it runs on, and what it doesn't. Sign-in, accounts, invitations, roles and the activity log belong to the dashboard: see [Remote Server's security page](https://github.com/useremote/server/blob/main/docs/security.md).
+
+This describes what the code does today. It is not an audit.
+
+## In short
+
+- The PC connects out to your server and has no open port.
+- Every request from the dashboard also has to pass this PC's own limits, which the dashboard can't change.
+- Whoever runs the server can see and do what the people using it can. Pair a PC only with a server whose operator you trust with it.
+- Someone with keyboard control or a terminal acts as the signed-in Windows user. Give those only to people you would trust with that account.
 
 ## The app
 
-The window is drawn natively in the app's own process, with no web page, script engine or IPC bridge to reach. The Rust side connects to the dashboard it is set up with and to GitHub for the release check, and opens a release page only if its URL came from the last check.
+The window is drawn in the app's own process, with no web page, script engine or bridge to reach. The app connects to the dashboard it is paired with and to GitHub for updates, and opens a release page only if its address came from the last check.
 
-### Host controls
+## Host controls
 
-The person at the host computer can disconnect and change what the dashboard allows. The dashboard cannot change any of these.
+The person at the PC can disconnect people and limit what the dashboard allows. The dashboard can't change any of these.
 
-- **Capability level.** View only, Control or Administrative caps everything else on this computer, whatever the dashboard grants. Two files set it and the lower wins. The machine file `%ProgramData%\Remote\host-policy.json` (`{"level":"administrative"}`) counts only when that file and its folder are owned by Administrators or SYSTEM and neither is a link, since Users can create folders under ProgramData; a missing file means Control, and one that exists but can't count (unreadable, malformed, a link, or not owned by Administrators or SYSTEM) means View only, so it fails closed. This Windows user's `host-level.json` beside the settings can only lower it (an unreadable one means View only, and so does a launch that can't find the settings folder). Anyone with that account can delete it, so it never keeps the level low by itself. View only also refuses input, clipboard writes, file writes, the terminal and power actions; Control refuses administrator windows; Administrative allows them. The level is fixed at launch and read again at most every 5 seconds while in use (stream starts, health reports, requests): a lower level applies then, a higher one after a restart. Lowering it on Home writes the user file at once, with no prompt, and ends sessions the new level no longer allows within the 5-second re-read. When the machine file says more than the new level, Remote Connect then asks Windows for an administrator and writes the machine file at the new level (Control removes it), so deleting the user file can't undo it. If that is declined or fails, the lower level holds and Home shows "This level isn't locked on this computer" with Lock, which asks again, until the machine file matches. Lowering below Control with no machine file needs no administrator. It then offers to remove the virtual display driver. Raising needs an administrator whenever the machine file doesn't allow the new level: Remote Connect writes the machine file first and only then drops the user file, so a remote Control session, whose input never reaches the secure desktop, can't raise it past what an administrator allowed. When the machine file already allows it, only the user file changes (a lower target is written there, so raising to Control under an Administrative machine file never drops that file or lands above Control). The installer asks "What may people do on this computer?" with Control (or an earlier View only) preselected. It writes nothing into a profile, since it may run as another account: Administrative writes the machine file after a UAC prompt, and the choice is left in `host-level.pending` beside the program only if that succeeded (declined or failed, nothing changes). Remote Connect applies it at launch as the signed-in user with the same rules as Home: a lower level at once, a higher one, such as Control after View only, only after that user confirms in the window. Both write the machine file through the same elevated step as the virtual display driver: Remote Connect started as administrator, running a script compiled into it, never a file in the per-user install folder, which the user can write. A `Remote` folder someone else owns is deleted and recreated, not re-permissioned, and the owner of the folder and file is checked again after writing. The file's ACL gives SYSTEM and Administrators full control and Users read. Health reports carry `level` beside `localAllow`. The dashboard offers only modes the level allows and says why: "This computer allows Control at most. Change it in Remote Connect on that computer.", also for the terminal. Installs from before the level existed have no file and are at Control, so the terminal and administrator windows are off after the update even if they were on. The first launch after the update tells this Windows user so, once, in a Windows notification and in the window, which offers Allow administrative control (the same elevated step). Installs from before the user file have none and keep their level. Remote Connect never raises the level by itself.
-- **Diagnostics.** The Diagnostics page checks the dashboard (DNS, TCP, TLS and, with a pin, that the certificate's key still matches), the credential, the link, the engine and its encoders, the virtual display driver, the emergency lock and updates. Fixes are reconnect and restart the engine; clearing a stale pairing and unlocking ask first. Fix issues never undoes Disconnect. Only check ids and results go into the diagnostics export, never addresses, codes or credentials.
-- **Emergency lock.** **Block all connections** (in the window or an optional keyboard shortcut) ends any stream, drops the dashboard connection and blocks streams, pairing and reconnection until **Unlock** in the window, which asks first. It fails closed: the lock counts as on from launch until `emergency-lock` has been read and found absent, any file at that path keeps it on whatever it holds, and Unlock turns it off only after the file is removed. It survives restarts. History shows lock and unlock events after the host reports them.
-- **Disconnect.** Beside each person in the window, it ends that person's session.
-- **Permissions.** Each stream start carries `access` and `permissions` (`input`, `elevated`, `displays`, `clipboard`, `files`, `audio`). A permission holds only when the dashboard grants it as a boolean `true` and this computer's allow list permits it. Missing or malformed fields count as refused. Starts without `permissions`, from older dashboards, keep their `access` level with displays and sound, and no clipboard or files. The engine gets `view`, `user` or `full` from the result, the options line has sound removed when it is not allowed, and the host drops input, `attention` and `display` lines the stream may not send before they reach the engine. Clipboard and file transfer have their own local opt-in (`src/transfer.rs`).
-- **Start and Stop.** Started by default. Stop ends the session at once and refuses new ones until someone at the computer selects Start, also after a restart.
-- **Start with Windows.** Opens Remote Connect in the notification area at sign-in. Setup offers it, on once the computer is paired.
-- **Share system details.** When on, health reports add CPU and memory load, app uptime, engine uptime while the engine runs, the Windows edition and hardware (processor, graphics, memory size and engine revision). When off, they carry only capture state, computer uptime (the protocol requires it), the display list and the app version. Some fields are sent either way: which of input, administrator windows, displays and sound this computer allows (`localAllow`, so the dashboard offers only modes that can work), which encoders it offers (from `remote-engine probe`, which captures nothing), whether it takes native touch (`nativeTouch`: viewers of a host that doesn't say so keep mouse emulation, and the dashboard drops touch lines for it), and which power actions it currently allows. The owner sees everything a host reports. Invited people see only whether capture is on and the display list; load, uptimes, hardware, encoders and local limits are the owner's. The same switch covers the engine's stream statistics (capture and encode rates, drop counters, encode time and the host-side input-to-encode time): only while the owner's statistics overlay is open does the dashboard ask, at most about once a second, and the host asks its engine only with Share system details on (`stats`, at most twice a second). The host forwards only the known numeric fields of the answer and the dashboard passes them only to the owner's own stream. Missing host measurements appear as a dash in Advanced statistics.
-- **Local settings.** Start, system details, notifications, waking other computers, terminal access, power actions, clipboard and file transfers in both directions and viewer permissions default to on; keeping the computer awake, asking before each connection and the lock shortcut default to off. A missing settings file uses those defaults. Changes apply as they are switched. While someone is connected or waiting to be allowed, only changes that allow less are accepted. While Settings is on screen, the host refuses new terminals and power requests; streams, file transfer and the file manager follow their usual permissions.
-- **Local files.** The remote terminal and power actions also can't be widened by editing `terminal.json` or `power.json` while Remote Connect runs: each is pinned at launch, and later edits can only narrow it. This covers the window and the dashboard while linked. It does not hold against someone with keyboard control of this desktop: they act as this Windows user, so they can edit the files in the settings folder and restart Remote Connect, which reads them again at launch. `settings.json` (Start automatically, Share system details, waking others, the allow list) and `transfer.json` (clipboard and file switches) are read only at launch, so an edit takes effect at the next launch in the same way. A file only this user can write can't be protected from this user, so Remote Connect tells the person here instead: at each launch where the remote terminal or any power action is on, Windows shows a notification saying so, whatever the notification setting. Give keyboard control only to people you would trust with this Windows account, and check This computer after a session if in doubt.
-- **Power controls.** Restart, Sleep and Shut down are offered only for actions listed in `power.json` on this computer, each controlled separately here. A missing file allows all three. An unreadable file allows nothing, and the file is read at each request. Nothing is offered or run under the emergency lock. The dashboard names one of three fixed actions, never a command. The host refuses repeated or expired request ids and runs the action as the signed-in user without forcing apps closed. On the dashboard only the Owner can ask, after a confirmation dialog, with at most a few requests per device in ten minutes. Each request and the computer's answer or silence is recorded in the activity log. Wake is separate, below.
-- **Remote terminal.** The device's owner, and anyone given the terminal permission on it (with Control, and on a device that requires session approval only its managers), can open one PowerShell terminal on a computer that allows it. "Allow the dashboard to open a terminal" (`terminal.json` beside `settings.json`) defaults to on. An unreadable or malformed file allows nothing, and the host reads it at each request, each input and once a second. The host refuses under the emergency lock and while Disconnect holds the link (both also drop the link, which ends the terminal), refuses while Remote Connect itself runs as administrator, and refuses repeated or expired request ids. It starts Windows PowerShell from the system folder (cmd.exe if missing) in a Windows pseudoconsole (ConPTY) as the same Windows user, with Remote Connect's own unelevated token and without the update tokens in its environment, inside a job object, so the processes it starts directly end with it (`src/terminal.rs`). The job object tidies up; it is not a sandbox: a program started through another part of Windows (a scheduled task, WMI, a COM server or a service) runs outside it and can outlive the terminal. One terminal per computer. Input is limited to 4 KB a message and 16 KB a second after a 64 KB burst, checked on the dashboard and again on the host; output is paced to 256 KB a second. A terminal ends after 15 minutes without input and after 4 hours whatever happens. While one is open Windows shows a notification (whatever the notification setting), the window shows a banner with End terminal, and the notification area icon's tooltip says so. On the dashboard only the person's own, unexpired session can ask, and only while their role and permissions still allow it, with a single-use ticket bound to that session, device and host connection that expires after 10 seconds, at most ten opens per device in ten minutes, and the same-origin check the stream uses. The server records refused requests, at most 20 a person in ten minutes; like routine sign-ins (below), members' refusals keep only the newest 500 a person. The person's session and access are checked on every message in both directions (the account file is read again whenever it has changed or the session or access is due to end) and four times a second, so signing out or signing that browser out from Sessions ends the terminal, as do removing the device, turning hosting off and the computer disconnecting. The opening, why it closed, and every refused attempt are recorded as Terminal security events. A terminal whose opening can't be recorded is closed before anything is relayed. Nothing typed or shown is stored or logged by the dashboard or the host. Browser messages of any kind are limited to 100 a second after a burst of 400, and resizes go on to the host at most every 100 ms, the last one kept; a size the page asks for while the shell starts is sent when the host confirms. The page's own answers to the shell's queries (cursor position, device attributes, status) are marked automatic and don't count as input for the idle limit; only answers of that shape may be marked, on the dashboard and again on the host.
-- **What allowing the terminal grants.** A terminal can do anything the Windows account can, so allowing it effectively gives everyone allowed to open one that account. That includes editing Remote Connect's own files in its settings folder (`settings.json`, `power.json`, `terminal.json`), so the read-only rule above doesn't hold against them while the terminal is allowed: from a terminal they can turn on permissions, power actions or waking others without anyone at the computer. On an account in the Administrators group, User Account Control is not a security boundary, so treat a terminal there as administrator access, even though the shell starts without administrator rights. Allow it only for people you would trust with this Windows account, and use a standard account where that matters.
-- **Wake on LAN.** Each health report carries this computer's active physical adapters (MAC address, IPv4 address and prefix, wired or Wi-Fi, Windows' Wake on Magic Packet setting, whether Windows lets the adapter wake the computer) and whether Fast Startup is on, read with read-only Windows PowerShell queries every 15 minutes (`src/wake.rs`). They are sent only with Share system details on, or with waking others on. The dashboard keeps the last ones with the device (`wake` in the account file) so it can wake the computer while it is offline, works out broadcast addresses itself, removes them when a report stops carrying them or the computer reports a finished, empty adapter list (a report still reading Windows keeps them), writes a changed list at most every five minutes so adapters that come and go don't rewrite the account file, asks a relay for the target's four best adapters on that network (wired, then those Windows says can wake), and shows them only to the owner: they are never in `/api/dashboard`, and `/api/devices/:id/wake` answers members with 404. "Let this computer wake others on its network" (`wakeOthers` in `settings.json`) defaults to on. With it on and outside the emergency lock, the owner can ask this computer to send magic packets: the host checks the request id (refusing repeats) and lifetime (`ttlMs`, at most a minute), up to four well-formed MAC addresses that are not its own, that the broadcast address is the subnet-directed broadcast of one of its own adapters (so the dashboard cannot aim packets anywhere else), and at most six requests a minute. It then sends only 102-byte magic packets, from that adapter, to the subnet broadcast address on UDP ports 9 and 7 and to 255.255.255.255 on port 9, and reports the packet sent when at least one of them went out (some networks refuse the last). On the dashboard only the Owner can ask, for an offline paired device, through an online paired computer that has opted in and reports an adapter on the same IPv4 network (same prefix and network bits), with at most four requests per device and twenty in all in ten minutes. Every paired device belongs to the one owner, so a relay only ever wakes the owner's computers. The request is recorded before anything is sent, and a request that can't be recorded isn't sent. The relay used and its answer, silence or disconnection, and every refusal, are recorded as Power security events. A sent packet is reported as sent, never as a wake: only the computer coming online confirms that. `REMOTE_WAKE_DIRECT=1` lets the dashboard server send the packet itself when no relay is on the network; see [the server's configuration](https://github.com/useremote/server/blob/main/docs/configuration.md).
-- **Clipboard and files.** A transfer needs three things at once: the dashboard's permission for that stream, the switch for it on this computer (`transfer.json`, all on by default and never set by the dashboard), and no emergency lock. The dashboard's permission combines the device's privacy switches and what the person was given on that device (its owner has everything). Clipboard is text only, up to 64 KB, and is read only when the viewer asks. Files from the viewer go to Downloads\Remote under a checked name, never over an existing file, and are never opened. Files to the viewer need the person at this computer to pick the file and the viewer to accept. Files are limited to 256 MB.
-- **Files tab.** Open a device's **Files** tab to browse the Windows user's Desktop, Documents, Downloads, Music, Pictures and Videos when those folders are available. Open a folder, choose **Upload** or drop files onto the list, and use the row menu to download or rename. Double-click a file to download it. **New folder** creates a folder. There is no delete action. The host checks separate read and write permissions. The tab uses the authenticated host link and works without a stream, including while Settings is open. File operations such as uploads, downloads and renames are recorded in the security audit.
-- **Visibility.** A stream shows in the window and in the notification area icon's tooltip. On Control and View only streams, captured Remote Connect windows, including Settings, are covered with **Hidden during stream**. With notifications on, Windows notifications announce when a stream starts and ends. They use the app id the installer gives its shortcuts, so a copy run without the installer may not show them.
-- **Closing.** Closing the window hides Remote Connect in the notification area, where **Force Quit** exits and stops the engine. Without a notification area icon, closing quits. A second launch shows the running copy's window instead of starting another.
+### Maximum access
+
+**View only**, **Control** or **Administrative** caps everything else on the PC, whatever the dashboard grants. View only refuses input, clipboard writes, file writes, the terminal and power actions. Control refuses the terminal and administrator windows.
+
+Two files set the level, and the lower one wins:
+
+| File | Rules |
+| --- | --- |
+| `%ProgramData%\Remote\host-policy.json`, for the whole PC | Counts only when the file and its folder are owned by Administrators or SYSTEM and neither is a link, since Users can create folders in ProgramData. Missing means Control. A file that exists but can't count means View only |
+| `host-level.json` beside the settings, for this Windows user | Can only lower the level. One that can't be read means View only, and so does a launch that can't find the settings folder. Anyone with the account can delete it, so it never keeps the level low by itself |
+
+The level is read at launch and again at most every 5 seconds while in use. A lower level applies then, a higher one after a restart.
+
+**Lowering it** writes the user file at once, with no Windows prompt, and ends sessions the new level doesn't allow. If the PC's file says more, Remote Connect then asks Windows for an administrator and saves the level there too (Control removes the file). If that is declined, the lower level holds and Home shows "This level isn't locked on this computer" with **Lock**, which asks again. It then offers to remove the virtual display driver.
+
+**Raising it** needs an administrator whenever the PC's file doesn't allow the new level. That file is written first and the user file goes after, so someone in a Control session, whose input never reaches the Windows prompt, can't raise it past what an administrator allowed. When the PC's file already allows it, only the user file changes. Remote Connect never raises the level by itself.
+
+**The installer** asks "What may people do on this computer?" with Control, or an earlier View only, already chosen. It writes nothing into a profile, since it may run as another account. Administrative goes into the PC's file after a Windows prompt. The choice waits in `host-level.pending` beside the program, and Remote Connect applies it as the signed-in user: a lower level at once, a higher one after that user confirms. If the prompt is declined, nothing changes.
+
+**Writing the PC's file** uses the same [administrator step](#administrator-steps) as the virtual display driver. A `Remote` folder someone else owns is deleted and made again, and the owner is checked after writing. SYSTEM and Administrators have full control, and Users can read.
+
+An install from before levels existed has no file and is at Control, so its terminal and administrator windows are off after the update. The first launch says so once and offers **Allow administrative control**.
+
+Health reports carry the level, so the dashboard offers only what it allows and says why.
+
+### Block all connections
+
+**Block all connections**, in the window, with `remote-connect block` or with an optional shortcut, ends every session, drops the dashboard connection and refuses sessions, pairing and reconnection until it is unlocked. The code calls it the emergency lock.
+
+It fails closed. It counts as on from launch until `emergency-lock` has been read and found absent, any file at that path keeps it on, and unlocking takes effect only after the file is removed. It survives restarts. The dashboard's History shows when it was turned on and off.
+
+### Permissions
+
+Each session starts with an access level and the permissions `input`, `elevated`, `displays`, `clipboard`, `files` and `audio`. A permission holds only when the dashboard grants it as `true` and this PC allows it. Missing or malformed fields count as refused. A session started without permissions, by an older dashboard, keeps its level with displays and sound, and no clipboard or files.
+
+The engine gets `view`, `user` or `full` from the result, sound is left out when it isn't allowed, and Remote Connect drops input and display requests the session may not send before they reach the engine.
+
+### Ask before each connection
+
+**Ask me before each connection** is off by default, on when the settings can't be read, and always on for a PC paired for a limited time.
+
+- The dashboard holds each new session and sends the viewer's name and access. Remote Connect asks for 60 seconds, with clipboard and administrator input off unless the person chooses them.
+- The answer can only narrow what the dashboard granted and this PC allows. A later change of access stays within it.
+- An allow holds for 15 seconds, and only for the same session, name and settings with no more access than was shown.
+- No answer, a refusal, the block, or a second request while one waits all count as refused. The dashboard ends the request after 65 seconds.
+- While it's on, the terminal, file manager, power actions and wake requests are off, since they open without a session to ask about.
+
+Input from people already connected waits while the window asks, and for half a second after, so they can't answer for the person at the PC.
+
+### Start and Stop
+
+Started by default. Stop ends the session at once and refuses new ones until someone selects Start, also after a restart.
+
+### Local settings
+
+While someone is connected or waiting to be allowed, only changes that allow less are accepted. While Settings is on screen, new terminals and power requests are refused.
+
+The terminal, power actions and virtual displays are pinned at launch: later edits of `terminal.json`, `power.json` and `virtual-display.json` can only narrow them while Remote Connect runs. `settings.json` and `transfer.json` are read only at launch.
+
+This doesn't hold against someone with keyboard control. They act as this Windows user, so they can edit the files and restart Remote Connect. A file only this user can write can't be protected from this user, so each launch with the terminal or a power action allowed shows a Windows notification that says so, whatever the notification setting. Check the settings after a session if in doubt.
+
+### Remote terminal
+
+One PowerShell terminal at a time, at the Administrative level, for the device's owner and anyone given the terminal permission on it. On a device that requires session approval, only its managers can open one.
+
+**What it grants.** A terminal can do anything the Windows account can, including editing Remote Connect's own files. That turns on permissions, power actions or waking others without anyone at the PC. On an account in the Administrators group, User Account Control is not a security boundary, so treat a terminal there as administrator access. Use a standard account where that matters.
+
+**On this PC** (`src/terminal.rs`):
+
+- It is refused while connections are blocked, while disconnected, while Remote Connect runs as administrator, and for repeated or expired requests. An unreadable `terminal.json` allows nothing.
+- It runs Windows PowerShell from the system folder (`cmd.exe` if missing) as the same Windows user, with Remote Connect's own rights and without the update tokens in its environment.
+- Processes it starts directly end with it. This tidies up and is not a sandbox: a program started through a scheduled task, WMI, a COM server or a service can outlive the terminal.
+- Input is limited to 4 KB a message and 16 KB a second after a 64 KB burst, output to 256 KB a second. It ends after 15 minutes without input and after 4 hours whatever happens.
+- Windows shows a notification, the window shows **End terminal**, and the notification area icon says so.
+
+**On the server:** only the person's own signed-in session can ask, with a single-use ticket that expires after 10 seconds, at most ten times per device in ten minutes. Access is checked on every message and four times a second, so signing out, removing the device or losing access ends the terminal. Openings, endings and refusals are recorded, and a terminal whose opening can't be recorded is closed first. Nothing typed or shown is stored on either side.
+
+Browser messages are limited to 100 a second after a burst of 400, and resizes reach the PC at most every 100 ms. The page's automatic answers to the shell, such as the cursor position, don't count as input for the idle limit, and only answers of that shape may be marked automatic.
+
+### Power
+
+Restart, sleep and shut down are offered only when `power.json` allows them. A missing file allows all three, and an unreadable one allows nothing. The dashboard names one of three fixed actions, never a command. Remote Connect refuses repeated or expired requests and runs the action as the signed-in user, without forcing apps to close.
+
+In the dashboard only the Owner can ask, after confirming, a few times per device in ten minutes. Each request and its answer is recorded.
+
+### Wake on LAN
+
+- **What is reported.** The PC's active physical adapters (MAC and IPv4 address, wired or Wi-Fi, whether Windows lets them wake the PC) and whether Fast Startup is on, read every 15 minutes. They are sent only with **Share system details** or **Wake other computers on this network** on. The server keeps the last ones to wake the PC while it is offline, and shows them only to the owner.
+- **Waking others.** The owner can ask this PC to send wake packets for an offline PC on the same network. Remote Connect refuses repeated and expired requests, accepts up to four well-formed MAC addresses that aren't its own, only the broadcast address of one of its own adapters, and at most six requests a minute. It sends only 102-byte magic packets, to that address on UDP ports 9 and 7 and to 255.255.255.255 on port 9.
+- **On the server.** Only the Owner can ask, at most four times per device and twenty times in all in ten minutes. The request is recorded first, and one that can't be recorded isn't sent. A sent packet is reported as sent, never as a wake.
+
+The server can also send the packet itself, see `REMOTE_WAKE_DIRECT` in [its configuration](https://github.com/useremote/server/blob/main/docs/configuration.md).
+
+### Clipboard and files
+
+A transfer needs the dashboard's permission for that session, this PC's own switch, and connections not blocked.
+
+- Clipboard is text only, up to 64 KB, and is read only when the viewer asks.
+- Files are limited to 256 MB. Files from the viewer go to `Downloads\Remote` under a checked name, never over an existing file, and are never opened. Files to the viewer need the person at this PC to pick the file and the viewer to accept.
+- The dashboard's **Files** tab works without a session. It shows the Windows user's Desktop, Documents, Downloads, Music, Pictures and Videos, checks separate read and write permissions, and can upload, download, rename and create folders. It can't delete. File operations are recorded.
+
+### System details
+
+With **Share system details** on, health reports add CPU and memory load, app and engine uptime, the Windows edition and hardware. With it off, they carry whether people can connect, the PC's uptime, the display list and the app version.
+
+Some fields are sent either way: what this PC allows, which encoders it has, whether it takes touch, and which power actions it allows. Only the owner sees more than whether people can connect and the display list.
+
+The same switch covers stream statistics. They are asked for only while the owner's statistics are open, at most about once a second, and only known numeric fields are passed on.
+
+### Visibility
+
+A session shows in the window and in the notification area icon's tooltip. For people with Control or View only, Remote Connect's own windows are covered with **Hidden during stream**. Windows notifications say when a session starts and ends, if they are on.
+
+Closing the window hides Remote Connect in the notification area, where **Force Quit** ends it and the engine. Without a notification area icon, closing ends it.
+
+### Diagnostics
+
+Only check names and results go into the diagnostics export, never addresses, codes or credentials. **Fix issues** never undoes a disconnect made at the PC.
+
+## Administrator steps
+
+Remote Connect never runs as administrator. A step that needs one starts Remote Connect again with `--as-admin <verb> <value>` (`src/elevation.rs`), after one Windows prompt that names Remote Connect.
+
+- That copy accepts only a fixed list of steps, opens no window and reads no settings.
+- It runs PowerShell from the system folder, hidden, with a script compiled into the app, passed as `-EncodedCommand`. Paths are passed as base64, so no folder name can add code. No script is read from a folder the user can write.
+- The script uses only language features and .NET, with module loading off. It resets `PSModulePath` and clears `COR_*`, `COMPLUS_*` and `DOTNET_*` for the processes it starts.
+
+**What this doesn't cover.** Remote Connect is installed in a folder this Windows user can write to, so a program already running as that user could replace it and wait for an approved prompt. Until releases are code-signed, Windows shows the publisher as unknown.
 
 ### Virtual display driver
 
-Remote Connect installs per user, without administrator rights, and doesn't install the driver. Settings installs [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver) (MIT) on demand from the copy bundled in the install folder, in one elevated step of its own, and removes it the same way (`--install-virtual-display` on the command line is refused).
+[Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver) is included but installed only from Settings, while no session runs. The old switches `--install-virtual-display` (refused) and `/NOVDD` (ignored) install nothing.
 
-- **Elevation.** One UAC prompt, for Remote Connect. It starts itself with `--as-admin <verb> <value>` (`src/elevation.rs`), which accepts only a fixed list of steps, opens no window and reads no settings. That copy runs `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe` hidden, with a command built in memory: `installer-vdd.ps1`, compiled into the app, plus the verb and the bundled folder's path (as base64 of UTF-16, so no folder name can inject code), passed as `-EncodedCommand`. No script file is read from a folder the user can write. The script uses only language features and .NET (module autoloading off, no cmdlets from `PSModulePath`) and compiles its SetupAPI helper with CodeDom in memory. It resets `PSModulePath` to `$PSHOME\Modules` and clears `COR_*`, `COMPLUS_*` and `DOTNET_*` for the processes it starts. A 32-bit start re-runs the same command in 64-bit PowerShell. Remote Connect is installed in a folder this Windows user can write to, so a program already running as that user could replace it and wait for an approved prompt. That was also true when the prompt named PowerShell, since the same program chose the command. Until releases are code-signed, Windows shows the publisher as unknown.
-- **Install.** The script recreates `%ProgramFiles%\Remote Virtual Display Driver`, owned by Administrators, writable only by SYSTEM and Administrators (Users may read), and refuses links and junctions. It copies the four bundled files (`MttVDD.inf`, `MttVDD.dll`, `mttvdd.cat`, `LICENSE`) from the per-user install folder into it, then checks the SHA-256 of the copies against hashes fixed in the script at build time (`cargo test` checks them against the pinned engine's files). On any mismatch it deletes the folder and stops. Then it creates the `Root\MttVDD` device node if none exists and runs `System32\pnputil.exe /add-driver ... /install` on the verified INF. Its temporary compiler files go inside that folder. It records the driver-store name (`oemNN.inf`) it published in `published.txt` there. When the monitor appears, it is detached, so installing adds no screen.
-- **Choices.** Install and Uninstall in Settings, each with its own UAC prompt, while no session runs. Declining changes nothing. Lowering the level offers removal too. A driver installed by an earlier installer stays until removed. The installer's old `/NOVDD` switch is accepted and does nothing. "Let the dashboard switch it" (Settings, Virtual display) stays on by default; turning it off stops the dashboard from using it.
-- **Display modes.** A mode the driver already lists is applied at once. For a mode it doesn't list, such as a custom refresh rate, Remote Connect saves it to the driver's `vdd_settings.xml` and says the computer needs a restart, after which the driver lists it and the mode can be applied again. Remote Connect never asks the driver to reload, because the driver's `RELOAD_DRIVER` control crashes it.
-- **Uninstall.** When Remote Connect's folder under Program Files exists, Settings' Uninstall and the uninstaller run the same elevated command with `uninstall`: it removes `Root\MttVDD` device nodes and the recorded driver-store package (or, with no record, those whose INF matches the pinned hash), then deletes the folder without following links. Updates don't remove it.
-- **Trust.** The driver runs in the user-mode driver framework with the rights Windows gives display drivers. Its catalog is signed by SignPath Foundation; Windows may ask once whether to trust that publisher.
+- **Install.** The script makes `%ProgramFiles%\Remote Virtual Display Driver` again, writable only by SYSTEM and Administrators, and refuses links. It copies the four files there and checks their SHA-256 against hashes fixed at build time. On any mismatch it deletes the folder and stops. Then it installs the verified driver with `pnputil` and records its name in `published.txt`.
+- **Uninstall.** Settings and the uninstaller remove the device and the recorded driver (or, with no record, those whose file matches the fixed hash), then the folder, without following links. Updates don't remove it.
+- **Trust.** The driver runs with the rights Windows gives display drivers. Its catalog is signed by SignPath Foundation, and Windows may ask once whether to trust that publisher.
 
-## Pairing and device credentials
-
-Pairing codes are made in the dashboard. Who may make them, and the limits on wrong codes, are on [the server's page](https://github.com/useremote/server/blob/main/docs/security.md).
-
-- **The code.** `RMT1-` followed by unpadded base64url of: a flags byte (bit 0: a pin follows; the others must be 0), a 128-bit random secret, the dashboard's 32-byte certificate pin when it has one, the dashboard origin (ASCII, at most 255 bytes) and the first 4 bytes of the SHA-256 of all that, which catches typos. `remote-host://pair?k=<code>` carries the same code, for **Pair on this device**. A code works once, for 10 minutes. The server keeps the secret in memory only for that time, with a digest for its records, and never writes it to disk, logs or history. A restart withdraws every code. Codes and links are secrets: anyone who has one can pair a computer until it is used or expires. Windows passes a pairing link to Remote Connect on its command line, which other programs running as the same user can read while it starts. Without a pin (a server with a Windows-trusted certificate), a party that terminates TLS on the path with a certificate Windows trusts, such as a corporate inspection proxy, could relay the exchange: the secret never crosses the wire, but the relay sees the session.
-- **Reading a code.** Remote Connect parses it in Rust (`pairing_code.rs`): canonical base64url only, known flags, the check bytes, a bare origin (no path, query, fragment or credentials), https or loopback http, and a pin only for an origin that may be pinned. A link must be exactly `remote-host://pair?k=<code>`, with nothing else and no whitespace or control characters. A link naming another key for a dashboard this computer has already pinned is refused. Then Rust holds the code and the window asks "Pair with <host>?". Pairing takes only the one-use confirmation id, valid for two minutes, so nothing in the window can pair a code the person didn't confirm. Any web page can open a pairing link, so the prompt says to continue only after choosing Pair on this device. The app moves to and saves a new dashboard only after pairing there succeeded, and the address changes only while unpaired.
-- **The exchange.** The host connects to the code's origin at `/api/enroll`: with a pin, it accepts only that key (no fallback to Windows' verifier); without one, the certificate must be one Windows trusts. It sends `{op:"enroll", v:2, name, type}`; the server answers with a 256-bit nonce; the host sends `HMAC-SHA256(secret, "remote-enroll-id-v2|" + nonce + "|" + origin + "|" + pin)`. The server compares it in constant time against each waiting code (with its own pin) and, on a match, deletes the code, creates the device with a random id and a 256-bit credential, and sends both with `HMAC(secret, "remote-enroll-proof-v2|...")`. The host saves nothing until that proof checks. The secret never crosses the wire, a relay can't answer for it, and a used, withdrawn or wrong code is refused with close code 4003. Remote Connect from before this exchange is told to update (4426). Pairings made before keep working.
-- **Pins.** A dashboard on this network with its own certificate, such as Remote Server's `lan` mode, puts its pin (the base64url SHA-256 of its certificate's SubjectPublicKeyInfo) in the code. Only https origins on this network can be pinned: loopback, private, link-local and 100.64/10 IPv4 addresses, unique-local and link-local IPv6, single-label names and names ending in `.local`, `.lan`, `.home`, `.home.arpa`, `.internal` or `.localdomain`. Anything else needs a certificate Windows trusts. After pairing, the host pins that key for the origin (`connection.json`) and checks it on every connection while still verifying the handshake. Unpair, Forget this pairing and removal in the dashboard drop the pin, so a reinstalled dashboard with a new key can be paired again.
-- **Accepted risk.** A code can point Remote Connect at any dashboard, so someone talked into pasting another person's code and confirming their address pairs with that dashboard. The confirmation, which names the address, is the defence. The host app always shows when someone is streaming.
-- **Storage.** The host app keeps the credential in Windows Credential Manager, encrypted for the signed-in Windows user. It sends it with its device id as a bearer token to `/api/host`. Requests from browsers, which carry an `Origin` header, are refused there. A new connection for the same device replaces the old one. Each device records the account that made its code (`ownerId`), which owns it. Devices paired before that, and those whose owner's account is gone, are the server Owner's.
-- **Removal.** Removing a device closes its host connection and its stream at once, the host app deletes its credential, and the old credential is refused from then on. The host app forgets its credential only on that close or on a 401 marked `X-Remote-Credential: revoked`, which the dashboard sends only once it has an owner. Any other refusal, such as from a proxy, is retried. While the dashboard can't be reached, Unpair in the host app deletes the credential locally after a confirmation. The dashboard keeps the device listed until it is removed there, but no copy of its credential remains to connect with.
-
-## What the server's operator can do
-
-These rules bind people who use the dashboard. They don't bind whoever controls the computer it runs on. That person can edit `auth.json`, replace the server's program, and read what passes through: streams, input, clipboard, files and terminals are encrypted on each connection, not from end to end. Pair a computer only with a server whose operator you trust with it. What Remote Connect enforces by itself still holds against the server: its level, its local switches, **Ask me before each connection** and the emergency lock.
-
-## Limits of privilege separation
-
-The modes separate what Remote forwards, not what Windows allows. Windows takes input for administrator windows only from a program with enough rights, so **Administrative** is offered only while the [helper for permission prompts](uac.md) is installed and connected. From any other host the server lowers it to Control. Ctrl+Alt+Del also depends on what Windows allows on that computer. Anyone with keyboard control of a desktop where an administrator is signed in effectively has that user's operating system rights. Don't give Administrative to anyone you would not trust with that account, and use the device privacy switches or the host's viewer permissions to block it for everyone. Control mode does not limit what an ordinary signed-in, unlocked desktop already allows.
+What it does is on [its own page](virtual-display.md).
 
 ## Windows permission prompts and the lock screen
 
-While Windows shows a permission prompt, the lock screen or another secure screen, Remote Connect reports it and pauses remote input. The server drops the controller's input too, tells everyone in the session, and records when it starts and ends. The person in control can ask for help. Everyone else who manages the device then gets one notification, which ends when the screen goes away, the session ends or 2 minutes pass. Asking approves nothing.
+While Windows shows a permission prompt, the lock screen or another secure screen, Remote Connect reports it and pauses remote input. The server drops input too, tells everyone in the session, and records when it starts and ends. The person in control can ask for help, which sends one notification to the others who manage the device. Asking approves nothing.
 
-With **Answer Windows permission prompts remotely** on, the device's owner can approve or deny a prompt from a notification after confirming their identity, and an Administrative session can use the prompt itself. Other people only see that it waits. The setting is off by default, takes an administrator's permission at the computer and a code only the owner can enter, and installs a service that runs as SYSTEM. Whoever controls the server can then answer prompts on that computer. The lock screen always waits for someone at the computer. See [how it works](uac-internals.md) for the checks and the accepted risks.
+With **Answer Windows permission prompts remotely** on, the owner can approve or deny a prompt from a notification after confirming their identity, and an Administrative session can use the prompt itself. It is off by default, needs an administrator at the PC and a code only the owner can enter, and installs a service that runs as SYSTEM. Whoever controls the server can then answer prompts on that PC. The lock screen always waits for someone at the PC.
 
-## Temporary devices
+See [how to use it](uac.md), and [its checks and accepted risks](uac-internals.md).
 
-**Remove automatically after** in Add device (1 hour, 1 day or 7 days) pairs the computer for a limited time. The server saves `expiresAt` with the device and sends it to Remote Connect with the credential. A sweep removes the device when the time comes, which closes its connection and revokes its credential like any removal, and journals it. Only the account that made the code, or the Owner, can change the time or keep the device, from its settings, after a recent sign-in. Each change is journaled. Remote Connect remembers that it was paired for a limited time and asks before every connection until it is paired again, whatever the dashboard later changes.
+## Pairing and device credentials
 
-## Ask before each connection
+Who may make pairing codes, and the limits on wrong ones, are on [the server's page](https://github.com/useremote/server/blob/main/docs/security.md).
 
-**Ask me before each connection** is a Remote Connect setting, off by default (on in the restrictive settings used when its settings can't be read), and always on for a temporary pairing. The dashboard can't change it; the window shows it. The health report tells the dashboard, which then holds each new stream and sends `consent-request` with the viewer's name and access. Remote Connect shows a prompt for 60 seconds with clipboard and administrator input off unless the person chooses them. The answer can only narrow what the dashboard granted and this computer allows. Rust enforces it: a stream starts only for the request the person allowed, a later access change stays within that answer, and an unanswered or refused request, the emergency lock, or a second request while one waits is refused. The dashboard ends the viewer's request when the host refuses or after 65 seconds. An allow holds for 15 seconds and only for a start with the same stream id, viewer name and stream settings and no more access than the prompt showed; a start while a stream runs is refused before the running stream's answer or limits are touched. While the setting is on, the terminal, the file manager, power actions and wake requests are off on that computer: they open without a stream, so there is no connection to ask about. A temporary pairing turns the setting on in memory before its first connection, and if Remote Connect can't save the pairing it removes it rather than run without the setting.
+### The code
+
+`RMT1-` followed by unpadded base64url of:
+
+| Part | Size |
+| --- | --- |
+| Flags. Bit 0 says a pin follows, the others must be 0 | 1 byte |
+| Random secret | 16 bytes |
+| The dashboard's certificate pin, when it has one | 32 bytes |
+| The dashboard's address, ASCII | at most 255 bytes |
+| Start of the SHA-256 of all that, which catches typos | 4 bytes |
+
+It works once, for 10 minutes. The server keeps the secret in memory only for that time and never writes it to disk, logs or history. A restart withdraws every code. Codes and links are secrets: anyone who has one can pair a PC until it is used or expires. Windows passes a pairing link, `remote-host://pair?k=<code>`, on Remote Connect's command line, which other programs of the same user can read while it starts. A code typed as `remote-connect pair <code>` is on a command line too.
+
+### Reading a code
+
+Remote Connect accepts only canonical base64url, known flags, matching check bytes, a bare HTTPS or loopback HTTP address, and a pin only where one may be used. A link must be exactly `remote-host://pair?k=<code>`. A link naming another key for a dashboard this PC has already pinned is refused.
+
+Then the window asks "Pair with <address>?". Any web page can open a pairing link, so continue only after choosing **Pair on this device** yourself. The answer is tied to one confirmation, valid for two minutes. The new address is saved only after pairing succeeded, and changes only while the PC is unpaired.
+
+### The exchange
+
+1. The PC connects to the code's address at `/api/enroll`. With a pin it accepts only that key. Without one, Windows must trust the certificate.
+2. It sends its name and icon, and the server answers with a random 256-bit value.
+3. The PC sends an HMAC-SHA256 over that value, the address and the pin, keyed with the secret.
+4. The server compares it in constant time with each waiting code. On a match it deletes the code, creates the device with a random id and a 256-bit credential, and sends both with its own proof.
+5. The PC saves nothing until that proof checks.
+
+The secret never crosses the wire. A used, withdrawn or wrong code is refused with close code 4003, and a Remote Connect from before this exchange is told to update with 4426. Pairings made before keep working.
+
+Without a pin, a party that ends TLS on the way with a certificate Windows trusts, such as a company's inspection proxy, could relay the exchange and see the session.
+
+### Pins
+
+A dashboard on your network with its own certificate puts its pin in the code: the SHA-256 of the certificate's public key. Only HTTPS addresses on this network can be pinned:
+
+- loopback, private, link-local and 100.64/10 IPv4 addresses
+- unique-local and link-local IPv6 addresses
+- names without a dot, and names ending in `.local`, `.lan`, `.home`, `.home.arpa`, `.internal` or `.localdomain`
+
+Anything else needs a certificate Windows trusts. The pin is kept in `connection.json` and checked on every connection. Unpairing, **Forget this pairing** and removal in the dashboard drop it, so a dashboard installed again with a new key can be paired again.
+
+### The credential
+
+It is kept in Windows Credential Manager, encrypted for the signed-in Windows user, and sent with the device id as a bearer token to `/api/host`. That address refuses requests from browsers. A new connection for the same device replaces the old one. The device belongs to the account that made its code, or to the server's Owner when that account is gone.
+
+Removing a device closes its connection and session at once, and its credential is refused from then on. The PC forgets the credential only on that close or on a 401 marked `X-Remote-Credential: revoked`, so a refusal from a proxy is just retried. **Unpair** forgets it at once and queues a notice for the server. The notice survives restarts and keeps a key that can only revoke, in Credential Manager, until the server confirms.
+
+### Temporary devices
+
+**Remove automatically after** pairs a PC for 1 hour, 1 day or 7 days. The server then removes it like any other removal, and records it. Only the account that made the code, or the Owner, can change the time, after a recent sign-in. Remote Connect asks before every connection until it is paired again, whatever the dashboard later changes. If it can't save that it must ask, it removes the pairing.
+
+### Accepted risk
+
+A code can point Remote Connect at any dashboard, so someone talked into pasting another person's code and confirming its address pairs with that dashboard. The confirmation, which names the address, is the defence. Remote Connect always shows when someone is connected.
 
 ## Release signing
 
-Each release has one file, the app's installer. Its manifest names the product (`remote` for Remote Connect), version, channel, commits and the installer's size and SHA-256. The release job signs the manifest's exact bytes after the UTF-8 prefix `remote-release-manifest-v1\n` and writes a record, `v<version>.json` on the `updates` branch, with the manifest's text and two base64 signatures: `ed25519` and `mldsa65` (pure ML-DSA-65 with empty context). The branch needs no trust: a changed record fails verification, and a missing one only stops updates. An app takes a release only when it is published, its record verifies and GitHub lists the same installer, and checks the download again before it runs. Clients with both public keys require both signatures. An Ed25519-only client can still verify old and new releases but has no post-quantum protection. Without an Ed25519 pin, updates are unavailable.
+Each release has one file, the installer, with the same name in every release. The version, channel, size and SHA-256 come only from a manifest that both an Ed25519 and an ML-DSA-65 key signed. The signed record is one line in the release's notes.
 
-### Setup
+- The notes need no trust. A changed record fails the check, and a missing, damaged or repeated one only stops that update.
+- Remote Connect takes a release only when it is published, its record verifies for this product and channel, and GitHub lists the same installer. It checks the download again before running it.
+- A build with both public keys requires both signatures. A build with only the Ed25519 key has no post-quantum protection. A build without keys offers no updates.
+- Never install a release whose record can't be verified.
 
-1. On a trusted offline machine with Node 26, run `node scripts/release-manifest.mjs --generate-keys`. It prints both raw public keys in base64 and both private keys in PKCS #8 PEM. Keep the output out of logs, shell transcripts and Git. Store encrypted offline backups. For an existing deployment, retain the trusted Ed25519 key and use only the new ML-DSA pair from the output.
-2. Run `node scripts/release-manifest.mjs --generate-keys prerelease` for independent Dev keys (the output names the `REMOTE_PRERELEASE_*` variables). Never reuse either Stable key for pre-releases.
-3. Protect two GitHub environments with required reviewers. Restrict `release` to `main` and `release-prerelease` to `dev`. Enforce these rules in GitHub because each branch can change its workflow. If the environments cannot be protected, keep the keys offline.
-4. Configure the public keys as repository variables and the private keys as secrets scoped to the matching environment. Use the full PKCS #8 PEM for each secret. Remove any repository-level copies of private keys.
+Keys, setup and what to do when a key is lost are in [releases](releases.md#signing-keys).
 
-   | Environment | Public variable | Raw bytes | Environment secret |
-   | --- | --- | ---: | --- |
-   | `release` | `REMOTE_RELEASE_PUBLIC_KEY` | 32 | `REMOTE_RELEASE_SIGNING_KEY` |
-   | `release` | `REMOTE_RELEASE_MLDSA65_PUBLIC_KEY` | 1,952 | `REMOTE_RELEASE_MLDSA65_SIGNING_KEY` |
-   | `release-prerelease` | `REMOTE_PRERELEASE_PUBLIC_KEY` | 32 | `REMOTE_RELEASE_SIGNING_KEY` |
-   | `release-prerelease` | `REMOTE_PRERELEASE_MLDSA65_PUBLIC_KEY` | 1,952 | `REMOTE_RELEASE_MLDSA65_SIGNING_KEY` |
+## What the server's operator can do
 
-5. The app embeds the public keys when it is built. A build without them offers no updates. Verify them independently before distributing the first dual-key build.
+These rules bind people who use the dashboard. They don't bind whoever controls the computer it runs on. That person can edit `auth.json`, replace the server's program, and read what passes through: streams, input, clipboard, files and terminals are encrypted on each connection, not from end to end.
 
-The build receives only public keys. For public repositories the signing job verifies the installer and manifest attestations against the workflow, branch and revision. It checks the channel, rebuilds the manifest and compares the bytes. Only the signing step receives private keys. Without public keys for the branch, signing and drafting are skipped. Publishing a signed draft requires a separate manual action.
+What Remote Connect enforces by itself still holds against the server: its level, its switches, **Ask me before each connection** and **Block all connections**.
 
-### Rotation and recovery
+## Limits of privilege separation
 
-For planned rotation, generate replacements offline. Distribute a transition build containing the next pins, authenticated with the current signing keys, before switching signers. The normal workflow uses the same pins for building and signing, so this requires a separately reviewed transition procedure or independently authenticated redistribution. Keep the transition release available to clients that still use the old pins.
+The modes separate what Remote forwards, not what Windows allows. Windows takes input for administrator windows only from a program with enough rights, so **Administrative** is offered only while the [helper for permission prompts](uac.md) is installed and connected. From any other PC the server lowers it to Control. Ctrl+Alt+Del also depends on what Windows allows there.
 
-If a key is lost, restore it from a trusted backup and check its public key. If recovery fails or compromise is suspected, suspend publishing, revoke access, audit the runner and releases, and replace affected keys. A compromised signing step could expose both keys. Distribute a clean build and new pins through an independently authenticated channel. Never disable one verification check to recover.
+Anyone with keyboard control of a desktop where an administrator is signed in effectively has that user's rights. Don't give Administrative to anyone you would not trust with that account. Control doesn't limit what an ordinary signed-in, unlocked desktop already allows.
 
 ## Known limitations
 
-- Wake on LAN needs another Remote Connect computer that stays on, on the same network, with waking others turned on, or a dashboard server on that network with `REMOTE_WAKE_DIRECT=1`. It also depends on the target's firmware (BIOS or UEFI wake on LAN), its adapter settings in Windows, Fast Startup and sleep versus shut down, which Remote Connect can report in part but not change. Routers don't forward broadcasts, so it never works across networks. Remote Connect can't confirm a computer woke until it connects. Wake has been tested against a local UDP socket only, not by waking a real computer.
-- The remote terminal is a full shell as the computer's Windows user, which includes changing Remote Connect's own settings on that computer and, on an administrator account, administrator rights (see "What allowing the terminal grants"): anyone holding a recently verified owner session can open one, and anyone controlling a browser with an open terminal can use it within the limits above. Open terminals and their limits are kept in server memory, so a dashboard restart ends them. ConPTY has been exercised by a unit test running `echo`, not interactively against a live host.
-- Public release checks do not require a token. Never install a release whose manifest cannot be authenticated.
-- The license status of distributing the engine alongside the apps is unresolved, see [engine.md](engine.md#licensing).
+- **Wake on LAN** depends on the PC's firmware, its adapter settings, Fast Startup and sleep versus shut down, which Remote Connect can partly report but not change. It has been tested against a local UDP socket, not by waking a real computer.
+- **The terminal** has been tested by running `echo` in a real pseudoconsole, not interactively against a live PC. Open terminals are kept in the server's memory, so a server restart ends them.
+- **Code signing.** The installer isn't code-signed, so Windows can't show a verified publisher.
+- **Licensing** of shipping the engine with the app is [unresolved](engine.md#licensing).
