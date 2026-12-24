@@ -38,6 +38,13 @@
   WriteRegStr HKCU "Software\Classes\remote-host" "URL Protocol" ""
   WriteRegStr HKCU "Software\Classes\remote-host\DefaultIcon" "" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\",0"
   WriteRegStr HKCU "Software\Classes\remote-host\shell\open\command" "" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\" $\"%1$\""
+  ; remote-connect and remote-engine work in new terminals: bin goes on this user's PATH. Rust edits it, because NSIS
+  ; strings are too short for a long PATH (cli/src/path.rs). installer.nsi takes it off again when uninstalling.
+  nsExec::Exec /TIMEOUT=60000 '"$INSTDIR\bin\remote-connect.exe" --setup-path add'
+  Pop $R0
+  ${If} $R0 != 0
+    DetailPrint "Could not add the remote-connect command to PATH ($R0). It is in $INSTDIR\bin."
+  ${EndIf}
   ; What people may do on this computer, as the level page chose (nothing when it was skipped: updates, passive and
   ; silent installs, or a machine file already there). An earlier unanswered choice goes: going never raises anything.
   ${If} $RemoteLevel != ""

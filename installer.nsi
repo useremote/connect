@@ -714,6 +714,11 @@ Section Uninstall
   !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
 
   !ifndef REMOTE_SERVER
+  ; The commands come off PATH while the program that does it is still here (cli/src/path.rs).
+  ${If} $UpdateMode <> 1
+    nsExec::Exec /TIMEOUT=60000 '"$INSTDIR\bin\remote-connect.exe" --setup-path remove'
+    Pop $0
+  ${EndIf}
   ; Deleting the data ends the pairing: Remote Connect tells the dashboard while it is still here (src/main.rs --unpair).
   ${If} $DeleteAppDataCheckboxState = 1
   ${AndIf} $UpdateMode <> 1

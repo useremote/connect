@@ -6,6 +6,7 @@ mod awake;
 mod bridge;
 mod channel;
 mod checks;
+mod commands;
 mod credstore;
 mod dashboard;
 mod datadir;
@@ -186,6 +187,8 @@ struct Status {
     level_offer: Option<level::Level>,
     /// A pairing link waits for take_pair_link.
     pending_link: bool,
+    /// What the remote-connect command waits for the person here to confirm (commands.rs).
+    ask: Option<commands::Ask>,
     /// This computer asks before each connection: the setting, or always for a temporary pairing (consent.rs).
     ask_first: bool,
     /// Paired with "Remove automatically after", so asking first can't be turned off until paired again.
@@ -461,6 +464,7 @@ impl Host {
             permission_prompts_available: uac::HELPER_SHA256.is_some(),
             level_offer,
             pending_link,
+            ask: commands::asked(),
             level_notice,
         }
     }
@@ -1460,22 +1464,7 @@ fn watch() {
                     problem = link.engine_problem.clone();
                     if let Some(problem) = &problem { tray::notify("This computer couldn't share its screen".into(), problem.clone()); }
                 }
-                // One read, before the literal: a lock taken inside it would last to its end, and policy() takes it again.
-                let policy = host.policy();
-                let shown = tray::Shown {
-                    locked: settings::locked(),
-                    allowed: policy.accept,
-                    held: host.paused.load(Ordering::SeqCst) || settings::locked(),
-                    paired: link.paired,
-                    connected: link.connected,
-                    running: link.running,
-                    streaming: link.streaming,
-                    viewer: link.viewer.clone(),
-                    watching: link.participants.iter().filter(|p| p.seat == "view").map(|p| p.name.clone()).collect(),
-                    terminal: terminal::active().map(|t| t.owner),
-                    ask_first: policy.ask_first,
-                    asking: consent::consent_status().is_some(),
-                };
+                let shown = commands::shown(host, &link);
                 if last.as_ref() != Some(&shown) {
                     tray::show(&shown);
                     let notify = settings.notify_viewers;
@@ -1681,6 +1670,7 @@ fn main() {
     if let Err(error) = shell::start_shortcuts(saved.as_deref()) {
         *host.settings_problem.lock().unwrap() = Some(format!("Lock shortcut unavailable: {error}"));
     }
+    commands::listen(host);
     awake::watch_power();
     // Earlier versions could start with their window open.
     if platform::startup_mode() == Some(false) { let _ = platform::set_startup(true); }
@@ -1752,7 +1742,7 @@ mod tests {
             terminal: terminal::local_settings(None),
             wake: wake::local_status(),
             build_channel: "development",
-            level: level::Level::Control, level_saved: level::Level::Administrative, level_unlocked: false, level_offer: None, pending_link: false,
+            level: level::Level::Control, level_saved: level::Level::Administrative, level_unlocked: false, level_offer: None, pending_link: false, ask: None,
             ask_first: false, temporary: false, level_notice: vec![],
         };
         report::remember(&status);

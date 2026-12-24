@@ -2128,6 +2128,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "remote-connect-cli"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "remote-host"
 version = "1.0.0"
 dependencies = [
@@ -2137,6 +2145,7 @@ dependencies = [
  "embed-resource",
  "futures-util",
  "global-hotkey",
+ "remote-connect-cli",
  "remote-host-view",
  "remote-ui",
  "remote-update",

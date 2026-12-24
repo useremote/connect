@@ -118,6 +118,10 @@ const uacHelper = join(helperTarget, "release", "remote-uac-helper.exe");
 // The Host only installs this exact helper (src/uac.rs, installer-level.ps1).
 process.env.REMOTE_UAC_HELPER_SHA256 = createHash("sha256").update(readFileSync(uacHelper)).digest("hex");
 
+// The terminal command, which goes on PATH from the installer's bin folder (cli/).
+const cliTarget = join(root, "target", "cli");
+run("cargo", ["build", "--release", "--locked", "--target-dir", cliTarget], join(root, "cli"));
+
 if (installer) {
   // Tauri bundles the engine and this commit file through tauri.installer.conf.json.
   const commit = pinnedEngine;
