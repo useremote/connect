@@ -1,41 +1,114 @@
 # Configuration
 
-Remote Connect is set up in its window. These are the environment variables it reads and the files it keeps. The server has [its own page](https://github.com/useremote/server/blob/main/docs/configuration.md).
+Every setting of Remote Connect, the files it keeps and the environment variables it reads. The dashboard has [its own page](https://github.com/useremote/server/blob/main/docs/configuration.md).
 
-## Environment variables
+## Settings
 
-| Variable | Default | Effect |
+Changes apply at once, unless the table says otherwise. While someone is connected, you can only make changes that allow less.
+
+### Home
+
+| Setting | Default | What it does |
 | --- | --- | --- |
-| `REMOTE_UPDATE_REPO` | `useremote/connect` | GitHub repository whose releases the update check reads |
-| `REMOTE_UPDATE_TOKEN` | `GITHUB_TOKEN`, then none | Token that can read that repository's releases |
-| `REMOTE_ENGINE` | `remote-engine.exe` beside the app | Absolute path of the engine, for development |
-| `REMOTE_ORIGIN` | none | Fixes the dashboard address for one run, ahead of the saved one. A code from another dashboard is then refused |
-| `REMOTE_POWER_DRY_RUN` | off | Development only. `1` logs accepted restart, sleep and shut down requests without performing them |
-| `REMOTE_RELEASE_PUBLIC_KEY`, `REMOTE_RELEASE_MLDSA65_PUBLIC_KEY` | none | Public keys for Stable releases. Read when building the app, not at run time. Without the first, the app offers no Stable updates |
-| `REMOTE_PRERELEASE_PUBLIC_KEY`, `REMOTE_PRERELEASE_MLDSA65_PUBLIC_KEY` | none | The same for Dev releases |
+| **Start** and **Stop** | Started | Whether people can connect. Kept after a restart |
+| **Maximum access** | Control | The most anyone may do here: **View only**, **Control** or **Administrative**. Lowering it applies at once. Raising it applies after a restart of Remote Connect, and Windows asks for an administrator when the level saved for the PC doesn't allow it |
+| **Lock**, beside "This level isn't locked on this computer" | | Saves a lowered level for the whole PC, so deleting a file can't undo it. Windows asks for an administrator |
+| **Block all connections** | Off | Ends every connection and refuses new ones until you unlock, also after a restart |
+| **Edit device** | The Windows name | The name and icon in the dashboard. They stay the same on both sides |
 
-The release workflow signs each release manifest with both Ed25519 and ML-DSA-65 in protected environments. Stable uses `release` on `main`, and Dev uses `release-prerelease` on `dev`. Set the public variables when building the app. Keep private keys exclusively in the signing environment. See [release signing](security.md#release-signing).
+### General
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| **Start with Windows** | Offered in setup | Opens Remote Connect in the notification area when you sign in |
+| **Keep this computer awake while plugged in** | Off | Prevents sleep while people can connect |
+| **Tell me when someone connects** | On | A Windows notification when someone starts or ends a session |
+| **Appearance** | System | System, Light or Dark |
+
+### People who connect
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| **Answer Windows permission prompts remotely** | Off | See [permission prompts](uac.md). Shown at the Administrative level only |
+| **Ask me before each connection** | Off | Each session waits up to 60 seconds for your answer. The dashboard can't turn it off. While it's on, the terminal, file manager, power actions and wake requests are off. Always on for a PC paired for a limited time |
+| **Copy and paste** | On | Text, up to 64 KB |
+| **Send and receive files** | On | Files up to 256 MB, and the dashboard's Files tab |
+
+### Advanced settings
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| **Hear this computer's sound** | On | Sends sound with the picture |
+| **Switch between displays** | On | Lets people choose which display they see |
+| **Copy and paste**, **Files** | Both ways | Allows one direction only, to or from this PC |
+| **Remote terminal with your Windows account** | On | One PowerShell terminal, at the Administrative level only. See [remote terminal](security.md#remote-terminal) |
+| **Restart, sleep or shut down this computer** | On | The dashboard's owner can ask for these |
+| **Wake other computers on this network** | On | This PC sends wake packets for the owner's other PCs |
+| **Share system details with the dashboard** | On | Load, uptime, hardware and Windows version |
+| **Let the dashboard add virtual displays** | On | See [virtual display](virtual-display.md) |
+| **Virtual display driver** | Not installed | Installs or removes the driver. Windows asks for an administrator |
+| **Shortcut to block all connections** | Not set | Ctrl or Alt with a letter or number |
+| **Wake from the dashboard** | | Says whether this PC can be woken, and what stands in the way |
+| **Update channel** | The installed one | **Stable** or **Dev**. See [release channels](releases.md#channels) |
 
 ## Dashboard address
 
-No dashboard address is built into Remote Connect, since each self-hoster runs their own. In the dashboard choose **Add device**. On the computer you're adding, choose **Pair on this device** there, which opens Remote Connect with the code, or copy the pairing code and paste it under **Pair** in Remote Connect. The code (`RMT1-...`) carries the dashboard's address, a one-time secret and, for a dashboard on this network with its own certificate, that certificate's key. Remote Connect asks "Pair with <host>?" before it connects. The code works once, for 10 minutes, and a new one or closing Add device withdraws it. `REMOTE_ORIGIN` fixes the address for one run, and a code for another dashboard is then refused. The host accepts HTTPS and loopback HTTP, pins localhost to 127.0.0.1 and saves the origin in connection.json.
+No address is built in. The pairing code carries it, together with the certificate key of a dashboard on your network that uses its own certificate. The address changes only while the PC is unpaired.
 
-A dashboard on this network with its own certificate, such as Remote Server in `lan` mode, works without a domain or a certificate Windows trusts: the code carries its key, Remote Connect connects only to that key and remembers it in connection.json. Only https addresses on this network can be pinned: private, link-local and 100.64/10 addresses, single-label names such as `nas`, and names ending in `.local`, `.lan`, `.home`, `.home.arpa`, `.internal` or `.localdomain`. A public address needs a certificate Windows trusts. If the dashboard is reinstalled with a new key, open Diagnostics, select Run tests, then Forget this pairing, and pair again. See [pairing](security.md#pairing-and-device-credentials).
+- The address must be HTTPS, or HTTP on this same PC.
+- A dashboard at a public address needs a certificate Windows trusts.
+- A dashboard on your network can use its own certificate. Remote Connect then connects only to the key in the code. [Pins](security.md#pins) lists the addresses this covers.
 
-Once paired, choose Start to enable capture. Stop disables capture while the control connection keeps checking registration. Use Unpair while connected, or remove the computer in the dashboard. Unpair while the dashboard can't be reached only deletes the credential on this computer, after a confirmation. The dashboard lists the device until you remove it there, and the forgotten credential can no longer connect.
-
-## Updates
-
-The update check runs every 30 minutes against the `version` in `tauri.conf.json`. Each signed manifest records the host-to-dashboard protocol (`BRIDGE_PROTOCOL` in `src/bridge.rs`), and the dashboard sends its protocol when the app connects. The app offers only releases with that protocol. Until the dashboard has connected, it offers only releases with its own protocol. Manifests without the field count as protocol 1.
+**Unpair**, in Settings, removes the PC from the dashboard. If the dashboard can't be reached, the PC forgets its credential at once and tells the dashboard later.
 
 ## Files
 
-The Remote Connect installer from `npm run build -- --installer` puts `Remote.exe`, `remote-engine.exe` and `remote-uac-helper.exe` in one folder, which is where the app looks for the engine, so `REMOTE_ENGINE` is not needed. The settings below live outside that folder and survive installing and updating, and uninstalling unless "Delete the application data" is ticked. See [development](development.md#windows-installer).
+Settings are in `%APPDATA%\dev.remote.host`. They survive installing, updating and, unless you choose to delete them, uninstalling.
 
-Device name and icon are saved to `device.json` in the app config folder, `%APPDATA%\dev.remote.host\` on Windows. Restore puts the Windows computer name back. The same folder holds `settings.json` (Start automatically, notifications, Keep running when closed, Share system details, waking others and the viewer allow list), `power.json` (allowed power actions), `terminal.json` (the remote terminal opt-in) and `transfer.json` (clipboard and file transfer opt-ins) and, while the emergency lock is on, `emergency-lock`. A `settings.json` that can't be read counts as the most restrictive settings until one is changed. See [host controls](security.md#host-controls).
+| File | Contents |
+| --- | --- |
+| `settings.json` | Start and Stop, notifications, awake, system details, waking others, what viewers may do, the update channel and appearance |
+| `device.json` | Name and icon |
+| `connection.json` | Dashboard address and certificate key |
+| `host-level.json` | This Windows user's own lower level |
+| `power.json` | Allowed power actions |
+| `terminal.json` | Whether the terminal is allowed |
+| `transfer.json` | Clipboard and file directions |
+| `virtual-display.json` | Whether the dashboard may add virtual displays |
+| `emergency-lock` | Exists while all connections are blocked |
+| `data-version.json` | Version of the data format. See [data versions](releases.md#data-versions-and-rollback) |
+| `backups\` | Copies made before a newer version changes the files |
+| `logs\` | A small log without names, addresses or secrets |
 
-What people may do on this computer is set per computer, not per user, in `%ProgramData%\Remote\host-policy.json`: `{"level":"view"}`, `"control"` or `"administrative"`. The installer asks, with Control preselected, and **Maximum access** on Home changes it after a Windows administrator approves. The file counts only when Administrators or SYSTEM own it and its folder; one that exists but doesn't count is View only. Without it the level is Control. Installs from before this setting have no file, so after updating, the terminal and administrator windows are off: the first launch says so once, in a Windows notification and in the window, with Allow administrative control. Choose Administrative there, on Home or in the installer to turn them back on. Silent installs (`/S`) keep Control. See [host controls](security.md#host-controls).
+If `settings.json` can't be read, the most restrictive settings count until you change one.
 
-The Diagnostics page checks the dashboard connection, pairing, engine, display driver, lock and updates, and Fix issues offers the matching repairs. `remote-host://` links open the running app; the installer registers them for the current user and the uninstaller removes them.
+Stored elsewhere:
 
-Start with Windows writes `"<path>\Remote.exe"` to `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, or `"<path>\Remote.exe" --minimized` when Start in the notification area is on. `--minimized` starts Remote Connect without its window if the notification area icon can be created. The device credential from pairing is not in this folder. It is in Windows Credential Manager as `Remote host/<dashboard address>`. Removing the device in the dashboard deletes it, and the computer is then a new, unpaired device.
+| Place | Contents |
+| --- | --- |
+| `%LOCALAPPDATA%\Remote` | The program: `Remote.exe`, `remote-engine.exe`, `remote-uac-helper.exe` and `bin`, the folder on your PATH |
+| `%ProgramData%\Remote\host-policy.json` | The level for the whole PC: `{"level":"view"}`, `"control"` or `"administrative"`. It counts only when Administrators or SYSTEM own the file and its folder. If it exists but doesn't count, the level is View only. Without it, the level is Control |
+| Windows Credential Manager, `Remote host/<dashboard address>` | The credential from pairing. Removing the PC in the dashboard deletes it |
+| `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` | Start with Windows. It opens `Remote.exe --minimized`, without a window |
+
+## Environment variables
+
+Read when Remote Connect runs:
+
+| Variable | Default | What it does |
+| --- | --- | --- |
+| `REMOTE_ORIGIN` | none | Fixes the dashboard address for one run. A code from another dashboard is then refused |
+| `REMOTE_UPDATE_REPO` | `useremote/connect` | GitHub repository to look for updates in |
+| `REMOTE_UPDATE_TOKEN` | `GITHUB_TOKEN`, then none | Token to read that repository's releases with |
+| `REMOTE_ENGINE` | `remote-engine.exe` beside the app | Absolute path of the engine, for development |
+| `REMOTE_POWER_DRY_RUN` | off | `1` logs restart, sleep and shut down requests without doing them, for development |
+
+Read when building Remote Connect:
+
+| Variable | Default | What it does |
+| --- | --- | --- |
+| `REMOTE_RELEASE_PUBLIC_KEY`, `REMOTE_RELEASE_MLDSA65_PUBLIC_KEY` | none | Public keys for Stable releases. Without the first, the app offers no Stable updates |
+| `REMOTE_PRERELEASE_PUBLIC_KEY`, `REMOTE_PRERELEASE_MLDSA65_PUBLIC_KEY` | none | The same for Dev releases |
+| `REMOTE_CHANNEL_STAMP`, `REMOTE_PRERELEASE` | from the branch | The [channel](releases.md#channels) and Dev number of a build |
+
+Never put a private key in these. See [release signing](releases.md#signing-keys).
