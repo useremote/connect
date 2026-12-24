@@ -1,14 +1,8 @@
-# Deployment state belongs outside this repository.
+# Local settings, credentials and signing keys never belong here.
 .env
 .env.*
 !.env.example
-config.json
-config.yml
-config.yaml
 *.local.*
-.cloudflared/
-deployment/
-deployments/
 *.pem
 *.key
 *.crt
@@ -19,30 +13,15 @@ deployments/
 *.sqlite*
 *.log
 logs/
-backups/
 *.zip
 *.tgz
-node_modules/
-dist/
-.wrangler/
-gitleaks-report*
-apps/desktop/target/
-apps/desktop/view/target/
-packages/remote-ui/target/
-apps/desktop/view/kumo/
-apps/desktop/gen/
 credentials/
+gitleaks-report*
 
-# Local engine runtime state
-settings.json
-.tailwind-input.css
-.data/
-test-results/
+# Builds
+node_modules/
+target/
+/gen/
+
 .idea/
 .vscode/
-apps/server/desktop/target/
-apps/server/desktop/view/target/
-apps/server/desktop/view/kumo/
-packages/update/target/
-apps/server/desktop/gen/
-apps/server/desktop/bundle/
