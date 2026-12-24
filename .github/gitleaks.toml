@@ -1,11 +1,12 @@
 # Used by .github/workflows/security.yml. Extends the default gitleaks rules.
-title = "remote gitleaks config"
+title = "Remote Connect gitleaks config"
+# The scan covers the full history, which goes back to when both apps shared one repository, so most paths here are old ones.
 
 [extend]
 useDefault = true
 
 [[allowlists]]
-description = "Settings table (and its archived copy on the scrapped branch): field names such as `key: \"hdr_enabled\"` match the generic key rule"
+description = "Settings table (and an archived copy): field names such as `key: \"hdr_enabled\"` match the generic key rule"
 targetRules = ["generic-api-key"]
 paths = ['''apps/dashboard/src/lib/settings\.ts''', '''moonlight-web-settings/removal\.diff''']
 
@@ -28,7 +29,7 @@ description = "Example X25519 keys, after RFC 7748 section 6.1, in the UAC chann
 condition = "AND"
 targetRules = ["generic-api-key"]
 regexes = ['''77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a''', '''5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb''']
-paths = ['''apps/desktop/helper/channel-vectors\.json''']
+paths = ['''apps/desktop/helper/channel-vectors\.json''', '''protocol/uac-channel\.json''']
 
 [[allowlists]]
 description = "Public halves of the release signing keys, which every copy of Remote carries"

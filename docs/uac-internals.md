@@ -39,7 +39,7 @@ Without the administrator's permission nothing is removed, and the setting stays
 | `worker` | The console session, ordinary desktop | The pipe, the conversation with the server, input for the ordinary desktop |
 | `prompt` | The secure desktop, while a prompt is up | The picture, Yes and No, input for the prompt |
 
-The worker opens `\\.\pipe\Remote.Uac.v1`, with one connection, for SYSTEM and the Windows user signed in at the console. Remote Connect (`apps/desktop/src/uac.rs`) passes each record on to the server (`apps/dashboard/server/uac.ts`) in a binary WebSocket message that starts with `remote-uac-relay`. Being connected to the pipe proves nothing. Every message below the first two is sealed.
+The worker opens `\\.\pipe\Remote.Uac.v1`, with one connection, for SYSTEM and the Windows user signed in at the console. Remote Connect (`src/uac.rs`) passes each record on to the server (`dashboard/server/uac.ts` in [useremote/server](https://github.com/useremote/server)) in a binary WebSocket message that starts with `remote-uac-relay`. Being connected to the pipe proves nothing. Every message below the first two is sealed.
 
 | Record | From | Content |
 | --- | --- | --- |
@@ -80,11 +80,10 @@ HKDF-SHA256 over the shared secret, the salt and `Remote UAC record v1\0 || help
 From the repository root:
 
 ```powershell
-cargo test --locked --manifest-path apps/desktop/helper/Cargo.toml
-node --test apps/desktop/helper/uac-channel.test.mts apps/dashboard/server/uac.test.ts
-node apps/dashboard/tests/permission-prompts.mjs
+cargo test --locked --manifest-path helper/Cargo.toml
+node --test helper/uac-channel.test.mts
 ```
 
-They use fakes for the desktop and the helper, and never open a prompt, capture a screen or send input. Rust and Node read the same `channel-vectors.json`.
+They use fakes for the desktop and the helper, and never open a prompt, capture a screen or send input. Both read `protocol/uac-channel.json`, and so do the server's own tests.
 
-The CI job **Windows UAC helper service** runs `smoke-service.mts` on a throwaway computer: the elevated script installs the real service, the server's code links with it and moves the pointer, replayed and forged records are refused, and the script removes everything. Don't run it on a computer you use. GitHub's runners have UAC off, so no test covers a real prompt. After a change to the helper or a new Windows version, [try it by hand](uac.md#try-it).
+The CI job **Windows UAC helper service** runs `smoke-service.mts` on a throwaway computer: the elevated script installs the real service, `uac-peer.mts` stands in for the server, links with it and moves the pointer, replayed and forged records are refused, and the script removes everything. Don't run it on a computer you use. GitHub's runners have UAC off, so no test covers a real prompt. After a change to the helper or a new Windows version, [try it by hand](uac.md#try-it).
