@@ -111,6 +111,24 @@ fn list_item(line: &str) -> Option<&str> {
     None
 }
 
+/// The notes without the signed record that update checks read from them (crates/update). It is an HTML comment on one
+/// line. A damaged one is left out too: to the end of its comment, as GitHub hides it, or of its line without a comment.
+fn without_record(markdown: &str) -> String {
+    const MARK: &str = "remote-release-record";
+    let mut out = markdown.to_string();
+    // ASCII lowercase keeps every byte offset.
+    while let Some(mark) = out.to_ascii_lowercase().find(MARK) {
+        let comment = out[..mark].rfind("<!--").filter(|&start| !out[start..mark].contains("-->"));
+        let rest = &out[mark..];
+        let (start, end) = match comment {
+            Some(start) => (start, rest.find("-->").map(|i| i + 3)),
+            None => (out[..mark].rfind(['\n', '\r']).map_or(0, |i| i + 1), rest.find(['\n', '\r'])),
+        };
+        out.replace_range(start..end.map_or(out.len(), |i| mark + i), "");
+    }
+    out
+}
+
 pub fn parse(markdown: &str) -> Vec<Block> {
     let mut blocks = vec![];
     let mut paragraph: Vec<String> = vec![];
@@ -126,7 +144,7 @@ pub fn parse(markdown: &str) -> Vec<Block> {
         }
         paragraph.clear();
     };
-    for raw in markdown.replace("\r\n", "\n").replace('\r', "\n").split('\n') {
+    for raw in without_record(markdown).replace("\r\n", "\n").replace('\r', "\n").split('\n') {
         let line = raw.trim();
         let hashes = line.chars().take_while(|c| *c == '#').count();
         let heading = (1..=6).contains(&hashes) && line[hashes..].starts_with(char::is_whitespace);
@@ -175,5 +193,34 @@ mod tests {
         assert_eq!(items[1][1], Inline { text: "consent".into(), code: true });
         let Block::Paragraph(p) = &b[2] else { panic!() };
         assert_eq!(p[0].text, "Fixes a crash when the display changes.");
+    }
+
+    #[test]
+    fn the_signed_record_never_shows() {
+        let notes = "## Changes\n\n- One\n- Two";
+        let clean = parse(notes);
+        for record in [
+            "<!-- remote-release-record:QUJD -->",
+            "<!-- remote-release-record:QUJD",
+            "<!-- remote-release-record:QU\nJD -->",
+            "<!-- remote-release-record:QU\n\nJD\n",
+            "<!-- remote-release-record:QUJD -->\n<!-- remote-release-record:QUJD -->",
+            "<!-- remote-release-record:QUJD\n<!-- remote-release-record:QUJD -->",
+            "<!--remote-release-record:QUJD-->",
+            "<!-- REMOTE-RELEASE-RECORD:QUJD -->",
+            "<!--\nremote-release-record:QUJD\n-->",
+            "    <!-- remote-release-record:QUJD -->",
+            "remote-release-record:QUJD -->",
+            "<!- remote-release-record:QUJD -->",
+        ] {
+            assert_eq!(parse(&format!("{notes}\n\n{record}\n")), clean, "{record}");
+            assert_eq!(parse(&format!("{notes}\n\n{record}\n").replace('\n', "\r\n")), clean, "CRLF {record}");
+        }
+        assert_eq!(parse(&format!("<!-- remote-release-record:QUJD -->\n{notes}")), clean, "notes after it stay");
+        assert_eq!(parse("Text é <!-- remote-release-record:QUJD --> more"), parse("Text é  more"));
+        assert_eq!(parse("<!-- a -->\n<!-- remote-release-record:QUJD -->\ntext"), parse("text"));
+        assert!(parse("<!-- remote-release-record:QUJD -->").is_empty(), "a release with no other notes");
+        let fenced = format!("{:?}", parse("```\n<!-- remote-release-record:QUJD -->\n```\n\nText"));
+        assert!(!fenced.contains("QUJD") && fenced.contains("Text"));
     }
 }

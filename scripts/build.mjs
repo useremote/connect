@@ -1,7 +1,7 @@
 // Builds Remote Connect with the engine beside it: target/release/remote-host.exe and target/release/remote-engine.exe.
 // Needs Visual Studio Build Tools with C++ and CMake, and rustup. Run `npm run build` from the repository root.
 // `npm run build -- --installer` builds a per-user NSIS installer instead, with the engine and
-// ENGINE_COMMIT.txt bundled: target/release/bundle/nsis/Connect-Setup-<version>-x64.exe.
+// ENGINE_COMMIT.txt bundled: target/release/bundle/nsis/Remote-Connect-Setup-x64.exe.
 // Each release uses the same installation identity (src/channel.rs). `--channel-stamp <channel>` stamps
 // what the build is made as: stable, dev or development, which takes no published updates. Without it, a build on the
 // dev branch is dev and any other is development (local-stamp.mjs). Dev builds also need `--prerelease <N>` and carry
@@ -13,7 +13,7 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFil
 import { delimiter, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { localStamp } from "./local-stamp.mjs";
-import { installerName, stampVersion } from "./releases.ts";
+import { INSTALLER, stampVersion } from "./releases.ts";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const engineBuild = join(root, "target", "engine");
@@ -39,7 +39,7 @@ try {
 }
 // Read by cargo at build time (src/channel.rs). Anything but stable or dev is a development build.
 process.env.REMOTE_BUILD_CHANNEL = channel === "development" ? "" : channel;
-// The version the app reports and the installer is named by. build.rs and the Tauri bundler both merge this over
+// The version the app and its installer report. build.rs and the Tauri bundler both merge this over
 // tauri.conf.json, so the app and its installer agree.
 const productName = channel === "dev" ? "Remote Connect (Dev)" : "Remote Connect";
 const stamp = { version, productName };
@@ -143,8 +143,8 @@ if (installer) {
     console.error("The bundler finished without an installer in " + dir + ".");
     process.exit(1);
   }
-  // The release manifest and updater use the same artifact name on both channels.
-  const setup = join(dir, installerName(version));
+  // The same file name in every version and channel.
+  const setup = join(dir, INSTALLER);
   if (bundled !== setup) renameSync(bundled, setup);
   console.log(`\nBuilt installer ${setup} (${productName} ${version}, ${channel}, engine ${commit}).`);
 } else {
