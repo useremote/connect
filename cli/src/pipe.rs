@@ -481,7 +481,9 @@ mod tests {
             };
             let sid = user_sid().unwrap();
             assert!(sid.starts_with("S-1-5-") && sddl.starts_with("D:P(") && sddl.matches("(A;").count() == 2, "{sddl}");
-            assert!(sddl.contains(&format!(";;;{sid})")) && sddl.contains(";;;SY)"), "{sddl}");
+            // Windows writes the built-in Administrator, which CI runs as, by its short name.
+            let user = if sid.ends_with("-500") { "LA" } else { sid.as_str() };
+            assert!(sddl.contains(&format!(";;;{user})")) && sddl.contains(";;;SY)"), "{sddl}");
         }
     }
 }
