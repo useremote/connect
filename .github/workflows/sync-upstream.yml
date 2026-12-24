@@ -1,8 +1,8 @@
-# Proposes upstream Moonlight Web changes to useremote/remote-engine as a pull request.
+# Proposes upstream Moonlight Web changes to useremote/engine as a pull request.
 # It only fetches and compares Git history. It builds and runs nothing from upstream,
 # never force-pushes, and never merges. A person reviews and merges the pull request.
 #
-# Requires a GitHub App installed on useremote/remote-engine (Contents, Pull requests and
+# Requires a GitHub App installed on useremote/engine (Contents, Pull requests and
 # Workflows: read and write), with repository variable ENGINE_APP_ID and secret ENGINE_APP_KEY.
 # See docs/engine.md.
 name: Sync upstream engine
@@ -24,7 +24,7 @@ jobs:
     runs-on: ubuntu-latest
     if: vars.ENGINE_APP_ID != ''
     env:
-      ENGINE: useremote/remote-engine
+      ENGINE: useremote/engine
       UPSTREAM: linckosz/moonlight-web
       BRANCH: upstream-sync
     steps:
@@ -34,7 +34,7 @@ jobs:
           app-id: ${{ vars.ENGINE_APP_ID }}
           private-key: ${{ secrets.ENGINE_APP_KEY }}
           owner: useremote
-          repositories: remote-engine
+          repositories: engine
       - name: Fetch both histories
         run: |
           git init -q engine && cd engine
@@ -50,7 +50,7 @@ jobs:
         run: |
           ahead=$(git rev-list --count origin/main..upstream/main)
           if [ "$ahead" = 0 ]; then
-            echo "remote-engine main already contains upstream main."
+            echo "$ENGINE main already contains upstream main."
             echo "changed=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi

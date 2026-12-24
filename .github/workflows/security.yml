@@ -28,9 +28,8 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 26
-      # Production dependencies are what the dashboard server and the bundled pages run, so a high
-      # or critical advisory there fails the job. Build tools (esbuild, tailwind, typescript, the
-      # Tauri CLI) never ship, so the second step reports them without failing the build.
+      # The app ships no npm code, so this fails only if a production dependency is ever added. The build
+      # tools (typescript, the Tauri CLI) never ship, so the second step reports them without failing the build.
       - name: Production dependencies
         run: npm audit --omit=dev --audit-level=high
       - name: All dependencies, including build tools
@@ -58,12 +57,10 @@ jobs:
           ./cargo-audit --version
       # Known vulnerabilities fail the job. Warnings such as unmaintained crates are listed but do not,
       # because they often have no fix available.
-      - name: Audit apps/desktop/Cargo.lock
-        run: ./cargo-audit audit --file apps/desktop/Cargo.lock
-      - name: Audit apps/server/desktop/Cargo.lock
-        run: ./cargo-audit audit --file apps/server/desktop/Cargo.lock
-      - name: Audit apps/desktop/helper/Cargo.lock
-        run: ./cargo-audit audit --file apps/desktop/helper/Cargo.lock
+      - name: Audit Cargo.lock
+        run: ./cargo-audit audit --file Cargo.lock
+      - name: Audit helper/Cargo.lock
+        run: ./cargo-audit audit --file helper/Cargo.lock
 
   secrets:
     name: gitleaks
