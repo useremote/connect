@@ -1,4 +1,4 @@
-//! Remote Connect's side of the verified updater it shares with Remote Server (packages/update).
+//! Remote Connect's side of the verified updater it shares with Remote Server (crates/update).
 pub use remote_update::{Asset, Installer, Trust};
 
 pub fn clean_stale() {

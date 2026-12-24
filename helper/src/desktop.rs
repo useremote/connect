@@ -329,7 +329,7 @@ fn position(x: u16, y: u16, area: Area, whole: Area) -> (i32, i32) {
     )
 }
 
-/// The displays in the engine's order (apps/desktop/src/platform.rs monitors), which is how the server names them.
+/// The displays in the engine's order (monitors in the app's src/platform.rs), which is how the server names them.
 fn displays() -> Vec<Area> {
     let mut found = Vec::new();
     // SAFETY: the factory, adapters and outputs are owned COM references used only here.

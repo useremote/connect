@@ -38,7 +38,7 @@ use std::{
 pub const PACKET_BYTES: usize = 102;
 /// Discard and echo: the ports magic packets are conventionally sent to.
 pub const PORTS: [u16; 2] = [9, 7];
-/// The same limits as `WAKE_MAX_ADAPTERS` and `WAKE_MAX_MACS` in packages/shared/wake.ts (a test checks).
+/// The dashboard has the same limits (a test checks them against protocol/).
 const MAX_ADAPTERS: usize = 8;
 const MAX_MACS: usize = 4;
 const MAX_LIFETIME_MS: u64 = 60_000;
@@ -471,9 +471,11 @@ mod tests {
         for i in 0..16 {
             assert_eq!(&packet[6 + i * 6..12 + i * 6], &mac);
         }
-        // The same bytes the dashboard's packages/shared/wake.ts builds.
+        // The same bytes the dashboard builds.
         let hex: String = packet.iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(hex, format!("ffffffffffff{}", "0223456789ab".repeat(16)));
+        let shared = &crate::shared_protocol()["wake"];
+        assert_eq!((shared["mac"].as_str().unwrap(), shared["packet"].as_str().unwrap()), (format_mac(&mac).as_str(), hex.as_str()));
     }
 
     #[test]
@@ -612,9 +614,11 @@ mod tests {
     }
 
     #[test]
-    fn limits_match_the_dashboard_package() {
-        let shared = include_str!("../../../packages/shared/wake.ts");
-        assert!(shared.contains(&format!("export const WAKE_MAX_ADAPTERS = {MAX_ADAPTERS};")));
-        assert!(shared.contains(&format!("export const WAKE_MAX_MACS = {MAX_MACS};")));
+    fn limits_match_the_protocol_folder() {
+        let shared = &crate::shared_protocol()["wake"];
+        assert_eq!(shared["maxAdapters"], MAX_ADAPTERS);
+        assert_eq!(shared["maxMacs"], MAX_MACS);
+        assert_eq!(shared["packetBytes"], PACKET_BYTES);
+        assert_eq!(shared["ports"], json!(PORTS));
     }
 }

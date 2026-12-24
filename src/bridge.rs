@@ -103,15 +103,15 @@ fn certificate_message(error: &tungstenite::Error, origin: &str, from_code: bool
     .to_string()
 }
 
-// Close codes from apps/dashboard/server/devices.ts.
+// Close codes the dashboard uses (protocol/protocol.json; a test checks).
 const REPLACED: u16 = 4000;
 const REMOVED: u16 = 4401;
-/// EnrollClose.refused: a wrong, used, expired or withdrawn code (apps/dashboard/server/pairing.ts).
+/// EnrollClose.refused: a wrong, used, expired or withdrawn code (protocol/protocol.json `codeRefused`).
 const CODE_REFUSED: u16 = 4003;
 /// EnrollClose.update: a dashboard from before pairing codes, or this app is older than the dashboard expects.
 const UPDATE_NEEDED: u16 = 4426;
-/// The version of the /api/host protocol this app speaks. Keep it equal to BRIDGE_PROTOCOL in
-/// packages/shared/releases.ts; a test checks.
+/// The version of the /api/host protocol this app speaks. Keep it equal to `bridge.protocol` in
+/// protocol/protocol.json; a test checks. The release manifest records it (scripts/release-manifest.mjs).
 pub const BRIDGE_PROTOCOL: u32 = 1;
 /// The dashboard pings every 15 s. Silence this long means the link is gone.
 const SILENCE: Duration = Duration::from_secs(45);
@@ -1185,7 +1185,7 @@ fn dashboard_may(op: Option<&str>) -> bool {
 pub(crate) mod tests {
     use super::*;
 
-    // ---------- pinned pairing against a dashboard with its own certificate (tests/fixtures) ----------
+    // ---------- pinned pairing against a dashboard with its own certificate (protocol/certificates) ----------
 
     use crate::pairing_code::tests::EC_PIN;
     const RSA_PIN: &str = "aFnvTDhS2ZHC3JKqCyGlTRfxhYLVopHL3I0eKFxlAts";
@@ -1231,8 +1231,8 @@ pub(crate) mod tests {
         rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
             .with_safe_default_protocol_versions().unwrap()
             .with_no_client_auth()
-            .with_single_cert(vec![CertificateDer::from(include_bytes!("../tests/fixtures/pinned-ec.der").to_vec())],
-                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(include_bytes!("../tests/fixtures/pinned-ec.key.der").to_vec())))
+            .with_single_cert(vec![CertificateDer::from(include_bytes!("../protocol/certificates/pinned-ec.der").to_vec())],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(include_bytes!("../protocol/certificates/pinned-ec.key.der").to_vec())))
             .unwrap()
     }
 
@@ -1355,7 +1355,7 @@ pub(crate) mod tests {
 
     /// Against a real dashboard serving the EC fixture certificate: REMOTE_E2E_CODE is a code from Add device (or
     /// POST /api/devices/codes), REMOTE_E2E_ORIGIN its origin. Run with
-    /// `cargo test --locked pinned_enroll_against_a_dashboard -- --ignored`, or scripts/pairing-e2e.mjs.
+    /// `cargo test --locked pinned_enroll_against_a_dashboard -- --ignored`, or `pairing-e2e.ts` in useremote/server.
     #[tokio::test]
     #[ignore = "needs a running dashboard"]
     async fn pinned_enroll_against_a_dashboard() {
@@ -1428,31 +1428,46 @@ pub(crate) mod tests {
 
     #[test]
     fn every_op_the_dashboard_sends_a_host_is_on_the_list() {
-        // The ops the dashboard server writes to a host's socket. Enrollment ("code", "enrolled") and the emergency
-        // lock record are answered on their own short-lived sockets, before or outside this loop.
-        let elsewhere = ["code", "enrolled", "challenge", "emergency-lock-recorded"];
-        let server = [
-            include_str!("../../dashboard/server/devices.ts"),
-            include_str!("../../dashboard/server/pairing.ts"),
-            include_str!("../../dashboard/server/files.ts"),
-            include_str!("../../dashboard/server/terminal.ts"),
-            include_str!("../../dashboard/server/transfer.ts"),
-            include_str!("../../dashboard/server/power.ts"),
-            include_str!("../../dashboard/server/wake.ts"),
-            include_str!("../../dashboard/server/uac.ts"),
-        ];
-        let mut sent = Vec::new();
-        for source in server {
-            for rest in source.split("JSON.stringify({ op: \"").skip(1) {
-                sent.push(&rest[..rest.find('"').unwrap()]);
+        // The server repository checks that its dashboard sends exactly these. Enrollment and the emergency lock record
+        // (`toHostElsewhere`) are answered on their own short-lived sockets, before or outside this loop.
+        let shared = &crate::shared_protocol()["bridge"];
+        let sent = names(&shared["toHost"]);
+        for op in &sent { assert!(dashboard_may(Some(op)), "the bridge drops {op}"); }
+        let mut listed = DASHBOARD_OPS.to_vec();
+        listed.sort();
+        assert_eq!(listed, sent, "protocol.json lists every op the bridge answers");
+        for op in names(&shared["toHostElsewhere"]) { assert!(!dashboard_may(Some(&op)), "{op}"); }
+    }
+
+    fn names(list: &Value) -> Vec<String> {
+        list.as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_owned()).collect()
+    }
+
+    #[test]
+    fn every_op_this_app_sends_is_in_the_protocol_folder() {
+        let shared = &crate::shared_protocol()["bridge"];
+        let mut sent = std::collections::BTreeSet::new();
+        let mut folders = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() { folders.push(path); continue; }
+                let source = std::fs::read_to_string(&path).unwrap();
+                // Each file's tests, which also play the dashboard, come last.
+                let end = source.find("mod tests {").unwrap_or(source.len());
+                for line in source[..end].lines().filter(|l| !l.trim_start().starts_with("//")) {
+                    for rest in line.split("\"op\"").skip(1) {
+                        let Some(rest) = rest.trim_start().strip_prefix(':').and_then(|r| r.trim_start().strip_prefix('"'))
+                            .or(rest.strip_prefix("] = json!(\"")) else { continue };
+                        sent.insert(rest[..rest.find('"').unwrap()].to_owned());
+                    }
+                }
             }
         }
-        for op in ["files-open", "files", "files-close", "terminal-open", "terminal-input", "terminal-resize", "terminal-close"] {
-            assert!(sent.contains(&op), "{op} is no longer sent; update this test");
-        }
-        for op in sent {
-            assert!(elsewhere.contains(&op) || dashboard_may(Some(op)), "the bridge drops {op}");
-        }
+        let mut listed = names(&shared["fromHost"]);
+        listed.extend(names(&shared["fromHostElsewhere"]));
+        assert_eq!(sent, listed.into_iter().collect());
+        assert_eq!(names(&shared["fromHostText"]), ["ended", "unpair"]);
     }
 
     #[test]
@@ -1491,9 +1506,10 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn protocol_matches_the_dashboard_package() {
-        let shared = include_str!("../../../packages/shared/releases.ts");
-        assert!(shared.contains(&format!("export const BRIDGE_PROTOCOL = {BRIDGE_PROTOCOL};")));
+    fn protocol_and_close_codes_match_the_protocol_folder() {
+        let shared = &crate::shared_protocol()["bridge"];
+        assert_eq!(shared["protocol"], BRIDGE_PROTOCOL);
+        assert_eq!(shared["closeCodes"], json!({ "replaced": REPLACED, "codeRefused": CODE_REFUSED, "removed": REMOVED, "updateNeeded": UPDATE_NEEDED }));
     }
 
     #[test]

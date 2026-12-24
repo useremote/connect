@@ -1,5 +1,5 @@
-//! The pairing code from the dashboard's Add device, `RMT1-<base64url>` (apps/dashboard/server/pairing-code.ts writes
-//! it; keep the two equal). After the prefix: one flags byte (bit 0: a certificate pin follows; every other bit zero),
+//! The pairing code from the dashboard's Add device, `RMT1-<base64url>` (the dashboard writes it; the
+//! same codes are in protocol/protocol.json). After the prefix: one flags byte (bit 0: a certificate pin follows; every other bit zero),
 //! the 16-byte one-time secret, the 32-byte pin when flagged, the dashboard's origin in ASCII, and the first 4 bytes of
 //! the SHA-256 of everything before them.
 //!
@@ -98,7 +98,7 @@ pub mod tests {
     use super::*;
 
     pub const EC_PIN: &str = "Z4VEFU0mgUOi6Zg4g2Izym0BnD_JrfVlIxQ3j9kU4DE";
-    /// Made by apps/dashboard/server/pairing-code.ts with the secret 0..15, so both sides read the same bytes.
+    /// Made by the dashboard with the secret 0..15. The same codes are in protocol/protocol.json.
     pub const PINNED: &str = "RMT1-AQABAgMEBQYHCAkKCwwNDg9nhUQVTSaBQ6LpmDiDYjPKbQGcP8mt9WUjFDeP2RTgMWh0dHBzOi8vMTkyLjE2OC4xLjIwOjg0NDPjBZo2";
     pub const LOCAL: &str = "RMT1-AAABAgMEBQYHCAkKCwwNDg9odHRwOi8vbG9jYWxob3N0OjUxNzOIrFmB";
 
@@ -111,6 +111,21 @@ pub mod tests {
         let check = Sha256::digest(&body);
         body.extend_from_slice(&check[..4]);
         format!("{PREFIX}{}", URL_SAFE_NO_PAD.encode(body))
+    }
+
+    #[test]
+    fn codes_match_the_protocol_folder() {
+        let shared = &crate::shared_protocol()["pairing"];
+        assert_eq!(shared["codePrefix"], PREFIX);
+        for (name, size) in [("secretBytes", SECRET), ("pinBytes", PIN), ("checkBytes", CHECK), ("originMaxBytes", MAX_ORIGIN)] {
+            assert_eq!(shared[name], size, "{name}");
+        }
+        assert_eq!((&shared["pinned"]["code"], &shared["pinned"]["pin"], &shared["local"]["code"]), (&PINNED.into(), &EC_PIN.into(), &LOCAL.into()));
+        for (code, name) in [(PINNED, "pinned"), (LOCAL, "local")] {
+            let code = parse(code).unwrap();
+            assert_eq!(shared[name]["origin"], code.named);
+            assert_eq!(shared["secret"], code.secret.iter().map(|b| format!("{b:02x}")).collect::<String>());
+        }
     }
 
     #[test]

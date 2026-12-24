@@ -224,12 +224,17 @@ fn engine_stats(raw: &[u8]) -> Option<String> {
     }
     Some(Value::Object(out).to_string())
 }
-/// The longest statistics record forwarded. Keep it equal to ENGINE_STATS_MAX in packages/engine-client.
+/// The longest statistics record forwarded. The dashboard drops a longer one (protocol/protocol.json).
 const ENGINE_STATS_MAX: usize = 2048;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stats_limit_matches_the_protocol_folder() {
+        assert_eq!(crate::shared_protocol()["engine"]["statsMaxBytes"], ENGINE_STATS_MAX);
+    }
 
     #[test]
     fn engine_endings_read_plainly() {

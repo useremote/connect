@@ -18,7 +18,7 @@
 //!   and shell file kinds get a harmless extension, as in transfer.rs.
 //! - **Visible.** Opening, every upload, download and change go to the window's recent activity.
 //!
-//! Wire format and limits: packages/shared/files.ts (a test checks the limits match).
+//! Wire format and limits: packages/shared/files.ts in useremote/server (a test checks the limits against protocol/).
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -55,7 +55,7 @@ pub struct Root {
     pub path: PathBuf,
 }
 
-/// Why a request failed, as the dashboard reads it (packages/shared/files.ts).
+/// Why a request failed, as the dashboard reads it.
 type Reason = &'static str;
 
 // Keep impersonation synchronous. No await or Tokio task switch may occur inside this closure.
@@ -322,7 +322,7 @@ pub fn advertised() -> Value {
 
 // ---------- names and paths ----------
 
-/// The same rules as validSegment in packages/shared/files.ts: one name that means to Windows what it reads as.
+/// The same rules as validSegment in the dashboard: one name that means to Windows what it reads as.
 pub fn valid_segment(name: &str) -> bool {
     let units = name.encode_utf16().count();
     if units == 0 || units > SEGMENT_MAX || name == "." || name == ".." {
@@ -1170,20 +1170,11 @@ mod tests {
     }
 
     #[test]
-    fn limits_match_the_dashboard_package() {
-        let shared = include_str!("../../../packages/shared/files.ts");
-        let constant = |name: &str| {
-            let line = shared.lines().find(|l| l.starts_with(&format!("export const {name} = "))).unwrap();
-            let expr = line.split(" = ").nth(1).unwrap().trim_end_matches(';');
-            expr.split('*').map(|p| p.trim().replace('_', "")).map(|p| if let Some(h) = p.strip_prefix("0x") { u64::from_str_radix(h, 16).unwrap() } else { p.parse::<u64>().unwrap() }).product::<u64>()
-        };
-        assert_eq!(constant("SEGMENT_MAX"), SEGMENT_MAX as u64);
-        assert_eq!(constant("DEPTH_MAX"), DEPTH_MAX as u64);
-        assert_eq!(constant("ENTRIES_MAX"), ENTRIES_MAX as u64);
-        assert_eq!(constant("MAX_REPLY_BYTES"), MAX_REPLY_BYTES as u64);
-        assert_eq!(constant("SESSIONS_MAX"), SESSIONS_MAX as u64);
-        assert_eq!(constant("FRAME_UP"), FRAME_UP as u64);
-        assert_eq!(constant("FRAME_DOWN"), FRAME_DOWN as u64);
+    fn limits_match_the_protocol_folder() {
+        assert_eq!(crate::shared_protocol()["files"], json!({
+            "segmentMax": SEGMENT_MAX, "depthMax": DEPTH_MAX, "entriesMax": ENTRIES_MAX, "maxReplyBytes": MAX_REPLY_BYTES,
+            "sessionsMax": SESSIONS_MAX, "frameUp": FRAME_UP, "frameDown": FRAME_DOWN,
+        }));
     }
 
     #[cfg(windows)]

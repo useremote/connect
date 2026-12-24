@@ -6,12 +6,12 @@ use crate::{Host, Status, level};
 use std::sync::{atomic::{AtomicBool, Ordering}, mpsc};
 use tokio::sync::oneshot;
 
-/// Starts every record on the dashboard's socket, both ways (apps/dashboard/server/uac.ts).
+/// Starts every record on the dashboard's socket, both ways (protocol/protocol.json `relayTag`).
 pub const TAG: &[u8; 16] = b"remote-uac-relay";
 /// The helper's largest record: the header, the payload and the tag (helper/src/channel.rs).
 const MAX_RECORD: usize = 85 + 512 * 1024 + 16;
 
-/// SHA-256 of the helper this build ships (build-host.mjs). A development build without one can't install it.
+/// SHA-256 of the helper this build ships (scripts/build.mjs). A development build without one can't install it.
 pub const HELPER_SHA256: Option<&str> = option_env!("REMOTE_UAC_HELPER_SHA256");
 
 /// The dashboard reached the enrolled helper, over the connection now open.
@@ -277,6 +277,13 @@ mod tests {
         relay.awaits_key(tx);
         drop(relay);
         assert_eq!(asked.try_recv(), Err(oneshot::error::TryRecvError::Closed), "a lost connection ends the wait");
+    }
+
+    #[test]
+    fn relayed_records_match_the_protocol_folder() {
+        let shared = &crate::shared_protocol()["uac"];
+        assert_eq!(shared["relayTag"].as_str().unwrap().as_bytes(), TAG);
+        assert_eq!(shared["maxFrameBytes"], MAX_RECORD);
     }
 
     #[test]

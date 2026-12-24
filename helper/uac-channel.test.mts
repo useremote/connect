@@ -2,10 +2,11 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import {
-  createUacPeer, generateUacKeyPair, MAX_UAC_FRAME, MAX_UAC_PAYLOAD, newUacContextId,
-} from '../../dashboard/server/uac-channel.ts';
+  createUacPeer, generateUacKeyPair, MAX_UAC_FRAME, MAX_UAC_PAYLOAD, newUacContextId, UacLink,
+} from './uac-peer.mts';
 
-const vectors = JSON.parse(readFileSync(new URL('./channel-vectors.json', import.meta.url), 'utf8'));
+const { uac } = JSON.parse(readFileSync(new URL('../protocol/protocol.json', import.meta.url), 'utf8'));
+const vectors = JSON.parse(readFileSync(new URL('../protocol/uac-channel.json', import.meta.url), 'utf8'));
 const bytes = (name: string) => Buffer.from(vectors[name], 'hex');
 const device = bytes('device');
 const id = bytes('context');
@@ -59,4 +60,32 @@ test('validates pins, generates interoperable keys, and enforces the outgoing fr
   const frame = s.seal(largest, 20n);
   assert.equal(frame.length, MAX_UAC_FRAME);
   assert.deepEqual(h.open(frame, 19n), largest);
+});
+
+test('a link opens with a helper, holds the lease and sends input', () => {
+  const name = '00112233445566778899aabbccddeeff';
+  const keys = { helper: generateUacKeyPair(), server: generateUacKeyPair() };
+  const peer = createUacPeer('helper', Buffer.from(name), keys.helper.secret, keys.server.publicKey);
+  const clock = (body: number[]) => { const b = Buffer.alloc(8); b.writeBigUInt64BE(1_000n); return Buffer.concat([Buffer.from(body), b]); };
+  const context = newUacContextId();
+  const heard: Buffer[] = [];
+  let channel: ReturnType<typeof peer.context> | undefined;
+  const link = new UacLink(name, { secret: keys.server.secret, helper: keys.helper.publicKey }, record => {
+    if (!channel) {
+      assert.equal(record.subarray(0, 4).toString(), uac.challenge);
+      channel = peer.context(context, 1n << 63n);
+      const answer = peer.context(record.subarray(4), 1n << 63n);
+      return link.receive(answer.seal(clock([uac.messages.hello, ...context]), 2_000n));
+    }
+    const body = channel.open(record, 1_000n);
+    heard.push(body);
+    if (body[0] === uac.messages.ping) link.receive(channel.seal(clock([uac.messages.pong]), 10_000n));
+  });
+  link.start();
+  assert.ok(link.ready);
+  link.lease = true;
+  link.ping();
+  link.input('move 1 2');
+  assert.deepEqual(heard.map(b => [...b.subarray(0, 2)]), [[uac.messages.ping, 0], [uac.messages.ping, 1], [uac.messages.input, 0]]);
+  assert.deepEqual(heard[2]!.subarray(17), Buffer.from('\xffmove 1 2', 'latin1'));
 });

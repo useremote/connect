@@ -1,6 +1,6 @@
 //! Stamps the version, app id and product name, and embeds the icon and Windows manifest.
 //!
-//! The installer bundler (build-host.mjs) reads tauri.conf.json and merges TAURI_CONFIG over it, so this reads the
+//! The installer bundler (scripts/build.mjs) reads tauri.conf.json and merges TAURI_CONFIG over it, so this reads the
 //! same two, and the app and its installer always agree on the version.
 fn main() {
     // What the build is made as: stable, dev, or development when unset (src/channel.rs).

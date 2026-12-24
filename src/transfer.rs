@@ -10,7 +10,7 @@
 //!   downloaded from the internet. Nothing here opens, runs or unpacks them. No message names a path.
 //! - Files go to the viewer only when the person here picks one in the Windows file dialog, and the viewer accepts.
 //!
-//! Wire format and limits: packages/shared/transfer.ts (a test checks the limits match).
+//! Wire format and limits: packages/shared/transfer.ts in useremote/server (a test checks the limits against protocol/).
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -696,7 +696,7 @@ pub(crate) fn new_xid() -> String {
     xid_hex(&hasher.finish().to_le_bytes())
 }
 
-/// The same rules as safeName in packages/shared/transfer.ts.
+/// The same rules as safeName in the dashboard.
 pub fn safe_name(raw: &str) -> String {
     let base = raw.rsplit(['\\', '/']).next().unwrap_or_default();
     let mut name: String = base
@@ -1037,22 +1037,13 @@ mod tests {
     const ON: Policy = Policy { clipboard_in: true, clipboard_out: true, files_in: true, files_out: true };
 
     #[test]
-    fn limits_match_the_dashboard_package() {
+    fn limits_match_the_protocol_folder() {
         // Local consent never leaves this computer: nothing in the status can name clipboard contents.
         assert!(!serde_json::to_string(&Status::default()).unwrap().contains("text"));
-        let shared = include_str!("../../../packages/shared/transfer.ts");
-        for line in [
-            "export const CLIP_MAX_BYTES = 64 * 1024;",
-            "export const FILE_MAX_BYTES = 256 * 1024 * 1024;",
-            "export const CHUNK_BYTES = 32 * 1024;",
-            "export const WINDOW_BYTES = 1024 * 1024;",
-            "export const NAME_MAX = 120;",
-            "export const FRAME_UP = 0x10;",
-            "export const FRAME_DOWN = 0x11;",
-            &format!("export const TRANSFER_PROTOCOL = {PROTOCOL};"),
-        ] {
-            assert!(shared.contains(line), "{line}");
-        }
+        assert_eq!(crate::shared_protocol()["transfer"], json!({
+            "protocol": PROTOCOL, "clipMaxBytes": CLIP_MAX_BYTES, "fileMaxBytes": FILE_MAX_BYTES, "chunkBytes": CHUNK_BYTES,
+            "windowBytes": WINDOW_BYTES, "nameMax": NAME_MAX, "frameUp": FRAME_UP, "frameDown": FRAME_DOWN,
+        }));
         assert_eq!((CLIP_MAX_BYTES, FILE_MAX_BYTES, CHUNK_BYTES, WINDOW_BYTES), (65536, 268435456, 32768, 1048576));
     }
 

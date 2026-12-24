@@ -237,7 +237,10 @@ impl ServerCertVerifier for CapturingVerifier {
     }
 }
 
-// ---------- the enrollment's MACs (apps/dashboard/server/pairing-code.ts) ----------
+// ---------- the enrollment's MACs (protocol/protocol.json has the dashboard's) ----------
+
+const ENROLL_ID: &str = "remote-enroll-id-v2";
+const ENROLL_PROOF: &str = "remote-enroll-proof-v2";
 
 fn mac(secret: &[u8], label: &str, nonce: &str, origin: &str, pin: Option<&str>) -> String {
     use aws_lc_rs::hmac;
@@ -248,18 +251,18 @@ fn mac(secret: &[u8], label: &str, nonce: &str, origin: &str, pin: Option<&str>)
 /// What the host sends instead of the code's secret: proves it holds it, bound to this nonce, the origin the code names
 /// and the pin it connected with (none for a certificate Windows trusts).
 pub fn enroll_id(secret: &[u8], nonce: &str, origin: &str, pin: Option<&str>) -> String {
-    mac(secret, "remote-enroll-id-v2", nonce, origin, pin)
+    mac(secret, ENROLL_ID, nonce, origin, pin)
 }
 
 /// The dashboard's proof, for tests that play the dashboard.
 #[cfg(test)]
 pub fn enroll_proof(secret: &[u8], nonce: &str, origin: &str, pin: Option<&str>) -> String {
-    mac(secret, "remote-enroll-proof-v2", nonce, origin, pin)
+    mac(secret, ENROLL_PROOF, nonce, origin, pin)
 }
 
 /// Whether the dashboard's proof shows it holds the secret too, for this nonce, origin and pin.
 pub fn proof_matches(secret: &[u8], nonce: &str, origin: &str, pin: Option<&str>, proof: &str) -> bool {
-    same(&mac(secret, "remote-enroll-proof-v2", nonce, origin, pin), proof)
+    same(&mac(secret, ENROLL_PROOF, nonce, origin, pin), proof)
 }
 
 #[cfg(test)]
@@ -268,8 +271,8 @@ mod tests {
 
     const EC_PIN: &str = "Z4VEFU0mgUOi6Zg4g2Izym0BnD_JrfVlIxQ3j9kU4DE";
     const RSA_PIN: &str = "aFnvTDhS2ZHC3JKqCyGlTRfxhYLVopHL3I0eKFxlAts";
-    fn ec() -> CertificateDer<'static> { CertificateDer::from(include_bytes!("../tests/fixtures/pinned-ec.der").to_vec()) }
-    fn rsa() -> CertificateDer<'static> { CertificateDer::from(include_bytes!("../tests/fixtures/pinned-rsa.der").to_vec()) }
+    fn ec() -> CertificateDer<'static> { CertificateDer::from(include_bytes!("../protocol/certificates/pinned-ec.der").to_vec()) }
+    fn rsa() -> CertificateDer<'static> { CertificateDer::from(include_bytes!("../protocol/certificates/pinned-rsa.der").to_vec()) }
 
     #[test]
     fn the_hybrid_post_quantum_group_is_offered_first() {
@@ -283,7 +286,9 @@ mod tests {
 
     #[test]
     fn pins_are_the_hash_of_the_public_key() {
-        // Computed with openssl: x509 -pubkey | pkey -pubin -outform der | dgst -sha256 (tests/fixtures/README.md).
+        // Computed with openssl: x509 -pubkey | pkey -pubin -outform der | dgst -sha256 (protocol/certificates).
+        let shared = &crate::shared_protocol()["certificates"];
+        assert_eq!((&shared["pinned-ec.der"], &shared["pinned-rsa.der"]), (&EC_PIN.into(), &RSA_PIN.into()));
         assert_eq!(pin_of(&ec()).as_deref(), Some(EC_PIN));
         assert_eq!(pin_of(&rsa()).as_deref(), Some(RSA_PIN));
         assert_eq!(pin_of(&CertificateDer::from(vec![0x30, 0x03, 0x02, 0x01, 0x01])), None);
@@ -349,7 +354,7 @@ mod tests {
 
     #[test]
     fn enroll_macs_match_the_dashboard() {
-        // The same values as apps/dashboard/server/pairing-code.ts gives for the secret 0..15 and the nonce "bm9uY2U".
+        // The same values as the dashboard gives for the secret 0..15 and the nonce "bm9uY2U".
         let secret: [u8; 16] = core::array::from_fn(|i| i as u8);
         let origin = "https://192.168.1.20:8443";
         let id = enroll_id(&secret, "bm9uY2U", origin, Some(EC_PIN));
@@ -357,6 +362,11 @@ mod tests {
         assert_eq!(enroll_id(&secret, "bm9uY2U", "http://localhost:5173", None), "DqVpxXfRIF6AJaxEANkTSe75EXa_YZmQWNpLdcCCXQw");
         let proof = "PHBf6uv2NWghdHWokt_nwtGMZMG-Njpl3a5fyXNMLpc";
         assert!(proof_matches(&secret, "bm9uY2U", origin, Some(EC_PIN), proof));
+        let shared = &crate::shared_protocol()["pairing"];
+        assert_eq!((&shared["nonce"], &shared["pinned"]["id"], &shared["pinned"]["proof"]), (&"bm9uY2U".into(), &id.as_str().into(), &proof.into()));
+        assert_eq!(shared["local"]["id"], enroll_id(&secret, "bm9uY2U", "http://localhost:5173", None));
+        assert_eq!(shared["idLabel"], ENROLL_ID);
+        assert_eq!(shared["proofLabel"], ENROLL_PROOF);
         assert!(!proof_matches(&secret, "bm9uY2U", origin, Some(RSA_PIN), proof), "another key");
         assert!(!proof_matches(&secret, "bm9uY2U", origin, None, proof), "no key");
         assert!(!proof_matches(&secret, "bm9uY2U", "https://192.168.1.21:8443", Some(EC_PIN), proof), "another origin");

@@ -1,5 +1,4 @@
-//! Release notes as the dashboard shows them: headings, lists and paragraphs with inline code
-//! (`parseNotes` in packages/shared/releases.ts).
+//! Release notes as the dashboard shows them: headings, lists and paragraphs with inline code.
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Inline {

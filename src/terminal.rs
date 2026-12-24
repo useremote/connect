@@ -22,8 +22,8 @@
 //! - **Visible.** The window shows an open terminal with an End terminal button, the notification area icon's
 //!   tooltip and menu say so, and Windows shows a notification when one opens.
 //!
-//! Nothing here keeps or logs what is typed or shown. Wire format and limits: packages/shared/terminal.ts (a test
-//! checks the limits match).
+//! Nothing here keeps or logs what is typed or shown. Wire format and limits: packages/shared/terminal.ts in
+//! useremote/server (a test checks the limits against protocol/).
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -362,7 +362,7 @@ fn valid_input(text: &str) -> bool {
     !text.is_empty() && text.len() <= INPUT_MAX_BYTES && !text.contains('\0')
 }
 
-/// A terminal's automatic answer to a query, like `ESC[12;5R` or `ESC[?1;0c` (packages/shared/terminal.ts `isVtReply`).
+/// A terminal's automatic answer to a query, like `ESC[12;5R` or `ESC[?1;0c` (the dashboard's `isVtReply`).
 fn vt_reply(text: &str) -> bool {
     let Some(body) = text.strip_prefix("\u{1b}[") else { return false };
     let Some(last) = body.chars().last().filter(|c| matches!(c, 'R' | 'c' | 'n')) else { return false };
@@ -1096,30 +1096,17 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn limits_match_the_dashboard_package() {
-        let shared = include_str!("../../../packages/shared/terminal.ts");
-        for line in [
-            &format!("export const TERMINAL_PROTOCOL = {PROTOCOL};"),
-            "export const INPUT_MAX_BYTES = 4 * 1024;",
-            "export const INPUT_BYTES_PER_SECOND = 16 * 1024;",
-            "export const INPUT_BURST_BYTES = 64 * 1024;",
-            "export const OUTPUT_CHUNK_BYTES = 8 * 1024;",
-            "export const OUTPUT_BYTES_PER_SECOND = 256 * 1024;",
-            "export const IDLE_MS = 15 * 60_000;",
-            "export const LIFETIME_MS = 4 * 60 * 60_000;",
-            "export const OPEN_MS = 10_000;",
-            &format!("export const MIN_COLS = {MIN_COLS};"),
-            &format!("export const MAX_COLS = {MAX_COLS};"),
-            &format!("export const MIN_ROWS = {MIN_ROWS};"),
-            &format!("export const MAX_ROWS = {MAX_ROWS};"),
-        ] {
-            assert!(shared.contains(line), "{line}");
-        }
+    fn limits_match_the_protocol_folder() {
+        let mut reasons = [Reason::Local, Reason::Disabled, Reason::Idle, Reason::Lifetime, Reason::Locked, Reason::Disconnected,
+            Reason::Exited, Reason::Error, Reason::Refused].map(Reason::name);
+        reasons.sort();
+        assert_eq!(crate::shared_protocol()["terminal"], json!({
+            "protocol": PROTOCOL, "inputMaxBytes": INPUT_MAX_BYTES, "inputBytesPerSecond": INPUT_BYTES_PER_SECOND,
+            "inputBurstBytes": INPUT_BURST_BYTES, "outputChunkBytes": OUTPUT_CHUNK_BYTES,
+            "outputBytesPerSecond": OUTPUT_BYTES_PER_SECOND, "idleMs": IDLE_MS, "lifetimeMs": LIFETIME_MS, "openMs": OPEN_MS,
+            "minCols": MIN_COLS, "maxCols": MAX_COLS, "minRows": MIN_ROWS, "maxRows": MAX_ROWS, "hostCloseReasons": reasons,
+        }));
         assert_eq!((INPUT_MAX_BYTES, OUTPUT_CHUNK_BYTES, IDLE_MS, LIFETIME_MS), (4096, 8192, 900_000, 14_400_000));
-        for reason in [Reason::Local, Reason::Disabled, Reason::Idle, Reason::Lifetime, Reason::Locked, Reason::Disconnected,
-            Reason::Exited, Reason::Error, Reason::Refused] {
-            assert!(shared.contains(&format!("\"{}\"", reason.name())), "{}", reason.name());
-        }
     }
 
     #[test]

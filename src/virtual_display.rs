@@ -1024,7 +1024,7 @@ pub(crate) mod tests {
         assert_eq!(bundled.len(), pinned.len(), "every bundled driver file is pinned");
         for (name, hash) in &pinned {
             let (from, _) = bundled.iter().find(|(_, to)| to.as_str() == Some(&format!("vdd/{name}"))).expect("bundled");
-            assert!(from.starts_with("../../engine/backend/installer/drivers/vdd/"), "{from}");
+            assert!(from.starts_with("engine/backend/installer/drivers/vdd/"), "{from}");
             let bytes = fs::read(root.join(from)).unwrap();
             let actual: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02X}")).collect();
             assert_eq!(&actual, hash, "{name}");

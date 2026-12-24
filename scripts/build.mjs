@@ -1,23 +1,22 @@
-// Builds the Windows host app with the engine beside it:
-// target/release/remote-host.exe and target/release/remote-engine.exe.
-// Needs Visual Studio Build Tools with C++ and CMake, and rustup. Run `npm run host` from the repo root.
-// `npm run host -- --installer` builds a per-user NSIS installer instead, with the engine and
-// ENGINE_COMMIT.txt bundled: apps/desktop/target/release/bundle/nsis/Connect-Setup-<version>-x64.exe.
+// Builds Remote Connect with the engine beside it: target/release/remote-host.exe and target/release/remote-engine.exe.
+// Needs Visual Studio Build Tools with C++ and CMake, and rustup. Run `npm run build` from the repository root.
+// `npm run build -- --installer` builds a per-user NSIS installer instead, with the engine and
+// ENGINE_COMMIT.txt bundled: target/release/bundle/nsis/Connect-Setup-<version>-x64.exe.
 // Each release uses the same installation identity (src/channel.rs). `--channel-stamp <channel>` stamps
 // what the build is made as: stable, dev or development, which takes no published updates. Without it, a build on the
-// dev branch is dev and any other is development (packages/shared/local-stamp.mjs). Dev builds also need `--prerelease <N>` and carry the version 1.2.3-dev.N. The release
-// workflow derives both from the branch (.github/workflows/release.yml). REMOTE_CHANNEL_STAMP and REMOTE_PRERELEASE
-// work too.
+// dev branch is dev and any other is development (local-stamp.mjs). Dev builds also need `--prerelease <N>` and carry
+// the version 1.2.3-dev.N. The release workflow derives both from the branch (.github/workflows/release.yml).
+// REMOTE_CHANNEL_STAMP and REMOTE_PRERELEASE work too.
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { delimiter, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { localStamp } from "../../packages/shared/local-stamp.mjs";
+import { localStamp } from "./local-stamp.mjs";
+import { installerName, stampVersion } from "./releases.ts";
 
-const root = fileURLToPath(new URL("../..", import.meta.url));
-const desktop = join(root, "apps", "desktop");
-const engineBuild = join(desktop, "target", "engine");
+const root = fileURLToPath(new URL("..", import.meta.url));
+const engineBuild = join(root, "target", "engine");
 const installer = process.argv.includes("--installer");
 let { channel, prerelease } = process.env.REMOTE_CHANNEL_STAMP
   ? { channel: process.env.REMOTE_CHANNEL_STAMP, prerelease: process.env.REMOTE_PRERELEASE || undefined } : localStamp(root);
@@ -30,8 +29,7 @@ for (let i = 2; i < process.argv.length; i++) {
     process.exit(1);
   }
 }
-const { installerName, stampVersion } = await import("../../packages/shared/releases.ts");
-const baseVersion = JSON.parse(readFileSync(join(desktop, "tauri.conf.json"), "utf8")).version;
+const baseVersion = JSON.parse(readFileSync(join(root, "tauri.conf.json"), "utf8")).version;
 let version;
 try {
   version = stampVersion(baseVersion, channel, prerelease);
@@ -114,8 +112,8 @@ if (!existsSync(engine)) {
 verifyEngineCheckout("after the build");
 console.log(`Engine ${pinnedEngine} built.`);
 
-const helperTarget = join(desktop, "target", "uac-helper");
-run("cargo", ["build", "--release", "--locked", "--target-dir", helperTarget], join(desktop, "helper"));
+const helperTarget = join(root, "target", "uac-helper");
+run("cargo", ["build", "--release", "--locked", "--target-dir", helperTarget], join(root, "helper"));
 const uacHelper = join(helperTarget, "release", "remote-uac-helper.exe");
 // The Host only installs this exact helper (src/uac.rs, installer-level.ps1).
 process.env.REMOTE_UAC_HELPER_SHA256 = createHash("sha256").update(readFileSync(uacHelper)).digest("hex");
@@ -123,39 +121,39 @@ process.env.REMOTE_UAC_HELPER_SHA256 = createHash("sha256").update(readFileSync(
 if (installer) {
   // Tauri bundles the engine and this commit file through tauri.installer.conf.json.
   const commit = pinnedEngine;
-  mkdirSync(join(desktop, "target", "installer"), { recursive: true });
-  writeFileSync(join(desktop, "target", "installer", "ENGINE_COMMIT.txt"), commit + "\n");
+  mkdirSync(join(root, "target", "installer"), { recursive: true });
+  writeFileSync(join(root, "target", "installer", "ENGINE_COMMIT.txt"), commit + "\n");
   const tauri = join(root, "node_modules", "@tauri-apps", "cli", "tauri.js");
   if (!existsSync(tauri)) {
     console.error("The Tauri CLI is missing. Run npm ci first.");
     process.exit(1);
   }
   const configs = ["--config", "tauri.installer.conf.json"];
-  const file = join(desktop, "target", "installer", "version.conf.json");
+  const file = join(root, "target", "installer", "version.conf.json");
   writeFileSync(file, JSON.stringify(stamp, null, 2));
   configs.push("--config", file);
   // The app is plain Rust (no Tauri runtime), so cargo builds it and the Tauri CLI only bundles the installer.
-  run("cargo", ["build", "--release", "--locked"], desktop);
+  run("cargo", ["build", "--release", "--locked"], root);
   // The bundler packs mainBinaryName (Remote.exe). Without this copy it fails, or packs one left by an older build.
-  copyFileSync(join(desktop, "target", "release", "remote-host.exe"), join(desktop, "target", "release", "Remote.exe"));
-  run(process.execPath, [tauri, "bundle", "--bundles", "nsis", ...configs, "--ci"], desktop);
-  const dir = join(desktop, "target", "release", "bundle", "nsis");
+  copyFileSync(join(root, "target", "release", "remote-host.exe"), join(root, "target", "release", "Remote.exe"));
+  run(process.execPath, [tauri, "bundle", "--bundles", "nsis", ...configs, "--ci"], root);
+  const dir = join(root, "target", "release", "bundle", "nsis");
   const bundled = join(dir, `${productName}_${version}_x64-setup.exe`);
   if (!existsSync(bundled)) {
     console.error("The bundler finished without an installer in " + dir + ".");
     process.exit(1);
   }
   // The release manifest and updater use the same artifact name on both channels.
-  const setup = join(dir, installerName("connect", version));
+  const setup = join(dir, installerName(version));
   if (bundled !== setup) renameSync(bundled, setup);
   console.log(`\nBuilt installer ${setup} (${productName} ${version}, ${channel}, engine ${commit}).`);
 } else {
-  run("cargo", ["build", "--release", "--locked"], desktop);
+  run("cargo", ["build", "--release", "--locked"], root);
   for (const profile of ["release", "debug"]) {
-    const dir = join(desktop, "target", profile);
+    const dir = join(root, "target", profile);
     if (!existsSync(join(dir, "remote-host.exe"))) continue;
     copyFileSync(engine, join(dir, "remote-engine.exe"));
     copyFileSync(uacHelper, join(dir, "remote-uac-helper.exe"));
   }
-  console.log("\nBuilt " + join(desktop, "target", "release", "remote-host.exe") + " with remote-engine.exe beside it.");
+  console.log("\nBuilt " + join(root, "target", "release", "remote-host.exe") + " with remote-engine.exe beside it.");
 }

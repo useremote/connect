@@ -30,11 +30,11 @@ rustls-platform-verifier = "0.6"
 # Already built as part of rustls. Used directly only to read a certificate's public key for pinned dashboards (src/tls.rs).
 webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["alloc"] }
 futures-util = "0.3"
-# The window: Kumo drawn natively (view/ and packages/remote-ui), shown by kumo-native's winit runtime (src/shell.rs).
+# The window: Kumo drawn natively (view/ and crates/remote-ui), shown by kumo-native's winit runtime (src/shell.rs).
 remote-host-view = { path = "view" }
-remote-ui = { path = "../../packages/remote-ui" }
+remote-ui = { path = "crates/remote-ui" }
 # The verified updater shared with Remote Server.
-remote-update = { path = "../../packages/update" }
+remote-update = { path = "crates/update" }
 # The notification area icon and its menu, and the emergency lock shortcut.
 tray-icon = { version = "0.27", default-features = false }
 global-hotkey = "0.8"

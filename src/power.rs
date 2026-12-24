@@ -614,6 +614,11 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn actions_match_the_protocol_folder() {
+        assert_eq!(crate::shared_protocol()["power"]["actions"], json!(Action::ALL.map(Action::name)));
+    }
+
+    #[test]
     fn a_pinned_folder_is_never_widened_from_disk() {
         let dir = tempfile::tempdir().unwrap();
         opt_in(dir.path(), r#"{"allow":["restart"]}"#);

@@ -527,6 +527,22 @@ mod tests {
     }
 
     #[test]
+    fn records_match_the_protocol_folder() {
+        let shared: serde_json::Value =
+            serde_json::from_str(include_str!("../../protocol/protocol.json")).unwrap();
+        let uac = &shared["uac"];
+        assert_eq!(uac["challenge"].as_str().unwrap().as_bytes(), CHALLENGE);
+        assert_eq!(uac["key"].as_str().unwrap().as_bytes(), KEY);
+        assert_eq!(uac["maxPayloadBytes"], crate::channel::MAX_PAYLOAD);
+        assert_eq!(uac["maxFrameBytes"], crate::channel::MAX_FRAME);
+        let messages = serde_json::json!({
+            "hello": HELLO, "ping": PING, "pong": PONG, "answer": ANSWER,
+            "input": INPUT, "prompt": PROMPT, "closed": CLOSED, "refused": REFUSED,
+        });
+        assert_eq!(uac["messages"], messages);
+    }
+
+    #[test]
     fn only_the_paired_server_opens_the_link_and_nothing_can_be_replayed() {
         let (helper, server) = peers();
         let mut link = Link::new(&helper, public_key(&[2; 32]), Fake::default());

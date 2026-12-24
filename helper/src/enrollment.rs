@@ -89,7 +89,7 @@ mod tests {
     #[test]
     fn the_code_matches_the_shared_vector_and_changes_with_either_key() {
         let vectors: serde_json::Value =
-            serde_json::from_str(include_str!("../channel-vectors.json")).unwrap();
+            serde_json::from_str(include_str!("../../protocol/uac-channel.json")).unwrap();
         let key = |name: &str| -> [u8; 32] {
             let bytes = hex::decode(vectors[name].as_str().unwrap()).unwrap();
             bytes.try_into().unwrap()

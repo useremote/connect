@@ -201,7 +201,7 @@ mod tests {
 
     impl Vectors {
         fn read() -> Self {
-            Self(serde_json::from_str(include_str!("../channel-vectors.json")).unwrap())
+            Self(serde_json::from_str(include_str!("../../protocol/uac-channel.json")).unwrap())
         }
 
         fn bytes(&self, name: &str) -> Vec<u8> {

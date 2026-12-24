@@ -1,9 +1,9 @@
-//! The shared verifier (packages/update) and the Host's adapter (apps/desktop/src/updates.rs), both unchanged and
+//! The shared verifier (crates/update) and the app's adapter (src/updates.rs), both unchanged and
 //! built on their own. `reqwest` here is
 //! ../fake-reqwest, so `verify` and `Installer::download` run their real code against fixture bytes and never reach
 //! the network. The shared crate's unit tests run here too.
 
-/// Mirrors `GitHubRelease` in apps/desktop/src/main.rs (the fields serde reads from GitHub's release list).
+/// Mirrors `GitHubRelease` in src/main.rs (the fields serde reads from GitHub's release list).
 /// updates.rs reaches it as `super::GitHubRelease`.
 #[derive(serde::Deserialize)]
 #[allow(dead_code)]
@@ -23,7 +23,7 @@ pub struct GitHubRelease {
 
 // The adapter reaches the shared crate as `remote_update`: compiled here, so its requests go to the fake.
 extern crate self as remote_update;
-#[path = "../../../../../../packages/update/src/lib.rs"]
+#[path = "../../../../crates/update/src/lib.rs"]
 #[allow(dead_code)]
 mod shared;
 pub use shared::*;

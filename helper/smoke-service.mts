@@ -1,23 +1,19 @@
 // Run only on an elevated, disposable Windows runner: it installs a SYSTEM service and moves the mouse pointer.
 //
-// Installs the helper the way Remote Connect does (installer-level.ps1), then talks to it with the server's own code
-// (uac.ts) over the real pipe: enrollment key, link, lease, input, replay, forgery and removal.
+// Installs the helper the way Remote Connect does (installer-level.ps1), then talks to it as the server does
+// (uac-peer.mts) over the real pipe: enrollment key, link, lease, input, replay, forgery and removal.
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
-import { generateUacKeyPair } from '../../dashboard/server/uac-channel.ts';
+import { generateUacKeyPair, UacLink } from './uac-peer.mts';
 
 assert.equal(process.platform, 'win32');
 const [binaryArgument] = process.argv.slice(2);
 assert.ok(binaryArgument, 'provide the path to the helper binary built from the trusted runner checkout');
-// The server's modules read their settings when they load.
-process.env.REMOTE_AUTH_FILE = join(mkdtempSync(join(tmpdir(), 'remote-uac-smoke-')), 'auth.json');
-const { UacLink } = await import('../../dashboard/server/uac.ts');
 
 const binary = resolve(binaryArgument);
 const helperDir = join(process.env.ProgramFiles!, 'Remote UAC Helper');
@@ -82,7 +78,7 @@ async function withPipe(use: (pipe: Pipe) => Promise<void>) {
 
 /** The server's side of a link over this pipe. Every record it sends is answered with one, except input. */
 function connect(pipe: Pipe, pin: Buffer) {
-  const state = { lease: false, input: false, sent: [] as Buffer[], closed: false };
+  const state = { input: false, sent: [] as Buffer[], closed: false };
   let queue = Promise.resolve();
   const link = new UacLink(device, { secret: keys.secret, helper: pin }, record => {
     const quiet = state.input;
@@ -92,10 +88,10 @@ function connect(pipe: Pipe, pin: Buffer) {
       const answer = await pipe.ask(record);
       if (answer) link.receive(answer); else state.closed = true;
     });
-  }, { lease: () => state.lease, ready() {}, prompt() {}, closed() {} });
+  });
   // Answers cause more records, so once is not enough.
   const settled = async () => { for (let last; last !== queue;) await (last = queue); };
-  const lease = async (on: boolean) => { state.lease = on; link.tick(); await settled(); };
+  const lease = async (on: boolean) => { link.lease = on; link.ping(); await settled(); };
   const input = (line: string) => { state.input = true; try { link.input(line); } finally { state.input = false; } };
   return { link, state, settled, lease, input };
 }

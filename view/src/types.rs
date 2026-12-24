@@ -223,7 +223,7 @@ pub struct Release {
     pub channel: Option<String>,
 }
 
-/// The shared update check (packages/shared/releases.ts), plus whether this build installs it and which check it was.
+/// The update check, plus whether this build installs it and which check it was.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ReleaseCheck {

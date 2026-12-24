@@ -57,6 +57,11 @@ const MAX_VERIFIED_RELEASES: usize = 5;
 static HOST: OnceLock<Host> = OnceLock::new();
 /// Set by an update, so closing the window then exits instead of hiding it.
 pub static QUITTING: AtomicBool = AtomicBool::new(false);
+/// What both apps must agree on. Only tests read it, to check this app's own constants.
+#[cfg(test)]
+pub(crate) fn shared_protocol() -> Value {
+    serde_json::from_str(include_str!("../protocol/protocol.json")).unwrap()
+}
 /// The version the app reports and its installer is named by (build.rs, from tauri.conf.json and the release stamp).
 pub const VERSION: &str = env!("REMOTE_VERSION");
 /// The app id for notifications and taskbar grouping, and the name of its settings folder.
@@ -991,7 +996,7 @@ async fn apply_fix(host: &Host, id: String) -> Result<Status, String> {
 }
 
 // ---------- updates ----------
-// Same rules as packages/shared/releases.ts in the dashboard. The person picks a release channel (channel.rs); the
+// Same rules as the dashboard's own update check. The person picks a release channel (channel.rs); the
 // check offers verified releases from the channels it takes whose version is newer than this app's (tauri.conf.json),
 // newest first. Nothing older is ever offered as an update: after switching to a more stable channel, this build stays
 // until that channel has a newer version. Until then the check may name that channel's newest release as `downgrade`,
@@ -999,9 +1004,9 @@ async fn apply_fix(host: &Host, id: String) -> Result<Status, String> {
 // (datadir.rs).
 
 /// The repository whose releases are checked. REMOTE_UPDATE_REPO overrides it.
-const UPDATE_REPO: &str = "useremote/remote";
+const UPDATE_REPO: &str = "useremote/connect";
 
-/// The release key sets embedded at build time (build-host.mjs passes them through the environment). The stable set
+/// The release key sets embedded at build time (scripts/build.mjs passes them through the environment). The stable set
 /// verifies stable releases only and the pre-release set Dev releases only (updates::Trust).
 fn release_trust() -> updates::Trust<'static> {
     updates::Trust {
@@ -1091,9 +1096,9 @@ fn format_version(v: &Version) -> String {
     if v.3.is_empty() { format!("{}.{}.{}", v.0, v.1, v.2) } else { format!("{}.{}.{}-{}", v.0, v.1, v.2, v.3) }
 }
 
-/// A release's version and channel, when its tag is exactly connect-v<version> and the version names a channel.
+/// A release's version and channel, when its tag is exactly v<version> and the version names a channel.
 fn release_version(tag: &str) -> Option<(Version, channel::Channel)> {
-    let v = parse_version(remote_update::CONNECT.version_of(tag)?)?;
+    let v = parse_version(remote_update::version_of(tag)?)?;
     let c = channel::of_version(&v.3)?;
     Some((v, c))
 }
@@ -1217,7 +1222,7 @@ async fn fetch_releases(repo: &str, token: Option<&str>) -> Result<Vec<GitHubRel
     let response = request.send().await.map_err(|_| "Couldn't reach GitHub to check for updates.".to_string())?;
     let status = response.status();
     if !status.is_success() {
-        // Same wording as checkFailure in packages/shared/releases.ts.
+        // Same wording as the dashboard's own check.
         let setting = "REMOTE_UPDATE_TOKEN in this computer's environment";
         return Err(match (status.as_u16(), token.is_some()) {
             (404, false) => format!("The GitHub repository {repo} is private, so Remote Connect can't read its releases. Set {setting} to a token that can read it."),
@@ -1780,9 +1785,9 @@ mod tests {
 
     #[test]
     fn reads_versions_from_tags() {
-        assert_eq!(release_version("connect-v1.2.3"), Some(((1, 2, 3, String::new()), Channel::Stable)));
-        assert_eq!(release_version("connect-v2.0.0-dev.1"), Some(((2, 0, 0, "dev.1".into()), Channel::Dev)));
-        for tag in ["server-v1.2.3", "v1.2.3", "1.2.3", "connect-1.2.3", "connect-v1.2", "connect-v01.2.3", "connect-v1.2.3 ", "latest"] {
+        assert_eq!(release_version("v1.2.3"), Some(((1, 2, 3, String::new()), Channel::Stable)));
+        assert_eq!(release_version("v2.0.0-dev.1"), Some(((2, 0, 0, "dev.1".into()), Channel::Dev)));
+        for tag in ["server-v1.2.3", "connect-v1.2.3", "1.2.3", "connect-1.2.3", "v1.2", "v01.2.3", "v1.2.3 ", "latest"] {
             assert_eq!(release_version(tag), None, "{tag}");
         }
         for version in ["v1.2.3", "1.2", "1.2.3x", "1.2.3-", ""] { assert_eq!(parse_version(version), None, "{version}"); }
@@ -1801,31 +1806,31 @@ mod tests {
     #[test]
     fn keeps_only_newer_stable_releases_newest_first() {
         let list = vec![
-            release("connect-v0.1.0", false, false),
-            release("connect-v0.3.0", false, false),
-            release("connect-v0.2.0", false, false),
-            release("connect-v0.4.0", true, false),
-            release("connect-v0.5.0-dev.1", false, true),
+            release("v0.1.0", false, false),
+            release("v0.3.0", false, false),
+            release("v0.2.0", false, false),
+            release("v0.4.0", true, false),
+            release("v0.5.0-dev.1", false, true),
             release("nightly", false, false),
         ];
         let found = newer_releases("0.1.0", list, Channel::Stable);
         assert_eq!(found.iter().map(|r| r.version.as_str()).collect::<Vec<_>>(), ["0.3.0", "0.2.0"]);
-        assert_eq!(found[0].name, "connect-v0.3.0");
+        assert_eq!(found[0].name, "v0.3.0");
     }
 
     fn channel_list() -> Vec<GitHubRelease> {
         vec![
-            release("connect-v1.0.0", false, false),
-            release("connect-v1.1.0-dev.2", false, true),
-            release("connect-v1.1.0-dev.10", false, true),
-            release("connect-v1.2.0-experimental.1", false, true), // Retired channel.
-            release("connect-v1.0.1", false, false),
+            release("v1.0.0", false, false),
+            release("v1.1.0-dev.2", false, true),
+            release("v1.1.0-dev.10", false, true),
+            release("v1.2.0-experimental.1", false, true), // Retired channel.
+            release("v1.0.1", false, false),
             // Never offered: a dev published as a full release, a stable one marked as a pre-release, a tag that
             // isn't this app's, and a suffix of no channel.
-            release("connect-v1.3.0-dev.1", false, false),
-            release("connect-v1.3.0", false, true),
-            release("server-v1.3.1", false, false),
-            release("connect-v1.3.2-rc.1", false, true),
+            release("v1.3.0-dev.1", false, false),
+            release("v1.3.0", false, true),
+            release("connect-v1.3.1", false, false),
+            release("v1.3.2-rc.1", false, true),
         ]
     }
 
@@ -1835,7 +1840,7 @@ mod tests {
         assert_eq!(versions(Channel::Stable), ["1.0.1"]);
         assert_eq!(versions(Channel::Dev), ["1.1.0-dev.10", "1.1.0-dev.2", "1.0.1"]);
         // The newest version wins across channels: a stable release newer than the dev replaces it.
-        assert_eq!(newer_releases("1.1.0-dev.10", vec![release("connect-v1.1.0", false, false)], Channel::Dev)[0].version, "1.1.0");
+        assert_eq!(newer_releases("1.1.0-dev.10", vec![release("v1.1.0", false, false)], Channel::Dev)[0].version, "1.1.0");
     }
 
     #[test]
@@ -1890,8 +1895,8 @@ mod tests {
 
     #[test]
     fn tags_are_canonical_versions() {
-        assert!(release_version("connect-v1.2.3").is_some() && release_version("connect-v1.2.3-dev.4").is_some());
-        for bad in ["connect-v01.2.3", "connect-v1.02.3", "connect-v1.2.3-dev.01", "connect-v1000000000.0.0", "connect-v1.2.3-"] {
+        assert!(release_version("v1.2.3").is_some() && release_version("v1.2.3-dev.4").is_some());
+        for bad in ["v01.2.3", "v1.02.3", "v1.2.3-dev.01", "v1000000000.0.0", "v1.2.3-"] {
             assert!(release_version(bad).is_none(), "{bad}");
         }
     }
