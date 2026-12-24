@@ -1,6 +1,6 @@
 // Installs, starts, upgrades and uninstalls the Remote Connect installer silently, on a throwaway Windows runner only: it
 // writes %LOCALAPPDATA%. CI's "Installer" job runs it.
-//   node .github/scripts/installer-test.mjs <Connect-Setup.exe>
+//   node .github/scripts/installer-test.mjs <Remote-Connect-Setup-x64.exe>
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -37,7 +37,10 @@ const alive = (pid) => {
 const wait = (ms) => new Promise((done) => setTimeout(done, ms));
 
 // A build from dev says so in its shortcut and in Add or Remove Programs, in the same folder as any other build.
-const name = /-dev\.\d+-x64\.exe$/.test(setup) ? "Remote Connect (Dev)" : "Remote Connect";
+const version = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", "(Get-Item -LiteralPath $env:SETUP).VersionInfo.ProductVersion"],
+  { encoding: "utf8", env: { ...process.env, SETUP: setup } }).stdout.trim();
+assert.match(version, /^\d+\.\d+\.\d+(-dev\.\d+)?$/, "the installer says its version");
+const name = version.includes("-dev.") ? "Remote Connect (Dev)" : "Remote Connect";
 const listed = (key) => spawnSync("reg", ["query", `HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\${key}`, "/v", "DisplayName"], { encoding: "utf8" }).stdout.trim().split("REG_SZ").pop().trim();
 const shortcut = (name) => existsSync(join(process.env.APPDATA, "Microsoft", "Windows", "Start Menu", "Programs", `${name}.lnk`));
 

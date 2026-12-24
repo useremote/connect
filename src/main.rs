@@ -62,7 +62,7 @@ pub static QUITTING: AtomicBool = AtomicBool::new(false);
 pub(crate) fn shared_protocol() -> Value {
     serde_json::from_str(include_str!("../protocol/protocol.json")).unwrap()
 }
-/// The version the app reports and its installer is named by (build.rs, from tauri.conf.json and the release stamp).
+/// The version the app and its installer report (build.rs, from tauri.conf.json and the release stamp).
 pub const VERSION: &str = env!("REMOTE_VERSION");
 /// The app id for notifications and taskbar grouping, and the name of its settings folder.
 pub const APP_ID: &str = env!("REMOTE_APP_ID");
@@ -1058,7 +1058,7 @@ struct GitHubRelease {
 struct Release {
     version: String,
     name: String,
-    /// The release body, in Markdown. The window renders it as plain text.
+    /// The release body, in Markdown. The window renders it as plain text, without the signed record in it.
     notes: String,
     url: String,
     published_at: String,
@@ -1255,7 +1255,8 @@ async fn check_update(host: &Host) -> Result<ReleaseCheck, String> {
     // Offer only releases the dashboard can serve. Until it has connected, keep this app's own protocol.
     let dashboard = host.bridge.lock().unwrap().as_ref().and_then(|b| b.state().dashboard_protocol);
     let protocol = dashboard.unwrap_or(bridge::BRIDGE_PROTOCOL);
-    let mut rejected = false;
+    // Why the newest release that failed its checks was refused.
+    let mut rejected: Option<String> = None;
     let mut incompatible = false;
     let mut valid = Vec::new();
     let mut installers = Vec::new();
@@ -1266,8 +1267,7 @@ async fn check_update(host: &Host) -> Result<ReleaseCheck, String> {
         // whose key set this build lacks are never accepted, so they are skipped unread.
         let moved = !channel::of_version(&now.3).is_some_and(|c| selected.accepts(c));
         let mut older = 0;
-        // At most five releases are read, newest first, like the dashboard: each costs GitHub requests, and a build
-        // far behind would otherwise run into GitHub's hourly limit and report releases as unverifiable (review N-2).
+        // At most five releases are read, newest first, like the dashboard.
         let mut read = 0;
         for (version, release_channel, release) in candidates(list, selected, &now) {
             if trust.for_channel(release_channel).is_none() { continue; }
@@ -1277,13 +1277,13 @@ async fn check_update(host: &Host) -> Result<ReleaseCheck, String> {
                 if !moved || !installers.is_empty() || older > 0 { break; }
                 older += 1;
             }
-            match updates::verify(&repo, &release, &format_version(&version), &trust, token.as_deref()).await {
+            match updates::verify(&repo, &release, &format_version(&version), &trust) {
                 Ok(installer) if installer.protocol != protocol => incompatible = true,
                 Ok(installer) => {
                     installers.push(installer);
                     valid.push((version, release));
                 }
-                Err(_) => rejected = true,
+                Err(e) => { rejected.get_or_insert_with(|| format!("Remote Connect {} could not be verified. {e}", format_version(&version))); }
             }
         }
     }
@@ -1322,8 +1322,8 @@ async fn check_update(host: &Host) -> Result<ReleaseCheck, String> {
         } else if offered.is_empty() && incompatible {
             Some(if dashboard.is_some() { "A newer Remote Connect needs a different dashboard version. Update the dashboard first." }
                 else { "A newer Remote Connect needs a different dashboard version. Connect to the dashboard to check it." }.into())
-        } else if offered.is_empty() && rejected {
-            Some("A newer release could not be verified. Check the release signature and installer files.".into())
+        } else if offered.is_empty() {
+            rejected
         } else { None };
     }
     Ok(check)
