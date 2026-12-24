@@ -3,7 +3,8 @@
 //!
 //! - Taking access away (stop, disconnect, block) happens at once, as in the window.
 //! - Letting people in again (start) is the Start button: refused while someone is connected, like every change that
-//!   allows more, so nobody in a session or the remote terminal can use it.
+//!   allows more. A program left behind by someone who had the terminal could still use it later, as it could change
+//!   this app's settings itself (terminal.rs).
 //! - What changes who controls this computer (pair, unpair, unblock) opens the window's own question. Only the answer
 //!   there does it. The command waits and says how it ended.
 //!
@@ -218,9 +219,9 @@ fn unblock(pipe: &Pipe) -> Result<Value, String> {
     Ok(said("Connections are allowed again."))
 }
 
-/// The window's update check. Installing stays there, where it asks first.
+/// Tells what the window would offer, without replacing its check. Installing stays there, where it asks first.
 fn update(host: &Host) -> Result<Value, String> {
-    let check = rt::block_on(crate::check_update(host))?;
+    let check = rt::block_on(crate::look_for_update(host, None))?;
     found(&check.current, check.releases.first().map(|r| r.version.as_str()), check.blocked)
 }
 

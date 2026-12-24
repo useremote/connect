@@ -55,7 +55,7 @@ const userPath = () => powershell(`$k = Get-Item HKCU:\\Environment; "$($k.GetVa
 const command = (line) => {
   const Path = powershell("[Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')");
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => key.toLowerCase() !== "path"));
-  return spawnSync(process.env.ComSpec, ["/d", "/c", line], { encoding: "utf8", timeout: MINUTES, env: { ...env, Path } });
+  return spawnSync(process.env.ComSpec, ["/d", "/s", "/c", `"${line}"`], { windowsVerbatimArguments: true, encoding: "utf8", timeout: MINUTES, env: { ...env, Path } });
 };
 // Entries of every kind another program could have left there, longer than an NSIS string.
 const others = ["%USERPROFILE%\\Some Tools", "", "C:\\With Space\\", "relative", ...Array.from({ length: 60 }, (_, i) => `C:\\Tools\\Another program ${i}`)].join(";");
@@ -75,12 +75,14 @@ assert.ok(shortcut(name), "the Start menu shortcut has the app's name");
 
 step("Commands");
 assert.equal(userPath(), onPath, "PATH has the bin folder at its end and keeps the rest");
-const version = command("remote-connect version");
-assert.equal(version.status, 0, version.stderr);
-assert.match(version.stdout, /^Remote Connect \d+\.\d+\.\d+/);
+const named = command("remote-connect version");
+assert.equal(named.status, 0, named.stderr);
+assert.match(named.stdout, /^Remote Connect \d+\.\d+\.\d+/);
 // A runner may have no encoder. Either way it is the engine that answers.
 const probe = command("remote-engine probe");
 assert.match(probe.stdout, /^\{.*\}\s*$/s, `remote-engine probe gave ${probe.status}: ${probe.stdout}${probe.stderr}`);
+const quoted = command('"remote-engine" probe');
+assert.match(quoted.stdout, /^\{.*\}\s*$/s, `a quoted name gave ${quoted.status}: ${quoted.stdout}${quoted.stderr}`);
 const closed = command("remote-connect status --json");
 assert.deepEqual([closed.status, JSON.parse(closed.stdout).running], [0, false], "the app isn't running yet");
 

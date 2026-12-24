@@ -1239,16 +1239,23 @@ async fn fetch_releases(repo: &str, token: Option<&str>) -> Result<Vec<GitHubRel
     response.json().await.map_err(|e| format!("GitHub's answer wasn't readable: {e}"))
 }
 
+/// The window's check. What it offers can then be installed.
 async fn check_update(host: &Host) -> Result<ReleaseCheck, String> {
+    let id = { let mut offers = host.verified.lock().unwrap(); offers.started += 1; offers.started };
+    look_for_update(host, Some(id)).await
+}
+
+/// Looks for releases. Without an `id` it only tells what there is, and leaves the window's check and an install running
+/// from it alone.
+async fn look_for_update(host: &Host, id: Option<u64>) -> Result<ReleaseCheck, String> {
     let current = VERSION.to_string();
     let selected = host.settings.lock().unwrap().update_channel;
-    let id = { let mut offers = host.verified.lock().unwrap(); offers.started += 1; offers.started };
     let mut check = ReleaseCheck {
         current: current.clone(), channel: selected, build_channel: channel::build_id(),
-        releases: Vec::new(), installable: false, blocked: None, downgrade: None, check: id,
+        releases: Vec::new(), installable: false, blocked: None, downgrade: None, check: id.unwrap_or_default(),
     };
     if channel::build().is_none() {
-        host.verified.lock().unwrap().withdraw();
+        if id.is_some() { host.verified.lock().unwrap().withdraw(); }
         check.blocked = Some("This is a development build, which takes no published updates. Install a release to follow a channel.".into());
         return Ok(check);
     }
@@ -1308,7 +1315,7 @@ async fn check_update(host: &Host) -> Result<ReleaseCheck, String> {
     // Only what is offered can be installed, and only from this check while it is the newest and its channel is still
     // the one followed. A check overtaken by a newer one, or by a channel change, offers nothing (review A-2).
     let offered: Vec<String> = check.releases.iter().chain(&check.downgrade).map(|r| r.version.clone()).collect();
-    {
+    if let Some(id) = id {
         let mut offers = host.verified.lock().unwrap();
         if offers.started != id || host.settings.lock().unwrap().update_channel != selected {
             return Err("A newer update check replaced this one.".into());

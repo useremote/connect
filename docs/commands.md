@@ -10,7 +10,7 @@ The installer adds the commands to your PATH. Open a new terminal after installi
 remote-connect <command> [--json]
 ```
 
-The commands ask the running app to do what its window does, by the same rules. If it isn't running, `open` and `start` open it.
+The commands ask the running app to do what its window does, by the same rules. If it isn't running, `open` and `start` open it. Run them in a terminal on the PC's own desktop: they can't reach the app from an SSH session.
 
 ## Commands
 
@@ -19,7 +19,7 @@ The commands ask the running app to do what its window does, by the same rules. 
 | `status` | Shows whether people can connect and who is connected |
 | `open` | Opens the Remote Connect window |
 | `start` | Lets people connect, like **Start** in the window. It also connects to the dashboard again after `disconnect` |
-| `stop` | Disconnects everyone and takes no connections until `start` |
+| `stop` | Disconnects everyone, closes the remote terminal and files, and allows nothing until `start` |
 | `pair <code>` | Pairs with the dashboard that made the code in **Add device** |
 | `unpair` | Removes this PC from its dashboard |
 | `disconnect` | Disconnects from the dashboard until `start` |

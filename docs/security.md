@@ -80,7 +80,7 @@ Input from people already connected waits while the window asks, and for half a 
 
 ### Start and Stop
 
-Started by default. Stop ends the session at once and refuses new ones until someone selects Start, also after a restart.
+Started by default. Stop ends the session, the remote terminal and file access at once, and refuses them and power actions until someone selects Start, also after a restart.
 
 ### Local settings
 

@@ -165,6 +165,9 @@ pair, unpair and unblock ask you to confirm in the Remote Connect window.
     fn ask(name: &str, code: Option<String>, json: bool) -> Result<Done, String> {
         let (instance, app) = (instance(), app()?);
         if !pipe::running(&instance) {
+            if elsewhere(&app) {
+                return Err("Remote Connect runs on this computer's desktop, which this terminal can't reach. Run this from a terminal there.".into());
+            }
             match name {
                 "status" => return done("Remote Connect isn't running. Run remote-connect open to open it.", json!({ "running": false, "version": VERSION })),
                 "start" => launch(&app, true)?,
@@ -201,6 +204,51 @@ pair, unpair and unblock ask you to confirm in the Remote Connect window.
                 fields.remove("text");
             }
             return done(text, answer);
+        }
+    }
+
+    /// Whether this install's app runs in another Windows session, as it does for a command run over SSH.
+    fn elsewhere(app: &Path) -> bool {
+        use std::{mem::zeroed, os::windows::ffi::OsStringExt};
+        use windows_sys::Win32::{
+            Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
+            System::{
+                Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS},
+                RemoteDesktop::ProcessIdToSessionId,
+                Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW},
+            },
+        };
+        let session = |pid| {
+            let mut id = 0;
+            // SAFETY: the out pointer is valid.
+            (unsafe { ProcessIdToSessionId(pid, &mut id) } != 0).then_some(id)
+        };
+        let here = session(std::process::id());
+        // SAFETY: every handle is checked and closed once, and each buffer is passed with its own size.
+        unsafe {
+            let all = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if all == INVALID_HANDLE_VALUE {
+                return false;
+            }
+            let mut entry = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..zeroed() };
+            let mut found = false;
+            let mut more = Process32FirstW(all, &mut entry) != 0;
+            while more && !found {
+                let pid = entry.th32ProcessID;
+                if session(pid) != here {
+                    let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+                    if !process.is_null() {
+                        let (mut path, mut len) = ([0u16; 1024], 1024);
+                        if QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, path.as_mut_ptr(), &mut len) != 0 {
+                            found = std::ffi::OsString::from_wide(&path[..len as usize]).eq_ignore_ascii_case(app);
+                        }
+                        CloseHandle(process);
+                    }
+                }
+                more = Process32NextW(all, &mut entry) != 0;
+            }
+            CloseHandle(all);
+            found
         }
     }
 
