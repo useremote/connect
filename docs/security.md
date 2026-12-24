@@ -188,7 +188,7 @@ It works once, for 10 minutes. The server keeps the secret in memory only for th
 
 Remote Connect accepts only canonical base64url, known flags, matching check bytes, a bare HTTPS or loopback HTTP address, and a pin only where one may be used. A link must be exactly `remote-host://pair?k=<code>`. A link naming another key for a dashboard this PC has already pinned is refused.
 
-Then the window asks "Pair with <address>?". Any web page can open a pairing link, so continue only after choosing **Pair on this device** yourself. The answer is tied to one confirmation, valid for two minutes. The new address is saved only after pairing succeeded, and changes only while the PC is unpaired.
+Then the window asks "Pair with" and the address. Any web page can open a pairing link, so continue only after choosing **Pair on this device** yourself. The answer is tied to one confirmation, valid for two minutes. The new address is saved only after pairing succeeded, and changes only while the PC is unpaired.
 
 ### The exchange
 

@@ -36,7 +36,7 @@ The version is in `tauri.conf.json` and `Cargo.toml`. Raise it on `dev` when wor
 
 The installer then runs with `/P /UPDATE /R`: it shows progress, asks nothing, starts Remote Connect again and never changes what people may do on the PC.
 
-Changing to Stable never goes back a version by itself. The Dev build stays until Stable has a newer version. Until then Remote Connect offers **Install <version> from Stable**, but only when that release can read this PC's data.
+Changing to Stable never goes back a version by itself. The Dev build stays until Stable has a newer version. Until then Remote Connect offers an install of the Stable version (**Install 1.2.3 from Stable**), but only when that release can read this PC's data.
 
 ## The signed record
 
