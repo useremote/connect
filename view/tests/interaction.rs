@@ -4,7 +4,7 @@ use fixtures::Harness;
 use remote_host_view::{Msg, Op};
 use remote_ui::kumo::layout::{Kind, Laid};
 use remote_ui::kumo_native::accesskit::{Action, ActionRequest, TreeId};
-use remote_ui::kumo_native::ui::{Button, Input, Key, KeyPress};
+use remote_ui::kumo_native::ui::{Button, Effect, Input, Key, KeyPress};
 
 fn press(h: &mut Harness, key: Key) {
     h.ui.input(Input::Key(KeyPress { key, ctrl: false, shift: false, alt: false }));
@@ -42,7 +42,7 @@ fn icon_arrows_follow_selection_and_tab_leaves_the_grid() {
 }
 
 #[test]
-fn access_level_arrows_ask_with_the_choice_picked_and_wrap() {
+fn access_level_arrows_ask_about_the_level_they_reach() {
     let mut h = Harness::new("home");
     // From the control on Home, the arrow asks instead of changing the level.
     for _ in 0..20 {
@@ -56,9 +56,13 @@ fn access_level_arrows_ask_with_the_choice_picked_and_wrap() {
     h.settle();
     assert!(h.ui.app.level.open && calls(&h, "set_level").is_empty());
     assert_eq!(h.ui.app.level.choice, "administrative");
-    assert!(focused(&mut h).starts_with("Administrative"));
-    press(&mut h, Key::Right);
-    assert_eq!(h.ui.app.level.choice, "view");
+    assert_eq!(focused(&mut h), "Cancel", "Enter must not allow more by accident");
+    press(&mut h, Key::Enter);
+    h.settle();
+    press(&mut h, Key::Left);
+    h.settle();
+    assert_eq!(h.ui.app.level.choice, "view", "from the level in effect again");
+    assert_eq!(focused(&mut h), "Change");
 }
 
 #[test]
@@ -214,9 +218,13 @@ fn one_button_pairs_starts_and_stops() {
     let mut h = Harness::new("offline+problem");
     click(&mut h, "reconnect");
     assert_eq!(calls(&h, "reconnect").len(), 1);
-    let mut h = Harness::new("held+offline");
-    click(&mut h, "power");
-    assert_eq!(calls(&h, "reconnect").len(), 1);
+    // After remote-connect disconnect it is the same as after Stop.
+    for flags in ["held+offline", "held+offline+closed", "held+offline+unpaired"] {
+        let mut h = Harness::new(flags);
+        assert_eq!(value(&mut h, "Status"), "Stopped", "{flags}");
+        assert_eq!(pressed(&mut h)[0]["enabled"], true, "{flags}");
+        assert!(!h.ui.app.status.as_ref().unwrap().held);
+    }
 }
 
 #[test]
@@ -257,7 +265,7 @@ fn an_answer_counts_only_for_the_request_it_was_shown_for() {
     let mut h = Harness::new("consent");
     let allow = |h: &mut Harness| {
         let tree = h.ui.accessibility("Remote Connect");
-        tree.nodes.iter().find(|(_, n)| n.label() == Some("Allow")).map(|(id, _)| *id).unwrap()
+        tree.nodes.iter().find(|(_, n)| n.label() == Some("Approve")).map(|(id, _)| *id).unwrap()
     };
     let first = allow(&mut h);
     let mut status = h.host.status();
@@ -274,7 +282,7 @@ fn an_answer_counts_only_for_the_request_it_was_shown_for() {
 }
 
 #[test]
-fn a_prompt_arrives_with_the_status_and_escape_refuses_it() {
+fn a_prompt_arrives_with_the_status_and_escape_declines_it() {
     let mut h = Harness::new("consent");
     assert_eq!(h.ui.app.consent.prompt.as_ref().unwrap().viewer, "Ada Lovelace");
     press(&mut h, Key::Escape);
@@ -287,6 +295,10 @@ fn a_prompt_arrives_with_the_status_and_escape_refuses_it() {
 fn setup_starts_a_paired_computer_with_windows_and_leaves_awake_to_the_person() {
     let mut h = Harness::new("setup");
     h.send(Msg::SetupNext);
+    let step = |h: &Harness| h.ui.app.setup.as_ref().unwrap().step;
+    assert_eq!(step(&h), 2, "paired already: nothing to do on the step between");
+    h.send(Msg::SetupBack);
+    assert_eq!(step(&h), 0);
     h.send(Msg::SetupNext);
     assert!(h.ui.app.setup_startup() && !h.ui.app.setup_awake());
     h.send(Msg::SetupAwake);
@@ -301,6 +313,14 @@ fn setup_starts_a_paired_computer_with_windows_and_leaves_awake_to_the_person() 
         h.send(Msg::SetupNext);
     }
     assert!(calls(&h, "set_startup").is_empty() && calls(&h, "finish_setup").len() == 1);
+
+    // Pairing goes on by itself.
+    let mut h = Harness::new("setup+unpaired");
+    h.send(Msg::SetupNext);
+    assert_eq!(step(&h), 1);
+    h.host.changed.lock().unwrap()["paired"] = serde_json::json!(true);
+    h.send(Msg::Changed);
+    assert_eq!((step(&h), focused(&mut h).as_str()), (2, "Keep it reachable"));
 }
 
 #[test]
@@ -356,6 +376,38 @@ fn the_report_is_shown_before_it_is_copied() {
 }
 
 #[test]
+fn the_test_log_shows_what_it_copies() {
+    let mut h = Harness::new("home");
+    click(&mut h, "open-diagnostics");
+    let results = h.ui.app.checks.results.take();
+    h.send(Msg::None);
+    assert_eq!(reason(&mut h, "View log").as_deref(), Some("Run the tests first"));
+    h.ui.app.checks.results = results;
+    h.send(Msg::None);
+    click(&mut h, "view-log");
+    assert!(h.ui.app.checks.log);
+    let bare = |s: &str| s.split_whitespace().collect::<String>();
+    let shown = bare(&words(&mut h));
+    h.ui.take_effects();
+    click(&mut h, "test-log-copy");
+    let copied = h.ui.take_effects().into_iter().find_map(|e| if let Effect::Copy(t) = e { Some(t) } else { None }).expect("copied");
+    assert!(copied.starts_with("Remote Connect 0.4.2, tests at 6:24 PM\n\nVirtual display driver: Needs attention\n"), "failures first: {copied}");
+    assert!(copied.contains("\n  $ remote-engine.exe probe\n    Run once"), "{copied}");
+    for line in copied.lines().skip(1).filter(|l| l.starts_with("  ")) {
+        assert!(shown.contains(&bare(line)), "{line} isn't shown");
+    }
+    assert_eq!(h.ui.app.toasts.last().unwrap().title, "Log copied");
+    assert!(!h.ui.app.checks.log);
+    // The button has the focus again, and Escape closes only the dialog.
+    assert_eq!(focused(&mut h), "View log");
+    press(&mut h, Key::Enter);
+    assert!(h.ui.app.checks.log);
+    press(&mut h, Key::Escape);
+    assert!(!h.ui.app.checks.log && h.ui.app.checks.open);
+    assert_eq!(focused(&mut h), "View log");
+}
+
+#[test]
 fn the_shortcut_is_the_keys_pressed() {
     let mut h = Harness::new("settings+bare");
     h.send(Msg::Advanced);
@@ -377,7 +429,11 @@ fn picking_a_level_asks_and_cancelling_leaves_the_real_one() {
         let real = h.ui.app.status.as_ref().unwrap().level.clone();
         click(&mut h, &format!("access-{to}"));
         assert!(h.ui.app.level.open && h.ui.app.level.choice == to, "{from}: asks, with {to} picked");
-        assert!(words(&mut h).contains("What may people do on this computer?"));
+        let raises = to == "administrative" || from == "view";
+        let label = remote_host_view::level_label(to);
+        let said = words(&mut h);
+        assert!(said.contains(&if raises { format!("Allow {label}?") } else { format!("Change to {label}?") }), "{said}");
+        assert_eq!(said.contains("when Remote"), raises, "{said}");
         assert!(calls(&h, "set_level").is_empty(), "{from}: nothing changes before the answer");
         click(&mut h, "level-cancel");
         assert!(!h.ui.app.level.open && calls(&h, "set_level").is_empty());
@@ -400,18 +456,78 @@ fn the_level_in_effect_asks_nothing_unless_it_would_change_something() {
     let mut h = Harness::new("home");
     click(&mut h, "access-control");
     assert!(!h.ui.app.level.open);
-    // An earlier version turned something off beside it: choosing it again turns that on.
+    // An earlier version turned something off beside it: one button gives it back.
     let mut h = Harness::new("narrowed");
-    assert!(words(&mut h).contains("Choose the level again to restore them."));
+    assert!(words(&mut h).contains("An older version turned off some permissions\n"));
     click(&mut h, "access-control");
-    click(&mut h, "level-save");
+    assert!(!h.ui.app.level.open);
+    click(&mut h, "level-restore");
     assert_eq!(calls(&h, "set_level")[0]["level"], "control");
+    assert!(!h.ui.app.level.busy);
+    let mut h = Harness::new("narrowed+streaming");
+    click(&mut h, "level-restore");
+    assert!(calls(&h, "set_level").is_empty(), "that allows more, so not while someone is connected");
     // A higher level waits for a restart: the control shows the real one, and picking that takes the raise back.
     let mut h = Harness::new("raised");
     assert!(words(&mut h).contains("Administrative after restart"));
     click(&mut h, "access-control");
     click(&mut h, "level-save");
     assert_eq!(calls(&h, "set_level")[0]["level"], "control");
+}
+
+#[test]
+fn a_waiting_level_can_be_applied_with_a_restart() {
+    let restarts = |h: &Harness| calls(h, "restart_app");
+    let mut h = Harness::new("raised");
+    click(&mut h, "restart");
+    assert!(!h.ui.app.level.restart_open, "nobody is cut off: nothing to ask");
+    assert_eq!(restarts(&h), [serde_json::json!({ "confirmed": false })]);
+    click(&mut h, "restart");
+    assert_eq!(restarts(&h).len(), 1, "it is restarting already");
+    // Picking the level that waits asks for the restart, not for the level again.
+    let mut h = Harness::new("raised");
+    click(&mut h, "access-administrative");
+    assert!(h.ui.app.level.restart_open && !h.ui.app.level.open && restarts(&h).is_empty());
+    assert!(words(&mut h).contains("Administrative applies after that."));
+    click(&mut h, "restart-cancel");
+    assert!(!h.ui.app.level.restart_open && restarts(&h).is_empty());
+    // Someone would be cut off: it asks first.
+    let mut h = Harness::new("raised+running+streaming+participants");
+    click(&mut h, "restart");
+    assert!(h.ui.app.level.restart_open && restarts(&h).is_empty());
+    assert!(words(&mut h).contains("ends the connection"));
+    assert_eq!(focused(&mut h), "Cancel");
+    click(&mut h, "restart-confirm");
+    assert_eq!(restarts(&h), [serde_json::json!({ "confirmed": true })]);
+    // The host couldn't: it can be tried again.
+    h.reply(Op::Restart, Err("No.".into()));
+    assert!(!h.ui.app.level.restarting && !h.ui.app.level.restart_open);
+    assert_eq!(h.ui.app.toasts.last().unwrap().title, "Couldn't restart Remote Connect");
+    // Diagnostics offers the same, with the same question.
+    let mut h = Harness::new("raised");
+    h.send(Msg::ChecksOpen(true));
+    click(&mut h, "fix-level");
+    assert_eq!(restarts(&h), [serde_json::json!({ "confirmed": false })]);
+    let mut h = Harness::new("raised+running+streaming+participants");
+    h.send(Msg::ChecksOpen(true));
+    click(&mut h, "fix-level");
+    assert!(h.ui.app.level.restart_open && h.ui.app.checks.asking.is_none() && restarts(&h).is_empty());
+    click(&mut h, "restart-cancel");
+    assert_eq!(focused(&mut h), "Restart now");
+    // Nothing waits: nothing to restart for.
+    let mut h = Harness::new("home");
+    assert!(find(h.ui.laid().unwrap(), "restart").is_none());
+}
+
+#[test]
+fn the_installers_offer_comes_first_and_settles_the_notice() {
+    let mut h = Harness::new("notice+offer");
+    let shown = words(&mut h);
+    assert!(shown.contains("The installer chose Administrative") && !shown.contains("off for everyone"), "{shown}");
+    click(&mut h, "offer-keep");
+    assert_eq!((calls(&h, "answer_level_offer").len(), calls(&h, "dismiss_level_notice").len()), (1, 1));
+    let mut h = Harness::new("notice");
+    assert!(words(&mut h).contains("Allow Administrative\n"));
 }
 
 #[test]
@@ -426,40 +542,44 @@ fn while_someone_is_connected_the_level_only_goes_down() {
     assert!(!h.ui.app.level.open);
     click(&mut h, "access-view");
     assert!(h.ui.app.level.open);
-    // Raised inside the dialog: it can't be confirmed.
-    click(&mut h, "level-administrative");
-    click(&mut h, "level-save");
-    assert!(calls(&h, "set_level").is_empty());
-    click(&mut h, "level-view");
+    assert!(words(&mut h).contains("ends connections"));
     click(&mut h, "level-save");
     assert_eq!(calls(&h, "set_level")[0]["level"], "view");
+    // Someone connects while it asks about a higher one: it can't be confirmed.
+    let mut h = Harness::new("home");
+    click(&mut h, "access-administrative");
+    h.host.changed.lock().unwrap()["occupied"] = serde_json::json!(true);
+    h.send(Msg::Changed);
+    click(&mut h, "level-save");
+    assert!(calls(&h, "set_level").is_empty());
 }
 
 #[test]
 fn a_lowered_level_can_be_locked_from_home_and_settings_has_no_second_control() {
     let mut h = Harness::new("view+unlocked");
+    assert!(words(&mut h).contains("Anyone using this Windows account can raise this level again\n"));
     click(&mut h, "level-lock");
     assert_eq!(calls(&h, "lock_level").len(), 1);
     let mut h = Harness::new("settings+view+unlocked");
     let shown = words(&mut h);
-    assert!(!shown.contains("Maximum access") && !shown.contains("Not locked"), "{shown}");
+    assert!(!shown.contains("Maximum access") && !shown.contains("raise this level again"), "{shown}");
 }
 
 #[test]
 fn people_are_listed_once_below_the_name_with_control_first() {
     let mut h = Harness::new("home");
-    assert!(!words(&mut h).contains("Connected now"), "nobody: no empty list");
+    assert_eq!(words(&mut h).matches("Connected people\n").count(), 1, "nobody: no empty list");
     assert_eq!(value(&mut h, "Connected people"), "0");
 
     let mut h = Harness::new("running+streaming+many");
     let shown = words(&mut h);
     let at = |s: &str| shown.find(s).unwrap_or_else(|| panic!("no {s:?} in {shown}"));
-    assert!(at("LIVING-ROOM-PC") < at("Connected now") && at("Connected now") < at("Connection\n") && at("Connection\n") < at("This computer\n"));
+    assert!(at("LIVING-ROOM-PC") < at("Connected people") && at("Connected people") < at("Connection\n") && at("Connection\n") < at("This computer\n"));
     assert!(at("Ada Lovelace") < at("Grace Hopper"), "whoever is in control comes first");
-    assert_eq!(shown.matches("Ada Lovelace").count(), 1);
-    assert_eq!(value(&mut h, "Connected people"), "4");
+    assert_eq!(shown.matches("Ada Lovelace\n").count(), 1);
+    assert_eq!((shown.matches("Connected people\n").count(), h.ui.app.people()), (1, 4), "the list says how many");
     // Each with initials and what they can do now.
-    let list = &shown[at("Connected now")..at("Connection\n")];
+    let list = &shown[at("Connected people")..at("Connection\n")];
     assert_eq!((list.matches("Control\n").count(), list.matches("View only\n").count()), (1, 3), "{list}");
     assert!(["AL\n", "GH\n", "MF\n", "W\n"].iter().all(|i| list.contains(i)), "{list}");
     click(&mut h, "disconnect-p2");
@@ -472,13 +592,13 @@ fn people_are_listed_once_below_the_name_with_control_first() {
     // A terminal alone is someone on this computer too.
     let mut h = Harness::new("terminal");
     assert!(words(&mut h).contains("Terminal\n"));
-    assert_eq!((value(&mut h, "Connected people").as_str(), value(&mut h, "Status").as_str()), ("1", "Running"));
+    assert_eq!((h.ui.app.people(), value(&mut h, "Status").as_str()), (1, "Running"));
     // With a terminal and a session it is still one person.
-    let mut both = Harness::new("running+streaming+participants+terminal");
-    assert_eq!(value(&mut both, "Connected people"), "2");
+    let both = Harness::new("running+streaming+participants+terminal");
+    assert_eq!(both.ui.app.people(), 2);
     // The dashboard hasn't said yet who it is.
-    let mut unnamed = Harness::new("running+streaming");
-    assert_eq!(value(&mut unnamed, "Connected people"), "1");
+    let unnamed = Harness::new("running+streaming");
+    assert_eq!(unnamed.ui.app.people(), 1);
     click(&mut h, "end-terminal");
     assert_eq!(calls(&h, "end_terminal").len(), 1);
 }
@@ -512,15 +632,20 @@ fn every_dialog_can_be_answered_in_the_smallest_window() {
         ("home", Msg::LevelAsk("administrative"), "level-save"),
         ("home", Msg::EditOpen(true), "edit-save"),
         ("engine", Msg::ReportOpen(true), "report-copy"),
-        ("update", Msg::LogOpen(true), "log-update"),
+        ("home", Msg::TestLog(true), "test-log-copy"),
+        ("update+streaming", Msg::LogOpen(true), "log-update"),
+        ("raised+streaming", Msg::RestartAsk, "restart-confirm"),
         ("running+streaming", Msg::StopAsk, "stop-confirm"),
     ] {
         let mut h = Harness::new(flags);
+        if matches!(step, Msg::TestLog(_)) {
+            h.send(Msg::ChecksOpen(true));
+        }
         h.send(step);
         h.png_at(560, 420);
         // Scrolled to the end, as the wheel does.
         h.ui.input(Input::Move(280.0, 80.0));
-        for dialog in ["level-dialog", "edit-dialog", "report-dialog", "log-dialog"] {
+        for dialog in ["level-dialog", "edit-dialog", "report-dialog", "log-dialog", "test-log-dialog"] {
             h.ui.scroll_to(dialog, 5000.0);
         }
         let (_, y) = find(h.ui.laid().unwrap(), last).unwrap();
@@ -548,6 +673,7 @@ fn the_reason_a_control_is_off_can_be_reached() {
         ("settings+temporary", "ask-first", "Ask me before each connection", "Always on while this computer is paired for a limited time."),
         ("settings+admin+offline", "prompts", "Answer Windows permission prompts remotely", "Connect to the dashboard first."),
         ("running+streaming", "edit-device", "Edit device", LATER),
+        ("narrowed+streaming", "level-restore", "Restore the permissions", LATER),
     ] {
         let mut h = Harness::new(flags);
         h.send(Msg::Advanced);
@@ -681,7 +807,7 @@ fn a_problem_can_be_closed_only_while_people_can_still_connect() {
     }
     let mut h = Harness::new("problem");
     let said = words(&mut h);
-    assert!(said.contains("Remote Server isn't running on this computer at port 5173\n") && said.contains("Start it, then try again.\n"), "{said}");
+    assert!(said.contains("Remote Server isn't running on this computer\n"), "{said}");
     click(&mut h, "close-problem");
     assert!(!words(&mut h).contains("Remote Server isn't running"));
     // Another problem is shown again.
@@ -717,7 +843,7 @@ fn held(h: &mut Harness, op: impl Fn(&Op) -> bool) -> Msg {
 #[test]
 fn a_late_answer_never_replaces_a_newer_status() {
     let mut h = Harness::new("held+offline");
-    h.ui.send(Msg::Reconnect);
+    h.ui.send(Msg::Connections);
     let late = held(&mut h, |op| matches!(op, Op::Act { .. }));
     // The link comes back meanwhile, and the host says so. Nothing more happens after that.
     h.host.changed.lock().unwrap()["connected"] = serde_json::json!(true);
@@ -756,6 +882,7 @@ fn every_command_is_followed_by_a_fresh_status() {
         ("terminal", Msg::EndTerminal),
         ("view+unlocked", Msg::LevelLock),
         ("offer", Msg::LevelOffer(true)),
+        ("narrowed", Msg::LevelRestore),
         ("notice", Msg::LevelNotice(false)),
         ("home", Msg::Connections),
         ("home", Msg::Reconnect),
@@ -820,18 +947,18 @@ fn the_dashboard_opens_from_home() {
 }
 
 #[test]
-fn an_update_asks_first_only_when_it_would_cut_someone_off() {
-    let mut h = Harness::new("update");
-    click(&mut h, "view-notes");
-    click(&mut h, "log-update");
-    assert!(!h.ui.app.updates.confirm_open);
-    assert_eq!(calls(&h, "install_update").len(), 1);
-    let mut h = Harness::new("update+running+streaming");
-    click(&mut h, "view-notes");
-    click(&mut h, "log-update");
-    assert!(h.ui.app.updates.confirm_open && calls(&h, "install_update").is_empty());
-    click(&mut h, "confirm-update");
-    assert_eq!(calls(&h, "install_update").len(), 1);
+fn an_update_asks_once_and_says_when_it_would_cut_someone_off() {
+    for (flags, cuts) in [("update", false), ("update+running+streaming", true)] {
+        let mut h = Harness::new(flags);
+        click(&mut h, "view-notes");
+        let said = words(&mut h);
+        assert!(said.contains("Update to 0.5.0?\n") && !said.contains("Latest\n"), "{said}");
+        assert_eq!(said.contains("ends the connection"), cuts, "{said}");
+        assert!(calls(&h, "install_update").is_empty());
+        click(&mut h, "log-update");
+        assert_eq!(calls(&h, "install_update").len(), 1, "{flags}");
+        assert!(!h.ui.app.updates.log_open);
+    }
     // Closing the banner puts it off. Settings still has it.
     let mut h = Harness::new("update");
     click(&mut h, "close-update");
@@ -844,7 +971,7 @@ fn an_update_asks_first_only_when_it_would_cut_someone_off() {
 #[test]
 fn row_buttons_have_one_size() {
     fn boxes<'a>(n: &'a Laid, out: &mut Vec<(&'a str, &'a Laid)>) {
-        const ROWS: &[&str] = &["home-unpair", "open-dashboard", "disconnect-", "end-terminal", "level-lock", "fix-", "shortcut", "open-settings", "setup-back", "setup-next", "setup-pair", "check-updates"];
+        const ROWS: &[&str] = &["home-unpair", "open-dashboard", "disconnect-", "end-terminal", "level-", "restart", "fix-", "shortcut", "open-settings", "setup-back", "setup-next", "setup-pair", "check-updates"];
         if let Kind::Box(b) = &n.kind
             && let Some(k) = b.key.as_deref().filter(|k| ROWS.iter().any(|r| k.starts_with(r)) && !k.ends_with("-why"))
         {
@@ -852,10 +979,11 @@ fn row_buttons_have_one_size() {
         }
         n.children.iter().for_each(|c| boxes(c, out));
     }
-    let pages: [(&str, Option<Msg>); 7] = [
+    let pages: [(&str, Option<Msg>); 8] = [
         ("home", None),
         ("running+streaming+participants+terminal", None),
-        ("admin+unlocked", None),
+        ("admin+unlocked+narrowed", None),
+        ("raised", None),
         ("home", Some(Msg::ChecksOpen(true))),
         ("settings", None),
         ("settings+admin", Some(Msg::Advanced)),

@@ -28,7 +28,7 @@ fn named<'a>(tree: &'a TreeUpdate, role: Role, name: &str) -> &'a Node {
 
 #[test]
 fn every_control_on_every_screen_has_a_name() {
-    let screens: [(&str, &[Msg]); 17] = [
+    let screens: [(&str, &[Msg]); 18] = [
         ("home", &[]),
         ("unpaired", &[]),
         ("running+streaming+participants+terminal+ask", &[]),
@@ -44,6 +44,7 @@ fn every_control_on_every_screen_has_a_name() {
         ("home", &[Msg::UnpairOpen(true)]),
         ("home", &[Msg::LevelAsk("view")]),
         ("home", &[Msg::ChecksOpen(true)]),
+        ("home", &[Msg::ChecksOpen(true), Msg::TestLog(true)]),
         ("consent", &[]),
         ("update", &[Msg::LogOpen(true)]),
     ];
@@ -63,6 +64,8 @@ fn dialogs_are_modal_named_and_hold_the_focus() {
         ("home", Msg::EditOpen(true)),
         ("home", Msg::UnpairOpen(true)),
         ("home", Msg::LevelAsk("view")),
+        ("home", Msg::LevelAsk("administrative")),
+        ("raised", Msg::LevelAsk("administrative")),
         ("running+streaming", Msg::StopAsk),
     ] {
         let tree = tree(flags, &[step]);
@@ -90,7 +93,7 @@ fn the_consent_prompt_names_who_asks_and_offers_both_answers() {
     let dialog = &tree.nodes.iter().find(|(_, n)| n.role() == Role::Dialog).expect("the prompt is a dialog").1;
     assert!(dialog.label().unwrap().contains("Ada Lovelace"), "{:?}", dialog.label());
     assert!(dialog.description().is_some_and(|d| d.contains("screen")), "{:?}", dialog.description());
-    for answer in ["Allow", "Refuse"] {
+    for answer in ["Approve", "Decline"] {
         assert!(named(&tree, Role::Button, answer).supports_action(Action::Click));
     }
 }
@@ -114,21 +117,25 @@ fn text_fields_are_labelled() {
 }
 
 #[test]
-fn the_access_choice_is_a_set_of_radio_buttons_with_one_picked() {
-    let tree = tree("home", &[Msg::LevelAsk("view")]);
-    // The dialog's own: Home behind it has the control that opened it.
-    let of = |id: NodeId| &tree.nodes.iter().find(|n| n.0 == id).unwrap().1;
-    let mut queue = vec![tree.nodes.iter().find(|(_, n)| n.role() == Role::Dialog).unwrap().0];
-    let mut radios = vec![];
-    while let Some(id) = queue.pop() {
-        if of(id).role() == Role::RadioButton {
-            radios.push((id, of(id)));
-        }
-        queue.extend(of(id).children());
+fn each_level_says_what_it_allows() {
+    let home = tree("home", &[]);
+    for (_, label, hint) in remote_host_view::LEVELS {
+        assert_eq!(named(&home, Role::RadioButton, label).description(), Some(hint));
     }
-    assert_eq!(radios.len(), 3, "{:?}", radios.iter().map(|r| r.1.label()).collect::<Vec<_>>());
-    let picked = radios.iter().filter(|r| r.1.toggled() == Some(Toggled::True)).count();
-    assert_eq!(picked, 1);
+}
+
+/// The page shows who is here. A screen reader hears that it changed.
+#[test]
+fn who_comes_and_goes_is_said_aloud() {
+    let mut h = Harness::new("home");
+    let said = |h: &mut Harness, words: &str| h.ui.accessibility("Remote Connect").nodes.iter().any(|(_, n)| n.role() == Role::Status && (n.label() == Some(words) || n.value() == Some(words)));
+    for (streaming, words) in [(true, "Someone is viewing this computer"), (false, "Nobody is viewing this computer now")] {
+        assert!(!said(&mut h, words));
+        h.host.changed.lock().unwrap()["streaming"] = serde_json::json!(streaming);
+        h.send(Msg::Changed);
+        assert!(said(&mut h, words), "{words}");
+        assert!(h.ui.app.toasts.is_empty(), "and nothing covers the page");
+    }
 }
 
 #[test]

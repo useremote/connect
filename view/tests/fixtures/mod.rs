@@ -81,9 +81,9 @@ impl Fixture {
             "powerSettings": { "editable": true, "allowed": ["restart"], "supported": ["restart", "sleep", "shutdown"] },
             "transfer": { "clipboardIn": true, "clipboardOut": true, "filesIn": false, "filesOut": true },
             "terminal": { "editable": true, "allowed": false, "supported": true, "elevated": false, "active": if has("terminal") { json!({ "owner": "Ada Lovelace", "since": 0 }) } else { Value::Null } },
-            "wake": { "adapters": [{ "mac": "3C:7C:3F:1A:2B:4D", "media": "wired", "ipv4": "192.168.1.20", "prefix": 24, "magic": "enabled", "armed": true }], "fastStartup": true },
+            "wake": { "adapters": if has("nowake") { json!([]) } else { json!([{ "mac": "3C:7C:3F:1A:2B:4D", "media": "wired", "ipv4": "192.168.1.20", "prefix": 24, "magic": "enabled", "armed": true }]) }, "fastStartup": true },
             "engineProblem": if has("engine") { json!("The display was turned off or removed.") } else { Value::Null },
-            "problem": if has("problem") { json!("Remote Server isn't running on this computer at port 5173. Start it, then try again.") } else { Value::Null },
+            "problem": if has("problem") { json!("Remote Server isn't running on this computer.") } else { Value::Null },
             "dashboard": if has("unpaired") { Value::Null } else if has("offline") && has("problem") {
                 json!("https://localhost:5173")
             } else { json!("https://remote.example.com") },
@@ -118,6 +118,9 @@ impl Host for Fixture {
             "set_connections" => {
                 let mut settings = self.status()["settings"].clone();
                 settings["allowConnections"] = args["enabled"].clone();
+                if args["enabled"] == true {
+                    self.changed.lock().unwrap()["held"] = json!(false);
+                }
                 Some(("settings", settings))
             }
             "set_startup" => Some(("startup", args["enabled"].clone())),
@@ -145,15 +148,21 @@ impl Host for Fixture {
             "check_pairing_code" => json!({ "origin": "https://remote.example.com", "host": "remote.example.com", "confirmation": "x", "pinned": false }),
             "run_checks" if self.has("offline") && self.has("problem") => json!([
                 { "id": "dashboard-tcp", "area": "Dashboard", "title": "Connect to the dashboard", "status": "fail",
-                    "detail": self.status()["problem"], "fix": { "id": "reconnect", "label": "Reconnect" } },
+                    "detail": self.status()["problem"], "log": ["Look up <address>: 1 address, 2 ms", "Connect to <address>, port 5173: no answer in 600 ms", "Result: The server's computer didn't answer"], "fix": { "id": "reconnect", "label": "Reconnect" } },
                 { "id": "credential", "area": "Pairing", "title": "Paired", "status": "pass", "detail": "This computer has its credential for the dashboard." },
             ]),
+            "run_checks" if self.has("raised") => json!([
+                { "id": "level", "area": "Access", "title": "What people may do here", "status": "warn", "detail": "Control now. Restart Remote Connect to apply the level an administrator chose.",
+                    "fix": { "id": "restart", "label": "Restart now", "needsConfirmation": true, "needsAdmin": false } },
+            ]),
             "run_checks" => json!([
-                { "id": "dashboard", "area": "link", "title": "Dashboard reachable", "status": "pass", "detail": "https://remote.example.com answered in 42 ms" },
+                { "id": "dashboard", "area": "link", "title": "Dashboard reachable", "status": "pass", "detail": "https://remote.example.com answered in 42 ms",
+                    "log": ["Ask Windows about the network: internet access", "Look up <address>: 1 address, 2 ms", "Connect to <address>, port 443: open, 12 ms", "GET /api/auth/session from <address>: HTTP 200, 42 ms", "Result: <address> answered in 42 ms"] },
                 { "id": "credential", "area": "link", "title": "Device credential", "status": "pass", "detail": "Saved in Windows Credential Manager" },
-                { "id": "engine", "area": "host", "title": "Streaming engine", "status": "warn", "detail": "The engine is older than this app", "fix": { "id": "update-engine", "label": "Update", "needsConfirmation": false, "needsAdmin": false } },
+                { "id": "engine", "area": "host", "title": "Streaming engine", "status": "warn", "detail": "The engine is older than this app",
+                    "log": ["Look for remote-engine.exe: found", "$ remote-engine.exe probe", "  Run once when Remote Connect started, not in this test. It found a video encoder", "Result: The engine is older than this app"], "fix": { "id": "update-engine", "label": "Update", "needsConfirmation": false, "needsAdmin": false } },
                 { "id": "vdd", "area": "host", "title": "Virtual display driver", "status": "fail", "detail": "Windows stopped the driver", "fix": { "id": "restart-vdd", "label": "Restart", "needsConfirmation": false, "needsAdmin": true } },
-                { "id": "firewall", "area": "host", "title": "Firewall", "status": "skip", "detail": "Not needed: this computer connects out" }
+                { "id": "firewall", "area": "host", "title": "Firewall", "status": "skip", "detail": "Not needed: this computer connects out", "log": ["Nothing was run", "Result: Not needed: this computer connects out"] }
             ]),
             _ => Value::Null,
         })

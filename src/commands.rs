@@ -81,6 +81,7 @@ pub fn shown(host: &Host, link: &bridge::LinkState) -> Shown {
         held: host.paused.load(Ordering::SeqCst),
         paired: link.paired,
         connected: link.connected,
+        unreachable: link.problem.is_some() && !link.retrying,
         running: link.running,
         streaming: link.streaming,
         viewer: link.viewer.clone(),
@@ -91,7 +92,7 @@ pub fn shown(host: &Host, link: &bridge::LinkState) -> Shown {
     }
 }
 
-/// One word for scripts, in the order `Shown::line` says them.
+/// One word for scripts. They keep these names, and tell stopped here from disconnected, whatever `Shown::line` says.
 fn state(s: &Shown) -> &'static str {
     if s.asking { "asking" }
     else if s.terminal.is_some() { "terminal" }
@@ -113,7 +114,7 @@ fn status(host: &Host) -> Value {
         level::Level::Administrative => "Administrative",
     };
     let problem = link.engine_problem.clone().or_else(|| link.problem.clone());
-    let line = if shown.held { "Disconnected from the dashboard".into() } else { shown.line() };
+    let line = shown.line();
     let mut text = format!("Remote Connect {}\nStatus     {line}", crate::VERSION);
     for (name, value) in [("Dashboard", dashboard.as_deref()), ("Access", Some(allows)), ("Problem", problem.as_deref())] {
         if let Some(value) = value {
@@ -137,7 +138,7 @@ fn refuses(shown: &Shown, occupied: bool) -> Option<String> {
     }
 }
 
-/// The Start button, also after Disconnect, where the window has Reconnect in its place.
+/// The Start button, which also connects again after `disconnect`.
 fn start(host: &Host) -> Result<Value, String> {
     let now = || shown(host, &host.link());
     let first = now();
@@ -171,7 +172,7 @@ fn disconnect(host: &Host) -> Result<Value, String> {
     if !host.link().paired {
         return Err(NOT_PAIRED.into());
     }
-    crate::disconnect(host);
+    crate::disconnect(host)?;
     Ok(said("Disconnected from the dashboard. Run remote-connect start to connect again."))
 }
 
@@ -183,7 +184,7 @@ fn pair(host: &Host, pipe: &Pipe, code: &str) -> Result<Value, String> {
         return Err("This computer is already paired. Run remote-connect unpair first.".into());
     }
     if host.paused.load(Ordering::SeqCst) {
-        return Err("This computer is disconnected. Choose Reconnect in Remote Connect first.".into());
+        return Err("This computer is stopped. Choose Start in Remote Connect first.".into());
     }
     // The window asks as it does for a link from the dashboard (deeplink.rs).
     ask(pipe, "pair", || crate::receive_link(format!("remote-host://pair?k={}", code.trim())))?;
@@ -375,6 +376,8 @@ mod tests {
         let send = pipe(host());
         let status = send(r#"{"command":"status"}"#).remove(0);
         assert_eq!((&status["ok"], &status["state"], &status["paired"]), (&json!(true), &json!("unpaired"), &json!(false)));
+        let held = Shown { held: true, allowed: true, paired: true, ..Default::default() };
+        assert_eq!((state(&held), held.line().as_str()), ("disconnected", "Stopped"));
         assert!(status["text"].as_str().unwrap().contains("Not paired"), "{status}");
         for (request, says) in [
             (r#"{"command":"start"}"#, "remote-connect pair"),
@@ -422,6 +425,14 @@ mod tests {
         assert!(!settings::Settings::load(settings::Settings::path(host.dir()).as_deref()).0.allow_connections);
         crate::set_connections(host, true).unwrap();
         assert!(!settings::stopped() && settings::Settings::load(settings::Settings::path(host.dir()).as_deref()).0.allow_connections);
+        // Start also connects again after disconnect. Stop doesn't.
+        crate::disconnect(host).unwrap();
+        crate::set_connections(host, false).unwrap();
+        assert!(host.status().held);
+        // Both are Stopped in the window, so neither ends with the program.
+        assert!(!settings::Settings::load(settings::Settings::path(host.dir()).as_deref()).0.allow_connections);
+        crate::set_connections(host, true).unwrap();
+        assert!(!host.status().held && !settings::stopped());
     }
 
     #[test]

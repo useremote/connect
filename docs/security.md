@@ -40,9 +40,9 @@ Two files set the level, and the lower one wins:
 | `%ProgramData%\Remote\host-policy.json`, for the whole PC | Counts only when the file and its folder are owned by Administrators or SYSTEM and neither is a link, since Users can create folders in ProgramData. Missing means Control. A file that exists but can't count means View only |
 | `host-level.json` beside the settings, for this Windows user | Can only lower the level. One that can't be read means View only, and so does a launch that can't find the settings folder. Anyone with the account can delete it, so it never keeps the level low by itself |
 
-The level is read at launch and again at most every 5 seconds while in use. A lower level applies then, a higher one after a restart.
+The level is read at launch and again at most every 5 seconds while in use. A lower level applies then, a higher one after a restart. **Restart now** on Home only ends Remote Connect and starts it again, and asks first while someone is connected. It doesn't change the level: the next launch reads what an administrator approved, as always.
 
-**Lowering it** writes the user file at once, with no Windows prompt, and ends sessions the new level doesn't allow. If the PC's file says more, Remote Connect then asks Windows for an administrator and saves the level there too (Control removes the file). If that is declined, the lower level holds and Home shows "This level isn't locked on this computer" with **Lock**, which asks again. It then offers to remove the virtual display driver.
+**Lowering it** writes the user file at once, with no Windows prompt, and ends sessions the new level doesn't allow. If the PC's file says more, Remote Connect then asks Windows for an administrator and saves the level there too (Control removes the file). If that is declined, the lower level holds and Home says "Anyone using this Windows account can raise this level again" with **Lock**, which asks again. It then offers to remove the virtual display driver.
 
 **Raising it** needs an administrator whenever the PC's file doesn't allow the new level. That file is written first and the user file goes after, so someone in a Control session, whose input never reaches the Windows prompt, can't raise it past what an administrator allowed. When the PC's file already allows it, only the user file changes. Remote Connect never raises the level by itself.
 
@@ -50,7 +50,7 @@ The level is read at launch and again at most every 5 seconds while in use. A lo
 
 **Writing the PC's file** uses the same [administrator step](#administrator-steps) as the virtual display driver. A `Remote` folder someone else owns is deleted and made again, and the owner is checked after writing. SYSTEM and Administrators have full control, and Users can read.
 
-An install from before levels existed has no file and is at Control, so its terminal and administrator windows are off after the update. The first launch says so once and offers **Allow administrative control**.
+An install from before levels existed has no file and is at Control, so its terminal and administrator windows are off after the update. The first launch says so once and offers **Allow Administrative**.
 
 Health reports carry the level, so the dashboard offers only what it allows and says why.
 
@@ -134,7 +134,7 @@ A transfer needs the dashboard's permission for that session, this PC's own swit
 
 ### System details
 
-With **Share system details** on, health reports add CPU and memory load, app and engine uptime, the Windows edition and hardware. With it off, they carry whether people can connect, the PC's uptime, the display list and the app version.
+With **Share system details** on, health reports add CPU and memory load, app and engine uptime, the Windows edition and hardware names, and the engine answers when the dashboard asks for statistics during a session. The server doesn't keep the hardware names. With it off, they carry whether people can connect, the PC's uptime, the display list and the app version.
 
 Some fields are sent either way: what this PC allows, which encoders it has, whether it takes touch, and which power actions it allows. Only the owner sees more than whether people can connect and the display list.
 
@@ -148,7 +148,7 @@ Closing the window hides Remote Connect in the notification area, where **Force 
 
 ### Diagnostics
 
-Only check names and results go into the diagnostics export, never addresses, codes or credentials. **Fix issues** never undoes a disconnect made at the PC.
+Copy report and the log of the tests go through the same redaction, which replaces names, addresses, codes and credentials. The log names each step and its result, never the contents or the redirect address of an answer. **Fix issues** never undoes a disconnect made at the PC.
 
 ## Administrator steps
 

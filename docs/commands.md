@@ -22,7 +22,7 @@ The commands ask the running app to do what its window does, by the same rules. 
 | `stop` | Disconnects everyone, closes the remote terminal and files, and allows nothing until `start` |
 | `pair <code>` | Pairs with the dashboard that made the code in **Add device** |
 | `unpair` | Removes this PC from its dashboard |
-| `disconnect` | Disconnects from the dashboard until `start` |
+| `disconnect` | Stops connections and disconnects from the dashboard until `start`. After a restart it connects to the dashboard again, still stopped |
 | `update` | Checks for a new version. You install it in the window |
 | `version` | Shows the version |
 | `help` | Shows this list |

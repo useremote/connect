@@ -80,7 +80,7 @@ pub fn attention(critical: bool) {
     }
 }
 
-/// Closes the window and ends the app (an update's installer needs it closed).
+/// Closes the window and ends the app: for an update's installer, or for the copy that takes its place.
 pub fn exit() {
     crate::QUITTING.store(true, Ordering::SeqCst);
     if let Some(p) = PROXY.get() {
@@ -183,8 +183,7 @@ fn close(ctl: &mut remote_ui::kumo_native::ui::Ctl<Msg>) -> bool {
     if !quitting && crate::tray::present() {
         ctl.effect(Effect::Hide);
         MAIN_VISIBLE.store(false, Ordering::SeqCst);
-        static TOLD: AtomicBool = AtomicBool::new(false);
-        if !TOLD.swap(true, Ordering::SeqCst) {
+        if crate::settings::first_close(crate::host().and_then(crate::Host::dir)) {
             let name = crate::channel::display_name();
             crate::tray::notify(format!("{name} is still running"), format!("Open {name} from the notification area."));
         }

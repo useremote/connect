@@ -1230,9 +1230,11 @@ pub(crate) mod tests {
         assert!(!valid_input("") && !valid_input("a\0b") && !valid_input(&"x".repeat(INPUT_MAX_BYTES + 1)));
     }
 
-    /// One test drives the session flow, so the shared window state is never raced by another test.
+    /// One test drives the session flow, so the shared window state is never raced by another test. The flag keeps out
+    /// the tests that read that state from elsewhere.
     #[tokio::test]
     async fn a_session_opens_relays_and_ends_its_terminal() {
+        let _flag = crate::settings::hold_flag_for_test(false);
         let dir = tempfile::tempdir().unwrap();
         let mut t = Terminals::with(not_stopped, || false, &FAKE, Some(dir.path().to_path_buf()), true);
         let mut data = open(100);

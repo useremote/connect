@@ -147,8 +147,13 @@ pub struct Status {
 }
 
 impl Status {
-    /// Switches an earlier version had beside the level still take something away from it. Choosing the level clears
-    /// them.
+    /// Nobody can connect until the person here chooses Start: after Stop, or after `remote-connect disconnect`.
+    pub fn stopped(&self) -> bool {
+        self.held || !self.settings.allow_connections
+    }
+
+    /// Switches an earlier version had beside the level still take something away from it. Setting the level again
+    /// clears them.
     pub fn narrowed(&self) -> bool {
         let a = &self.settings.allow;
         (self.level != "view" && !a.input) || (self.level == "administrative" && !a.elevated)
@@ -191,6 +196,8 @@ pub struct TestResult {
     pub title: String,
     pub status: String,
     pub detail: String,
+    /// What the test did, line by line, for View log. Without names, addresses and secrets.
+    pub log: Vec<String>,
     pub fix: Option<Fix>,
 }
 

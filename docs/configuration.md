@@ -11,8 +11,8 @@ Changes apply at once, unless the table says otherwise. While someone is connect
 | Setting | Default | What it does |
 | --- | --- | --- |
 | **Start** and **Stop** | Started | Whether people can connect. **Stop** ends every connection. Kept after a restart |
-| **Maximum access** | Control | The most anyone may do here: **View only**, **Control** or **Administrative**. Lowering it applies at once. Raising it applies after a restart of Remote Connect, and Windows asks for an administrator when the level saved for the PC doesn't allow it |
-| **Lock**, beside "This level isn't locked on this computer" | | Saves a lowered level for the whole PC, so deleting a file can't undo it. Windows asks for an administrator |
+| **Maximum access** | Control | The most anyone may do here: **View only**, **Control** or **Administrative**. Lowering it applies at once. Raising it applies when Remote Connect restarts, with **Restart now** beside it, and Windows asks for an administrator when the level saved for the PC doesn't allow it |
+| **Lock**, beside "Anyone using this Windows account can raise this level again" | | Saves a lowered level for the whole PC, so deleting a file can't undo it. Windows asks for an administrator |
 | **Edit device** | The Windows name | The name and icon in the dashboard. They stay the same on both sides |
 
 ### General
@@ -45,11 +45,11 @@ Changes apply at once, unless the table says otherwise. While someone is connect
 | **Remote terminal with your Windows account** | On | One PowerShell terminal, at the Administrative level only. See [remote terminal](security.md#remote-terminal) |
 | **Restart, sleep or shut down this computer** | On | The dashboard's owner can ask for these |
 | **Wake other computers on this network** | On | This PC sends wake packets for the owner's other PCs |
-| **Share system details with the dashboard** | On | Load, uptime, hardware and Windows version |
+| **Share system details with the dashboard** | On | Sends load, uptime, hardware names, the Windows version, statistics during a session and what the dashboard needs to wake this PC. See [system details](security.md#system-details) |
 | **Let the dashboard add virtual displays** | On | See [virtual display](virtual-display.md) |
 | **Virtual display driver** | Not installed | Installs or removes the driver. Windows asks for an administrator |
 | **Shortcut to stop connections** | Not set | Does what **Stop** does. Ctrl or Alt with a letter or number |
-| **Wake from the dashboard** | | Says whether this PC can be woken, and what stands in the way |
+| "The dashboard can't wake this computer" | | Shows only when that is so, with the reason |
 
 ## Dashboard address
 
@@ -76,6 +76,7 @@ Settings are in `%APPDATA%\dev.remote.host`. They survive installing, updating a
 | `transfer.json` | Clipboard and file directions |
 | `virtual-display.json` | Whether the dashboard may add virtual displays |
 | `data-version.json` | Version of the data format. See [data versions](releases.md#data-versions-and-rollback) |
+| `closed-once` | Empty. Made the first time you close the window, so Windows says only once that Remote Connect keeps running |
 | `backups\` | Copies made before a newer version changes the files |
 | `logs\` | A small log without names, addresses or secrets |
 

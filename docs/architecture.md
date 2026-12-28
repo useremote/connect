@@ -59,7 +59,7 @@ A dropped connection comes back by itself. The installer registers `remote-host:
 | `src/settings.rs` | `settings.json` and whether connections are stopped |
 | `src/datadir.rs` | Data versions and backups |
 | `src/channel.rs`, `src/updates.rs` | Release channels, and verified updates |
-| `src/checks.rs` | The tests and repairs of Diagnostics |
+| `src/checks.rs`, `src/steps.rs` | The tests and repairs of Diagnostics, and the log of what a test did |
 | `src/elevation.rs` | Administrator steps and the fixed list of them |
 | `src/platform.rs` | Uptime, load, displays and Start with Windows |
 | `src/power.rs`, `src/awake.rs`, `src/wake.rs` | Power actions, staying awake and Wake on LAN |

@@ -22,6 +22,7 @@ const SCENARIOS: &[(&str, &str, &[Msg])] = &[
     ("home-problem", "problem", &[]),
     ("home-offline", "problem+offline", &[]),
     ("home-engine-problem", "engine", &[]),
+    ("home-notice", "notice", &[]),
     ("home-notice-offer", "notice+offer", &[]),
     ("home-update", "update", &[]),
     ("settings", "settings", &[]),
@@ -32,12 +33,12 @@ const SCENARIOS: &[(&str, &str, &[Msg])] = &[
     ("settings-view-only", "settings+view+unlocked", &[]),
     ("settings-advanced", "settings+admin", &[Msg::Advanced]),
     ("settings-advanced-bottom", "settings+admin", &[Msg::Advanced]),
+    ("settings-no-wake", "settings+nowake", &[Msg::Advanced]),
     ("settings-recording", "settings+bare", &[Msg::Advanced, Msg::ShortcutRecord(true)]),
     ("settings-advanced-streaming", "settings+admin+streaming", &[Msg::Advanced]),
     ("setup-name", "setup+unpaired", &[]),
     ("setup-pair", "setup+unpaired", &[Msg::SetupNext]),
-    ("setup-paired", "setup", &[Msg::SetupNext]),
-    ("setup-reachable", "setup", &[Msg::SetupNext, Msg::SetupNext]),
+    ("setup-reachable", "setup", &[Msg::SetupNext]),
     ("dialog-pair", "unpaired", &[Msg::PairOpen(true)]),
     ("dialog-pair-confirm", "unpaired", &[Msg::PairOpen(true)]),
     ("dialog-pair-local", "unpaired+here", &[Msg::PairOpen(true)]),
@@ -45,11 +46,15 @@ const SCENARIOS: &[(&str, &str, &[Msg])] = &[
     ("dialog-unpair", "home", &[Msg::UnpairOpen(true)]),
     ("dialog-level", "home", &[Msg::LevelAsk("administrative")]),
     ("dialog-level-streaming", "streaming", &[Msg::LevelAsk("view")]),
+    ("dialog-restart", "raised", &[Msg::LevelAsk("administrative")]),
+    ("dialog-restart-streaming", "raised+streaming", &[Msg::RestartAsk]),
     ("dialog-consent", "consent", &[]),
     ("dialog-update", "update", &[Msg::LogOpen(true)]),
+    ("dialog-update-streaming", "update+streaming", &[Msg::LogOpen(true)]),
     ("diagnostics", "home", &[Msg::ChecksOpen(true)]),
     ("dialog-stop", "running+streaming+participants", &[Msg::StopAsk]),
     ("dialog-report", "engine", &[Msg::ReportOpen(true)]),
+    ("dialog-test-log", "home", &[Msg::ChecksOpen(true), Msg::TestLog(true)]),
 ];
 
 /// Where to save what is drawn in a theme: the light theme's pictures go in a folder of their own.
@@ -80,7 +85,7 @@ fn draw_every_screen(mode: Mode) {
                 h.send(Msg::PairText("RMT1-abc".into()));
                 h.send(Msg::PairCheck);
             }
-            "settings-bottom" | "settings-advanced-bottom" | "settings-recording" => {
+            "settings-bottom" | "settings-advanced-bottom" | "settings-no-wake" | "settings-recording" => {
                 // Laid out once, so the scroll area knows its length.
                 h.png();
                 h.ui.scroll_to("main-settings", 5000.0);

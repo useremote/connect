@@ -4,7 +4,7 @@ How to find and fix common problems with Remote Connect. For problems with the d
 
 ## Start here
 
-Open **Diagnostics** on Home and choose **Run tests**. It checks the dashboard connection, pairing, engine, display driver and updates. **Fix issues** makes the safe repairs, and asks before it forgets a pairing.
+Open **Diagnostics** on Home and choose **Run tests**. It checks the dashboard connection, pairing, engine, display driver and access level. **View log** shows what each test did. **Fix issues** makes the safe repairs, and asks before it forgets a pairing.
 
 From a terminal:
 
@@ -21,7 +21,6 @@ To ask for help, choose **Copy report**. It contains no names, addresses or secr
 | --- | --- |
 | **Not paired** | [Pair it](getting-started.md#pair) |
 | **Stopped** | Choose **Start** |
-| **Disconnected** | Choose **Reconnect** |
 | **Not reachable** | Check that the server is on, and that its address opens in a browser on this PC. It keeps trying by itself |
 
 If Remote Connect isn't running, open it and turn on **Start with Windows** in Settings. A PC that sleeps goes offline too: turn on **Keep this computer awake while plugged in**.

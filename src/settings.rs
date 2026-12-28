@@ -89,6 +89,11 @@ pub fn finish_setup(dir: Option<&Path>) -> Result<(), String> {
     save().map_err(|e| format!("Couldn't save setup: {e}"))
 }
 
+/// Whether nobody was told yet that closing the window keeps the app running. True once ever for this user.
+pub fn first_close(dir: Option<&Path>) -> bool {
+    dir.is_some_and(|dir| fs::OpenOptions::new().write(true).create_new(true).open(dir.join("closed-once")).is_ok())
+}
+
 /// Saved as settings.json. Each field has a default, so settings from older versions still read.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -213,6 +218,14 @@ mod tests {
         finish_setup(Some(dir.path())).unwrap();
         finish_setup(Some(dir.path())).unwrap();
         assert!(setup_complete(Some(dir.path())));
+    }
+
+    #[test]
+    fn closing_the_window_is_explained_once() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(first_close(Some(dir.path())));
+        assert!(!first_close(Some(dir.path())), "also not after a restart");
+        assert!(!first_close(None) && !first_close(Some(&dir.path().join("gone"))), "never again and again when it can't be kept");
     }
 
     /// "Block all connections" of an earlier version stays in force as Stop, and its file goes once that is saved.

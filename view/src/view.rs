@@ -1,16 +1,16 @@
 //! What the window draws for the current state. Class strings follow what Kumo renders for the earlier web window,
 //! so both look the same.
 
-use crate::*;
 use crate::info::about;
+use crate::*;
 use remote_ui::kumo::components::{
-    input_classes, Badge, BadgeVariant, Button, ButtonVariant, Checkbox, Field, Radio, RadioAppearance, RadioItem, Size,
+    input_classes, Badge, BadgeVariant, Button, ButtonVariant, Checkbox, Radio, RadioAppearance, RadioItem, Size,
 };
 use remote_ui::kumo::node::{div, el, icon, span, Component, Node, States};
 use remote_ui::kumo_native::ui::{keyed, Cx};
 use remote_ui::{
     action_row, appearance_row, banner, banner_action, banner_btn, btn, button, card, closable_banner, control_row, destructive, dialog, dialog_actions, dialog_heading,
-    dialog_title, ends, fact, format_uptime, ghost_icon, icon_button, nav_row, primary, quiet, required, row, row_actions, row_icon, section, setting_row, title_bar, value,
+    dialog_title, ends, fact, format_uptime, ghost_icon, icon_button, nav_row, primary, quiet, row_actions, row_icon, section, setting_row, title_bar, value,
     warning_line, with_reason, Appearance, DialogSize, Mark, TitleMsgs, Tone, UpdateState, Updates,
 };
 
@@ -38,6 +38,7 @@ const NOT_NOW: &str = "You can't change this while someone is connected.";
 const LOWER_ONLY: &str = "You can only lower it while someone is connected.";
 const WATCH_ONLY: &str = "Off, because people may only watch. Change Maximum access on Home.";
 const UNAVAILABLE: &str = "Not available on this computer.";
+const RESTARTS: &str = "Remote Connect restarts, which ends the connection to this computer.";
 
 /// A dialog scrolls when the window is too low for it, with the same space under it as above.
 const DIALOG: &str = "max-h-[calc(100dvh-4rem)] overflow-y-auto grid gap-6 p-8";
@@ -71,7 +72,6 @@ fn field(cx: &mut Cx<Msg>, key: &str, label: Option<Node>, value: &str, placehol
     if let Some(e) = error {
         root = root.child(div().attr("role", "alert").class("text-sm leading-snug text-kumo-danger col-span-full basis-full").text(e));
     }
-    let _ = Field::default();
     root.into()
 }
 
@@ -123,7 +123,11 @@ pub fn root(v: &HostView, cx: &mut Cx<Msg>) -> Node {
     }
     // One column of at most 800px, centered, so nothing moves between pages and no row spans a maximized window.
     col = col.child(main.child(div().class("mx-auto grid w-full max-w-[800px] min-w-0 grid-cols-1 content-start gap-6").children(items)));
-    let mut root = div().class("relative h-full w-full bg-kumo-canvas text-kumo-default").child(col);
+    // Home shows who is connected. This says it to a screen reader, whatever page is open.
+    // Nothing is drawn: it reads its name when that changes. Under the title bar's corner, as anything over the page
+    // makes scrolling paint all of it again.
+    let news = div().attr("role", "status").attr("aria-label", v.news.clone()).class("absolute top-0 left-0 size-px");
+    let mut root = div().class("relative h-full w-full bg-kumo-canvas text-kumo-default").child(news).child(col);
     for d in dialogs(v, cx) {
         root = root.child(d);
     }
@@ -153,11 +157,11 @@ fn people(cx: &mut Cx<Msg>, s: &Status) -> Option<Node> {
     let person = |name: &str, pill: Option<(&str, BadgeVariant)>, end: Option<Node>| {
         // A long name wraps. A word too long for a line can't be broken, so that one ends in an ellipsis.
         let unbroken = name.split_whitespace().any(|w| w.chars().count() > 32);
-        let mut c = vec![
-            avatar(name),
-            div().class("grid min-w-0 flex-1 grid-cols-1 py-1 text-sm").child(span().class("min-w-0 font-medium text-kumo-default").class_if(unbroken, "truncate").text(name)).into(),
-        ];
-        c.extend(pill.map(|(label, variant)| span().class("inline-flex shrink-0").child(Badge::new(label).variant(variant).render()).into()));
+        let who = div()
+            .class("flex min-w-0 flex-1 items-center gap-2 py-1 text-sm")
+            .child(span().class("min-w-0 font-medium text-kumo-default").class_if(unbroken, "truncate").text(name))
+            .child_opt(pill.map(|(label, variant)| span().class("inline-flex shrink-0").child(Badge::new(label).variant(variant).render())));
+        let mut c = vec![avatar(name), who.into()];
         c.extend(end);
         control_row(c)
     };
@@ -183,7 +187,7 @@ fn people(cx: &mut Cx<Msg>, s: &Status) -> Option<Node> {
         let end = btn("end-terminal", ends("End terminal").aria_label(&format!("End {}'s terminal", a.owner)));
         rows.push(person(&a.owner, Some(("Terminal", BadgeVariant::Warning)), Some(end)));
     }
-    (!rows.is_empty()).then(|| section("Connected now", None, rows))
+    (!rows.is_empty()).then(|| section("Connected people", None, rows))
 }
 
 // ------------------------------------------------------------------ home
@@ -199,18 +203,14 @@ fn power(v: &HostView, cx: &mut Cx<Msg>, s: &Status) -> Node {
     if let Some(Busy::Connections(on)) = v.busy {
         return btn("power", button(if on { "Starting" } else { "Stopping" }).loading(true).disabled(true));
     }
-    let (says, msg, b) = if s.held {
-        ("Reconnect to the dashboard", Msg::Reconnect, primary("Reconnect").loading(v.busy == Some(Busy::Reconnect)))
-    } else if !s.paired {
+    let (says, msg, b) = if !s.paired && !s.held {
         ("Pair with a dashboard", Msg::PairOpen(true), primary("Pair"))
-    } else if s.settings.allow_connections {
-        ("Stop connections to this computer", Msg::StopAsk, destructive("Stop"))
-    } else {
+    } else if s.stopped() {
         ("Start connections to this computer", Msg::Connections, primary("Start"))
+    } else {
+        ("Stop connections to this computer", Msg::StopAsk, destructive("Stop"))
     };
-    if !(s.held && v.busy == Some(Busy::Reconnect)) {
-        cx.on_click("power", msg);
-    }
+    cx.on_click("power", msg);
     btn("power", b.aria_label(says))
 }
 
@@ -218,11 +218,9 @@ fn power(v: &HostView, cx: &mut Cx<Msg>, s: &Status) -> Node {
 fn state(v: &HostView, s: &Status) -> (Mark, &'static str, Option<&'static str>) {
     if let Some(Busy::Connections(on)) = v.busy {
         (Mark::Idle, if on { "Starting" } else { "Stopping" }, None)
-    } else if !s.paired {
+    } else if !s.paired && !s.held {
         (Mark::Warn, "Not paired", None)
-    } else if s.held {
-        (Mark::Bad, "Disconnected", Some("Nobody can connect until you choose Reconnect."))
-    } else if !s.settings.allow_connections {
+    } else if s.stopped() {
         (Mark::Bad, "Stopped", Some("Nobody can connect until you choose Start."))
     } else if !s.connected && (s.retrying || s.problem.is_none()) {
         (Mark::Idle, "Connecting", None)
@@ -284,21 +282,23 @@ fn home(v: &HostView, cx: &mut Cx<Msg>) -> Vec<Node> {
     }
     if let Some(version) = v.update_shown() {
         cx.on_click("view-notes", Msg::LogOpen(true));
-        let view = banner_btn("view-notes", Tone::Info, banner_action(Tone::Info, false, "View update", None, false, false));
+        let view = banner_btn("view-notes", Tone::Info, banner_action(Tone::Info, false, "Update", None, false, false));
         let title = format!("Remote Connect {version} is available");
         out.push(closable_banner(cx, "close-update", Msg::HideUpdate(version.into()), Tone::Info, "arrow-circle-up", &title, None, vec![view]));
     }
-    if !s.level_notice.is_empty() {
-        out.push(level_notice(v, cx, s));
-    }
+    // Both ask about the same level, and an answer to the offer settles the notice too.
     if s.level_offer.is_some() {
         out.push(level_offer(v, cx, s));
+    } else if !s.level_notice.is_empty() {
+        out.push(level_notice(v, cx, s));
     }
-    out.extend(people(cx, s));
+    let people = people(cx, s);
+    let nobody = people.is_none();
+    out.extend(people);
 
     let (mark, words, more) = state(v, s);
     let status = remote_ui::state(cx, "status", mark, words, more);
-    let up = s.paired && s.connected && s.settings.allow_connections && !s.held;
+    let up = s.paired && s.connected && !s.stopped();
     let uptime = s.availability_seconds.filter(|_| up).map_or_else(|| "0 minutes".into(), |n| format_uptime(n.saturating_add(v.uptime_read_at.elapsed().as_secs())));
     let (mark, tests) = match v.issues() {
         _ if v.checks.busy == Some("run") => (Mark::Idle, "Testing".to_string()),
@@ -307,11 +307,11 @@ fn home(v: &HostView, cx: &mut Cx<Msg>) -> Vec<Node> {
         Some(1) => (Mark::Warn, "1 issue".into()),
         Some(n) => (Mark::Warn, format!("{n} issues")),
     };
-    let mut computer = vec![
-        fact("Status", vec![status], None),
-        fact("Connected people", vec![text(v.people().to_string())], None),
-        fact("Uptime", vec![text(uptime)], None),
-    ];
+    let mut computer = vec![fact("Status", vec![status], None)];
+    if nobody {
+        computer.push(fact("Connected people", vec![text("0")], None));
+    }
+    computer.push(fact("Uptime", vec![text(uptime)], None));
     let mut access = level_rows(v, cx, s);
     let mut connection = vec![];
     if let Some(d) = s.dashboard.as_deref().filter(|_| s.paired) {
@@ -376,7 +376,7 @@ fn updates(v: &HostView, cx: &mut Cx<Msg>, s: &Status) -> Node {
         checked_at: u.checked_at.map(|t| (format_clock(t), u.checked.map_or_else(Default::default, |c| c.elapsed()))),
         checking: u.checking,
         check: Msg::CheckNow,
-        action: ("View update", Msg::LogOpen(true)),
+        action: ("Update", Msg::LogOpen(true)),
         automatic: s.settings.check_updates,
         toggle: Msg::AutoUpdate,
         stopped,
@@ -400,15 +400,9 @@ fn settings(v: &HostView, cx: &mut Cx<Msg>) -> Vec<Node> {
     let st = &s.settings;
     let general = vec![
         toggle(v, cx, "startup", "Start with Windows", s.startup, true, None, Msg::Startup),
-        {
-            let row = setting_row(cx, "keep-awake", "Keep this computer awake while plugged in", None, st.keep_awake, None, Msg::KeepAwake);
-            about(cx, "keep-awake", row)
-        },
+        setting_row(cx, "keep-awake", "Keep this computer awake while plugged in", None, st.keep_awake, None, Msg::KeepAwake),
         toggle(v, cx, "notify", "Tell me when someone connects", st.notify_viewers, false, None, Msg::Notify),
-        {
-            let row = appearance_row(cx, Appearance::parse(&st.appearance), Msg::Appearance);
-            about(cx, "appearance", row)
-        },
+        appearance_row(cx, Appearance::parse(&st.appearance), Msg::Appearance),
     ];
 
     let view_only = s.level == "view";
@@ -440,16 +434,6 @@ fn settings(v: &HostView, cx: &mut Cx<Msg>) -> Vec<Node> {
     out
 }
 
-/// Setup's line for a computer that is paired already.
-fn paired_with(s: &Status) -> Node {
-    let to = s.dashboard.as_deref().map_or_else(|| "Paired".into(), |d| format!("Paired with {d}"));
-    div()
-        .class("flex items-start gap-2 text-sm")
-        .child(span().class("flex h-lh shrink-0 items-center").child(icon("check-circle").class("size-4 text-kumo-success")))
-        .child(span().class("min-w-0 break-all").text(to))
-        .into()
-}
-
 fn way(into: bool, out: bool) -> &'static str {
     match (into, out) {
         (true, true) => "both",
@@ -472,7 +456,7 @@ fn advanced(v: &HostView, cx: &mut Cx<Msg>, s: &Status, clipboard: &str, files: 
         if now != "off" && !view_only {
             let options = [("both", "Both ways"), ("in", "To this computer"), ("out", "From this computer")];
             let pick = segmented(cx, key, label, &options, now, |_| s.occupied && now != "both", OCCUPIED, msg);
-            allowed.push(about(cx, key, remote_ui::choice_row(label, pick)));
+            allowed.push(remote_ui::choice_row(label, pick));
         }
     }
     let terminal = s.terminal.as_ref();
@@ -485,13 +469,11 @@ fn advanced(v: &HostView, cx: &mut Cx<Msg>, s: &Status, clipboard: &str, files: 
         Some(t) if t.editable && t.supported => None,
         _ => Some(UNAVAILABLE),
     };
-    cx.tooltip("terminal", "The dashboard's owner can run commands with your Windows account.");
     allowed.push(toggle(v, cx, "terminal", "Remote terminal with your Windows account", on, true, stopped, Msg::Terminal));
     let p = &s.power_settings;
     let stopped = view_only.then_some(WATCH_ONLY).or_else(|| (!p.editable || p.supported.is_empty()).then_some(UNAVAILABLE));
     allowed.push(toggle(v, cx, "power", "Restart, sleep or shut down this computer", !p.allowed.is_empty(), true, stopped, Msg::Power));
     allowed.push(toggle(v, cx, "wake-others", "Wake other computers on this network", st.wake_others, true, None, Msg::WakeOthers));
-    cx.tooltip("share-health", "The dashboard shows processor and memory use and the Windows version.");
     allowed.push(toggle(v, cx, "share-health", "Share system details with the dashboard", st.share_health, true, None, Msg::ShareHealth));
 
     let vd = v.vd.unwrap_or_default();
@@ -535,10 +517,15 @@ fn advanced(v: &HostView, cx: &mut Cx<Msg>, s: &Status, clipboard: &str, files: 
         shortcut.push(row_actions(vec![set], remove));
     }
     let keys = value(if v.recording { "Ctrl or Alt with a letter or number" } else { keys.unwrap_or("Not set") });
-    let shortcut = action_row("Shortcut to stop connections", Some(keys.into()), shortcut);
-    let wake = action_row("Wake from the dashboard", Some(wakes(cx, s.wake.as_ref())), vec![]);
-    let computer = vec![about(cx, "shortcut", shortcut), about(cx, "wake", wake)];
-    vec![section("Also allowed", None, allowed), section("Virtual displays", None, displays), section("This computer", None, computer)]
+    let mut computer = vec![action_row("Shortcut to stop connections", Some(keys.into()), shortcut)];
+    computer.extend(s.wake.as_ref().and_then(cannot_wake).map(|why| {
+        control_row(vec![div()
+            .class("grid min-w-0 flex-1 gap-0.5 py-2 text-sm")
+            .child(span().text("The dashboard can't wake this computer"))
+            .child(span().class("text-kumo-subtle").text(why))
+            .into()])
+    }));
+    vec![section("More permissions", None, allowed), section("Virtual displays", None, displays), section("This computer", None, computer)]
 }
 
 /// A button that waits until nobody is connected.
@@ -561,29 +548,16 @@ fn pressed_shortcut(key: &str, ctrl: bool, alt: bool, shift: bool) -> Option<Str
     Some(format!("{held}{}", c.to_ascii_uppercase()))
 }
 
-/// Whether the dashboard can wake this computer. What stands in the way is the value's tooltip.
-fn wakes(cx: &mut Cx<Msg>, wake: Option<&WakeStatus>) -> Node {
-    let Some(adapters) = wake.and_then(|w| w.adapters.as_ref()) else { return value("Checking").into() };
-    let (says, why) = if adapters.is_empty() {
-        ("Can't be woken", "It isn't connected to a network by cable or Wi-Fi.")
+/// Why the dashboard can't wake this computer. None when it can, or while that isn't known yet.
+fn cannot_wake(wake: &WakeStatus) -> Option<&'static str> {
+    let adapters = wake.adapters.as_ref()?;
+    if adapters.is_empty() {
+        Some("It isn't connected to a network by cable or Wi-Fi.")
     } else if !adapters.iter().any(|a| matches!(a.magic.as_str(), "enabled" | "unknown") && a.armed != Some(false)) {
-        ("Can't be woken", "In Device Manager, let its network adapter wake the computer.")
-    } else if wake.is_some_and(|w| w.fast_startup == Some(true)) {
-        ("Works from sleep", "It may not work after a shutdown, because Fast Startup is on in Windows.")
+        Some("In Device Manager, let its network adapter wake the computer.")
     } else {
-        return value("Works from sleep").into();
-    };
-    cx.tooltip("wake-state", why);
-    cx.focusable("wake-state");
-    keyed(
-        "wake-state",
-        span()
-            .attr("aria-label", says)
-            .class("flex shrink-0 items-center gap-1.5 rounded text-sm text-kumo-subtle outline-none focus-visible:ring-2 focus-visible:ring-kumo-brand")
-            .text(says)
-            // Not the icon of the button beside the name.
-            .child(icon("warning-circle").class("size-4")),
-    )
+        None
+    }
 }
 
 /// Kumo's segmented Radio, each option keyed `<key>-<value>`, or `<key>-<value>-off` while disabled. `label` names the
@@ -660,8 +634,9 @@ fn driver_row(v: &HostView, cx: &mut Cx<Msg>, s: &Status) -> Node {
 fn level_rows(v: &HostView, cx: &mut Cx<Msg>, s: &Status) -> Vec<Node> {
     let options: Vec<_> = LEVELS.iter().map(|(level, label, _)| (*level, *label)).collect();
     let waiting = (s.level_saved != s.level).then(|| level_label(&s.level_saved));
-    if let Some(saved) = waiting {
-        cx.tooltip(&format!("access-{}", s.level), format!("Restart Remote Connect to apply {saved}."));
+    // What each one allows. `segmented` says instead why one is off.
+    for (level, _, hint) in LEVELS {
+        cx.tooltip(&format!("access-{level}"), hint);
     }
     let pick = segmented(cx, "access", "Maximum access", &options, &s.level, |level| level != s.level && !v.level_pickable(level), LOWER_ONLY, Msg::LevelAsk);
     let label = span().class("w-32 shrink-0 text-sm text-kumo-subtle").text("Maximum access");
@@ -670,17 +645,22 @@ fn level_rows(v: &HostView, cx: &mut Cx<Msg>, s: &Status) -> Vec<Node> {
         .class("flex min-h-[49px] flex-wrap items-center gap-x-4 gap-y-1.5 border-t border-kumo-hairline px-4 py-1.5 first:min-h-12 first:border-t-0")
         .child(label)
         .child(pick)
-        .child_opt(waiting.map(|saved| Badge::new(format!("{saved} after restart")).variant(BadgeVariant::Info).render()))
+        .child_opt(waiting.map(|saved| {
+            cx.on_click("restart", Msg::RestartAsk);
+            let restart = btn("restart", button("Restart now").aria_label("Restart Remote Connect now").loading(v.level.restarting));
+            div().class("flex items-center gap-2").child(Badge::new(format!("{saved} after restart")).variant(BadgeVariant::Info).render()).child(restart)
+        }))
         .into()];
     if s.level_unlocked {
         cx.on_click("level-lock", Msg::LevelLock);
+        cx.tooltip("level-lock", "Windows asks for an administrator's permission.");
         let lock = btn("level-lock", button("Lock").aria_label("Lock the maximum access").loading(v.level.locking));
-        let more = "Someone with control of this computer could undo it. Locking takes an administrator's permission from Windows.";
-        let open = remote_ui::state(cx, "level-open", Mark::Warn, "Not locked", Some(more));
-        rows.push(fact("Access lock", vec![open], Some(row_actions(vec![lock], vec![]))));
+        rows.push(control_row(vec![warning_line("Anyone using this Windows account can raise this level again"), lock]));
     }
     if s.narrowed() {
-        rows.push(row(vec![warning_line("An older version of Remote Connect turned off some permissions. Choose the level again to restore them.")]));
+        let restore = button("Restore").aria_label("Restore the permissions").loading(v.level.busy && !v.level.open);
+        let restore = unless_occupied(cx, s, "level-restore", "Restore", restore, Msg::LevelRestore);
+        rows.push(control_row(vec![warning_line("An older version turned off some permissions"), restore]));
     }
     rows
 }
@@ -691,10 +671,10 @@ fn prompts_row(v: &HostView, cx: &mut Cx<Msg>, s: &Status) -> Option<Node> {
         return None;
     }
     let on = s.permission_prompts;
-    let (state, tip) = match (on, s.permission_prompts_ready) {
-        (true, false) if s.connected => (Some("Waiting for the code"), "The owner enters the code in the dashboard. Lost the code? Turn this off and on again."),
-        (true, false) => (Some("Not connected"), "It works again once this computer is connected to the dashboard."),
-        _ => (None, "The owner can approve or deny them, and people with Administrative access can use them."),
+    let state = match (on, s.permission_prompts_ready) {
+        (true, false) if s.connected => Some(("Waiting for the code", "The owner enters the code in the dashboard. Lost the code? Turn this off and on again.")),
+        (true, false) => Some(("Not connected", "It works again once this computer is connected to the dashboard.")),
+        _ => None,
     };
     let stopped = if v.busy == Some(Busy::Prompts) {
         Some("Waiting for Windows.")
@@ -703,8 +683,7 @@ fn prompts_row(v: &HostView, cx: &mut Cx<Msg>, s: &Status) -> Option<Node> {
     } else {
         v.held_back(!on).then_some(OCCUPIED)
     };
-    cx.tooltip("prompts", tip);
-    let state = state.map(|state| {
+    let state = state.map(|(state, tip)| {
         cx.tooltip("prompts-state", tip);
         keyed("prompts-state", span().class("inline-flex shrink-0").child(Badge::new(state).variant(BadgeVariant::Warning).render()))
     });
@@ -726,6 +705,18 @@ fn lock_screen_row(v: &HostView, cx: &mut Cx<Msg>, s: &Status) -> Option<Node> {
     Some(about(cx, "lock-screen", row))
 }
 
+/// When the tests ran and what each of them did, once they have run.
+fn test_log(v: &HostView) -> Option<(String, Vec<remote_ui::TestLog<'_>>)> {
+    let results = v.checks.results.as_ref().filter(|r| !r.is_empty())?;
+    let list = results.iter().map(|t| remote_ui::TestLog { status: &t.status, title: &t.title, lines: &t.log }).collect();
+    Some((format_clock(v.checks.at?), list))
+}
+
+pub(crate) fn test_log_text(v: &HostView) -> Option<String> {
+    let (time, list) = test_log(v)?;
+    Some(remote_ui::test_log_text(&format!("Remote Connect {}", v.installed), &time, list))
+}
+
 /// What was tested and how it went: what needs attention first, then the rest.
 fn diagnostics(v: &HostView, cx: &mut Cx<Msg>) -> Vec<Node> {
     let c = &v.checks;
@@ -739,7 +730,8 @@ fn diagnostics(v: &HostView, cx: &mut Cx<Msg>) -> Vec<Node> {
             cx.on_click("fix-issues", Msg::FixQuick);
         }
     }
-    let mut actions = vec![btn("open-report", button("Copy report"))];
+    let log = remote_ui::view_log(cx, test_log(v).is_some(), idle, Msg::TestLog(true));
+    let mut actions = vec![log, btn("open-report", button("Copy report"))];
     // One alone has its own button in the list.
     if fixes.len() > 1 {
         actions.push(btn("fix-issues", button("Fix issues").loading(c.busy == Some("fix") && c.fixing.is_none()).disabled(!idle)));
@@ -759,10 +751,12 @@ fn diagnostics(v: &HostView, cx: &mut Cx<Msg>) -> Vec<Node> {
         .map(|t| {
             let fix = t.fix.as_ref().filter(|_| t.status != "pass").map(|f| {
                 let key = format!("fix-{}", t.id);
+                // The level's own question, and only while someone is connected.
+                let restart = f.id == "restart";
                 if idle {
-                    cx.on_click(&key, if f.needs_confirmation { Msg::Ask(Some(f.clone())) } else { Msg::FixOne(f.id.clone()) });
+                    cx.on_click(&key, if restart { Msg::RestartAsk } else if f.needs_confirmation { Msg::Ask(Some(f.clone())) } else { Msg::FixOne(f.id.clone()) });
                 }
-                btn(&key, button(&f.label).loading(c.fixing.as_deref() == Some(f.id.as_str())).disabled(!idle))
+                btn(&key, button(&f.label).loading(c.fixing.as_deref() == Some(f.id.as_str()) || restart && v.level.restarting).disabled(!idle))
             });
             remote_ui::Test { status: &t.status, title: &t.title, detail: &t.detail, fix }
         })
@@ -795,7 +789,7 @@ fn level_notice(v: &HostView, cx: &mut Cx<Msg>, s: &Status) -> Node {
         error,
         vec![
             banner_btn("notice-keep", Tone::Alert, banner_action(Tone::Alert, false, &format!("Keep {}", level_label(&s.level)), None, b == Some(false), b.is_some())),
-            banner_btn("notice-allow", Tone::Alert, banner_action(Tone::Alert, true, "Allow administrative control", None, b == Some(true), b.is_some())),
+            banner_btn("notice-allow", Tone::Alert, banner_action(Tone::Alert, true, "Allow Administrative", None, b == Some(true), b.is_some())),
         ],
     )
 }
@@ -832,12 +826,12 @@ fn setup(v: &HostView, cx: &mut Cx<Msg>) -> Node {
     let (Some(s), Some(st)) = (v.status.as_ref(), v.setup.as_ref()) else { return div().into() };
     let step = st.step;
     cx.focusable("setup-heading");
-    let sec = el("section").class("mx-auto grid w-full max-w-xl gap-5").child(
+    let sec = el("section").class("grid grid-cols-1 gap-5").child(
         div()
             .class("grid gap-1")
             .child(el("p").class("text-sm text-kumo-subtle").text(format!("Step {} of {}", step + 1, SETUP_STEPS.len())))
             // Focused when the step changes, so a screen reader says it.
-            .child(keyed("setup-heading", el("h1").class("w-fit rounded-sm text-xl font-semibold outline-none").text(SETUP_STEPS[step]))),
+            .child(keyed("setup-heading", el("h1").class("w-fit rounded-sm text-2xl leading-8 font-semibold outline-none").text(SETUP_STEPS[step]))),
     );
     let mut form = el("form").class("grid gap-5");
     match step {
@@ -846,15 +840,12 @@ fn setup(v: &HostView, cx: &mut Cx<Msg>) -> Node {
             form = form.child(field(cx, "setup-name", Some(text("Name")), &st.name, None, "", None, st.busy, Msg::SetupName));
         }
         1 => {
-            form = form.child(if s.paired {
-                paired_with(s)
-            } else {
+            form = form.child(
                 div()
                     .class("grid gap-2 text-sm")
                     .child(el("p").class("m-0").text("Choose Add device in your dashboard, then Pair here with the code it shows."))
-                    .child(el("p").class("m-0 text-kumo-subtle").text("No dashboard yet? Install Remote Server on a computer that stays on. It can be this one."))
-                    .into()
-            });
+                    .child(el("p").class("m-0 text-kumo-subtle").text("No dashboard yet? Install Remote Server on a computer that stays on. It can be this one.")),
+            );
         }
         _ => {
             let saving = st.busy.then_some("Saving");
@@ -874,15 +865,15 @@ fn setup(v: &HostView, cx: &mut Cx<Msg>) -> Node {
     }
     cx.on_click("setup-next", Msg::SetupNext);
     let next = match step {
-        1 if !s.paired => button("Skip for now"),
+        1 => button("Skip for now"),
         2 => primary("Finish"),
         _ => primary("Continue"),
     };
     let mut end = div().class("ml-auto flex shrink-0 items-center gap-2").child(btn("setup-next", next.loading(st.busy).disabled(v.setup_blocked())));
-    if step == 1 && !s.paired {
+    if step == 1 {
         let mut pair = btn("setup-pair", primary("Pair").disabled(s.held));
         if s.held {
-            pair = with_reason(cx, "setup-pair", "Pair", "Reconnect on Home first.", pair);
+            pair = with_reason(cx, "setup-pair", "Pair", "Start on Home first.", pair);
         } else {
             cx.on_click("setup-pair", Msg::PairOpen(true));
         }
@@ -895,32 +886,30 @@ fn setup(v: &HostView, cx: &mut Cx<Msg>) -> Node {
 // ------------------------------------------------------------------ dialogs
 
 fn dialogs(v: &HostView, cx: &mut Cx<Msg>) -> Vec<Node> {
-    const RESTARTS: &str = "Remote Connect restarts, which ends the connection to this computer.";
     let mut out = vec![];
     let s = v.status.as_ref();
-    let occupied = s.is_some_and(|s| s.occupied);
-    let u = &v.updates;
-    if u.log_open {
+    if v.updates.log_open {
         out.push(update_log(v, cx));
-    }
-    if u.confirm_open {
-        let latest = u.shown.first();
-        cx.on_click("confirm-cancel", Msg::ConfirmOpen(false));
-        cx.on_click("confirm-update", Msg::InstallLatest);
-        out.push(dialog(
-            cx,
-            "confirm-dialog",
-            DialogSize::Base,
-            DIALOG,
-            Some(Msg::ConfirmOpen(false)),
-            vec![
-                dialog_heading(&format!("Update to {}?", latest.map_or("the latest version".to_string(), |r| r.version.clone())), occupied.then(|| text(RESTARTS))),
-                dialog_actions(vec![btn("confirm-cancel", button("Cancel")), btn("confirm-update", primary("Update").loading(u.installing))]),
-            ],
-        ));
     }
     if v.level.open {
         out.push(level_dialog(v, cx));
+    }
+    if v.level.restart_open {
+        let saved = s.map_or("", |s| level_label(&s.level_saved));
+        let says = if v.in_use() { RESTARTS.to_string() } else { format!("{saved} applies after that.") };
+        cx.on_click("restart-cancel", Msg::RestartCancel);
+        cx.on_click("restart-confirm", Msg::RestartConfirm);
+        out.push(dialog(
+            cx,
+            "restart-dialog",
+            DialogSize::Base,
+            DIALOG,
+            Some(Msg::RestartCancel),
+            vec![
+                dialog_heading("Restart Remote Connect?", Some(text(says))),
+                dialog_actions(vec![btn("restart-cancel", button("Cancel")), btn("restart-confirm", primary("Restart now").loading(v.level.restarting))]),
+            ],
+        ));
     }
     if v.level.offer_removal {
         cx.on_click("removal-keep", Msg::OfferRemoval(false));
@@ -957,6 +946,9 @@ fn dialogs(v: &HostView, cx: &mut Cx<Msg>) -> Vec<Node> {
     }
     if v.report.open {
         out.push(report_dialog(v, cx));
+    }
+    if let Some((time, list)) = test_log(v).filter(|_| v.checks.open && v.checks.log) {
+        out.push(remote_ui::test_log_dialog(cx, DIALOG, &time, list, Msg::TestLog(false), Msg::TestLogCopy));
     }
     if let Some(f) = &v.checks.asking {
         let (title, desc, confirm) = match f.id.as_str() {
@@ -1029,7 +1021,7 @@ fn consent(v: &HostView, cx: &mut Cx<Msg>, p: &Prompt) -> Node {
         dialog_heading(
             &format!("Allow {} to connect?", p.viewer),
             Some(text(format!(
-                "{} Refused automatically in {left} seconds.",
+                "{} Declined automatically in {left} seconds.",
                 if p.access == "control" { "They will see your screen and can use your keyboard and mouse." } else { "They will see your screen." }
             ))),
         ),
@@ -1038,18 +1030,18 @@ fn consent(v: &HostView, cx: &mut Cx<Msg>, p: &Prompt) -> Node {
         let mut g = div().class("grid gap-2");
         if p.clipboard {
             cx.on_click(&clipboard, Msg::ConsentClipboard(p.id.clone()));
-            g = g.child(keyed(&clipboard, Checkbox::new("Allow clipboard").checked(c.clipboard).render()));
+            g = g.child(keyed(&clipboard, Checkbox::new("Allow copy and paste").checked(c.clipboard).render()));
         }
         if p.elevated {
             cx.on_click(&elevated, Msg::ConsentElevated(p.id.clone()));
-            g = g.child(keyed(&elevated, Checkbox::new("Allow input in administrator windows").checked(c.elevated).render()));
+            g = g.child(keyed(&elevated, Checkbox::new("Allow administrator windows").checked(c.elevated).render()));
         }
         kids.push(g.into());
     }
     if !c.error.is_empty() {
         kids.push(el("p").class("m-0 text-sm text-kumo-danger").text(c.error.clone()).into());
     }
-    kids.push(dialog_actions(vec![btn(&refuse, button("Refuse")), btn(&allow, primary("Allow"))]));
+    kids.push(dialog_actions(vec![btn(&refuse, button("Decline")), btn(&allow, primary("Approve"))]));
     dialog(cx, &key("dialog"), DialogSize::Base, DIALOG, Some(Msg::ConsentAnswer(p.id.clone(), false)), kids)
 }
 
@@ -1080,16 +1072,24 @@ fn release_notes(markdown: &str) -> Node {
             notes::Block::Heading(t) => el("h4").class("m-0 pt-1 text-base font-semibold").children(note_text(&t)),
             notes::Block::Paragraph(t) => el("p").class("m-0").children(note_text(&t)),
             notes::Block::List(items) => el("ul")
-                .class("m-0 grid gap-1 pl-5")
-                .children(items.iter().map(|i| el("li").children(note_text(i)))),
+                .class("m-0 grid gap-1 pl-1")
+                .children(items.iter().map(|i| {
+                    // The dot is drawn: list markers aren't.
+                    el("li")
+                        .class("flex gap-2.5")
+                        .child(span().attr("aria-hidden", "true").class("flex h-lh shrink-0 items-center").child(span().class("size-1 rounded-full bg-kumo-contrast")))
+                        .child(div().class("min-w-0 flex-1").children(note_text(i)))
+                })),
         });
     }
     d.into()
 }
 
+/// What an update brings, with the one question about it.
 fn update_log(v: &HostView, cx: &mut Cx<Msg>) -> Node {
     let u = &v.updates;
     let latest = u.shown.first();
+    let several = u.shown.len() > 1;
     let installable = v.updates.check.as_ref().is_some_and(|c| c.installable == Some(true));
     cx.scroll("release-log");
     let mut log = el("div").attr("data-key", "release-log").class("max-h-[min(50vh,380px)] overflow-y-auto rounded-lg bg-kumo-recessed ring ring-kumo-line");
@@ -1100,9 +1100,10 @@ fn update_log(v: &HostView, cx: &mut Cx<Msg>) -> Node {
                 .child(
                     div()
                         .class("flex flex-wrap items-center gap-2")
-                        .child(el("h3").class("m-0 text-base font-semibold text-kumo-default").text(r.name.clone()))
-                        .child_opt((i == 0).then(|| Badge::new("Latest").variant(BadgeVariant::Info).render()))
-                        .child(div().class("flex-1"))
+                        // One alone is the version in the title.
+                        .child_opt(several.then(|| el("h3").class("m-0 text-base font-semibold text-kumo-default").text(r.name.clone())))
+                        .child_opt((several && i == 0).then(|| Badge::new("Latest").variant(BadgeVariant::Info).render()))
+                        .child_opt(several.then(|| div().class("flex-1")))
                         .child_opt(r.published_at.as_deref().and_then(format_date).map(|d| span().class("text-sm text-kumo-subtle").text(d))),
                 )
                 .child(release_notes(&r.notes)),
@@ -1110,7 +1111,7 @@ fn update_log(v: &HostView, cx: &mut Cx<Msg>) -> Node {
     }
     cx.on_click("log-github", Msg::OpenRelease);
     cx.on_click("log-close", Msg::LogOpen(false));
-    cx.on_click("log-update", Msg::ConfirmOpen(true));
+    cx.on_click("log-update", Msg::InstallLatest);
     let mut actions = div().class("flex flex-wrap items-center gap-2");
     if latest.is_some() {
         actions = actions.child(btn("log-github", button("View on GitHub").variant(ButtonVariant::Ghost)));
@@ -1126,46 +1127,40 @@ fn update_log(v: &HostView, cx: &mut Cx<Msg>) -> Node {
         DIALOG,
         Some(Msg::LogOpen(false)),
         vec![
-            dialog_title(&latest.map_or("Update available".into(), |r| format!("Remote Connect {} is available", r.version))),
+            dialog_heading(&latest.map_or("Update Remote Connect?".into(), |r| format!("Update to {}?", r.version)), v.in_use().then(|| text(RESTARTS))),
             log.into(),
             actions.into(),
         ],
     )
 }
 
+/// Asks about the level that was picked, and says what it allows.
 fn level_dialog(v: &HostView, cx: &mut Cx<Msg>) -> Node {
-    let s = v.status.as_ref();
-    let current = s.map_or("control", |s| s.level.as_str());
-    let waiting = s.filter(|s| s.level_saved != s.level).map_or(current, |s| s.level_saved.as_str());
-    let occupied = s.is_some_and(|s| s.occupied);
-    let same = v.level.choice == waiting && !s.is_some_and(Status::narrowed);
-    let raises = level_rank(&v.level.choice) >= level_rank(waiting);
-    let r = Radio::new(LEVELS.iter().map(|(val, label, hint)| RadioItem::new(*label, *val).description(*hint)).collect()).appearance(RadioAppearance::Card).value(&v.level.choice);
-    let n = remote_ui::radio(cx, "level", r, |i| Msg::LevelChoice(LEVELS[i].0));
+    let choice = v.level.choice.as_str();
+    let raises = v.level_raises();
+    let label = level_label(choice);
+    let (title, does) = if raises { (format!("Allow {label}?"), "Allow") } else { (format!("Change to {label}?"), "Change") };
+    let mut says = level_hint(choice).to_string();
+    if raises {
+        says.push_str(" Applies when Remote Connect restarts.");
+    } else if v.in_use() {
+        says.push_str(" It applies at once and ends connections it doesn't allow.");
+    }
+    // Someone may have connected since it opened. The host refuses the same.
+    let refused = !v.level_pickable(choice);
     cx.on_click("level-cancel", Msg::LevelCancel);
-    cx.on_click("level-save", Msg::LevelChange);
+    if !refused {
+        cx.on_click("level-save", Msg::LevelChange);
+    }
     dialog(
         cx,
         "level-dialog",
-        DialogSize::Lg,
+        DialogSize::Base,
         DIALOG,
         Some(Msg::LevelCancel),
         vec![
-            dialog_heading(
-                "What may people do on this computer?",
-                Some(text(if same && waiting != current {
-                    "This is saved already and applies after Remote Connect restarts."
-                } else if occupied {
-                    "While someone is connected you can only choose a lower level. It applies at once and ends connections it doesn't allow."
-                } else {
-                    "This applies to everyone who connects. A lower level applies at once, a higher one after Remote Connect restarts."
-                })),
-            ),
-            n,
-            dialog_actions(vec![
-                btn("level-cancel", button("Cancel")),
-                btn("level-save", primary("Change").loading(v.level.busy).disabled(same || (occupied && raises))),
-            ]),
+            dialog_heading(&title, Some(text(says))),
+            dialog_actions(vec![btn("level-cancel", button("Cancel")), btn("level-save", primary(does).loading(v.level.busy).disabled(refused))]),
         ],
     )
 }
@@ -1250,7 +1245,7 @@ fn edit_dialog(v: &HostView, cx: &mut Cx<Msg>) -> Node {
         .child(div().class("relative z-[1] flex shrink-0 items-center gap-1.5 text-kumo-subtle text-base order-1 pl-0 pr-1").child(btn("edit-restore", restore)));
     let mut name_field = div()
         .class("grid gap-2")
-        .child(el("label").class("m-0 text-base font-medium text-kumo-default select-none").child(span().class("inline-flex items-center gap-1").child(required("Name"))))
+        .child(el("label").class("m-0 text-base font-medium text-kumo-default select-none").child(span().class("inline-flex items-center gap-1").text("Name")))
         .child(group);
     if let Some(err) = error {
         name_field = name_field.child(div().attr("role", "alert").class("text-sm leading-snug text-kumo-danger col-span-full basis-full").text(err));
@@ -1296,7 +1291,7 @@ fn edit_dialog(v: &HostView, cx: &mut Cx<Msg>) -> Node {
             el("form")
                 .class("grid gap-5")
                 .child(name_field)
-                .child(div().class("grid gap-1.5").child(span().class("text-sm font-medium text-kumo-default").child(required("Icon"))).child(grid))
+                .child(div().class("grid gap-1.5").child(span().class("text-sm font-medium text-kumo-default").text("Icon")).child(grid))
                 .into(),
             dialog_actions(vec![btn("edit-cancel", button("Cancel")), btn("edit-save", primary("Save").loading(e.saving))]),
         ],

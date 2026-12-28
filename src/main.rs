@@ -25,6 +25,7 @@ mod secure_desktop;
 mod settings;
 mod rt;
 mod shell;
+mod steps;
 mod consent;
 mod pairing_code;
 mod terminal;
@@ -368,7 +369,7 @@ impl Host {
         self.bridge.lock().unwrap().clone()
     }
 
-    /// Ends any stream and drops the dashboard link now. It stays down until Reconnect.
+    /// Ends any stream and drops the dashboard link now. It stays down until Start.
     fn disconnect(&self) {
         self.paused.store(true, Ordering::SeqCst);
         if let Some(b) = self.current() {
@@ -501,8 +502,11 @@ fn finish_setup(host: &Host) -> Result<Status, String> {
     Ok(host.status())
 }
 
-/// Start and Stop. Stopping ends everything at once, and stays on for this run even when it can't be saved.
+/// Start and Stop. Start also connects to the dashboard again after `remote-connect disconnect`. Stopping ends everything
+/// at once, and stays on for this run even when it can't be saved.
 fn set_connections(host: &Host, enabled: bool) -> Result<Status, String> {
+    let held = enabled && host.paused.load(Ordering::SeqCst);
+    if held { host.reconnect()?; }
     let before = settings::stopped();
     settings::set_stopped(!enabled);
     let change = || {
@@ -517,6 +521,8 @@ fn set_connections(host: &Host, enabled: bool) -> Result<Status, String> {
         if enabled {
             settings::set_stopped(before);
             if let Some(bridge) = host.current().filter(|_| before) { let _ = bridge.enable(false); }
+            // It didn't start, so the link stays down as it was.
+            if held { host.disconnect(); }
             return Err(error);
         }
         host.settings.lock().unwrap().allow_connections = false;
@@ -554,10 +560,11 @@ fn end_participant(host: &Host, id: String) -> Result<Status, String> {
     Ok(host.status())
 }
 
-/// Disconnect now: ends any stream and drops the dashboard link until Reconnect.
-fn disconnect(host: &Host) -> Status {
+/// Disconnect now: ends any stream and drops the dashboard link until Start. It is a Stop too, which is saved: the
+/// window says Stopped, so a restart or an update must not let anyone in.
+fn disconnect(host: &Host) -> Result<Status, String> {
     host.disconnect();
-    host.status()
+    set_connections(host, false)
 }
 
 fn reconnect(host: &Host) -> Result<Status, String> {
@@ -660,7 +667,6 @@ pub fn tray_power(power: tray::Power) {
     let (done, failure) = match power {
         tray::Power::Stop => (set_connections(host, false), "Couldn't stop"),
         tray::Power::Start => (set_connections(host, true), "Couldn't start"),
-        tray::Power::Reconnect => (reconnect(host), "Couldn't reconnect"),
         tray::Power::Open => return,
     };
     if let Err(error) = done { tray::notify(failure.into(), error); }
@@ -909,6 +915,27 @@ async fn answer_level_offer(host: &Host, apply: bool) -> Result<Status, String> 
     Ok(host.status())
 }
 
+/// Starts this app again, so a level that waits for that applies. The new copy reads the level as at every launch, never
+/// more than an administrator allowed (level::init). `confirmed`: the person here accepted that connections end.
+fn restart_app(host: &Host, confirmed: bool) -> Result<(), String> {
+    may_restart(host.occupied(), confirmed, virtual_display::changing())?;
+    // The new copy reads this from the file, and an earlier Stop may not have reached it.
+    if settings::stopped() {
+        let saved = host.settings.lock().unwrap().clone();
+        host.save(Settings { allow_connections: false, ..saved }).map_err(|e| format!("Stopped couldn't be saved, and a restart would let people connect again: {e}"))?;
+    }
+    let exe = std::env::current_exe().map_err(|_| "Cannot locate Remote Connect.")?;
+    tray::successor(&exe).spawn().map_err(|_| "Windows couldn't start Remote Connect again. Close it from the notification area, then open it.")?;
+    shell::exit();
+    Ok(())
+}
+
+fn may_restart(occupied: bool, confirmed: bool, changing_display: bool) -> Result<(), String> {
+    if occupied && !confirmed { return Err("Someone just connected. Choose Restart now again to end their connection.".into()); }
+    if changing_display { return Err("A virtual display is being changed. Try again in a moment.".into()); }
+    Ok(())
+}
+
 /// Re-reads the level and hands the result to the stream now running, if any.
 fn apply_level(host: &Host) {
     level::refresh();
@@ -948,16 +975,16 @@ async fn run_checks(host: &Host) -> Result<Vec<checks::Check>, String> {
     {
         root.fix = Some(checks::RECONNECT);
     }
-    let offers = host.verified.lock().unwrap();
-    let update = (offers.started > 0).then(|| !offers.installers.is_empty());
-    drop(offers);
     let facts = checks::Facts {
         has_dashboard: status.dashboard.is_some(), paired: status.link.paired, connected: status.link.connected, held: status.held,
         running: status.link.running, problem: status.link.problem.clone(),
         engine_present: bridge::engine_path().is_ok_and(|p| p.is_file()), encoders: bridge::encoders_found(),
-        driver: vdd::vdd_status(), level: status.level, level_saved: status.level_saved, update,
+        driver: vdd::vdd_status(), level: status.level, level_saved: status.level_saved,
     };
     found.extend(checks::local(&facts, reach));
+    // What the names are, before they are taken out of the logs.
+    report::remember(&status);
+    for c in &mut found { c.log = steps::finish(std::mem::take(&mut c.log), &c.detail); }
     Ok(found)
 }
 
@@ -966,9 +993,9 @@ async fn run_checks(host: &Host) -> Result<Vec<checks::Check>, String> {
 async fn apply_fix(host: &Host, id: String) -> Result<Status, String> {
     match id.as_str() {
         "reconnect" => {
-            // Never undoes Disconnect: only Reconnect under Access does.
+            // Never undoes a disconnect made here: only Start does.
             if host.paused.load(Ordering::SeqCst) {
-                return Err("Disconnected on this computer. Choose Reconnect in Remote Connect first.".into());
+                return Err("Stopped on this computer. Choose Start on Home first.".into());
             }
             host.reconnect()?;
             if let Some(bridge) = host.current() { bridge.hold(false); }
@@ -1340,6 +1367,20 @@ fn access_words(access: Option<&str>) -> &'static str {
     }
 }
 
+/// Who joined to watch, for a notification's title.
+fn watching(joined: &[String]) -> Option<String> {
+    match joined {
+        [] => None,
+        [one] => Some(format!("{} is watching", titled(one))),
+        [rest @ .., last] => Some(format!("{} and {} are watching", rest.iter().map(|n| titled(n)).collect::<Vec<_>>().join(", "), titled(last))),
+    }
+}
+
+/// A name in a notification's title, short enough to leave room for what happened.
+fn titled(name: &str) -> String {
+    if name.chars().count() <= 40 { name.into() } else { name.chars().take(39).chain(['…']).collect() }
+}
+
 /// Keeps the window, the tray icon and the power request in step with what changes, and tells the person here when
 /// someone starts or stops viewing. Waits for `changed`: nothing runs on a timer.
 fn watch() {
@@ -1366,17 +1407,17 @@ fn watch() {
                     // A stream that restarts for the same person is no news. Someone else taking over is.
                     if notify && shown.streaming && last.as_ref().is_none_or(|l| !l.streaming || l.viewer != shown.viewer) {
                         let who = shown.viewer.clone().unwrap_or_else(|| "Someone".into());
-                        tray::notify("Someone is viewing this computer".into(), format!("{who} connected. {}", access_words(link.access.as_deref())));
+                        tray::notify(format!("{} connected", titled(&who)), access_words(link.access.as_deref()).into());
                         shell::attention(false);
                     } else if notify && was && !shown.streaming {
-                        tray::notify("Viewing ended".into(), "No one is viewing this computer now.".into());
+                        tray::notify("Viewing ended".into(), String::new());
                     }
                     // Someone joined a running session as a viewer.
                     if notify && was && shown.streaming {
                         let before = last.as_ref().map(|l| l.watching.clone()).unwrap_or_default();
                         let joined: Vec<_> = shown.watching.iter().filter(|n| !before.contains(n)).cloned().collect();
-                        if !joined.is_empty() {
-                            tray::notify("Someone else is watching".into(), format!("{} joined as a viewer. You can disconnect anyone from Remote Connect.", joined.join(", ")));
+                        if let Some(title) = watching(&joined) {
+                            tray::notify(title, format!("You can disconnect anyone in {}.", channel::display_name()));
                         }
                     }
                     // Always said, whatever the notification setting: a terminal can do anything this Windows user can.
@@ -1386,7 +1427,7 @@ fn watch() {
                             format!("{who} opened a terminal on this computer. It can do anything your Windows account can. End it in {}.", channel::display_name()));
                         shell::attention(true);
                     } else if had_terminal && shown.terminal.is_none() && notify {
-                        tray::notify("Terminal ended".into(), "No terminal is open on this computer now.".into());
+                        tray::notify("Terminal ended".into(), String::new());
                     }
                     last = Some(shown);
                 }
@@ -1418,7 +1459,7 @@ fn dispatch(host: &'static Host, cmd: &str, a: Value) -> Result<Value, String> {
         "unpair" => reply(unpair(host)),
         "set_startup" => reply(set_startup(host, arg(&a, "enabled")?)),
         "end_participant" => reply(end_participant(host, arg(&a, "id")?)),
-        "disconnect" => reply(Ok(disconnect(host))),
+        "disconnect" => reply(disconnect(host)),
         "reconnect" => reply(reconnect(host)),
         "save_settings" => reply(save_settings(host, arg(&a, "settings")?)),
         "set_power_permission" => reply(set_power_permission(host, arg(&a, "enabled")?)),
@@ -1438,6 +1479,7 @@ fn dispatch(host: &'static Host, cmd: &str, a: Value) -> Result<Value, String> {
         "take_pair_link" => reply(take_pair_link()),
         "dismiss_level_notice" => reply(dismiss_level_notice(host)),
         "set_level" => reply(rt::block_on(set_level(host, arg(&a, "level")?))),
+        "restart_app" => reply(restart_app(host, arg(&a, "confirmed")?)),
         "set_permission_prompts" => reply(rt::block_on(uac::set_helper(host, arg(&a, "enabled")?))),
         "set_lock_screen" => reply(rt::block_on(uac::set_lock_screen(host, arg(&a, "enabled")?))),
         "lock_level" => reply(rt::block_on(lock_level(host))),
@@ -1494,6 +1536,7 @@ fn main() {
     if std::env::args().skip(1).eq([UNPAIR_ARG.to_string()]) {
         return unpair_for_uninstall();
     }
+    tray::wait_for_predecessor(std::env::args().skip(1));
     let minimized = std::env::args().any(|a| a == MINIMIZED_ARG);
     // A remote-host:// link from Windows: the running copy gets it if there is one, this one keeps it otherwise.
     let link = deeplink::from_args(std::env::args().skip(1));
@@ -1547,7 +1590,7 @@ fn main() {
         let lost = level::lost(level::current(), terminal::switched_on(d), elevated);
         if level::first_launch_notice(d, existing, !lost.is_empty()) {
             tray::notify("Remote Connect now limits what people may do here".into(),
-                format!("This computer allows {} at most, so {} are off. Open Remote Connect to allow administrative control.",
+                format!("This computer allows {} at most, so {} are off. Open Remote Connect to allow Administrative.",
                     if level::current() == level::Level::View { "View only" } else { "Control" }, lost.join(" and ")));
         }
     }
@@ -1618,6 +1661,22 @@ mod tests {
     }
 
     #[test]
+    fn a_restart_ends_a_connection_only_when_that_was_confirmed() {
+        assert!(may_restart(false, false, false).is_ok() && may_restart(true, true, false).is_ok());
+        assert!(may_restart(true, false, false).unwrap_err().contains("Someone just connected"));
+        assert!(may_restart(false, true, true).unwrap_err().contains("virtual display"));
+    }
+
+    #[test]
+    fn a_notification_names_who_joined_to_watch() {
+        let who = |names: &[&str]| watching(&names.iter().map(|n| n.to_string()).collect::<Vec<_>>());
+        assert_eq!(who(&[]), None);
+        assert_eq!(who(&["Ada"]).as_deref(), Some("Ada is watching"));
+        assert_eq!(who(&["Ada", "Bo", "Cy"]).as_deref(), Some("Ada, Bo and Cy are watching"));
+        assert_eq!(who(&["N".repeat(80).as_str()]).unwrap(), format!("{}… is watching", "N".repeat(39)));
+    }
+
+    #[test]
     fn a_report_explains_the_problem_and_names_nobody() {
         let mut link = bridge::LinkState::default();
         link.viewer = Some("Zelda Vyewer".into());
@@ -1642,7 +1701,7 @@ mod tests {
             ask_first: false, temporary: false, level_notice: vec![],
         };
         report::remember(&status);
-        let check = |id, title, status, detail: &str| checks::Check { id, area: "Dashboard", title, status, detail: detail.into(), fix: None };
+        let check = |id, title, status, detail: &str| checks::Check { id, area: "Dashboard", title, status, detail: detail.into(), log: vec![], fix: None };
         let found = [
             check("dashboard-dns", "Find the dashboard", checks::Outcome::Fail, "zeldahost can't be found."),
             check("engine", "Streaming engine", checks::Outcome::Pass, "Installed."),

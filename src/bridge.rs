@@ -418,7 +418,7 @@ impl Bridge {
         let mut s = self.state.lock().unwrap();
         if enabled {
             if *self.hold.borrow() {
-                return Err("Reconnect to the dashboard first.".into());
+                return Err("Choose Start first.".into());
             }
             engine_path()?;
         }
@@ -482,7 +482,7 @@ impl Bridge {
             let _ = task.await;
         }
         if *self.hold.borrow() {
-            return Err("Reconnect to the dashboard before pairing.".into());
+            return Err("Choose Start before pairing.".into());
         }
         if self.revocations.active(&self.origin).is_some() {
             return Err("This computer is already paired. Remove it in the dashboard to pair again.".into());

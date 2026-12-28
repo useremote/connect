@@ -1,5 +1,5 @@
-//! What the Settings page promises: every setting has an info button that opens a popup and changes nothing, and
-//! updates are looked for only when the person lets the app.
+//! What the Settings page promises: an info button opens a popup and changes nothing, and updates are looked for only
+//! when the person lets the app.
 
 mod fixtures;
 use fixtures::Harness;
@@ -72,7 +72,7 @@ fn infos(n: &Laid, out: &mut Vec<String>) {
 }
 
 #[test]
-fn every_setting_has_an_info_named_after_it() {
+fn every_info_belongs_to_the_setting_it_is_named_after() {
     let mut shown = std::collections::BTreeSet::new();
     for flags in ["", "admin", "admin+streaming", "view", "offline"] {
         let mut h = all(flags);
@@ -92,8 +92,8 @@ fn every_setting_has_an_info_named_after_it() {
                 continue;
             }
             settings += 1;
-            assert_eq!(keys.len(), 1, "{flags}: not one info button in {text:?}");
-            let i = info::find(&keys[0]).unwrap();
+            assert!(keys.len() <= 1, "{flags}: more than one info button in {text:?}");
+            let Some(i) = keys.first().map(|k| info::find(k).unwrap()) else { continue };
             assert!(text.starts_with(i.name), "{flags}: {:?} is not how {text:?} starts", i.name);
             let name = format!("About {}", i.name);
             assert_eq!(tree.nodes.iter().filter(|(_, n)| n.label() == Some(name.as_str())).count(), 1, "{flags}: {name}");
@@ -113,7 +113,7 @@ fn every_setting_has_an_info_named_after_it() {
 fn an_info_opens_over_the_page_and_changes_nothing() {
     let mut h = all("streaming");
     let sent = h.host.calls.lock().unwrap().len();
-    for i in info::INFO.iter().filter(|i| ["startup", "notify", "terminal", "wake"].contains(&i.key)) {
+    for i in info::INFO.iter().filter(|i| ["ask-first", "terminal", "driver"].contains(&i.key)) {
         let button = format!("info-{}", i.key);
         for close in ["escape", "close"] {
             click(&mut h, &button);
@@ -164,6 +164,18 @@ fn updates_are_looked_for_only_when_allowed_or_asked() {
     assert!(!calls.iter().any(|(c, _)| c == "install_update"));
 }
 
+/// Waking can't be changed here, so it is only mentioned when it can't work.
+#[test]
+fn waking_is_mentioned_only_when_it_cannot_work() {
+    let says = |flags: &str| {
+        let mut text = String::new();
+        words(all(flags).ui.laid().unwrap(), &mut text);
+        text
+    };
+    assert!(!says("").contains("wake this computer"));
+    let text = says("nowake");
+    assert!(text.contains("The dashboard can't wake this computer\n") && text.contains("It isn't connected to a network by cable or Wi-Fi.\n"), "{text}");
+}
 
 /// Both pages at each size and theme, to look at. Draws only when REMOTE_PARITY_OUT names a folder.
 #[test]
@@ -184,7 +196,7 @@ fn settings_draws_to_look_at() {
                     h.ui.scroll_to("main-settings", 5000.0);
                 }
                 if state == "info" {
-                    h.send(Msg::Info(Some("startup")));
+                    h.send(Msg::Info(Some("ask-first")));
                 }
                 std::fs::write(out.join(format!("{theme}-{size}-{state}.png")), h.png_at(w, h_)).unwrap();
             }

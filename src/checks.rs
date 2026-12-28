@@ -1,10 +1,11 @@
 //! Run tests and Fix issues in the window: what stands between this computer and its dashboard, and the repairs
 //! the person here can make. Every result has the shape the dashboard and Remote Server use too:
-//! `{ id, area, title, status: pass|warn|fail|skip, detail, fix?: { id, label, needsConfirmation, needsAdmin } }`.
+//! `{ id, area, title, status: pass|warn|fail|skip, detail, log, fix?: { id, label, needsConfirmation, needsAdmin } }`.
+//! `log` is what the test really did (steps.rs), one line each.
 //!
 //! The tests only read: they resolve and connect to the dashboard (a TLS handshake, and one request without
 //! credentials whose answer names the time), and look at this app's own state. Fixes change only this computer, and those that end something ask first in the window.
-use crate::{level::Level, tls};
+use crate::{level::Level, steps, tls};
 use serde::Serialize;
 use std::{
     net::{TcpStream, ToSocketAddrs},
@@ -38,16 +39,19 @@ pub struct Check {
     pub title: &'static str,
     pub status: Outcome,
     pub detail: String,
+    pub log: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fix: Option<Fix>,
 }
 
 fn check(id: &'static str, area: &'static str, title: &'static str, status: Outcome, detail: impl Into<String>) -> Check {
-    Check { id, area, title, status, detail: detail.into(), fix: None }
+    Check { id, area, title, status, detail: detail.into(), log: vec![], fix: None }
 }
 
 pub const RECONNECT: Fix = Fix { id: "reconnect", label: "Reconnect", needs_confirmation: false, needs_admin: false };
 pub const RESTART_ENGINE: Fix = Fix { id: "restart-engine", label: "Restart sharing", needs_confirmation: false, needs_admin: false };
+/// Not for `apply_fix`: the window asks first while someone is connected, then calls `restart_app`.
+pub const RESTART: Fix = Fix { id: "restart", label: "Restart now", needs_confirmation: true, needs_admin: false };
 pub const CLEAR_PAIRING: Fix = Fix { id: "clear-pairing", label: "Forget this pairing", needs_confirmation: true, needs_admin: false };
 
 /// What the dashboard check found, for the checks that depend on it.
@@ -66,9 +70,9 @@ pub async fn dashboard(origin: Option<&str>, pin: Option<&str>, paired: bool) ->
     use crate::reachability::{Finding, probe};
     const AREA: &str = "Dashboard";
     let Some(origin) = origin else {
-        return (vec![check("dashboard-address", AREA, "Dashboard address", Outcome::Warn, "No dashboard chosen yet. Select Pair to find yours.")], Reach::Unknown);
+        return (vec![check("dashboard-address", AREA, "Dashboard address", Outcome::Warn, "No dashboard chosen yet. Choose Pair to find yours.")], Reach::Unknown);
     };
-    let probe = probe(origin, pin).await;
+    let (probe, log) = steps::recorded(probe(origin, pin)).await;
     let (id, title, outcome, reach) = match &probe.finding {
         Finding::InvalidAddress => ("dashboard-address", "Dashboard address", Outcome::Fail, Reach::Unreachable),
         Finding::DnsMissing | Finding::DnsUnavailable => ("dashboard-dns", "Find the dashboard", Outcome::Fail, Reach::Unreachable),
@@ -80,7 +84,7 @@ pub async fn dashboard(origin: Option<&str>, pin: Option<&str>, paired: bool) ->
         Finding::Reached => ("dashboard-tcp", "Connect to the dashboard", Outcome::Pass, Reach::Reached),
         _ => ("dashboard-tcp", "Connect to the dashboard", Outcome::Fail, Reach::Unreachable),
     };
-    let mut result = check(id, AREA, title, outcome, probe.detail());
+    let mut result = Check { log, ..check(id, AREA, title, outcome, probe.detail()) };
     if reach == Reach::WrongKey { result.fix = Some(CLEAR_PAIRING); }
     (vec![result], reach)
 }
@@ -174,18 +178,38 @@ pub struct Facts {
     pub driver: &'static str,
     pub level: Level,
     pub level_saved: Level,
-    /// Whether the last update check offered an update: None before any check.
-    pub update: Option<bool>,
+}
+
+/// What the local checks looked at. Most only read what this app already knows, and say so.
+fn looked_at(id: &str, f: &Facts) -> Vec<String> {
+    match id {
+        "credential" => vec![format!("Already known: {}", if f.paired { "paired" } else { "not paired" })],
+        "link" => vec![format!("Already known: {}", match (f.paired, f.held, f.connected) {
+            (false, ..) => "not paired",
+            (_, true, _) => "stopped on this computer",
+            (.., true) => "connected",
+            _ => "not connected",
+        })],
+        "engine" if !f.engine_present => vec!["Look for remote-engine.exe: not there".into()],
+        "engine" => vec!["Look for remote-engine.exe: found".into(), "$ remote-engine.exe probe".into(), format!("  Run once when Remote Connect started, not in this test. {}", match f.encoders {
+            Some(true) => "It found a video encoder",
+            Some(false) => "It found no video encoder",
+            None => "No answer so far",
+        })],
+        "virtual-display" => vec![format!("Ask Windows for the display driver: {}", f.driver.replace('_', " "))],
+        "level" => vec![format!("Read host-policy.json and host-level.json: {}", f.level_saved.name())],
+        _ => vec![],
+    }
 }
 
 pub fn local(f: &Facts, reach: Reach) -> Vec<Check> {
     let mut out = Vec::new();
     out.push(if f.paired {
-        check("credential", "Pairing", "Paired", Outcome::Pass, "This computer has its credential for the dashboard.")
+        check("credential", "Pairing", "Pairing", Outcome::Pass, "This computer has its credential for the dashboard.")
     } else if f.has_dashboard {
-        check("credential", "Pairing", "Paired", Outcome::Warn, "This computer isn't paired. Select Pair on Home.")
+        check("credential", "Pairing", "Pairing", Outcome::Warn, "This computer isn't paired. Choose Pair on Home.")
     } else {
-        check("credential", "Pairing", "Paired", Outcome::Skip, "Choose a dashboard first.")
+        check("credential", "Pairing", "Pairing", Outcome::Skip, "Choose a dashboard first.")
     });
     // Paired, but the dashboard can't be reached: the person here may want to start over. A changed key offers the
     // same fix on the dashboard check itself.
@@ -198,8 +222,8 @@ pub fn local(f: &Facts, reach: Reach) -> Vec<Check> {
         out.push(if !f.paired {
             check("link", "Dashboard", "Link to the dashboard", Outcome::Skip, "Not paired.")
         } else if f.held {
-            // Someone here chose Disconnect: Fix issues never undoes it.
-            check("link", "Dashboard", "Link to the dashboard", Outcome::Warn, "Disconnected on this computer. Choose Reconnect in Remote Connect.")
+            // Someone here ended the link: Fix issues never undoes it.
+            check("link", "Dashboard", "Link to the dashboard", Outcome::Warn, "Stopped on this computer. Choose Start on Home.")
         } else if f.connected {
             check("link", "Dashboard", "Link to the dashboard", Outcome::Pass, "Connected.")
         } else {
@@ -230,18 +254,12 @@ pub fn local(f: &Facts, reach: Reach) -> Vec<Check> {
         Level::Control => "Control",
         Level::Administrative => "Administrative",
     };
-    out.push(if f.level_saved > f.level {
-        check("level", "Access", "What people may do here", Outcome::Warn, format!("{level} now. Restart Remote Connect to apply the level an administrator chose."))
-    } else {
-        check("level", "Access", "What people may do here", Outcome::Pass, format!("{level} at most, set by an administrator of this computer."))
-    });
-    out.push(match f.update {
-        Some(true) => check("update", "App", "Updates", Outcome::Warn, "An update is available. Install it from Settings."),
-        Some(false) => check("update", "App", "Updates", Outcome::Pass, "Up to date."),
-        None => check("update", "App", "Updates", Outcome::Skip, "Not checked yet. Check in Settings."),
-    });
-    out.push(check("outbound", "Network", "Incoming connections", Outcome::Pass,
-        "None needed. This computer only connects out to the dashboard and opens no port."));
+    // Only while it waits: otherwise there is nothing to test, and Home shows the level.
+    if f.level_saved > f.level {
+        out.push(Check { fix: Some(RESTART), ..check("level", "Access", "What people may do here", Outcome::Warn,
+            format!("{level} now. Restart Remote Connect to apply the level an administrator chose.")) });
+    }
+    for c in &mut out { c.log = looked_at(c.id, f); }
     out
 }
 
@@ -251,7 +269,7 @@ mod tests {
 
     fn facts() -> Facts {
         Facts { has_dashboard: true, paired: true, connected: true, held: false, running: false, problem: None, engine_present: true,
-            encoders: Some(true), driver: "installed", level: Level::Control, level_saved: Level::Control, update: Some(false) }
+            encoders: Some(true), driver: "installed", level: Level::Control, level_saved: Level::Control }
     }
 
     fn find<'a>(checks: &'a [Check], id: &str) -> &'a Check {
@@ -263,7 +281,9 @@ mod tests {
         let checks = local(&facts(), Reach::Reached);
         assert!(checks.iter().all(|c| c.status == Outcome::Pass && c.fix.is_none()), "{checks:?}");
         let ids: Vec<_> = checks.iter().map(|c| c.id).collect();
-        assert_eq!(ids, ["credential", "link", "engine", "virtual-display", "level", "update", "outbound"]);
+        assert_eq!(ids, ["credential", "link", "engine", "virtual-display"]);
+        assert!(checks.iter().all(|c| !c.log.is_empty()), "each says what it looked at: {checks:?}");
+        assert_eq!(find(&checks, "credential").log, ["Already known: paired"], "nothing was tested just now");
     }
 
     #[test]
@@ -277,7 +297,8 @@ mod tests {
         let checks = local(&Facts { encoders: Some(false), running: true, ..facts() }, Reach::Reached);
         assert_eq!(find(&checks, "engine").fix, Some(RESTART_ENGINE));
         let checks = local(&Facts { level_saved: Level::Administrative, ..facts() }, Reach::Reached);
-        assert_eq!(find(&checks, "level").status, Outcome::Warn);
+        assert_eq!((find(&checks, "level").status, find(&checks, "level").fix.as_ref()), (Outcome::Warn, Some(&RESTART)));
+        assert_eq!(find(&checks, "level").log, ["Read host-policy.json and host-level.json: administrative"]);
     }
 
     #[test]
@@ -320,6 +341,7 @@ mod tests {
         let (checks, reach) = dashboard(Some("https://127.0.0.1:1"), None, true).await;
         assert_eq!(reach, Reach::Unreachable);
         assert_eq!(find(&checks, "dashboard-tcp").status, Outcome::Fail);
+        assert!(find(&checks, "dashboard-tcp").log.iter().any(|l| l.starts_with("Connect to 127.0.0.1, port 1: ")), "{checks:?}");
         let (checks, _) = dashboard(Some("https://name.invalid"), None, false).await;
         assert_eq!(find(&checks, "dashboard-dns").status, Outcome::Fail);
     }

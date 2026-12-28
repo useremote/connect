@@ -33,8 +33,6 @@ pub fn present() -> bool {
 pub enum Power {
     Stop,
     Start,
-    /// Start after Disconnect, as in the window.
-    Reconnect,
     /// Start can't work now, or asks first: the window says why and what to do.
     #[default]
     Open,
@@ -59,6 +57,8 @@ pub struct Shown {
     pub held: bool,
     pub paired: bool,
     pub connected: bool,
+    /// The last try to reach the dashboard failed, and no new one runs yet.
+    pub unreachable: bool,
     pub running: bool,
     pub streaming: bool,
     pub viewer: Option<String>,
@@ -87,14 +87,18 @@ impl Shown {
                 n => format!("{who} and {n} others are viewing this computer"),
             };
         }
+        // The same words as the window's status (view.rs `state`).
         if self.held {
-            return "Disconnected here. Open to reconnect".into();
+            return "Stopped".into();
         }
         if !self.paired {
             return "Not paired".into();
         }
+        if !self.allowed {
+            return "Stopped".into();
+        }
         if !self.connected {
-            return "Reconnecting to the dashboard".into();
+            return if self.unreachable { "Not reachable" } else { "Connecting" }.into();
         }
         match (self.running, self.ask_first) {
             (true, true) => "Running, asks before each connection".into(),
@@ -108,7 +112,7 @@ impl Shown {
     pub fn power(&self) -> Power {
         let here = self.streaming || self.terminal.is_some() || self.asking;
         if self.held {
-            Power::Reconnect
+            Power::Start
         } else if !self.paired {
             Power::Open
         } else if self.allowed && (self.connected || here) {
@@ -354,8 +358,9 @@ impl Drop for Privacy {
     fn drop(&mut self) { self.restore(); }
 }
 
-/// A Windows notification. Shown under the installer's Start Menu shortcut, which carries the app id; a copy run
-/// without the installer may not show it. Never blocks the caller, and failing to show is not an error.
+/// A Windows notification: a title, and a line under it unless that is empty. Shown under the installer's Start Menu
+/// shortcut, which carries the app id; a copy run without the installer may not show it. Never blocks the caller, and
+/// failing to show is not an error.
 pub fn notify(title: String, body: String) {
     let id = crate::APP_ID;
     std::thread::spawn(move || {
@@ -380,6 +385,11 @@ fn escape(text: &str) -> String {
         .collect()
 }
 
+fn toast_xml(title: &str, body: &str) -> String {
+    let lines: String = [title, body].iter().filter(|t| !t.is_empty()).map(|t| format!("<text>{}</text>", escape(t))).collect();
+    format!("<toast><visual><binding template=\"ToastGeneric\">{lines}</binding></visual></toast>")
+}
+
 #[cfg(windows)]
 fn toast(id: &str, title: &str, body: &str) -> windows::core::Result<()> {
     use windows::{
@@ -387,13 +397,8 @@ fn toast(id: &str, title: &str, body: &str) -> windows::core::Result<()> {
         UI::Notifications::{ToastNotification, ToastNotificationManager},
         core::HSTRING,
     };
-    let xml = format!(
-        "<toast><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text></binding></visual></toast>",
-        escape(title),
-        escape(body)
-    );
     let doc = XmlDocument::new()?;
-    doc.LoadXml(&HSTRING::from(xml))?;
+    doc.LoadXml(&HSTRING::from(toast_xml(title, body)))?;
     let toast = ToastNotification::CreateToastNotification(&doc)?;
     ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(id))?.Show(&toast)
 }
@@ -495,14 +500,70 @@ pub fn claim_instance(_: bool, _: Option<&str>) -> bool {
     true
 }
 
+/// The argument of a copy that takes the place of a running one (main.rs `restart_app`), before that one's process id.
+const AFTER_ARG: &str = "--after";
+
+/// Starts the program at `exe` once this process has ended.
+pub fn successor(exe: &std::path::Path) -> std::process::Command {
+    let mut next = std::process::Command::new(exe);
+    next.arg(AFTER_ARG).arg(std::process::id().to_string());
+    next
+}
+
+/// Lets the copy these arguments name end first, so this one doesn't find its name taken and leave.
+pub fn wait_for_predecessor(args: impl IntoIterator<Item = String>) {
+    if let Some(pid) = predecessor(args) {
+        ended(pid, std::time::Duration::from_secs(30));
+    }
+}
+
+fn predecessor(args: impl IntoIterator<Item = String>) -> Option<u32> {
+    let mut args = args.into_iter();
+    args.find(|a| a == AFTER_ARG)?;
+    args.next()?.parse().ok()
+}
+
+/// Waits until the process ends, or as long as `limit`. False when it still runs then.
+#[cfg(windows)]
+fn ended(pid: u32, limit: std::time::Duration) -> bool {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, WAIT_OBJECT_0},
+        System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
+    };
+    // SAFETY: the handle is checked, only waited on, and closed once.
+    unsafe {
+        let process = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if process.is_null() {
+            return true;
+        }
+        let waited = WaitForSingleObject(process, limit.as_millis() as u32);
+        CloseHandle(process);
+        waited == WAIT_OBJECT_0
+    }
+}
+
+#[cfg(not(windows))]
+fn ended(_: u32, _: std::time::Duration) -> bool {
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn the_line_puts_viewers_first() {
-        let mut s = Shown { paired: true, connected: true, running: true, ..Default::default() };
+        let mut s = Shown { allowed: true, paired: true, connected: true, running: true, ..Default::default() };
         assert_eq!(s.line(), "Running");
+        // Without anyone here it is the window's word.
+        for (held, allowed, connected, unreachable, line) in [
+            (true, true, false, false, "Stopped"),
+            (false, false, false, true, "Stopped"),
+            (false, true, false, false, "Connecting"),
+            (false, true, false, true, "Not reachable"),
+        ] {
+            assert_eq!(Shown { held, allowed, connected, unreachable, ..s.clone() }.line(), line);
+        }
         s.streaming = true;
         s.viewer = Some("Sam".into());
         assert_eq!(s.line(), "Sam is viewing this computer");
@@ -510,8 +571,6 @@ mod tests {
         assert_eq!(s.line(), "Sam and 1 other are viewing this computer");
         s.watching.push("Bo".into());
         assert_eq!(s.line(), "Sam and 2 others are viewing this computer");
-        let held = Shown { held: true, paired: true, ..Default::default() };
-        assert_eq!(held.line(), "Disconnected here. Open to reconnect");
         assert_eq!(Shown::default().line(), "Not paired");
         let terminal = Shown { paired: true, connected: true, streaming: true, viewer: Some("Sam".into()), terminal: Some("Owner".into()), ..Default::default() };
         assert_eq!(terminal.line(), "Owner has a terminal open here", "a terminal is said before a stream");
@@ -539,13 +598,13 @@ mod tests {
         assert_eq!(entry(|_| {}), ("Stop", Power::Stop));
         assert_eq!(entry(|s| s.streaming = true), ("Stop", Power::Stop));
         assert_eq!(entry(|s| s.allowed = false), ("Start", Power::Start));
-        assert_eq!(entry(|s| s.held = true), ("Start", Power::Reconnect));
+        assert_eq!(entry(|s| s.held = true), ("Start", Power::Start));
         assert_eq!(entry(|s| s.paired = false), ("Start", Power::Open));
         assert_eq!(entry(|s| s.connected = false), ("Start", Power::Open));
         assert_eq!(entry(|s| { s.connected = false; s.streaming = true; }), ("Stop", Power::Stop));
         // Someone with limited access is connected.
         assert!(Power::Stop.runs(true));
-        for power in [Power::Start, Power::Reconnect, Power::Open] {
+        for power in [Power::Start, Power::Open] {
             assert!(!power.runs(true) && power.runs(false), "{power:?}");
         }
     }
@@ -553,5 +612,26 @@ mod tests {
     #[test]
     fn notification_text_is_escaped() {
         assert_eq!(escape("<b>&\"Sam's\"\n"), "&lt;b&gt;&amp;&quot;Sam&apos;s&quot;");
+        assert_eq!(toast_xml("Viewing ended", "").matches("<text>").count(), 1, "no empty line");
+        assert!(toast_xml("Sam connected", "They can only watch.").contains("<text>Sam connected</text><text>They can only watch.</text>"));
+    }
+
+    #[test]
+    fn a_new_copy_waits_for_the_one_it_replaces() {
+        let next = successor(std::path::Path::new("Remote.exe"));
+        let args: Vec<String> = next.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(predecessor(args), Some(std::process::id()));
+        for args in [vec![], vec!["--minimized"], vec!["--after"], vec!["--after", "me"]] {
+            assert_eq!(predecessor(args.iter().map(|a| a.to_string())), None, "{args:?}");
+        }
+        // Real processes: this one still runs, and one that ended.
+        let short = std::time::Duration::from_millis(50);
+        assert!(!ended(std::process::id(), short) || cfg!(not(windows)));
+        #[cfg(windows)]
+        {
+            let mut other = std::process::Command::new("cmd").args(["/C", "exit"]).spawn().unwrap();
+            assert!(ended(other.id(), std::time::Duration::from_secs(20)));
+            other.wait().unwrap();
+        }
     }
 }

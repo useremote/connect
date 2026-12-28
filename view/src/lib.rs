@@ -108,6 +108,7 @@ pub enum Op {
     LevelDriver,
     LevelLock,
     LevelRemoveDriver,
+    Restart,
     Checks,
     Fix,
     Report,
@@ -200,7 +201,6 @@ pub enum Msg {
     // Updates.
     CheckNow,
     LogOpen(bool),
-    ConfirmOpen(bool),
     InstallLatest,
     OpenRelease,
     // Pairing dialog.
@@ -229,11 +229,16 @@ pub enum Msg {
     // Level.
     LevelNotice(bool),
     LevelOffer(bool),
-    /// A level was picked on Home: ask before changing to it.
+    /// A level was picked on Home: ask before changing to it, or before the restart it already waits for.
     LevelAsk(&'static str),
     LevelCancel,
-    LevelChoice(&'static str),
     LevelChange,
+    /// Sets the level again, which gives back what an older version turned off beside it.
+    LevelRestore,
+    /// Restart this app so the level that waits applies, after asking when someone is connected.
+    RestartAsk,
+    RestartCancel,
+    RestartConfirm,
     LevelLock,
     Prompts,
     LockScreen,
@@ -241,6 +246,8 @@ pub enum Msg {
     RemoveDriver,
     // Tests and the report.
     ChecksOpen(bool),
+    TestLog(bool),
+    TestLogCopy,
     ReportOpen(bool),
     ReportCopy,
     RunChecks,
@@ -279,8 +286,8 @@ pub struct Updates {
     asked: bool,
     pub checking: bool,
     pub shown: Vec<Release>,
+    /// The question about it, with what it brings.
     pub log_open: bool,
-    pub confirm_open: bool,
     pub installing: bool,
     pub runs: u64,
     /// When the next check by itself is due.
@@ -317,6 +324,8 @@ pub struct Level {
     pub notice_error: String,
     pub offer_busy: Option<bool>,
     pub offer_error: String,
+    pub restart_open: bool,
+    pub restarting: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -328,6 +337,8 @@ pub struct Checks {
     pub at: Option<(u32, u32)>,
     /// What the results say may have changed: test again once the window is shown.
     stale: bool,
+    /// View log: what the tests did.
+    pub log: bool,
     pub busy: Option<&'static str>,
     /// The one fix that is being applied, unless it is all of them.
     pub fixing: Option<String>,
@@ -381,6 +392,8 @@ pub struct HostView {
     /// The command in a terminal that waits for an answer here.
     ask: Option<Ask>,
     streaming_before: Option<bool>,
+    /// Who came or left last, for a screen reader.
+    pub news: String,
     pub pair: PairState,
     pub edit: EditState,
     pub updates: Updates,
@@ -452,6 +465,7 @@ impl HostView {
             taking_link: false,
             ask: None,
             streaming_before: None,
+            news: String::new(),
             pair: PairState::default(),
             edit: EditState::default(),
             updates: Updates::default(),
@@ -595,15 +609,10 @@ impl HostView {
         if self.status.as_ref().map(tested) != Some(tested(&s)) {
             self.checks.stale = true;
         }
-        self.stop_open &= s.settings.allow_connections;
-        if let Some(was) = was {
-            if was != s.streaming {
-                if s.streaming {
-                    self.tell(format!("{} is viewing this computer", s.viewer.as_deref().unwrap_or("Someone")));
-                } else {
-                    self.tell("Nobody is viewing this computer now");
-                }
-            }
+        self.stop_open &= !s.stopped();
+        self.level.restart_open &= s.level != s.level_saved;
+        if was.is_some_and(|was| was != s.streaming) {
+            self.news = if s.streaming { format!("{} is viewing this computer", s.viewer.as_deref().unwrap_or("Someone")) } else { "Nobody is viewing this computer now".into() };
         }
         if s.pending_link && !self.taking_link {
             self.taking_link = true;
@@ -665,15 +674,27 @@ impl HostView {
     }
 
     /// Whether picking this level on Home leads anywhere. While someone is connected only a lower one does (the host
-    /// refuses the rest too), and the level already set only when it would clear what an earlier version left behind.
+    /// refuses the rest too).
     pub fn level_pickable(&self, level: &str) -> bool {
-        self.status.as_ref().is_some_and(|s| {
-            if s.occupied {
-                level_rank(level) < level_rank(&s.level_saved)
-            } else {
-                level != s.level || s.level != s.level_saved || s.narrowed()
-            }
-        })
+        self.status.as_ref().is_some_and(|s| if s.occupied { level_rank(level) < level_rank(&s.level_saved) } else { level != s.level || s.level != s.level_saved })
+    }
+
+    /// Whether the picked level allows more than the one in effect, so it waits for a restart.
+    pub fn level_raises(&self) -> bool {
+        self.status.as_ref().is_some_and(|s| level_rank(&self.level.choice) > level_rank(&s.level))
+    }
+
+    /// Someone is on this computer or asks to be, so a restart would cut them off.
+    pub fn in_use(&self) -> bool {
+        self.status.as_ref().is_some_and(|s| s.occupied || s.streaming)
+    }
+
+    fn restart(&mut self) {
+        if !self.level.restarting {
+            self.level.restarting = true;
+            // The host refuses when someone connected without this window knowing.
+            self.call(Op::Restart, "restart_app", json!({ "confirmed": self.in_use() }), false);
+        }
     }
 
     /// Back to the level in effect, not the one that was picked.
@@ -705,8 +726,8 @@ impl HostView {
         self.setup.as_ref().and_then(|s| s.keep_awake).unwrap_or_else(|| self.status.as_ref().is_some_and(|s| s.settings.keep_awake))
     }
 
-    /// What stands in the way right now, the most urgent first. The emergency lock has its own banner, and after
-    /// Disconnect the status and the button at the top say it.
+    /// What stands in the way right now, the most urgent first. After `remote-connect disconnect` the status and the
+    /// button at the top say it.
     pub fn problem(&self) -> Option<String> {
         let s = self.status.as_ref().filter(|s| !s.held)?;
         // While it tries again, what stopped the last try says nothing yet.
@@ -791,6 +812,11 @@ impl HostView {
             self.focus_next = Some("setup-heading");
         } else if !show {
             self.setup = None;
+        }
+        // Paired already: nothing to do on that step.
+        if let Some(setup) = self.setup.as_mut().filter(|s| s.step == 1) && self.status.as_ref().is_some_and(|s| s.paired) {
+            setup.step = 2;
+            self.focus_next = Some("setup-heading");
         }
         if self.pair_open && !self.seen_pair_open {
             let link = self.pair_link.clone();
@@ -960,7 +986,6 @@ impl HostView {
                 }
                 self.updates.installing = false;
                 self.updates.log_open = false;
-                self.updates.confirm_open = false;
             }
             Op::Open(title) => {
                 if let Err(e) = r {
@@ -1111,6 +1136,14 @@ impl HostView {
                 match r {
                     Ok(v) => self.status_from(shown, v),
                     Err(e) => self.fail("Couldn't lock the level", e),
+                }
+            }
+            Op::Restart => {
+                // It worked: this window closes in a moment.
+                if let Err(e) = r {
+                    self.level.restarting = false;
+                    self.level.restart_open = false;
+                    self.fail("Couldn't restart Remote Connect", e);
                 }
             }
             Op::LevelRemoveDriver => {
@@ -1334,11 +1367,11 @@ impl HostView {
             Msg::OpenSettings => self.navigate(true),
             Msg::BackHome => self.navigate(false),
             Msg::Connections => {
-                let on = !self.status.as_ref().is_some_and(|s| s.settings.allow_connections);
+                let on = self.status.as_ref().is_none_or(Status::stopped);
                 self.act(Busy::Connections(on), "set_connections", if on { "Couldn't start" } else { "Couldn't stop" }, json!({ "enabled": on }), None);
             }
             Msg::StopAsk => {
-                if self.status.as_ref().is_some_and(|s| s.occupied || s.streaming) {
+                if self.in_use() {
                     self.stop_open = true;
                 } else {
                     self.handle(Msg::Connections, ctl);
@@ -1421,14 +1454,6 @@ impl HostView {
             Msg::Advanced => self.advanced = !self.advanced,
             Msg::CheckNow => self.run_update_check(true),
             Msg::LogOpen(o) => self.updates.log_open = o,
-            Msg::ConfirmOpen(o) => {
-                // Nobody is cut off: there is nothing to ask.
-                if o && !self.status.as_ref().is_some_and(|s| s.occupied) {
-                    return self.handle(Msg::InstallLatest, ctl);
-                }
-                self.updates.log_open &= !o;
-                self.updates.confirm_open = o;
-            }
             Msg::InstallLatest => {
                 let Some(target) = self.updates.shown.first().cloned() else { return };
                 self.updates.installing = true;
@@ -1527,7 +1552,9 @@ impl HostView {
             Msg::SetupBack => {
                 if let Some(s) = &mut self.setup {
                     s.error.clear();
-                    s.step = s.step.saturating_sub(1);
+                    // A paired computer has nothing to do on the step between.
+                    let paired = self.status.as_ref().is_some_and(|s| s.paired);
+                    s.step = if paired { 0 } else { s.step.saturating_sub(1) };
                     self.focus_next = Some("setup-heading");
                 }
             }
@@ -1553,30 +1580,59 @@ impl HostView {
             Msg::LevelOffer(apply) => {
                 self.level.offer_busy = Some(apply);
                 self.level.offer_error.clear();
-                self.call(Op::LevelOffer, "answer_level_offer", json!({ "apply": apply }), false);
+                // The notice about the level waits behind the offer, and this answers it too.
+                let notice = self.status.as_ref().is_some_and(|s| !s.level_notice.is_empty());
+                let shown = self.shown;
+                self.job(move |h| {
+                    let mut r = h.invoke("answer_level_offer", json!({ "apply": apply }));
+                    if notice && r.is_ok() {
+                        r = h.invoke("dismiss_level_notice", json!({}));
+                    }
+                    Msg::Reply(shown, Op::LevelOffer, r)
+                });
             }
             Msg::LevelAsk(c) => {
-                if self.level_pickable(c) {
-                    self.level.choice = c.to_string();
-                    self.level.open = true;
-                    ctl.focus(Some(&format!("level-{c}")));
+                if !self.level_pickable(c) {
+                    return;
                 }
+                if self.status.as_ref().is_some_and(|s| s.level != s.level_saved && s.level_saved == c) {
+                    self.level.restart_open = true;
+                    ctl.focus(Some("restart-cancel"));
+                    return;
+                }
+                self.level.choice = c.to_string();
+                self.level.open = true;
+                // Enter must not allow more by accident.
+                ctl.focus(Some(if self.level_raises() { "level-cancel" } else { "level-save" }));
             }
             Msg::LevelCancel => {
                 self.level.open = false;
                 self.focus_level(ctl);
             }
-            Msg::LevelChoice(c) => {
-                ctl.focus(Some(&format!("level-{c}")));
-                self.level.choice = c.to_string();
-            }
             Msg::LevelChange => {
-                let Some(s) = &self.status else { return };
-                let waiting = if s.level_saved != s.level { &s.level_saved } else { &s.level };
-                let raising = level_rank(&self.level.choice) > level_rank(waiting);
+                let raising = self.level_raises();
                 self.level.busy = true;
                 self.call(Op::LevelChange { raising }, "set_level", json!({ "level": self.level.choice }), false);
             }
+            Msg::LevelRestore => {
+                let Some(s) = &self.status else { return };
+                let level = json!({ "level": s.level_saved });
+                self.level.busy = true;
+                self.call(Op::LevelChange { raising: true }, "set_level", level, false);
+            }
+            Msg::RestartAsk => {
+                if self.in_use() {
+                    self.level.restart_open = true;
+                    ctl.focus(Some("restart-cancel"));
+                } else {
+                    self.restart();
+                }
+            }
+            Msg::RestartCancel => {
+                self.level.restart_open = false;
+                ctl.focus(Some(if self.checks.open { "fix-level" } else { "restart" }));
+            }
+            Msg::RestartConfirm => self.restart(),
             Msg::Prompts => {
                 let on = !self.status.as_ref().is_some_and(|s| s.permission_prompts);
                 self.act(Busy::Prompts, "set_permission_prompts", if on { "Couldn't turn on permission prompts" } else { "Couldn't turn off permission prompts" },
@@ -1598,9 +1654,18 @@ impl HostView {
             }
             Msg::ChecksOpen(o) => {
                 self.checks.open = o;
+                self.checks.log = false;
                 self.focus_next = Some(if o { "page-heading" } else { "open-diagnostics" });
                 if o && self.checks.busy.is_none() {
                     self.run_checks();
+                }
+            }
+            Msg::TestLog(o) => self.checks.log = o,
+            Msg::TestLogCopy => {
+                if let Some(text) = view::test_log_text(self) {
+                    ctl.effect(Effect::Copy(text));
+                    self.checks.log = false;
+                    self.tell("Log copied");
                 }
             }
             Msg::ReportOpen(o) => {

@@ -1,11 +1,11 @@
 //! Short, credential-free checks of the saved dashboard address.
-use crate::tls;
+use crate::{steps::{note, took}, tls};
 use reqwest::{Url, header};
 use std::{
     io::ErrorKind,
     net::{IpAddr, SocketAddr, UdpSocket},
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{net::{TcpStream, lookup_host}, time::timeout};
 
@@ -45,7 +45,7 @@ impl Finding {
             Self::DnsUnavailable => format!("DNS didn't answer for {host}. Check this computer's network."),
             Self::NoNetwork => "Windows reports that this computer has no network connection.".into(),
             Self::NoInternet => "Windows reports limited or no internet access on this computer.".into(),
-            Self::LocalStopped => format!("Remote Server isn't running on this computer at port {port}. Start it, then try again."),
+            Self::LocalStopped => "Remote Server isn't running on this computer.".into(),
             Self::RemoteStopped => format!("The server's computer refused the connection on port {port}. Start Remote Server there, then try again."),
             Self::ProxyUnavailable(code) => format!("The dashboard address returned HTTP {code}. Remote Server may be stopped or unreachable from its proxy."),
             Self::TunnelUnavailable => "Cloudflare reports that the dashboard tunnel is offline (error 1033).".into(),
@@ -171,9 +171,24 @@ pub async fn probe(origin: &str, pin: Option<&str>) -> Probe {
 
 async fn inspect(url: Url, host: &str, port: u16, pin: Option<&str>) -> Finding {
     let access = network_access();
+    note(format!("Ask Windows about the network: {}", match access {
+        Access::Internet => "internet access",
+        Access::Local => "local network only",
+        Access::None => "no connection",
+        Access::Unknown => "no clear answer",
+    }));
     let origin = url.origin().ascii_serialization();
-    let addresses: Vec<_> = match timeout(Duration::from_secs(2), lookup_host((host, port))).await {
-        Ok(Ok(addresses)) => addresses.take(8).collect(),
+    let started = Instant::now();
+    let looked = timeout(Duration::from_secs(2), lookup_host((host, port))).await
+        .map(|found| found.map(|addresses| addresses.take(8).collect::<Vec<_>>()));
+    note(format!("Look up {host}: {}{}", match &looked {
+        Ok(Ok(all)) if all.len() == 1 => "1 address".into(),
+        Ok(Ok(all)) => format!("{} addresses", all.len()),
+        Ok(Err(e)) => e.raw_os_error().map_or("not found".into(), |code| format!("not found, Windows error {code}")),
+        Err(_) => "no answer".into(),
+    }, took(started)));
+    let addresses = match looked {
+        Ok(Ok(addresses)) => addresses,
         result => {
             if matches!(access, Access::None) { return Finding::NoNetwork; }
             if matches!(&result, Ok(Err(e)) if matches!(e.raw_os_error(), Some(11001 | 11004))
@@ -188,8 +203,10 @@ async fn inspect(url: Url, host: &str, port: u16, pin: Option<&str>) -> Finding 
     let mut loss = None;
     let mut connected = None;
     for address in addresses.into_iter().take(3) {
+        let started = Instant::now();
+        let tried = |how: &str| note(format!("Connect to {}, port {port}: {how}{}", address.ip(), took(started)));
         let error = match timeout(Duration::from_millis(600), TcpStream::connect(address)).await {
-            Ok(Ok(_)) => { connected = Some(address); break; }
+            Ok(Ok(_)) => { tried("connected"); connected = Some(address); break; }
             Ok(Err(error)) => match error.kind() {
                 ErrorKind::ConnectionRefused => Transport::Refused,
                 ErrorKind::NetworkDown => Transport::NetworkDown,
@@ -199,6 +216,13 @@ async fn inspect(url: Url, host: &str, port: u16, pin: Option<&str>) -> Finding 
             },
             Err(_) => Transport::TimedOut,
         };
+        tried(match error {
+            Transport::Refused => "refused",
+            Transport::NetworkDown => "no network",
+            Transport::NoRoute => "no route",
+            Transport::TimedOut => "no answer",
+            Transport::Other => "failed",
+        });
         if loss.is_none() || matches!(error, Transport::Refused | Transport::TimedOut) {
             loss = Some((address, error));
         }
@@ -210,7 +234,15 @@ async fn inspect(url: Url, host: &str, port: u16, pin: Option<&str>) -> Finding 
         let public = public_ip(address.ip());
         let local = on_this_computer(address);
         let peer = if matches!(error, Transport::TimedOut | Transport::Other) && !local {
-            tokio::task::spawn_blocking(move || peer_status(address)).await.unwrap_or(Peer::Unknown)
+            let started = Instant::now();
+            let peer = tokio::task::spawn_blocking(move || peer_status(address)).await.unwrap_or(Peer::Unknown);
+            note(format!("Ask Windows for the way to {}, then ping it: {}{}", address.ip(), match peer {
+                Peer::Answers => "it answers",
+                Peer::OnLinkSilent => "on this network, no answer",
+                Peer::NoRoute => "no way there",
+                Peer::Unknown => "no answer",
+            }, took(started)));
+            peer
         } else {
             Peer::Unknown
         };
@@ -234,7 +266,13 @@ async fn http_probe(mut url: Url, host: &str, address: SocketAddr, pin: Option<&
         builder = builder.tls_backend_preconfigured((*config).clone());
     }
     let Ok(client) = builder.build() else { return Finding::TlsFailed };
+    let started = Instant::now();
     let response = client.get(url.clone()).send().await;
+    note(format!("GET {} from {origin}: {}{}", url.path(), match &response {
+        Ok(response) => format!("HTTP {}", response.status().as_u16()),
+        Err(error) if error.is_timeout() => "no answer".into(),
+        Err(_) => "failed".into(),
+    }, took(started)));
     let seen = seen.lock().unwrap().take();
     let mut response = match response {
         Ok(response) => response,
@@ -246,6 +284,12 @@ async fn http_probe(mut url: Url, host: &str, address: SocketAddr, pin: Option<&
         Err(_) => return Finding::OtherService,
     };
     if let Some(seen) = seen {
+        note(format!("Check its certificate: {}", match pin {
+            Some(pin) if tls::same(pin, &seen.pin) => "the one from pairing",
+            Some(_) => "not the one from pairing",
+            None if seen.trusted => "Windows trusts it",
+            None => "Windows doesn't trust it",
+        }));
         if pin.is_some_and(|pin| !tls::same(pin, &seen.pin)) { return Finding::WrongKey; }
         if pin.is_none() && !seen.trusted {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
@@ -265,7 +309,9 @@ async fn http_probe(mut url: Url, host: &str, address: SocketAddr, pin: Option<&
         let Ok(Some(chunk)) = response.chunk().await else { break };
         body.extend_from_slice(&chunk[..chunk.len().min(8192 - body.len())]);
     }
-    classify_http(status, &location, challenge, &String::from_utf8_lossy(&body))
+    let finding = classify_http(status, &location, challenge, &String::from_utf8_lossy(&body));
+    note(format!("Look for Remote Server in the answer: {}", if matches!(finding, Finding::Reached) { "found" } else { "not there" }));
+    finding
 }
 
 async fn answers_over_http(mut url: Url, host: &str, address: SocketAddr) -> bool {
@@ -273,7 +319,9 @@ async fn answers_over_http(mut url: Url, host: &str, address: SocketAddr) -> boo
     let client = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_millis(650)).http1_only().resolve(host, address).build();
     let Ok(client) = client else { return false };
-    client.head(url).send().await.is_ok()
+    let answers = client.head(url).send().await.is_ok();
+    note(format!("Ask again without HTTPS: {}", if answers { "it answers" } else { "no answer" }));
+    answers
 }
 
 #[cfg(windows)]
@@ -401,9 +449,14 @@ mod tests {
                 assert!(!request.contains("authorization:") && !request.contains("cookie:"));
                 socket.write_all(format!("HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
             });
-            let probe = timeout(Duration::from_secs(5), probe(&origin, None)).await.unwrap();
+            let (probe, log) = timeout(Duration::from_secs(5), crate::steps::recorded(probe(&origin, None))).await.unwrap();
             let message = probe.detail();
             assert!(message.to_ascii_lowercase().contains(&expected.to_ascii_lowercase()), "{message}");
+            // The log says what was asked and the status, never what came back or where it leads.
+            let log = crate::steps::finish(log, &message).join("\n");
+            assert!(log.contains(&format!("GET /api/auth/session from <address>: HTTP {}", &status[..3])), "{log}");
+            assert!(log.contains("Connect to <address>, port ") && log.contains(": connected"), "{log}");
+            for private in ["127.0.0.1", "cloudflareaccess", "oauth2", "Hello", "setupNeeded"] { assert!(!log.contains(private), "{log}"); }
             server.await.unwrap();
         }
     }
