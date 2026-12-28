@@ -204,7 +204,9 @@ Then the window asks "Pair with" and the address. Any web page can open a pairin
 
 ### The exchange
 
-1. The PC connects to the code's address at `/api/enroll`. With a pin it accepts only that key. Without one, Windows must trust the certificate.
+For an unpinned code that names this computer's proxy dashboard, Remote Connect shows the local address and the address in the code. It uses the local address for both proofs and saves it after pairing. A status file can suggest only a loopback port.
+
+1. The PC connects to the confirmed address at `/api/enroll`. With a pin it accepts only that key. Without one, Windows must trust the certificate.
 2. It sends its name and icon, and the server answers with a random 256-bit value.
 3. The PC sends an HMAC-SHA256 over that value, the address and the pin, keyed with the secret.
 4. The server compares it in constant time with each waiting code. On a match it deletes the code, creates the device with a random id and a 256-bit credential, and sends both with its own proof.
@@ -232,11 +234,13 @@ Removing a device closes its connection and session at once, and its credential 
 
 ### Temporary devices
 
-**Remove automatically after** pairs a PC for 1 hour, 1 day or 7 days. The server then removes it like any other removal, and records it. Only the account that made the code, or the Owner, can change the time, after a recent sign-in. Remote Connect asks before every connection until it is paired again, whatever the dashboard later changes. If it can't save that it must ask, it removes the pairing.
+New devices stay paired until removed. An existing removal time still applies. A computer originally paired for a limited time asks before every connection until paired again, even if its removal time changes.
 
 ### Accepted risk
 
 A code can point Remote Connect at any dashboard, so someone talked into pasting another person's code and confirming its address pairs with that dashboard. The confirmation, which names the address, is the defence. Remote Connect always shows when someone is connected.
+
+A PC paired with a server on the same computer uses a loopback address without TLS, and sends its credential there on each connection. While that server is stopped, another program on this computer, also one of another Windows account, could take its port and receive the credential. It could then act as this PC's dashboard, within the limits set in Remote Connect. This matters only where other people or programs you don't trust run on the same computer.
 
 ## Release signing
 

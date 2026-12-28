@@ -267,7 +267,7 @@ fn home(v: &HostView, cx: &mut Cx<Msg>) -> Vec<Node> {
     if s.locked {
         out.push(blocked(cx));
     }
-    if let Some(p) = v.problem() {
+    if let Some(p) = v.problem().filter(|_| !v.problem_hidden()) {
         cx.on_click("open-checks", Msg::ChecksOpen(true));
         cx.on_click("open-report", Msg::ReportOpen(true));
         let mut actions = vec![
@@ -281,7 +281,11 @@ fn home(v: &HostView, cx: &mut Cx<Msg>) -> Vec<Node> {
             }
             actions.push(banner_btn("reconnect", Tone::Alert, banner_action(Tone::Alert, true, "Reconnect", None, trying, trying)));
         }
-        out.push(banner(Tone::Alert, "warning-circle", &p, None, actions));
+        out.push(if v.problem_closable() {
+            remote_ui::closable_banner(cx, "close-problem", Msg::HideProblem(p.clone()), Tone::Alert, "warning-circle", &p, None, actions)
+        } else {
+            banner(Tone::Alert, "warning-circle", &p, None, actions)
+        });
     }
     if let Some(r) = v.releases().first() {
         cx.on_click("view-notes", Msg::LogOpen(true));
@@ -1231,9 +1235,11 @@ fn pair_dialog(v: &HostView, cx: &mut Cx<Msg>) -> Node {
         cx.on_click("pair-back", Msg::PairBack);
         cx.on_click("pair-confirm", Msg::PairConfirm);
         cx.selectable("pair-origin");
+        let here = !c.source.is_empty() && c.source != c.origin;
+        let title = if here { "Pair with the dashboard on this computer?".to_string() } else { format!("Pair with {}?", c.host) };
         let mut k = vec![
             dialog_heading(
-                &format!("Pair with {}?", c.host),
+                &title,
                 Some(text("Pair only with a dashboard you trust. People with access to it can control this computer.")),
             ),
             keyed(
@@ -1241,6 +1247,10 @@ fn pair_dialog(v: &HostView, cx: &mut Cx<Msg>) -> Node {
                 div().class("rounded-lg bg-kumo-recessed px-4 py-3 ring ring-kumo-line").child(span().class("font-mono text-base break-all text-kumo-default").text(c.origin.clone())),
             ),
         ];
+        if here {
+            k.push(el("p").class("m-0 text-sm break-all text-kumo-subtle")
+                .text(format!("Remote Connect will use the address above, which works only on this computer, instead of {}.", c.source)).into());
+        }
         if p.from_link {
             k.push(
                 el("p")

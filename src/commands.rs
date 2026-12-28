@@ -183,7 +183,8 @@ fn disconnect(host: &Host) -> Result<Value, String> {
 }
 
 fn pair(host: &Host, pipe: &Pipe, code: &str) -> Result<Value, String> {
-    let wanted = crate::pairing_code::parse(code)?;
+    let named = crate::pairing_code::parse(code)?;
+    let here = crate::dashboard::on_this_pc(named.clone());
     if settings::locked() {
         return Err(BLOCKED.into());
     }
@@ -197,9 +198,10 @@ fn pair(host: &Host, pipe: &Pipe, code: &str) -> Result<Value, String> {
     // The window asks as it does for a link from the dashboard (deeplink.rs).
     ask(pipe, "pair", || crate::receive_link(format!("remote-host://pair?k={}", code.trim())))?;
     let paired = host.connection.lock().unwrap().as_ref().map(|c| c.origin.clone());
-    if paired.as_deref() != Some(&wanted.origin) {
+    // The window looks for a server on this computer itself, so it may have settled on either address.
+    let Some(wanted) = [here, named].into_iter().find(|c| paired.as_deref() == Some(c.origin.as_str())) else {
         return Err("Paired, but with another dashboard than this code names, as chosen in the window.".into());
-    }
+    };
     Ok(json!({ "text": format!("Paired with {}.", wanted.host()), "dashboard": wanted.origin }))
 }
 

@@ -795,8 +795,10 @@ fn switch_to(host: &Host, next: Arc<Bridge>, pin: Option<String>, temporary: boo
 
 /// What the window shows to confirm a code ("Pair with <host>?"), with the one-use id pair_with_code needs.
 fn confirmation(code: pairing_code::PairingCode) -> Result<serde_json::Value, String> {
+    let source = code.origin.clone();
+    let code = dashboard::on_this_pc(code);
     let (origin, host, pinned) = (code.origin.clone(), code.host(), code.pin.is_some());
-    Ok(serde_json::json!({ "origin": origin, "host": host, "pinned": pinned, "confirmation": dashboard::hold_for_confirmation(code)? }))
+    Ok(serde_json::json!({ "source": source, "origin": origin, "host": host, "pinned": pinned, "confirmation": dashboard::hold_for_confirmation(code)? }))
 }
 
 /// Checks a pairing code pasted from Add device and holds it for confirmation. Nothing is sent before the person
@@ -1209,7 +1211,7 @@ async fn look_for_update(host: &Host, id: Option<u64>) -> Result<ReleaseCheck, S
         releases: Vec::new(), installable: false, blocked: None, check: id.unwrap_or_default(),
     };
     let Some(following) = channel::build() else {
-        check.blocked = Some("This is a development build, which takes no published updates. Install a release to get them.".into());
+        check.blocked = Some(updates::TEST_BUILD.into());
         return Ok(check);
     };
     let Some(now) = parse_version(&current) else { return Err("This build has no valid version.".into()) };
@@ -1251,7 +1253,7 @@ async fn look_for_update(host: &Host, id: Option<u64>) -> Result<ReleaseCheck, S
     check.installable = !check.releases.is_empty();
     if check.blocked.is_none() {
         check.blocked = if !trust.any() {
-            Some("No release signing key is configured.".into())
+            Some(updates::TEST_BUILD.into())
         } else if !check.installable && incompatible {
             Some(if dashboard.is_some() { "A newer Remote Connect needs a different dashboard version. Update the dashboard first." }
                 else { "A newer Remote Connect needs a different dashboard version. Connect to the dashboard to check it." }.into())
@@ -1286,7 +1288,7 @@ fn eligible(now: &Version, following: channel::Channel, target: &Version, target
 
 /// Installs a verified release from the last check. `check` is the check the person confirmed it from.
 async fn install_update(host: &Host, version: String, check: Option<u64>) -> Result<Status, String> {
-    let following = channel::build().ok_or("This is a development build, which takes no published updates.")?;
+    let following = channel::build().ok_or(updates::TEST_BUILD)?;
     let now = parse_version(VERSION).ok_or("Invalid version.")?;
     let installer = confirmed(host, &now, following, &version, check)?;
     let token = std::env::var("REMOTE_UPDATE_TOKEN").or_else(|_| std::env::var("GITHUB_TOKEN")).ok();

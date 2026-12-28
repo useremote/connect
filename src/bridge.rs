@@ -545,14 +545,26 @@ pub(crate) async fn redeem(code: &PairingCode, name: &str, kind: &str) -> Result
         (Some(pin), "wss") => crate::tls::pinned_config(pin),
         _ => crate::tls::client_config(),
     }?;
-    let connected = timeout(Duration::from_secs(10), connect_with(url.as_str(), config))
+    let mut request = url.as_str().into_client_request().map_err(|_| "Invalid dashboard address.")?;
+    // Pin the socket to IPv4 but preserve localhost for the server's direct-request check.
+    if let Some(host) = code.named.strip_prefix("http://localhost") {
+        request.headers_mut().insert("host", format!("localhost{host}").parse().map_err(|_| "Invalid dashboard address.")?);
+    }
+    let connected = timeout(Duration::from_secs(10), connect_with(request, config))
         .await
-        .map_err(|_| "The dashboard timed out.")?;
+        .map_err(|_| "The dashboard timed out. Check the server and your network, then try again.")?;
     let (mut socket, _) = match connected {
         Ok(connected) => connected,
         Err(tungstenite::Error::Http(r)) if r.status() == 429 => return Err("Too many attempts from this network. Try again in a few minutes.".into()),
         Err(e) if certificate_refused(&e) => return Err(explain_certificate(&e, &code.origin, code.pin.is_some()).await),
-        Err(_) => return Err("Cannot reach the dashboard. Check that it is running.".into()),
+        Err(tungstenite::Error::Http(response)) => return Err(crate::reachability::upgrade_problem(&response)
+            .unwrap_or_else(|| "Something other than Remote Server answered. Check the dashboard address and port.".into())),
+        Err(_) => {
+            let probe = crate::reachability::probe(&code.origin, code.pin.as_deref()).await;
+            return Err(if matches!(probe.finding, crate::reachability::Finding::Reached) {
+                "Remote Server answered, but pairing couldn't connect. Check that the proxy allows WebSockets.".into()
+            } else { probe.detail() });
+        }
     };
     socket
         .send(Message::text(json!({ "op": "enroll", "v": 2, "name": name, "type": kind }).to_string()))
@@ -1324,6 +1336,39 @@ pub(crate) mod tests {
     /// A code for this test dashboard, as Add device would write it.
     fn code_for(origin: &str, pin: Option<&str>) -> PairingCode {
         crate::pairing_code::parse(&crate::pairing_code::tests::encode(origin, SECRET, pin)).unwrap()
+    }
+
+    #[tokio::test]
+    async fn enrollment_explains_a_sign_in_front_without_following_it() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for (status, headers, expected) in [
+            ("302 Found", "Location: https://test.cloudflareaccess.com/cdn-cgi/access/login\r\n", "Cloudflare Access"),
+            ("401 Unauthorized", "WWW-Authenticate: Basic\r\n", "sign-in page"),
+            ("403 Forbidden", "", "refused access"),
+            ("200 OK", "", "other than Remote Server"),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let code = code_for(&format!("http://{}", listener.local_addr().unwrap()), None);
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") { request.push(socket.read_u8().await.unwrap()); }
+                assert!(request.starts_with(b"GET /api/enroll HTTP/1.1"));
+                socket.write_all(format!("HTTP/1.1 {status}\r\n{headers}Content-Length: 0\r\n\r\n").as_bytes()).await.unwrap();
+            });
+            let error = redeem(&code, "Test", "desktop").await.err().unwrap();
+            assert!(error.contains(expected), "{error}");
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "run by the dashboard proxy pairing test"]
+    async fn proxy_enroll_against_a_dashboard() {
+        let code = crate::pairing_code::parse(&std::env::var("REMOTE_E2E_CODE").unwrap()).unwrap();
+        let code = crate::dashboard::on_this_pc(code);
+        assert_eq!(code.origin, std::env::var("REMOTE_E2E_ORIGIN").unwrap());
+        redeem(&code, "Proxy test", "desktop").await.unwrap();
     }
 
     #[tokio::test]

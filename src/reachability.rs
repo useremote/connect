@@ -41,12 +41,12 @@ impl Finding {
     pub fn detail(&self, host: &str, port: u16) -> String {
         match self {
             Self::InvalidAddress => "The saved dashboard address can't be read. Pair again.".into(),
-            Self::DnsMissing => format!("DNS couldn't find {host}. Check the saved dashboard address."),
+            Self::DnsMissing => format!("This computer couldn't find {host}. Check the dashboard address and network."),
             Self::DnsUnavailable => format!("DNS didn't answer for {host}. Check this computer's network."),
             Self::NoNetwork => "Windows reports that this computer has no network connection.".into(),
             Self::NoInternet => "Windows reports limited or no internet access on this computer.".into(),
-            Self::LocalStopped => format!("Remote Server isn't running on this computer at port {port}."),
-            Self::RemoteStopped => format!("Remote Server looks stopped. The connection on port {port} was refused."),
+            Self::LocalStopped => format!("Remote Server isn't running on this computer at port {port}. Start it, then try again."),
+            Self::RemoteStopped => format!("The server's computer refused the connection on port {port}. Start Remote Server there, then try again."),
             Self::ProxyUnavailable(code) => format!("The dashboard address returned HTTP {code}. Remote Server may be stopped or unreachable from its proxy."),
             Self::TunnelUnavailable => "Cloudflare reports that the dashboard tunnel is offline (error 1033).".into(),
             Self::NoRoute => "There's no network route to the server's computer. Check that it's on and connected to the network.".into(),
@@ -54,9 +54,9 @@ impl Finding {
             Self::PortFiltered => format!("The server's computer answered, but port {port} timed out. A firewall may be blocking it."),
             Self::TimedOut => format!("The connection to port {port} timed out. Check the server's address and network."),
             Self::OtherService => format!("Something other than the dashboard answered on port {port}. Check the address and port."),
-            Self::SignIn(true) => "Cloudflare Access is asking for a sign-in before Remote Connect can reach the dashboard.".into(),
-            Self::SignIn(false) => "A sign-in page is in front of the dashboard. Remote Connect can't sign in there.".into(),
-            Self::AccessDenied => "The dashboard address returned an access refusal. Check its proxy and sign-in settings.".into(),
+            Self::SignIn(true) => "Cloudflare Access requires a sign-in. Ask the owner for a dashboard address Remote Connect can use without a browser.".into(),
+            Self::SignIn(false) => "A sign-in page blocks Remote Connect. Ask the owner for a dashboard address that works without a browser.".into(),
+            Self::AccessDenied => "The dashboard refused access. Ask the owner to check whether a sign-in page blocks Remote Connect.".into(),
             Self::ResponseTimedOut => format!("Port {port} opened, but the dashboard didn't answer the request."),
             Self::PlainHttp => format!("Port {port} answers over HTTP. Check the dashboard's HTTPS address and port."),
             Self::TlsFailed => format!("The secure connection on port {port} failed. Check the dashboard's HTTPS address and certificate."),
@@ -128,7 +128,7 @@ pub fn upgrade_problem(response: &tokio_tungstenite::tungstenite::handshake::cli
     let body = response.body().as_deref().unwrap_or_default();
     let body = String::from_utf8_lossy(&body[..body.len().min(8192)]);
     let finding = classify_http(response.status().as_u16(), location, challenge, &body);
-    matches!(finding, Finding::ProxyUnavailable(_) | Finding::TunnelUnavailable | Finding::SignIn(_))
+    matches!(finding, Finding::ProxyUnavailable(_) | Finding::TunnelUnavailable | Finding::SignIn(_) | Finding::AccessDenied)
         .then(|| finding.detail("", 0))
 }
 
@@ -364,7 +364,7 @@ mod tests {
         use Transport::*;
         for (error, access, peer, local, public, expected) in [
             (Refused, Internet, Peer::Unknown, true, false, "isn't running on this computer"),
-            (Refused, Internet, Peer::Unknown, false, false, "looks stopped"),
+            (Refused, Internet, Peer::Unknown, false, false, "refused the connection"),
             (TimedOut, Internet, Peer::OnLinkSilent, false, false, "may be off or disconnected"),
             (TimedOut, Internet, Peer::Answers, false, false, "firewall may be blocking"),
             (NoRoute, Internet, Peer::NoRoute, false, false, "no network route"),

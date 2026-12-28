@@ -23,7 +23,7 @@ It installs for your Windows account and needs no administrator, unless you choo
 
 A code works once, for 10 minutes. Closing **Add device** or getting a new code withdraws it. Treat it like a password, since anyone who has it can pair a PC.
 
-To pair a PC for a limited time, choose 1 hour, 1 day or 7 days under **Remove automatically after**. Remote Connect then asks you before every connection.
+If Remote Server runs on this PC, Remote Connect may show a local address. Check that the dashboard named in the code is yours before confirming.
 
 ## Connect
 

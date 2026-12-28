@@ -38,7 +38,7 @@ pub struct Fixture {
     flags: Vec<String>,
     pub calls: Mutex<Vec<(String, Value)>>,
     /// What the window changed, laid over the status.
-    changed: Mutex<Value>,
+    pub changed: Mutex<Value>,
     /// The next change fails with this.
     pub refuse: Mutex<Option<String>>,
 }
@@ -141,6 +141,7 @@ impl Host for Fixture {
             "virtual_display_status" | "set_virtual_display_dashboard" => json!({ "dashboard": true, "supported": true }),
             "vdd_status" => json!("installed"),
             "take_pair_link" => Value::Null,
+            "check_pairing_code" if self.has("here") => json!({ "source": "https://remote.example.com", "origin": "http://127.0.0.1:5173", "host": "localhost:5173", "confirmation": "x", "pinned": false }),
             "check_pairing_code" => json!({ "origin": "https://remote.example.com", "host": "remote.example.com", "confirmation": "x", "pinned": false }),
             "run_checks" if self.has("offline") && self.has("problem") => json!([
                 { "id": "dashboard-tcp", "area": "Dashboard", "title": "Connect to the dashboard", "status": "fail",

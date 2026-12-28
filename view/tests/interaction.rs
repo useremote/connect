@@ -662,3 +662,37 @@ fn a_question_goes_with_its_command() {
     h.send(Msg::UnpairOpen(false));
     assert!(calls(&h, "decline_ask").is_empty());
 }
+
+#[test]
+fn a_problem_can_be_closed_only_while_people_can_still_connect() {
+    let close = |h: &mut Harness| find(h.ui.laid().unwrap(), "close-problem").is_some();
+    for flags in ["problem+offline", "engine"] {
+        let mut h = Harness::new(flags);
+        h.settle();
+        assert!(!close(&mut h), "{flags} stops people from connecting");
+    }
+    let mut h = Harness::new("problem");
+    assert!(words(&mut h).contains("Remote Server isn't running"));
+    click(&mut h, "close-problem");
+    assert!(!words(&mut h).contains("Remote Server isn't running"));
+    // Another problem is shown again.
+    h.host.changed.lock().unwrap()["problem"] = serde_json::json!("The clipboard stopped working.");
+    h.send(Msg::Changed);
+    h.settle();
+    assert!(words(&mut h).contains("The clipboard stopped working."));
+}
+
+#[test]
+fn the_x_of_a_dialog_cancels_it() {
+    for (flags, step) in [("home", Msg::UnpairOpen(true)), ("home", Msg::EditOpen(true)), ("home", Msg::LevelAsk("administrative")), ("running+streaming", Msg::StopAsk)] {
+        let mut h = Harness::new(flags);
+        h.send(step);
+        h.settle();
+        let key = ["unpair-dialog-x", "edit-dialog-x", "level-dialog-x", "stop-dialog-x"].into_iter().find(|k| find(h.ui.laid().unwrap(), k).is_some()).expect("an x");
+        let before = h.host.calls.lock().unwrap().iter().filter(|c| c.0 != "status").count();
+        click(&mut h, key);
+        let a = &h.ui.app;
+        assert!(!a.unpair_open && !a.edit_open && !a.level.open && !a.stop_open, "{key} closes");
+        assert_eq!(h.host.calls.lock().unwrap().iter().filter(|c| c.0 != "status").count(), before, "{key} does nothing else");
+    }
+}

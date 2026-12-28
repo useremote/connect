@@ -137,6 +137,8 @@ pub enum Msg {
     UptimeTick,
     ToastTick,
     CloseToast(u64),
+    /// Closes the banner that says this problem.
+    HideProblem(String),
     Minimize,
     Maximize,
     Close,
@@ -382,6 +384,8 @@ pub struct HostView {
     pub stop_open: bool,
     pub consent: Consent,
     pub toasts: Vec<Toast>,
+    /// The problem whose banner was closed, until there is another one or none.
+    hidden_problem: Option<String>,
     next_toast: u64,
     pub maximized: bool,
     // What was shown at the last update, to start and reset parts as they appear.
@@ -450,6 +454,7 @@ impl HostView {
             stop_open: false,
             consent: Consent { now, ..Default::default() },
             toasts: vec![],
+            hidden_problem: None,
             next_toast: 0,
             maximized: false,
             appearance: None,
@@ -696,6 +701,17 @@ impl HostView {
         }
         // These name the dashboard, the pairing or the setting themselves.
         s.problem.clone().or_else(|| s.settings_problem.clone())
+    }
+
+    /// Whether what [`Self::problem`] says may be closed: not while people can't connect because of it, or the settings
+    /// can't be read.
+    pub fn problem_closable(&self) -> bool {
+        self.status.as_ref().is_some_and(|s| (!s.paired || s.connected) && s.engine_problem.is_none() && s.problem.is_some())
+    }
+
+    /// Whether the person closed it.
+    pub fn problem_hidden(&self) -> bool {
+        self.problem_closable() && self.hidden_problem.is_some() && self.hidden_problem == self.problem()
     }
 
     /// Releases offered for install by the last check.
@@ -1247,6 +1263,9 @@ impl App for HostView {
         self.maximized = ctl.is_maximized();
         let previous_toast = self.next_toast;
         self.handle(msg, ctl);
+        if self.hidden_problem.is_some() && self.hidden_problem != self.problem() {
+            self.hidden_problem = None;
+        }
         self.reconcile();
         self.keep_checking();
         if self.checks.stale && self.checks.busy.is_none() && ctl.is_visible() && !self.show_setup() {
@@ -1304,6 +1323,7 @@ impl HostView {
                 self.toasts.retain(|t| t.until.is_none_or(|u| u > now));
             }
             Msg::CloseToast(id) => self.toasts.retain(|t| t.id != id),
+            Msg::HideProblem(p) => self.hidden_problem = Some(p),
             Msg::Minimize => ctl.effect(Effect::Minimize),
             Msg::Maximize => ctl.effect(Effect::ToggleMaximize),
             Msg::Close => ctl.effect(Effect::Close),

@@ -1,5 +1,5 @@
 //! Remote Connect's side of the verified updater it shares with Remote Server (crates/update).
-pub use remote_update::{Asset, Installer, Trust};
+pub use remote_update::{Asset, Installer, TEST_BUILD, Trust};
 
 pub fn clean_stale() {
     remote_update::clean_stale(&remote_update::CONNECT);

@@ -21,6 +21,33 @@ pub fn runtime(value: Option<&str>) -> Option<String> {
     normalize(value?).ok()
 }
 
+/// The status file is only a hint. It may suggest a port on IPv4 loopback for the
+/// exact unpinned proxy origin. Both proofs and the confirmation use the new address.
+pub fn on_this_pc(code: PairingCode) -> PairingCode {
+    use std::io::Read;
+    let status = || {
+        let dir = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
+        let file = std::fs::File::open(dir.join("Remote/dashboard/server-status.json")).ok()?;
+        let meta = file.metadata().ok()?;
+        // Managed servers refresh this every five seconds. Ignore a crash remnant.
+        if !meta.is_file() || meta.len() > 16384 || meta.modified().ok()?.elapsed().ok()? > Duration::from_secs(30) {
+            return None;
+        }
+        serde_json::from_reader(file.take(16384)).ok()
+    };
+    if code.pin.is_some() || !code.origin.starts_with("https://") { return code; }
+    status().and_then(|info| local_code(&code, &info)).unwrap_or(code)
+}
+
+fn local_code(code: &PairingCode, info: &serde_json::Value) -> Option<PairingCode> {
+    if code.pin.is_some() || info["mode"] != "proxy" || info["origin"] != code.named
+        || !code.named.starts_with("https://") { return None; }
+    let listen = info["listen"].as_str()?.strip_prefix("127.0.0.1:")?;
+    let port = listen.parse::<std::num::NonZeroU16>().ok()?;
+    let named = reqwest::Url::parse(&format!("http://localhost:{port}")).ok()?.origin().ascii_serialization();
+    Some(PairingCode { origin: normalize(&named).ok()?, named, ..code.clone() })
+}
+
 /// How long the window has to confirm "Pair with <host>?" after a code is checked.
 const CONFIRM_FOR: Duration = Duration::from_secs(120);
 
@@ -47,6 +74,24 @@ pub fn confirmed(id: &str) -> Option<PairingCode> {
 mod tests {
     use super::*;
     use crate::pairing_code::{parse, tests::{LOCAL, PINNED}};
+
+    #[test]
+    fn status_can_only_suggest_the_matching_proxy_on_loopback() {
+        let code = parse(&crate::pairing_code::tests::encode("https://remote.example.com", [3; 16], None)).unwrap();
+        let mut info = serde_json::json!({"mode":"proxy","origin":code.named,"listen":"127.0.0.1:5391"});
+        let local = local_code(&code, &info).unwrap();
+        assert_eq!(local.host(), "localhost:5391");
+        assert_eq!(local.origin, "http://127.0.0.1:5391");
+        assert_eq!(local.secret, code.secret);
+        assert!(local_code(&PairingCode { pin: Some("pin".into()), ..code.clone() }, &info).is_none());
+        for bad in ["evil.test:53", "127.0.0.1:0", "127.0.0.1:65536", "127.0.0.1:80@evil.test"] {
+            info["listen"] = bad.into();
+            assert!(local_code(&code, &info).is_none());
+        }
+        info["listen"] = "127.0.0.1:5391".into();
+        info["origin"] = "https://other.example.com".into();
+        assert!(local_code(&code, &info).is_none());
+    }
 
     #[test]
     fn reads_runtime_address() {

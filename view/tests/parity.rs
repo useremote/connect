@@ -20,6 +20,7 @@ const SCENARIOS: &[(&str, &str, &[Msg])] = &[
     ("home-level-waiting", "raised", &[]),
     ("home-locked", "locked+problem+offline", &[]),
     ("home-held", "held+offline", &[]),
+    ("home-problem", "problem", &[]),
     ("home-offline", "problem+offline", &[]),
     ("home-engine-problem", "engine", &[]),
     ("home-notice-offer", "notice+offer", &[]),
@@ -40,6 +41,7 @@ const SCENARIOS: &[(&str, &str, &[Msg])] = &[
     ("setup-reachable", "setup", &[Msg::SetupNext, Msg::SetupNext]),
     ("dialog-pair", "unpaired", &[Msg::PairOpen(true)]),
     ("dialog-pair-confirm", "unpaired", &[Msg::PairOpen(true)]),
+    ("dialog-pair-local", "unpaired+here", &[Msg::PairOpen(true)]),
     ("dialog-edit", "home", &[Msg::EditOpen(true)]),
     ("dialog-unpair", "home", &[Msg::UnpairOpen(true)]),
     ("dialog-unlock", "locked", &[Msg::UnlockOpen(true)]),
@@ -76,7 +78,7 @@ fn draw_every_screen(mode: Mode) {
             h.send(m.clone());
         }
         match *name {
-            "dialog-pair-confirm" => {
+            "dialog-pair-confirm" | "dialog-pair-local" => {
                 h.send(Msg::PairText("RMT1-abc".into()));
                 h.send(Msg::PairCheck);
             }
@@ -129,7 +131,7 @@ fn offline_home_and_diagnostics_draw_at_both_window_sizes() {
 
 fn draw_at_other_sizes(mode: Mode) {
     let out = out(mode);
-    for (name, flags, steps) in SCENARIOS.iter().filter(|s| !matches!(s.0, "settings-bottom" | "settings-advanced-bottom" | "dialog-pair-confirm")) {
+    for (name, flags, steps) in SCENARIOS.iter().filter(|s| !matches!(s.0, "settings-bottom" | "settings-advanced-bottom" | "dialog-pair-confirm" | "dialog-pair-local")) {
         for (size, w, h) in [("small", 560, 420), ("tall", 560, 1400), ("large", 1600, 1000)] {
             let mut host = Harness::new(flags);
             host.ui.set_mode(mode);

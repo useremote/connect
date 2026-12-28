@@ -167,6 +167,7 @@ pub struct Ask {
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct PairLink {
+    pub source: String,
     pub origin: String,
     pub host: String,
     pub confirmation: String,
