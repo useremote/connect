@@ -23,13 +23,11 @@ The commands ask the running app to do what its window does, by the same rules. 
 | `pair <code>` | Pairs with the dashboard that made the code in **Add device** |
 | `unpair` | Removes this PC from its dashboard |
 | `disconnect` | Disconnects from the dashboard until `start` |
-| `block` | Blocks all connections, also after a restart, until `unblock` |
-| `unblock` | Allows connections again after `block` |
 | `update` | Checks for a new version. You install it in the window |
 | `version` | Shows the version |
 | `help` | Shows this list |
 
-`pair`, `unpair` and `unblock` open the window and wait up to two minutes for you to confirm there. `start` is refused while someone is connected, so nobody in a session can use it to allow more.
+`pair` and `unpair` open the window and wait up to two minutes for you to confirm there. `start` is refused while someone is connected, so nobody in a session can use it to allow more.
 
 No command changes the maximum access, or turns on the terminal, files or permission prompts.
 
@@ -54,9 +52,9 @@ remote-connect status --json
 | --- | --- |
 | `running` | Whether Remote Connect is running |
 | `version` | Its version |
-| `state` | `ready`, `connected`, `terminal`, `asking`, `stopped`, `blocked`, `disconnected`, `reconnecting` or `unpaired` |
+| `state` | `ready`, `connected`, `terminal`, `asking`, `stopped`, `disconnected`, `reconnecting` or `unpaired` |
 | `status` | The same in words |
-| `allowed`, `blocked`, `paired`, `connected` | Whether it is started, blocked, paired, and connected to the dashboard |
+| `allowed`, `paired`, `connected` | Whether it is started, paired, and connected to the dashboard |
 | `dashboard` | The dashboard's address, or `null` |
 | `access` | `View only`, `Control` or `Administrative` |
 | `problem` | What is wrong, or `null` |

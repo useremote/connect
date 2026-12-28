@@ -1,10 +1,9 @@
-//! This computer's own choices, kept beside device.json, and the emergency lock.
+//! This computer's own choices, kept beside device.json, and whether connections are stopped.
 //!
-//! The lock fails closed. It is on from launch until its file has been read and found absent. While it is on,
-//! the app keeps the streaming link down and cannot run the engine or pair. Only lock audit events can be sent.
-//! Any file at its path, readable or not,
-//! keeps it on, and only Unlock in the window removes it. An unreadable settings file reads as the most
-//! restrictive choices, not the defaults.
+//! Stopped fails closed. It is on from launch until the settings have been read and allow connections. While it is on,
+//! no stream, terminal, file, transfer, power action or display change from the dashboard is accepted, whatever each
+//! part believes. Waking other computers has a switch of its own. An unreadable settings file reads
+//! as the most restrictive choices, not the defaults.
 use crate::policy::Permissions;
 use remote_ui::Appearance;
 use serde::{Deserialize, Serialize};
@@ -14,85 +13,57 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
-static LOCKED: AtomicBool = AtomicBool::new(true);
+static STOPPED: AtomicBool = AtomicBool::new(true);
 
-/// Whether the emergency lock is on. True until `load_lock` has found no lock file.
-pub fn locked() -> bool {
-    LOCKED.load(Ordering::SeqCst)
+/// Whether nobody may connect: Stop was chosen, or the settings aren't read yet.
+pub fn stopped() -> bool {
+    STOPPED.load(Ordering::SeqCst)
 }
 
-/// The lock file beside device.json. None when the settings folder is unknown, which keeps the lock on.
-pub fn lock_path(dir: Option<&Path>) -> Option<PathBuf> {
-    dir.map(|d| d.join("emergency-lock"))
+pub fn set_stopped(on: bool) {
+    STOPPED.store(on, Ordering::SeqCst);
 }
 
-/// Reads the lock at launch. Only a confirmed absent file turns it off.
-pub fn load_lock(path: Option<&Path>) -> bool {
-    let on = match path.map(fs::symlink_metadata) {
-        Some(Err(e)) if e.kind() == io::ErrorKind::NotFound => false,
-        _ => true,
-    };
-    LOCKED.store(on, Ordering::SeqCst);
-    on
-}
-
-/// Turns the lock on at once, then records it. A failed write still leaves it on for this run.
-pub fn engage(path: Option<&Path>) -> Result<(), String> {
-    LOCKED.store(true, Ordering::SeqCst);
-    crate::changed();
-    let path = path.ok_or("The lock is on for now, but Remote Connect cannot locate its settings to keep it on after a restart.")?;
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir).map_err(|e| format!("The lock is on for now, but couldn't be saved: {e}"))?;
+/// "Block all connections" of earlier versions, which kept a file of its own. It carries over as Stop. The file goes
+/// only once that is saved.
+pub fn carry_over_block(dir: Option<&Path>, saved: &mut Settings) {
+    let Some(dir) = dir else { return };
+    let file = dir.join("emergency-lock");
+    if matches!(fs::symlink_metadata(&file), Err(e) if e.kind() == io::ErrorKind::NotFound) { return; }
+    saved.allow_connections = false;
+    if saved.save(Settings::path(Some(dir)).as_deref()).is_ok() {
+        let _ = fs::remove_file(&file);
+        let _ = fs::remove_file(dir.join("emergency-lock-events.json"));
     }
-    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
-    fs::write(path, format!("{{\"locked\":true,\"since\":{stamp}}}\n")).map_err(|e| format!("The lock is on for now, but couldn't be saved: {e}"))
 }
 
-/// Removes the lock record first. The lock goes off only once the record is gone.
-pub fn release(path: Option<&Path>) -> Result<(), String> {
-    let path = path.ok_or("Remote Connect cannot locate its settings, so the lock stays on.")?;
-    match fs::remove_file(path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("Couldn't remove the lock, so it stays on: {e}")),
-    }
-    LOCKED.store(false, Ordering::SeqCst);
-    crate::changed();
-    Ok(())
-}
-
-/// Held by every test that changes the process-wide lock flag.
+/// Held by every test that changes the process-wide flag.
 #[cfg(test)]
-static LOCK_FLAG: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static FLAG: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// Dropping it puts the lock back on, as a fresh process starts, also when the test failed.
+/// Dropping it stops connections again, as a fresh process starts, also when the test failed.
 #[cfg(test)]
 pub struct HeldFlag(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
 
 #[cfg(test)]
 impl Drop for HeldFlag {
     fn drop(&mut self) {
-        set_locked_for_test(true);
+        set_stopped(true);
     }
 }
 
 #[cfg(test)]
 pub fn hold_flag_for_test(on: bool) -> HeldFlag {
-    let flag = HeldFlag(LOCK_FLAG.lock().unwrap_or_else(|e| e.into_inner()));
-    set_locked_for_test(on);
+    let flag = HeldFlag(FLAG.lock().unwrap_or_else(|e| e.into_inner()));
+    set_stopped(on);
     flag
 }
 
-/// Runs `test` with the lock off, then puts it back on, as a fresh process starts.
+/// Runs `test` with connections allowed, then stops them again, as a fresh process starts.
 #[cfg(test)]
-pub async fn unlocked_for_test<T>(test: impl std::future::Future<Output = T>) -> T {
+pub async fn started_for_test<T>(test: impl std::future::Future<Output = T>) -> T {
     let _flag = hold_flag_for_test(false);
     test.await
-}
-
-#[cfg(test)]
-pub fn set_locked_for_test(on: bool) {
-    LOCKED.store(on, Ordering::SeqCst);
 }
 
 const SETUP_FILE: &str = "setup.json";
@@ -125,7 +96,9 @@ pub struct Settings {
     /// Started: people the dashboard lets in can start a stream. Kept after a restart.
     #[serde(alias = "autoEngine")]
     pub allow_connections: bool,
-    pub lock_shortcut: Option<String>,
+    /// Works in any app, like Stop. Earlier versions had it for Block all connections.
+    #[serde(alias = "lockShortcut")]
+    pub stop_shortcut: Option<String>,
     /// Keep this computer from sleeping while it is plugged in and takes connections (awake.rs).
     pub keep_awake: bool,
     /// A Windows notification when someone starts or ends a stream.
@@ -158,7 +131,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             allow_connections: true,
-            lock_shortcut: None,
+            stop_shortcut: None,
             keep_awake: false,
             notify_viewers: true,
             share_health: true,
@@ -175,7 +148,7 @@ impl Settings {
     /// What an unreadable settings file means: nothing starts by itself and a viewer may only watch.
     pub const RESTRICTED: Self = Self {
         allow_connections: false,
-        lock_shortcut: None,
+        stop_shortcut: None,
         keep_awake: false,
         notify_viewers: true,
         share_health: false,
@@ -191,14 +164,14 @@ impl Settings {
     }
 
     /// Whether `next` gives nobody more than these settings do, hides nothing, still looks for updates and leaves the
-    /// lock shortcut alone. Such a change may be made while someone is connected; any other one could be theirs.
+    /// shortcut alone. Such a change may be made while someone is connected; any other one could be theirs.
     pub fn narrows_to(&self, next: &Self) -> bool {
         self.allow.intersect(next.allow) == next.allow
             && next.ask_before_connect >= self.ask_before_connect
             && next.notify_viewers >= self.notify_viewers
             && next.share_health <= self.share_health
             && next.wake_others <= self.wake_others
-            && next.lock_shortcut == self.lock_shortcut
+            && next.stop_shortcut == self.stop_shortcut
             && next.check_updates >= self.check_updates
     }
 
@@ -242,28 +215,26 @@ mod tests {
         assert!(setup_complete(Some(dir.path())));
     }
 
-    /// Tests that change the process-wide lock flag hold LOCK_FLAG, so they never see each other's state.
+    /// "Block all connections" of an earlier version stays in force as Stop, and its file goes once that is saved.
     #[test]
-    fn lock_fails_closed_and_persists() {
-        let _flag = hold_flag_for_test(true);
+    fn an_earlier_block_carries_over_as_stop() {
         let dir = tempfile::tempdir().unwrap();
-        let path = lock_path(Some(dir.path()));
-        assert!(locked());
-        assert!(load_lock(None), "no settings folder keeps it on");
-        assert!(release(None).is_err() && locked());
-        assert!(!load_lock(path.as_deref()), "no file means off");
-        engage(path.as_deref()).unwrap();
-        assert!(locked());
-        assert!(load_lock(path.as_deref()), "kept after a restart");
-        fs::write(path.as_ref().unwrap(), b"\xff not json").unwrap();
-        assert!(load_lock(path.as_deref()), "any file keeps it on, whatever it holds");
-        release(path.as_deref()).unwrap();
-        assert!(!locked() && !path.as_ref().unwrap().exists());
-        assert!(!load_lock(path.as_deref()));
-        // A folder where the file should be cannot be removed as a file: the lock stays on.
-        fs::create_dir(path.as_ref().unwrap()).unwrap();
-        assert!(load_lock(path.as_deref()));
-        assert!(release(path.as_deref()).is_err() && locked());
+        let path = Settings::path(Some(dir.path()));
+        let file = dir.path().join("emergency-lock");
+        let mut saved = Settings::default();
+        carry_over_block(Some(dir.path()), &mut saved);
+        assert!(saved.allow_connections && !path.as_ref().unwrap().exists(), "nothing was blocked");
+        fs::write(&file, b"\xff not json").unwrap();
+        carry_over_block(Some(dir.path()), &mut saved);
+        assert!(!saved.allow_connections && !file.exists());
+        assert!(!Settings::load(path.as_deref()).0.allow_connections, "kept after a restart");
+        // Not saved: stopped now, and the file is still there for the next start.
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("settings.json")).unwrap();
+        fs::write(dir.path().join("emergency-lock"), "{}").unwrap();
+        let mut saved = Settings::default();
+        carry_over_block(Some(dir.path()), &mut saved);
+        assert!(!saved.allow_connections && dir.path().join("emergency-lock").exists());
     }
 
     #[test]
@@ -272,7 +243,7 @@ mod tests {
         let path = Settings::path(Some(dir.path()));
         assert_eq!(Settings::load(path.as_deref()), (Settings::default(), None));
         assert!(Settings::default().wake_others && Settings::default().allow_connections);
-        let mine = Settings { allow_connections: false, wake_others: false, lock_shortcut: Some("Ctrl+Alt+Shift+L".into()), share_health: false, allow: Permissions { audio: false, ..Permissions::ALL }, ..Settings::default() };
+        let mine = Settings { allow_connections: false, wake_others: false, stop_shortcut: Some("Ctrl+Alt+Shift+L".into()), share_health: false, allow: Permissions { audio: false, ..Permissions::ALL }, ..Settings::default() };
         mine.save(path.as_deref()).unwrap();
         assert_eq!(Settings::load(path.as_deref()).0, mine);
         fs::write(path.as_ref().unwrap(), r#"{"autoEngine":false,"keepInTray":false}"#).unwrap();
@@ -297,7 +268,7 @@ mod tests {
             assert!(now.narrows_to(&next), "{next:?}");
             if next.keep_awake == now.keep_awake { assert!(!next.narrows_to(&now), "and back again gives more: {next:?}"); }
         }
-        let others: [fn(&mut Settings); 3] = [|s| s.notify_viewers = false, |s| s.lock_shortcut = Some("Ctrl+Alt+L".into()), |s| s.check_updates = false];
+        let others: [fn(&mut Settings); 3] = [|s| s.notify_viewers = false, |s| s.stop_shortcut = Some("Ctrl+Alt+L".into()), |s| s.check_updates = false];
         for change in others { assert!(!now.narrows_to(&off(change))); }
         assert!(!now.narrows_to(&off(|s| { s.allow.audio = false; s.notify_viewers = false; })), "one narrower choice doesn't carry another");
     }

@@ -2,7 +2,7 @@
 //!
 //! A pause under a running engine begins only through `look` (one of Windows' own screens), `ask` (the person here is
 //! asked about a connection) and `narrowed` (the dashboard takes input away). All release what the viewer holds, so no
-//! key stays down behind it, and end an engine that won't take the release. Disconnect and the emergency lock end the
+//! key stays down behind it, and end an engine that won't take the release. Disconnect and Stop end the
 //! stream as well, and an access change or a limit set here replaces the engine: closing its input releases everything.
 use super::engine::Engine;
 use crate::{policy::Permissions, secure_desktop::{Reason, Source, Watch}};
@@ -44,9 +44,9 @@ impl<S: Source> Gate<S> {
         allowed.allows_line(line) && !self.shut() && (!waits || line.starts_with("display "))
     }
 
-    /// Disconnect or the emergency lock: this computer takes nothing more from the dashboard.
+    /// Disconnect or Stop: this computer takes nothing more from the dashboard.
     pub(super) fn shut(&self) -> bool {
-        self.held() || crate::settings::locked()
+        self.held() || crate::settings::stopped()
     }
 
     pub(super) fn held(&self) -> bool {
@@ -145,7 +145,7 @@ mod tests {
             match why {
                 Permission => self.allowed = Permissions::NONE,
                 Hold => { self.hold.send_replace(true); }
-                Lock => crate::settings::set_locked_for_test(true),
+                Lock => crate::settings::set_stopped(true),
                 Screen => { self.desktop.show(Look::Secure(Reason::Uac)); self.gate.look(&mut None).await.unwrap(); }
                 Asked => self.gate.ask(&mut None).await.unwrap(),
                 Quiet => self.gate.quiet_until = Some(Instant::now() + Duration::from_secs(60)),
@@ -156,7 +156,7 @@ mod tests {
             match why {
                 Permission => self.allowed = Permissions::ALL,
                 Hold => { self.hold.send_replace(false); }
-                Lock => crate::settings::set_locked_for_test(false),
+                Lock => crate::settings::set_stopped(false),
                 Screen => { self.desktop.show(Look::Default); self.gate.look(&mut None).await.unwrap(); }
                 // Without the quiet moment it starts, which has its own test.
                 Asked => { let quiet = self.gate.quiet_until; self.gate.answered(); self.gate.quiet_until = quiet; }
@@ -167,7 +167,7 @@ mod tests {
 
     #[tokio::test]
     async fn every_reason_closes_the_gate_until_the_last_one_ends() {
-        crate::settings::unlocked_for_test(async {
+        crate::settings::started_for_test(async {
             let reasons = [Permission, Hold, Lock, Screen, Asked, Quiet];
             for first in reasons {
                 let mut rig = Rig::new();
@@ -191,7 +191,7 @@ mod tests {
 
     #[tokio::test]
     async fn input_stays_out_for_a_moment_after_the_prompt() {
-        crate::settings::unlocked_for_test(async {
+        crate::settings::started_for_test(async {
             let mut rig = Rig::new();
             rig.gate.answered();
             assert!(rig.admits("press 1"), "nobody was asked");
@@ -220,7 +220,7 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn held_keys_go_up_before_each_pause_and_nothing_follows() {
-        crate::settings::unlocked_for_test(async {
+        crate::settings::started_for_test(async {
             let (dir, mut engine, _frames) = engine("@findstr \"^\" > \"%~dp0lines.txt\"\r\n").await;
             let mut rig = Rig::new();
             for line in ["down 17", "press 1"] { rig.gate.pass(line, rig.allowed, engine.as_mut().unwrap()).await; }

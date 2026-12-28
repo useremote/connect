@@ -28,17 +28,15 @@ Usage: remote-connect <command> [--json]
   status        Show whether people can connect and who is connected
   open          Open the Remote Connect window
   start         Let people connect, like Start in the window
-  stop          Disconnect everyone and take no connections until start
+  stop          Disconnect everyone and take no connections until start, also after a restart
   pair <code>   Pair with the dashboard that made the code in Add device
   unpair        Remove this computer from its dashboard
   disconnect    Disconnect from the dashboard until start
-  block         Block all connections, also after a restart, until unblock
-  unblock       Allow connections again after block
   update        Check for a new version
   version       Show the version
   help          Show this help
 
-pair, unpair and unblock ask you to confirm in the Remote Connect window.
+pair and unpair ask you to confirm in the Remote Connect window.
 --json prints one JSON object. The exit code is 0 when it worked and 1 when it didn't.";
 
     const VERSION: &str = env!("REMOTE_VERSION");
@@ -70,7 +68,7 @@ pair, unpair and unblock ask you to confirm in the Remote Connect window.
 
     /// Reads the arguments. Errors never repeat one: it could be a pairing code.
     fn parse(words: &[String]) -> Result<Command, String> {
-        const ASKED: [&str; 8] = ["status", "start", "stop", "unpair", "disconnect", "block", "unblock", "update"];
+        const ASKED: [&str; 6] = ["status", "start", "stop", "unpair", "disconnect", "update"];
         let words: Vec<&str> = words.iter().map(String::as_str).collect();
         Ok(match words[..] {
             [] | ["help" | "--help" | "-h", ..] => Command::Help,
@@ -156,7 +154,7 @@ pair, unpair and unblock ask you to confirm in the Remote Connect window.
     /// How long the app may take to answer. It waits for the person or the network a little less long itself.
     fn patience(name: &str) -> Duration {
         Duration::from_secs(match name {
-            "pair" | "unpair" | "unblock" => 200,
+            "pair" | "unpair" => 200,
             "update" => 180,
             _ => 45,
         })
@@ -327,7 +325,7 @@ pair, unpair and unblock ask you to confirm in the Remote Connect window.
         #[test]
         fn reads_every_command_in_the_help() {
             let listed: Vec<&str> = HELP.lines().filter_map(|l| l.strip_prefix("  ")).filter_map(|l| l.split_whitespace().next()).collect();
-            assert_eq!(listed, ["status", "open", "start", "stop", "pair", "unpair", "disconnect", "block", "unblock", "update", "version", "help"]);
+            assert_eq!(listed, ["status", "open", "start", "stop", "pair", "unpair", "disconnect", "update", "version", "help"]);
             for name in listed.into_iter().filter(|n| *n != "pair") {
                 assert!(read(name).is_ok(), "{name}");
             }

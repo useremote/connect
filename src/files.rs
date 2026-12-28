@@ -4,7 +4,7 @@
 //!
 //! - **Local switches.** Browsing and downloads need "Let the dashboard browse and download files" (transfer.json's
 //!   `filesOut`); uploads, new folders and renames need "Let the dashboard add and change files" (`filesIn`).
-//!   Both are off under the emergency lock, and Disconnect drops the link, which ends every file manager.
+//!   Both are off after Stop, and Disconnect drops the link, which ends every file manager.
 //! - **Inside the user's folders only.** A request names a root (Desktop, Documents, Downloads, Music, Pictures or
 //!   Videos of the account Remote runs as) and folder names, never a path. Each name is checked (no `..`, separators,
 //!   drive letters, `:` streams, device names, wildcards or controls), links and junctions are never followed, the
@@ -306,7 +306,7 @@ pub(crate) fn discard(file: &mut Option<File>, path: &Path) {
 
 /// Whether browsing (read) and changing (write) are allowed here now.
 pub fn local() -> (bool, bool) {
-    if crate::settings::locked() {
+    if crate::settings::stopped() {
         return (false, false);
     }
     let policy = crate::transfer::policy();

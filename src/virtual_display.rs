@@ -322,7 +322,7 @@ pub fn status() -> Status {
 pub fn edit_local(raw: &str) -> Result<(), String> {
     let change = Change::parse(raw).ok_or("Invalid display change.")?;
     let c = choices(DIR.get().map(PathBuf::as_path));
-    if crate::settings::locked() || (!c.dashboard && !change.real_only(&system().screens())) {
+    if !c.dashboard && !change.real_only(&system().screens()) {
         return Err("Display controls are off.".into());
     }
     if !change.real_only(&system().screens()) && !system().installed() {
@@ -345,7 +345,7 @@ pub fn set_local(on: bool, mode: Option<&str>) -> Result<State, String> {
         None => None,
     };
     let mut c = choices(dir);
-    if !c.dashboard || crate::settings::locked() {
+    if !c.dashboard {
         return Err("Virtual displays are off.".into());
     }
     if let Some(mode) = mode {
@@ -383,9 +383,9 @@ impl Request {
 
 /// The gates a dashboard request passes, in order. `displays` is the stream's permission after this
 /// computer's own limit. Nothing here can install the driver.
-pub fn admit(displays: bool, held: bool, locked: bool, dashboard: bool, installed: bool, busy: bool, since_last: Option<Duration>) -> Result<(), &'static str> {
-    if held || locked {
-        return Err("\"Block all connections\" is on.");
+pub fn admit(displays: bool, held: bool, stopped: bool, dashboard: bool, installed: bool, busy: bool, since_last: Option<Duration>) -> Result<(), &'static str> {
+    if held || stopped {
+        return Err("Connections are stopped on this computer.");
     }
     if !displays {
         return Err("This stream may not switch displays.");
@@ -424,7 +424,7 @@ pub fn admit_remote(request: Request, displays: bool, held: bool) -> Result<Admi
     let real_only = matches!(&request, Request::Change(change) if change.real_only(&system().screens()));
     let mut r = remote_state();
     let since = r.last.map(|t| t.elapsed());
-    admit(displays, held, crate::settings::locked(), dashboard || real_only, real_only || system().installed(), r.busy, since)?;
+    admit(displays, held, crate::settings::stopped(), dashboard || real_only, real_only || system().installed(), r.busy, since)?;
     r.busy = true;
     r.last = Some(Instant::now());
     Ok(Admitted(request))
@@ -433,12 +433,12 @@ pub fn admit_remote(request: Request, displays: bool, held: bool) -> Result<Admi
 pub struct Admitted(pub Request);
 
 impl Admitted {
-    /// Checks the lock and the opt-in again just before acting.
+    /// Checks Stop and the opt-in again just before acting.
     pub fn run(self) -> Result<State, String> {
         let result = (|| {
             let real_only = matches!(&self.0, Request::Change(change) if change.real_only(&system().screens()));
-            if crate::settings::locked() || (!real_only && !choices(DIR.get().map(PathBuf::as_path)).dashboard) {
-                return Err("Canceled: the lock or this computer's setting changed.".to_owned());
+            if crate::settings::stopped() || (!real_only && !choices(DIR.get().map(PathBuf::as_path)).dashboard) {
+                return Err("Canceled: connections were stopped or this computer's setting changed.".to_owned());
             }
             let saved = choices(DIR.get().map(PathBuf::as_path)).mode;
             match self.0 {
@@ -465,11 +465,11 @@ pub fn record_error(error: Option<String>) {
 
 pub fn report(monitors: &[crate::platform::Monitor]) -> Value {
     let c = choices(DIR.get().map(PathBuf::as_path));
-    let locked = crate::settings::locked();
-    let mut offer = advertised_with(system(), c, locked)
+    let stopped = crate::settings::stopped();
+    let mut offer = advertised_with(system(), c, stopped)
         .unwrap_or_else(|| json!({"state":"unavailable","modes":[]}));
     let driver = system().driver();
-    offer["reason"] = json!(reason_for(locked, c.dashboard, driver, offer["state"] == "unavailable"));
+    offer["reason"] = json!(reason_for(stopped, c.dashboard, driver, offer["state"] == "unavailable"));
     offer["driver"] = json!(driver.name());
     offer["error"] = json!(*LAST_ERROR.lock().unwrap_or_else(|e| e.into_inner()));
     offer["screens"] = json!(system().screens().iter().map(|screen| {
@@ -481,8 +481,8 @@ pub fn report(monitors: &[crate::platform::Monitor]) -> Value {
 }
 
 /// Why the dashboard can't add or switch a virtual display now, or "" when it can.
-fn reason_for(locked: bool, dashboard: bool, driver: Driver, unavailable: bool) -> &'static str {
-    if locked { "\"Block all connections\" is on." }
+fn reason_for(stopped: bool, dashboard: bool, driver: Driver, unavailable: bool) -> &'static str {
+    if stopped { "Connections are stopped on this computer." }
     else if !dashboard { "Virtual displays are off in host settings." }
     else if let Some(reason) = driver.reason() { reason }
     else if unavailable { "Windows hasn't started the virtual display yet." }
@@ -532,8 +532,8 @@ fn restart_with(system: &dyn System, instance: Option<String>, elevate: impl FnO
     }
 }
 
-fn advertised_with(system: &dyn System, choices: Choices, locked: bool) -> Option<Value> {
-    if locked || !choices.dashboard {
+fn advertised_with(system: &dyn System, choices: Choices, stopped: bool) -> Option<Value> {
+    if stopped || !choices.dashboard {
         return None;
     }
     let now = state(system);
@@ -829,7 +829,7 @@ pub(crate) mod tests {
         assert_eq!(reason_for(false, true, Driver::Disabled, true), "The virtual display driver is turned off in Device Manager.");
         assert_eq!(reason_for(false, true, Driver::Ready, true), "Windows hasn't started the virtual display yet.");
         assert_eq!(reason_for(false, true, Driver::Ready, false), "", "a working driver leaves Add on");
-        assert_eq!(reason_for(true, true, Driver::Failed(43), true), "\"Block all connections\" is on.", "the lock comes first");
+        assert_eq!(reason_for(true, true, Driver::Failed(43), true), "Connections are stopped on this computer.", "Stop comes first");
         assert_eq!(reason_for(false, false, Driver::Failed(43), true), "Virtual displays are off in host settings.");
         // A working driver is offered as before.
         assert_eq!(advertised_with(&Fake::new(true, output(false, None, 1)), Choices::default(), false).unwrap()["state"], "off");
@@ -939,7 +939,7 @@ pub(crate) mod tests {
 
     #[test]
     fn dashboard_requests_pass_every_gate() {
-        let ok = |displays, held, locked, dashboard, installed, busy, since| admit(displays, held, locked, dashboard, installed, busy, since);
+        let ok = |displays, held, stopped, dashboard, installed, busy, since| admit(displays, held, stopped, dashboard, installed, busy, since);
         assert_eq!(ok(true, false, false, true, true, false, None), Ok(()));
         assert_eq!(ok(true, false, false, true, true, false, Some(Duration::from_secs(5))), Ok(()));
         assert!(ok(false, false, false, true, true, false, None).is_err(), "the displays permission");

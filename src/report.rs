@@ -56,7 +56,7 @@ pub fn markdown(s: &Status, checks: &[Check], log: &[String]) -> String {
     out.push_str("\n## State\n\n");
     for (name, on) in [
         ("Paired", s.link.paired), ("Connected to the dashboard", s.link.connected), ("Allows connections", s.link.running),
-        ("Someone is connected", s.link.streaming), ("All connections blocked", s.locked), ("Disconnected here", s.held && !s.locked),
+        ("Someone is connected", s.link.streaming), ("Disconnected here", s.held),
         ("Runs as administrator", elevation::is_elevated()),
     ] { out.push_str(&format!("- {name}: {}\n", yes(on))); }
     if let Some(screen) = s.link.secure_desktop { out.push_str(&format!("- Windows shows a secure screen: {screen}\n")); }

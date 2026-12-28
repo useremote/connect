@@ -205,9 +205,6 @@ fn one_button_pairs_starts_and_stops() {
     click(&mut h, "stop-confirm");
     assert_eq!(calls(&h, "set_connections")[0]["enabled"], false);
     assert!(!h.ui.app.stop_open);
-    // Locked: only Unlock helps, so the banner's is the only button.
-    let mut h = Harness::new("locked");
-    assert!(find(h.ui.laid().unwrap(), "power").is_none() && find(h.ui.laid().unwrap(), "banner-unlock").is_some());
     // The dashboard can't be reached: Stop and Start still work, and Reconnect tries at once.
     for (flags, next) in [("offline+problem", false), ("offline+problem+closed", true), ("offline", false), ("offline+retrying+problem", false)] {
         let mut h = Harness::new(flags);
@@ -370,7 +367,7 @@ fn the_shortcut_is_the_keys_pressed() {
     h.ui.input(Input::Key(KeyPress { key: Key::Char("l".into()), ctrl: true, shift: true, alt: true }));
     h.settle();
     assert!(!h.ui.app.recording);
-    assert_eq!(calls(&h, "save_settings")[0]["settings"]["lockShortcut"], "Ctrl+Alt+Shift+L");
+    assert_eq!(calls(&h, "save_settings")[0]["settings"]["stopShortcut"], "Ctrl+Alt+Shift+L");
 }
 
 #[test]
@@ -457,12 +454,12 @@ fn people_are_listed_once_below_the_name_with_control_first() {
     let mut h = Harness::new("running+streaming+many");
     let shown = words(&mut h);
     let at = |s: &str| shown.find(s).unwrap_or_else(|| panic!("no {s:?} in {shown}"));
-    assert!(at("LIVING-ROOM-PC") < at("Connected now") && at("Connected now") < at("This computer\n") && at("This computer\n") < at("Connection\n"));
+    assert!(at("LIVING-ROOM-PC") < at("Connected now") && at("Connected now") < at("Connection\n") && at("Connection\n") < at("This computer\n"));
     assert!(at("Ada Lovelace") < at("Grace Hopper"), "whoever is in control comes first");
     assert_eq!(shown.matches("Ada Lovelace").count(), 1);
     assert_eq!(value(&mut h, "Connected people"), "4");
     // Each with initials and what they can do now.
-    let list = &shown[at("Connected now")..at("This computer\n")];
+    let list = &shown[at("Connected now")..at("Connection\n")];
     assert_eq!((list.matches("Control\n").count(), list.matches("View only\n").count()), (1, 3), "{list}");
     assert!(["AL\n", "GH\n", "MF\n", "W\n"].iter().all(|i| list.contains(i)), "{list}");
     click(&mut h, "disconnect-p2");
@@ -475,7 +472,7 @@ fn people_are_listed_once_below_the_name_with_control_first() {
     // A terminal alone is someone on this computer too.
     let mut h = Harness::new("terminal");
     assert!(words(&mut h).contains("Terminal\n"));
-    assert_eq!((value(&mut h, "Connected people").as_str(), value(&mut h, "Status").as_str()), ("1", "In use"));
+    assert_eq!((value(&mut h, "Connected people").as_str(), value(&mut h, "Status").as_str()), ("1", "Running"));
     // With a terminal and a session it is still one person.
     let mut both = Harness::new("running+streaming+participants+terminal");
     assert_eq!(value(&mut both, "Connected people"), "2");
@@ -488,8 +485,6 @@ fn people_are_listed_once_below_the_name_with_control_first() {
 
 #[test]
 fn home_says_each_state_once() {
-    let mut h = Harness::new("locked+problem+offline");
-    assert_eq!(words(&mut h).matches("All connections are blocked").count(), 1);
     let mut h = Harness::new("problem+offline");
     let shown = words(&mut h);
     assert!(shown.contains("Not reachable\n") && shown.matches("Remote Server isn't running").count() == 1, "{shown}");
@@ -610,7 +605,7 @@ fn a_test_that_failed_says_what_is_wrong_on_its_one_line() {
     let shown = words(&mut h);
     assert!(shown.contains("Virtual display driver: Windows stopped the driver\n"), "{shown}");
     assert!(shown.contains("Streaming engine: The engine is older than this app\n"), "{shown}");
-    assert!(shown.contains("Dashboard reachable\n") && !shown.contains("answered in 42 ms") && !shown.contains("Not needed"), "{shown}");
+    assert!(shown.contains("Dashboard reachable\n") && !shown.contains("answered in 42 ms") && shown.contains("Not needed"), "{shown}");
 }
 
 #[test]
@@ -646,7 +641,6 @@ fn asks(h: &mut Harness, ask: serde_json::Value) {
 fn a_terminal_command_opens_its_question_and_hears_a_no() {
     for (scenario, what, cancel, confirm, does) in [
         ("home", "unpair", "unpair-cancel", "unpair-confirm", "unpair"),
-        ("locked", "unblock", "unlock-cancel", "unlock-confirm", "unlock"),
     ] {
         let mut h = Harness::new(scenario);
         asks(&mut h, serde_json::json!({ "id": 7, "what": what }));
@@ -722,25 +716,21 @@ fn held(h: &mut Harness, op: impl Fn(&Op) -> bool) -> Msg {
 /// The spinner holds an answer back. What it says about the link is old by then.
 #[test]
 fn a_late_answer_never_replaces_a_newer_status() {
-    let mut h = Harness::new("home");
-    click(&mut h, "lock");
-    assert_eq!((value(&mut h, "Status").as_str(), calls(&h, "lock").len()), ("Blocked", 1));
-    h.send(Msg::UnlockOpen(true));
-    h.ui.send(Msg::UnlockConfirm);
+    let mut h = Harness::new("held+offline");
+    h.ui.send(Msg::Reconnect);
     let late = held(&mut h, |op| matches!(op, Op::Act { .. }));
     // The link comes back meanwhile, and the host says so. Nothing more happens after that.
     h.host.changed.lock().unwrap()["connected"] = serde_json::json!(true);
-    h.host.changed.lock().unwrap()["retrying"] = serde_json::json!(false);
+    h.host.changed.lock().unwrap()["held"] = serde_json::json!(false);
     h.send(Msg::Changed);
     assert!(h.ui.app.status.as_ref().unwrap().connected && h.ui.app.busy.is_some());
     let reads = calls(&h, "status").len();
     h.ui.send(late);
     assert!(h.ui.app.status.as_ref().unwrap().connected, "the old answer isn't shown, not even for a moment");
-    assert!(h.ui.app.busy.is_none() && !h.ui.app.unlock_open, "but it ends the wait");
+    assert!(h.ui.app.busy.is_none(), "but it ends the wait");
     h.settle();
     assert_eq!(calls(&h, "status").len(), reads + 1, "and the status is read once more");
-    assert_eq!(value(&mut h, "Status"), "Ready");
-    assert!(find(h.ui.laid().unwrap(), "banner-unlock").is_none());
+    assert_eq!(value(&mut h, "Status"), "Running");
 }
 
 /// The same the other way round: a read that began before a command must not undo what the command says.
@@ -749,13 +739,14 @@ fn a_read_from_before_a_command_is_read_again() {
     let mut h = Harness::new("home");
     h.ui.send(Msg::Changed);
     let old = held(&mut h, |op| matches!(op, Op::Status));
-    h.ui.send(Msg::LockNow);
+    let stopped = |h: &Harness| !h.ui.app.status.as_ref().unwrap().settings.allow_connections;
+    h.ui.send(Msg::Connections);
     h.settle();
-    assert!(h.ui.app.status.as_ref().unwrap().locked);
+    assert!(stopped(&h));
     h.ui.send(old);
-    assert!(h.ui.app.status.as_ref().unwrap().locked);
+    assert!(stopped(&h));
     h.settle();
-    assert!(h.ui.app.status.as_ref().unwrap().locked);
+    assert!(stopped(&h));
 }
 
 #[test]
@@ -796,7 +787,7 @@ fn a_change_during_a_save_is_not_lost() {
 #[test]
 fn while_the_link_comes_back_it_says_connecting_and_can_be_stopped() {
     use remote_ui::kumo_native::accesskit::Role;
-    // After Unlock, also with what was wrong before still in the status, and before the first try ended.
+    // After Reconnect, also with what was wrong before still in the status, and before the first try ended.
     for flags in ["offline+retrying", "offline+retrying+problem", "offline"] {
         let mut h = Harness::new(flags);
         assert_eq!(value(&mut h, "Status"), "Connecting", "{flags}");
@@ -810,19 +801,10 @@ fn while_the_link_comes_back_it_says_connecting_and_can_be_stopped() {
 }
 
 #[test]
-fn block_and_stop_are_two_buttons_that_say_what_they_do() {
-    let mut h = Harness::new("running+streaming+participants");
-    let tree = h.ui.accessibility("Remote Connect");
-    let node = |name: &str| tree.nodes.iter().find(|(_, n)| n.label() == Some(name)).map(|(_, n)| n).unwrap_or_else(|| panic!("no {name}"));
-    assert_eq!(node("Block all connections").description(), Some("Ends every connection now. It stays on after a restart."));
-    node("Stop connections to this computer");
-    // At once, also with people connected.
-    click(&mut h, "lock");
-    assert_eq!(calls(&h, "lock").len(), 1);
-    assert!(calls(&h, "set_connections").is_empty() && !h.ui.app.stop_open);
-    assert!(find(h.ui.laid().unwrap(), "lock").is_none(), "blocked already");
-    let mut h = Harness::new("unpaired");
-    assert!(find(h.ui.laid().unwrap(), "lock").is_none(), "nobody can connect yet");
+fn this_computer_comes_last() {
+    let mut h = Harness::new("home");
+    let shown = words(&mut h);
+    assert!(shown.find("Connection\n").unwrap() < shown.find("This computer\n").unwrap(), "{shown}");
 }
 
 #[test]
@@ -862,7 +844,7 @@ fn an_update_asks_first_only_when_it_would_cut_someone_off() {
 #[test]
 fn row_buttons_have_one_size() {
     fn boxes<'a>(n: &'a Laid, out: &mut Vec<(&'a str, &'a Laid)>) {
-        const ROWS: &[&str] = &["lock", "home-unpair", "open-dashboard", "disconnect-", "end-terminal", "level-lock", "fix-", "shortcut", "open-settings", "setup-back", "setup-next", "setup-pair", "check-updates"];
+        const ROWS: &[&str] = &["home-unpair", "open-dashboard", "disconnect-", "end-terminal", "level-lock", "fix-", "shortcut", "open-settings", "setup-back", "setup-next", "setup-pair", "check-updates"];
         if let Kind::Box(b) = &n.kind
             && let Some(k) = b.key.as_deref().filter(|k| ROWS.iter().any(|r| k.starts_with(r)) && !k.ends_with("-why"))
         {

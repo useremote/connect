@@ -2,7 +2,7 @@
 //!
 //! Nothing here happens unless three things allow it at once: the dashboard's permission for the stream
 //! (clipboard or files), this computer's setting (transfer.json, all on
-//! by default and never set by the dashboard), and no emergency lock. Every message is checked again here.
+//! by default and never set by the dashboard), and connections not stopped. Every message is checked again here.
 //!
 //! - Text only. Text the viewer sends replaces the clipboard and is kept out of clipboard history and cloud sync.
 //!   The clipboard is read only when the viewer asks, and never when an app marked its content private.
@@ -249,29 +249,29 @@ pub struct Transfers {
     out_tx: mpsc::Sender<Out>,
     out_rx: mpsc::Receiver<Out>,
     local: mpsc::UnboundedReceiver<Local>,
-    locked: fn() -> bool,
+    stopped: fn() -> bool,
     clipboard: Arc<dyn Clipboard>,
     inbox: PathBuf,
     shown: Option<Policy>,
 }
 
 impl Transfers {
-    /// `locked` reports the emergency lock; while it is on nothing transfers.
-    pub fn new(locked: fn() -> bool) -> Self {
-        Self::with(locked, Arc::new(SystemClipboard), inbox())
+    /// `stopped` says whether Stop is on; then nothing transfers.
+    pub fn new(stopped: fn() -> bool) -> Self {
+        Self::with(stopped, Arc::new(SystemClipboard), inbox())
     }
 
-    fn with(locked: fn() -> bool, clipboard: Arc<dyn Clipboard>, inbox: PathBuf) -> Self {
+    fn with(stopped: fn() -> bool, clipboard: Arc<dyn Clipboard>, inbox: PathBuf) -> Self {
         let (out_tx, out_rx) = mpsc::channel(16);
         let (tx, local) = mpsc::unbounded_channel();
         shared().control = Some(tx);
-        Self { stream: None, job: None, out_tx, out_rx, local, locked, clipboard, inbox, shown: None }
+        Self { stream: None, job: None, out_tx, out_rx, local, stopped, clipboard, inbox, shown: None }
     }
 
     /// What may happen now: the stream's permissions, the local switches and the lock, all at once.
     fn effective(&self) -> Policy {
         let Some(stream) = &self.stream else { return Policy::default() };
-        if (self.locked)() {
+        if (self.stopped)() {
             return Policy::default();
         }
         let local = policy();
@@ -991,10 +991,10 @@ mod tests {
     static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     const ID: &str = "abababababababababababababababab";
     const XID: &str = "0123456789abcdef";
-    fn unlocked() -> bool {
+    fn started() -> bool {
         false
     }
-    fn locked() -> bool {
+    fn stopped() -> bool {
         true
     }
     fn all() -> Value {
@@ -1088,7 +1088,7 @@ mod tests {
     async fn clipboard_needs_permission_switch_and_no_lock() {
         let _serial = SERIAL.lock().await;
         let clip = Arc::new(Memory::default());
-        let (mut t, _dir) = setup(Policy { clipboard_in: true, ..Policy::default() }, unlocked, clip.clone());
+        let (mut t, _dir) = setup(Policy { clipboard_in: true, ..Policy::default() }, started, clip.clone());
         t.begin(ID, &json!({ "clipboard": false, "files": true }));
         assert_eq!(drain(&mut t)[0], json!({ "t": "hello", "v": 1, "clipboardIn": false, "clipboardOut": false, "filesIn": false, "filesOut": false }));
         t.on_text(ID, &json!({ "t": "clip-put", "text": "x" }));
@@ -1104,9 +1104,9 @@ mod tests {
         assert!(drain(&mut t).is_empty(), "another stream's messages are ignored");
         assert!(!status().recent.iter().any(|(_, text)| text.contains("from viewer")), "contents are never recorded");
 
-        let (mut t, _dir) = setup(ON, locked, clip.clone());
+        let (mut t, _dir) = setup(ON, stopped, clip.clone());
         t.begin(ID, &all());
-        assert_eq!(drain(&mut t)[0]["clipboardIn"], false, "the emergency lock stops everything");
+        assert_eq!(drain(&mut t)[0]["clipboardIn"], false, "Stop ends everything");
         t.on_text(ID, &json!({ "t": "clip-put", "text": "y" }));
         assert_eq!(drain(&mut t), [json!({ "t": "error", "reason": "disabled" })]);
         assert_eq!(clip.text.lock().unwrap().as_deref(), Some("from viewer"));
@@ -1116,7 +1116,7 @@ mod tests {
     async fn private_clipboard_content_is_not_shared() {
         let _serial = SERIAL.lock().await;
         let clip = Arc::new(Memory { text: Mutex::new(Some("secret".into())), private: true });
-        let (mut t, _dir) = setup(ON, unlocked, clip);
+        let (mut t, _dir) = setup(ON, started, clip);
         t.begin(ID, &all());
         drain(&mut t);
         t.on_text(ID, &json!({ "t": "clip-get" }));
@@ -1126,7 +1126,7 @@ mod tests {
     #[tokio::test]
     async fn received_files_land_in_the_inbox_without_overwriting() {
         let _serial = SERIAL.lock().await;
-        let (mut t, dir) = setup(ON, unlocked, Arc::new(Memory::default()));
+        let (mut t, dir) = setup(ON, started, Arc::new(Memory::default()));
         let inbox = dir.path().join("Remote");
         fs::create_dir_all(&inbox).unwrap();
         fs::write(inbox.join("notes.txt"), "keep me").unwrap();
@@ -1149,7 +1149,7 @@ mod tests {
     #[tokio::test]
     async fn oversized_or_unasked_bytes_and_ended_streams_leave_nothing() {
         let _serial = SERIAL.lock().await;
-        let (mut t, dir) = setup(ON, unlocked, Arc::new(Memory::default()));
+        let (mut t, dir) = setup(ON, started, Arc::new(Memory::default()));
         let inbox = dir.path().join("Remote");
         t.begin(ID, &all());
         drain(&mut t);
@@ -1173,7 +1173,7 @@ mod tests {
     #[tokio::test]
     async fn turning_a_switch_off_cancels_a_running_transfer() {
         let _serial = SERIAL.lock().await;
-        let (mut t, _dir) = setup(ON, unlocked, Arc::new(Memory::default()));
+        let (mut t, _dir) = setup(ON, started, Arc::new(Memory::default()));
         t.begin(ID, &all());
         drain(&mut t);
         t.on_text(ID, &json!({ "t": "offer", "xid": XID, "name": "a.bin", "size": 10 }));
@@ -1189,7 +1189,7 @@ mod tests {
     #[tokio::test]
     async fn a_live_permission_change_reaches_a_running_transfer_at_once() {
         let _serial = SERIAL.lock().await;
-        let (mut t, dir) = setup(ON, unlocked, Arc::new(Memory::default()));
+        let (mut t, dir) = setup(ON, started, Arc::new(Memory::default()));
         t.begin(ID, &all());
         drain(&mut t);
         t.on_text(ID, &json!({ "t": "offer", "xid": XID, "name": "a.bin", "size": 10 }));
@@ -1212,7 +1212,7 @@ mod tests {
     #[tokio::test]
     async fn a_picked_file_goes_out_within_the_window_after_the_viewer_accepts() {
         let _serial = SERIAL.lock().await;
-        let (mut t, dir) = setup(ON, unlocked, Arc::new(Memory::default()));
+        let (mut t, dir) = setup(ON, started, Arc::new(Memory::default()));
         let path = dir.path().join("report.pdf");
         let size = WINDOW_BYTES as usize + CHUNK_BYTES * 2 + 7;
         fs::write(&path, vec![7u8; size]).unwrap();

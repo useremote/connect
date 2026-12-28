@@ -38,10 +38,10 @@ The server passes it on only from the owner, only when the session may switch di
 
 - the session's `displays` permission, after this PC's own limit
 - the switch in `virtual-display.json`, read at launch, so a later edit of the file can't allow more
-- that the driver is installed and connections aren't blocked
+- that the driver is installed and connections aren't stopped
 - that no other change is in progress
 
-The health report has `virtualDisplay` only when the driver is installed, the switch is on and connections aren't blocked.
+The health report has `virtualDisplay` only when the driver is installed, the switch is on and connections aren't stopped.
 
 ## Remove it by hand
 

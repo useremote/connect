@@ -4,7 +4,7 @@ How to find and fix common problems with Remote Connect. For problems with the d
 
 ## Start here
 
-Open **Diagnostics** on Home and choose **Run tests**. It checks the dashboard connection, pairing, engine, display driver, block and updates. **Fix issues** makes the safe repairs, and asks before it unlocks the PC or forgets a pairing.
+Open **Diagnostics** on Home and choose **Run tests**. It checks the dashboard connection, pairing, engine, display driver and updates. **Fix issues** makes the safe repairs, and asks before it forgets a pairing.
 
 From a terminal:
 
@@ -21,7 +21,6 @@ To ask for help, choose **Copy report**. It contains no names, addresses or secr
 | --- | --- |
 | **Not paired** | [Pair it](getting-started.md#pair) |
 | **Stopped** | Choose **Start** |
-| **Blocked** | Choose **Unlock** |
 | **Disconnected** | Choose **Reconnect** |
 | **Not reachable** | Check that the server is on, and that its address opens in a browser on this PC. It keeps trying by itself |
 

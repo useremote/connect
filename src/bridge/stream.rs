@@ -89,7 +89,7 @@ impl<S: secure_desktop::Source> Stream<S> {
         let (out, frames) = mpsc::channel(4);
         Self {
             state, commands, out, frames,
-            transfers: Transfers::new(crate::settings::locked),
+            transfers: Transfers::new(crate::settings::stopped),
             gate: Gate::new(desktop, hold),
             engine: None,
             withhold: Withhold::default(),
@@ -280,7 +280,7 @@ impl<S: secure_desktop::Source> Stream<S> {
         let (running, mut local, ask_first) = { let s = self.state.lock().unwrap(); (s.running, s.policy.allow, s.policy.ask_first) };
         let asked = self.consent.as_ref().is_some_and(|c| c.matches(id, data));
         let returned = self.returning.take().is_some();
-        if self.current().is_some() || !ready || !running || crate::settings::locked() || (ask_first && !asked) {
+        if self.current().is_some() || !ready || !running || crate::settings::stopped() || (ask_first && !asked) {
             if returned && self.current().is_none() { set(&self.state, LinkState::clear_stream); }
             return Some(ended(id));
         }
@@ -772,7 +772,7 @@ mod tests {
     #[cfg(windows)]
     async fn with_stream<F: Future<Output = ()>>(script: &str, play: impl FnOnce(Rig) -> F) {
         // The time counts from here, not while another test holds the lock flag.
-        crate::settings::unlocked_for_test(async { tokio::time::timeout(Duration::from_secs(30), play(Rig::new(script))).await }).await.unwrap();
+        crate::settings::started_for_test(async { tokio::time::timeout(Duration::from_secs(30), play(Rig::new(script))).await }).await.unwrap();
         ENGINE.with(|e| *e.borrow_mut() = None);
     }
 

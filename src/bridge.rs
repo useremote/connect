@@ -227,7 +227,7 @@ pub struct Policy {
     pub share_health: bool,
     /// Ask the person here before each stream (consent.rs): their setting, or always for a temporary pairing.
     pub ask_first: bool,
-    /// Start and Stop. Starts sharing when the dashboard confirms this computer, after a launch, Reconnect or Unlock.
+    /// Start and Stop. Starts sharing when the dashboard confirms this computer, after a launch, or Reconnect.
     pub accept: bool,
 }
 
@@ -336,7 +336,7 @@ pub struct Bridge {
     state: Shared,
     revocations: Arc<Queue>,
     wake: Arc<Notify>,
-    /// True while this computer keeps the link down: Disconnect in the window, or the emergency lock.
+    /// True while this computer keeps the link down: Disconnect.
     hold: watch::Sender<bool>,
     supervisor: crate::rt::JoinHandle<()>,
     enrollment: tokio::sync::Mutex<Option<crate::rt::JoinHandle<()>>>,
@@ -417,9 +417,6 @@ impl Bridge {
         crate::changed();
         let mut s = self.state.lock().unwrap();
         if enabled {
-            if crate::settings::locked() {
-                return Err("All connections are blocked. Unlock this computer first.".into());
-            }
             if *self.hold.borrow() {
                 return Err("Reconnect to the dashboard first.".into());
             }
@@ -528,9 +525,6 @@ struct Proof<'a> {
 /// Redeems a confirmed pairing code (see Bridge::pair_with_code) and saves the credential. Usable without a bridge.
 pub(crate) async fn enroll(code: &PairingCode, name: &str, kind: &str, revocations: &Queue) -> Result<Enrolled, String> {
     let (credential, data) = redeem(code, name, kind).await?;
-    if crate::settings::locked() {
-        return Err("Remote access is locked on this computer. Unlock it, then pair again.".into());
-    }
     revocations.save_active(&code.origin, &credential)?;
     Ok(Enrolled { temporary: data["expiresAt"].as_u64().is_some() })
 }
@@ -652,7 +646,7 @@ enum Ended {
     Revoked,
     Replaced,
     Dropped(String),
-    /// This computer dropped the link: Disconnect or the emergency lock.
+    /// This computer dropped the link: Disconnect.
     Held,
 }
 
@@ -665,19 +659,11 @@ async fn supervise(origin: String, state: Shared, wake: Arc<Notify>, mut hold: w
     let mut backoff = 1u64;
     let mut last_probe: Option<(Instant, String)> = None;
     loop {
-        // Held (Disconnect or the lock): no connection at all until released. The lock is checked too, so a
-        // bridge never connects while it is on, whatever its own flag says. Marked as seen, so the session ends on any
-        // later change, even one that was undone before it looked.
-        if *hold.borrow_and_update() || crate::settings::locked() {
+        // Held (Disconnect): no connection at all until released. Marked as seen, so the session ends on any later
+        // change, even one that was undone before it looked.
+        if *hold.borrow_and_update() {
             set(&state, |s| { s.connected = false; s.control = None; s.clear_stream(); s.set_running(false); });
-            if *hold.borrow() {
-                if hold.wait_for(|h| !*h).await.is_err() { return; }
-            } else {
-                tokio::select! {
-                    _ = sleep(Duration::from_secs(1)) => {}
-                    _ = wake.notified() => {}
-                }
-            }
+            if hold.wait_for(|h| !*h).await.is_err() { return; }
             continue;
         }
         let Some(credential) = revocations.active(&origin) else {
@@ -974,7 +960,7 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
     let mut deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let mut stream = Stream::new(state.clone(), hold.clone(), tx.clone(), desktop);
     // The owner's terminal (terminal.rs). It ends when this session does, whatever the reason.
-    let mut terminals = crate::terminal::Terminals::new(crate::settings::locked);
+    let mut terminals = crate::terminal::Terminals::new(crate::settings::stopped);
     // The dashboard's file manager (files.rs). Dropping it with this session removes partial uploads.
     let mut files = crate::files::Files::new();
     // The helper for Windows permission prompts (uac.rs). What it lets people do ends with this connection.
@@ -990,8 +976,7 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
             true = async { hold.changed().await.is_ok() } => {
                 // Capture and the terminal end first: dropping them stops the engine and the shell at once. Then the
                 // dashboard hears it.
-                let reason = if crate::settings::locked() { crate::terminal::Reason::Locked } else { crate::terminal::Reason::Disconnected };
-                terminals.end(reason, None);
+                terminals.end(crate::terminal::Reason::Disconnected, None);
                 if let Some(ended) = stream.end() {
                     let _ = timeout(Duration::from_secs(1), socket.send(ended)).await;
                 }
@@ -1138,12 +1123,12 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                                     s.problem = None;
                                     s.control = Some(tx.clone());
                                     // Start automatically: once per launch, only for a paired computer the
-                                    // dashboard has just confirmed, and never under the lock.
-                                    if std::mem::take(&mut s.auto_pending) && !crate::settings::locked() && engine_path().is_ok() {
+                                    // dashboard has just confirmed, and never after Stop.
+                                    if std::mem::take(&mut s.auto_pending) && !crate::settings::stopped() && engine_path().is_ok() {
                                         crate::log::line("connections allowed");
                                         s.set_running(true);
                                     }
-                                    enabled = s.running && !crate::settings::locked();
+                                    enabled = s.running && !crate::settings::stopped();
                                 });
                                 heartbeat.reset();
                                 health(enabled, state)
@@ -1176,24 +1161,24 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                                 continue;
                             }
                             Some(op @ ("files-open" | "files-close" | "files")) => {
-                                // Checked by files.rs against this computer's switches, the lock and its folder rules.
-                                files.on_text(op, &data, validated && !*hold.borrow() && !crate::settings::locked() && opens_alone(state));
+                                // Checked by files.rs against this computer's switches, Stop and its folder rules.
+                                files.on_text(op, &data, validated && !*hold.borrow() && !crate::settings::stopped() && opens_alone(state));
                                 continue;
                             }
                             Some(op @ ("terminal-open" | "terminal-input" | "terminal-resize" | "terminal-close")) => {
-                                // Checked by terminal.rs against the opt-in, the lock, replay and its limits.
+                                // Checked by terminal.rs against the opt-in, Stop, replay and its limits.
                                 terminals.on_text(op, &data, validated && !*hold.borrow() && opens_alone(state));
                                 continue;
                             }
                             Some("wake") => {
                                 // A magic packet for another computer on this network, checked by wake.rs against the
-                                // opt-in, the lock, replay, its rate limit and this computer's own networks.
+                                // opt-in, replay, its rate limit and this computer's own networks.
                                 let (answer, event) = crate::wake::handle(&data, validated && !*hold.borrow() && !asks_first(state));
                                 if let Some(event) = event { crate::log::line(event); }
                                 Message::text(answer)
                             }
                             Some("power") => {
-                                // One of three fixed actions, checked by power.rs against the opt-in, the lock and replay.
+                                // One of three fixed actions, checked by power.rs against the opt-in, Stop and replay.
                                 // Schedule only after sending the answer. This connection owns the grace period.
                                 let (answer, action) = crate::power::handle(&data, validated && !*hold.borrow() && opens_alone(state), pending_power.is_some());
                                 if !sent(&mut socket, Message::text(answer)).await {
@@ -1391,7 +1376,7 @@ pub(crate) mod tests {
         });
         let queue = Queue::load(None);
         let code = code_for(&origin, Some(EC_PIN));
-        let enrolled = crate::settings::unlocked_for_test(enroll(&code, "Pinned", "desktop", &queue)).await.unwrap();
+        let enrolled = crate::settings::started_for_test(enroll(&code, "Pinned", "desktop", &queue)).await.unwrap();
         assert!(server.join().unwrap());
         assert!(enrolled.temporary, "expiresAt marks a temporary pairing");
         assert_eq!(crate::credstore::load(&origin).map(|c| c.device_id), Some("a".repeat(32)));
@@ -1408,7 +1393,7 @@ pub(crate) mod tests {
             socket.send(enrolled(redeem["id"].as_str().map(str::to_owned), None)).unwrap();
         });
         let code = code_for(&origin, Some(EC_PIN));
-        let error = crate::settings::unlocked_for_test(enroll(&code, "Pinned", "desktop", &Queue::load(None))).await.unwrap_err();
+        let error = crate::settings::started_for_test(enroll(&code, "Pinned", "desktop", &Queue::load(None))).await.unwrap_err();
         assert!(server.join().unwrap());
         assert!(error.contains("couldn't prove"), "{error}");
         assert!(crate::credstore::load(&origin).is_none());
@@ -1420,7 +1405,7 @@ pub(crate) mod tests {
             socket.send(enrolled(None, None)).unwrap();
         });
         let code = code_for(&origin, Some(EC_PIN));
-        assert!(crate::settings::unlocked_for_test(enroll(&code, "Pinned", "desktop", &Queue::load(None))).await.is_err());
+        assert!(crate::settings::started_for_test(enroll(&code, "Pinned", "desktop", &Queue::load(None))).await.is_err());
         assert!(server.join().unwrap());
         assert!(crate::credstore::load(&origin).is_none());
     }
@@ -1477,9 +1462,9 @@ pub(crate) mod tests {
         assert_eq!(code.pin.as_deref(), Some(EC_PIN), "the dashboard puts its own key in the code");
         // A code with the right origin and pin but another secret: refused, and nothing it could replay is learned.
         let wrong = PairingCode { secret: [0; 16], ..code.clone() };
-        let refused = crate::settings::unlocked_for_test(enroll(&wrong, "E2E", "desktop", &Queue::load(None))).await;
+        let refused = crate::settings::started_for_test(enroll(&wrong, "E2E", "desktop", &Queue::load(None))).await;
         assert!(refused.as_ref().is_err_and(|e| e.contains("wrong, used")), "{refused:?}");
-        let enrolled = crate::settings::unlocked_for_test(enroll(&code, "E2E", "desktop", &Queue::load(None))).await.unwrap();
+        let enrolled = crate::settings::started_for_test(enroll(&code, "E2E", "desktop", &Queue::load(None))).await.unwrap();
         let credential = crate::credstore::load(&code.origin).expect("saved after the proof");
         println!("E2E deviceId={} temporary={}", credential.device_id, enrolled.temporary);
         // The pinned origin now connects only to that key.
@@ -1490,7 +1475,7 @@ pub(crate) mod tests {
         crate::tls::set_pin(&code.origin, None).unwrap();
         assert!(connect_async(endpoint(&code.origin, "/api/host").unwrap().as_str()).await.is_err_and(|e| certificate_refused(&e)));
         // A used code is refused.
-        let again = crate::settings::unlocked_for_test(enroll(&code, "E2E", "desktop", &Queue::load(None))).await;
+        let again = crate::settings::started_for_test(enroll(&code, "E2E", "desktop", &Queue::load(None))).await;
         assert!(again.is_err(), "{again:?}");
         crate::credstore::delete(&code.origin);
     }
@@ -1540,7 +1525,7 @@ pub(crate) mod tests {
 
     #[test]
     fn every_op_the_dashboard_sends_a_host_is_on_the_list() {
-        // The server repository checks that its dashboard sends exactly these. Enrollment and the emergency lock record
+        // The server repository checks that its dashboard sends exactly these. Enrollment records
         // (`toHostElsewhere`) are answered on their own short-lived sockets, before or outside this loop.
         let shared = &crate::shared_protocol()["bridge"];
         let sent = names(&shared["toHost"]);
@@ -1578,6 +1563,8 @@ pub(crate) mod tests {
         }
         let mut listed = names(&shared["fromHost"]);
         listed.extend(names(&shared["fromHostElsewhere"]));
+        // Earlier versions also report "Block all connections", which dashboards still take.
+        listed.retain(|op| op != "emergency-lock");
         assert_eq!(sent, listed.into_iter().collect());
         assert_eq!(names(&shared["fromHostText"]), ["ended", "unpair"]);
     }
@@ -1672,7 +1659,7 @@ pub(crate) mod tests {
     async fn with_engine<F: Future<Output = ()>>(script: &str, desktop: secure_desktop::tests::Fake, state: Shared,
         play: impl FnOnce(WebSocketStream<tokio::net::TcpStream>, PathBuf) -> F)
     {
-        crate::settings::unlocked_for_test(timeout(Duration::from_secs(60), async {
+        crate::settings::started_for_test(timeout(Duration::from_secs(60), async {
             let dir = tempfile::tempdir().unwrap();
             let engine = dir.path().join("engine.cmd");
             // The health report's encoder probe runs it too, at the same time.

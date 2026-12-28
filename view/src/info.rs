@@ -35,7 +35,7 @@ pub const INFO: &[Info] = &[
     Info { key: "virtual-displays", name: "Let the dashboard add virtual displays", text: "The dashboard's owner can add a display that isn't a real monitor during a session. It needs the driver below. When it's off, only the displays you have can be shown." },
     Info { key: "driver", name: "Virtual display driver", text: "The Windows driver that makes virtual displays. Without it, nobody can see this computer while no monitor is connected. Windows asks for an administrator to install or uninstall it." },
     // This computer.
-    Info { key: "shortcut", name: "Shortcut to block all connections", text: "These keys end every connection at once and block new ones until you unlock this computer, also after a restart. They work in any app while Remote Connect runs." },
+    Info { key: "shortcut", name: "Shortcut to stop connections", text: "These keys do what Stop does, without asking first. They work in any app while Remote Connect runs. Choose Start on Home to take connections again." },
     Info { key: "wake", name: "Wake from the dashboard", text: "Whether the dashboard can wake this computer from sleep. It depends on the network adapter and on Windows, so there is nothing to change here." },
 ];
 

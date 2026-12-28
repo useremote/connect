@@ -80,7 +80,6 @@ pub enum Op {
     FirstStatus,
     /// A command that answers with the status, with its failure notice.
     Act { failure: &'static str, success: Option<&'static str> },
-    Lock,
     Unpair,
     EndParticipant(String),
     EndTerminal,
@@ -119,7 +118,7 @@ impl Op {
     fn changes_status(&self) -> bool {
         matches!(
             self,
-            Op::Act { .. } | Op::Lock | Op::Unpair | Op::EndParticipant(_) | Op::EndTerminal | Op::Change | Op::Install | Op::Pair | Op::EditDevice
+            Op::Act { .. } | Op::Unpair | Op::EndParticipant(_) | Op::EndTerminal | Op::Change | Op::Install | Op::Pair | Op::EditDevice
                 | Op::SetupAdvance | Op::SetupFinish | Op::LevelNotice | Op::LevelOffer | Op::LevelChange { .. } | Op::LevelLock | Op::Fix
         )
     }
@@ -131,7 +130,6 @@ pub enum Busy {
     Connections(bool),
     Reconnect,
     Unpair,
-    Lock,
     Prompts,
     LockScreen,
 }
@@ -172,9 +170,6 @@ pub enum Msg {
     PairOpen(bool),
     UnpairOpen(bool),
     UnpairConfirm,
-    LockNow,
-    UnlockOpen(bool),
-    UnlockConfirm,
     EndParticipant(String, String),
     EndTerminal,
     // Settings, each applied at once.
@@ -198,7 +193,7 @@ pub enum Msg {
     Terminal,
     Power,
     WakeOthers,
-    /// Start or stop waiting for the keys of the lock shortcut.
+    /// Start or stop waiting for the keys of the shortcut.
     ShortcutRecord(bool),
     Shortcut(Option<String>),
     Advanced,
@@ -372,13 +367,12 @@ pub struct HostView {
     /// A status read is on its way, and whether something changed since it started.
     reading: bool,
     read_again: bool,
-    /// The next keys pressed become the lock shortcut.
+    /// The next keys pressed become the shortcut.
     pub recording: bool,
     pub advanced: bool,
     /// The setting whose popup is open.
     pub info: Option<&'static str>,
     pub busy: Option<Busy>,
-    pub unlock_open: bool,
     pub edit_open: bool,
     pub pair_open: bool,
     pub unpair_open: bool,
@@ -451,7 +445,6 @@ impl HostView {
             advanced: false,
             info: None,
             busy: None,
-            unlock_open: false,
             edit_open: false,
             pair_open: false,
             unpair_open: false,
@@ -598,7 +591,7 @@ impl HostView {
     fn set_status(&mut self, s: Status) {
         let was = self.streaming_before;
         self.streaming_before = Some(s.streaming);
-        let tested = |s: &Status| (s.paired, s.connected, s.held, s.locked, s.level.clone());
+        let tested = |s: &Status| (s.paired, s.connected, s.held, s.level.clone());
         if self.status.as_ref().map(tested) != Some(tested(&s)) {
             self.checks.stale = true;
         }
@@ -634,7 +627,6 @@ impl HostView {
     fn asked(&mut self, next: Option<Ask>) {
         match self.ask.take().as_ref().map(|a| a.what.as_str()) {
             Some("unpair") if self.busy != Some(Busy::Unpair) => self.unpair_open = false,
-            Some("unblock") if self.busy != Some(Busy::Lock) => self.unlock_open = false,
             // An error stays to be read.
             Some("pair") if !self.pair.busy && self.pair.error.is_empty() => {
                 self.pair_open = false;
@@ -644,7 +636,6 @@ impl HostView {
         }
         match next.as_ref().map(|a| a.what.as_str()) {
             Some("unpair") => self.unpair_open = true,
-            Some("unblock") => self.unlock_open = true,
             _ => {}
         }
         self.ask = next;
@@ -717,7 +708,7 @@ impl HostView {
     /// What stands in the way right now, the most urgent first. The emergency lock has its own banner, and after
     /// Disconnect the status and the button at the top say it.
     pub fn problem(&self) -> Option<String> {
-        let s = self.status.as_ref().filter(|s| !s.locked && !s.held)?;
+        let s = self.status.as_ref().filter(|s| !s.held)?;
         // While it tries again, what stopped the last try says nothing yet.
         let problem = s.problem.clone().filter(|_| !s.retrying);
         if s.paired && !s.connected && problem.is_some() {
@@ -872,7 +863,6 @@ impl HostView {
             },
             Op::Act { failure, success } => {
                 self.busy = None;
-                self.unlock_open = false;
                 self.stop_open = false;
                 match r {
                     Ok(v) => {
@@ -882,13 +872,6 @@ impl HostView {
                         }
                     }
                     Err(e) => self.fail(failure, e),
-                }
-            }
-            Op::Lock => {
-                self.busy = None;
-                match r {
-                    Ok(v) => self.status_from(shown, v),
-                    Err(e) => self.fail("Connections are blocked for now, but that wasn't saved", e),
                 }
             }
             Op::Unpair => {
@@ -1385,17 +1368,6 @@ impl HostView {
                 self.busy = Some(Busy::Unpair);
                 self.call(Op::Unpair, "unpair", json!({}), true);
             }
-            Msg::LockNow => {
-                self.busy = Some(Busy::Lock);
-                self.call(Op::Lock, "lock", json!({}), false);
-            }
-            Msg::UnlockOpen(o) => {
-                self.unlock_open = o;
-                if !o {
-                    self.declined("unblock");
-                }
-            }
-            Msg::UnlockConfirm => self.act(Busy::Lock, "unlock", "Couldn't unlock", json!({}), None),
             Msg::EndParticipant(id, name) => self.call(Op::EndParticipant(name), "end_participant", json!({ "id": id }), false),
             Msg::EndTerminal => self.call(Op::EndTerminal, "end_terminal", json!({}), false),
             Msg::VdToggle => {
@@ -1444,7 +1416,7 @@ impl HostView {
             Msg::ShortcutRecord(on) => self.recording = on,
             Msg::Shortcut(keys) => {
                 self.recording = false;
-                self.change_settings(|s| s.lock_shortcut = keys);
+                self.change_settings(|s| s.stop_shortcut = keys);
             }
             Msg::Advanced => self.advanced = !self.advanced,
             Msg::CheckNow => self.run_update_check(true),

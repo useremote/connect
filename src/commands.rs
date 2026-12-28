@@ -22,7 +22,6 @@ use serde_json::{Value, json};
 use crate::{Host, bridge, consent, level, rt, settings, shell, terminal, tray::Shown};
 
 const CONFIRM: &str = "Confirm in Remote Connect.";
-const BLOCKED: &str = "All connections are blocked. Run remote-connect unblock first.";
 const NOT_PAIRED: &str = "This computer isn't paired. Get a code from Add device in your dashboard and run remote-connect pair <code>.";
 /// How long the question stays open.
 const ANSWER: Duration = Duration::from_secs(120);
@@ -55,10 +54,8 @@ fn answer(host: &Host, pipe: &Pipe, request: &str) -> Value {
         "start" => start(host),
         "stop" => crate::set_connections(host, false).map(|_| said("Stopped. Nobody can connect until you run remote-connect start.")),
         "disconnect" => disconnect(host),
-        "block" => crate::lock(host).map(|_| said("All connections are blocked until you run remote-connect unblock.")),
         "pair" => pair(host, pipe, request["code"].as_str().unwrap_or_default()),
         "unpair" => unpair(host, pipe),
-        "unblock" => unblock(pipe),
         "update" => update(host),
         _ => Err("Remote Connect doesn't know this command. Install the newest version.".into()),
     };
@@ -80,9 +77,8 @@ pub fn shown(host: &Host, link: &bridge::LinkState) -> Shown {
     // One read, before the literal: a lock taken inside it would last to its end, and policy() takes it again.
     let policy = host.policy();
     Shown {
-        locked: settings::locked(),
         allowed: policy.accept,
-        held: host.paused.load(Ordering::SeqCst) || settings::locked(),
+        held: host.paused.load(Ordering::SeqCst),
         paired: link.paired,
         connected: link.connected,
         running: link.running,
@@ -97,8 +93,7 @@ pub fn shown(host: &Host, link: &bridge::LinkState) -> Shown {
 
 /// One word for scripts, in the order `Shown::line` says them.
 fn state(s: &Shown) -> &'static str {
-    if s.locked { "blocked" }
-    else if s.asking { "asking" }
+    if s.asking { "asking" }
     else if s.terminal.is_some() { "terminal" }
     else if s.streaming { "connected" }
     else if s.held { "disconnected" }
@@ -118,7 +113,7 @@ fn status(host: &Host) -> Value {
         level::Level::Administrative => "Administrative",
     };
     let problem = link.engine_problem.clone().or_else(|| link.problem.clone());
-    let line = if shown.held && !shown.locked { "Disconnected from the dashboard".into() } else { shown.line() };
+    let line = if shown.held { "Disconnected from the dashboard".into() } else { shown.line() };
     let mut text = format!("Remote Connect {}\nStatus     {line}", crate::VERSION);
     for (name, value) in [("Dashboard", dashboard.as_deref()), ("Access", Some(allows)), ("Problem", problem.as_deref())] {
         if let Some(value) = value {
@@ -127,16 +122,14 @@ fn status(host: &Host) -> Value {
     }
     json!({
         "text": text, "running": true, "version": crate::VERSION, "state": state(&shown), "status": line,
-        "allowed": shown.allowed, "blocked": shown.locked, "paired": shown.paired, "connected": shown.connected,
+        "allowed": shown.allowed, "paired": shown.paired, "connected": shown.connected,
         "dashboard": dashboard, "access": allows, "problem": problem,
     })
 }
 
 /// Why start can't go on whatever the link does. None when it can.
 fn refuses(shown: &Shown, occupied: bool) -> Option<String> {
-    if shown.locked {
-        Some(BLOCKED.into())
-    } else if !shown.paired {
+    if !shown.paired {
         Some(NOT_PAIRED.into())
     } else {
         // Already started is no change, whoever is connected.
@@ -185,9 +178,6 @@ fn disconnect(host: &Host) -> Result<Value, String> {
 fn pair(host: &Host, pipe: &Pipe, code: &str) -> Result<Value, String> {
     let named = crate::pairing_code::parse(code)?;
     let here = crate::dashboard::on_this_pc(named.clone());
-    if settings::locked() {
-        return Err(BLOCKED.into());
-    }
     host.require_nobody()?;
     if host.link().paired {
         return Err("This computer is already paired. Run remote-connect unpair first.".into());
@@ -211,14 +201,6 @@ fn unpair(host: &Host, pipe: &Pipe) -> Result<Value, String> {
     }
     ask(pipe, "unpair", || {})?;
     Ok(said("Unpaired."))
-}
-
-fn unblock(pipe: &Pipe) -> Result<Value, String> {
-    if !settings::locked() {
-        return Err("Connections aren't blocked.".into());
-    }
-    ask(pipe, "unblock", || {})?;
-    Ok(said("Connections are allowed again."))
 }
 
 /// Tells what the window would offer, without replacing its check. Installing stays there, where it asks first.
@@ -310,12 +292,11 @@ fn wait(pipe: &Pipe, id: u64, answers: &mpsc::Receiver<Result<(), String>>) -> R
     }
 }
 
-/// The question a window command answers. Diagnostics has its own buttons for the last two.
+/// The question a window command answers. Diagnostics has its own a button for the last.
 fn answers(cmd: &str, args: &Value) -> Option<&'static str> {
     match (cmd, args["id"].as_str()) {
         ("pair_with_code" | "take_pair_link", _) => Some("pair"),
         ("unpair", _) | ("apply_fix", Some("clear-pairing")) => Some("unpair"),
-        ("unlock", _) | ("apply_fix", Some("unlock")) => Some("unblock"),
         _ => None,
     }
 }
@@ -399,7 +380,7 @@ mod tests {
             (r#"{"command":"start"}"#, "remote-connect pair"),
             (r#"{"command":"unpair"}"#, "isn't paired"),
             (r#"{"command":"disconnect"}"#, "isn't paired"),
-            (r#"{"command":"unblock"}"#, "aren't blocked"),
+            (r#"{"command":"unblock"}"#, "doesn't know"),
             (r#"{"command":"set_level","level":"administrative"}"#, "doesn't know"),
             ("nonsense", "doesn't know"),
         ] {
@@ -413,37 +394,34 @@ mod tests {
     }
 
     #[test]
-    fn access_goes_down_at_once_and_up_only_from_the_window() {
+    fn stopping_takes_effect_at_once_and_a_question_can_be_declined() {
         let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
         let _flag = settings::hold_flag_for_test(false);
         let host = host();
+        assert!(!settings::stopped(), "a new computer takes connections");
         let send = pipe(host);
         assert_eq!(send(r#"{"command":"stop"}"#)[0]["ok"], true);
-        assert!(!host.settings.lock().unwrap().allow_connections);
-        assert_eq!(send(r#"{"command":"block"}"#)[0]["ok"], true);
-        assert!(settings::locked());
-        assert_eq!(send(r#"{"command":"start"}"#)[0]["error"], BLOCKED);
+        assert!(!host.settings.lock().unwrap().allow_connections && settings::stopped());
+        assert_eq!(send(r#"{"command":"block"}"#)[0]["ok"], false, "gone");
         std::thread::scope(|s| {
-            // Declined: still blocked. A second question meanwhile is refused.
-            let first = s.spawn(|| send(r#"{"command":"unblock"}"#));
-            let ask = until("unblock");
-            assert_eq!(serde_json::to_value(crate::status(host)).unwrap()["ask"], json!({ "id": ask.id, "what": "unblock" }));
-            assert!(send(r#"{"command":"unblock"}"#)[0]["error"].as_str().unwrap().contains("Another command"));
+            // A second question meanwhile is refused.
+            let pair = || send(&json!({ "command": "pair", "code": PINNED }).to_string());
+            let first = s.spawn(pair);
+            let ask = until("pair");
+            assert_eq!(serde_json::to_value(crate::status(host)).unwrap()["ask"], json!({ "id": ask.id, "what": "pair" }));
+            assert!(pair()[0]["error"].as_str().unwrap().contains("Another command"));
             from_window(host, "decline_ask", json!({ "id": ask.id + 1 })).unwrap();
             assert_eq!(asked(), Some(ask.clone()), "an answer to another question");
             from_window(host, "decline_ask", json!({ "id": ask.id })).unwrap();
             let said = first.join().unwrap();
             assert_eq!(said[0]["waiting"], CONFIRM);
             assert!(said[1]["error"].as_str().unwrap().contains("Cancelled"));
-            assert!(settings::locked());
-            // Confirmed.
-            let second = s.spawn(|| send(r#"{"command":"unblock"}"#));
-            until("unblock");
-            from_window(host, "unlock", json!({})).unwrap();
-            assert_eq!(second.join().unwrap()[1]["ok"], true);
-            assert!(!settings::locked());
         });
         assert_eq!(asked(), None);
+        // Stop is kept, and Start undoes it.
+        assert!(!settings::Settings::load(settings::Settings::path(host.dir()).as_deref()).0.allow_connections);
+        crate::set_connections(host, true).unwrap();
+        assert!(!settings::stopped() && settings::Settings::load(settings::Settings::path(host.dir()).as_deref()).0.allow_connections);
     }
 
     #[test]
@@ -500,7 +478,6 @@ mod tests {
             assert_eq!(refuses(&stopped, false), None);
             assert_eq!(refuses(&stopped, true).as_deref(), Some(crate::OCCUPIED));
         }
-        assert_eq!(refuses(&Shown { locked: true, held: true, ..ready.clone() }, false).as_deref(), Some(BLOCKED));
         assert_eq!(refuses(&Shown { paired: false, ..ready }, false).as_deref(), Some(NOT_PAIRED));
     }
 

@@ -56,8 +56,7 @@ A dropped connection comes back by itself. The installer registers `remote-host:
 | `src/credstore.rs`, `src/revocations.rs` | The device credential, and notices for removed pairings |
 | `src/consent.rs` | Ask me before each connection |
 | `src/level.rs`, `src/policy.rs` | Maximum access, and the dashboard's permissions narrowed by this PC |
-| `src/settings.rs` | `settings.json` and the emergency lock |
-| `src/lock_events.rs` | Queue of lock and unlock events |
+| `src/settings.rs` | `settings.json` and whether connections are stopped |
 | `src/datadir.rs` | Data versions and backups |
 | `src/channel.rs`, `src/updates.rs` | Release channels, and verified updates |
 | `src/checks.rs` | The tests and repairs of Diagnostics |
@@ -134,7 +133,7 @@ Uninstalling with **Delete the application data** first runs `Remote.exe --unpai
 
 ## Trust boundaries
 
-1. **App and dashboard.** The app decides what the dashboard may do here. Every request passes this PC's own level, switches and lock. See [host controls](security.md#host-controls).
+1. **App and dashboard.** The app decides what the dashboard may do here. Every request passes this PC's own level, its switches and **Stop**. See [host controls](security.md#host-controls).
 2. **App and GitHub.** It reads public release information and may send a token from the environment. It trusts only signed records.
 3. **App and engine.** The engine has no listener. It is a child process that talks over stdin and stdout, and the app relays its records over the dashboard connection.
 4. **App and helper.** The helper trusts only records the server sealed for it, never the app that passes them on. See [permission prompt internals](uac-internals.md).

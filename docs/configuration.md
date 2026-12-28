@@ -10,10 +10,9 @@ Changes apply at once, unless the table says otherwise. While someone is connect
 
 | Setting | Default | What it does |
 | --- | --- | --- |
-| **Start** and **Stop** | Started | Whether people can connect. Kept after a restart |
+| **Start** and **Stop** | Started | Whether people can connect. **Stop** ends every connection. Kept after a restart |
 | **Maximum access** | Control | The most anyone may do here: **View only**, **Control** or **Administrative**. Lowering it applies at once. Raising it applies after a restart of Remote Connect, and Windows asks for an administrator when the level saved for the PC doesn't allow it |
 | **Lock**, beside "This level isn't locked on this computer" | | Saves a lowered level for the whole PC, so deleting a file can't undo it. Windows asks for an administrator |
-| **Block all connections** | Off | Ends every connection and refuses new ones until you unlock, also after a restart |
 | **Edit device** | The Windows name | The name and icon in the dashboard. They stay the same on both sides |
 
 ### General
@@ -49,7 +48,7 @@ Changes apply at once, unless the table says otherwise. While someone is connect
 | **Share system details with the dashboard** | On | Load, uptime, hardware and Windows version |
 | **Let the dashboard add virtual displays** | On | See [virtual display](virtual-display.md) |
 | **Virtual display driver** | Not installed | Installs or removes the driver. Windows asks for an administrator |
-| **Shortcut to block all connections** | Not set | Ctrl or Alt with a letter or number |
+| **Shortcut to stop connections** | Not set | Does what **Stop** does. Ctrl or Alt with a letter or number |
 | **Wake from the dashboard** | | Says whether this PC can be woken, and what stands in the way |
 
 ## Dashboard address
@@ -76,7 +75,6 @@ Settings are in `%APPDATA%\dev.remote.host`. They survive installing, updating a
 | `terminal.json` | Whether the terminal is allowed |
 | `transfer.json` | Clipboard and file directions |
 | `virtual-display.json` | Whether the dashboard may add virtual displays |
-| `emergency-lock` | Exists while all connections are blocked |
 | `data-version.json` | Version of the data format. See [data versions](releases.md#data-versions-and-rollback) |
 | `backups\` | Copies made before a newer version changes the files |
 | `logs\` | A small log without names, addresses or secrets |

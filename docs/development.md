@@ -38,7 +38,7 @@ To try a build, run a [Remote Server](https://github.com/useremote/server), star
 
 | Command | What it covers |
 | --- | --- |
-| `cargo test --locked` | The app: versions, permissions, settings, the emergency lock, pairing, power, transfer, Wake on LAN, the terminal, the driver files' hashes and `protocol/` |
+| `cargo test --locked` | The app: versions, permissions, settings, Stop, pairing, power, transfer, Wake on LAN, the terminal, the driver files' hashes and `protocol/` |
 | `cargo test --locked` in `view/`, `crates/remote-ui/` and `kumo/` | The window and its components, drawn without a screen |
 | `cargo test --locked` in `crates/update/` | The updater |
 | `node tests/update-verification/run.mjs` | The updater and `src/updates.rs` against a fake GitHub: good, altered, stripped and misplaced releases |

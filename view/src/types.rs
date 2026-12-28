@@ -28,7 +28,7 @@ pub struct Permissions {
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
-    pub lock_shortcut: Option<String>,
+    pub stop_shortcut: Option<String>,
     pub allow_connections: bool,
     pub keep_awake: bool,
     pub notify_viewers: bool,
@@ -108,7 +108,6 @@ pub struct Status {
     pub viewer: Option<String>,
     pub participants: Vec<Participant>,
     pub startup: bool,
-    pub locked: bool,
     pub held: bool,
     /// Someone is connected or asking to: the host takes only changes that allow less.
     pub occupied: bool,

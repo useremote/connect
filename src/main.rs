@@ -14,7 +14,6 @@ mod datadir;
 mod deeplink;
 mod elevation;
 mod level;
-mod lock_events;
 mod log;
 mod platform;
 mod policy;
@@ -137,8 +136,6 @@ pub fn receive_link(link: String) {
 pub(crate) struct Host {
     bridge: Mutex<Option<Arc<Bridge>>>,
     revocations: Arc<revocations::Queue>,
-    lock_events: Arc<lock_events::Queue>,
-    lock_transition: Mutex<()>,
     connection: Mutex<Option<Connection>>,
     device: Mutex<Device>,
     file: Option<PathBuf>,
@@ -166,9 +163,7 @@ struct Status {
     dashboard: Option<String>,
     /// True when REMOTE_ORIGIN sets the dashboard, so the app cannot change it.
     dashboard_fixed: bool,
-    /// The emergency lock. Kept after a restart until unlocked in the window.
-    locked: bool,
-    /// The link is down on purpose: Disconnect or the lock.
+    /// The link is down on purpose: Disconnect.
     held: bool,
     /// Someone is connected or asking to, so only changes that allow less are taken (check_local_edit).
     occupied: bool,
@@ -280,20 +275,19 @@ impl Host {
                 let _ = tls::set_pin(origin, Some(pin));
             }
         }
-        // Read the lock before any streaming bridge exists, even on a fresh start.
         let dir = file.as_ref().and_then(|f| f.parent()).map(Path::to_path_buf);
-        let locked = settings::load_lock(settings::lock_path(dir.as_deref()).as_deref());
         power::set_dir(dir.as_deref());
         virtual_display::set_dir(dir.as_deref());
         terminal::set_dir(dir.as_deref());
         transfer::init(dir.as_deref());
-        let (saved, problem) = Settings::load(Settings::path(dir.as_deref()).as_deref());
+        let (mut saved, problem) = Settings::load(Settings::path(dir.as_deref()).as_deref());
+        settings::carry_over_block(dir.as_deref(), &mut saved);
+        // Before any bridge exists.
+        settings::set_stopped(!saved.allow_connections);
         wake::set_opt_in(saved.wake_others);
         let host = Host {
             bridge: Mutex::new(None),
             revocations: revocations::Queue::load(dir.as_deref()),
-            lock_events: lock_events::Queue::load(dir.as_deref()),
-            lock_transition: Mutex::new(()),
             connection: Mutex::new(connection),
             device: Mutex::new(device),
             file,
@@ -305,7 +299,6 @@ impl Host {
         // Revalidate saved credentials even when local capture is disabled.
         let origin = host.connection.lock().unwrap().as_ref().map(|c| c.origin.clone());
         let bridge = origin.and_then(|o| host.new_bridge(&o).ok()).map(Arc::new);
-        if locked { if let Some(b) = &bridge { b.hold(true); } }
         *host.bridge.lock().unwrap() = bridge;
         host
     }
@@ -323,11 +316,11 @@ impl Host {
         check_local_edit(false, self.occupied())
     }
 
-    /// Changes the saved settings, then what is in force. The lock shortcut is swapped first, so a taken one leaves
+    /// Changes the saved settings, then what is in force. The shortcut is swapped first, so a taken one leaves
     /// everything as it was.
     fn save(&self, settings: Settings) -> Result<(), String> {
-        let old = shortcut(self.settings.lock().unwrap().lock_shortcut.as_deref()).unwrap_or(None);
-        let next = shortcut(settings.lock_shortcut.as_deref())?;
+        let old = shortcut(self.settings.lock().unwrap().stop_shortcut.as_deref()).unwrap_or(None);
+        let next = shortcut(settings.stop_shortcut.as_deref())?;
         shell::register_shortcut(None, next.filter(|_| next != old))?;
         if let Err(error) = settings.save(Settings::path(self.dir()).as_deref()) {
             if next != old { let _ = shell::register_shortcut(next, None); }
@@ -356,10 +349,9 @@ impl Host {
         self.connection.lock().unwrap().as_ref().is_some_and(|c| c.temporary)
     }
 
-    /// A bridge that keeps this computer's lock, disconnect and settings.
+    /// A bridge that keeps this computer's disconnect and settings.
     fn new_bridge(&self, origin: &str) -> Result<Bridge, String> {
-        let held = settings::locked() || self.paused.load(Ordering::SeqCst);
-        Bridge::start(origin, self.policy(), held, self.revocations.clone())
+        Bridge::start(origin, self.policy(), self.paused.load(Ordering::SeqCst), self.revocations.clone())
     }
 
     fn link(&self) -> bridge::LinkState {
@@ -386,9 +378,6 @@ impl Host {
     }
 
     fn reconnect(&self) -> Result<(), String> {
-        if settings::locked() {
-            return Err("All connections are blocked. Unlock this computer first.".into());
-        }
         self.paused.store(false, Ordering::SeqCst);
         changed();
         if let Some(b) = self.current() {
@@ -397,45 +386,11 @@ impl Host {
         Ok(())
     }
 
-    /// Stops everything at once, then records the lock. It stays on even if recording fails.
-    fn lock(&self) -> Result<(), String> {
-        let _transition = self.lock_transition.lock().unwrap();
-        let changed = !settings::locked();
-        let saved = settings::engage(settings::lock_path(self.dir()).as_deref());
-        if let Some(b) = self.current() {
-            b.hold(true);
-        }
-        let reported = if changed { self.report_lock(true) } else { Ok(()) };
-        saved.and(reported)
-    }
-
-    /// Removes the record first; only then does the link come back, unless Disconnect still holds it.
-    fn unlock(&self) -> Result<(), String> {
-        let _transition = self.lock_transition.lock().unwrap();
-        let changed = settings::locked();
-        settings::release(settings::lock_path(self.dir()).as_deref())?;
-        let reported = if changed { self.report_lock(false) } else { Ok(()) };
-        self.revocations.resume();
-        if !self.paused.load(Ordering::SeqCst) {
-            if let Some(b) = self.current() {
-                b.hold(false);
-            }
-        }
-        reported
-    }
-
-    fn report_lock(&self, locked: bool) -> Result<(), String> {
-        let Some(bridge) = self.current() else { return Ok(()) };
-        let origin = bridge.origin();
-        let Some(credential) = self.revocations.active(origin) else { return Ok(()) };
-        self.lock_events.enqueue(origin, credential.device_id, locked)
-    }
-
     fn status(&self) -> Status {
         let host = self.bridge.lock().unwrap();
         let dashboard = self.connection.lock().unwrap().as_ref().map(Connection::shown);
         let ask_first = self.policy().ask_first;
-        let held = host.as_ref().is_some_and(|b| b.held()) || self.paused.load(Ordering::SeqCst) || settings::locked();
+        let held = host.as_ref().is_some_and(|b| b.held()) || self.paused.load(Ordering::SeqCst);
         drop(host);
         // Each lock is let go before the next. Inside the literal below, every guard would stay held to its end, and
         // reading the settings a second time there would wait forever.
@@ -458,7 +413,6 @@ impl Host {
             temporary: self.temporary(),
             dashboard,
             dashboard_fixed: fixed_origin().is_some(),
-            locked: settings::locked(),
             held,
             occupied: self.occupied(),
             prompt: consent::consent_status(),
@@ -547,13 +501,27 @@ fn finish_setup(host: &Host) -> Result<Status, String> {
     Ok(host.status())
 }
 
-/// Start and Stop. Stopping ends the session at once.
+/// Start and Stop. Stopping ends everything at once, and stays on for this run even when it can't be saved.
 fn set_connections(host: &Host, enabled: bool) -> Result<Status, String> {
-    if let Some(bridge) = host.current() {
-        bridge.enable(enabled)?;
+    let before = settings::stopped();
+    settings::set_stopped(!enabled);
+    let change = || {
+        if let Some(bridge) = host.current() {
+            bridge.enable(enabled)?;
+        }
+        // Its own statement: save() locks the settings itself.
+        let saved = host.settings.lock().unwrap().clone();
+        host.save(Settings { allow_connections: enabled, ..saved })
+    };
+    if let Err(error) = change() {
+        if enabled {
+            settings::set_stopped(before);
+            if let Some(bridge) = host.current().filter(|_| before) { let _ = bridge.enable(false); }
+            return Err(error);
+        }
+        host.settings.lock().unwrap().allow_connections = false;
+        return Err(format!("Nobody can connect for now, but that wasn't saved: {error}"));
     }
-    let settings = Settings { allow_connections: enabled, ..host.settings.lock().unwrap().clone() };
-    host.save(settings)?;
     Ok(host.status())
 }
 
@@ -594,17 +562,6 @@ fn disconnect(host: &Host) -> Status {
 
 fn reconnect(host: &Host) -> Result<Status, String> {
     host.reconnect()?;
-    Ok(host.status())
-}
-
-/// The emergency lock. On at once; an error means it couldn't be kept for after a restart.
-fn lock(host: &Host) -> Result<Status, String> {
-    host.lock()?;
-    Ok(host.status())
-}
-
-fn unlock(host: &Host) -> Result<Status, String> {
-    host.unlock()?;
     Ok(host.status())
 }
 
@@ -709,15 +666,9 @@ pub fn tray_power(power: tray::Power) {
     if let Err(error) = done { tray::notify(failure.into(), error); }
 }
 
-/// The lock shortcut. Unlocking needs the window, where it asks first.
-pub fn lock_by_shortcut() {
-    if settings::locked() {
-        shell::show_main();
-    } else if let Some(host) = host() {
-        if host.lock().is_err() {
-            shell::show_main();
-        }
-    }
+/// The shortcut, which does what Stop does. It never asks, as Stop in the notification area doesn't.
+pub fn stop_by_shortcut() {
+    std::thread::spawn(|| tray_power(tray::Power::Stop));
 }
 
 /// Everything Copy report copies, as the window shows it first.
@@ -849,9 +800,6 @@ fn check_pairing_code(code: String) -> Result<serde_json::Value, String> {
 /// can't pair, whatever the window sends. A code naming another dashboard pairs on a new link first: the app moves to
 /// it and saves it only once pairing succeeded, so a wrong code leaves the previous dashboard as it was.
 async fn pair_with_code(host: &Host, confirmation: String) -> Result<Status, String> {
-    if settings::locked() {
-        return Err("All connections are blocked. Unlock this computer before pairing.".into());
-    }
     // Pairing again can end a temporary pairing's asking first.
     host.require_nobody()?;
     let code = dashboard::confirmed(&confirmation).ok_or("This confirmation has expired. Paste the code again.")?;
@@ -1005,7 +953,7 @@ async fn run_checks(host: &Host) -> Result<Vec<checks::Check>, String> {
     drop(offers);
     let facts = checks::Facts {
         has_dashboard: status.dashboard.is_some(), paired: status.link.paired, connected: status.link.connected, held: status.held,
-        locked: status.locked, running: status.link.running, problem: status.link.problem.clone(),
+        running: status.link.running, problem: status.link.problem.clone(),
         engine_present: bridge::engine_path().is_ok_and(|p| p.is_file()), encoders: bridge::encoders_found(),
         driver: vdd::vdd_status(), level: status.level, level_saved: status.level_saved, update,
     };
@@ -1013,7 +961,7 @@ async fn run_checks(host: &Host) -> Result<Vec<checks::Check>, String> {
     Ok(found)
 }
 
-/// One repair from Run tests. Those that end something (unlock, forgetting the pairing) are confirmed in the window
+/// One repair from Run tests. Forgetting the pairing is confirmed in the window
 /// first, as their own buttons elsewhere are.
 async fn apply_fix(host: &Host, id: String) -> Result<Status, String> {
     match id.as_str() {
@@ -1041,7 +989,6 @@ async fn apply_fix(host: &Host, id: String) -> Result<Status, String> {
             drop(slot);
             host.save_connection(Connection { origin, pin: None, temporary: false, https_here: false })?;
         }
-        "unlock" => host.unlock()?,
         _ => return Err("Unknown repair.".into()),
     }
     Ok(host.status())
@@ -1406,7 +1353,7 @@ fn watch() {
                 // other way round.
                 let settings = host.settings.lock().unwrap().clone();
                 let link = host.link();
-                awake::keep(settings.keep_awake && settings.allow_connections && link.paired && !settings::locked() && awake::plugged_in());
+                awake::keep(settings.keep_awake && settings.allow_connections && link.paired && awake::plugged_in());
                 if problem != link.engine_problem {
                     problem = link.engine_problem.clone();
                     if let Some(problem) = &problem { tray::notify("This computer couldn't share its screen".into(), problem.clone()); }
@@ -1473,8 +1420,6 @@ fn dispatch(host: &'static Host, cmd: &str, a: Value) -> Result<Value, String> {
         "end_participant" => reply(end_participant(host, arg(&a, "id")?)),
         "disconnect" => reply(Ok(disconnect(host))),
         "reconnect" => reply(reconnect(host)),
-        "lock" => reply(lock(host)),
-        "unlock" => reply(unlock(host)),
         "save_settings" => reply(save_settings(host, arg(&a, "settings")?)),
         "set_power_permission" => reply(set_power_permission(host, arg(&a, "enabled")?)),
         "virtual_display_status" => reply(Ok(virtual_display_status())),
@@ -1614,9 +1559,9 @@ fn main() {
     report::remember(&host.status());
     // Asks the engine now what it can encode, so a computer that can't share its screen says so before anyone connects.
     bridge::encoders_found();
-    let saved = host.settings.lock().unwrap().lock_shortcut.clone();
+    let saved = host.settings.lock().unwrap().stop_shortcut.clone();
     if let Err(error) = shell::start_shortcuts(saved.as_deref()) {
-        *host.settings_problem.lock().unwrap() = Some(format!("Lock shortcut unavailable: {error}"));
+        *host.settings_problem.lock().unwrap() = Some(format!("Shortcut unavailable: {error}"));
     }
     commands::listen(host);
     awake::watch_power();
@@ -1639,7 +1584,7 @@ mod tests {
     /// An update from a version before levels, with the terminal on: the notice about it must not stop the app opening.
     #[test]
     fn status_answers_while_the_level_notice_waits() {
-        // Loading a host reads the lock.
+        // Loading a host decides whether connections are stopped.
         let _flag = settings::hold_flag_for_test(true);
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("terminal.json"), "{\"allow\":true}").unwrap();
@@ -1685,7 +1630,7 @@ mod tests {
             startup: false, engine_version: Some("0123456789abcdef0123456789abcdef01234567".into()), link,
             availability_seconds: None,
             dashboard: Some("https://zeldahost:8443".into()), dashboard_fixed: false,
-            locked: false, held: false, occupied: true, prompt: None, setup_complete: false, settings: Settings::default(),
+            held: false, occupied: true, prompt: None, setup_complete: false, settings: Settings::default(),
             settings_problem: None,
             permission_prompts: false, permission_prompts_ready: false, permission_prompts_available: false, lock_screen: false,
             power_settings: power::local_settings(None),
@@ -1836,7 +1781,7 @@ mod tests {
     }
 
     #[test]
-    fn lock_shortcuts_require_a_modifier() {
+    fn shortcuts_require_a_modifier() {
         assert!(shortcut(None).unwrap().is_none());
         assert!(shortcut(Some("Ctrl+Alt+Shift+L")).unwrap().is_some());
         assert!(shortcut(Some("L")).is_err());

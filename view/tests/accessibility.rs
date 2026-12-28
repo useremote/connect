@@ -32,7 +32,7 @@ fn every_control_on_every_screen_has_a_name() {
         ("home", &[]),
         ("unpaired", &[]),
         ("running+streaming+participants+terminal+ask", &[]),
-        ("locked+problem+offline", &[]),
+        ("held+offline", &[]),
         ("notice+offer+unlocked+streaming+many", &[]),
         ("update", &[]),
         ("settings", &[]),

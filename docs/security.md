@@ -54,11 +54,13 @@ An install from before levels existed has no file and is at Control, so its term
 
 Health reports carry the level, so the dashboard offers only what it allows and says why.
 
-### Block all connections
+### Stop
 
-**Block all connections**, in the window, with `remote-connect block` or with an optional shortcut, ends every session, drops the dashboard connection and refuses sessions, pairing and reconnection until it is unlocked. The code calls it the emergency lock.
+**Stop**, in the window, with `remote-connect stop` or with an optional shortcut, ends every session, terminal and file transfer and refuses new ones until **Start**. The PC stays connected to the dashboard, which shows it as stopped. The dashboard can still ask it to wake other PCs, if that is on.
 
-It fails closed. It counts as on from launch until `emergency-lock` has been read and found absent, any file at that path keeps it on, and unlocking takes effect only after the file is removed. It survives restarts. The dashboard's History shows when it was turned on and off.
+It takes effect before it is saved. If saving fails, connections stay stopped until Remote Connect restarts, and the window says so. From launch until the settings have been read, connections count as stopped. It survives restarts.
+
+A PC on which **Block all connections** was on, in a version that had it, starts as stopped after the update.
 
 ### Permissions
 
@@ -98,7 +100,7 @@ One PowerShell terminal at a time, at the Administrative level, for the device's
 
 **On this PC** (`src/terminal.rs`):
 
-- It is refused while connections are blocked, while disconnected, while Remote Connect runs as administrator, and for repeated or expired requests. An unreadable `terminal.json` allows nothing.
+- It is refused while connections are stopped, while disconnected, while Remote Connect runs as administrator, and for repeated or expired requests. An unreadable `terminal.json` allows nothing.
 - It runs Windows PowerShell from the system folder (`cmd.exe` if missing) as the same Windows user, with Remote Connect's own rights and without the update tokens in its environment.
 - Processes it starts directly end with it. This tidies up and is not a sandbox: a program started through a scheduled task, WMI, a COM server or a service can outlive the terminal.
 - Input is limited to 4 KB a message and 16 KB a second after a 64 KB burst, output to 256 KB a second. It ends after 15 minutes without input and after 4 hours whatever happens.
@@ -124,7 +126,7 @@ The server can also send the packet itself, see `REMOTE_WAKE_DIRECT` in [its con
 
 ### Clipboard and files
 
-A transfer needs the dashboard's permission for that session, this PC's own switch, and connections not blocked.
+A transfer needs the dashboard's permission for that session, this PC's own switch, and connections not stopped.
 
 - Clipboard is text only, up to 64 KB, and is read only when the viewer asks.
 - Files are limited to 256 MB. Files from the viewer go to `Downloads\Remote` under a checked name, never over an existing file, and are never opened. Files to the viewer need the person at this PC to pick the file and the viewer to accept.
@@ -204,7 +206,7 @@ Then the window asks "Pair with" and the address. Any web page can open a pairin
 
 ### The exchange
 
-For an unpinned code that names this computer's proxy dashboard, Remote Connect shows the local address and the address in the code. It uses the local address for both proofs and saves it after pairing. A status file can suggest only a loopback port.
+For an unpinned code that names this computer's proxy dashboard, Remote Connect shows the address in the code and says that it connects directly. It uses the loopback address for both proofs and saves it after pairing. A status file can suggest only a loopback port.
 
 1. The PC connects to the confirmed address at `/api/enroll`. With a pin it accepts only that key. Without one, Windows must trust the certificate.
 2. It sends its name and icon, and the server answers with a random 256-bit value.
@@ -257,7 +259,7 @@ Keys, setup and what to do when a key is lost are in [releases](releases.md#sign
 
 These rules bind people who use the dashboard. They don't bind whoever controls the computer it runs on. That person can edit `auth.json`, replace the server's program, and read what passes through: streams, input, clipboard, files and terminals are encrypted on each connection, not from end to end.
 
-What Remote Connect enforces by itself still holds against the server: its level, its switches, **Ask me before each connection** and **Block all connections**.
+What Remote Connect enforces by itself still holds against the server: its level, its switches, **Ask me before each connection** and **Stop**.
 
 ## Limits of privilege separation
 

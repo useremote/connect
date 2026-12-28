@@ -67,8 +67,8 @@ fn change_layout(change: Change, saved: Mode) -> Result<(), String> {
     change.validate(&before)?;
     let count = before.iter().filter(|s| s.virtualized).count();
     let spare = || devices().into_iter().find(|(_,v,on)| *v && !*on).map(|(id,_,_)| format!(r"\\.\DISPLAY{id}"));
-    let allowed = || !crate::settings::locked() && (change.real_only(&before)
-        || super::choices(super::DIR.get().map(std::path::PathBuf::as_path)).dashboard);
+    let allowed = || change.real_only(&before)
+        || super::choices(super::DIR.get().map(std::path::PathBuf::as_path)).dashboard;
     if !allowed() { return Err("Display controls are off.".into()); }
     match &change {
         Change::Remove(id) => Windows.apply(&format!(r"\\.\DISPLAY{id}"), None),

@@ -70,7 +70,6 @@ pub enum Reason {
     Disabled,
     Idle,
     Lifetime,
-    Locked,
     Disconnected,
     Exited,
     Error,
@@ -84,7 +83,6 @@ impl Reason {
             Self::Disabled => "disabled",
             Self::Idle => "idle",
             Self::Lifetime => "lifetime",
-            Self::Locked => "locked",
             Self::Disconnected => "disconnected",
             Self::Exited => "exited",
             Self::Error => "error",
@@ -194,11 +192,11 @@ pub fn local_settings(dir: Option<&Path>) -> LocalSettings {
 
 /// Whether to tell the dashboard a terminal can open now: allowed here, possible, not elevated, not under the lock.
 pub fn advertised() -> bool {
-    available(opted_in(dir()), crate::settings::locked(), spawner().supported(), elevated())
+    available(opted_in(dir()), crate::settings::stopped(), spawner().supported(), elevated())
 }
 
-fn available(allowed: bool, locked: bool, supported: bool, elevated: bool) -> bool {
-    allowed && !locked && supported && !elevated
+fn available(allowed: bool, stopped: bool, supported: bool, elevated: bool) -> bool {
+    allowed && !stopped && supported && !elevated
 }
 
 // ---------- what the window and the notification area see ----------
@@ -302,7 +300,7 @@ struct Accepted {
 struct Here {
     /// False before the dashboard confirms this computer, while removing it, or while the link is held.
     linked: bool,
-    locked: bool,
+    stopped: bool,
     allowed: bool,
     supported: bool,
     elevated: bool,
@@ -339,8 +337,8 @@ fn here_allows(here: &Here) -> Result<(), &'static str> {
     if !here.linked {
         return Err("This computer is not connected to the dashboard.");
     }
-    if here.locked {
-        return Err("\"Block all connections\" is on.");
+    if here.stopped {
+        return Err("Connections are stopped on this computer.");
     }
     if !here.allowed {
         return Err("The terminal is turned off on this computer.");
@@ -439,7 +437,7 @@ pub struct Terminals {
     queue: VecDeque<String>,
     local: mpsc::UnboundedReceiver<Reason>,
     generation: u64,
-    locked: fn() -> bool,
+    stopped: fn() -> bool,
     elevated: fn() -> bool,
     spawner: &'static dyn Spawner,
     dir: Option<PathBuf>,
@@ -454,14 +452,14 @@ pub struct Terminals {
 const DETACHED: u64 = u64::MAX;
 
 impl Terminals {
-    /// `locked` reports the emergency lock.
-    pub fn new(locked: fn() -> bool) -> Self {
+    /// `stopped` says whether Stop is on.
+    pub fn new(stopped: fn() -> bool) -> Self {
         // Test sessions (bridge.rs) run in parallel and never show in the window, so they don't share its state.
         let shown = !cfg!(test);
-        Self::with(locked, elevated, spawner(), dir().map(Path::to_path_buf), shown)
+        Self::with(stopped, elevated, spawner(), dir().map(Path::to_path_buf), shown)
     }
 
-    fn with(locked: fn() -> bool, elevated: fn() -> bool, spawner: &'static dyn Spawner, dir: Option<PathBuf>, shown: bool) -> Self {
+    fn with(stopped: fn() -> bool, elevated: fn() -> bool, spawner: &'static dyn Spawner, dir: Option<PathBuf>, shown: bool) -> Self {
         let (tx, local) = mpsc::unbounded_channel();
         let generation = if shown {
             let mut s = shared();
@@ -477,7 +475,7 @@ impl Terminals {
             queue: VecDeque::new(),
             local,
             generation,
-            locked,
+            stopped,
             elevated,
             spawner,
             dir,
@@ -530,7 +528,7 @@ impl Terminals {
             "terminal-open" => {
                 let here = Here {
                     linked,
-                    locked: (self.locked)(),
+                    stopped: (self.stopped)(),
                     allowed: self.allowed(),
                     supported: self.spawner.supported(),
                     elevated: (self.elevated)(),
@@ -579,9 +577,9 @@ impl Terminals {
                 if auto && !vt_reply(text) {
                     return self.end(Reason::Error, Some("Invalid input."));
                 }
-                // Nothing queued behind the lock, a withdrawn opt-in or a held link reaches the shell.
-                if !linked || (self.locked)() {
-                    return self.end(Reason::Locked, None);
+                // Nothing queued behind Stop, a withdrawn opt-in or a held link reaches the shell.
+                if !linked || (self.stopped)() {
+                    return self.end(if linked { Reason::Local } else { Reason::Disconnected }, None);
                 }
                 if !opted_in(self.dir.as_deref()) {
                     return self.end(Reason::Disabled, None);
@@ -654,8 +652,8 @@ impl Terminals {
                 Event::End(reason) => self.end(reason, None),
                 Event::Check => {
                     self.check_at = Instant::now() + Duration::from_secs(1);
-                    if (self.locked)() {
-                        self.end(Reason::Locked, None);
+                    if (self.stopped)() {
+                        self.end(Reason::Local, None);
                     } else if !self.allowed() {
                         self.end(Reason::Disabled, None);
                     }
@@ -1084,10 +1082,10 @@ pub(crate) mod tests {
     }
 
     fn here() -> Here {
-        Here { linked: true, locked: false, allowed: true, supported: true, elevated: false, busy: false }
+        Here { linked: true, stopped: false, allowed: true, supported: true, elevated: false, busy: false }
     }
 
-    fn not_locked() -> bool {
+    fn not_stopped() -> bool {
         false
     }
 
@@ -1097,10 +1095,13 @@ pub(crate) mod tests {
 
     #[test]
     fn limits_match_the_protocol_folder() {
-        let mut reasons = [Reason::Local, Reason::Disabled, Reason::Idle, Reason::Lifetime, Reason::Locked, Reason::Disconnected,
+        let mut reasons = [Reason::Local, Reason::Disabled, Reason::Idle, Reason::Lifetime, Reason::Disconnected,
             Reason::Exited, Reason::Error, Reason::Refused].map(Reason::name);
         reasons.sort();
-        assert_eq!(crate::shared_protocol()["terminal"], json!({
+        // Earlier versions also end one with "locked", which dashboards still read.
+        let mut shared = crate::shared_protocol()["terminal"].clone();
+        shared["hostCloseReasons"].as_array_mut().unwrap().retain(|r| r != "locked");
+        assert_eq!(shared, json!({
             "protocol": PROTOCOL, "inputMaxBytes": INPUT_MAX_BYTES, "inputBytesPerSecond": INPUT_BYTES_PER_SECOND,
             "inputBurstBytes": INPUT_BURST_BYTES, "outputChunkBytes": OUTPUT_CHUNK_BYTES,
             "outputBytesPerSecond": OUTPUT_BYTES_PER_SECOND, "idleMs": IDLE_MS, "lifetimeMs": LIFETIME_MS, "openMs": OPEN_MS,
@@ -1147,7 +1148,7 @@ pub(crate) mod tests {
     fn advertised_only_when_allowed_unlocked_supported_and_not_elevated() {
         assert!(available(true, false, true, false));
         assert!(!available(false, false, true, false), "opt-in off");
-        assert!(!available(true, true, true, false), "emergency lock");
+        assert!(!available(true, true, true, false), "stopped");
         assert!(!available(true, false, false, false), "unsupported");
         assert!(!available(true, false, true, true), "running as administrator");
         assert!(!opted_in(None), "no settings folder");
@@ -1161,13 +1162,13 @@ pub(crate) mod tests {
         assert_eq!(accepted, Accepted { id: id(1), cols: 80, rows: 24, owner: "Owner".into() });
         assert_eq!(check(open(1), here()), Err("This request was already answered."));
         assert_eq!(check(open(2), Here { linked: false, ..here() }), Err("This computer is not connected to the dashboard."));
-        assert_eq!(check(open(3), Here { locked: true, ..here() }), Err("\"Block all connections\" is on."));
+        assert_eq!(check(open(3), Here { stopped: true, ..here() }), Err("Connections are stopped on this computer."));
         assert_eq!(check(open(4), Here { allowed: false, ..here() }), Err("The terminal is turned off on this computer."));
         assert_eq!(check(open(5), Here { supported: false, ..here() }), Err("This computer can't run the terminal."));
         assert!(check(open(6), Here { elevated: true, ..here() }).unwrap_err().contains("administrator"));
         assert_eq!(check(open(7), Here { busy: true, ..here() }), Err("A terminal is already open on this computer."));
         // The lock wins over everything else that would allow it.
-        assert_eq!(check(open(8), Here { locked: true, busy: true, ..here() }), Err("\"Block all connections\" is on."));
+        assert_eq!(check(open(8), Here { stopped: true, busy: true, ..here() }), Err("Connections are stopped on this computer."));
         let mut bad = |patch: Value| {
             let mut data = open(20);
             data.as_object_mut().unwrap().extend(patch.as_object().unwrap().clone());
@@ -1233,7 +1234,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_session_opens_relays_and_ends_its_terminal() {
         let dir = tempfile::tempdir().unwrap();
-        let mut t = Terminals::with(not_locked, || false, &FAKE, Some(dir.path().to_path_buf()), true);
+        let mut t = Terminals::with(not_stopped, || false, &FAKE, Some(dir.path().to_path_buf()), true);
         let mut data = open(100);
         data["expiresAt"] = json!(now_ms() + OPEN_MS);
 
@@ -1298,7 +1299,7 @@ pub(crate) mod tests {
         t.on_text("terminal-resize", &json!({ "id": id(105), "cols": 120, "rows": 40 }), true);
         assert_eq!(RESIZES.get().unwrap().lock().unwrap().last(), Some(&(120, 40)));
         t.on_text("terminal-input", &json!({ "id": id(105), "data": "dir\r" }), false);
-        assert_eq!(reply(&mut t)["reason"], "locked", "nothing reaches the shell behind a held link");
+        assert_eq!(reply(&mut t)["reason"], "disconnected", "nothing reaches the shell behind a held link");
 
         // End terminal in the window.
         let mut data = open(106);
@@ -1357,7 +1358,7 @@ pub(crate) mod tests {
             fn spawn(&self, _: u16, _: u16, output: mpsc::Sender<Vec<u8>>) -> Result<Box<dyn Pty>, String> { Ok(Box::new(Nothing(output))) }
         }
         static SILENT: Silent = Silent;
-        let mut t = Terminals::with(not_locked, || false, &SILENT, Some(dir.path().to_path_buf()), false);
+        let mut t = Terminals::with(not_stopped, || false, &SILENT, Some(dir.path().to_path_buf()), false);
         let start = |t: &mut Terminals, n: u8| {
             let (tx, output) = mpsc::channel(OUTPUT_QUEUE);
             let now = Instant::now();
@@ -1390,7 +1391,7 @@ pub(crate) mod tests {
         t.on_text("terminal-input", &json!({ "id": id(3), "data": "x" }), true);
         let msg = ended(tokio::time::timeout(Duration::from_secs(3), t.next()).await.expect("ends at its lifetime"));
         assert_eq!(msg["reason"], "lifetime");
-        let fresh = Terminals::with(not_locked, || false, &SILENT, None, false);
+        let fresh = Terminals::with(not_stopped, || false, &SILENT, None, false);
         assert_eq!((fresh.idle, fresh.lifetime), (Duration::from_millis(IDLE_MS), Duration::from_millis(LIFETIME_MS)));
         // The lock and a withdrawn opt-in, found by the once-a-second check.
         (t.idle, t.lifetime) = (Duration::from_secs(30), Duration::from_secs(30));
@@ -1399,10 +1400,10 @@ pub(crate) mod tests {
         let msg = ended(tokio::time::timeout(Duration::from_secs(3), t.next()).await.unwrap());
         assert_eq!(msg["reason"], "disabled");
         fs::write(dir.path().join("terminal.json"), r#"{"allow":true}"#).unwrap();
-        let mut locked = Terminals::with(|| true, || false, &SILENT, Some(dir.path().to_path_buf()), false);
-        start(&mut locked, 5);
-        let msg = ended(tokio::time::timeout(Duration::from_secs(3), locked.next()).await.unwrap());
-        assert_eq!(msg["reason"], "locked");
+        let mut stopped = Terminals::with(|| true, || false, &SILENT, Some(dir.path().to_path_buf()), false);
+        start(&mut stopped, 5);
+        let msg = ended(tokio::time::timeout(Duration::from_secs(3), stopped.next()).await.unwrap());
+        assert_eq!(msg["reason"], "local");
     }
 
     /// Runs `echo` through the real pseudoconsole: the only shell this test suite starts.

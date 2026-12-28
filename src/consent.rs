@@ -2,7 +2,7 @@
 //!
 //! The dashboard sends `consent-request` when this computer's health report says it asks first (bridge.rs), and the
 //! window shows the prompt. This side enforces it: a stream starts only for the id the person allowed, within WAIT,
-//! never under the emergency lock, and with no more than they chose (clipboard and elevated input are theirs to
+//! never after Stop, and with no more than they chose (clipboard and elevated input are theirs to
 //! leave off). A temporary pairing always asks (main.rs Host::policy); the dashboard can't turn it off.
 use crate::{level::Level, policy::Permissions, settings};
 use serde::Serialize;
@@ -62,7 +62,7 @@ pub fn request(id: &str, data: &serde_json::Value, local: Permissions) -> onesho
     let viewer = data["viewer"].as_str().unwrap_or("Someone");
     crate::redact::remember(viewer, crate::redact::PERSON);
     let mut slot = WAITING.lock().unwrap_or_else(|e| e.into_inner());
-    if settings::locked() || slot.as_ref().is_some_and(|w| Instant::now() < w.deadline) {
+    if settings::stopped() || slot.as_ref().is_some_and(|w| Instant::now() < w.deadline) {
         let _ = send.send(None);
         return recv;
     }
@@ -91,7 +91,7 @@ pub fn consent_answer(id: String, allow: bool, clipboard: bool, elevated: bool) 
         crate::changed();
         slot.take().unwrap()
     };
-    let valid = Instant::now() < waiting.deadline && !settings::locked();
+    let valid = Instant::now() < waiting.deadline && !settings::stopped();
     waiting.send.send(decide(waiting.allowed, allow, clipboard, elevated, valid)).map_err(|_| "This request ended.".into())
 }
 
@@ -167,8 +167,8 @@ mod tests {
         withdraw("three");
         assert_eq!(withdrawn.await.unwrap(), None);
         assert_eq!(consent_status(), None);
-        // Under the emergency lock nothing is asked, and nothing is allowed.
-        settings::set_locked_for_test(true);
+        // After Stop nothing is asked, and nothing is allowed.
+        settings::set_stopped(true);
         assert_eq!(request("four", &data, local()).await.unwrap(), None);
         assert_eq!(consent_status(), None);
     }

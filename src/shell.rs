@@ -1,4 +1,4 @@
-//! The window and the lock shortcut. The window is the Kumo view in view/, drawn natively by kumo-native: one winit
+//! The window and the shortcut for Stop. The window is the Kumo view in view/, drawn natively by kumo-native: one winit
 //! window on the main thread, whose message loop also serves the notification area icon (tray.rs) and the shortcut.
 //! Commands from the view reach the host through [`Commands`], on threads of their own.
 use std::{
@@ -96,7 +96,7 @@ pub fn settings_tab_visible() -> bool {
     MAIN_VISIBLE.load(Ordering::SeqCst) && SETTINGS_TAB_ACTIVE.load(Ordering::SeqCst)
 }
 
-/// A lock shortcut as saved, such as "Ctrl+Alt+L". None when unset; an error when it can't be used.
+/// A shortcut as saved, such as "Ctrl+Alt+L". None when unset; an error when it can't be used.
 pub fn shortcut(value: Option<&str>) -> Result<Option<HotKey>, String> {
     let Some(value) = value.map(str::trim).filter(|s| !s.is_empty()) else { return Ok(None) };
     let key = value.parse::<HotKey>().map_err(|_| "Invalid keyboard shortcut.")?;
@@ -104,7 +104,7 @@ pub fn shortcut(value: Option<&str>) -> Result<Option<HotKey>, String> {
     Ok(Some(key))
 }
 
-/// Swaps the registered lock shortcut from `old` to `next`. Windows ties a shortcut to the thread that registered it,
+/// Swaps the registered shortcut from `old` to `next`. Windows ties a shortcut to the thread that registered it,
 /// so this runs on the window's thread.
 pub fn register_shortcut(old: Option<HotKey>, next: Option<HotKey>) -> Result<(), String> {
     if old == next { return Ok(()); }
@@ -200,12 +200,12 @@ fn window_icon() -> Option<(Vec<u8>, u32, u32)> {
     Some((rgba, pixmap.width(), pixmap.height()))
 }
 
-/// Starts the lock shortcut listener on this thread. The saved shortcut is registered here; a problem is returned.
+/// Starts the shortcut listener on this thread. The saved shortcut is registered here; a problem is returned.
 pub fn start_shortcuts(saved: Option<&str>) -> Result<(), String> {
     let _ = MAIN_THREAD.set(std::thread::current().id());
     GlobalHotKeyEvent::set_event_handler(Some(|event: GlobalHotKeyEvent| {
-        if event.state == HotKeyState::Pressed && !crate::settings::locked() {
-            crate::lock_by_shortcut();
+        if event.state == HotKeyState::Pressed && !crate::settings::stopped() {
+            crate::stop_by_shortcut();
         }
     }));
     let keys = GlobalHotKeyManager::new().map_err(|e| e.to_string())?;

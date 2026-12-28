@@ -60,7 +60,7 @@ impl Fixture {
             "setupComplete": !has("setup"),
             "connected": !has("offline"),
             "paired": !has("unpaired"),
-            "availabilitySeconds": if has("running") && !has("offline") && !has("unpaired") && !has("closed") && !has("locked") { json!(273_840) } else { Value::Null },
+            "availabilitySeconds": if has("running") && !has("offline") && !has("unpaired") && !has("closed") { json!(273_840) } else { Value::Null },
             "streaming": has("streaming"),
             "viewer": if has("streaming") { json!("Ada Lovelace") } else { Value::Null },
             "participants": if has("one") { json!([{ "id": "p1", "name": "Ada Lovelace", "seat": "control", "access": if has("admin") { "administrative" } else { "control" } }]) } else if has("many") {
@@ -69,12 +69,11 @@ impl Fixture {
                     { "id": "p3", "name": "Ada Lovelace", "seat": "control", "access": if has("admin") { "administrative" } else { "control" } }, { "id": "p4", "name": "wolfeschlegelsteinhausenbergerdorff.featherstonehaugh@example.com", "seat": "view", "access": "view" }])
             } else if has("participants") { json!([{ "id": "p1", "name": "Ada Lovelace", "seat": "control", "access": if has("admin") { "administrative" } else { "control" } }, { "id": "p2", "name": "Grace Hopper", "seat": "view", "access": "view" }]) } else { json!([]) },
             "startup": !has("setup"),
-            "locked": has("locked"),
-            "held": has("locked") || has("held"),
+            "held": has("held"),
             "occupied": has("streaming") || has("consent"),
             "prompt": if has("consent") { json!({ "id": "c1", "viewer": "Ada Lovelace", "access": "control", "clipboard": true, "elevated": true, "expiresAt": self.unix_time() + 28.0 }) } else { Value::Null },
             "settings": {
-                "lockShortcut": if has("bare") { Value::Null } else { json!("Ctrl+Alt+Shift+L") }, "allowConnections": !has("closed"), "keepAwake": false, "notifyViewers": true, "askBeforeConnect": false, "shareHealth": true,
+                "stopShortcut": if has("bare") { Value::Null } else { json!("Ctrl+Alt+Shift+L") }, "allowConnections": !has("closed"), "keepAwake": false, "notifyViewers": true, "askBeforeConnect": false, "shareHealth": true,
                 "wakeOthers": true, "allow": { "input": !has("narrowed"), "elevated": true, "displays": true, "clipboard": true, "files": true, "audio": true }, "checkUpdates": !has("manual-updates")
             },
             "settingsProblem": null,
@@ -125,14 +124,6 @@ impl Host for Fixture {
             "finish_setup" => Some(("setupComplete", json!(true))),
             _ => None,
         };
-        // Blocking ends the link too. After Unlock it takes a moment to come back.
-        if let "lock" | "unlock" = cmd {
-            let on = cmd == "lock";
-            let mut changed = self.changed.lock().unwrap();
-            for (key, value) in [("locked", on), ("held", on), ("connected", false), ("retrying", !on)] {
-                changed[key] = json!(value);
-            }
-        }
         if let Some((key, value)) = change {
             if let Some(e) = self.refuse.lock().unwrap().take() {
                 return Err(e);
@@ -140,7 +131,7 @@ impl Host for Fixture {
             self.changed.lock().unwrap()[key] = value;
         }
         Ok(match cmd {
-            "status" | "lock" | "unlock" | "finish_setup" | "edit_device" | "save_settings" | "set_startup" | "set_permission_prompts" | "set_lock_screen" | "set_transfer_policy" | "set_connections" | "set_power_permission" | "set_terminal_permission" => self.status(),
+            "status" | "finish_setup" | "edit_device" | "save_settings" | "set_startup" | "set_permission_prompts" | "set_lock_screen" | "set_transfer_policy" | "set_connections" | "set_power_permission" | "set_terminal_permission" => self.status(),
             "report" => json!(REPORT),
             "check_update" => json!({
                 "current": "0.4.2", "buildChannel": "stable", "installable": true, "check": 1,

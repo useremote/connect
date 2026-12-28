@@ -132,12 +132,6 @@ impl Queue {
         self.pending.lock().unwrap().is_empty()
     }
 
-    pub fn resume(&self) {
-        for entry in self.pending.lock().unwrap().values() {
-            entry.contact.notify_one();
-        }
-    }
-
     fn finish(&self, notice: &Notice) -> bool {
         let mut pending = self.pending.lock().unwrap();
         let id = &notice.device_id;
@@ -159,7 +153,7 @@ impl Queue {
         while queue.strong_count() > 0 {
             if notice.confirmed {
                 if queue.upgrade().is_none_or(|queue| queue.finish(&notice)) { return; }
-            } else if !crate::settings::locked() {
+            } else {
                 if let Some(key) = credstore::load_revocation(&notice.device_id) {
                     if matches!(timeout(Duration::from_secs(5), send_notice(&notice, &key)).await, Ok(Some(()))) {
                         let Some(queue) = queue.upgrade() else { return };
@@ -210,7 +204,7 @@ mod tests {
     async fn unpair_persists_and_retries_the_original_dashboard_after_restart() {
         // Revocations are held while the lock is on, which it is at launch.
         // The timeout only stops a hung test: attempts that a busy machine cuts short are answered again.
-        crate::settings::unlocked_for_test(timeout(Duration::from_secs(120), async {
+        crate::settings::started_for_test(timeout(Duration::from_secs(120), async {
             let dir = tempfile::tempdir().unwrap();
             let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let origin = format!("http://{}", server.local_addr().unwrap());

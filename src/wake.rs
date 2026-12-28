@@ -12,7 +12,7 @@
 //! disconnected), the dashboard may ask this computer to send one. Nothing
 //! else is sent, and this computer decides:
 //!
-//! - **Opt-in and lock.** Off, or under the emergency lock, refuses every request.
+//! - **Opt-in.** Off, it refuses every request. Stop leaves it on: waking gives no access to this computer.
 //! - **Replay and expiry.** Each request has a random id and a lifetime of at most a minute. An id seen before,
 //!   or an expired request, is refused.
 //! - **Only its own network.** The broadcast address must be the subnet-directed broadcast of one of this
@@ -55,7 +55,7 @@ pub fn set_opt_in(on: bool) {
 
 /// Whether to offer the dashboard this computer as a relay now.
 pub fn relaying() -> bool {
-    OPT_IN.load(Ordering::SeqCst) && !crate::settings::locked()
+    OPT_IN.load(Ordering::SeqCst)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -349,7 +349,7 @@ fn valid_device(id: &str) -> bool {
 }
 
 /// Checks one request. `linked` is false before the dashboard confirms this computer or while it is removing it.
-fn decide(data: &Value, linked: bool, opted_in: bool, locked: bool, own: Option<&Network>, limits: &mut Limits, now: u64) -> Result<Plan, &'static str> {
+fn decide(data: &Value, linked: bool, opted_in: bool, own: Option<&Network>, limits: &mut Limits, now: u64) -> Result<Plan, &'static str> {
     let id = data["id"].as_str().unwrap_or_default();
     if !valid_id(id) {
         return Err("Invalid request.");
@@ -375,9 +375,6 @@ fn decide(data: &Value, linked: bool, opted_in: bool, locked: bool, own: Option<
     limits.seen.insert(id.to_owned(), now.saturating_add(MAX_LIFETIME_MS));
     if !linked {
         return Err("This computer is not connected to the dashboard.");
-    }
-    if locked {
-        return Err("\"Block all connections\" is on.");
     }
     if !opted_in {
         return Err("This computer doesn't wake others.");
@@ -419,7 +416,7 @@ pub fn handle(data: &Value, linked: bool) -> (String, Option<&'static str>) {
     let own = network();
     let decision = {
         let mut limits = LIMITS.get_or_init(Mutex::default).lock().unwrap();
-        decide(data, linked, OPT_IN.load(Ordering::SeqCst), crate::settings::locked(), own.as_ref(), &mut limits, now_ms())
+        decide(data, linked, OPT_IN.load(Ordering::SeqCst), own.as_ref(), &mut limits, now_ms())
     };
     // The id is echoed only when it is well formed, so nothing else reaches the dashboard.
     let id = data["id"].as_str().filter(|id| valid_id(id)).unwrap_or_default();
@@ -503,7 +500,7 @@ mod tests {
     #[test]
     fn a_valid_request_sends_to_its_own_network_only() {
         let mut limits = Limits::default();
-        let plan = decide(&request(&id(1)), true, true, false, Some(&home()), &mut limits, 1_000).unwrap();
+        let plan = decide(&request(&id(1)), true, true, Some(&home()), &mut limits, 1_000).unwrap();
         assert_eq!(plan.macs, vec![[0x02, 0x11, 0x22, 0x33, 0x44, 0x55]]);
         assert_eq!(plan.from, Ipv4Addr::new(192, 168, 1, 10), "leaves from the adapter on that network");
         let to: Vec<String> = plan.to.iter().map(ToString::to_string).collect();
@@ -513,14 +510,13 @@ mod tests {
     #[test]
     fn requests_are_refused_unless_every_check_passes() {
         let own = home();
-        let check = |data: &Value, linked: bool, opted: bool, locked: bool, own: Option<&Network>| {
-            decide(data, linked, opted, locked, own, &mut Limits::default(), 1_000_000).unwrap_err()
+        let check = |data: &Value, linked: bool, opted: bool, own: Option<&Network>| {
+            decide(data, linked, opted, own, &mut Limits::default(), 1_000_000).unwrap_err()
         };
         let ok = request(&id(2));
-        assert_eq!(check(&ok, true, false, false, Some(&own)), "This computer doesn't wake others.");
-        assert_eq!(check(&ok, true, true, true, Some(&own)), "\"Block all connections\" is on.");
-        assert_eq!(check(&ok, false, true, false, Some(&own)), "This computer is not connected to the dashboard.");
-        assert!(check(&ok, true, true, false, None).contains("hasn't read"));
+        assert_eq!(check(&ok, true, false, Some(&own)), "This computer doesn't wake others.");
+        assert_eq!(check(&ok, false, true, Some(&own)), "This computer is not connected to the dashboard.");
+        assert!(check(&ok, true, true, None).contains("hasn't read"));
         let with = |key: &str, value: Value| {
             let mut r = ok.clone();
             r[key] = value;
@@ -545,25 +541,25 @@ mod tests {
             ("ttlMs", json!(MAX_LIFETIME_MS + 1), "Invalid request."),
             ("expiresAt", json!(1), "The request expired."),
         ] {
-            assert_eq!(check(&with(key, value.clone()), true, true, false, Some(&own)), want, "{key} = {value}");
+            assert_eq!(check(&with(key, value.clone()), true, true, Some(&own)), want, "{key} = {value}");
         }
         let mut old = ok.clone();
         old.as_object_mut().unwrap().remove("ttlMs");
         old["expiresAt"] = json!(999_000u64);
-        assert_eq!(check(&old, true, true, false, Some(&own)), "The request expired.");
+        assert_eq!(check(&old, true, true, Some(&own)), "The request expired.");
     }
 
     #[test]
     fn replays_and_floods_are_refused() {
         let own = home();
         let mut limits = Limits::default();
-        assert!(decide(&request(&id(3)), true, true, false, Some(&own), &mut limits, 1_000).is_ok());
-        assert_eq!(decide(&request(&id(3)), true, true, false, Some(&own), &mut limits, 1_001), Err("This request was already answered."));
+        assert!(decide(&request(&id(3)), true, true, Some(&own), &mut limits, 1_000).is_ok());
+        assert_eq!(decide(&request(&id(3)), true, true, Some(&own), &mut limits, 1_001), Err("This request was already answered."));
         for n in 4..(4 + PER_MINUTE as u8 - 1) {
-            assert!(decide(&request(&id(n)), true, true, false, Some(&own), &mut limits, 2_000).is_ok());
+            assert!(decide(&request(&id(n)), true, true, Some(&own), &mut limits, 2_000).is_ok());
         }
-        assert_eq!(decide(&request(&id(50)), true, true, false, Some(&own), &mut limits, 3_000), Err("Too many wake requests."));
-        assert!(decide(&request(&id(51)), true, true, false, Some(&own), &mut limits, 62_000).is_ok(), "a minute later");
+        assert_eq!(decide(&request(&id(50)), true, true, Some(&own), &mut limits, 3_000), Err("Too many wake requests."));
+        assert!(decide(&request(&id(51)), true, true, Some(&own), &mut limits, 62_000).is_ok(), "a minute later");
     }
 
     #[test]

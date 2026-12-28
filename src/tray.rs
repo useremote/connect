@@ -1,7 +1,7 @@
 //! The notification area icon and its menu, Windows notifications, and the one running copy of Remote.
 //!
 //! The icon's tooltip says what Remote is doing, so a stream is visible even with the window closed. The menu holds
-//! Start or Stop, and Force Quit. Unlocking works only in the window, where it asks first.
+//! Start or Stop, and Force Quit.
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -54,7 +54,6 @@ impl Power {
 /// The facts the icon shows. The icon changes only when they do.
 #[derive(Clone, Default, PartialEq, Debug)]
 pub struct Shown {
-    pub locked: bool,
     /// People may connect: Start was chosen, not Stop.
     pub allowed: bool,
     pub held: bool,
@@ -76,9 +75,6 @@ pub struct Shown {
 impl Shown {
     /// One line for the tooltip.
     pub fn line(&self) -> String {
-        if self.locked {
-            return "All connections are blocked".into();
-        }
         if self.asking { return "Someone is asking to connect".into(); }
         if let Some(who) = &self.terminal {
             return format!("{who} has a terminal open here");
@@ -101,9 +97,9 @@ impl Shown {
             return "Reconnecting to the dashboard".into();
         }
         match (self.running, self.ask_first) {
-            (true, true) => "Ready, asks before each connection".into(),
-            (true, false) => "Ready for viewers".into(),
-            (false, _) => "Connections are off".into(),
+            (true, true) => "Running, asks before each connection".into(),
+            (true, false) => "Running".into(),
+            (false, _) => "Stopped".into(),
         }
     }
 
@@ -111,9 +107,7 @@ impl Shown {
     /// stopped, also after the dashboard is lost.
     pub fn power(&self) -> Power {
         let here = self.streaming || self.terminal.is_some() || self.asking;
-        if self.locked {
-            Power::Open
-        } else if self.held {
+        if self.held {
             Power::Reconnect
         } else if !self.paired {
             Power::Open
@@ -506,9 +500,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_line_puts_the_lock_and_viewers_first() {
+    fn the_line_puts_viewers_first() {
         let mut s = Shown { paired: true, connected: true, running: true, ..Default::default() };
-        assert_eq!(s.line(), "Ready for viewers");
+        assert_eq!(s.line(), "Running");
         s.streaming = true;
         s.viewer = Some("Sam".into());
         assert_eq!(s.line(), "Sam is viewing this computer");
@@ -516,8 +510,6 @@ mod tests {
         assert_eq!(s.line(), "Sam and 1 other are viewing this computer");
         s.watching.push("Bo".into());
         assert_eq!(s.line(), "Sam and 2 others are viewing this computer");
-        s.locked = true;
-        assert_eq!(s.line(), "All connections are blocked");
         let held = Shown { held: true, paired: true, ..Default::default() };
         assert_eq!(held.line(), "Disconnected here. Open to reconnect");
         assert_eq!(Shown::default().line(), "Not paired");
@@ -548,8 +540,6 @@ mod tests {
         assert_eq!(entry(|s| s.streaming = true), ("Stop", Power::Stop));
         assert_eq!(entry(|s| s.allowed = false), ("Start", Power::Start));
         assert_eq!(entry(|s| s.held = true), ("Start", Power::Reconnect));
-        // The lock comes off only in the window, whatever else is true.
-        assert_eq!(entry(|s| { s.locked = true; s.held = true; }), ("Start", Power::Open));
         assert_eq!(entry(|s| s.paired = false), ("Start", Power::Open));
         assert_eq!(entry(|s| s.connected = false), ("Start", Power::Open));
         assert_eq!(entry(|s| { s.connected = false; s.streaming = true; }), ("Stop", Power::Stop));

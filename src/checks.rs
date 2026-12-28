@@ -49,7 +49,6 @@ fn check(id: &'static str, area: &'static str, title: &'static str, status: Outc
 pub const RECONNECT: Fix = Fix { id: "reconnect", label: "Reconnect", needs_confirmation: false, needs_admin: false };
 pub const RESTART_ENGINE: Fix = Fix { id: "restart-engine", label: "Restart sharing", needs_confirmation: false, needs_admin: false };
 pub const CLEAR_PAIRING: Fix = Fix { id: "clear-pairing", label: "Forget this pairing", needs_confirmation: true, needs_admin: false };
-pub const UNLOCK: Fix = Fix { id: "unlock", label: "Unlock", needs_confirmation: true, needs_admin: false };
 
 /// What the dashboard check found, for the checks that depend on it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -166,7 +165,6 @@ pub struct Facts {
     pub paired: bool,
     pub connected: bool,
     pub held: bool,
-    pub locked: bool,
     pub running: bool,
     pub problem: Option<String>,
     pub engine_present: bool,
@@ -194,18 +192,11 @@ pub fn local(f: &Facts, reach: Reach) -> Vec<Check> {
     if f.paired && reach == Reach::Unreachable {
         if let Some(c) = out.last_mut() { c.fix = Some(CLEAR_PAIRING); }
     }
-    out.push(if f.locked {
-        Check { fix: Some(UNLOCK), ..check("emergency-lock", "Access", "Block all connections", Outcome::Warn, "On. Nobody can connect until you unlock this computer.") }
-    } else {
-        check("emergency-lock", "Access", "Block all connections", Outcome::Pass, "Off.")
-    });
-    let explains_disconnection = f.paired && !f.connected && !f.held && !f.locked
+    let explains_disconnection = f.paired && !f.connected && !f.held
         && matches!(reach, Reach::Unreachable | Reach::WrongKey);
     if !explains_disconnection {
         out.push(if !f.paired {
             check("link", "Dashboard", "Link to the dashboard", Outcome::Skip, "Not paired.")
-        } else if f.locked {
-            check("link", "Dashboard", "Link to the dashboard", Outcome::Skip, "Off while all connections are blocked.")
         } else if f.held {
             // Someone here chose Disconnect: Fix issues never undoes it.
             check("link", "Dashboard", "Link to the dashboard", Outcome::Warn, "Disconnected on this computer. Choose Reconnect in Remote Connect.")
@@ -259,7 +250,7 @@ mod tests {
     use super::*;
 
     fn facts() -> Facts {
-        Facts { has_dashboard: true, paired: true, connected: true, held: false, locked: false, running: false, problem: None, engine_present: true,
+        Facts { has_dashboard: true, paired: true, connected: true, held: false, running: false, problem: None, engine_present: true,
             encoders: Some(true), driver: "installed", level: Level::Control, level_saved: Level::Control, update: Some(false) }
     }
 
@@ -272,14 +263,11 @@ mod tests {
         let checks = local(&facts(), Reach::Reached);
         assert!(checks.iter().all(|c| c.status == Outcome::Pass && c.fix.is_none()), "{checks:?}");
         let ids: Vec<_> = checks.iter().map(|c| c.id).collect();
-        assert_eq!(ids, ["credential", "emergency-lock", "link", "engine", "virtual-display", "level", "update", "outbound"]);
+        assert_eq!(ids, ["credential", "link", "engine", "virtual-display", "level", "update", "outbound"]);
     }
 
     #[test]
     fn problems_offer_their_fixes() {
-        let checks = local(&Facts { locked: true, ..facts() }, Reach::Reached);
-        assert_eq!(find(&checks, "emergency-lock").fix, Some(UNLOCK));
-        assert!(UNLOCK.needs_confirmation, "unlocking asks first");
         let checks = local(&Facts { held: true, connected: false, ..facts() }, Reach::Reached);
         assert_eq!(find(&checks, "link").fix, None, "Fix issues never undoes Disconnect");
         let checks = local(&Facts { connected: false, problem: Some("Cannot reach the dashboard.".into()), ..facts() }, Reach::Unreachable);

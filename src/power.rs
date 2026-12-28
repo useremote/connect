@@ -195,13 +195,13 @@ pub trait Executor: Sync {
 pub fn advertised() -> Vec<&'static str> {
     offered(
         DIR.get().map(PathBuf::as_path),
-        crate::settings::locked(),
+        crate::settings::stopped(),
         executor(),
     )
 }
 
-fn offered(dir: Option<&Path>, locked: bool, executor: &dyn Executor) -> Vec<&'static str> {
-    if locked {
+fn offered(dir: Option<&Path>, stopped: bool, executor: &dyn Executor) -> Vec<&'static str> {
+    if stopped {
         return Vec::new();
     }
     opted_in(dir)
@@ -267,7 +267,7 @@ fn valid_id(id: &str) -> bool {
 fn decide(
     data: &Value,
     linked: bool,
-    locked: bool,
+    stopped: bool,
     allowed: &[Action],
     executor: &dyn Executor,
     seen: &mut Seen,
@@ -300,8 +300,8 @@ fn decide(
     if !linked {
         return Decision::Refuse("This computer is not connected to the dashboard.");
     }
-    if locked {
-        return Decision::Refuse("\"Block all connections\" is on.");
+    if stopped {
+        return Decision::Refuse("Connections are stopped on this computer.");
     }
     if !allowed.contains(&action) {
         return Decision::Refuse("Not allowed on this computer.");
@@ -322,7 +322,7 @@ pub fn handle(data: &Value, linked: bool, busy: bool) -> (String, Option<Action>
     let decision = decide(
         data,
         linked,
-        crate::settings::locked(),
+        crate::settings::stopped(),
         &opted_in(dir),
         executor(),
         &mut seen,
@@ -374,7 +374,7 @@ impl Scheduled {
     pub fn run(self, held: bool) -> Result<(), String> {
         let allowed = opted_in(DIR.get().map(PathBuf::as_path));
         self.run_if_allowed(
-            held || crate::settings::locked(),
+            held || crate::settings::stopped(),
             &allowed,
             executor(),
             now_ms(),
@@ -763,8 +763,8 @@ pub(crate) mod tests {
     fn requests_are_checked_before_anything_is_accepted() {
         let all = [Action::Restart, Action::Sleep, Action::Shutdown];
         let mut seen = Seen::default();
-        let mut check = |data: Value, linked: bool, locked: bool, allowed: &[Action]| {
-            decide(&data, linked, locked, allowed, &RECORDER, &mut seen, NOW)
+        let mut check = |data: Value, linked: bool, stopped: bool, allowed: &[Action]| {
+            decide(&data, linked, stopped, allowed, &RECORDER, &mut seen, NOW)
         };
         let soon = NOW + 30_000;
         assert_eq!(
@@ -824,7 +824,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             check(request(&id(9), "restart", soon), true, true, &all),
-            Decision::Refuse("\"Block all connections\" is on.")
+            Decision::Refuse("Connections are stopped on this computer.")
         );
         assert_eq!(
             check(
