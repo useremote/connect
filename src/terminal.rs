@@ -1150,8 +1150,7 @@ pub(crate) mod tests {
         assert!(!available(true, true, true, false), "emergency lock");
         assert!(!available(true, false, false, false), "unsupported");
         assert!(!available(true, false, true, true), "running as administrator");
-        // DIR is never set in tests: nothing is offered.
-        assert!(!advertised());
+        assert!(!opted_in(None), "no settings folder");
     }
 
     #[test]

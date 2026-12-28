@@ -5,7 +5,7 @@
 //! Any file at its path, readable or not,
 //! keeps it on, and only Unlock in the window removes it. An unreadable settings file reads as the most
 //! restrictive choices, not the defaults.
-use crate::{channel::Channel, policy::Permissions};
+use crate::policy::Permissions;
 use remote_ui::Appearance;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -63,16 +63,31 @@ pub fn release(path: Option<&Path>) -> Result<(), String> {
 
 /// Held by every test that changes the process-wide lock flag.
 #[cfg(test)]
-pub static LOCK_FLAG: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static LOCK_FLAG: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Dropping it puts the lock back on, as a fresh process starts, also when the test failed.
+#[cfg(test)]
+pub struct HeldFlag(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+#[cfg(test)]
+impl Drop for HeldFlag {
+    fn drop(&mut self) {
+        set_locked_for_test(true);
+    }
+}
+
+#[cfg(test)]
+pub fn hold_flag_for_test(on: bool) -> HeldFlag {
+    let flag = HeldFlag(LOCK_FLAG.lock().unwrap_or_else(|e| e.into_inner()));
+    set_locked_for_test(on);
+    flag
+}
 
 /// Runs `test` with the lock off, then puts it back on, as a fresh process starts.
 #[cfg(test)]
 pub async fn unlocked_for_test<T>(test: impl std::future::Future<Output = T>) -> T {
-    let _flag = LOCK_FLAG.lock().unwrap_or_else(|e| e.into_inner());
-    set_locked_for_test(false);
-    let result = test.await;
-    set_locked_for_test(true);
-    result
+    let _flag = hold_flag_for_test(false);
+    test.await
 }
 
 #[cfg(test)]
@@ -123,10 +138,8 @@ pub struct Settings {
     pub allow: Permissions,
     /// Ask me before each connection (consent.rs). A temporary pairing asks whatever this says.
     pub ask_before_connect: bool,
-    /// The release channel the update check follows (channel.rs). Defaults to the build's own channel, or stable.
-    /// A value this build doesn't know reads as that default rather than making the whole file unreadable.
-    #[serde(deserialize_with = "lenient_channel")]
-    pub update_channel: Channel,
+    /// Look for updates at start and once a day (view/). They are never installed without asking.
+    pub check_updates: bool,
     /// The window's theme. Only a look, so it isn't part of what `narrows_to` weighs, and the dashboard never sees it.
     #[serde(serialize_with = "appearance_name", deserialize_with = "lenient_appearance")]
     pub appearance: Appearance,
@@ -141,16 +154,6 @@ fn lenient_appearance<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Appearan
     Ok(serde_json::Value::deserialize(d)?.as_str().map_or(Appearance::System, Appearance::parse))
 }
 
-fn lenient_channel<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Channel, D::Error> {
-    let value = serde_json::Value::deserialize(d)?;
-    let channel = match value.as_str() {
-        Some("beta" | "experimental") => Some(Channel::Dev),
-        Some(channel) => Channel::parse(channel),
-        None => None,
-    };
-    Ok(channel.unwrap_or_else(crate::channel::default_channel))
-}
-
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -162,7 +165,7 @@ impl Default for Settings {
             wake_others: true,
             allow: Permissions::ALL,
             ask_before_connect: false,
-            update_channel: crate::channel::default_channel(),
+            check_updates: true,
             appearance: Appearance::System,
         }
     }
@@ -179,7 +182,7 @@ impl Settings {
         wake_others: false,
         allow: Permissions { input: false, elevated: false, displays: false, clipboard: false, files: false, audio: false },
         ask_before_connect: true,
-        update_channel: Channel::Stable,
+        check_updates: true,
         appearance: Appearance::System,
     };
 
@@ -187,8 +190,8 @@ impl Settings {
         dir.map(|d| d.join("settings.json"))
     }
 
-    /// Whether `next` gives nobody more than these settings do, hides nothing and leaves the lock shortcut and the
-    /// source of updates alone. Such a change may be made while someone is connected; any other one could be theirs.
+    /// Whether `next` gives nobody more than these settings do, hides nothing, still looks for updates and leaves the
+    /// lock shortcut alone. Such a change may be made while someone is connected; any other one could be theirs.
     pub fn narrows_to(&self, next: &Self) -> bool {
         self.allow.intersect(next.allow) == next.allow
             && next.ask_before_connect >= self.ask_before_connect
@@ -196,7 +199,7 @@ impl Settings {
             && next.share_health <= self.share_health
             && next.wake_others <= self.wake_others
             && next.lock_shortcut == self.lock_shortcut
-            && next.update_channel == self.update_channel
+            && next.check_updates >= self.check_updates
     }
 
     /// Defaults when there is no file. RESTRICTED, and a problem to show, when one exists but can't be read.
@@ -217,12 +220,7 @@ impl Settings {
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir).map_err(|e| format!("Couldn't save the setting: {e}"))?;
         }
-        let mut json = serde_json::to_value(self).map_err(|e| e.to_string())?;
-        // Not a choice: a Dev build's own channel must not follow someone to a Stable install.
-        if self.update_channel == crate::channel::default_channel() {
-            json.as_object_mut().map(|o| o.remove("updateChannel"));
-        }
-        let json = serde_json::to_string_pretty(&json).map_err(|e| e.to_string())?;
+        let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
         // Written beside and renamed, so a crash leaves the old file or the new one, never half of one.
         let temp = path.with_extension("json.tmp");
         fs::write(&temp, json).and_then(|()| fs::rename(&temp, path)).map_err(|e| format!("Couldn't save the setting: {e}"))
@@ -247,10 +245,10 @@ mod tests {
     /// Tests that change the process-wide lock flag hold LOCK_FLAG, so they never see each other's state.
     #[test]
     fn lock_fails_closed_and_persists() {
-        let _flag = LOCK_FLAG.lock().unwrap_or_else(|e| e.into_inner());
+        let _flag = hold_flag_for_test(true);
         let dir = tempfile::tempdir().unwrap();
         let path = lock_path(Some(dir.path()));
-        assert!(locked(), "on until read");
+        assert!(locked());
         assert!(load_lock(None), "no settings folder keeps it on");
         assert!(release(None).is_err() && locked());
         assert!(!load_lock(path.as_deref()), "no file means off");
@@ -266,7 +264,6 @@ mod tests {
         fs::create_dir(path.as_ref().unwrap()).unwrap();
         assert!(load_lock(path.as_deref()));
         assert!(release(path.as_deref()).is_err() && locked());
-        set_locked_for_test(true);
     }
 
     #[test]
@@ -290,7 +287,7 @@ mod tests {
 
     #[test]
     fn only_narrowing_changes_are_safe_while_someone_is_connected() {
-        let now = Settings { update_channel: Channel::Stable, ..Settings::default() };
+        let now = Settings::default();
         let off = |change: fn(&mut Settings)| { let mut s = now.clone(); change(&mut s); s };
         assert!(now.narrows_to(&off(|s| s.appearance = Appearance::Dark)), "a look gives nobody anything");
         let narrower: [fn(&mut Settings); 6] = [|s| s.allow.audio = false, |s| s.allow.input = false, |s| s.ask_before_connect = true,
@@ -300,7 +297,7 @@ mod tests {
             assert!(now.narrows_to(&next), "{next:?}");
             if next.keep_awake == now.keep_awake { assert!(!next.narrows_to(&now), "and back again gives more: {next:?}"); }
         }
-        let others: [fn(&mut Settings); 3] = [|s| s.notify_viewers = false, |s| s.lock_shortcut = Some("Ctrl+Alt+L".into()), |s| s.update_channel = Channel::Dev];
+        let others: [fn(&mut Settings); 3] = [|s| s.notify_viewers = false, |s| s.lock_shortcut = Some("Ctrl+Alt+L".into()), |s| s.check_updates = false];
         for change in others { assert!(!now.narrows_to(&off(change))); }
         assert!(!now.narrows_to(&off(|s| { s.allow.audio = false; s.notify_viewers = false; })), "one narrower choice doesn't carry another");
     }
@@ -323,25 +320,27 @@ mod tests {
     }
 
     #[test]
-    fn the_update_channel_is_kept_and_unknown_values_fall_back() {
+    fn a_saved_update_channel_is_ignored() {
         let dir = tempfile::tempdir().unwrap();
         let path = Settings::path(Some(dir.path()));
-        let dev = Settings { update_channel: Channel::Dev, ..Settings::default() };
-        dev.save(path.as_deref()).unwrap();
-        assert!(fs::read_to_string(path.as_ref().unwrap()).unwrap().contains("\"updateChannel\": \"dev\""));
-        let own = path.as_ref().unwrap().with_file_name("own.json");
-        Settings::default().save(Some(&own)).unwrap();
-        assert!(!fs::read_to_string(&own).unwrap().contains("updateChannel"), "the build's own channel isn't a choice");
-        assert_eq!(Settings::load(path.as_deref()), (dev, None));
-        for legacy in ["beta", "experimental"] {
-            fs::write(path.as_ref().unwrap(), serde_json::json!({"updateChannel": legacy}).to_string()).unwrap();
+        // Versions up to 1.0.0 let people choose one. The build's own counts now (channel.rs).
+        for channel in ["dev", "stable", "beta", "nightly"] {
+            fs::write(path.as_ref().unwrap(), serde_json::json!({ "updateChannel": channel, "shareHealth": false }).to_string()).unwrap();
             let (loaded, problem) = Settings::load(path.as_deref());
-            assert!(problem.is_none());
-            assert_eq!(loaded.update_channel, Channel::Dev);
+            assert_eq!((&loaded, problem), (&Settings { share_health: false, ..Settings::default() }, None), "{channel}");
+            loaded.save(path.as_deref()).unwrap();
+            assert!(!fs::read_to_string(path.as_ref().unwrap()).unwrap().contains("updateChannel"));
         }
-        fs::write(path.as_ref().unwrap(), r#"{"autoEngine":true,"updateChannel":"nightly"}"#).unwrap();
-        let (odd, problem) = Settings::load(path.as_deref());
-        assert!(problem.is_none() && odd.allow_connections);
-        assert_eq!(odd.update_channel, crate::channel::default_channel());
+    }
+
+    #[test]
+    fn looking_for_updates_is_on_until_switched_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = Settings::path(Some(dir.path()));
+        fs::write(path.as_ref().unwrap(), "{}").unwrap();
+        assert!(Settings::load(path.as_deref()).0.check_updates, "settings from before it had the choice");
+        let off = Settings { check_updates: false, ..Settings::default() };
+        off.save(path.as_deref()).unwrap();
+        assert_eq!(Settings::load(path.as_deref()), (off, None));
     }
 }

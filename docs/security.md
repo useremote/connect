@@ -172,7 +172,9 @@ What it does is on [its own page](virtual-display.md).
 
 While Windows shows a permission prompt, the lock screen or another secure screen, Remote Connect reports it and pauses remote input. The server drops input too, tells everyone in the session, and records when it starts and ends. The person in control can ask for help, which sends one notification to the others who manage the device. Asking approves nothing.
 
-With **Answer Windows permission prompts remotely** on, the owner can approve or deny a prompt from a notification after confirming their identity, and an Administrative session can use the prompt itself. It is off by default, needs an administrator at the PC and a code only the owner can enter, and installs a service that runs as SYSTEM. Whoever controls the server can then answer prompts on that PC. The lock screen always waits for someone at the PC.
+With **Answer Windows permission prompts remotely** on, the owner can approve or deny a prompt from a notification after confirming their identity, and an Administrative session can use the prompt itself. It is off by default, needs an administrator at the PC and a code only the owner can enter, and installs a service that runs as SYSTEM. Whoever controls the server can then answer prompts on that PC.
+
+The lock screen waits for someone at the PC, unless an administrator also turns on **Use the lock screen remotely** and someone at the PC confirms it on a screen that no session can see or answer. An Administrative session then sees the lock screen and can type the PIN or password. Windows still checks it and counts wrong tries. Nothing typed and no picture is logged or stored, but both pass through the server, so whoever controls the server can read them. An update never turns this on. Nobody else sees the lock screen: the ordinary picture and sound stop while the PC is locked.
 
 See [how to use it](uac.md), and [its checks and accepted risks](uac-internals.md).
 

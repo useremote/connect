@@ -8,12 +8,14 @@ use crate::{
     action::Action,
     desktop::{Area, down, inject},
     link::{Event, Kind, MAX_PICTURE, Pressed, Target},
+    lock::{Command, LINE},
     observation::Candidate,
 };
 use std::{
     io::{self, BufRead, Read, Write},
+    mem::ManuallyDrop,
     ptr::{null, null_mut},
-    sync::mpsc::{self, TryRecvError},
+    sync::mpsc::{self, Receiver, TryRecvError, TrySendError},
     thread::sleep,
     time::{Duration, Instant},
 };
@@ -25,8 +27,9 @@ use windows::{
         },
         System::Com::{
             CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
-            STATFLAG_NONAME, STREAM_SEEK_SET,
+            STATFLAG_NONAME, STREAM_SEEK_SET, StructuredStorage::PROPBAG2,
         },
+        System::Variant::{VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_R4},
         UI::{
             Accessibility::{
                 CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern,
@@ -36,7 +39,7 @@ use windows::{
             Shell::SHCreateMemStream,
         },
     },
-    core::Result,
+    core::{PWSTR, Result},
 };
 use windows_sys::Win32::{
     Foundation::{HWND, RECT},
@@ -66,14 +69,7 @@ pub fn run() -> io::Result<()> {
         CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
         CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?
     };
-    let (send, commands) = mpsc::channel();
-    std::thread::spawn(move || {
-        for line in io::stdin().lock().lines().map_while(|line| line.ok()) {
-            if send.send(line).is_err() {
-                break;
-            }
-        }
-    });
+    let commands = inbox(io::BufReader::new(io::stdin()));
     let started = Instant::now();
     let candidate = loop {
         match Candidate::foreground() {
@@ -116,8 +112,9 @@ pub fn run() -> io::Result<()> {
                         let pressed = press(&uia, &candidate, yes == "1");
                         write_event(&mut out, &Event::Answered { target, pressed })?;
                     }
-                    Some(("input", line)) => {
-                        if let (Some(action), Some(area)) = (Action::parse(line), area(target)) {
+                    Some(("input", _)) => {
+                        let action = Command::parse(&line).and_then(Command::fresh);
+                        if let (Some(action), Some(area)) = (action, area(target)) {
                             // Asked again after everything else: the event follows at once.
                             let wanted = !action.is_release() || down(action);
                             if wanted && allowed(action) && candidate.still_foreground() {
@@ -156,8 +153,24 @@ pub fn run() -> io::Result<()> {
     }
 }
 
-/// The Windows keys open other things on the secure desktop. A prompt needs none of them.
-fn allowed(action: Action) -> bool {
+/// What the worker sends, in a line of limited length. Too much at once leaves out presses. Without a release, an answer
+/// or the like something could go wrong unseen, so that ends this process, and the worker starts another.
+fn inbox(from: impl BufRead + Send + 'static) -> Receiver<String> {
+    let (send, commands) = mpsc::sync_channel(LINE);
+    std::thread::spawn(move || {
+        for line in from.lines().map_while(|line| line.ok()) {
+            match send.try_send(line) {
+                Ok(()) => {}
+                Err(TrySendError::Full(line)) if Command::parse(&line).is_some_and(|c| !c.is_release()) => {}
+                Err(_) => break,
+            }
+        }
+    });
+    commands
+}
+
+/// The Windows keys open other things on the secure desktop. A prompt and the lock screen need none of them.
+pub(crate) fn allowed(action: Action) -> bool {
     !matches!(action, Action::Key(0x5B..=0x5D, true) | Action::Relative(..))
 }
 
@@ -258,17 +271,18 @@ fn look(candidate: &Candidate) -> Option<Vec<u8>> {
     if !candidate.still_foreground() {
         return None;
     }
-    let (width, height, pixels) = pixels(area)?;
+    let (width, height, pixels) = pixels(area, MAX_WIDTH)?;
     if !candidate.still_foreground() {
         return None;
     }
-    jpeg(width, height, &pixels)
+    jpeg(width, height, &pixels, None)
         .ok()
         .filter(|picture| picture.len() <= MAX_PICTURE)
 }
 
-fn pixels(area: Area) -> Option<(u32, u32, Vec<u8>)> {
-    let width = area.width.min(MAX_WIDTH);
+/// What this thread's desktop shows there, scaled down to at most this width.
+pub(crate) fn pixels(area: Area, max_width: i32) -> Option<(u32, u32, Vec<u8>)> {
+    let width = area.width.min(max_width);
     let height = ((i64::from(area.height) * i64::from(width) / i64::from(area.width)) as i32).max(1);
     let stride = (width as usize * 3).next_multiple_of(4);
     let info = BITMAPINFO {
@@ -310,7 +324,13 @@ fn pixels(area: Area) -> Option<(u32, u32, Vec<u8>)> {
     }
 }
 
-fn jpeg(width: u32, height: u32, pixels: &[u8]) -> Result<Vec<u8>> {
+/// `quality` from 0 to 1, or Windows' own choice.
+pub(crate) fn jpeg(
+    width: u32,
+    height: u32,
+    pixels: &[u8],
+    quality: Option<f32>,
+) -> Result<Vec<u8>> {
     // SAFETY: COM calls on interfaces owned here. The pixel buffer's size and stride are passed with it, and the
     // stream is read back only for its own length.
     unsafe {
@@ -322,6 +342,24 @@ fn jpeg(width: u32, height: u32, pixels: &[u8]) -> Result<Vec<u8>> {
         let (mut frame, mut options) = (None, None);
         encoder.CreateNewFrame(&mut frame, &mut options)?;
         let frame = frame.ok_or_else(windows::core::Error::empty)?;
+        if let (Some(options), Some(quality)) = (&options, quality) {
+            let mut name: Vec<u16> = "ImageQuality\0".encode_utf16().collect();
+            let option = PROPBAG2 {
+                pstrName: PWSTR(name.as_mut_ptr()),
+                ..Default::default()
+            };
+            let value = VARIANT_0_0 {
+                vt: VT_R4,
+                Anonymous: VARIANT_0_0_0 { fltVal: quality },
+                ..Default::default()
+            };
+            let value = VARIANT {
+                Anonymous: VARIANT_0 {
+                    Anonymous: ManuallyDrop::new(value),
+                },
+            };
+            options.Write(1, &option, &value)?;
+        }
         frame.Initialize(options.as_ref())?;
         frame.SetSize(width, height)?;
         let mut format = GUID_WICPixelFormat24bppBGR;
@@ -341,7 +379,12 @@ fn jpeg(width: u32, height: u32, pixels: &[u8]) -> Result<Vec<u8>> {
 }
 
 /// Between this process and the worker: the length, what it is, the prompt it is about, then the rest.
-fn write_event(out: &mut impl Write, event: &Event) -> io::Result<()> {
+pub(crate) fn write_event(out: &mut impl Write, event: &Event) -> io::Result<()> {
+    let none = Target {
+        pid: 0,
+        creation_time: 0,
+        window: 0,
+    };
     let (op, target, value, picture): (u8, _, u8, &[u8]) = match event {
         Event::Opened {
             target,
@@ -360,6 +403,8 @@ fn write_event(out: &mut impl Write, event: &Event) -> io::Result<()> {
             &[],
         ),
         Event::Closed { target } => (4, target, 0, &[]),
+        Event::Locked { picture } => (5, &none, 0, picture),
+        Event::LockOver => (6, &none, 0, &[]),
     };
     out.write_all(&(picture.len() as u32).to_le_bytes())?;
     out.write_all(&[op, value])?;
@@ -405,6 +450,8 @@ pub(crate) fn read_event(from: &mut impl Read) -> io::Result<Event> {
             pressed: Pressed::No,
         },
         (4, _) => Event::Closed { target },
+        (5, _) => Event::Locked { picture },
+        (6, _) => Event::LockOver,
         _ => return Err(invalid()),
     })
 }
@@ -479,6 +526,10 @@ mod tests {
                 pressed: Pressed::No,
             },
             Event::Closed { target },
+            Event::Locked {
+                picture: vec![4, 5],
+            },
+            Event::LockOver,
         ] {
             let mut bytes = Vec::new();
             write_event(&mut bytes, &event).unwrap();
@@ -492,7 +543,7 @@ mod tests {
         // SAFETY: COM for this test's thread. Nothing is captured: the pixels are made here.
         unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).unwrap() };
         let stride = (451usize * 3).next_multiple_of(4);
-        let picture = jpeg(451, 300, &vec![200; stride * 300]).unwrap();
+        let picture = jpeg(451, 300, &vec![200; stride * 300], None).unwrap();
         assert_eq!(picture[..3], [0xFF, 0xD8, 0xFF]);
         assert!(picture.len() < 20_000);
     }

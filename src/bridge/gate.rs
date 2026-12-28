@@ -90,6 +90,16 @@ impl<S: Source> Gate<S> {
         self.desktop.shown()
     }
 
+    /// Whether Windows says now that this computer is locked.
+    pub(super) fn locked(&self) -> bool {
+        self.desktop.locked()
+    }
+
+    /// Whether the desktop shows something at this moment that no viewer may see.
+    pub(super) fn private(&self) -> bool {
+        self.desktop.private()
+    }
+
     /// The engine is gone, which released everything. True when a Windows screen was reported and no longer is.
     pub(super) fn stream_ended(&mut self) -> bool {
         self.desktop.stream_ended()

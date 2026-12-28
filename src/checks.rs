@@ -7,7 +7,7 @@
 use crate::{level::Level, tls};
 use serde::Serialize;
 use std::{
-    net::{SocketAddr, TcpStream, ToSocketAddrs},
+    net::{TcpStream, ToSocketAddrs},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -62,76 +62,28 @@ pub enum Reach {
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Resolves, connects and shakes hands with the dashboard. Blocking: run it off the main thread.
-pub fn dashboard(origin: Option<&str>, pin: Option<&str>) -> (Vec<Check>, Reach) {
+/// Resolves, connects and identifies the HTTP service without sending credentials.
+pub async fn dashboard(origin: Option<&str>, pin: Option<&str>, paired: bool) -> (Vec<Check>, Reach) {
+    use crate::reachability::{Finding, probe};
     const AREA: &str = "Dashboard";
     let Some(origin) = origin else {
         return (vec![check("dashboard-address", AREA, "Dashboard address", Outcome::Warn, "No dashboard chosen yet. Select Pair to find yours.")], Reach::Unknown);
     };
-    let Ok(url) = reqwest::Url::parse(origin) else {
-        return (vec![check("dashboard-address", AREA, "Dashboard address", Outcome::Fail, "The saved address can't be read. Pair again.")], Reach::Unknown);
+    let probe = probe(origin, pin).await;
+    let (id, title, outcome, reach) = match &probe.finding {
+        Finding::InvalidAddress => ("dashboard-address", "Dashboard address", Outcome::Fail, Reach::Unreachable),
+        Finding::DnsMissing | Finding::DnsUnavailable => ("dashboard-dns", "Find the dashboard", Outcome::Fail, Reach::Unreachable),
+        Finding::WrongKey => ("dashboard-tls", "Secure connection", Outcome::Fail, Reach::WrongKey),
+        Finding::Untrusted { pinnable: true } if !paired =>
+            ("dashboard-tls", "Secure connection", Outcome::Warn, Reach::Reached),
+        Finding::TlsFailed | Finding::PlainHttp | Finding::Untrusted { .. } => ("dashboard-tls", "Secure connection", Outcome::Fail, Reach::Unreachable),
+        Finding::Clock(_) => ("clock", "Date and time", Outcome::Fail, Reach::Unreachable),
+        Finding::Reached => ("dashboard-tcp", "Connect to the dashboard", Outcome::Pass, Reach::Reached),
+        _ => ("dashboard-tcp", "Connect to the dashboard", Outcome::Fail, Reach::Unreachable),
     };
-    let (Some(host), Some(port)) = (url.host_str().map(|h| h.trim_start_matches('[').trim_end_matches(']').to_owned()), url.port_or_known_default()) else {
-        return (vec![check("dashboard-address", AREA, "Dashboard address", Outcome::Fail, "The saved address can't be read. Pair again.")], Reach::Unknown);
-    };
-    let mut out = Vec::new();
-    let addresses: Vec<SocketAddr> = match (host.as_str(), port).to_socket_addrs() {
-        Ok(found) => found.collect(),
-        Err(_) => vec![],
-    };
-    if addresses.is_empty() {
-        out.push(check("dashboard-dns", AREA, "Find the dashboard", Outcome::Fail, format!("{host} can't be found. Check the address and this computer's network.")));
-        return (out, Reach::Unreachable);
-    }
-    out.push(check("dashboard-dns", AREA, "Find the dashboard", Outcome::Pass, format!("{host} found.")));
-    let Some(stream) = addresses.iter().find_map(|a| TcpStream::connect_timeout(a, TIMEOUT).ok()) else {
-        out.push(check("dashboard-tcp", AREA, "Connect to the dashboard", Outcome::Fail,
-            format!("Nothing answers on port {port}. Check that the dashboard is running and that its firewall allows this network.")));
-        return (out, Reach::Unreachable);
-    };
-    out.push(check("dashboard-tcp", AREA, "Connect to the dashboard", Outcome::Pass, format!("Port {port} answers.")));
-    if url.scheme() != "https" {
-        out.push(check("dashboard-tls", AREA, "Secure connection", Outcome::Skip, "This computer's own dashboard, without encryption."));
-        return (out, Reach::Reached);
-    }
-    let shaken = handshake(stream, &host);
-    if let Ok((_, Some(ahead))) = &shaken {
-        out.push(match wrong_clock(*ahead) {
-            Some(problem) => check("clock", AREA, "Date and time", Outcome::Fail, problem),
-            None => check("clock", AREA, "Date and time", Outcome::Pass, "This computer and the dashboard agree."),
-        });
-    }
-    match shaken {
-        Err(problem) => {
-            out.push(check("dashboard-tls", AREA, "Secure connection", Outcome::Fail, problem));
-            (out, Reach::Unreachable)
-        }
-        Ok((seen, _)) => match pin {
-            Some(pin) if tls::same(pin, &seen.pin) => {
-                out.push(check("dashboard-tls", AREA, "Secure connection", Outcome::Pass, "The dashboard holds the certificate key this computer paired with."));
-                (out, Reach::Reached)
-            }
-            Some(_) => {
-                out.push(Check { fix: Some(CLEAR_PAIRING), ..check("dashboard-tls", AREA, "Secure connection", Outcome::Fail,
-                    "The dashboard's certificate key changed since this computer paired, so it won't connect. If you replaced the certificate, forget this pairing and pair again. Otherwise someone may be in the way.") });
-                (out, Reach::WrongKey)
-            }
-            None if seen.trusted => {
-                out.push(check("dashboard-tls", AREA, "Secure connection", Outcome::Pass, "Windows trusts the dashboard's certificate."));
-                (out, Reach::Reached)
-            }
-            None if tls::pinnable(origin) => {
-                out.push(check("dashboard-tls", AREA, "Secure connection", Outcome::Warn,
-                    "The dashboard uses its own certificate. Pair with the code or link from its Add device, which checks it."));
-                (out, Reach::Reached)
-            }
-            None => {
-                out.push(check("dashboard-tls", AREA, "Secure connection", Outcome::Fail,
-                    "Windows doesn't trust the dashboard's certificate. A dashboard with a public address needs a trusted certificate."));
-                (out, Reach::Unreachable)
-            }
-        },
-    }
+    let mut result = check(id, AREA, title, outcome, probe.detail());
+    if reach == Reach::WrongKey { result.fix = Some(CLEAR_PAIRING); }
+    (vec![result], reach)
 }
 
 /// How far this computer's clock is ahead of the dashboard's, in seconds. None when it gave no time. The connection
@@ -159,6 +111,10 @@ pub fn wrong_clock(ahead: i64) -> Option<String> {
 fn http_date(answer: &str) -> Option<i64> {
     let value = answer.lines().take_while(|l| !l.is_empty())
         .find_map(|l| l.split_once(':').filter(|(name, _)| name.eq_ignore_ascii_case("date")))?.1;
+    http_date_value(value)
+}
+
+pub(crate) fn http_date_value(value: &str) -> Option<i64> {
     let mut parts = value.split_whitespace().skip(1);
     let day: i64 = parts.next()?.parse().ok().filter(|d| (1..=31).contains(d))?;
     let name = parts.next()?;
@@ -243,19 +199,23 @@ pub fn local(f: &Facts, reach: Reach) -> Vec<Check> {
     } else {
         check("emergency-lock", "Access", "Block all connections", Outcome::Pass, "Off.")
     });
-    out.push(if !f.paired {
-        check("link", "Dashboard", "Link to the dashboard", Outcome::Skip, "Not paired.")
-    } else if f.locked {
-        check("link", "Dashboard", "Link to the dashboard", Outcome::Skip, "Off while all connections are blocked.")
-    } else if f.held {
-        // Someone here chose Disconnect: no fix, so Fix issues never undoes it.
-        check("link", "Dashboard", "Link to the dashboard", Outcome::Warn, "Disconnected on this computer. Choose Reconnect in Remote Connect.")
-    } else if f.connected {
-        check("link", "Dashboard", "Link to the dashboard", Outcome::Pass, "Connected.")
-    } else {
-        Check { fix: Some(RECONNECT), ..check("link", "Dashboard", "Link to the dashboard", Outcome::Fail,
-            f.problem.clone().unwrap_or_else(|| "Not connected. Remote Connect keeps trying.".into())) }
-    });
+    let explains_disconnection = f.paired && !f.connected && !f.held && !f.locked
+        && matches!(reach, Reach::Unreachable | Reach::WrongKey);
+    if !explains_disconnection {
+        out.push(if !f.paired {
+            check("link", "Dashboard", "Link to the dashboard", Outcome::Skip, "Not paired.")
+        } else if f.locked {
+            check("link", "Dashboard", "Link to the dashboard", Outcome::Skip, "Off while all connections are blocked.")
+        } else if f.held {
+            // Someone here chose Disconnect: Fix issues never undoes it.
+            check("link", "Dashboard", "Link to the dashboard", Outcome::Warn, "Disconnected on this computer. Choose Reconnect in Remote Connect.")
+        } else if f.connected {
+            check("link", "Dashboard", "Link to the dashboard", Outcome::Pass, "Connected.")
+        } else {
+            Check { fix: Some(RECONNECT), ..check("link", "Dashboard", "Link to the dashboard", Outcome::Fail,
+                f.problem.clone().unwrap_or_else(|| "Not connected. Remote Connect keeps trying.".into())) }
+        });
+    }
     out.push(if !f.engine_present {
         check("engine", "Sharing", "Streaming engine", Outcome::Fail, "remote-engine.exe is missing. Run the installer again.")
     } else {
@@ -323,7 +283,7 @@ mod tests {
         let checks = local(&Facts { held: true, connected: false, ..facts() }, Reach::Reached);
         assert_eq!(find(&checks, "link").fix, None, "Fix issues never undoes Disconnect");
         let checks = local(&Facts { connected: false, problem: Some("Cannot reach the dashboard.".into()), ..facts() }, Reach::Unreachable);
-        assert_eq!(find(&checks, "link").status, Outcome::Fail);
+        assert!(!checks.iter().any(|c| c.id == "link"));
         assert_eq!(find(&checks, "credential").fix, Some(CLEAR_PAIRING));
         assert!(CLEAR_PAIRING.needs_confirmation);
         let checks = local(&Facts { encoders: Some(false), running: true, ..facts() }, Reach::Reached);
@@ -364,16 +324,15 @@ mod tests {
         assert_eq!(shape["status"], "pass");
     }
 
-    #[test]
-    fn the_dashboard_check_reports_what_is_missing() {
-        let (checks, reach) = dashboard(None, None);
+    #[tokio::test]
+    async fn the_dashboard_check_reports_what_is_missing() {
+        let (checks, reach) = dashboard(None, None, false).await;
         assert_eq!((checks[0].status, reach), (Outcome::Warn, Reach::Unknown));
         // Nothing listens on port 1 of this computer.
-        let (checks, reach) = dashboard(Some("https://127.0.0.1:1"), None);
+        let (checks, reach) = dashboard(Some("https://127.0.0.1:1"), None, true).await;
         assert_eq!(reach, Reach::Unreachable);
-        assert_eq!(find(&checks, "dashboard-dns").status, Outcome::Pass);
         assert_eq!(find(&checks, "dashboard-tcp").status, Outcome::Fail);
-        let (checks, _) = dashboard(Some("https://name.invalid"), None);
+        let (checks, _) = dashboard(Some("https://name.invalid"), None, false).await;
         assert_eq!(find(&checks, "dashboard-dns").status, Outcome::Fail);
     }
 }

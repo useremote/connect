@@ -6,6 +6,7 @@ mod awake;
 mod bridge;
 mod channel;
 mod checks;
+mod reachability;
 mod commands;
 mod credstore;
 mod dashboard;
@@ -149,6 +150,7 @@ struct Status {
     engine_version: Option<String>,
     #[serde(flatten)]
     link: bridge::LinkState,
+    availability_seconds: Option<u64>,
     /// The dashboard origin, or None until one is set or found.
     dashboard: Option<String>,
     /// True when REMOTE_ORIGIN sets the dashboard, so the app cannot change it.
@@ -183,6 +185,8 @@ struct Status {
     permission_prompts_ready: bool,
     /// This build came with the helper.
     permission_prompts_available: bool,
+    /// People with Administrative access may use the lock screen through it (uac.rs).
+    lock_screen: bool,
     /// A higher level the installer chose, until this user applies or declines it (level::installer_choice).
     level_offer: Option<level::Level>,
     /// A pairing link waits for take_pair_link.
@@ -319,10 +323,7 @@ impl Host {
             return Err(error);
         }
         if next != old { let _ = shell::register_shortcut(old, None); }
-        // A new channel voids what the last check offered: an offer belongs to the channel it was made for (review A-2).
-        if std::mem::replace(&mut *self.settings.lock().unwrap(), settings.clone()).update_channel != settings.update_channel {
-            self.verified.lock().unwrap().withdraw();
-        }
+        *self.settings.lock().unwrap() = settings.clone();
         wake::set_opt_in(settings.wake_others);
         *self.settings_problem.lock().unwrap() = None;
         if let Some(b) = self.current() { b.set_policy(self.policy()); }
@@ -434,12 +435,14 @@ impl Host {
         let pending_link = PENDING_LINK.lock().unwrap_or_else(|e| e.into_inner()).is_some();
         let level_notice = self.dir().filter(|d| level::notice_pending(d))
             .map_or_else(Vec::new, |d| level::lost(level::current(), terminal::switched_on(d), settings.allow.elevated));
+        let link = self.link();
         Status {
             device,
             system_name: computer_name(),
             startup: platform::startup_mode().is_some(),
             engine_version: engine_version(),
-            link: self.link(),
+            availability_seconds: link.available_seconds(),
+            link,
             ask_first,
             temporary: self.temporary(),
             dashboard,
@@ -462,6 +465,7 @@ impl Host {
             permission_prompts: uac::installed(),
             permission_prompts_ready: elevation::admin_input(),
             permission_prompts_available: uac::HELPER_SHA256.is_some(),
+            lock_screen: uac::lock_screen(),
             level_offer,
             pending_link,
             ask: commands::asked(),
@@ -950,8 +954,12 @@ async fn run_checks(host: &Host) -> Result<Vec<checks::Check>, String> {
     let status = host.status();
     let origin = status.dashboard.clone();
     let pin = origin.as_deref().and_then(tls::pin_for);
-    let (mut found, reach) = rt::spawn_blocking(move || checks::dashboard(origin.as_deref(), pin.as_deref()))
-        .await.map_err(|e| e.to_string())?;
+    let (mut found, reach) = checks::dashboard(origin.as_deref(), pin.as_deref(), status.link.paired).await;
+    if status.link.paired && !status.held && reach == checks::Reach::Unreachable
+        && let Some(root) = found.iter_mut().find(|c| c.status == checks::Outcome::Fail)
+    {
+        root.fix = Some(checks::RECONNECT);
+    }
     let offers = host.verified.lock().unwrap();
     let update = (offers.started > 0).then(|| !offers.installers.is_empty());
     drop(offers);
@@ -1000,12 +1008,9 @@ async fn apply_fix(host: &Host, id: String) -> Result<Status, String> {
 }
 
 // ---------- updates ----------
-// Same rules as the dashboard's own update check. The person picks a release channel (channel.rs); the
-// check offers verified releases from the channels it takes whose version is newer than this app's (tauri.conf.json),
-// newest first. Nothing older is ever offered as an update: after switching to a more stable channel, this build stays
-// until that channel has a newer version. Until then the check may name that channel's newest release as `downgrade`,
-// which installs only when the person asks for it by name, and only when that release reads this computer's data
-// (datadir.rs).
+// Same rules as the dashboard's own update check. The app follows its build's own channel (channel.rs) and offers the
+// verified releases that channel takes whose version is newer than this app's (tauri.conf.json), newest first. Nothing
+// older is ever offered.
 
 /// The repository whose releases are checked. REMOTE_UPDATE_REPO overrides it.
 const UPDATE_REPO: &str = "useremote/connect";
@@ -1020,26 +1025,15 @@ fn release_trust() -> updates::Trust<'static> {
 }
 
 /// What one update check offered (review A-2). `check` numbers checks as they start; a check that finishes after a
-/// newer one started, or after the channel changed, is discarded. An install names the check it was confirmed from and
-/// must match `current` and `channel` both before the download and right before the installer launches.
+/// newer one started is discarded. An install names the check it was confirmed from and must match `current` both before
+/// the download and right before the installer launches.
 #[derive(Default)]
 struct Offers {
     /// The newest check started.
     started: u64,
-    /// The check these offers came from, and the channel it was made for. None when nothing is offered.
+    /// The check these offers came from.
     current: u64,
-    channel: Option<channel::Channel>,
     installers: Vec<updates::Installer>,
-    /// The older release the check offered after a move to a more stable channel, by version.
-    downgrade: Option<String>,
-}
-
-impl Offers {
-    fn withdraw(&mut self) {
-        self.channel = None;
-        self.installers.clear();
-        self.downgrade = None;
-    }
 }
 
 #[derive(Deserialize)]
@@ -1073,15 +1067,11 @@ struct Release {
 #[serde(rename_all = "camelCase")]
 struct ReleaseCheck {
     current: String,
-    /// The channel followed: the person's choice.
-    channel: channel::Channel,
     /// What this build was made as: stable, dev or development.
     build_channel: &'static str,
     releases: Vec<Release>,
     installable: bool,
     blocked: Option<String>,
-    /// The followed channel's newest release when it is older than this build. Installed only on request.
-    downgrade: Option<Release>,
     /// Which check this is. install_update must name it, so a confirmation never outlives its check.
     check: u64,
 }
@@ -1137,8 +1127,8 @@ fn compare_versions(a: &Version, b: &Version) -> std::cmp::Ordering {
     })
 }
 
-/// Published releases from the channels `selected` takes, other than `now` itself, newest first. GitHub's pre-release
-/// flag must agree with the channel the version names.
+/// Published releases newer than `now` from the channels `selected` takes, newest first. GitHub's pre-release flag must
+/// agree with the channel the version names.
 fn candidates(list: Vec<GitHubRelease>, selected: channel::Channel, now: &Version) -> Vec<(Version, channel::Channel, GitHubRelease)> {
     let mut found: Vec<_> = list
         .into_iter()
@@ -1147,7 +1137,7 @@ fn candidates(list: Vec<GitHubRelease>, selected: channel::Channel, now: &Versio
             let (v, c) = release_version(&r.tag_name)?;
             (selected.accepts(c) && r.prerelease == (c != channel::Channel::Stable)).then_some((v, c, r))
         })
-        .filter(|(v, _, _)| !compare_versions(v, now).is_eq())
+        .filter(|(v, _, _)| compare_versions(v, now).is_gt())
         .collect();
     found.sort_by(|a, b| compare_versions(&b.0, &a.0));
     found
@@ -1157,7 +1147,7 @@ fn candidates(list: Vec<GitHubRelease>, selected: channel::Channel, now: &Versio
 #[cfg(test)]
 fn newer_releases(current: &str, list: Vec<GitHubRelease>, selected: channel::Channel) -> Vec<Release> {
     let Some(now) = parse_version(current) else { return Vec::new() };
-    candidates(list, selected, &now).into_iter().filter(|(v, _, _)| compare_versions(v, &now).is_gt()).map(|(v, c, r)| to_release(&v, c, r)).collect()
+    candidates(list, selected, &now).into_iter().map(|(v, c, r)| to_release(&v, c, r)).collect()
 }
 
 fn to_release(v: &Version, channel: channel::Channel, r: GitHubRelease) -> Release {
@@ -1168,41 +1158,6 @@ fn to_release(v: &Version, channel: channel::Channel, r: GitHubRelease) -> Relea
         url: r.html_url,
         published_at: r.published_at.unwrap_or_default(),
         channel,
-    }
-}
-
-/// What a check offers, given the verified releases (version, channel, data schema) of the channels followed.
-#[derive(Debug, PartialEq)]
-enum Offer {
-    /// Newer releases, newest first (indexes into the list).
-    Update(Vec<usize>),
-    /// Nothing newer, and this build is from a channel no longer followed: the newest older release, which reads
-    /// this computer's data. Only an explicit request installs it.
-    Downgrade(usize),
-    /// As Downgrade, but that release can't read this computer's data, so it is not offered.
-    DowngradeBlocked(usize),
-    Nothing,
-}
-
-fn plan(current: &Version, selected: channel::Channel, verified: &[(Version, channel::Channel, u32)]) -> Offer {
-    let mut newer: Vec<usize> = (0..verified.len())
-        .filter(|&i| selected.accepts(verified[i].1) && compare_versions(&verified[i].0, current).is_gt())
-        .collect();
-    newer.sort_by(|&a, &b| compare_versions(&verified[b].0, &verified[a].0));
-    if !newer.is_empty() {
-        return Offer::Update(newer);
-    }
-    // Still on a followed channel: up to date.
-    if channel::of_version(&current.3).is_some_and(|c| selected.accepts(c)) {
-        return Offer::Nothing;
-    }
-    let older = (0..verified.len())
-        .filter(|&i| selected.accepts(verified[i].1) && compare_versions(&verified[i].0, current).is_lt())
-        .max_by(|&a, &b| compare_versions(&verified[a].0, &verified[b].0));
-    match older {
-        Some(i) if verified[i].2 >= datadir::DATA_SCHEMA => Offer::Downgrade(i),
-        Some(i) => Offer::DowngradeBlocked(i),
-        None => Offer::Nothing,
     }
 }
 
@@ -1249,16 +1204,14 @@ async fn check_update(host: &Host) -> Result<ReleaseCheck, String> {
 /// from it alone.
 async fn look_for_update(host: &Host, id: Option<u64>) -> Result<ReleaseCheck, String> {
     let current = VERSION.to_string();
-    let selected = host.settings.lock().unwrap().update_channel;
     let mut check = ReleaseCheck {
-        current: current.clone(), channel: selected, build_channel: channel::build_id(),
-        releases: Vec::new(), installable: false, blocked: None, downgrade: None, check: id.unwrap_or_default(),
+        current: current.clone(), build_channel: channel::build_id(),
+        releases: Vec::new(), installable: false, blocked: None, check: id.unwrap_or_default(),
     };
-    if channel::build().is_none() {
-        if id.is_some() { host.verified.lock().unwrap().withdraw(); }
-        check.blocked = Some("This is a development build, which takes no published updates. Install a release to follow a channel.".into());
+    let Some(following) = channel::build() else {
+        check.blocked = Some("This is a development build, which takes no published updates. Install a release to get them.".into());
         return Ok(check);
-    }
+    };
     let Some(now) = parse_version(&current) else { return Err("This build has no valid version.".into()) };
     let repo = std::env::var("REMOTE_UPDATE_REPO").unwrap_or_else(|_| UPDATE_REPO.into());
     let token = std::env::var("REMOTE_UPDATE_TOKEN").or_else(|_| std::env::var("GITHUB_TOKEN")).ok();
@@ -1269,128 +1222,77 @@ async fn look_for_update(host: &Host, id: Option<u64>) -> Result<ReleaseCheck, S
     // Why the newest release that failed its checks was refused.
     let mut rejected: Option<String> = None;
     let mut incompatible = false;
-    let mut valid = Vec::new();
     let mut installers = Vec::new();
     let trust = release_trust();
     if trust.any() {
-        // Candidates from the followed channels, newest first. Every newer one is verified; of the older ones only the
-        // newest, and only when this build's channel is no longer followed (a possible downgrade). Releases of a channel
-        // whose key set this build lacks are never accepted, so they are skipped unread.
-        let moved = !channel::of_version(&now.3).is_some_and(|c| selected.accepts(c));
-        let mut older = 0;
-        // At most five releases are read, newest first, like the dashboard.
-        let mut read = 0;
-        for (version, release_channel, release) in candidates(list, selected, &now) {
-            if trust.for_channel(release_channel).is_none() { continue; }
-            if read == MAX_VERIFIED_RELEASES { break; }
-            read += 1;
-            if compare_versions(&version, &now).is_lt() {
-                if !moved || !installers.is_empty() || older > 0 { break; }
-                older += 1;
-            }
+        // Releases of a channel whose key set this build lacks are never accepted, so they are skipped unread. At most
+        // five are read, newest first, like the dashboard.
+        let accepted = candidates(list, following, &now).into_iter().filter(|(_, c, _)| trust.for_channel(*c).is_some());
+        for (version, _, release) in accepted.take(MAX_VERIFIED_RELEASES) {
             match updates::verify(&repo, &release, &format_version(&version), &trust) {
                 Ok(installer) if installer.protocol != protocol => incompatible = true,
                 Ok(installer) => {
+                    check.releases.push(to_release(&version, installer.channel, release));
                     installers.push(installer);
-                    valid.push((version, release));
                 }
                 Err(e) => { rejected.get_or_insert_with(|| format!("Remote Connect {} could not be verified. {e}", format_version(&version))); }
             }
         }
     }
-    let verified: Vec<(Version, channel::Channel, u32)> =
-        valid.iter().zip(&installers).map(|((v, _), i)| (v.clone(), i.channel, i.data_schema)).collect();
-    let offer = plan(&now, selected, &verified);
-    let mut releases: Vec<Option<(Version, GitHubRelease)>> = valid.into_iter().map(Some).collect();
-    let mut take = |i: usize| releases[i].take().map(|(v, r)| to_release(&v, verified[i].1, r));
-    match &offer {
-        Offer::Update(newer) => check.releases = newer.iter().filter_map(|&i| take(i)).collect(),
-        Offer::Downgrade(i) => check.downgrade = take(*i),
-        Offer::DowngradeBlocked(i) => {
-            check.blocked = Some(format!("{} {} can't read the settings this version saved, so Remote Connect stays on {current} until {} has a newer version.",
-                verified[*i].1.label(), format_version(&verified[*i].0), selected.label()));
-        }
-        Offer::Nothing => {}
-    }
-    // Only what is offered can be installed, and only from this check while it is the newest and its channel is still
-    // the one followed. A check overtaken by a newer one, or by a channel change, offers nothing (review A-2).
-    let offered: Vec<String> = check.releases.iter().chain(&check.downgrade).map(|r| r.version.clone()).collect();
+    // Only what is offered can be installed, and only from this check while it is the newest. A check overtaken by a newer
+    // one offers nothing (review A-2).
     if let Some(id) = id {
         let mut offers = host.verified.lock().unwrap();
-        if offers.started != id || host.settings.lock().unwrap().update_channel != selected {
+        if offers.started != id {
             return Err("A newer update check replaced this one.".into());
         }
-        *offers = Offers {
-            started: id, current: id, channel: Some(selected),
-            installers: installers.into_iter().filter(|i| offered.contains(&i.version)).collect(),
-            downgrade: check.downgrade.as_ref().map(|r| r.version.clone()),
-        };
+        *offers = Offers { started: id, current: id, installers };
     }
-    check.installable = !offered.is_empty();
+    check.installable = !check.releases.is_empty();
     if check.blocked.is_none() {
         check.blocked = if !trust.any() {
             Some("No release signing key is configured.".into())
-        } else if offered.is_empty() && incompatible {
+        } else if !check.installable && incompatible {
             Some(if dashboard.is_some() { "A newer Remote Connect needs a different dashboard version. Update the dashboard first." }
                 else { "A newer Remote Connect needs a different dashboard version. Connect to the dashboard to check it." }.into())
-        } else if offered.is_empty() {
+        } else if !check.installable {
             rejected
         } else { None };
     }
     Ok(check)
 }
 
-/// Whether a release may be installed now, the full rule (review A-2). It runs before the download and again right
-/// before the installer launches. A newer release from a followed channel always qualifies. An older one only when the
-/// person asked for it (`downgrade`), the check offered exactly it (`offered_downgrade`), this build's own channel is no
-/// longer followed, and the release reads this computer's data.
-fn eligible(now: &Version, selected: channel::Channel, target: &Version, target_channel: channel::Channel, data_schema: u32,
-    downgrade: bool, offered_downgrade: bool) -> Result<(), String> {
-    use std::cmp::Ordering::*;
-    if !selected.accepts(target_channel) {
-        return Err("The update channel changed. Check for updates again.".into());
-    }
-    match compare_versions(target, now) {
-        Greater => Ok(()),
-        Equal => Err("That release isn't newer than this version.".into()),
-        Less if !downgrade => Err("That release isn't newer than this version.".into()),
-        Less if channel::of_version(&now.3).is_some_and(|c| selected.accepts(c)) =>
-            Err("Remote Connect installs an older release only after you move to a more stable channel.".into()),
-        Less if !offered_downgrade => Err("That older release wasn't offered by the last check. Check for updates again.".into()),
-        Less if data_schema < datadir::DATA_SCHEMA => Err(format!("Remote Connect {} can't read the settings this version saved.", format_version(target))),
-        Less => Ok(()),
-    }
-}
-
-/// The installer `version` from check `check`, when that check is still the current one for the followed channel and
-/// the release passes `eligible`. Run before the download and again right before launch.
-fn confirmed(host: &Host, now: &Version, version: &str, check: Option<u64>, downgrade: bool) -> Result<updates::Installer, String> {
+/// The installer `version` from check `check`, when that check is still the current one, its channel is the one this
+/// build follows and it is newer than this version. Run before the download and again right before launch (review A-2).
+fn confirmed(host: &Host, now: &Version, following: channel::Channel, version: &str, check: Option<u64>) -> Result<updates::Installer, String> {
     let offers = host.verified.lock().unwrap();
-    let selected = host.settings.lock().unwrap().update_channel;
-    if offers.channel != Some(selected) || check != Some(offers.current) {
-        return Err("The update channel or the offered releases changed. Check for updates again and confirm.".into());
+    if check != Some(offers.current) {
+        return Err("The offered releases changed. Check for updates again and confirm.".into());
     }
     let installer = offers.installers.iter().find(|i| i.version == version).cloned().ok_or("Check for a verified update first.")?;
-    let target = parse_version(&installer.version).ok_or("Invalid version.")?;
-    eligible(now, selected, &target, installer.channel, installer.data_schema, downgrade, offers.downgrade.as_deref() == Some(version))?;
+    eligible(now, following, &parse_version(&installer.version).ok_or("Invalid version.")?, installer.channel)?;
     Ok(installer)
 }
 
-/// Installs a verified release from the last check. `check` is the check the person confirmed it from. An older
-/// release (`downgrade`) installs only when asked for by name, only after a move to a more stable channel, and only
-/// when it reads this computer's data.
-async fn install_update(host: &Host, version: String, downgrade: Option<bool>, check: Option<u64>) -> Result<Status, String> {
-    if channel::build().is_none() {
-        return Err("This is a development build, which takes no published updates.".into());
+fn eligible(now: &Version, following: channel::Channel, target: &Version, target_channel: channel::Channel) -> Result<(), String> {
+    if !following.accepts(target_channel) {
+        return Err("That release isn't from this version's channel.".into());
     }
-    let current = VERSION.to_string();
-    let now = parse_version(&current).ok_or("Invalid version.")?;
-    let downgrade = downgrade == Some(true);
-    let installer = confirmed(host, &now, &version, check, downgrade)?;
+    if !compare_versions(target, now).is_gt() {
+        return Err("That release isn't newer than this version.".into());
+    }
+    Ok(())
+}
+
+/// Installs a verified release from the last check. `check` is the check the person confirmed it from.
+async fn install_update(host: &Host, version: String, check: Option<u64>) -> Result<Status, String> {
+    let following = channel::build().ok_or("This is a development build, which takes no published updates.")?;
+    let now = parse_version(VERSION).ok_or("Invalid version.")?;
+    let installer = confirmed(host, &now, following, &version, check)?;
     let token = std::env::var("REMOTE_UPDATE_TOKEN").or_else(|_| std::env::var("GITHUB_TOKEN")).ok();
     let (dir, file) = installer.download(token.as_deref()).await?;
-    // The download takes a while: the channel or the offers may have changed meanwhile. Check everything again.
-    confirmed(host, &now, &version, check, downgrade)?;
+    // The download takes a while: the offers may have changed meanwhile. Check everything again.
+    confirmed(host, &now, following, &version, check)?;
     let link = host.status().link;
     if link.streaming { return Err("End the active session before updating.".into()); }
     if installer.protocol != link.dashboard_protocol.unwrap_or(bridge::BRIDGE_PROTOCOL) {
@@ -1554,13 +1456,13 @@ fn dispatch(host: &'static Host, cmd: &str, a: Value) -> Result<Value, String> {
         "dismiss_level_notice" => reply(dismiss_level_notice(host)),
         "set_level" => reply(rt::block_on(set_level(host, arg(&a, "level")?))),
         "set_permission_prompts" => reply(rt::block_on(uac::set_helper(host, arg(&a, "enabled")?))),
+        "set_lock_screen" => reply(rt::block_on(uac::set_lock_screen(host, arg(&a, "enabled")?))),
         "lock_level" => reply(rt::block_on(lock_level(host))),
         "answer_level_offer" => reply(rt::block_on(answer_level_offer(host, arg(&a, "apply")?))),
-        "health" => ok(platform::health()),
         "run_checks" => reply(rt::block_on(run_checks(host))),
         "apply_fix" => reply(rt::block_on(apply_fix(host, arg(&a, "id")?))),
         "check_update" => reply(rt::block_on(check_update(host))),
-        "install_update" => reply(rt::block_on(install_update(host, arg(&a, "version")?, arg(&a, "downgrade")?, arg(&a, "check")?))),
+        "install_update" => reply(rt::block_on(install_update(host, arg(&a, "version")?, arg(&a, "check")?))),
         "open_release" => reply(open_release(host, arg(&a, "url")?)),
         "consent_answer" => reply(consent::consent_answer(arg(&a, "id")?, arg(&a, "allow")?, arg(&a, "clipboard")?, arg(&a, "elevated")?)),
         "vdd_status" => ok(json!(vdd::vdd_status())),
@@ -1698,6 +1600,8 @@ mod tests {
     /// An update from a version before levels, with the terminal on: the notice about it must not stop the app opening.
     #[test]
     fn status_answers_while_the_level_notice_waits() {
+        // Loading a host reads the lock.
+        let _flag = settings::hold_flag_for_test(true);
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("terminal.json"), "{\"allow\":true}").unwrap();
         assert!(level::first_launch_notice(dir.path(), true, true));
@@ -1740,10 +1644,11 @@ mod tests {
             device: Device { name: "Zelda's den".into(), kind: "desktop".into(), synced: false, changed_at: 0 },
             system_name: "ZELDA-PC".into(),
             startup: false, engine_version: Some("0123456789abcdef0123456789abcdef01234567".into()), link,
+            availability_seconds: None,
             dashboard: Some("https://zeldahost:8443".into()), dashboard_fixed: false,
             locked: false, held: false, occupied: true, prompt: None, setup_complete: false, settings: Settings::default(),
             settings_problem: None,
-            permission_prompts: false, permission_prompts_ready: false, permission_prompts_available: false,
+            permission_prompts: false, permission_prompts_ready: false, permission_prompts_available: false, lock_screen: false,
             power_settings: power::local_settings(None),
             transfer: transfer::Policy::default(),
             terminal: terminal::local_settings(None),
@@ -1841,53 +1746,14 @@ mod tests {
     }
 
     #[test]
-    fn switching_to_a_more_stable_channel_never_downgrades_silently() {
+    fn only_a_newer_release_of_the_builds_channel_installs() {
         let v = |s: &str| parse_version(s).unwrap();
-        let verified = vec![(v("1.0.0"), Channel::Stable, 1), (v("1.0.1"), Channel::Stable, datadir::DATA_SCHEMA), (v("1.1.0-dev.3"), Channel::Dev, 1)];
         let dev = v("1.1.0-dev.3");
-        // On the dev build, now following stable: nothing is offered as an update. The newest stable is only an explicit choice.
-        assert_eq!(plan(&dev, Channel::Stable, &verified), Offer::Downgrade(1));
-        // Still following Dev: up to date, nothing older is named.
-        assert_eq!(plan(&dev, Channel::Dev, &verified), Offer::Nothing);
-        // A stable release that can't read this computer's data is not offered at all.
-        let old_data = vec![(v("1.0.1"), Channel::Stable, 0)];
-        assert_eq!(plan(&dev, Channel::Stable, &old_data), Offer::DowngradeBlocked(0));
-        // Once stable has a newer version, it is an ordinary update.
-        let newer = vec![(v("1.0.1"), Channel::Stable, 1), (v("1.1.0"), Channel::Stable, 1)];
-        assert_eq!(plan(&dev, Channel::Stable, &newer), Offer::Update(vec![1]));
-        // A stable build following stable never sees older releases.
-        assert_eq!(plan(&v("1.0.1"), Channel::Stable, &verified), Offer::Nothing);
-    }
-
-    #[test]
-    fn installs_rerun_the_full_eligibility_rule() {
-        let v = |s: &str| parse_version(s).unwrap();
-        let schema = datadir::DATA_SCHEMA;
-        let dev = v("1.1.0-dev.3");
-        // A newer release from a followed channel.
-        assert!(eligible(&dev, Channel::Dev, &v("1.1.0-dev.4"), Channel::Dev, 1, false, false).is_ok());
-        assert!(eligible(&dev, Channel::Stable, &v("1.1.0"), Channel::Stable, 1, false, false).is_ok());
-        // Not from a channel that is no longer followed.
-        assert!(eligible(&dev, Channel::Stable, &v("1.1.0-dev.4"), Channel::Dev, 1, false, false).is_err());
-        // Not the running version.
-        assert!(eligible(&dev, Channel::Dev, &dev, Channel::Dev, schema, true, true).is_err());
-        // An older release: only when asked for, offered by the check, readable, and after leaving this build's channel.
-        let old = v("1.0.1");
-        assert!(eligible(&dev, Channel::Stable, &old, Channel::Stable, schema, true, true).is_ok());
-        assert!(eligible(&dev, Channel::Stable, &old, Channel::Stable, schema, false, true).is_err(), "not asked for");
-        assert!(eligible(&dev, Channel::Stable, &old, Channel::Stable, schema, true, false).is_err(), "not the offered downgrade");
-        assert!(eligible(&dev, Channel::Stable, &old, Channel::Stable, schema - 1, true, true).is_err(), "can't read the data");
-        // Back on dev (the selection changed after the offer): the installed channel is followed again, so no downgrade.
-        let err = eligible(&dev, Channel::Dev, &old, Channel::Stable, schema, true, true).unwrap_err();
-        assert!(err.contains("more stable channel"), "{err}");
-    }
-
-    #[test]
-    fn offers_belong_to_one_check_and_one_channel() {
-        let mut offers = Offers { started: 3, current: 3, channel: Some(Channel::Stable), installers: Vec::new(), downgrade: Some("1.0.1".into()) };
-        offers.withdraw();
-        assert_eq!((offers.channel, offers.downgrade.as_deref(), offers.installers.len()), (None, None, 0), "a channel change withdraws every offer");
-        assert_eq!((offers.started, offers.current), (3, 3), "check numbers keep counting");
+        assert!(eligible(&dev, Channel::Dev, &v("1.1.0-dev.4"), Channel::Dev).is_ok());
+        assert!(eligible(&dev, Channel::Dev, &v("1.1.0"), Channel::Stable).is_ok());
+        assert!(eligible(&v("1.0.0"), Channel::Stable, &v("1.1.0-dev.4"), Channel::Dev).is_err(), "a stable build takes no Dev release");
+        for old in ["1.1.0-dev.3", "1.0.1"] { assert!(eligible(&dev, Channel::Dev, &v(old), Channel::Stable).is_err(), "{old}"); }
+        assert!(newer_releases("1.1.0-dev.10", vec![release("v1.0.1", false, false), release("v1.1.0-dev.10", false, true)], Channel::Dev).is_empty());
     }
 
     #[test]

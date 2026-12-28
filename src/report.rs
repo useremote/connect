@@ -1,6 +1,6 @@
 //! Copy report: plain Markdown for whoever helps with this computer. The window shows all of it before copying, and
 //! redact.rs takes names, addresses and secrets out of the finished text, whatever part they came from.
-use crate::{Status, bridge, channel, checks::{Check, Outcome}, elevation, log, platform, redact, transfer, vdd};
+use crate::{Status, bridge, checks::{Check, Outcome}, elevation, log, platform, redact, transfer, vdd};
 
 const LOG_LINES: usize = 50;
 
@@ -73,8 +73,8 @@ pub fn markdown(s: &Status, checks: &[Check], log: &[String]) -> String {
         ("Clipboard to this computer", files.clipboard_in), ("Clipboard from this computer", files.clipboard_out),
         ("Files to this computer", files.files_in), ("Files from this computer", files.files_out),
         ("Remote terminal", s.terminal.allowed), ("Share system details", set.share_health), ("Wake other computers", set.wake_others),
+        ("Check for updates automatically", set.check_updates),
     ] { out.push_str(&format!("- {name}: {}\n", yes(on))); }
-    out.push_str(&format!("- Update channel: {}\n", channel::Channel::label(set.update_channel)));
 
     out.push_str(&format!("\n## Last {} log lines (UTC)\n\n```\n", log.len()));
     for line in log { out.push_str(&line.replace("```", "'''")); out.push('\n'); }

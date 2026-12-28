@@ -78,6 +78,16 @@ pub fn set_uac_helper(source: Option<&str>) -> Result<u32, String> {
         .or_else(|e| e.raw_os_error().map(|code| code as u32).ok_or_else(|| e.to_string()))
 }
 
+/// Allows the lock screen to be used through the installed helper, which must be the one with this SHA-256, or with None
+/// forbids it. Its exit code: 0 done, 6 an older helper is installed, 7 nobody at this computer said yes, 1223 declined.
+/// Never compiled into tests.
+#[cfg(all(windows, not(test)))]
+pub fn set_lock_screen(sha256: Option<&str>) -> Result<u32, String> {
+    let Ok(_guard) = BUSY.try_lock() else { return Ok(170); };
+    crate::elevation::run(if sha256.is_some() { "uac-lock-on" } else { "uac-lock-off" }, sha256.unwrap_or_default())
+        .or_else(|e| e.raw_os_error().map(|code| code as u32).ok_or_else(|| e.to_string()))
+}
+
 /// Writes the machine-wide capability level (level.rs) with installer-level.ps1, run the same way after one UAC prompt.
 /// Its exit code: 0 done, 3 unsafe folder, 1223 declined. Never compiled into tests, so they never prompt.
 #[cfg(all(windows, not(test)))]

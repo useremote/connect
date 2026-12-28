@@ -13,7 +13,7 @@ Each release has one file, `Remote-Connect-Setup-x64.exe`. The name never change
 
 Stable builds are named **Remote Connect** and Dev builds **Remote Connect (Dev)**. Installing one replaces the other. They share the app id `dev.remote.host`, the settings folder, the credential and the startup entry, so switching keeps the pairing and every setting.
 
-The channel is under **Update channel** in the advanced settings. It defaults to the build's own channel, or Stable. Saved Beta and Experimental choices count as Dev. It can't be changed while someone is connected.
+A build follows its own channel. To change channels, install a build of the other one. A channel that an older version saved is ignored.
 
 Each build is stamped with its channel: `main` makes Stable, `dev` makes Dev, and any other branch makes a development build, which takes no updates. In a release, `N` is the workflow's run number. In a local build on `dev` it is the number of commits (`scripts/local-stamp.mjs`). To choose it yourself:
 
@@ -25,18 +25,18 @@ npm run build -- --installer --channel-stamp dev --prerelease 3
 
 Versions are `X.Y.Z` with an optional `-dev.N`, with no leading zeros. Any other form is refused. The numbers count first, then a Dev version sorts before the Stable one with the same numbers, and `dev.10` is newer than `dev.9`.
 
-The version is in `tauri.conf.json` and `Cargo.toml`. Raise it on `dev` when work on the next release starts, so later Dev builds sort above the last release.
+The version is in `tauri.conf.json` and `Cargo.toml`. Keep `dev` one version ahead of `main`: raise it there right after each release, so Dev builds sort above it.
 
 ## How an update is found
 
-1. Remote Connect asks GitHub for the repository's releases every 30 minutes, and when you choose **Check for updates** or run `remote-connect update`.
-2. It reads the signed record in the notes of up to five of the newest releases of the followed channel, and offers only those whose [record verifies](security.md#release-signing).
+1. Remote Connect asks GitHub for the repository's releases at start and about once a day while **Automatically check for updates** is on, and when you choose **Check for updates** or run `remote-connect update`.
+2. It reads the signed record in the notes of up to five of the newest releases from the build's channel, and offers only those whose [record verifies](security.md#release-signing).
 3. The record's protocol must be the one the dashboard uses, or Remote Connect's own (`BRIDGE_PROTOCOL` in `src/bridge.rs`) until the dashboard has connected.
 4. **Update** downloads the installer, checks its size and SHA-256, and runs it. It is refused while someone is connected.
 
 The installer then runs with `/P /UPDATE /R`: it shows progress, asks nothing, starts Remote Connect again and never changes what people may do on the PC.
 
-Changing to Stable never goes back a version by itself. The Dev build stays until Stable has a newer version. Until then Remote Connect offers an install of the Stable version (**Install 1.2.3 from Stable**), but only when that release can read this PC's data.
+Remote Connect never offers a version older than the one that runs. A Dev build is offered the Stable version once that is newer.
 
 ## The signed record
 

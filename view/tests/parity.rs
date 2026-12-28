@@ -7,6 +7,7 @@ use remote_ui::kumo::Mode;
 
 const SCENARIOS: &[(&str, &str, &[Msg])] = &[
     ("home", "home", &[]),
+    ("home-available", "running", &[]),
     ("home-unpaired", "unpaired", &[]),
     ("home-closed", "closed", &[]),
     ("home-streaming", "running+streaming+participants+terminal+ask", &[]),
@@ -26,6 +27,7 @@ const SCENARIOS: &[(&str, &str, &[Msg])] = &[
     ("settings", "settings", &[]),
     ("settings-bottom", "settings", &[]),
     ("settings-admin", "settings+admin", &[]),
+    ("settings-lock-screen", "settings+admin", &[Msg::Prompts]),
     ("settings-streaming", "settings+running+streaming", &[]),
     ("settings-view-only", "settings+view+unlocked", &[]),
     ("settings-advanced", "settings+admin", &[Msg::Advanced]),
@@ -39,7 +41,7 @@ const SCENARIOS: &[(&str, &str, &[Msg])] = &[
     ("dialog-pair", "unpaired", &[Msg::PairOpen(true)]),
     ("dialog-pair-confirm", "unpaired", &[Msg::PairOpen(true)]),
     ("dialog-edit", "home", &[Msg::EditOpen(true)]),
-    ("dialog-unpair", "settings", &[Msg::UnpairOpen(true)]),
+    ("dialog-unpair", "home", &[Msg::UnpairOpen(true)]),
     ("dialog-unlock", "locked", &[Msg::UnlockOpen(true)]),
     ("dialog-level", "home", &[Msg::LevelAsk("administrative")]),
     ("dialog-level-streaming", "streaming", &[Msg::LevelAsk("view")]),
@@ -103,6 +105,25 @@ fn draw_every_screen(mode: Mode) {
 fn screens_draw_at_other_sizes() {
     for mode in [Mode::Dark, Mode::Light] {
         draw_at_other_sizes(mode);
+    }
+}
+
+#[test]
+fn offline_home_and_diagnostics_draw_at_both_window_sizes() {
+    for mode in [Mode::Dark, Mode::Light] {
+        for (size, w, h) in [("", 960, 680), ("small", 560, 420)] {
+            let mut host = Harness::new("problem+offline");
+            host.ui.set_mode(mode);
+            for name in ["home-offline", "diagnostics-offline"] {
+                if name == "diagnostics-offline" { host.send(Msg::ChecksOpen(true)); }
+                let png = host.png_at(w, h);
+                assert!(png.len() > 3000, "{name} at {w}x{h} drew next to nothing");
+                if let Some(dir) = out(mode).map(|dir| dir.join(size)) {
+                    std::fs::create_dir_all(&dir).unwrap();
+                    std::fs::write(dir.join(format!("{name}.png")), &png).unwrap();
+                }
+            }
+        }
     }
 }
 

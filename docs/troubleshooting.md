@@ -41,7 +41,7 @@ If Remote Connect isn't running, open it and turn on **Start with Windows** in S
 - **The terminal or administrator windows are off.** They need **Administrative** as the maximum access on Home. Administrator windows also need [permission prompts](uac.md#turn-it-on) set up.
 - **The session shows "Waiting for approval".** Windows is showing a permission prompt. Answer it at the PC, or [set up remote answers](uac.md).
 - **The level is View only and you didn't choose it.** The [file that holds the level](configuration.md#files) can't be read or isn't owned by an administrator. Choose the level again on Home.
-- **The lock screen takes no input.** It always waits for someone at the PC.
+- **The session shows "This computer is locked".** Unlock it at the PC, or turn on [remote use of the lock screen](uac.md#use-the-lock-screen) for next time. It needs an Administrative session.
 
 ## There is no picture or it is slow
 

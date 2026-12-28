@@ -9,7 +9,7 @@ How Remote Connect is put together, and how it talks to the dashboard, the engin
 | App | `src/` | State, commands, the link to the dashboard and every check this PC makes |
 | Window | `view/` | The app's pages, drawn natively with Kumo |
 | Commands | `cli/` | `remote-connect`, which asks the running app, and the installer's change to PATH |
-| Permission prompt helper | `helper/` | Windows service that answers permission prompts remotely, off by default. See [permission prompt internals](uac-internals.md) |
+| Permission prompt helper | `helper/` | Windows service that answers permission prompts and shows the lock screen remotely, off by default. See [permission prompt internals](uac-internals.md) |
 | Streaming engine | `engine/` | `remote-engine.exe`, a fork of Moonlight Web, started for each session. See [streaming engine](engine.md) |
 | Window parts | `crates/remote-ui`, `kumo/` | Kumo components in Rust, drawn with winit, softbuffer and tiny-skia, and the parts shared with Remote Server's window |
 | Updater | `crates/update` | Finds, verifies and downloads signed releases |
@@ -48,6 +48,7 @@ A dropped connection comes back by itself. The installer registers `remote-host:
 | `src/bridge.rs` | Dashboard connection, pairing, engine relay |
 | `src/bridge/stream.rs` | The running session and its limits |
 | `src/bridge/gate.rs` | When remote input may pass |
+| `src/bridge/withhold.rs` | When the picture and sound may leave the PC |
 | `src/bridge/engine.rs` | The engine process |
 | `src/tls.rs` | TLS: Windows' verifier, certificate pins and the pairing proofs |
 | `src/pairing_code.rs`, `src/deeplink.rs` | Strict parsing of pairing codes and links |
@@ -98,6 +99,9 @@ Windows shows permission prompts, the lock screen and other security screens on 
 
 - At the first look that isn't the ordinary desktop, input stops reaching the engine and held keys and buttons are released. They are released again when the ordinary desktop is back. An engine that doesn't take the release is ended.
 - At the second look in a row, the app sends `{"op":"secure-desktop","reason"}` with `uac`, `locked` or `other`, and `null` when input goes on. The health report carries the same as `secureDesktop`. The server also drops input meanwhile and tells viewers.
+- While the PC is locked, a stream whose `start` says `waitLocked` waits without an engine and starts after the unlock. `lockScreen` in the health report says whether the [helper may show the lock screen](uac-internals.md#the-lock-screen). A server that doesn't send `waitLocked` gets the stream as before.
+- An engine that keeps running while the PC is locked could capture the clock of the lock screen, so its picture and sound stay on this PC from the lock until a keyframe asked for after the unlock (`src/bridge/withhold.rs`). A permission prompt keeps nothing back.
+- A stream keeps the displays on until the last viewer leaves (`src/awake.rs`). If they are off, it turns them on with the smallest mouse movement and waits up to four seconds for one before the engine starts. Everything else goes on meanwhile, and ending the stream ends the wait. For the lock screen, the helper does this.
 - `adminInput` in the health report says whether remote input reaches administrator windows. The app doesn't start itself as administrator, because it runs from a folder the user can write to. The [helper](uac-internals.md) takes that input once the setting is on. While the server can't reach it, `adminInput` is false and the server lowers Administrative sessions to Control.
 
 Input also waits, with held keys released first, while the window asks about a connection and for half a second after. An answer names the request it was shown for and counts for no other.

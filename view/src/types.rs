@@ -36,7 +36,8 @@ pub struct Settings {
     pub share_health: bool,
     pub wake_others: bool,
     pub allow: Permissions,
-    pub update_channel: String,
+    /// Look for updates by itself.
+    pub check_updates: bool,
     /// "system", "light" or "dark".
     pub appearance: String,
     #[serde(flatten)]
@@ -101,6 +102,7 @@ pub struct Status {
     pub running: bool,
     pub setup_complete: bool,
     pub connected: bool,
+    pub availability_seconds: Option<u64>,
     pub paired: bool,
     pub streaming: bool,
     pub viewer: Option<String>,
@@ -134,6 +136,8 @@ pub struct Status {
     pub permission_prompts: bool,
     pub permission_prompts_ready: bool,
     pub permission_prompts_available: bool,
+    /// People with Administrative access may use the lock screen.
+    pub lock_screen: bool,
     pub level_offer: Option<String>,
     pub pending_link: bool,
     /// What a remote-connect command in a terminal waits for the person here to confirm.
@@ -241,22 +245,8 @@ pub struct ReleaseCheck {
     pub releases: Vec<Release>,
     pub error: Option<String>,
     pub blocked: Option<String>,
-    pub downgrade: Option<Release>,
     pub installable: Option<bool>,
     pub check: Option<u64>,
-}
-
-/// How busy this computer is (src/platform.rs), in percent, and how long Windows has run in seconds.
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase", default)]
-pub struct Health {
-    pub cpu: Option<f64>,
-    pub memory: Option<f64>,
-    pub disk: Option<f64>,
-    pub uptime: Option<u64>,
-    /// It has been read at least once.
-    #[serde(skip)]
-    pub read: bool,
 }
 
 /// A connection waiting for the person here (src/consent.rs).

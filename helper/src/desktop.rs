@@ -1,13 +1,14 @@
 //! The real desktop behind the link (link.rs), from a SYSTEM process on the ordinary desktop of the console session.
 //!
 //! This process belongs to the ordinary desktop, and Windows takes input only for the desktop its sender belongs to, so
-//! nothing sent from here can land on the lock screen, the sign-in screen or a prompt. A prompt gets a process of its
-//! own on the secure desktop (prompt.rs) for as long as it is up.
+//! nothing sent from here can land on the PIN or password screen or a prompt. A prompt gets a process of its own on the
+//! secure desktop (prompt.rs) for as long as it is up, and so does the lock screen (lock.rs), when it may be used.
 
 use crate::{
     action::Action,
     link::{Desktop, Event, Target},
-    observation::{input_desktop, unlocked_console},
+    lock::{Command, INPUT_MS},
+    observation::{input_desktop, lock_screen_allowed, locked_console, unlocked_console},
     process::{Child, on_secure_desktop},
     prompt::read_event,
 };
@@ -53,17 +54,19 @@ pub fn real_pixels() {
 const LOOK: Duration = Duration::from_millis(50);
 const AGAIN: Duration = Duration::from_millis(400);
 const DISPLAYS: Duration = Duration::from_secs(2);
+/// How long the lock screen's process may take to let go of what it holds.
+const LEAVE: Duration = Duration::from_secs(1);
 
 struct Running {
-    _process: Child,
+    process: Child,
     commands: File,
     events: Receiver<Event>,
     target: Option<Target>,
 }
 
 impl Running {
-    fn start() -> std::io::Result<Self> {
-        let (process, commands, mut from) = on_secure_desktop("prompt")?;
+    fn start(verb: &str) -> std::io::Result<Self> {
+        let (process, commands, mut from) = on_secure_desktop(verb)?;
         let (send, events) = mpsc::channel();
         thread::spawn(move || {
             while let Ok(event) = read_event(&mut from) {
@@ -73,7 +76,7 @@ impl Running {
             }
         });
         Ok(Self {
-            _process: process,
+            process,
             commands,
             events,
             target: None,
@@ -91,6 +94,11 @@ pub struct Console {
     look_at: Instant,
     live: bool,
     displays: Option<(Instant, Vec<Area>)>,
+    lock: Option<Running>,
+    lock_at: Instant,
+    watch: bool,
+    /// Lock screen processes that were told to end, and until when they may.
+    leaving: Vec<(Child, Instant)>,
 }
 
 impl Console {
@@ -100,6 +108,43 @@ impl Console {
             look_at: Instant::now(),
             live: false,
             displays: None,
+            lock: None,
+            lock_at: Instant::now(),
+            watch: false,
+            leaving: Vec::new(),
+        }
+    }
+
+    /// Starts the lock screen's process while the computer is locked, and passes on what it says.
+    fn lock_event(&mut self) -> Option<Event> {
+        self.leaving
+            .retain(|(child, until)| child.running() && Instant::now() < *until);
+        let Some(running) = &self.lock else {
+            if self.watch && Instant::now() >= self.lock_at {
+                self.lock_at = Instant::now() + LOOK;
+                if locked_console() {
+                    self.lock_at = Instant::now() + AGAIN;
+                    self.lock = Running::start("lock").ok();
+                }
+            }
+            return None;
+        };
+        match running.events.try_recv() {
+            // Only this may come from there.
+            Ok(event) => matches!(event, Event::Locked { .. }).then_some(event),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => {
+                self.end_lock();
+                Some(Event::LockOver)
+            }
+        }
+    }
+
+    /// Closing its input makes the process let go of everything and end.
+    fn end_lock(&mut self) {
+        if let Some(running) = self.lock.take() {
+            self.leaving
+                .push((running.process, Instant::now() + LEAVE));
         }
     }
 
@@ -139,6 +184,9 @@ fn ordinary_desktop() -> bool {
 
 impl Desktop for Console {
     fn event(&mut self) -> Option<Event> {
+        if let Some(event) = self.lock_event() {
+            return Some(event);
+        }
         let Some(running) = &mut self.prompt else {
             if Instant::now() < self.look_at {
                 return None;
@@ -146,7 +194,7 @@ impl Desktop for Console {
             self.look_at = Instant::now() + LOOK;
             if input_desktop("Winlogon") && unlocked_console().is_some() {
                 self.look_at = Instant::now() + AGAIN;
-                self.prompt = Running::start().ok();
+                self.prompt = Running::start("prompt").ok();
                 if let (Some(running), true) = (&mut self.prompt, self.live) {
                     running.tell("live 1");
                 }
@@ -178,7 +226,7 @@ impl Desktop for Console {
     fn input(&mut self, target: Option<Target>, display: Option<u8>, action: Action) {
         if let Some(target) = target {
             if let Some(running) = self.prompt.as_mut().filter(|p| p.target == Some(target)) {
-                running.tell(&format!("input {}", action.line()));
+                running.tell(&Command::new(action, INPUT_MS).line());
             }
         } else if let Some(area) = self.display(display)
             && ordinary_desktop()
@@ -206,12 +254,33 @@ impl Desktop for Console {
                 .iter()
                 .all(|action| !down(*action) || inject(*action, area));
         }
-        if let Some(running) = &mut self.prompt {
-            for action in held {
-                running.tell(&format!("input {}", action.line()));
+        for action in held {
+            if let Some(running) = &mut self.prompt {
+                running.tell(&Command::new(*action, INPUT_MS).line());
+            }
+            if let Some(running) = &mut self.lock {
+                running.tell(&Command::new(*action, INPUT_MS).line());
             }
         }
         false
+    }
+
+    /// Read each time, which takes microseconds, so that turning it off counts at once.
+    fn lock_allowed(&mut self) -> bool {
+        lock_screen_allowed()
+    }
+
+    fn watch_lock(&mut self, on: bool) {
+        self.watch = on;
+        if !on {
+            self.end_lock();
+        }
+    }
+
+    fn lock_input(&mut self, action: Action, lease_ms: u64) {
+        if let Some(running) = &mut self.lock {
+            running.tell(&Command::new(action, lease_ms).line());
+        }
     }
 }
 

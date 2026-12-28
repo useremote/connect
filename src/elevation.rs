@@ -17,7 +17,7 @@ fn step(verb: &str, src: &str) -> Option<(&'static str, String)> {
     Some(match verb {
         "install" | "uninstall" => (POWERSHELL, script_arguments(include_str!("../installer-vdd.ps1"), verb, src)),
         "level" if crate::level::Level::parse(src).is_some() => (POWERSHELL, script_arguments(level, verb, src)),
-        "uac-install" | "uac-remove" => (POWERSHELL, script_arguments(level, verb, src)),
+        "uac-install" | "uac-remove" | "uac-lock-on" | "uac-lock-off" => (POWERSHELL, script_arguments(level, verb, src)),
         "restart-device" if crate::virtual_display::valid_instance(src) => ("pnputil.exe", format!("/restart-device \"{src}\"")),
         _ => return None,
     })
@@ -161,6 +161,7 @@ mod tests {
         assert!(program.ends_with("powershell.exe") && !install.contains("Name"));
         let (_, level) = step("level", "administrative").unwrap();
         assert!(!level.contains("administrative"));
+        assert!(step("uac-lock-on", "").is_some() && step("uac-lock", "").is_none());
         // CreateProcess takes 32767 characters.
         assert!(install.len() < 32500 && level.len() + 1200 < 32500);
         assert_eq!(step("restart-device", r"ROOT\DISPLAY\0000").unwrap().1, "/restart-device \"ROOT\\DISPLAY\\0000\"");

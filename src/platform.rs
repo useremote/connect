@@ -33,33 +33,6 @@ pub struct Monitor {
     primary: bool,
 }
 
-/// This computer's load for Home in the window, in percent, and how long Windows has run in seconds.
-pub fn health() -> serde_json::Value {
-    let s = stats();
-    serde_json::json!({ "cpu": s.cpu, "memory": s.memory, "disk": disk(), "uptime": s.uptime })
-}
-
-/// How full the drive with Windows on it is.
-#[cfg(windows)]
-fn disk() -> Option<u64> {
-    use windows_sys::Win32::{Storage::FileSystem::GetDiskFreeSpaceExW, System::SystemInformation::GetWindowsDirectoryW};
-    let mut dir = [0u16; 512];
-    let (mut free, mut total) = (0u64, 0u64);
-    // SAFETY: the buffer's length is passed and Windows ends the path with a null; the out values live through the call.
-    unsafe {
-        let n = GetWindowsDirectoryW(dir.as_mut_ptr(), dir.len() as u32) as usize;
-        if n == 0 || n >= dir.len() || GetDiskFreeSpaceExW(dir.as_ptr(), &mut free, &mut total, std::ptr::null_mut()) == 0 {
-            return None;
-        }
-    }
-    (100 * total.saturating_sub(free)).checked_div(total)
-}
-
-#[cfg(not(windows))]
-fn disk() -> Option<u64> {
-    None
-}
-
 #[cfg(windows)]
 pub use win::*;
 
@@ -77,8 +50,8 @@ mod win {
     };
 
     fn cpu() -> Option<u64> {
-        // Polling the window and sending health can coincide. Share a recent
-        // reading instead of measuring over a fraction of a scheduler tick.
+        // Health reports can follow one another quickly. Share a recent reading
+        // instead of measuring over a fraction of a scheduler tick.
         struct Sample {
             when: std::time::Instant,
             total: u64,

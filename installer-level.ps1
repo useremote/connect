@@ -6,8 +6,12 @@
 #   level         view, control or administrative
 #   uac-install   four lines: the bundled helper's path, its SHA-256, the device's id and the server's public key
 #   uac-remove    nothing
+#   uac-lock-on   the bundled helper's SHA-256: allows the lock screen to be used through that helper (docs/uac.md),
+#                 once someone at this computer said so in the window the helper shows for it
+#   uac-lock-off  nothing
 # Only built-in language and .NET calls.
-# Exit codes: 0 done, 3 unsafe folder, 4 not the helper of this release, 5 the helper failed, 1 anything else.
+# Exit codes: 0 done, 3 unsafe folder, 4 not the helper of this release, 5 the helper failed, 6 an older helper is
+# installed, 7 nobody at this computer said yes, 1 anything else.
 $PSModuleAutoloadingPreference = 'None'
 $ErrorActionPreference = 'Stop'
 try {
@@ -63,9 +67,10 @@ function Start-Helper($exe, $words) {
 }
 # Runs a copy of the helper from a folder only administrators can change. What was checked is what runs, and the
 # installed copy can be deleted.
+function Get-Hash($bytes) { [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($bytes)).Replace('-', '') }
 function Invoke-Helper($from, $hash, $words) {
   $bytes = [IO.File]::ReadAllBytes($from)
-  if ($hash -and [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($bytes)).Replace('-', '') -ne $hash) { exit 4 }
+  if ($hash -and (Get-Hash $bytes) -ne $hash) { exit 4 }
   $dir = [IO.Path]::Combine($programs, 'Remote UAC Setup')
   Remove-Tree $dir
   $sec = [System.Security.AccessControl.DirectorySecurity]::new()
@@ -83,7 +88,37 @@ function Invoke-Helper($from, $hash, $words) {
     for ($i = 0; $i -lt 30; $i++) { try { Remove-Tree $dir; break } catch { [Threading.Thread]::Sleep(100) } }
   }
 }
+# Whether the lock screen may be used remotely. The helper asks here itself (helper/src/observation.rs), and only
+# administrators can write here. It goes with the helper, so installing one never brings an earlier choice back.
+# The key is always a new one that users can only read, whatever its parent allows or was there before.
+function Test-LockKey($key) {
+  $sid = [Security.Principal.SecurityIdentifier]
+  $acl = $key.GetAccessControl('Owner,Access')
+  if (-not $acl.AreAccessRulesProtected -or $acl.GetOwner($sid).Value -ne 'S-1-5-32-544') { return $false }
+  foreach ($rule in $acl.GetAccessRules($true, $true, $sid)) {
+    $reads = $rule.IdentityReference.Value -eq 'S-1-5-32-545' -and $rule.RegistryRights -eq 'ReadKey'
+    if (-not $reads -and $rule.IdentityReference.Value -notin 'S-1-5-18','S-1-5-32-544') { return $false }
+  }
+  $true
+}
+function Set-LockScreen($on) {
+  $path = 'SOFTWARE\Remote UAC Helper'
+  $machine = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', 'Registry64')
+  try {
+    $machine.DeleteSubKeyTree($path, $false)
+    if (-not $on) { return }
+    $sec = [Security.AccessControl.RegistrySecurity]::new()
+    $sec.SetSecurityDescriptorSddlForm('O:BAG:SYD:PAI(A;CI;KA;;;SY)(A;CI;KA;;;BA)(A;CI;KR;;;BU)')
+    $key = $machine.CreateSubKey($path, 'ReadWriteSubTree', $sec)
+    try {
+      $safe = Test-LockKey $key
+      if ($safe) { $key.SetValue('LockScreen', 1, 'DWord') }
+    } finally { $key.Dispose() }
+    if (-not $safe) { $machine.DeleteSubKeyTree($path, $false); exit 3 }
+  } finally { $machine.Dispose() }
+}
 function Remove-Helper {
+  Set-LockScreen $false
   if (-not (Test-Exists $helper)) {
     # Without its program, for example in quarantine, the service and its key can still be there.
     $run = Start-Helper ([IO.Path]::Combine([Environment]::SystemDirectory, 'sc.exe')) 'delete RemoteUacHelper'
@@ -106,6 +141,20 @@ if ($verb -eq 'level') {
   Remove-Helper
   Invoke-Helper $path $hash "install $device $key $hash"
   $null = Start-Helper $helper 'code'
-} elseif ($verb -eq 'uac-remove') { Remove-Helper } else { exit 1 }
+} elseif ($verb -eq 'uac-remove') { Remove-Helper
+} elseif ($verb -eq 'uac-lock-on') {
+  if ($src -notmatch '^[0-9a-f]{64}\z' -or -not [IO.File]::Exists($helper)) { exit 1 }
+  # A helper from before this couldn't do it. It is replaced only with the owner's code, as when it was installed.
+  if ((Get-Hash ([IO.File]::ReadAllBytes($helper))) -ne $src) { exit 6 }
+  # Whoever answers permission prompts remotely may have approved this one. Nobody can answer the helper's question
+  # from elsewhere (helper/src/confirm.rs), and it ends by itself after a minute.
+  $run = Start-Helper $helper 'allow-lock'
+  # Still there after that, it waits for the computer to be unlocked to put the desktop back, so it isn't ended here.
+  # Its answer no longer counts: only the line below turns this on.
+  if (-not $run.WaitForExit(90000)) { exit 5 }
+  if ($run.ExitCode -eq 2) { exit 7 }
+  if ($run.ExitCode -ne 0) { exit 5 }
+  Set-LockScreen $true
+} elseif ($verb -eq 'uac-lock-off') { Set-LockScreen $false } else { exit 1 }
 exit 0
 } catch { exit 1 }

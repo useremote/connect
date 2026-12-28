@@ -3,9 +3,10 @@
 //! the app and in tests with fixtures.
 //!
 //! The host says when something changed and the window then reads its status, so nothing runs on a timer except the
-//! countdown of a consent prompt, an update check every 30 minutes and the load on Home, all only while the window is
-//! shown. Settings apply as they are switched, one after another.
+//! countdown of a consent prompt, the load on Home while the window is shown and a daily update check. Settings apply as
+//! they are switched, one after another.
 
+pub mod info;
 pub mod notes;
 pub mod types;
 mod view;
@@ -19,7 +20,7 @@ pub use types::*;
 pub use remote_ui;
 use remote_ui::kumo_native::ui::{App, Ctl, Cx, Effect};
 use remote_ui::kumo::node::Node;
-use remote_ui::{Appearance, Toast};
+use remote_ui::{Appearance, Toast, UpdateClock};
 
 /// The host's side: its commands by name with JSON arguments and answers, as `src/main.rs` dispatches them.
 pub trait Host: Send + Sync + 'static {
@@ -44,8 +45,6 @@ pub trait Spawn: 'static {
 
 /// Keep in step with NAME_LIMIT in src/main.rs.
 pub const NAME_LIMIT: usize = 60;
-const CHECK_EVERY: Duration = Duration::from_secs(30 * 60);
-const MEASURE_EVERY: Duration = Duration::from_secs(3);
 const TOAST_TIME: Duration = Duration::from_secs(5);
 
 pub const LEVELS: [(&str, &str, &str); 3] = [
@@ -91,7 +90,7 @@ pub enum Op {
     PairLink,
     AskDeclined,
     Change,
-    UpdateCheck { id: u64, manual: bool },
+    UpdateCheck { id: u64 },
     Install,
     OpenRelease,
     PairCheck,
@@ -112,7 +111,6 @@ pub enum Op {
     LevelLock,
     LevelRemoveDriver,
     Checks,
-    Health,
     Fix,
     Report,
 }
@@ -124,6 +122,7 @@ pub enum Busy {
     Unpair,
     Lock,
     Prompts,
+    LockScreen,
 }
 
 #[derive(Clone, Debug)]
@@ -135,7 +134,7 @@ pub enum Msg {
     // Timers and the window.
     ConsentTick,
     UpdateTick,
-    MeasureTick,
+    UptimeTick,
     ToastTick,
     CloseToast(u64),
     Minimize,
@@ -167,7 +166,10 @@ pub enum Msg {
     KeepAwake,
     Notify,
     Appearance(Appearance),
-    Channel(String),
+    /// Look for updates by itself, or not.
+    AutoUpdate,
+    /// Says what a setting does, by its row's key. None closes it.
+    Info(Option<&'static str>),
     AskFirst,
     Sound,
     Displays,
@@ -188,9 +190,7 @@ pub enum Msg {
     CheckNow,
     LogOpen(bool),
     ConfirmOpen(bool),
-    DowngradeOpen(bool),
     InstallLatest,
-    InstallDowngrade,
     OpenRelease,
     // Pairing dialog.
     PairText(String),
@@ -225,6 +225,7 @@ pub enum Msg {
     LevelChange,
     LevelLock,
     Prompts,
+    LockScreen,
     OfferRemoval(bool),
     RemoveDriver,
     // Tests and the report.
@@ -261,18 +262,18 @@ pub struct EditState {
 pub struct Updates {
     pub check: Option<ReleaseCheck>,
     pub checked_at: Option<(u32, u32)>,
+    /// The same moment, to tell how long ago it was.
+    checked: Option<Instant>,
+    /// The person asked for the check that runs.
+    asked: bool,
     pub checking: bool,
     pub shown: Vec<Release>,
     pub log_open: bool,
     pub confirm_open: bool,
     pub installing: bool,
-    pub downgrade_open: bool,
     pub runs: u64,
-    /// When the last check started, to repeat it only once it is old.
-    started: Option<Instant>,
-    /// UpdateTick is on its way.
-    timer: bool,
-    pub channel: Option<Option<String>>,
+    /// When the next check by itself is due.
+    clock: UpdateClock,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -354,6 +355,8 @@ pub struct HostView {
     /// The next keys pressed become the lock shortcut.
     pub recording: bool,
     pub advanced: bool,
+    /// The setting whose popup is open.
+    pub info: Option<&'static str>,
     pub busy: Option<Busy>,
     pub unlock_open: bool,
     pub edit_open: bool,
@@ -374,8 +377,8 @@ pub struct HostView {
     pub level: Level,
     pub checks: Checks,
     pub report: Report,
-    pub health: Health,
-    measuring: bool,
+    pub uptime_read_at: Instant,
+    uptime_timer: bool,
     pub stop_open: bool,
     pub consent: Consent,
     pub toasts: Vec<Toast>,
@@ -422,6 +425,7 @@ impl HostView {
             read_again: false,
             recording: false,
             advanced: false,
+            info: None,
             busy: None,
             unlock_open: false,
             edit_open: false,
@@ -441,8 +445,8 @@ impl HostView {
             level: Level::default(),
             checks: Checks::default(),
             report: Report::default(),
-            health: Health::default(),
-            measuring: false,
+            uptime_read_at: Instant::now(),
+            uptime_timer: false,
             stop_open: false,
             consent: Consent { now, ..Default::default() },
             toasts: vec![],
@@ -461,31 +465,25 @@ impl HostView {
 
     fn start(&mut self, ctl: &mut Ctl<Msg>) {
         self.call(Op::FirstStatus, "status", json!({}), false);
-        self.keep_checking(ctl);
+        ctl.after(UpdateClock::LOOK, Msg::UpdateTick);
         self.reconcile();
     }
 
-    /// An update check when the last one is 30 minutes old, repeated while the window is shown.
-    fn keep_checking(&mut self, ctl: &mut Ctl<Msg>) {
-        if self.updates.timer || !ctl.is_visible() {
-            return;
-        }
-        let mut age = self.updates.started.map_or(CHECK_EVERY, |at| at.elapsed());
-        if age >= CHECK_EVERY {
+    /// Looks for updates when it's time and the person lets it, also while the window is hidden.
+    fn keep_checking(&mut self) {
+        if !self.updates.checking && !self.updates.installing && self.updates.clock.due(Instant::now()) && self.status.as_ref().is_some_and(|s| s.settings.check_updates) {
             self.run_update_check(false);
-            age = Duration::ZERO;
         }
-        self.updates.timer = true;
-        ctl.after((CHECK_EVERY - age).max(Duration::from_secs(1)), Msg::UpdateTick);
     }
 
-    /// The load while Home is on screen.
-    fn keep_measuring(&mut self, ctl: &mut Ctl<Msg>) {
-        if !self.measuring && ctl.is_visible() && self.status.is_some() && !self.settings_open && !self.checks.open && !self.show_setup() {
-            self.measuring = true;
-            self.call(Op::Health, "health", json!({}), false);
-            // The processor's load takes two readings.
-            ctl.after(if self.health.cpu.is_some() { MEASURE_EVERY } else { Duration::from_secs(1) }, Msg::MeasureTick);
+    /// Refresh the display at the next minute boundary while Home shows an uptime.
+    fn tick_uptime(&mut self, ctl: &mut Ctl<Msg>) {
+        if !self.uptime_timer && ctl.is_visible() && !self.settings_open && !self.checks.open && !self.show_setup()
+            && let Some(seconds) = self.status.as_ref().and_then(|s| s.availability_seconds)
+        {
+            let seconds = seconds.saturating_add(self.uptime_read_at.elapsed().as_secs());
+            self.uptime_timer = true;
+            ctl.after(Duration::from_secs(60 - seconds % 60), Msg::UptimeTick);
         }
     }
 
@@ -600,6 +598,7 @@ impl HostView {
             self.consent_new = s.prompt.is_some();
         }
         self.status = Some(s);
+        self.uptime_read_at = Instant::now();
     }
 
     /// A command in a terminal asks for something, or stopped waiting: its question opens or closes. The host shows the
@@ -689,6 +688,9 @@ impl HostView {
     /// Disconnect the status and the button at the top say it.
     pub fn problem(&self) -> Option<String> {
         let s = self.status.as_ref().filter(|s| !s.locked && !s.held)?;
+        if s.paired && !s.connected && s.problem.is_some() {
+            return s.problem.clone();
+        }
         if let Some(e) = &s.engine_problem {
             return Some(format!("This computer couldn't share its screen. {e}"));
         }
@@ -702,9 +704,6 @@ impl HostView {
             Some(c) if c.installable == Some(true) => &c.releases,
             _ => &[],
         }
-    }
-    pub fn downgrade(&self) -> Option<&Release> {
-        self.updates.check.as_ref().filter(|c| c.installable == Some(true)).and_then(|c| c.downgrade.as_ref())
     }
 
     fn driver_installed(&self) -> bool {
@@ -762,25 +761,6 @@ impl HostView {
             self.focus_next = Some("edit-name");
         }
         self.seen_edit_open = self.edit_open;
-        // A new channel means a new check: what was offered belonged to the old one.
-        let channel = self.status.as_ref().map(|s| s.settings.update_channel.clone());
-        if let Some(c) = channel {
-            match &self.updates.channel {
-                None => self.updates.channel = Some(Some(c)),
-                Some(prev) if prev.as_deref() != Some(c.as_str()) => {
-                    self.updates.channel = Some(Some(c));
-                    if let Some(chk) = &mut self.updates.check {
-                        chk.installable = Some(false);
-                        chk.releases.clear();
-                        chk.downgrade = None;
-                    }
-                    self.updates.confirm_open = false;
-                    self.updates.downgrade_open = false;
-                    self.run_update_check(false);
-                }
-                _ => {}
-            }
-        }
         if let Some(chk) = &self.updates.check {
             if chk.installable == Some(true) {
                 self.updates.shown = chk.releases.clone();
@@ -798,9 +778,10 @@ impl HostView {
 
     fn run_update_check(&mut self, manual: bool) {
         self.updates.runs += 1;
-        self.updates.started = Some(Instant::now());
+        self.updates.clock.started(Instant::now());
         self.updates.checking = true;
-        self.call(Op::UpdateCheck { id: self.updates.runs, manual }, "check_update", json!({}), manual);
+        self.updates.asked = manual;
+        self.call(Op::UpdateCheck { id: self.updates.runs }, "check_update", json!({}), manual);
     }
 
     fn act(&mut self, kind: Busy, cmd: &'static str, failure: &'static str, args: Value, success: Option<&'static str>) {
@@ -928,7 +909,7 @@ impl HostView {
                     }
                 }
             }
-            Op::UpdateCheck { id, manual } => {
+            Op::UpdateCheck { id } => {
                 if id != self.updates.runs {
                     return;
                 }
@@ -936,22 +917,21 @@ impl HostView {
                     Ok(v) => serde_json::from_value::<ReleaseCheck>(v).unwrap_or_default(),
                     Err(e) => ReleaseCheck { error: Some(e), ..Default::default() },
                 };
-                let keep_current = result.error.is_some() && self.updates.check.as_ref().is_some_and(|c| !c.current.is_empty());
-                let mut next = result.clone();
-                if keep_current {
-                    next.current = self.updates.check.as_ref().unwrap().current.clone();
-                }
-                self.updates.check = Some(next);
-                self.checks.stale |= self.updates.checked_at.is_none();
-                self.updates.checked_at = Some(self.host.clock());
                 self.updates.checking = false;
-                if manual {
-                    if let Some(e) = result.error {
-                        self.fail("Couldn't check for updates", e);
-                    } else if result.releases.is_empty() {
-                        self.tell(result.blocked.map_or("No verified update is available".into(), |why| format!("No verified update is available. {why}")));
+                if let Some(e) = &result.error {
+                    self.updates.clock.failed();
+                    // The version found before can still be installed.
+                    if !self.releases().is_empty() {
+                        if self.updates.asked {
+                            self.fail("Couldn't check for updates", e.clone());
+                        }
+                        return;
                     }
                 }
+                self.updates.check = Some(result);
+                self.checks.stale |= self.updates.checked_at.is_none();
+                self.updates.checked_at = Some(self.host.clock());
+                self.updates.checked = Some(Instant::now());
             }
             Op::Install => {
                 if let Ok(v) = &r {
@@ -962,7 +942,6 @@ impl HostView {
                 self.updates.installing = false;
                 self.updates.log_open = false;
                 self.updates.confirm_open = false;
-                self.updates.downgrade_open = false;
             }
             Op::OpenRelease => {
                 if let Err(e) = r {
@@ -1154,7 +1133,6 @@ impl HostView {
                     Err(_) => {}
                 }
             }
-            Op::Health => self.health = Health { read: true, ..r.ok().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default() },
             Op::Report => match r {
                 Ok(v) => self.report.text = v.as_str().map(String::from),
                 Err(e) => {
@@ -1270,10 +1248,11 @@ impl App for HostView {
         let previous_toast = self.next_toast;
         self.handle(msg, ctl);
         self.reconcile();
+        self.keep_checking();
         if self.checks.stale && self.checks.busy.is_none() && ctl.is_visible() && !self.show_setup() {
             self.run_checks();
         }
-        self.keep_measuring(ctl);
+        self.tick_uptime(ctl);
         // As the settings say, also after a change the host didn't take.
         let appearance = self.status.as_ref().map(|s| Appearance::parse(&s.settings.appearance));
         if appearance != self.appearance {
@@ -1311,7 +1290,6 @@ impl HostView {
             Msg::Start => self.start(ctl),
             Msg::Changed => {
                 self.refresh();
-                self.keep_checking(ctl);
             }
             Msg::ConsentTick => {
                 if self.consent.prompt.is_some() {
@@ -1319,11 +1297,8 @@ impl HostView {
                     ctl.after(Duration::from_secs(1), Msg::ConsentTick);
                 }
             }
-            Msg::UpdateTick => {
-                self.updates.timer = false;
-                self.keep_checking(ctl);
-            }
-            Msg::MeasureTick => self.measuring = false,
+            Msg::UpdateTick => ctl.after(UpdateClock::LOOK, Msg::UpdateTick),
+            Msg::UptimeTick => self.uptime_timer = false,
             Msg::ToastTick => {
                 let now = Instant::now();
                 self.toasts.retain(|t| t.until.is_none_or(|u| u > now));
@@ -1399,9 +1374,12 @@ impl HostView {
                 ctl.focus(Some(&format!("appearance-{}", a.name())));
                 self.change_settings(|s| s.appearance = a.name().into());
             }
-            Msg::Channel(c) => {
-                ctl.focus(Some(&format!("channel-{c}")));
-                self.change_settings(|s| s.update_channel = c);
+            Msg::AutoUpdate => self.change_settings(|s| s.check_updates = !s.check_updates),
+            Msg::Info(key) => {
+                self.info = key;
+                if key.is_some() {
+                    ctl.focus(Some(remote_ui::INFO_CLOSE));
+                }
             }
             Msg::AskFirst => self.change_settings(|s| s.ask_before_connect = !s.ask_before_connect),
             Msg::Sound => self.change_settings(|s| s.allow.audio = !s.allow.audio),
@@ -1436,14 +1414,11 @@ impl HostView {
                 }
                 self.updates.confirm_open = o;
             }
-            Msg::DowngradeOpen(o) => self.updates.downgrade_open = o,
-            Msg::InstallLatest | Msg::InstallDowngrade => {
-                let older = matches!(msg, Msg::InstallDowngrade);
-                let target = if older { self.downgrade().cloned() } else { self.updates.shown.first().cloned() };
-                let Some(target) = target else { return };
+            Msg::InstallLatest => {
+                let Some(target) = self.updates.shown.first().cloned() else { return };
                 self.updates.installing = true;
                 let check = self.updates.check.as_ref().and_then(|c| c.check);
-                self.call(Op::Install, "install_update", json!({ "version": target.version, "downgrade": older, "check": check }), true);
+                self.call(Op::Install, "install_update", json!({ "version": target.version, "check": check }), true);
             }
             Msg::OpenRelease => {
                 if let Some(r) = self.updates.shown.first() {
@@ -1590,6 +1565,11 @@ impl HostView {
                 let on = !self.status.as_ref().is_some_and(|s| s.permission_prompts);
                 self.act(Busy::Prompts, "set_permission_prompts", if on { "Couldn't turn on permission prompts" } else { "Couldn't turn off permission prompts" },
                     json!({ "enabled": on }), Some(if on { "Enter the code from the other window in the dashboard" } else { "Permission prompts are answered here again" }));
+            }
+            Msg::LockScreen => {
+                let on = !self.status.as_ref().is_some_and(|s| s.lock_screen);
+                self.act(Busy::LockScreen, "set_lock_screen", if on { "Couldn't turn on remote use of the lock screen" } else { "Couldn't turn off remote use of the lock screen" },
+                    json!({ "enabled": on }), Some(if on { "The lock screen can be used remotely" } else { "The lock screen can only be used here" }));
             }
             Msg::LevelLock => {
                 self.level.locking = true;

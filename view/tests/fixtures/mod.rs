@@ -60,6 +60,7 @@ impl Fixture {
             "setupComplete": !has("setup"),
             "connected": !has("offline"),
             "paired": !has("unpaired"),
+            "availabilitySeconds": if has("running") && !has("offline") && !has("unpaired") && !has("closed") && !has("locked") { json!(273_840) } else { Value::Null },
             "streaming": has("streaming"),
             "viewer": if has("streaming") { json!("Ada Lovelace") } else { Value::Null },
             "participants": if has("one") { json!([{ "id": "p1", "name": "Ada Lovelace", "seat": "control", "access": if has("admin") { "administrative" } else { "control" } }]) } else if has("many") {
@@ -74,7 +75,7 @@ impl Fixture {
             "prompt": if has("consent") { json!({ "id": "c1", "viewer": "Ada Lovelace", "access": "control", "clipboard": true, "elevated": true, "expiresAt": self.unix_time() + 28.0 }) } else { Value::Null },
             "settings": {
                 "lockShortcut": if has("bare") { Value::Null } else { json!("Ctrl+Alt+Shift+L") }, "allowConnections": !has("closed"), "keepAwake": false, "notifyViewers": true, "askBeforeConnect": false, "shareHealth": true,
-                "wakeOthers": true, "allow": { "input": !has("narrowed"), "elevated": true, "displays": true, "clipboard": true, "files": true, "audio": true }, "updateChannel": "stable"
+                "wakeOthers": true, "allow": { "input": !has("narrowed"), "elevated": true, "displays": true, "clipboard": true, "files": true, "audio": true }, "checkUpdates": !has("manual-updates")
             },
             "settingsProblem": null,
             "buildChannel": "stable",
@@ -83,8 +84,10 @@ impl Fixture {
             "terminal": { "editable": true, "allowed": false, "supported": true, "elevated": false, "active": if has("terminal") { json!({ "owner": "Ada Lovelace", "since": 0 }) } else { Value::Null } },
             "wake": { "adapters": [{ "mac": "3C:7C:3F:1A:2B:4D", "media": "wired", "ipv4": "192.168.1.20", "prefix": 24, "magic": "enabled", "armed": true }], "fastStartup": true },
             "engineProblem": if has("engine") { json!("The display was turned off or removed.") } else { Value::Null },
-            "problem": if has("problem") { json!("Can't reach the dashboard. Remote Connect keeps trying every few seconds.") } else { Value::Null },
-            "dashboard": if has("unpaired") { Value::Null } else { json!("https://remote.example.com") },
+            "problem": if has("problem") { json!("Remote Server isn't running on this computer at port 5173.") } else { Value::Null },
+            "dashboard": if has("unpaired") { Value::Null } else if has("offline") && has("problem") {
+                json!("https://localhost:5173")
+            } else { json!("https://remote.example.com") },
             "dashboardFixed": false,
             "level": level,
             "levelSaved": if has("raised") { "administrative" } else { level },
@@ -111,6 +114,7 @@ impl Host for Fixture {
             "save_settings" => Some(("settings", args["settings"].clone())),
             "set_transfer_policy" => Some(("transfer", args["policy"].clone())),
             "set_permission_prompts" => Some(("permissionPrompts", args["enabled"].clone())),
+            "set_lock_screen" => Some(("lockScreen", args["enabled"].clone())),
             "set_connections" => {
                 let mut settings = self.status()["settings"].clone();
                 settings["allowConnections"] = args["enabled"].clone();
@@ -127,9 +131,8 @@ impl Host for Fixture {
             self.changed.lock().unwrap()[key] = value;
         }
         Ok(match cmd {
-            "status" | "finish_setup" | "edit_device" | "save_settings" | "set_startup" | "set_permission_prompts" | "set_transfer_policy" | "set_connections" | "set_power_permission" | "set_terminal_permission" => self.status(),
+            "status" | "finish_setup" | "edit_device" | "save_settings" | "set_startup" | "set_permission_prompts" | "set_lock_screen" | "set_transfer_policy" | "set_connections" | "set_power_permission" | "set_terminal_permission" => self.status(),
             "report" => json!(REPORT),
-            "health" => json!({ "cpu": 12, "memory": 47, "disk": 63, "uptime": 273_840 }),
             "check_update" => json!({
                 "current": "0.4.2", "buildChannel": "stable", "installable": true, "check": 1,
                 "releases": if self.has("update") { json!([{ "version": "0.5.0", "name": "Remote 0.5.0", "url": "https://example.com", "publishedAt": "2026-12-10T10:00:00Z",
@@ -139,6 +142,11 @@ impl Host for Fixture {
             "vdd_status" => json!("installed"),
             "take_pair_link" => Value::Null,
             "check_pairing_code" => json!({ "origin": "https://remote.example.com", "host": "remote.example.com", "confirmation": "x", "pinned": false }),
+            "run_checks" if self.has("offline") && self.has("problem") => json!([
+                { "id": "dashboard-tcp", "area": "Dashboard", "title": "Connect to the dashboard", "status": "fail",
+                    "detail": self.status()["problem"], "fix": { "id": "reconnect", "label": "Reconnect" } },
+                { "id": "credential", "area": "Pairing", "title": "Paired", "status": "pass", "detail": "This computer has its credential for the dashboard." },
+            ]),
             "run_checks" => json!([
                 { "id": "dashboard", "area": "link", "title": "Dashboard reachable", "status": "pass", "detail": "https://remote.example.com answered in 42 ms" },
                 { "id": "credential", "area": "link", "title": "Device credential", "status": "pass", "detail": "Saved in Windows Credential Manager" },

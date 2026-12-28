@@ -89,6 +89,60 @@ pub async fn set_helper(host: &Host, on: bool) -> Result<Status, String> {
     Ok(host.status())
 }
 
+/// Whether an administrator here allowed the lock screen to be used from elsewhere. The helper reads the same value and
+/// decides by it (helper/src/observation.rs). This is for the window and the dashboard's messages.
+pub fn lock_screen() -> bool {
+    installed() && lock_screen_value()
+}
+
+#[cfg(windows)]
+fn lock_screen_value() -> bool {
+    use windows_sys::{core::w, Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_SUBKEY_WOW6464KEY}};
+    let (mut value, mut size) = (0u32, 4u32);
+    // SAFETY: both names are NUL terminated, and the buffer is passed with its size.
+    let read = unsafe {
+        RegGetValueW(HKEY_LOCAL_MACHINE, w!(r"SOFTWARE\Remote UAC Helper"), w!("LockScreen"), RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6464KEY,
+            std::ptr::null_mut(), (&raw mut value).cast(), &mut size)
+    };
+    read == 0 && value == 1
+}
+
+#[cfg(not(windows))]
+fn lock_screen_value() -> bool {
+    false
+}
+
+/// "Use the lock screen remotely" (docs/uac.md), after one UAC prompt. Turning it on also needs a Yes at this computer, in
+/// a window nobody can reach remotely (helper/src/confirm.rs), and the helper this version came with.
+pub async fn set_lock_screen(host: &Host, on: bool) -> Result<Status, String> {
+    crate::check_local_edit(!on, host.occupied())?;
+    let sha256 = if on {
+        if !installed() { return Err("Turn on Answer Windows permission prompts remotely first.".into()); }
+        Some(HELPER_SHA256.ok_or("This build came without the helper for permission prompts.")?)
+    } else { None };
+    run_lock_screen(sha256).await?;
+    crate::log::line(if on { "remote use of the lock screen allowed" } else { "remote use of the lock screen turned off" });
+    if let Some(bridge) = host.current() { bridge.refresh(); }
+    Ok(host.status())
+}
+
+#[cfg(all(windows, not(test)))]
+async fn run_lock_screen(sha256: Option<&'static str>) -> Result<(), String> {
+    match crate::rt::spawn_blocking(move || crate::vdd::set_lock_screen(sha256)).await.map_err(|e| e.to_string())?? {
+        0 => Ok(()),
+        1223 => Err("Windows didn't get an administrator's permission, so nothing changed.".into()),
+        170 => Err("Another change is running. Try again in a moment.".into()),
+        6 => Err("The helper on this computer is from an older version. Turn Answer Windows permission prompts remotely off and on again, then try this again.".into()),
+        7 => Err("Nobody at this computer chose Yes, so nothing changed.".into()),
+        code => Err(format!("Couldn't change this setting (code {code}).")),
+    }
+}
+
+#[cfg(not(all(windows, not(test))))]
+async fn run_lock_screen(_: Option<&'static str>) -> Result<(), String> {
+    Err("Using the lock screen remotely needs Windows.".into())
+}
+
 /// The elevated step: installs from `source`, or removes the helper without one.
 #[cfg(all(windows, not(test)))]
 async fn run_installer(source: Option<String>) -> Result<(), String> {
@@ -286,6 +340,19 @@ mod tests {
         assert_eq!(shared["maxFrameBytes"], MAX_RECORD);
     }
 
+    /// The script writes what this app and the helper read, and every removal of the helper takes it away.
+    #[test]
+    fn the_lock_screen_setting_is_one_value_that_goes_with_the_helper() {
+        let (script, helper) = (include_str!("../installer-level.ps1"), include_str!("../helper/src/observation.rs"));
+        for text in [script, helper, include_str!("uac.rs")] {
+            assert!(text.contains(r"SOFTWARE\Remote UAC Helper") && text.contains("LockScreen"));
+        }
+        let remove = script.split("function Remove-Helper {").nth(1).unwrap();
+        assert_eq!(remove.lines().nth(1).unwrap().trim(), "Set-LockScreen $false", "before anything can end the script");
+        assert_eq!(script.matches("Set-LockScreen $true").count(), 1);
+        assert!(!lock_screen() || installed());
+    }
+
     #[test]
     fn the_script_checks_every_line_it_is_given() {
         let script = include_str!("../installer-level.ps1");
@@ -293,6 +360,7 @@ mod tests {
         for (name, digits) in [("hash", 64), ("device", 32), ("key", 64)] {
             assert!(script.contains(&format!("${name} -notmatch '^[0-9a-f]{{{digits}}}\\z'")), "{name}");
         }
+        assert!(script.contains(r"$src -notmatch '^[0-9a-f]{64}\z' -or -not [IO.File]::Exists($helper)"));
         assert_eq!(install_source(r"C:\a b\h.exe", "h", "d", "k"), "C:\\a b\\h.exe\nh\nd\nk");
     }
 }

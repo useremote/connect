@@ -2,6 +2,7 @@
 //! so both look the same.
 
 use crate::*;
+use crate::info::about;
 use remote_ui::kumo::components::{
     input_classes, Badge, BadgeVariant, Button, ButtonVariant, Checkbox, Field, Radio, RadioAppearance, RadioItem, Size,
 };
@@ -9,8 +10,8 @@ use remote_ui::kumo::node::{div, el, icon, span, Component, Node, States};
 use remote_ui::kumo_native::ui::{keyed, Cx};
 use remote_ui::{
     action_row, appearance_row, banner, banner_action, banner_btn, btn, button, card, control_row, destructive, dialog, dialog_actions, dialog_heading, dialog_title,
-    detail, dot, fact, format_uptime, ghost_icon, icon_button, meter, nav_row, primary, required, row, section, setting_row, thirds, title_bar, value, warning_line, with_reason,
-    Appearance, DialogSize, TitleMsgs, Tone,
+    dot, fact, format_uptime, ghost_icon, icon_button, nav_row, primary, required, row, section, setting_row, title_bar, value, warning_line, with_reason,
+    Appearance, DialogSize, TitleMsgs, Tone, UpdateState, Updates,
 };
 
 /// The same icon set, order and labels as the dashboard's Edit device dialog.
@@ -323,21 +324,32 @@ fn home(v: &HostView, cx: &mut Cx<Msg>) -> Vec<Node> {
     let mut rows = vec![fact("Status", status)];
     if let Some(d) = s.dashboard.as_deref().filter(|_| s.paired) {
         cx.selectable("dashboard-origin");
-        rows.push(fact("Dashboard", vec![keyed("dashboard-origin", span().class("min-w-0 truncate").text(d))]));
+        cx.on_click("home-unpair", Msg::UnpairOpen(true));
+        rows.push(fact("Dashboard", vec![
+            keyed("dashboard-origin", span().class("min-w-0 flex-1 truncate").text(d)),
+            btn("home-unpair", button("Unpair").size(Size::Sm)),
+        ]));
     }
     rows.extend(level_rows(v, cx, s));
     out.push(section("Connection", None, rows));
 
-    let h = &v.health;
-    let missing = if h.read { "Unknown" } else { "Measuring" };
-    let engine = if s.engine_problem.is_some() {
-        "Stopped by a problem"
-    } else if s.streaming {
-        "Streaming"
-    } else if s.running {
-        "Ready"
+    let uptime = if s.locked {
+        "Blocked".into()
+    } else if !s.paired {
+        "Not paired".into()
+    } else if !s.settings.allow_connections {
+        "Stopped".into()
+    } else if s.held {
+        "Disconnected".into()
+    } else if !s.connected {
+        "Offline".into()
+    } else if !s.running {
+        "Unavailable".into()
+    } else if let Some(seconds) = s.availability_seconds {
+        let seconds = seconds.saturating_add(v.uptime_read_at.elapsed().as_secs());
+        if seconds < 60 { "Less than a minute".into() } else { format_uptime(seconds) }
     } else {
-        "Off"
+        "Unknown".into()
     };
     let issues = v.issues();
     let tests = match issues {
@@ -351,12 +363,7 @@ fn home(v: &HostView, cx: &mut Cx<Msg>) -> Vec<Node> {
         "This computer",
         None,
         vec![
-            thirds(vec![meter("CPU", h.cpu, missing), meter("Memory", h.memory, missing), meter("Disk", h.disk, missing)]),
-            thirds(vec![
-                detail("Streaming engine", engine),
-                detail("Running for", h.uptime.map_or_else(|| missing.to_string(), format_uptime)),
-                detail("Version", v.installed.clone()),
-            ]),
+            fact("Uptime", vec![text(uptime)]),
             nav_row(cx, "open-diagnostics", "Diagnostics", &tests, issues.map(|n| n == 0), Msg::ChecksOpen(true)),
         ],
     ));
@@ -388,65 +395,33 @@ fn format_date(iso: &str) -> Option<String> {
     Some(format!("{} {d}, {y}", M.get(mo.checked_sub(1)?)?))
 }
 
-fn updates_section(v: &HostView, cx: &mut Cx<Msg>) -> Node {
+/// The section both apps share, with what the last check found.
+fn updates(v: &HostView, cx: &mut Cx<Msg>, s: &Status) -> Node {
     let u = &v.updates;
-    let releases = v.releases();
-    let error = if releases.is_empty() { u.check.as_ref().and_then(|c| c.error.clone()).unwrap_or_default() } else { String::new() };
-    let state: Node = if !error.is_empty() {
-        warning_line(&error)
-    } else if let Some(r) = releases.first() {
-        span()
-            .class("flex items-center gap-2 text-sm font-medium text-kumo-default")
-            .child(icon("arrow-circle-up").class("text-kumo-brand"))
-            .text(format!("Remote Connect {} is available", r.version))
-            .into()
+    let state = if let Some(r) = v.releases().first() {
+        UpdateState::Available(&r.version)
     } else if let Some(c) = &u.check {
-        span()
-            .class("flex items-center gap-2 text-sm font-medium text-kumo-default")
-            .child(if c.blocked.is_some() { icon("warning-circle").class("text-kumo-warning") } else { icon("check-circle").class("text-kumo-success") })
-            .text(c.blocked.clone().unwrap_or_else(|| "Up to date".into()))
-            .into()
+        c.error.as_deref().or(c.blocked.as_deref()).map_or(UpdateState::Newest, UpdateState::Problem)
+    } else if u.checking {
+        UpdateState::Checking
     } else {
-        span().class("text-sm text-kumo-subtle").text("Checking").into()
+        UpdateState::Unchecked
     };
-    let build = v
-        .status
-        .as_ref()
-        .map(|s| s.build_channel.clone())
-        .filter(|c| !c.is_empty())
-        .or_else(|| u.check.as_ref().and_then(|c| c.build_channel.clone()))
-        .unwrap_or_else(|| "development".into());
-    let version = if !v.installed.is_empty() { Some(v.installed.clone()) } else { u.check.as_ref().map(|c| c.current.clone()) };
-    let mut actions: Vec<Node> = vec![div().class("min-w-0 flex-1 py-1").child(state).into()];
-    actions.extend(u.checked_at.map(|t| value(format!("Checked at {}", format_clock(t))).into()));
-    if !releases.is_empty() {
-        cx.on_click("view-notes", Msg::LogOpen(true));
-        actions.push(btn("view-notes", button("View update")));
-    } else if let Some(d) = v.downgrade() {
-        cx.on_click("downgrade", Msg::DowngradeOpen(true));
-        actions.push(btn("downgrade", button(&format!("Install {} from {}", d.version, channel_label(d.channel.as_deref().unwrap_or("stable"))))));
-    }
-    cx.on_click("check-updates", Msg::CheckNow);
-    cx.tooltip("check-updates", "Check for updates");
-    actions.push(btn("check-updates", secondary_square("arrow-clockwise", "Check for updates").loading(u.checking).disabled(u.checking).class("cursor-default")));
-    section(
-        "Updates",
-        None,
-        vec![
-            fact(
-                "Version",
-                vec![span()
-                    .class("inline-flex flex-wrap items-center gap-2")
-                    .child(match version {
-                        Some(v) if !v.is_empty() => text(v),
-                        _ => span().class("text-kumo-subtle").text("Unknown").into(),
-                    })
-                    .child_opt((build != "stable").then(|| Badge::new(channel_label(&build)).variant(BadgeVariant::Info).render()))
-                    .into()],
-            ),
-            control_row(actions),
-        ],
-    )
+    // Off could hide an update from the person here, so not while someone is connected.
+    let stopped = v.held_back(s.settings.check_updates).then_some(NOT_NOW);
+    let section = Updates {
+        version: &v.installed,
+        badge: (s.build_channel != "stable").then(|| channel_label(&s.build_channel)),
+        state,
+        checked_at: u.checked_at.map(|t| (format_clock(t), u.checked.map_or_else(Default::default, |c| c.elapsed()))),
+        checking: u.checking,
+        check: Msg::CheckNow,
+        action: ("View update", Msg::LogOpen(true)),
+        automatic: s.settings.check_updates,
+        toggle: Msg::AutoUpdate,
+        stopped,
+    };
+    remote_ui::updates_section(cx, section, about)
 }
 
 // ------------------------------------------------------------------ settings
@@ -456,7 +431,8 @@ fn updates_section(v: &HostView, cx: &mut Cx<Msg>) -> Node {
 #[allow(clippy::too_many_arguments)]
 fn toggle(v: &HostView, cx: &mut Cx<Msg>, key: &str, label: &str, checked: bool, grants: bool, stopped: Option<&str>, msg: Msg) -> Node {
     let why = stopped.or_else(|| v.held_back(checked != grants).then_some(OCCUPIED));
-    setting_row(cx, key, label, None, checked, why, msg)
+    let row = setting_row(cx, key, label, None, checked, why, msg);
+    about(cx, key, row)
 }
 
 fn settings(v: &HostView, cx: &mut Cx<Msg>) -> Vec<Node> {
@@ -464,9 +440,15 @@ fn settings(v: &HostView, cx: &mut Cx<Msg>) -> Vec<Node> {
     let st = &s.settings;
     let general = vec![
         toggle(v, cx, "startup", "Start with Windows", s.startup, true, None, Msg::Startup),
-        setting_row(cx, "keep-awake", "Keep this computer awake while plugged in", None, st.keep_awake, None, Msg::KeepAwake),
+        {
+            let row = setting_row(cx, "keep-awake", "Keep this computer awake while plugged in", None, st.keep_awake, None, Msg::KeepAwake);
+            about(cx, "keep-awake", row)
+        },
         toggle(v, cx, "notify", "Tell me when someone connects", st.notify_viewers, false, None, Msg::Notify),
-        appearance_row(cx, Appearance::parse(&st.appearance), Msg::Appearance),
+        {
+            let row = appearance_row(cx, Appearance::parse(&st.appearance), Msg::Appearance);
+            about(cx, "appearance", row)
+        },
     ];
 
     let view_only = s.level == "view";
@@ -474,6 +456,7 @@ fn settings(v: &HostView, cx: &mut Cx<Msg>) -> Vec<Node> {
     let t = &s.transfer;
     let (clipboard, files) = (way(t.clipboard_in, t.clipboard_out), way(t.files_in, t.files_out));
     let mut people: Vec<Node> = prompts_row(v, cx, s).into_iter().collect();
+    people.extend(lock_screen_row(v, cx, s));
     people.push(toggle(
         v,
         cx,
@@ -489,22 +472,8 @@ fn settings(v: &HostView, cx: &mut Cx<Msg>) -> Vec<Node> {
     people.push(toggle(v, cx, "files", "Send and receive files", files != "off" && !view_only, true, off, Msg::Files(other(files))));
 
     let mut out = vec![section("General", None, general), section("People who connect", None, people)];
-    if s.paired {
-        cx.on_click("unpair", Msg::UnpairOpen(true));
-        out.push(section(
-            "Pairing",
-            None,
-            vec![action_row(
-                if s.temporary { "Paired for a limited time" } else { "Paired" },
-                paired_with(cx, s),
-                vec![btn("unpair", button("Unpair").icon("link-break"))],
-            )],
-        ));
-    }
-    out.push(updates_section(v, cx));
-    cx.on_click("advanced", Msg::Advanced);
-    let (label, caret) = if v.advanced { ("Hide advanced settings", "caret-up") } else { ("Show advanced settings", "caret-down") };
-    out.push(div().child(btn("advanced", button(label).icon(caret))).into());
+    out.push(updates(v, cx, s));
+    out.push(remote_ui::advanced_button(cx, v.advanced, Msg::Advanced));
     if v.advanced {
         out.extend(advanced(v, cx, s, clipboard, files, view_only));
     }
@@ -535,12 +504,12 @@ fn advanced(v: &HostView, cx: &mut Cx<Msg>, s: &Status, clipboard: &str, files: 
     ];
     // Going from both ways to one allows less. Any other change could allow more.
     let ways: [(&str, &str, &str, fn(&'static str) -> Msg); 2] =
-        [("clipboard-way", "Copy and paste", clipboard, Msg::Clipboard), ("files-way", "Files", files, Msg::Files)];
+        [("clipboard-way", "Direction of copy and paste", clipboard, Msg::Clipboard), ("files-way", "Direction of files", files, Msg::Files)];
     for (key, label, now, msg) in ways {
         if now != "off" && !view_only {
             let options = [("both", "Both ways"), ("in", "To this computer"), ("out", "From this computer")];
             let pick = segmented(cx, key, label, &options, now, |_| s.occupied && now != "both", OCCUPIED, msg);
-            allowed.push(action_row(label, None, vec![pick]));
+            allowed.push(about(cx, key, remote_ui::choice_row(label, pick)));
         }
     }
     let terminal = s.terminal.as_ref();
@@ -572,7 +541,10 @@ fn advanced(v: &HostView, cx: &mut Cx<Msg>, s: &Status, clipboard: &str, files: 
     };
     let displays = vec![
         toggle(v, cx, "virtual-displays", "Let the dashboard add virtual displays", vd.dashboard, true, stopped, Msg::VdToggle),
-        driver_row(v, cx, s),
+        {
+            let row = driver_row(v, cx, s);
+            about(cx, "driver", row)
+        },
     ];
 
     let keys = st.lock_shortcut.as_deref();
@@ -596,28 +568,10 @@ fn advanced(v: &HostView, cx: &mut Cx<Msg>, s: &Status, clipboard: &str, files: 
         let set = if keys.is_some() { "Change" } else { "Set" };
         shortcut.push(unless_occupied(cx, s, "shortcut", set, button(set), Msg::ShortcutRecord(true)));
     }
-    let computer = vec![
-        action_row(
-            "Shortcut to block all connections",
-            Some(value(if v.recording { "Ctrl or Alt with a letter or number" } else { keys.unwrap_or("Not set") }).into()),
-            shortcut,
-        ),
-        action_row("Wake from the dashboard", Some(wakes(cx, s.wake.as_ref())), vec![]),
-        action_row(
-            "Update channel",
-            None,
-            vec![segmented(
-                cx,
-                "channel",
-                "Update channel",
-                &[("stable", "Stable"), ("dev", "Dev")],
-                if st.update_channel.is_empty() { "stable" } else { &st.update_channel },
-                |_| s.occupied,
-                NOT_NOW,
-                |c| Msg::Channel(c.to_string()),
-            )],
-        ),
-    ];
+    let keys = value(if v.recording { "Ctrl or Alt with a letter or number" } else { keys.unwrap_or("Not set") });
+    let shortcut = action_row("Shortcut to block all connections", Some(keys.into()), shortcut);
+    let wake = action_row("Wake from the dashboard", Some(wakes(cx, s.wake.as_ref())), vec![]);
+    let computer = vec![about(cx, "shortcut", shortcut), about(cx, "wake", wake)];
     vec![section("Also allowed", None, allowed), section("Virtual displays", None, displays), section("This computer", None, computer)]
 }
 
@@ -661,7 +615,8 @@ fn wakes(cx: &mut Cx<Msg>, wake: Option<&WakeStatus>) -> Node {
             .attr("aria-label", says)
             .class("flex shrink-0 items-center gap-1.5 rounded text-sm text-kumo-subtle outline-none focus-visible:ring-2 focus-visible:ring-kumo-brand")
             .text(says)
-            .child(icon("info").class("size-4")),
+            // Not the icon of the button beside the name.
+            .child(icon("warning-circle").class("size-4")),
     )
 }
 
@@ -794,7 +749,22 @@ fn prompts_row(v: &HostView, cx: &mut Cx<Msg>, s: &Status) -> Option<Node> {
         cx.tooltip("prompts-state", tip);
         keyed("prompts-state", span().class("inline-flex shrink-0").child(Badge::new(state).variant(BadgeVariant::Warning).render()))
     });
-    Some(setting_row(cx, "prompts", "Answer Windows permission prompts remotely", state, on, stopped, Msg::Prompts))
+    let row = setting_row(cx, "prompts", "Answer Windows permission prompts remotely", state, on, stopped, Msg::Prompts);
+    Some(about(cx, "prompts", row))
+}
+
+/// Remote use of the lock screen, which goes through the same helper and needs it first.
+fn lock_screen_row(v: &HostView, cx: &mut Cx<Msg>, s: &Status) -> Option<Node> {
+    if s.level != "administrative" || !s.permission_prompts {
+        return None;
+    }
+    let stopped = if v.busy == Some(Busy::LockScreen) {
+        Some("Waiting for Windows.")
+    } else {
+        v.held_back(!s.lock_screen).then_some(OCCUPIED)
+    };
+    let row = setting_row(cx, "lock-screen", "Use the lock screen remotely", None, s.lock_screen, stopped, Msg::LockScreen);
+    Some(about(cx, "lock-screen", row))
 }
 
 /// What was tested and how it went: what needs attention first, then the rest.
@@ -966,22 +936,6 @@ fn dialogs(v: &HostView, cx: &mut Cx<Msg>) -> Vec<Node> {
     if u.log_open {
         out.push(update_log(v, cx));
     }
-    if u.downgrade_open {
-        let d = v.downgrade();
-        cx.on_click("downgrade-cancel", Msg::DowngradeOpen(false));
-        cx.on_click("downgrade-install", Msg::InstallDowngrade);
-        out.push(dialog(
-            cx,
-            "downgrade-dialog",
-            DialogSize::Base,
-            DIALOG,
-            Some(Msg::DowngradeOpen(false)),
-            vec![
-                dialog_heading(&format!("Install the older version{}?", d.map_or(String::new(), |d| format!(" {}", d.version))), occupied.then(|| text(RESTARTS))),
-                dialog_actions(vec![btn("downgrade-cancel", button("Cancel")), btn("downgrade-install", primary("Install").loading(u.installing))]),
-            ],
-        ));
-    }
     if u.confirm_open {
         let latest = u.shown.first();
         cx.on_click("confirm-cancel", Msg::ConfirmOpen(false));
@@ -1105,6 +1059,9 @@ fn dialogs(v: &HostView, cx: &mut Cx<Msg>) -> Vec<Node> {
                 dialog_actions(vec![btn("unpair-cancel", button("Cancel")), btn("unpair-confirm", destructive("Unpair").loading(v.busy == Some(Busy::Unpair)))]),
             ],
         ));
+    }
+    if let Some(info) = v.info.and_then(info::find) {
+        out.push(remote_ui::info_dialog(cx, info, Msg::Info(None)));
     }
     // Above everything else: someone waits for the answer, and time runs out.
     if let Some(p) = &v.consent.prompt {

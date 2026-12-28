@@ -88,4 +88,21 @@ test('a link opens with a helper, holds the lease and sends input', () => {
   link.input('move 1 2');
   assert.deepEqual(heard.map(b => [...b.subarray(0, 2)]), [[uac.messages.ping, 0], [uac.messages.ping, 1], [uac.messages.input, 0]]);
   assert.deepEqual(heard[2]!.subarray(17), Buffer.from('\xffmove 1 2', 'latin1'));
+
+  // The lock screen: asked for only once the helper says it may be used, confirmed for each picture, typed on by its id.
+  const { ping, refused, lock, seen, closed, input } = uac.messages;
+  const say = (...body: (Buffer | string)[]) => link.receive(channel!.seal(Buffer.concat(body.map(b => Buffer.from(b as string))), 10_000n));
+  const id = Buffer.alloc(16, 7);
+  heard.length = 0;
+  say(Buffer.of(refused), Buffer.alloc(16), Buffer.of(uac.lockNotice | 1));
+  link.ping();
+  say(Buffer.of(lock), id, 'picture');
+  assert.deepEqual([link.lock?.id, link.lock?.picture.toString()], [id, 'picture']);
+  link.input('down 49', id);
+  assert.deepEqual(heard.map(b => [...b.subarray(0, 2)]), [[ping, uac.lockPing], [seen, 7], [input, 7]]);
+  say(Buffer.of(closed), id, Buffer.of(0));
+  say(Buffer.of(refused), Buffer.alloc(16), Buffer.of(uac.lockNotice));
+  link.ping();
+  assert.ok(!link.lock);
+  assert.deepEqual([...heard.at(-1)!], [ping, 1]);
 });

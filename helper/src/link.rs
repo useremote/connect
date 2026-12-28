@@ -4,6 +4,9 @@
 //! Only the server's ping in that context activates it, and it must repeat: without one for ALIVE_MS everything the
 //! link allowed ends. A ping also says whether an Administrative session is running, which is the lease its input
 //! needs. The relay in between can delay or drop records, never read, forge or repeat them.
+//!
+//! The lock screen is separate. Only while an administrator of this computer allows it does the helper tell the server
+//! about it, and only a server that knows it asks for it (docs/uac-internals.md).
 
 use crate::{
     action::{Action, Held},
@@ -22,6 +25,13 @@ pub const INPUT: u8 = 5;
 pub const PROMPT: u8 = 6;
 pub const CLOSED: u8 = 7;
 pub const REFUSED: u8 = 8;
+pub const LOCK: u8 = 9;
+pub const SEEN: u8 = 10;
+
+/// In a refusal of no prompt at all, which older servers skip: whether the lock screen may be used, in the lowest bit.
+pub const LOCK_NOTICE: u8 = 0x80;
+/// A ping with a lease from a server that shows the lock screen. Older helpers know only 0 and 1.
+pub const LOCK_PING: u8 = 3;
 
 /// How long a prompt can be answered from elsewhere.
 pub const PROMPT_MS: u64 = 120_000;
@@ -74,6 +84,12 @@ pub enum Event {
     Closed {
         target: Target,
     },
+    /// The computer is locked, and this is what its screen shows.
+    Locked {
+        picture: Vec<u8>,
+    },
+    /// Unlocked, or the lock screen can't be shown any more.
+    LockOver,
 }
 
 /// The real desktop. Every call checks what is on screen again right before it acts.
@@ -87,6 +103,12 @@ pub trait Desktop {
     fn live(&mut self, on: bool);
     /// Lets go of whatever of these is still down. False when the ordinary desktop couldn't take that yet.
     fn release(&mut self, held: &[Action]) -> bool;
+    /// Whether an administrator of this computer allows the lock screen to be used from elsewhere.
+    fn lock_allowed(&mut self) -> bool;
+    /// Whether to show the lock screen while the computer is locked. Turned off, whatever it holds down is let go.
+    fn watch_lock(&mut self, on: bool);
+    /// One event for the lock screen that is shown, of no use once the lease ends in this many milliseconds.
+    fn lock_input(&mut self, action: Action, lease_ms: u64);
 }
 
 struct Prompt {
@@ -96,6 +118,15 @@ struct Prompt {
     picture: Vec<u8>,
     expires: u64,
     answered: bool,
+}
+
+/// One time the computer is locked. Input names it, so nothing typed for it can reach what comes after.
+struct Lock {
+    id: Context,
+    /// A picture left and the server hasn't said it arrived, so a slow connection never queues old ones.
+    sent: bool,
+    /// The newest picture that waits for that.
+    next: Option<Vec<u8>>,
 }
 
 pub struct Link<'a, D> {
@@ -109,6 +140,12 @@ pub struct Link<'a, D> {
     lease_until: u64,
     live: bool,
     prompt: Option<Prompt>,
+    /// The server asked for the lock screen in its last ping.
+    lock_wanted: bool,
+    /// The lock screen may be shown and used now: lease, server and this computer's setting agree.
+    lock_on: bool,
+    lock_told: bool,
+    lock: Option<Lock>,
     held: Held,
     /// Releases the ordinary desktop hasn't confirmed: it may have been covered by a prompt or the lock screen.
     letting_go: Vec<Action>,
@@ -129,6 +166,10 @@ impl<'a, D: Desktop> Link<'a, D> {
             lease_until: 0,
             live: false,
             prompt: None,
+            lock_wanted: false,
+            lock_on: false,
+            lock_told: false,
+            lock: None,
             held: Held::default(),
             letting_go: Vec::new(),
             release_at: None,
@@ -167,15 +208,17 @@ impl<'a, D: Desktop> Link<'a, D> {
         let message = channel.open(record, now)?;
         let (op, body) = message.split_first().ok_or(Error::Size)?;
         match (*op, body) {
-            (PING, [lease @ (0 | 1)]) => {
+            (PING, [lease @ (0 | 1 | LOCK_PING)]) => {
                 if fresh {
                     self.active = self.pending.take().map(|(_, channel)| channel);
                 }
                 self.alive_until = now + ALIVE_MS;
-                self.lease_until = if *lease == 1 { self.alive_until } else { 0 };
+                self.lease_until = if *lease == 0 { 0 } else { self.alive_until };
+                self.lock_wanted = *lease == LOCK_PING;
                 self.follow_lease(now);
                 let pong = [&[PONG][..], &now.to_be_bytes()].concat();
                 let mut frames = vec![self.seal(&pong, now)?];
+                frames.extend(self.follow_lock(now)?);
                 if fresh && self.prompt.is_some() {
                     frames.push(self.prompt_message(now)?);
                 }
@@ -195,6 +238,10 @@ impl<'a, D: Desktop> Link<'a, D> {
                 }
                 _ => Err(Error::Size),
             },
+            (SEEN, body) => match split_id(body)? {
+                (id, []) => self.seen(id, now),
+                _ => Err(Error::Size),
+            },
             _ => Err(Error::Context),
         }
     }
@@ -209,6 +256,7 @@ impl<'a, D: Desktop> Link<'a, D> {
             self.reset(now);
         }
         self.follow_lease(now);
+        frames.extend(self.follow_lock(now)?);
         if self.prompt.as_ref().is_some_and(|p| now >= p.expires) {
             frames.extend(self.close(3, now)?);
         }
@@ -224,17 +272,91 @@ impl<'a, D: Desktop> Link<'a, D> {
         self.active = None;
         self.alive_until = 0;
         self.lease_until = 0;
+        self.lock_wanted = false;
+        self.lock_told = false;
         self.follow_lease(now);
     }
 
     fn follow_lease(&mut self, now: u64) {
         let live = now < self.lease_until;
+        let lock_on = live && self.lock_wanted && self.desktop.lock_allowed();
+        if self.lock_on != lock_on {
+            self.lock_on = lock_on;
+            self.desktop.watch_lock(lock_on);
+            if !lock_on && self.lock.is_some() {
+                self.release(now);
+            }
+        }
         if self.live != live {
             self.live = live;
             self.desktop.live(live);
             if !live {
                 self.release(now);
             }
+        }
+    }
+
+    /// Tells the server what this computer allows, and that a lock screen it may not use any more is over.
+    fn follow_lock(&mut self, now: u64) -> Result<Frames, Error> {
+        let mut frames = vec![];
+        if !self.lock_on {
+            frames.extend(self.close_lock(now)?);
+        }
+        let allowed = self.desktop.lock_allowed();
+        if self.active.is_some() && self.lock_told != allowed {
+            self.lock_told = allowed;
+            let notice = LOCK_NOTICE | u8::from(allowed);
+            frames.push(self.seal_id(REFUSED, Context::default(), notice, now)?);
+        }
+        Ok(frames)
+    }
+
+    fn locked(&mut self, picture: Vec<u8>, now: u64) -> Result<Frames, Error> {
+        if !self.lock_on || picture.is_empty() || picture.len() > MAX_PICTURE {
+            return Ok(vec![]);
+        }
+        let mut frames = vec![];
+        if self.lock.is_none() {
+            // Whatever was held belongs to the screen before.
+            frames.extend(self.close(0, now)?);
+            self.release(now);
+            self.lock = Some(Lock {
+                id: random()?,
+                sent: false,
+                next: None,
+            });
+        }
+        self.lock.as_mut().unwrap().next = Some(picture);
+        frames.extend(self.lock_message(now)?);
+        Ok(frames)
+    }
+
+    fn seen(&mut self, id: Context, now: u64) -> Result<Frames, Error> {
+        match &mut self.lock {
+            Some(lock) if lock.id == id => lock.sent = false,
+            _ => return Ok(vec![]),
+        }
+        self.lock_message(now)
+    }
+
+    fn lock_message(&mut self, now: u64) -> Result<Frames, Error> {
+        let Some(lock) = self.lock.as_mut().filter(|lock| !lock.sent) else {
+            return Ok(vec![]);
+        };
+        let Some(picture) = lock.next.take() else {
+            return Ok(vec![]);
+        };
+        lock.sent = true;
+        let message = [&[LOCK][..], &lock.id, &picture].concat();
+        Ok(vec![self.seal(&message, now)?])
+    }
+
+    fn close_lock(&mut self, now: u64) -> Result<Frames, Error> {
+        match self.lock.take() {
+            Some(lock) if self.active.is_some() => {
+                Ok(vec![self.seal_id(CLOSED, lock.id, 0, now)?])
+            }
+            _ => Ok(vec![]),
         }
     }
 
@@ -285,7 +407,15 @@ impl<'a, D: Desktop> Link<'a, D> {
         if now >= self.lease_until {
             return;
         }
+        if let Some(lock) = &self.lock {
+            // Asked again here, since the setting may have been turned off since the last ping.
+            let allowed = self.lock_on && lock.id == id && self.desktop.lock_allowed();
+            if !allowed || matches!(action, Action::Relative(..)) {
+                return;
+            }
+        }
         let target = match &self.prompt {
+            _ if self.lock.is_some() => None,
             None if id == Context::default() => None,
             Some(p)
                 if p.id == id && now < p.expires && !matches!(action, Action::Relative(..)) =>
@@ -308,7 +438,11 @@ impl<'a, D: Desktop> Link<'a, D> {
         // Pressed again: an earlier release must not end this press.
         let held = self.held.releases();
         self.letting_go.retain(|release| !held.contains(release));
-        self.desktop.input(target, display, action);
+        if self.lock.is_some() {
+            self.desktop.lock_input(action, self.lease_until - now);
+        } else {
+            self.desktop.input(target, display, action);
+        }
     }
 
     fn event(&mut self, event: Event, now: u64) -> Result<Frames, Error> {
@@ -320,6 +454,7 @@ impl<'a, D: Desktop> Link<'a, D> {
                 mut picture,
             } => {
                 let mut frames = self.close(0, now)?;
+                frames.extend(self.close_lock(now)?);
                 self.release(now);
                 if picture.len() > MAX_PICTURE {
                     picture.clear();
@@ -363,6 +498,11 @@ impl<'a, D: Desktop> Link<'a, D> {
             Event::Closed { target } if known == Some(target) => {
                 self.release(now);
                 self.close(0, now)
+            }
+            Event::Locked { picture } => self.locked(picture, now),
+            Event::LockOver if self.lock.is_some() => {
+                self.release(now);
+                self.close_lock(now)
             }
             _ => Ok(vec![]),
         }
@@ -430,6 +570,9 @@ mod tests {
         input: Vec<(Option<Target>, Option<u8>, Action)>,
         released: Vec<Action>,
         refuse_release: bool,
+        allow_lock: bool,
+        watching: bool,
+        lock_input: Vec<Action>,
     }
 
     impl Desktop for Fake {
@@ -448,6 +591,16 @@ mod tests {
                 self.released.extend_from_slice(held);
             }
             !self.refuse_release
+        }
+        fn lock_allowed(&mut self) -> bool {
+            self.allow_lock
+        }
+        fn watch_lock(&mut self, on: bool) {
+            self.watching = on;
+        }
+        fn lock_input(&mut self, action: Action, lease_ms: u64) {
+            assert!((1..=ALIVE_MS).contains(&lease_ms));
+            self.lock_input.push(action);
         }
     }
 
@@ -538,8 +691,11 @@ mod tests {
         let messages = serde_json::json!({
             "hello": HELLO, "ping": PING, "pong": PONG, "answer": ANSWER,
             "input": INPUT, "prompt": PROMPT, "closed": CLOSED, "refused": REFUSED,
+            "lock": LOCK, "seen": SEEN,
         });
         assert_eq!(uac["messages"], messages);
+        assert_eq!(uac["lockNotice"], LOCK_NOTICE);
+        assert_eq!(uac["lockPing"], LOCK_PING);
     }
 
     #[test]
@@ -767,5 +923,201 @@ mod tests {
         assert_eq!(link.desktop.released, [Action::Button(1, false)]);
         let late = channel.0.seal(&[PING, 1], u64::MAX).unwrap();
         assert_eq!(link.receive(&late, 2 + ALIVE_MS), Err(Error::Context));
+    }
+
+    fn locked(picture: &[u8]) -> Event {
+        Event::Locked {
+            picture: picture.to_vec(),
+        }
+    }
+
+    fn lock_id(message: &[u8], picture: &[u8]) -> Context {
+        assert_eq!((message[0], &message[17..]), (LOCK, picture));
+        message[1..17].try_into().unwrap()
+    }
+
+    fn notice(on: u8) -> Vec<u8> {
+        with_id(REFUSED, DESKTOP, &[LOCK_NOTICE | on])
+    }
+
+    /// A link that shows the lock screen, and the id of that.
+    fn lock_screen<'s>(link: &mut Link<Fake>, server: &'s Peer) -> (Server<'s>, Context) {
+        link.desktop.allow_lock = true;
+        let (mut channel, read) = connect(link, server, LOCK_PING, 1);
+        assert_eq!(read, [notice(1)]);
+        link.desktop.events.push_back(locked(b"one"));
+        let id = lock_id(&channel.tick(link, 2)[0], b"one");
+        (channel, id)
+    }
+
+    #[test]
+    fn the_lock_screen_needs_the_setting_the_lease_and_a_server_that_knows_it() {
+        let (helper, server) = peers();
+        for (allowed, ping, shown) in [
+            (false, LOCK_PING, false),
+            (true, 0, false),
+            (true, 1, false),
+            (true, LOCK_PING, true),
+        ] {
+            let mut link = Link::new(&helper, [0; 32], Fake::default());
+            link.desktop.allow_lock = allowed;
+            let (mut channel, read) = connect(&mut link, &server, ping, 1);
+            // A computer that doesn't allow it says nothing at all, like a helper that never heard of it.
+            assert_eq!(read, if allowed { vec![notice(1)] } else { vec![] });
+            assert_eq!(link.desktop.watching, shown, "{allowed} {ping}");
+            link.desktop.events.push_back(locked(b"one"));
+            let read = channel.tick(&mut link, 2);
+            assert_eq!(read.len(), usize::from(shown), "{allowed} {ping}");
+            channel.send(&mut link, line([7; 16], "down 65"), 3);
+            assert!(link.desktop.lock_input.is_empty(), "not its id");
+        }
+        // Without a link nothing is watched and no picture is kept.
+        let mut link = Link::new(&helper, [0; 32], Fake::default());
+        link.desktop.allow_lock = true;
+        link.desktop.events.push_back(locked(b"one"));
+        assert!(link.tick(1).unwrap().is_empty());
+        assert!(!link.desktop.watching && link.lock.is_none());
+    }
+
+    #[test]
+    fn only_known_pings_are_accepted() {
+        let (helper, server) = peers();
+        for ping in [&[PING, 2][..], &[PING, 4], &[PING, 3, 0], &[PING]] {
+            let mut link = Link::new(&helper, [0; 32], Fake::default());
+            let (mut channel, _) = connect(&mut link, &server, 1, 1);
+            let record = channel.0.seal(ping, 100).unwrap();
+            assert_eq!(link.receive(&record, 2), Err(Error::Context), "{ping:?}");
+        }
+    }
+
+    #[test]
+    fn lock_screen_input_is_bound_to_one_lock() {
+        let (helper, server) = peers();
+        let mut link = Link::new(&helper, [0; 32], Fake::default());
+        let (mut channel, first) = lock_screen(&mut link, &server);
+        for (id, text) in [
+            (DESKTOP, "down 65"),
+            ([5; 16], "down 66"),
+            (first, "relative 1 1"),
+            (first, "up 67"),
+            (first, "down 49"),
+        ] {
+            channel.send(&mut link, line(id, text), 3);
+        }
+        assert_eq!(link.desktop.lock_input, [Action::Key(49, true)]);
+        assert!(link.desktop.input.is_empty(), "nothing for the ordinary desktop");
+
+        // The same record again, as a relay could try.
+        let press = channel.0.seal(&line(first, "down 50"), 100).unwrap();
+        link.receive(&press, 4).unwrap();
+        assert_eq!(link.receive(&press, 4), Err(Error::Sequence));
+        assert_eq!(link.desktop.lock_input.len(), 2);
+
+        // Unlocked with keys down: they go up, and what was still on its way reaches nothing.
+        link.desktop.events.push_back(Event::LockOver);
+        assert_eq!(
+            channel.tick(&mut link, 5),
+            [with_id(CLOSED, first, &[0])]
+        );
+        assert_eq!(
+            link.desktop.released,
+            [Action::Key(49, false), Action::Key(50, false)]
+        );
+        for text in ["down 13", "up 49"] {
+            channel.send(&mut link, line(first, text), 6);
+        }
+        assert_eq!(link.desktop.lock_input.len(), 2);
+        assert!(link.desktop.input.is_empty());
+        channel.send(&mut link, line(DESKTOP, "down 65"), 7);
+        assert_eq!(link.desktop.input.len(), 1);
+
+        // Locked again with that key down: another lock, with an id of its own.
+        link.desktop.released.clear();
+        link.desktop.events.push_back(locked(b"two"));
+        let second = lock_id(&channel.tick(&mut link, 8)[0], b"two");
+        assert_ne!(first, second);
+        assert_eq!(link.desktop.released, [Action::Key(65, false)]);
+        channel.send(&mut link, line(first, "down 51"), 9);
+        assert_eq!(link.desktop.lock_input.len(), 2);
+    }
+
+    #[test]
+    fn the_lock_screen_ends_with_the_setting_the_lease_or_silence() {
+        let (helper, server) = peers();
+        for how in ["setting", "lease", "older ping", "silence", "relay"] {
+            let mut link = Link::new(&helper, [0; 32], Fake::default());
+            let (mut channel, id) = lock_screen(&mut link, &server);
+            channel.send(&mut link, line(id, "down 16"), 3);
+            let over = with_id(CLOSED, id, &[0]);
+            match how {
+                "setting" => {
+                    link.desktop.allow_lock = false;
+                    // At once, before anything else is noticed.
+                    channel.send(&mut link, line(id, "down 49"), 4);
+                    assert_eq!(channel.tick(&mut link, 5), [over, notice(0)]);
+                }
+                "lease" | "older ping" => {
+                    let ping = u8::from(how == "older ping");
+                    assert_eq!(channel.send(&mut link, vec![PING, ping], 4)[1..], [over]);
+                }
+                "silence" => drop(link.tick(1 + ALIVE_MS).unwrap()),
+                _ => {
+                    link.reset(4);
+                    link.tick(5).unwrap();
+                }
+            }
+            assert!(!link.desktop.watching && link.lock.is_none(), "{how}");
+            assert_eq!(link.desktop.lock_input, [Action::Key(16, true)], "{how}");
+            assert_eq!(link.desktop.released, [Action::Key(16, false)], "{how}");
+            link.desktop.events.push_back(locked(b"late"));
+            assert!(link.tick(6 + ALIVE_MS).unwrap().is_empty(), "{how}");
+        }
+    }
+
+    #[test]
+    fn a_slow_connection_gets_the_newest_picture() {
+        let (helper, server) = peers();
+        let mut link = Link::new(&helper, [0; 32], Fake::default());
+        let (mut channel, id) = lock_screen(&mut link, &server);
+        link.desktop
+            .events
+            .extend([locked(b"two"), locked(b"three"), locked(&[])]);
+        assert!(channel.tick(&mut link, 3).is_empty());
+        assert!(
+            channel
+                .send(&mut link, with_id(SEEN, [5; 16], &[]), 4)
+                .is_empty()
+        );
+        let read = channel.send(&mut link, with_id(SEEN, id, &[]), 5);
+        assert_eq!(lock_id(&read[0], b"three"), id);
+        assert!(
+            channel
+                .send(&mut link, with_id(SEEN, id, &[]), 6)
+                .is_empty()
+        );
+        let big = vec![0; MAX_PICTURE + 1];
+        link.desktop.events.extend([locked(&big), locked(b"four")]);
+        assert_eq!(lock_id(&channel.tick(&mut link, 7)[0], b"four"), id);
+    }
+
+    #[test]
+    fn a_prompt_and_the_lock_screen_replace_each_other() {
+        let (helper, server) = peers();
+        let mut link = Link::new(&helper, [0; 32], Fake::default());
+        link.desktop.allow_lock = true;
+        let (mut channel, _) = connect(&mut link, &server, LOCK_PING, 1);
+        link.desktop.events.push_back(opened(TARGET, Kind::Other));
+        let prompt = prompt_id(&channel.tick(&mut link, 2)[0]);
+        link.desktop.events.push_back(locked(b"one"));
+        let read = channel.tick(&mut link, 3);
+        assert_eq!(read[0], with_id(CLOSED, prompt, &[0]));
+        let lock = lock_id(&read[1], b"one");
+        channel.send(&mut link, line(prompt, "down 65"), 4);
+        assert!(link.desktop.input.is_empty() && link.desktop.lock_input.is_empty());
+        link.desktop.events.push_back(opened(TARGET, Kind::Other));
+        let read = channel.tick(&mut link, 5);
+        assert_eq!(read[0], with_id(CLOSED, lock, &[0]));
+        channel.send(&mut link, line(prompt_id(&read[1]), "down 65"), 6);
+        assert_eq!(link.desktop.input.len(), 1);
     }
 }

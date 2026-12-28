@@ -150,6 +150,10 @@ export class UacLink {
   ready = false;
   /** Whether an Administrative session runs, whose input the helper may take. */
   lease = false;
+  /** Whether the helper said that the lock screen may be used. Only then is it asked for, like Remote Server does. */
+  lockAllowed = false;
+  /** The newest picture of the lock screen, while there is one. */
+  lock?: { id: Buffer; picture: Buffer; pictures: number };
   #peer;
   #send;
   #challenge?: UacChannel;
@@ -160,7 +164,8 @@ export class UacLink {
   /** The helper's clock: at `at` of ours it had passed `low`, and at `from` it had not passed it yet. */
   #clock = { low: 0n, at: 0, from: 0 };
 
-  constructor(device: string, keys: { secret: Buffer; helper: Buffer }, send: (record: Buffer) => void) {
+  /** `send` hears whether the helper answers the record: it doesn't answer input and confirmed pictures. */
+  constructor(device: string, keys: { secret: Buffer; helper: Buffer }, send: (record: Buffer, answered: boolean) => void) {
     this.#peer = createUacPeer('server', Buffer.from(device, 'ascii'), keys.secret, keys.helper);
     this.#send = send;
   }
@@ -169,17 +174,17 @@ export class UacLink {
     const id = newUacContextId();
     this.#challenge = this.#peer.context(id, never);
     this.#asked = performance.now();
-    this.#send(Buffer.concat([Buffer.from(uac.challenge), id]));
+    this.#send(Buffer.concat([Buffer.from(uac.challenge), id]), true);
   }
 
   ping() {
     this.#pings.push(performance.now());
-    this.#seal(OP.ping!, Buffer.of(this.lease ? 1 : 0));
+    this.#seal(OP.ping!, Buffer.of(!this.lease ? 0 : this.lockAllowed ? uac.lockPing : 1));
   }
 
-  /** One input line for the desktop, on the primary display. */
-  input(line: string) {
-    this.#seal(OP.input!, Buffer.alloc(16), Buffer.of(255), Buffer.from(line));
+  /** One input line for the desktop, or for the lock screen `id`, on the primary display. */
+  input(line: string, id: Buffer = Buffer.alloc(16)) {
+    this.#seal(OP.input!, id, Buffer.of(255), Buffer.from(line));
   }
 
   receive(record: Buffer) {
@@ -193,7 +198,14 @@ export class UacLink {
       return this.ping();
     }
     const body = this.#channel!.open(record, this.#helperTime(this.#clock.from));
-    // A prompt on screen is news this test has no use for.
+    const id = body.subarray(1, 17);
+    if (body[0] === OP.refused && id.equals(Buffer.alloc(16)) && body[17]! >= uac.lockNotice) {
+      this.lockAllowed = (body[17]! & 1) === 1;
+    } else if (body[0] === OP.lock) {
+      this.lock = { id: Buffer.from(id), picture: Buffer.from(body.subarray(17)), pictures: (this.lock?.pictures ?? 0) + 1 };
+      this.#seal(OP.seen!, id);
+    } else if (body[0] === OP.closed && this.lock?.id.equals(id)) this.lock = undefined;
+    // A prompt on screen is news these tests have no use for.
     if (body[0] !== OP.pong) return;
     const from = this.#pings.shift();
     if (from === undefined || body.length !== 9) throw new Error('Unexpected pong');
@@ -202,7 +214,8 @@ export class UacLink {
   }
 
   #seal(op: number, ...body: Buffer[]) {
-    this.#send(this.#channel!.seal(Buffer.concat([Buffer.of(op), ...body]), this.#helperTime(this.#clock.at) + OURS_MS));
+    const record = this.#channel!.seal(Buffer.concat([Buffer.of(op), ...body]), this.#helperTime(this.#clock.at) + OURS_MS);
+    this.#send(record, op !== OP.input && op !== OP.seen);
   }
 
   /** The helper's clock now, counted from the last sample's arrival (the earliest it can be) or its request (the latest). */

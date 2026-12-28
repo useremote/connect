@@ -388,8 +388,7 @@ mod tests {
     #[test]
     fn an_unpaired_computer_says_what_to_do() {
         let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
-        let _flag = settings::LOCK_FLAG.lock().unwrap_or_else(|e| e.into_inner());
-        settings::set_locked_for_test(false);
+        let _flag = settings::hold_flag_for_test(false);
         let send = pipe(host());
         let status = send(r#"{"command":"status"}"#).remove(0);
         assert_eq!((&status["ok"], &status["state"], &status["paired"]), (&json!(true), &json!("unpaired"), &json!(false)));
@@ -414,8 +413,7 @@ mod tests {
     #[test]
     fn access_goes_down_at_once_and_up_only_from_the_window() {
         let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
-        let _flag = settings::LOCK_FLAG.lock().unwrap_or_else(|e| e.into_inner());
-        settings::set_locked_for_test(false);
+        let _flag = settings::hold_flag_for_test(false);
         let host = host();
         let send = pipe(host);
         assert_eq!(send(r#"{"command":"stop"}"#)[0]["ok"], true);
@@ -449,8 +447,7 @@ mod tests {
     #[test]
     fn pairing_waits_for_the_window_and_reports_its_error() {
         let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
-        let _flag = settings::LOCK_FLAG.lock().unwrap_or_else(|e| e.into_inner());
-        settings::set_locked_for_test(false);
+        let _flag = settings::hold_flag_for_test(false);
         let host = host();
         let send = pipe(host);
         std::thread::scope(|s| {

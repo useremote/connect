@@ -1,12 +1,14 @@
 //! The commands: install and uninstall, the enrollment code, the service, and the two processes it runs on.
 //!
 //! The service itself runs in session zero and touches no desktop. It keeps one worker in the console session, which
-//! talks to Remote Connect's pipe (link.rs) and acts on the desktop (desktop.rs, prompt.rs).
+//! talks to Remote Connect's pipe (link.rs) and acts on the desktop (desktop.rs, prompt.rs, lock.rs).
 
 use remote_uac_helper::{
+    confirm,
     desktop::{Console, real_pixels},
     enrollment::Enrollment,
     link::Link,
+    lock,
     pipe::Pipe,
     process::{Child, Job},
     prompt,
@@ -59,11 +61,18 @@ pub fn command() -> Result<()> {
         [verb, device, pin, digest] if verb == "install" => install(device, pin, digest),
         [verb] if verb == "uninstall" => uninstall(),
         [verb] if verb == "code" => show_code(),
+        [verb] if verb == "allow-lock" => {
+            if !confirm::run()? {
+                std::process::exit(confirm::NO);
+            }
+            Ok(())
+        }
         [verb] if verb == "run" => Ok(service_dispatcher::start(SERVICE_NAME, ffi_main)?),
         [verb] if verb == "worker" => work(),
         [verb] if verb == "prompt" => Ok(prompt::run()?),
+        [verb] if verb == "lock" => Ok(lock::run()?),
         _ => Err(
-            "expected install DEVICE SERVER_PUBLIC_KEY RELEASE_SHA256, uninstall, code, run, worker or prompt".into(),
+            "expected install DEVICE SERVER_PUBLIC_KEY RELEASE_SHA256, uninstall, code, allow-lock, run, worker, prompt or lock".into(),
         ),
     }
 }

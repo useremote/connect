@@ -41,7 +41,7 @@ fn every_control_on_every_screen_has_a_name() {
         ("setup+unpaired", &[Msg::SetupNext]),
         ("unpaired", &[Msg::PairOpen(true)]),
         ("home", &[Msg::EditOpen(true)]),
-        ("settings", &[Msg::UnpairOpen(true)]),
+        ("home", &[Msg::UnpairOpen(true)]),
         ("home", &[Msg::LevelAsk("view")]),
         ("home", &[Msg::ChecksOpen(true)]),
         ("consent", &[]),
@@ -61,7 +61,7 @@ fn dialogs_are_modal_named_and_hold_the_focus() {
     for (flags, step) in [
         ("unpaired", Msg::PairOpen(true)),
         ("home", Msg::EditOpen(true)),
-        ("settings", Msg::UnpairOpen(true)),
+        ("home", Msg::UnpairOpen(true)),
         ("home", Msg::LevelAsk("view")),
         ("running+streaming", Msg::StopAsk),
     ] {

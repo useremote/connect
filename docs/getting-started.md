@@ -45,7 +45,7 @@ Every other switch is in [configuration](configuration.md#settings).
 
 ## Update
 
-Remote Connect checks for a new version every 30 minutes while it's open. Choose **View update**, then **Update**. It keeps your settings and pairing. It doesn't install an update while someone is connected.
+Remote Connect checks for a new version when it starts and about once a day. You can switch that off under **Updates** in Settings, and check there yourself. Nothing is installed until you choose it. Choose **View update**, then **Update**. It keeps your settings and pairing. It doesn't install an update while someone is connected.
 
 ## Uninstall
 

@@ -168,11 +168,13 @@ fn while_someone_is_connected_only_what_allows_less_can_be_switched() {
 }
 
 #[test]
-fn nothing_runs_while_idle_but_the_load_on_home() {
+fn home_refreshes_its_clock_without_polling_for_load() {
     let mut h = Harness::new("home");
     let wait = h.ui.next_wake().unwrap().duration_since(std::time::Instant::now());
     assert!(wait > std::time::Duration::from_millis(500), "the window wakes in {wait:?}");
     let before = h.host.calls.lock().unwrap().len();
+    h.send(Msg::UptimeTick);
+    assert_eq!(h.host.calls.lock().unwrap().len(), before);
     h.send(Msg::Changed);
     assert_eq!(h.host.calls.lock().unwrap().len(), before + 1, "one status read when the host says something changed");
 }
@@ -214,7 +216,7 @@ fn diagnostics_is_a_page_and_home_knows_the_result() {
     let mut h = Harness::new("home");
     assert!(!calls(&h, "run_checks").is_empty(), "tested when the window opens");
     assert_eq!(h.ui.app.issues(), Some(2));
-    assert!(h.ui.app.health.cpu.is_some());
+    assert!(calls(&h, "health").is_empty());
     click(&mut h, "open-diagnostics");
     assert!(h.ui.app.checks.open);
     let tree = h.ui.accessibility("Remote Connect");
@@ -228,6 +230,19 @@ fn diagnostics_is_a_page_and_home_knows_the_result() {
     status["connected"] = serde_json::json!(false);
     h.send(Msg::Reply(Op::Act { failure: "", success: None }, Ok(status)));
     assert_eq!(calls(&h, "run_checks").len(), before + 1);
+}
+
+#[test]
+fn a_paired_computer_can_unpair_from_home() {
+    let mut h = Harness::new("home");
+    click(&mut h, "home-unpair");
+    assert!(h.ui.app.unpair_open);
+    assert!(calls(&h, "unpair").is_empty());
+    click(&mut h, "unpair-cancel");
+    assert!(!h.ui.app.unpair_open);
+    click(&mut h, "home-unpair");
+    click(&mut h, "unpair-confirm");
+    assert_eq!(calls(&h, "unpair").len(), 1);
 }
 
 #[test]
@@ -301,6 +316,26 @@ fn permission_prompts_are_offered_only_at_the_administrative_level() {
     h.settle();
     click(&mut h, "prompts");
     assert!(calls(&h, "set_permission_prompts").is_empty());
+}
+
+/// It works through the helper for permission prompts, so it is offered only once that is on, and starts off.
+#[test]
+fn remote_use_of_the_lock_screen_is_a_choice_of_its_own() {
+    let shown = |h: &mut Harness| h.ui.laid().is_some_and(|l| format!("{l:?}").contains("Use the lock screen remotely"));
+    let mut h = Harness::new("settings+admin");
+    h.settle();
+    assert!(!shown(&mut h));
+    click(&mut h, "prompts");
+    h.settle();
+    assert!(shown(&mut h) && calls(&h, "set_lock_screen").is_empty());
+    for (at, enabled) in [true, false].into_iter().enumerate() {
+        click(&mut h, "lock-screen");
+        h.settle();
+        assert_eq!(calls(&h, "set_lock_screen")[at]["enabled"], enabled);
+    }
+    click(&mut h, "prompts");
+    h.settle();
+    assert!(!shown(&mut h));
 }
 
 #[test]
@@ -441,7 +476,11 @@ fn home_says_each_state_once() {
     assert_eq!(words(&mut h).matches("until you unlock this computer").count(), 1);
     let mut h = Harness::new("problem+offline");
     let shown = words(&mut h);
-    assert!(shown.contains("Not reachable.\n") && shown.contains("Can't reach the dashboard."), "{shown}");
+    assert!(shown.contains("Offline\n") && shown.matches("Remote Server isn't running").count() == 1, "{shown}");
+    click(&mut h, "open-checks");
+    let shown = words(&mut h);
+    assert_eq!(shown.matches("Remote Server isn't running").count(), 1, "{shown}");
+    assert!(!shown.contains("Link to the dashboard"), "{shown}");
     // The last stream failed: it isn't called ready.
     let mut h = Harness::new("engine");
     assert!(!words(&mut h).contains("Ready. "));
@@ -491,7 +530,6 @@ fn the_reason_a_control_is_off_can_be_reached() {
         ("settings+streaming", "terminal", "Remote terminal with your Windows account", "Needs Administrative as the maximum access on Home."),
         ("settings+admin+streaming", "terminal", "Remote terminal with your Windows account", LESS),
         ("settings+streaming", "files-way", "From this computer", LESS),
-        ("settings+streaming", "channel", "Stable", LATER),
         ("settings+streaming", "shortcut", "Change", LATER),
         ("settings+streaming", "driver-change", "Uninstall", LATER),
         ("settings+view", "clipboard", "Copy and paste", WATCH),

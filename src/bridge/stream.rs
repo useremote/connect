@@ -4,7 +4,12 @@
 //! The dashboard link (bridge.rs) passes events in and sends the messages that come out. A message about a stream other
 //! than the running one changes nothing. The limits are narrowed before anything else happens, and a change that leaves
 //! no engine ends the stream: nothing more is forwarded, and the dashboard hears `ended <id>`.
-use super::{Control, LinkState, Shared, set, engine::{Engine, Frame, engine_reason}, gate::{Gate, Stuck}};
+//!
+//! One kind of stream has no engine: while this computer is locked there is nothing an engine could stream, so a stream
+//! waits (`Parked`) and gets its engine once someone signed in. Only for a dashboard that says it can show that. The
+//! lock screen itself is the helper's (uac.rs), never this stream's: what an engine captures of it stays here
+//! (withhold.rs). A stream waits the same way for displays that are off, for any dashboard and a few seconds at most.
+use super::{Control, LinkState, Shared, set, engine::{Engine, Frame, engine_reason}, gate::{Gate, Stuck}, withhold::Withhold};
 use crate::{policy::Permissions, secure_desktop, transfer::{Out, Transfers}};
 use serde_json::{Value, json};
 use std::{sync::Arc, time::{Duration, Instant}};
@@ -32,6 +37,8 @@ pub(super) enum Event {
     Look,
     Transfer(Out),
     Engine(Frame),
+    /// The displays are on, or don't turn on. Whether they were off.
+    Awake(bool),
     /// The viewer whose stream was to start again with other settings didn't come back.
     NotBack,
 }
@@ -46,6 +53,15 @@ pub(super) struct Stream<S> {
     /// Every line of input goes through it (gate.rs).
     gate: Gate<S>,
     engine: Option<Engine>,
+    /// What of the engine's picture and sound stays here.
+    withhold: Withhold,
+    /// The stream that waits for this computer to be unlocked or its displays to turn on, and whether the dashboard can show one that does.
+    parked: Option<Parked>,
+    may_wait: bool,
+    /// Keeps the displays on while a stream runs or waits.
+    viewing: Option<crate::awake::Viewing>,
+    /// Until the displays are on (awake.rs). Dropping it stops that.
+    waking: Option<oneshot::Receiver<bool>>,
     out: mpsc::Sender<Frame>,
     frames: mpsc::Receiver<Frame>,
     /// What the stream may do. Set at each start, before the engine launches.
@@ -76,6 +92,11 @@ impl<S: secure_desktop::Source> Stream<S> {
             transfers: Transfers::new(crate::settings::locked),
             gate: Gate::new(desktop, hold),
             engine: None,
+            withhold: Withhold::default(),
+            parked: None,
+            may_wait: false,
+            viewing: None,
+            waking: None,
             allowed: Permissions::NONE,
             access: String::new(),
             admin: false,
@@ -93,7 +114,11 @@ impl<S: secure_desktop::Source> Stream<S> {
     /// removal, hold, a failed engine) ends its transfer, removes partial files and lifts the cover.
     pub(super) fn settle(&mut self) -> Option<Message> {
         if self.waiting.is_none() { self.gate.answered(); }
-        if self.engine.is_none() {
+        if self.current().is_none() {
+            self.viewing = None;
+            self.waking = None;
+        }
+        if self.engine.is_none() && self.parked.is_none() {
             self.recovering = None;
             self.privacy = Default::default();
             if self.gate.stream_ended() {
@@ -109,12 +134,15 @@ impl<S: secure_desktop::Source> Stream<S> {
     pub(super) async fn next(&mut self) -> Event {
         let until = self.waiting.as_ref().map(|w| w.until);
         let running = self.engine.is_some();
+        let current = running || self.parked.is_some();
         let returning = self.returning;
+        let waking = self.waking.is_some();
         tokio::select! {
             answer = async { (&mut self.waiting.as_mut().unwrap().answer).await }, if until.is_some() => Event::Answered(answer.ok().flatten()),
             _ = async { tokio::time::sleep_until(until.unwrap()).await }, if until.is_some() => Event::Unanswered,
             _ = async { tokio::time::sleep_until(returning.unwrap()).await }, if returning.is_some() => Event::NotBack,
-            _ = self.gate.due(), if running => Event::Look,
+            slept = async { self.waking.as_mut().unwrap().await }, if waking => Event::Awake(slept.unwrap_or(false)),
+            _ = self.gate.due(), if current => Event::Look,
             out = self.transfers.next(), if running => Event::Transfer(out),
             Some(frame) = self.frames.recv() => Event::Engine(frame),
         }
@@ -137,10 +165,16 @@ impl<S: secure_desktop::Source> Stream<S> {
             }
             Event::NotBack => {
                 self.returning = None;
-                if self.engine.is_none() { set(&self.state, LinkState::clear_stream); }
+                if self.current().is_none() { set(&self.state, LinkState::clear_stream); }
                 None
             }
             Event::Look => self.look().await,
+            Event::Awake(slept) => {
+                self.waking = None;
+                // A display that just came on can still change.
+                if slept { self.recovering = Some(Instant::now()); }
+                self.resume().await
+            }
             Event::Transfer(Out::Text(text)) => Some(Message::text(text)),
             Event::Transfer(Out::Binary(bytes)) => Some(Message::binary(bytes)),
             Event::Engine((generation, frame)) => {
@@ -149,7 +183,8 @@ impl<S: secure_desktop::Source> Stream<S> {
                     Ok(bytes) => {
                         // The first picture: streaming works.
                         if bytes.get(16) == Some(&1) { set(&self.state, |s| s.engine_problem = None); }
-                        Some(Message::binary(bytes))
+                        let passes = self.withhold.passes(bytes.get(16).copied(), || self.gate.private(), Instant::now());
+                        passes.then(|| Message::binary(bytes))
                     }
                     Err(said) => self.engine_ended(&generation, &said).await,
                 }
@@ -158,10 +193,23 @@ impl<S: secure_desktop::Source> Stream<S> {
     }
 
     async fn look(&mut self) -> Option<Message> {
+        let tune = self.engine.as_ref().and_then(|e| e.tune.clone());
         let change = match self.gate.look(&mut self.engine).await {
-            Ok(change) => change?,
+            Ok(change) => change,
+            // It ended with the lock, before it could let go of a key. Its end released that.
+            Err(Stuck(id)) if self.may_wait && self.gate.locked() => return self.park(&id, tune),
             Err(stuck) => return Some(self.stuck(stuck)),
         };
+        if self.parked.is_some() && !self.waits() {
+            crate::log::line("the computer was unlocked, starting the stream");
+            // Without an engine it is over, which is all the dashboard needs to hear.
+            if let Some(over) = self.resume().await { return Some(over); }
+            self.recovering = Some(Instant::now());
+        }
+        if let Some(engine) = &mut self.engine {
+            if self.withhold.wants_keyframe(self.gate.private(), Instant::now()) { engine.write("keyframe").await; }
+        }
+        let change = change?;
         set(&self.state, |s| {
             s.secure_desktop = change.map(secure_desktop::Reason::name);
             crate::log::line(change.map_or("remote input goes on", secure_desktop::Reason::event));
@@ -169,11 +217,30 @@ impl<S: secure_desktop::Source> Stream<S> {
         Some(secure_desktop_message(change))
     }
 
+    /// Whether a stream has to wait before it can have an engine.
+    fn waits(&self) -> bool {
+        self.waking.is_some() || (self.may_wait && self.gate.locked())
+    }
+
+    /// Starts the engine of a stream that waited, unless it still has to.
+    async fn resume(&mut self) -> Option<Message> {
+        if self.waits() { return None; }
+        let id = self.parked.as_ref()?.id.clone();
+        let over = self.cover_and_replace(&id).await;
+        if over.is_none() { self.transfers.begin(&id, &self.transfer_permissions()); }
+        over
+    }
+
     /// The engine ended by itself: started again after a display change, otherwise the stream is over.
     async fn engine_ended(&mut self, id: &str, said: &str) -> Option<Message> {
         if self.recovering.is_some_and(|at| at.elapsed() < RECOVERY) && !self.gate.shut() {
             sleep(Duration::from_millis(500)).await;
             return self.replace(id).await;
+        }
+        if self.may_wait && self.gate.locked() && !self.gate.shut() {
+            // Windows took the picture away with the lock. The stream goes on once someone signed in.
+            let tune = self.engine.take()?.tune.take();
+            return self.park(id, tune);
         }
         let (code, why) = self.engine.take()?.why_ended(said).await;
         crate::log::line(&format!("the streaming engine ended (exit code {})", code.map_or("unknown".into(), |c| c.to_string())));
@@ -191,7 +258,7 @@ impl<S: secure_desktop::Source> Stream<S> {
             return (None, Some(consent_reply(id, Some(Permissions { clipboard: true, elevated: true, ..policy.allow }))));
         }
         // A stream starts only when none runs. Joining a running stream as a viewer (join) needs one.
-        if self.waiting.is_some() || id.is_empty() || self.engine.is_some() != (data["join"] == true) || self.runs(id) {
+        if self.waiting.is_some() || id.is_empty() || self.current().is_some() != (data["join"] == true) || self.runs(id) {
             return (None, Some(consent_reply(id, None)));
         }
         if let Err(stuck) = self.gate.ask(&mut self.engine).await { return (Some(self.stuck(stuck)), Some(consent_reply(id, None))); }
@@ -213,8 +280,8 @@ impl<S: secure_desktop::Source> Stream<S> {
         let (running, mut local, ask_first) = { let s = self.state.lock().unwrap(); (s.running, s.policy.allow, s.policy.ask_first) };
         let asked = self.consent.as_ref().is_some_and(|c| c.matches(id, data));
         let returned = self.returning.take().is_some();
-        if self.engine.is_some() || !ready || !running || crate::settings::locked() || (ask_first && !asked) {
-            if returned && self.engine.is_none() { set(&self.state, LinkState::clear_stream); }
+        if self.current().is_some() || !ready || !running || crate::settings::locked() || (ask_first && !asked) {
+            if returned && self.current().is_none() { set(&self.state, LinkState::clear_stream); }
             return Some(ended(id));
         }
         let granted = self.consent.take().filter(|_| asked).map(|c| c.granted);
@@ -222,21 +289,26 @@ impl<S: secure_desktop::Source> Stream<S> {
         self.consented = None;
         self.grant(data, local, data["admin"] == true && (!asked || local.elevated), asked);
         self.options = data["options"].as_str().unwrap_or_default().to_owned();
+        self.may_wait = data["waitLocked"] == true;
+        // The displays may be off, and then there is nothing to capture. The engine starts once they are on (Event::Awake).
+        let (viewing, waking) = crate::awake::view(self.gate.locked());
+        (self.viewing, self.waking) = (Some(viewing), waking);
         self.cover_and_replace(id).await;
         // Always shown here, whatever the dashboard asks: the person at this computer must know.
         set(&self.state, |s| {
-            if self.engine.is_some() && s.running {
+            if (self.engine.is_some() || self.parked.is_some()) && s.running {
                 s.streaming = true;
                 s.viewer = data["viewer"].as_str().map(str::to_owned);
                 s.access = Some(self.engine_access().to_owned());
                 s.permissions = Some(self.allowed);
             }
         });
-        if self.engine.is_none() {
+        if self.current().is_none() {
             if returned { set(&self.state, LinkState::clear_stream); }
             return Some(ended(id));
         }
         self.consented = granted;
+        if self.parked.is_some() { return if self.waking.is_some() { None } else { self.look_locked().await }; }
         self.transfers.begin(id, &self.transfer_permissions());
         None
     }
@@ -269,7 +341,7 @@ impl<S: secure_desktop::Source> Stream<S> {
     /// This computer allows less than before: the stream keeps only what is still allowed.
     pub(super) async fn narrowed(&mut self) -> Option<Message> {
         let next = self.allowed.and(self.state.lock().unwrap().policy.allow);
-        let id = self.engine.as_ref().filter(|_| next != self.allowed)?.id.clone();
+        let id = self.current().filter(|_| next != self.allowed)?.to_owned();
         // The engine is given its input and sound rights when it starts, so it is replaced under the same stream.
         // Everything else is checked on each message.
         let engine = (next.input, next.elevated, next.audio) != (self.allowed.input, self.allowed.elevated, self.allowed.audio);
@@ -300,6 +372,7 @@ impl<S: secure_desktop::Source> Stream<S> {
         self.consent.take_if(|c| c.asked.id == id);
         if self.runs(id) {
             self.engine = None;
+            self.parked = None;
             if restart {
                 crate::log::line("stream settings changed, starting the stream again");
                 self.returning = Some(tokio::time::Instant::now() + RETURN);
@@ -312,7 +385,8 @@ impl<S: secure_desktop::Source> Stream<S> {
     /// Ends capture at once: dropping the engine stops it. A request waiting for the person here is refused.
     pub(super) fn end(&mut self) -> Option<Message> {
         self.withdraw();
-        self.engine.take().map(|engine| ended(&engine.id))
+        let parked = self.parked.take().map(|parked| ended(&parked.id));
+        self.engine.take().map(|engine| ended(&engine.id)).or(parked)
     }
 
     /// A line from the viewer: input, a display choice or a virtual display change.
@@ -361,6 +435,8 @@ impl<S: secure_desktop::Source> Stream<S> {
     /// The dashboard asks again until one arrives.
     pub(super) async fn keyframe(&mut self, id: &str) {
         let Some(engine) = self.engine.as_mut().filter(|e| e.id == id) else { return };
+        // It comes by itself once pictures may leave again.
+        if self.withhold.holds() { return; }
         if engine.asked_keyframe.is_some_and(|at| at.elapsed() < Duration::from_secs(1)) { return; }
         engine.asked_keyframe = Some(Instant::now());
         engine.write("keyframe").await;
@@ -398,8 +474,28 @@ impl<S: secure_desktop::Source> Stream<S> {
         self.transfers.on_binary(frame);
     }
 
+    /// The stream the dashboard has here, whether an engine runs it or it waits for the computer to be unlocked.
+    fn current(&self) -> Option<&str> {
+        self.engine.as_ref().map(|e| e.id.as_str()).or(self.parked.as_ref().map(|p| p.id.as_str()))
+    }
+
     fn runs(&self, id: &str) -> bool {
-        self.engine.as_ref().is_some_and(|e| e.id == id)
+        self.current() == Some(id)
+    }
+
+    /// Lets the stream wait without an engine. Whoever watches still counts as connected.
+    fn park(&mut self, id: &str, tune: Option<String>) -> Option<Message> {
+        crate::log::line(if self.waking.is_some() { "the stream waits for a display" } else { "the computer is locked, so the stream waits" });
+        self.parked = Some(Parked { id: id.to_owned(), tune });
+        None
+    }
+
+    /// Two looks, so the dashboard hears why there is no picture without waiting for the next ones.
+    async fn look_locked(&mut self) -> Option<Message> {
+        for _ in 0..2 {
+            if let Some(message) = self.look().await { return Some(message); }
+        }
+        None
     }
 
     /// Takes the dashboard's grant, narrowed by `local`. Anything it can't read counts as refused. With `consented`,
@@ -430,17 +526,28 @@ impl<S: secure_desktop::Source> Stream<S> {
     /// Starts the engine for stream `id` with what is allowed now, after the running one ended. Without one, the state
     /// says why and the dashboard hears that the stream ended.
     async fn replace(&mut self, id: &str) -> Option<Message> {
+        if self.waits() {
+            let tune = self.engine.take().and_then(|mut e| e.tune.take()).or(self.parked.take().and_then(|p| p.tune));
+            return self.park(id, tune);
+        }
+        let waited = self.parked.take();
         let started = Engine::replace(self.engine.take(), id, self.allowed, &self.access, &self.options, self.out.clone()).await;
-        self.keep(id, started)
+        let over = self.keep(id, started);
+        if let (Some(engine), Some(line)) = (&mut self.engine, waited.and_then(|p| p.tune)) {
+            if engine.write(&line).await { engine.tune = Some(line); }
+        }
+        over
     }
 
     /// The same, with the privacy cover this access needs shown first.
     async fn cover_and_replace(&mut self, id: &str) -> Option<Message> {
-        if self.privacy.apply(self.engine_access()).await.is_err() { return self.keep(id, Err(COVER.into())); }
+        let covered = self.waits() || self.privacy.apply(self.engine_access()).await.is_ok();
+        if !covered { return self.keep(id, Err(COVER.into())); }
         self.replace(id).await
     }
 
     fn keep(&mut self, id: &str, started: Result<Engine, String>) -> Option<Message> {
+        self.withhold.begin(self.gate.private());
         self.engine = started.map_err(|why| {
             crate::log::line(&format!("stream failed: {why}"));
             set(&self.state, |s| s.engine_failed(why));
@@ -478,6 +585,9 @@ fn ended(id: &str) -> Message {
 fn secure_desktop_message(reason: Option<secure_desktop::Reason>) -> Message {
     Message::text(json!({ "op": "secure-desktop", "reason": reason.map(secure_desktop::Reason::name) }).to_string())
 }
+
+/// A stream without an engine, and the quality line the viewer had settled on.
+struct Parked { id: String, tune: Option<String> }
 
 /// A request on the person's screen. Unanswered by `until`, it is refused.
 struct Waiting { asked: Asked, answer: oneshot::Receiver<crate::consent::Decision>, until: tokio::time::Instant }
@@ -820,6 +930,189 @@ mod tests {
             rig.stream.stop(STREAM, false);
             assert_eq!(crate::consent::consent_status(), None);
         }).await;
+    }
+
+    #[cfg(windows)]
+    fn grant_that_waits(access: &str) -> Value {
+        let mut data = grant(access, false);
+        data["waitLocked"] = json!(true);
+        data
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_stream_waits_while_the_computer_is_locked() {
+        with_stream(KEEPS, async |mut rig| {
+            rig.desktop.show(Look::Secure(Reason::Locked));
+            let locked = Some(secure_desktop_message(Some(Reason::Locked)));
+            assert_eq!(rig.stream.start(STREAM, &grant_that_waits("user"), true).await, locked, "said at once");
+            assert!(rig.stream.engine.is_none() && !rig.dir.path().join("log.txt").exists());
+            assert_eq!(rig.shown().unwrap().0, "user", "someone is connected, and the window says so");
+            assert!(rig.state.lock().unwrap().engine_problem.is_none());
+            assert_eq!(rig.stream.settle(), None);
+            // It is the running stream: another isn't started, and nothing typed is kept for later.
+            let other = "e".repeat(32);
+            assert_eq!(rig.stream.start(&other, &grant_that_waits("user"), true).await, Some(ended(&other)));
+            rig.line("down 65").await;
+            // What it may do still follows both sides, without an engine.
+            assert_eq!(rig.stream.access(STREAM, &grant("view", false)).await, None);
+            assert_eq!(rig.stream.access(STREAM, &grant("user", false)).await, None);
+            rig.allow(|a| a.audio = false);
+            assert_eq!(rig.stream.narrowed().await, None);
+            assert!(rig.stream.engine.is_none() && !rig.dir.path().join("log.txt").exists());
+            rig.desktop.show(Look::Default);
+            assert_eq!(rig.heard().await, secure_desktop_message(None));
+            assert_eq!(rig.engines().await, ["user display 0 sound 0 mute 0, wheel 1"]);
+        }).await;
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn an_engine_that_ends_with_the_lock_comes_back_after_it() {
+        with_stream(KEEPS, async |mut rig| {
+            assert_eq!(rig.stream.start(STREAM, &grant_that_waits("user"), true).await, None);
+            rig.line("down 17").await;
+            rig.stream.tune(STREAM, &json!({ "kbps": 6000, "fps": 30, "scale": 50 })).await;
+            // The engine notices the lock before this app does.
+            rig.desktop.show(Look::Secure(Reason::Locked));
+            rig.stream.engine.as_mut().unwrap().give_up();
+            assert_eq!(rig.heard().await, secure_desktop_message(Some(Reason::Locked)), "it doesn't end");
+            while rig.stream.engine.is_some() {
+                let event = rig.stream.next().await;
+                assert_eq!(rig.stream.on(event).await, None);
+            }
+            assert!(rig.shown().is_some());
+            rig.desktop.show(Look::Default);
+            assert_eq!(rig.heard().await, secure_desktop_message(None));
+            assert_eq!(rig.engines().await.last().unwrap(), "user display 0 sound 1 mute 0, adapt 6000 30 50, wheel 1");
+        }).await;
+    }
+
+    /// Whether the dashboard gets a packet of this kind that the engine wrote now.
+    #[cfg(windows)]
+    async fn passes(rig: &mut Rig, kind: u8) -> bool {
+        let mut packet = vec![0; 18];
+        packet[16] = kind;
+        let generation = rig.stream.engine.as_ref().unwrap().generation.clone();
+        match rig.stream.on(Event::Engine((generation, Ok(packet.clone())))).await {
+            Some(message) => { assert_eq!(message, Message::binary(packet)); true }
+            None => false,
+        }
+    }
+
+    /// An Administrative engine goes on while the computer is locked, and sees the clock of the lock screen.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn no_picture_of_the_lock_screen_leaves_this_computer() {
+        for data in [grant("full", true), { let mut d = grant("full", true); d["waitLocked"] = json!(true); d }] {
+            with_stream(KEEPS, async |mut rig| {
+                assert_eq!(rig.stream.start(STREAM, &data, true).await, None);
+                assert!(passes(&mut rig, 1).await && passes(&mut rig, 2).await && passes(&mut rig, 3).await);
+                // A prompt changes nothing.
+                rig.desktop.show(Look::Secure(Reason::Uac));
+                assert!(passes(&mut rig, 2).await);
+                // The packet comes before any look at the desktop.
+                rig.desktop.show(Look::Secure(Reason::Locked));
+                for kind in [1, 2, 3] { assert!(!passes(&mut rig, kind).await, "{kind}"); }
+                assert!(passes(&mut rig, 5).await, "statistics show nothing");
+                assert_eq!(rig.heard().await, secure_desktop_message(Some(Reason::Locked)));
+                rig.stream.keyframe(STREAM).await;
+                assert!(rig.stream.engine.is_some() && !passes(&mut rig, 1).await);
+                rig.desktop.show(Look::Default);
+                assert_eq!(rig.heard().await, secure_desktop_message(None));
+                assert!(!passes(&mut rig, 1).await, "captured before the unlock");
+                let _ = tokio::time::timeout(Duration::from_millis(900), rig.heard()).await;
+                assert!(!passes(&mut rig, 2).await, "nobody could decode it");
+                assert!(passes(&mut rig, 1).await && passes(&mut rig, 2).await && passes(&mut rig, 3).await);
+                assert_eq!(rig.engines().await, ["full display 0 sound 1 mute 1, keyframe, wheel 1"], "asked for once, after the unlock");
+            }).await;
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn an_engine_replaced_while_locked_keeps_its_pictures_here() {
+        with_stream(KEEPS, async |mut rig| {
+            assert_eq!(rig.stream.start(STREAM, &grant("full", true), true).await, None);
+            rig.desktop.show(Look::Secure(Reason::Locked));
+            assert_eq!(rig.stream.access(STREAM, &grant("view", false)).await, None);
+            rig.desktop.show(Look::Default);
+            assert!(!passes(&mut rig, 1).await, "captured while it was locked");
+        }).await;
+    }
+
+    /// Turning on the displays takes seconds. Everything else goes on meanwhile.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_stream_waits_for_the_displays_without_holding_anything_up() {
+        for how in ["awake", "locked", "stop", "end"] {
+            with_stream(KEEPS, async |mut rig| {
+                let (awake, wakes) = oneshot::channel();
+                crate::awake::WAKES.set(Some(wakes));
+                assert_eq!(rig.stream.start(STREAM, &grant_that_waits("user"), true).await, None);
+                assert!(rig.stream.engine.is_none() && rig.shown().is_some(), "someone is connected");
+                // Nothing but the displays starts it: no look, and no change of its limits.
+                assert_eq!(rig.stream.on(Event::Look).await, None);
+                rig.allow(|a| a.audio = false);
+                assert_eq!(rig.stream.narrowed().await, None);
+                assert_eq!(rig.stream.displays_changed(STREAM, None).await, None);
+                assert!(rig.stream.engine.is_none() && !rig.dir.path().join("log.txt").exists());
+                match how {
+                    "stop" => rig.stream.stop(STREAM, false),
+                    "end" => assert_eq!(rig.stream.end(), Some(ended(STREAM))),
+                    _ => {
+                        if how == "locked" { rig.desktop.show(Look::Secure(Reason::Locked)); }
+                        awake.send(true).unwrap();
+                        loop {
+                            let event = rig.stream.next().await;
+                            let done = matches!(event, Event::Awake(true));
+                            rig.stream.on(event).await;
+                            if done { break; }
+                        }
+                        assert!(rig.stream.recovering.is_some() && rig.stream.waking.is_none());
+                        assert_eq!(rig.stream.engine.is_some(), how == "awake");
+                        if how == "locked" {
+                            rig.desktop.show(Look::Default);
+                            while rig.stream.engine.is_none() { rig.stream.on(Event::Look).await; }
+                        }
+                        assert_eq!(rig.engines().await, ["user display 0 sound 0 mute 0, wheel 1"]);
+                        return;
+                    }
+                }
+                rig.stream.settle();
+                assert!(awake.is_closed() && rig.stream.current().is_none(), "{how}: the wait stops");
+            }).await;
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_waiting_stream_ends_like_any_other() {
+        for how in ["stop", "end", "engine", "older dashboard"] {
+            with_stream(KEEPS, async |mut rig| {
+                rig.desktop.show(Look::Secure(Reason::Locked));
+                if how == "older dashboard" {
+                    // It has no way to show a stream without a picture, so everything stays as it was.
+                    assert_eq!(rig.stream.start(STREAM, &grant("user", false), true).await, None);
+                    assert!(rig.stream.engine.is_some() && rig.stream.parked.is_none());
+                    return;
+                }
+                rig.stream.start(STREAM, &grant_that_waits("user"), true).await;
+                match how {
+                    "stop" => rig.stream.stop(STREAM, false),
+                    "end" => assert_eq!(rig.stream.end(), Some(ended(STREAM))),
+                    _ => {
+                        ENGINE.with(|e| *e.borrow_mut() = Some("missing.exe".into()));
+                        rig.desktop.show(Look::Default);
+                        assert_eq!(rig.heard().await, ended(STREAM));
+                        assert!(rig.shown().is_none() && rig.state.lock().unwrap().engine_problem.is_some());
+                    }
+                }
+                assert!(rig.stream.current().is_none(), "{how}");
+                assert_eq!(rig.stream.settle(), (how != "engine").then(|| secure_desktop_message(None)), "{how}");
+                assert!(rig.stream.settle().is_none() && rig.stream.viewing.is_none(), "{how}");
+            }).await;
+        }
     }
 
     #[cfg(windows)]

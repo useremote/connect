@@ -30,9 +30,11 @@ Changes apply at once, unless the table says otherwise. While someone is connect
 | Setting | Default | What it does |
 | --- | --- | --- |
 | **Answer Windows permission prompts remotely** | Off | See [permission prompts](uac.md). Shown at the Administrative level only |
+| **Use the lock screen remotely** | Off | See [the lock screen](uac.md#use-the-lock-screen). Shown once permission prompts are on |
 | **Ask me before each connection** | Off | Each session waits up to 60 seconds for your answer. The dashboard can't turn it off. While it's on, the terminal, file manager, power actions and wake requests are off. Always on for a PC paired for a limited time |
 | **Copy and paste** | On | Text, up to 64 KB |
 | **Send and receive files** | On | Files up to 256 MB, and the dashboard's Files tab |
+| **Automatically check for updates** | On | Looks for a newer version at start and about once a day. It never installs one by itself. Switched off, only **Check for updates** looks. You can't switch it off while someone is connected |
 
 ### Advanced settings
 
@@ -40,7 +42,7 @@ Changes apply at once, unless the table says otherwise. While someone is connect
 | --- | --- | --- |
 | **Hear this computer's sound** | On | Sends sound with the picture |
 | **Switch between displays** | On | Lets people choose which display they see |
-| **Copy and paste**, **Files** | Both ways | Allows one direction only, to or from this PC |
+| **Direction of copy and paste**, **Direction of files** | Both ways | Allows one direction only, to or from this PC |
 | **Remote terminal with your Windows account** | On | One PowerShell terminal, at the Administrative level only. See [remote terminal](security.md#remote-terminal) |
 | **Restart, sleep or shut down this computer** | On | The dashboard's owner can ask for these |
 | **Wake other computers on this network** | On | This PC sends wake packets for the owner's other PCs |
@@ -49,7 +51,6 @@ Changes apply at once, unless the table says otherwise. While someone is connect
 | **Virtual display driver** | Not installed | Installs or removes the driver. Windows asks for an administrator |
 | **Shortcut to block all connections** | Not set | Ctrl or Alt with a letter or number |
 | **Wake from the dashboard** | | Says whether this PC can be woken, and what stands in the way |
-| **Update channel** | The installed one | **Stable** or **Dev**. See [release channels](releases.md#channels) |
 
 ## Dashboard address
 
@@ -59,7 +60,7 @@ No address is built in. The pairing code carries it, together with the certifica
 - A dashboard at a public address needs a certificate Windows trusts.
 - A dashboard on your network can use its own certificate. Remote Connect then connects only to the key in the code. [Pins](security.md#pins) lists the addresses this covers.
 
-**Unpair**, in Settings, removes the PC from the dashboard. If the dashboard can't be reached, the PC forgets its credential at once and tells the dashboard later.
+**Unpair**, on Home, removes the PC from the dashboard. If the dashboard can't be reached, the PC forgets its credential at once and tells the dashboard later.
 
 ## Files
 
@@ -67,7 +68,7 @@ Settings are in `%APPDATA%\dev.remote.host`. They survive installing, updating a
 
 | File | Contents |
 | --- | --- |
-| `settings.json` | Start and Stop, notifications, awake, system details, waking others, what viewers may do, the update channel and appearance |
+| `settings.json` | Start and Stop, notifications, awake, system details, waking others, what viewers may do, whether to check for updates and appearance |
 | `device.json` | Name and icon |
 | `connection.json` | Dashboard address and certificate key |
 | `host-level.json` | This Windows user's own lower level |

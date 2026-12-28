@@ -4,7 +4,7 @@
 //! While a stream runs, the bridge looks at which desktop receives input: a few times a second, and at once when Windows
 //! says it switched. At the first look that isn't the readable `Default` desktop it forwards no more input and releases
 //! what the viewer held down. A second one in a row tells the dashboard why, since a switch in progress fails briefly.
-//! Input goes on only when `Default` is back. The person at the computer answers the prompt: nothing here does.
+//! Input goes on only when `Default` is back and the session isn't locked. Nothing here answers the prompt or unlocks.
 //!
 //! The reason is only what Windows confirms. This session is locked, or Windows' prompt program runs in it, or it is
 //! "another security screen".
@@ -56,6 +56,11 @@ pub enum Look {
 
 pub trait Source: Send + Sync {
     fn look(&self) -> Look;
+
+    /// Whether the computer is locked, without looking for any other reason.
+    fn locked(&self) -> bool {
+        self.look() == Look::Secure(Reason::Locked)
+    }
 }
 
 const POLL: Duration = Duration::from_millis(300);
@@ -87,6 +92,18 @@ impl<S: Source> Watch<S> {
     /// Whether input must wait: from the first look that isn't the default desktop, before the reason is told.
     pub fn blocked(&self) -> bool {
         self.suspected || self.shown.is_some()
+    }
+
+    /// Whether the computer is locked at this moment, without counting as a look.
+    pub fn locked(&self) -> bool {
+        self.source.locked()
+    }
+
+    /// Whether what Windows shows at this moment is for the person at the computer only, without counting as a look: the
+    /// lock screen or another security screen. A permission prompt isn't, also just after its program ended.
+    pub fn private(&self) -> bool {
+        if self.shown == Some(Reason::Uac) { return self.source.locked(); }
+        matches!(self.source.look(), Look::Secure(Reason::Locked | Reason::Other))
     }
 
     /// Waits until the desktop should be looked at again.
@@ -163,7 +180,12 @@ pub struct Windows;
 #[cfg(windows)]
 impl Source for Windows {
     fn look(&self) -> Look {
-        if system::default_desktop() { Look::Default } else { Look::Secure(classify(system::session_locked(), system::prompt_running())) }
+        // Windows draws the clock of the lock screen on the ordinary desktop. Only the PIN or password is on its own.
+        if system::default_desktop() && !system::session_locked() { Look::Default } else { Look::Secure(classify(system::session_locked(), system::prompt_running())) }
+    }
+
+    fn locked(&self) -> bool {
+        system::session_locked()
     }
 }
 
@@ -349,6 +371,24 @@ pub mod tests {
         watch.look();
         assert!(watch.stream_ended() && watch.shown().is_none() && watch.releases().is_empty());
         assert!(!watch.stream_ended());
+    }
+
+    #[tokio::test]
+    async fn the_lock_screen_is_private_and_a_prompt_is_not() {
+        let (desktop, mut watch) = watch();
+        assert!(!watch.private());
+        for reason in [Reason::Locked, Reason::Other] {
+            desktop.show(Look::Secure(reason));
+            assert!(watch.private(), "{reason:?}, before any look");
+        }
+        desktop.show(Look::Secure(Reason::Uac));
+        assert!(!watch.private());
+        watch.look();
+        watch.look();
+        desktop.show(Look::Secure(Reason::Other));
+        assert!(!watch.private(), "the prompt's program ended before Windows switched back");
+        desktop.show(Look::Secure(Reason::Locked));
+        assert!(watch.private());
     }
 
     #[test]

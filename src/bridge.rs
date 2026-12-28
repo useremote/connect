@@ -9,6 +9,7 @@
 mod engine;
 mod gate;
 mod stream;
+mod withhold;
 
 use crate::{credstore::DeviceCredential, revocations::Queue, secure_desktop};
 use crate::policy::Permissions;
@@ -83,8 +84,19 @@ fn outside_dates(error: &tungstenite::Error) -> bool {
 async fn explain_certificate(error: &tungstenite::Error, origin: &str, from_code: bool) -> String {
     if !outside_dates(error) { return certificate_message(error, origin, from_code); }
     let origin = origin.to_owned();
-    let ahead = tokio::task::spawn_blocking(move || crate::checks::clock_ahead(&origin)).await.ok().flatten();
-    ahead.and_then(crate::checks::wrong_clock).unwrap_or_else(|| EXPIRED.into())
+    let ahead = timeout(Duration::from_secs(3), tokio::task::spawn_blocking(move || crate::checks::clock_ahead(&origin)))
+        .await.ok().and_then(Result::ok).flatten();
+    ahead.and_then(crate::checks::wrong_clock).unwrap_or_else(|| {
+        use rustls::CertificateError::{NotValidYet, NotValidYetContext};
+        if let tungstenite::Error::Io(io) = error
+            && matches!(io.get_ref().and_then(|e| e.downcast_ref::<rustls::Error>()),
+                Some(rustls::Error::InvalidCertificate(NotValidYet | NotValidYetContext { .. })))
+        {
+            "The dashboard's certificate isn't valid yet. Check the date and time on both computers.".into()
+        } else {
+            EXPIRED.into()
+        }
+    })
 }
 
 /// What to tell someone about a refused certificate: a key other than the pinned one, one that couldn't be read, or
@@ -106,6 +118,7 @@ fn certificate_message(error: &tungstenite::Error, origin: &str, from_code: bool
 // Close codes the dashboard uses (protocol/protocol.json; a test checks).
 const REPLACED: u16 = 4000;
 const REMOVED: u16 = 4401;
+const SERVER_STOPPED: u16 = 4503;
 /// EnrollClose.refused: a wrong, used, expired or withdrawn code (protocol/protocol.json `codeRefused`).
 const CODE_REFUSED: u16 = 4003;
 /// EnrollClose.update: a dashboard from before pairing codes, or this app is older than the dashboard expects.
@@ -170,6 +183,8 @@ pub fn engine_path() -> Result<PathBuf, String> {
 #[serde(rename_all = "camelCase")]
 pub struct LinkState {
     pub connected: bool,
+    #[serde(skip)]
+    connected_since: Option<Instant>,
     pub paired: bool,
     pub streaming: bool,
     pub viewer: Option<String>,
@@ -230,6 +245,11 @@ impl LinkState {
 
     fn engine_seconds(&self) -> Option<u64> {
         self.running_since.filter(|_| self.running).map(|t| t.elapsed().as_secs())
+    }
+
+    pub fn available_seconds(&self) -> Option<u64> {
+        if !self.connected || !self.running { return None; }
+        Some(self.connected_since?.max(self.running_since?).elapsed().as_secs())
     }
 
     /// The stream ended by itself, and why. The caller logs it: `why` may hold the engine's own words, which can say
@@ -631,6 +651,7 @@ fn dropped(why: &str) -> Ended {
 /// Keeps the host connected while Remote runs: reconnects with backoff, forgets a revoked credential.
 async fn supervise(origin: String, state: Shared, wake: Arc<Notify>, mut hold: watch::Receiver<bool>, revocations: Arc<Queue>) {
     let mut backoff = 1u64;
+    let mut last_probe: Option<(Instant, String)> = None;
     loop {
         // Held (Disconnect or the lock): no connection at all until released. The lock is checked too, so a
         // bridge never connects while it is on, whatever its own flag says. Marked as seen, so the session ends on any
@@ -655,6 +676,9 @@ async fn supervise(origin: String, state: Shared, wake: Arc<Notify>, mut hold: w
         set(&state, |s| s.paired = true);
         let started = Instant::now();
         let ended = session(&origin, &credential, &state, &mut hold, Some(&revocations), secure_desktop::Windows).await;
+        if state.lock().unwrap().connected_since.is_some_and(|since| since >= started) {
+            last_probe = None;
+        }
         set(&state, |s| { s.connected = false; s.retrying = false; s.control = None; s.clear_stream(); });
         match ended {
             Ended::Revoked => {
@@ -675,15 +699,36 @@ async fn supervise(origin: String, state: Shared, wake: Arc<Notify>, mut hold: w
             }
             Ended::Held => {
                 backoff = 1;
+                last_probe = None;
                 set(&state, |s| s.problem = None);
             }
             Ended::Replaced => {
                 set(&state, |s| s.problem = Some("Another copy of Remote Connect is linked as this computer. Reopen this one to take over.".into()));
                 wake.notified().await;
             }
-            Ended::Dropped(problem) => {
+            Ended::Dropped(mut problem) => {
                 if started.elapsed() > Duration::from_secs(30) {
                     backoff = 1;
+                }
+                if problem == STOPPED {
+                    last_probe = Some((Instant::now(), problem.clone()));
+                } else if matches!(problem.as_str(), LOST | CONNECT_FAILED | UPGRADE_FAILED | LINK_TIMEOUT | LINK_CLOSED) {
+                    if let Some((_, detail)) = last_probe.as_ref().filter(|(at, _)| at.elapsed() < Duration::from_secs(20)) {
+                        problem = detail.clone();
+                    } else {
+                        let pin = crate::tls::pin_for(&origin);
+                        let probe = crate::reachability::probe(&origin, pin.as_deref()).await;
+                        problem = if matches!(probe.finding, crate::reachability::Finding::Reached) {
+                            if problem == UPGRADE_FAILED {
+                                "Remote Server answered, but rejected the connection from Remote Connect.".into()
+                            } else {
+                                "Remote Server answered, but the connection to Remote Connect dropped.".into()
+                            }
+                        } else {
+                            probe.detail()
+                        };
+                        last_probe = Some((Instant::now(), problem.clone()));
+                    }
                 }
                 set(&state, |s| s.problem = Some(problem));
                 tokio::select! {
@@ -717,6 +762,8 @@ fn health(enabled: bool, state: &Shared) -> Message {
     // Whether input in administrator windows can work here at all, and the Windows screen that pauses input now.
     report["adminInput"] = json!(crate::elevation::admin_input());
     report["permissionPrompts"] = json!(crate::uac::installed());
+    // Whether people with Administrative access may use the lock screen here. Left out by versions that never can.
+    report["lockScreen"] = json!(crate::uac::lock_screen());
     report["secureDesktop"] = json!(state.lock().unwrap().secure_desktop);
     report["version"] = json!(env!("CARGO_PKG_VERSION"));
     if share {
@@ -899,9 +946,11 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
         // dashboard started with the wrong account file) is retried and the credential is kept.
         Ok(Err(tungstenite::Error::Http(r)))
             if r.status() == 401 && r.headers().get("x-remote-credential").is_some_and(|v| v == "revoked") => return Ended::Revoked,
-        Ok(Err(tungstenite::Error::Http(_))) => return dropped("The dashboard refused the connection. Retrying…"),
+        Ok(Err(tungstenite::Error::Http(response))) => {
+            return Ended::Dropped(crate::reachability::upgrade_problem(&response).unwrap_or_else(|| UPGRADE_FAILED.into()));
+        }
         Ok(Err(e)) if certificate_refused(&e) => return Ended::Dropped(explain_certificate(&e, origin, false).await),
-        _ => return dropped("Cannot reach the dashboard. Reconnecting…"),
+        _ => return dropped(CONNECT_FAILED),
     };
     let (tx, mut commands) = mpsc::unbounded_channel();
     let mut validated = false;
@@ -924,7 +973,7 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
             if !sent(&mut socket, message).await { return dropped(LOST); }
         }
         let reply = tokio::select! {
-            _ = tokio::time::sleep_until(deadline) => return dropped("Dashboard timed out. Reconnecting..."),
+            _ = tokio::time::sleep_until(deadline) => return dropped(LINK_TIMEOUT),
             // Any change: a hold released again before this task looked still ended what ran.
             true = async { hold.changed().await.is_ok() } => {
                 // Capture and the terminal end first: dropping them stops the engine and the shell at once. Then the
@@ -1025,7 +1074,8 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                         return match frame.map(|f| u16::from(f.code)) {
                             Some(REMOVED) => Ended::Revoked,
                             Some(REPLACED) => Ended::Replaced,
-                            _ => dropped("The dashboard closed the connection. Reconnecting…"),
+                            Some(SERVER_STOPPED) if validated => dropped(STOPPED),
+                            _ => dropped(LINK_CLOSED),
                         };
                     }
                     Message::Text(raw) => {
@@ -1070,6 +1120,7 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                                 set(state, |s| {
                                     s.dashboard_protocol = protocol;
                                     s.connected = true;
+                                    s.connected_since = Some(Instant::now());
                                     s.retrying = false;
                                     s.problem = None;
                                     s.control = Some(tx.clone());
@@ -1175,6 +1226,11 @@ const DASHBOARD_OPS: &[&str] = &[
 ];
 
 const LOST: &str = "Lost the connection to the dashboard. Reconnecting…";
+const CONNECT_FAILED: &str = "Couldn't connect to the dashboard.";
+const UPGRADE_FAILED: &str = "The dashboard refused the connection.";
+const LINK_TIMEOUT: &str = "The dashboard connection timed out.";
+const LINK_CLOSED: &str = "The dashboard closed the connection.";
+const STOPPED: &str = "Remote Server was stopped.";
 /// While this computer asks before each connection, the terminal, the file manager, power actions and wake requests
 /// are off: they open without a stream, so there is no connection for the person here to allow.
 fn asks_first(state: &Shared) -> bool {
@@ -1519,7 +1575,10 @@ pub(crate) mod tests {
     fn protocol_and_close_codes_match_the_protocol_folder() {
         let shared = &crate::shared_protocol()["bridge"];
         assert_eq!(shared["protocol"], BRIDGE_PROTOCOL);
-        assert_eq!(shared["closeCodes"], json!({ "replaced": REPLACED, "codeRefused": CODE_REFUSED, "removed": REMOVED, "updateNeeded": UPDATE_NEEDED }));
+        assert_eq!(shared["closeCodes"], json!({
+            "replaced": REPLACED, "codeRefused": CODE_REFUSED, "removed": REMOVED,
+            "updateNeeded": UPDATE_NEEDED, "serverStopped": SERVER_STOPPED
+        }));
     }
 
     #[test]
@@ -1533,6 +1592,25 @@ pub(crate) mod tests {
         assert_eq!(s.engine_seconds(), Some(90), "starting again keeps the clock");
         s.set_running(false);
         assert_eq!(s.engine_seconds(), None);
+    }
+
+    #[test]
+    fn availability_starts_again_after_stop_or_a_lost_link() {
+        let mut s = LinkState::default();
+        s.connected = true;
+        s.connected_since = Some(Instant::now() - Duration::from_secs(80));
+        s.set_running(true);
+        s.running_since = Some(Instant::now() - Duration::from_secs(70));
+        assert_eq!(s.available_seconds(), Some(70));
+        s.connected = false;
+        assert_eq!(s.available_seconds(), None);
+        s.connected = true;
+        s.connected_since = Some(Instant::now());
+        assert_eq!(s.available_seconds(), Some(0));
+        s.set_running(false);
+        assert_eq!(s.available_seconds(), None);
+        s.set_running(true);
+        assert_eq!(s.available_seconds(), Some(0));
     }
 
     thread_local! {

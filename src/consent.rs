@@ -150,8 +150,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_request_is_answered_once_and_only_while_it_waits() {
-        let _flag = settings::LOCK_FLAG.lock().unwrap_or_else(|e| e.into_inner());
-        settings::set_locked_for_test(false);
+        let _flag = settings::hold_flag_for_test(false);
         let data = json!({ "access": "user", "viewer": "Ada", "clipboard": true });
         let answer = request("one", &data, local());
         assert_eq!(consent_status().map(|p| p.id), Some("one".into()));

@@ -8,7 +8,7 @@ Everything about Remote Connect, the app on each Windows PC you want to control.
 - [Commands](commands.md): control it from a terminal
 - [Configuration](configuration.md): settings and files
 - [Troubleshooting](troubleshooting.md): fix common problems
-- [Permission prompts](uac.md): answer Windows permission prompts remotely
+- [Permission prompts and the lock screen](uac.md): answer Windows permission prompts and unlock the PC remotely
 
 ## Working on Remote Connect
 
