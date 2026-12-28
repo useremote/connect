@@ -20,7 +20,7 @@ pub use types::*;
 pub use remote_ui;
 use remote_ui::kumo_native::ui::{App, Ctl, Cx, Effect};
 use remote_ui::kumo::node::Node;
-use remote_ui::{Appearance, Toast, UpdateClock};
+use remote_ui::{Appearance, Toast, UpdateClock, TOAST_TIME};
 
 /// The host's side: its commands by name with JSON arguments and answers, as `src/main.rs` dispatches them.
 pub trait Host: Send + Sync + 'static {
@@ -45,7 +45,6 @@ pub trait Spawn: 'static {
 
 /// Keep in step with NAME_LIMIT in src/main.rs.
 pub const NAME_LIMIT: usize = 60;
-const TOAST_TIME: Duration = Duration::from_secs(5);
 
 pub const LEVELS: [(&str, &str, &str); 3] = [
     ("view", "View only", "People can watch the screen. No keyboard, mouse, files, commands or power."),
@@ -76,8 +75,7 @@ pub fn channel_label(c: &str) -> &'static str {
 /// What a background call was for, so its answer lands in the right place.
 #[derive(Clone, Debug)]
 pub enum Op {
-    /// A status read; dropped when a settings change started since (`version` is older).
-    Status(u64),
+    Status,
     /// The first status read: a failure is reported.
     FirstStatus,
     /// A command that answers with the status, with its failure notice.
@@ -92,7 +90,8 @@ pub enum Op {
     Change,
     UpdateCheck { id: u64 },
     Install,
-    OpenRelease,
+    /// Opening a page: only a failure is said, with this title.
+    Open(&'static str),
     PairCheck,
     Pair,
     EditDevice,
@@ -105,7 +104,7 @@ pub enum Op {
     SetupAdvance,
     SetupFinish,
     LevelNotice,
-    LevelOffer { apply: bool },
+    LevelOffer,
     LevelChange { raising: bool },
     LevelDriver,
     LevelLock,
@@ -115,9 +114,21 @@ pub enum Op {
     Report,
 }
 
+impl Op {
+    /// Whether the host may stand differently after it: the status is then read again, whatever the answer brought.
+    fn changes_status(&self) -> bool {
+        matches!(
+            self,
+            Op::Act { .. } | Op::Lock | Op::Unpair | Op::EndParticipant(_) | Op::EndTerminal | Op::Change | Op::Install | Op::Pair | Op::EditDevice
+                | Op::SetupAdvance | Op::SetupFinish | Op::LevelNotice | Op::LevelOffer | Op::LevelChange { .. } | Op::LevelLock | Op::Fix
+        )
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Busy {
-    Connections,
+    /// Starting (true) or stopping.
+    Connections(bool),
     Reconnect,
     Unpair,
     Lock,
@@ -139,11 +150,13 @@ pub enum Msg {
     CloseToast(u64),
     /// Closes the banner that says this problem.
     HideProblem(String),
+    /// Closes the banner about this version.
+    HideUpdate(String),
     Minimize,
     Maximize,
     Close,
-    /// A pairing link arrived (the host also sets `pendingLink` in the status).
-    Reply(Op, Result<Value, String>),
+    /// An answer, with what [`HostView::shown`] was when it was asked for.
+    Reply(u64, Op, Result<Value, String>),
     // Navigation.
     OpenSettings,
     BackHome,
@@ -154,6 +167,7 @@ pub enum Msg {
     StopAsk,
     StopCancel,
     Reconnect,
+    OpenDashboard,
     EditOpen(bool),
     PairOpen(bool),
     UnpairOpen(bool),
@@ -320,6 +334,8 @@ pub struct Checks {
     /// What the results say may have changed: test again once the window is shown.
     stale: bool,
     pub busy: Option<&'static str>,
+    /// The one fix that is being applied, unless it is all of them.
+    pub fixing: Option<String>,
     pub asking: Option<Fix>,
 }
 
@@ -350,7 +366,9 @@ pub struct HostView {
     /// Settings changes waiting their turn, and whether one is being made.
     changes: VecDeque<(&'static str, Value)>,
     saving: bool,
-    status_version: u64,
+    /// Counts what replaced or changed the status shown here. An answer that was asked for before the last of them
+    /// may be older than what is shown, so its status isn't used.
+    shown: u64,
     /// A status read is on its way, and whether something changed since it started.
     reading: bool,
     read_again: bool,
@@ -386,6 +404,8 @@ pub struct HostView {
     pub toasts: Vec<Toast>,
     /// The problem whose banner was closed, until there is another one or none.
     hidden_problem: Option<String>,
+    /// The version whose banner was closed. Settings still has it.
+    hidden_update: Option<String>,
     next_toast: u64,
     pub maximized: bool,
     // What was shown at the last update, to start and reset parts as they appear.
@@ -424,7 +444,7 @@ impl HostView {
             view_change: 0,
             changes: VecDeque::new(),
             saving: false,
-            status_version: 0,
+            shown: 0,
             reading: false,
             read_again: false,
             recording: false,
@@ -455,6 +475,7 @@ impl HostView {
             consent: Consent { now, ..Default::default() },
             toasts: vec![],
             hidden_problem: None,
+            hidden_update: None,
             next_toast: 0,
             maximized: false,
             appearance: None,
@@ -499,8 +520,14 @@ impl HostView {
         self.spawn.spawn(Box::new(move || f(&*host)));
     }
 
+    /// What an answer that is asked for now carries (see [`Msg::Reply`]).
+    pub fn shown(&self) -> u64 {
+        self.shown
+    }
+
     /// Run a command; `slow` keeps the spinner up for the minimum time.
     fn call(&self, op: Op, cmd: &'static str, args: Value, slow: bool) {
+        let shown = self.shown;
         self.job(move |h| {
             let start = Instant::now();
             let r = h.invoke(cmd, args);
@@ -509,7 +536,7 @@ impl HostView {
                     std::thread::sleep(rest);
                 }
             }
-            Msg::Reply(op, r)
+            Msg::Reply(shown, op, r)
         });
     }
 
@@ -520,26 +547,21 @@ impl HostView {
 
     fn fail(&mut self, title: impl Into<String>, error: impl Into<String>) {
         self.next_toast += 1;
-        let title = format!("{}. {}", title.into(), error.into());
-        self.toasts.push(Toast { id: self.next_toast, title, description: None, error: true, until: None });
+        self.toasts.push(Toast { id: self.next_toast, title: title.into(), description: Some(error.into()), error: true, until: None });
     }
 
-    /// Reads the status, one read at a time, so an older answer never lands after a newer one.
+    /// Reads the status, one read at a time and not while a setting is being saved: then as soon as that is done.
     fn refresh(&mut self) {
-        if self.saving {
-            return;
+        self.read_again = self.reading || self.saving;
+        if !self.read_again {
+            self.reading = true;
+            self.call(Op::Status, "status", json!({}), false);
         }
-        if self.reading {
-            self.read_again = true;
-            return;
-        }
-        self.reading = true;
-        self.call(Op::Status(self.status_version), "status", json!({}), false);
     }
 
     /// Applies one setting: shown at once, made on the host after the ones before it.
     fn change(&mut self, cmd: &'static str, args: Value) {
-        self.status_version += 1;
+        self.shown += 1;
         self.changes.push_back((cmd, args));
         self.next_change();
     }
@@ -603,6 +625,7 @@ impl HostView {
             self.consent_new = s.prompt.is_some();
         }
         self.status = Some(s);
+        self.shown += 1;
         self.uptime_read_at = Instant::now();
     }
 
@@ -634,8 +657,10 @@ impl HostView {
         }
     }
 
-    fn status_from(&mut self, v: Value) {
-        if let Ok(s) = serde_json::from_value::<Status>(v) {
+    /// Shows the status an answer brought, unless a newer one is shown already or a setting changed here since it was
+    /// asked for. A command answers with how things stood when it ended, and that can arrive late.
+    fn status_from(&mut self, shown: u64, v: Value) {
+        if shown == self.shown && !self.saving && let Ok(s) = serde_json::from_value::<Status>(v) {
             self.set_status(s);
         }
     }
@@ -693,14 +718,16 @@ impl HostView {
     /// Disconnect the status and the button at the top say it.
     pub fn problem(&self) -> Option<String> {
         let s = self.status.as_ref().filter(|s| !s.locked && !s.held)?;
-        if s.paired && !s.connected && s.problem.is_some() {
-            return s.problem.clone();
+        // While it tries again, what stopped the last try says nothing yet.
+        let problem = s.problem.clone().filter(|_| !s.retrying);
+        if s.paired && !s.connected && problem.is_some() {
+            return problem;
         }
         if let Some(e) = &s.engine_problem {
             return Some(format!("This computer couldn't share its screen. {e}"));
         }
         // These name the dashboard, the pairing or the setting themselves.
-        s.problem.clone().or_else(|| s.settings_problem.clone())
+        problem.or_else(|| s.settings_problem.clone())
     }
 
     /// Whether what [`Self::problem`] says may be closed: not while people can't connect because of it, or the settings
@@ -712,6 +739,20 @@ impl HostView {
     /// Whether the person closed it.
     pub fn problem_hidden(&self) -> bool {
         self.problem_closable() && self.hidden_problem.is_some() && self.hidden_problem == self.problem()
+    }
+
+    /// Everyone who is on this computer now, each counted once.
+    pub fn people(&self) -> usize {
+        let Some(s) = &self.status else { return 0 };
+        // The dashboard may not have said yet who is viewing.
+        let viewing = s.participants.len().max(usize::from(s.streaming));
+        let terminal = s.terminal.as_ref().and_then(|t| t.active.as_ref()).is_some_and(|a| !s.participants.iter().any(|p| p.name == a.owner));
+        viewing + usize::from(terminal)
+    }
+
+    /// The version Home tells about.
+    pub fn update_shown(&self) -> Option<&str> {
+        self.releases().first().map(|r| r.version.as_str()).filter(|v| self.hidden_update.as_deref() != Some(*v))
     }
 
     /// Releases offered for install by the last check.
@@ -813,21 +854,20 @@ impl HostView {
 
     // ------------------------------------------------------------ replies
 
-    fn reply(&mut self, op: Op, r: Result<Value, String>, ctl: &mut Ctl<Msg>) {
+    fn reply(&mut self, shown: u64, op: Op, r: Result<Value, String>, ctl: &mut Ctl<Msg>) {
         match op {
-            Op::Status(version) => {
+            Op::Status => {
                 self.reading = false;
+                let old = shown != self.shown;
                 if let Ok(v) = r {
-                    if version == self.status_version && !self.saving {
-                        self.status_from(v);
-                    }
+                    self.status_from(shown, v);
                 }
-                if std::mem::take(&mut self.read_again) || version != self.status_version {
+                if old || self.read_again {
                     self.refresh();
                 }
             }
             Op::FirstStatus => match r {
-                Ok(v) => self.status_from(v),
+                Ok(v) => self.status_from(shown, v),
                 Err(e) => self.fail("Couldn't read this computer's status", e),
             },
             Op::Act { failure, success } => {
@@ -836,53 +876,35 @@ impl HostView {
                 self.stop_open = false;
                 match r {
                     Ok(v) => {
-                        self.status_from(v);
+                        self.status_from(shown, v);
                         if let Some(s) = success {
                             self.tell(s);
                         }
                     }
-                    Err(e) => {
-                        self.fail(failure, e);
-                        self.refresh();
-                    }
+                    Err(e) => self.fail(failure, e),
                 }
             }
             Op::Lock => {
                 self.busy = None;
                 match r {
-                    Ok(v) => {
-                        self.status_from(v);
-                        self.tell("All connections are blocked until you unlock this computer");
-                    }
-                    Err(e) => {
-                        self.fail("Connections are blocked for now, but that wasn't saved", e);
-                        self.refresh();
-                    }
+                    Ok(v) => self.status_from(shown, v),
+                    Err(e) => self.fail("Connections are blocked for now, but that wasn't saved", e),
                 }
             }
             Op::Unpair => {
                 self.busy = None;
                 self.unpair_open = false;
                 match r {
-                    Ok(_) => {
-                        self.refresh();
-                        self.tell("Unpaired");
-                    }
+                    Ok(_) => self.tell("Unpaired"),
                     Err(e) => self.fail("Couldn't unpair", e),
                 }
             }
             Op::EndParticipant(name) => match r {
-                Ok(v) => {
-                    self.status_from(v);
-                    self.tell(format!("Disconnected {name}"));
-                }
+                Ok(v) => self.status_from(shown, v),
                 Err(e) => self.fail(format!("Couldn't disconnect {name}"), e),
             },
             Op::EndTerminal => match r {
-                Ok(v) => {
-                    self.status_from(v);
-                    self.tell("Terminal ended");
-                }
+                Ok(v) => self.status_from(shown, v),
                 Err(e) => self.fail("Couldn't end the terminal", e),
             },
             Op::SettingsTab(open, change) => match r {
@@ -915,13 +937,12 @@ impl HostView {
             Op::Change => {
                 self.saving = false;
                 match r {
-                    Ok(v) if self.changes.is_empty() => self.status_from(v),
+                    Ok(v) if self.changes.is_empty() => self.status_from(shown, v),
                     Ok(_) => self.next_change(),
                     Err(e) => {
                         // The rest were made on top of this one.
                         self.changes.clear();
                         self.fail("Couldn't change that", e);
-                        self.refresh();
                     }
                 }
             }
@@ -950,18 +971,17 @@ impl HostView {
                 self.updates.checked = Some(Instant::now());
             }
             Op::Install => {
-                if let Ok(v) = &r {
-                    self.status_from(v.clone());
-                } else if let Err(e) = r {
-                    self.fail("Couldn't update Remote Connect", e);
+                match r {
+                    Ok(v) => self.status_from(shown, v),
+                    Err(e) => self.fail("Couldn't update Remote Connect", e),
                 }
                 self.updates.installing = false;
                 self.updates.log_open = false;
                 self.updates.confirm_open = false;
             }
-            Op::OpenRelease => {
+            Op::Open(title) => {
                 if let Err(e) = r {
-                    self.fail("Couldn't open GitHub", e);
+                    self.fail(title, e);
                 }
             }
             Op::PairCheck => {
@@ -979,7 +999,7 @@ impl HostView {
             Op::Pair => {
                 self.pair.busy = false;
                 match r {
-                    Ok(v) => self.status_from(v),
+                    Ok(v) => self.status_from(shown, v),
                     Err(e) => {
                         self.pair.error = e;
                         self.pair.checked = None;
@@ -990,7 +1010,7 @@ impl HostView {
                 self.edit.saving = false;
                 match r {
                     Ok(v) => {
-                        self.status_from(v);
+                        self.status_from(shown, v);
                         self.edit_open = false;
                     }
                     Err(e) => self.edit.error = e,
@@ -1052,9 +1072,7 @@ impl HostView {
                     Ok(v) => {
                         setup.step += 1;
                         self.focus_next = Some("setup-heading");
-                        if !v.is_null() {
-                            self.status_from(v);
-                        }
+                        self.status_from(shown, v);
                     }
                     Err(e) => setup.error = e,
                 }
@@ -1064,31 +1082,25 @@ impl HostView {
                     setup.busy = false;
                 }
                 match r {
-                    Ok(v) => self.status_from(v),
+                    Ok(v) => self.status_from(shown, v),
                     Err(e) => {
                         if let Some(setup) = &mut self.setup {
                             setup.error = e;
                         }
-                        self.refresh();
                     }
                 }
             }
             Op::LevelNotice => {
                 self.level.notice_busy = None;
                 match r {
-                    Ok(v) => self.status_from(v),
+                    Ok(v) => self.status_from(shown, v),
                     Err(e) => self.level.notice_error = e,
                 }
             }
-            Op::LevelOffer { apply } => {
+            Op::LevelOffer => {
                 self.level.offer_busy = None;
                 match r {
-                    Ok(v) => {
-                        self.status_from(v);
-                        if apply {
-                            self.tell("Saved. Restart Remote Connect to apply it.");
-                        }
-                    }
+                    Ok(v) => self.status_from(shown, v),
                     Err(e) => self.level.offer_error = e,
                 }
             }
@@ -1096,13 +1108,10 @@ impl HostView {
                 self.level.busy = false;
                 match r {
                     Ok(v) => {
-                        self.status_from(v);
+                        self.status_from(shown, v);
                         self.level.open = false;
                         self.focus_level(ctl);
-                        if raising {
-                            self.tell("Saved. Restart Remote Connect to apply it.");
-                        } else {
-                            self.tell("Saved. It applies now, also to people who are connected.");
+                        if !raising {
                             // A lower level is a good moment to take the driver away again, when one is installed.
                             self.call(Op::LevelDriver, "vdd_status", json!({}), false);
                         }
@@ -1117,7 +1126,7 @@ impl HostView {
             Op::LevelLock => {
                 self.level.locking = false;
                 match r {
-                    Ok(v) => self.status_from(v),
+                    Ok(v) => self.status_from(shown, v),
                     Err(e) => self.fail("Couldn't lock the level", e),
                 }
             }
@@ -1129,9 +1138,9 @@ impl HostView {
                     }
                     Ok(res) => {
                         if res.status == "declined" {
-                            self.tell("The driver is still installed. Administrator approval was declined.");
+                            self.fail("The driver is still installed", "Administrator approval was declined.");
                         } else {
-                            self.tell(if res.restart == Some(true) { "Driver removed. Restart Windows to finish." } else { "Driver removed" });
+                            self.tell(if res.restart == Some(true) { "Restart Windows to finish removing the driver" } else { "Driver removed" });
                         }
                         self.level.offer_removal = false;
                     }
@@ -1158,10 +1167,11 @@ impl HostView {
             },
             Op::Fix => {
                 self.checks.busy = None;
+                self.checks.fixing = None;
                 match r {
                     Ok(v) => {
-                        if let Some(s) = v.get("status").filter(|s| !s.is_null()) {
-                            self.status_from(s.clone());
+                        if let Some(s) = v.get("status") {
+                            self.status_from(shown, s.clone());
                         }
                         if let Some(c) = v.get("checks") {
                             self.checks.results = serde_json::from_value(c.clone()).ok();
@@ -1180,6 +1190,7 @@ impl HostView {
 
     fn setup_advance(&mut self) {
         let (startup, awake) = (self.setup_startup(), self.setup_awake());
+        let shown = self.shown;
         let (Some(setup), Some(status)) = (&mut self.setup, &self.status) else { return };
         setup.error.clear();
         match setup.step {
@@ -1188,7 +1199,7 @@ impl HostView {
                 let name = setup.name.trim().to_string();
                 let changed = name != status.device.name;
                 let args = json!({ "name": name, "kind": status.device.kind });
-                self.job(move |h| Msg::Reply(Op::SetupAdvance, if changed { h.invoke("edit_device", args) } else { Ok(Value::Null) }));
+                self.job(move |h| Msg::Reply(shown, Op::SetupAdvance, if changed { h.invoke("edit_device", args) } else { Ok(Value::Null) }));
             }
             1 => {
                 setup.step = 2;
@@ -1208,7 +1219,7 @@ impl HostView {
                         }
                         h.invoke("finish_setup", json!({}))
                     })();
-                    Msg::Reply(Op::SetupFinish, r)
+                    Msg::Reply(shown, Op::SetupFinish, r)
                 });
             }
         }
@@ -1220,6 +1231,8 @@ impl HostView {
 
     fn apply_fixes(&mut self, ids: Vec<String>) {
         self.checks.busy = Some("fix");
+        self.checks.fixing = Some(ids[0].clone()).filter(|_| ids.len() == 1);
+        let shown = self.shown;
         self.job(move |h| {
             let start = Instant::now();
             let mut status = Value::Null;
@@ -1247,7 +1260,7 @@ impl HostView {
             if let Some(rest) = h.min_busy().checked_sub(start.elapsed()) {
                 std::thread::sleep(rest);
             }
-            Msg::Reply(Op::Fix, Ok(json!({ "status": status, "checks": checks, "error": error })))
+            Msg::Reply(shown, Op::Fix, Ok(json!({ "status": status, "checks": checks, "error": error })))
         });
     }
 }
@@ -1327,12 +1340,19 @@ impl HostView {
             Msg::Minimize => ctl.effect(Effect::Minimize),
             Msg::Maximize => ctl.effect(Effect::ToggleMaximize),
             Msg::Close => ctl.effect(Effect::Close),
-            Msg::Reply(op, r) => self.reply(op, r, ctl),
+            Msg::HideUpdate(version) => self.hidden_update = Some(version),
+            Msg::Reply(shown, op, r) => {
+                let changes = op.changes_status();
+                self.reply(shown, op, r, ctl);
+                if changes {
+                    self.refresh();
+                }
+            }
             Msg::OpenSettings => self.navigate(true),
             Msg::BackHome => self.navigate(false),
             Msg::Connections => {
                 let on = !self.status.as_ref().is_some_and(|s| s.settings.allow_connections);
-                self.act(Busy::Connections, "set_connections", if on { "Couldn't start" } else { "Couldn't stop" }, json!({ "enabled": on }), None);
+                self.act(Busy::Connections(on), "set_connections", if on { "Couldn't start" } else { "Couldn't stop" }, json!({ "enabled": on }), None);
             }
             Msg::StopAsk => {
                 if self.status.as_ref().is_some_and(|s| s.occupied || s.streaming) {
@@ -1343,6 +1363,7 @@ impl HostView {
             }
             Msg::StopCancel => self.stop_open = false,
             Msg::Reconnect => self.act(Busy::Reconnect, "reconnect", "Couldn't reconnect", json!({}), None),
+            Msg::OpenDashboard => self.call(Op::Open("The dashboard didn't open"), "open_dashboard", json!({}), false),
             Msg::EditOpen(o) => self.edit_open = o,
             Msg::PairOpen(o) => {
                 if !o && self.pair.busy {
@@ -1374,7 +1395,7 @@ impl HostView {
                     self.declined("unblock");
                 }
             }
-            Msg::UnlockConfirm => self.act(Busy::Lock, "unlock", "Couldn't unlock", json!({}), Some("This computer is unlocked")),
+            Msg::UnlockConfirm => self.act(Busy::Lock, "unlock", "Couldn't unlock", json!({}), None),
             Msg::EndParticipant(id, name) => self.call(Op::EndParticipant(name), "end_participant", json!({ "id": id }), false),
             Msg::EndTerminal => self.call(Op::EndTerminal, "end_terminal", json!({}), false),
             Msg::VdToggle => {
@@ -1429,9 +1450,11 @@ impl HostView {
             Msg::CheckNow => self.run_update_check(true),
             Msg::LogOpen(o) => self.updates.log_open = o,
             Msg::ConfirmOpen(o) => {
-                if o {
-                    self.updates.log_open = false;
+                // Nobody is cut off: there is nothing to ask.
+                if o && !self.status.as_ref().is_some_and(|s| s.occupied) {
+                    return self.handle(Msg::InstallLatest, ctl);
                 }
+                self.updates.log_open &= !o;
                 self.updates.confirm_open = o;
             }
             Msg::InstallLatest => {
@@ -1442,7 +1465,7 @@ impl HostView {
             }
             Msg::OpenRelease => {
                 if let Some(r) = self.updates.shown.first() {
-                    self.call(Op::OpenRelease, "open_release", json!({ "url": r.url }), false);
+                    self.call(Op::Open("GitHub didn't open"), "open_release", json!({ "url": r.url }), false);
                 }
             }
             Msg::PairText(t) => {
@@ -1544,6 +1567,7 @@ impl HostView {
             Msg::LevelNotice(allow) => {
                 self.level.notice_busy = Some(allow);
                 self.level.notice_error.clear();
+                let shown = self.shown;
                 self.job(move |h| {
                     let r = (|| {
                         if allow {
@@ -1551,13 +1575,13 @@ impl HostView {
                         }
                         h.invoke("dismiss_level_notice", json!({}))
                     })();
-                    Msg::Reply(Op::LevelNotice, r)
+                    Msg::Reply(shown, Op::LevelNotice, r)
                 });
             }
             Msg::LevelOffer(apply) => {
                 self.level.offer_busy = Some(apply);
                 self.level.offer_error.clear();
-                self.call(Op::LevelOffer { apply }, "answer_level_offer", json!({ "apply": apply }), false);
+                self.call(Op::LevelOffer, "answer_level_offer", json!({ "apply": apply }), false);
             }
             Msg::LevelAsk(c) => {
                 if self.level_pickable(c) {
@@ -1584,12 +1608,12 @@ impl HostView {
             Msg::Prompts => {
                 let on = !self.status.as_ref().is_some_and(|s| s.permission_prompts);
                 self.act(Busy::Prompts, "set_permission_prompts", if on { "Couldn't turn on permission prompts" } else { "Couldn't turn off permission prompts" },
-                    json!({ "enabled": on }), Some(if on { "Enter the code from the other window in the dashboard" } else { "Permission prompts are answered here again" }));
+                    json!({ "enabled": on }), on.then_some("Enter the code from the other window in the dashboard"));
             }
             Msg::LockScreen => {
                 let on = !self.status.as_ref().is_some_and(|s| s.lock_screen);
                 self.act(Busy::LockScreen, "set_lock_screen", if on { "Couldn't turn on remote use of the lock screen" } else { "Couldn't turn off remote use of the lock screen" },
-                    json!({ "enabled": on }), Some(if on { "The lock screen can be used remotely" } else { "The lock screen can only be used here" }));
+                    json!({ "enabled": on }), None);
             }
             Msg::LevelLock => {
                 self.level.locking = true;

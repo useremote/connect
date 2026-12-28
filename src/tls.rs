@@ -93,7 +93,7 @@ pub fn same(a: &str, b: &str) -> bool {
 }
 
 /// Whether an origin may be used with a pin: https on this network. That is a loopback or private IPv4 address
-/// (10/8, 172.16/12, 192.168/16, link-local 169.254/16, shared 100.64/10 as Tailscale uses), a unique local or
+/// (10/8, 172.16/12, 192.168/16, link-local 169.254/16, shared 100.64/10 as private VPNs use), a unique local or
 /// link-local IPv6 address, or a local name: one label, or ending in .local, .lan, .home, .home.arpa, .internal or
 /// .localdomain, none of which can be a public name.
 pub fn pinnable(origin: &str) -> bool {

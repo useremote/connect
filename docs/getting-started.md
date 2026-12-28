@@ -29,7 +29,7 @@ If Remote Server runs on this PC, Remote Connect may show a local address. Check
 
 When the PC shows as online in the dashboard, choose **Connect**. If it doesn't, check that Remote Connect is open and says **Ready**, or see [troubleshooting](troubleshooting.md).
 
-In Remote Connect, **Stop** lets nobody connect until you choose **Start**, also after a restart. **Block** ends every connection until you unlock the PC.
+In Remote Connect, **Stop** lets nobody connect until you choose **Start**, also after a restart. **Block all** ends every connection until you unlock the PC.
 
 ## Choose what people may do
 

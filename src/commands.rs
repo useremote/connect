@@ -111,7 +111,7 @@ fn state(s: &Shown) -> &'static str {
 fn status(host: &Host) -> Value {
     let link = host.link();
     let shown = shown(host, &link);
-    let dashboard = host.connection.lock().unwrap().as_ref().map(|c| c.origin.clone()).filter(|_| link.paired);
+    let dashboard = host.connection.lock().unwrap().as_ref().map(crate::Connection::shown).filter(|_| link.paired);
     let allows = match level::current() {
         level::Level::View => "View only",
         level::Level::Control => "Control",

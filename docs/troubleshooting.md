@@ -22,7 +22,7 @@ To ask for help, choose **Copy report**. It contains no names, addresses or secr
 | **Not paired** | [Pair it](getting-started.md#pair) |
 | **Stopped** | Choose **Start** |
 | **Blocked** | Choose **Unlock** |
-| **Disconnected here** | Choose **Reconnect** |
+| **Disconnected** | Choose **Reconnect** |
 | **Not reachable** | Check that the server is on, and that its address opens in a browser on this PC. It keeps trying by itself |
 
 If Remote Connect isn't running, open it and turn on **Start with Windows** in Settings. A PC that sleeps goes offline too: turn on **Keep this computer awake while plugged in**.

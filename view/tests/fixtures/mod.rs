@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 //! A host with fixed answers, one scenario per set of flags. Switches a test uses are kept, as the real host does.
 
-use remote_host_view::{Host, HostView, Msg, Spawn};
+use remote_host_view::{Host, HostView, Msg, Op, Spawn};
 use remote_ui::kumo::theme::Mode;
 use remote_ui::kumo_native::ui::Ui;
 use serde_json::{json, Value};
@@ -84,7 +84,7 @@ impl Fixture {
             "terminal": { "editable": true, "allowed": false, "supported": true, "elevated": false, "active": if has("terminal") { json!({ "owner": "Ada Lovelace", "since": 0 }) } else { Value::Null } },
             "wake": { "adapters": [{ "mac": "3C:7C:3F:1A:2B:4D", "media": "wired", "ipv4": "192.168.1.20", "prefix": 24, "magic": "enabled", "armed": true }], "fastStartup": true },
             "engineProblem": if has("engine") { json!("The display was turned off or removed.") } else { Value::Null },
-            "problem": if has("problem") { json!("Remote Server isn't running on this computer at port 5173.") } else { Value::Null },
+            "problem": if has("problem") { json!("Remote Server isn't running on this computer at port 5173. Start it, then try again.") } else { Value::Null },
             "dashboard": if has("unpaired") { Value::Null } else if has("offline") && has("problem") {
                 json!("https://localhost:5173")
             } else { json!("https://remote.example.com") },
@@ -95,6 +95,7 @@ impl Fixture {
             "permissionPrompts": false,
             "permissionPromptsAvailable": true,
             "levelOffer": if has("offer") { json!("administrative") } else { Value::Null },
+            "retrying": has("retrying"),
             "pendingLink": false,
             "askFirst": has("ask"),
             "temporary": has("temporary"),
@@ -124,6 +125,14 @@ impl Host for Fixture {
             "finish_setup" => Some(("setupComplete", json!(true))),
             _ => None,
         };
+        // Blocking ends the link too. After Unlock it takes a moment to come back.
+        if let "lock" | "unlock" = cmd {
+            let on = cmd == "lock";
+            let mut changed = self.changed.lock().unwrap();
+            for (key, value) in [("locked", on), ("held", on), ("connected", false), ("retrying", !on)] {
+                changed[key] = json!(value);
+            }
+        }
         if let Some((key, value)) = change {
             if let Some(e) = self.refuse.lock().unwrap().take() {
                 return Err(e);
@@ -131,7 +140,7 @@ impl Host for Fixture {
             self.changed.lock().unwrap()[key] = value;
         }
         Ok(match cmd {
-            "status" | "finish_setup" | "edit_device" | "save_settings" | "set_startup" | "set_permission_prompts" | "set_lock_screen" | "set_transfer_policy" | "set_connections" | "set_power_permission" | "set_terminal_permission" => self.status(),
+            "status" | "lock" | "unlock" | "finish_setup" | "edit_device" | "save_settings" | "set_startup" | "set_permission_prompts" | "set_lock_screen" | "set_transfer_policy" | "set_connections" | "set_power_permission" | "set_terminal_permission" => self.status(),
             "report" => json!(REPORT),
             "check_update" => json!({
                 "current": "0.4.2", "buildChannel": "stable", "installable": true, "check": 1,
@@ -200,6 +209,11 @@ impl Harness {
             h.send(Msg::OpenSettings);
         }
         h
+    }
+    /// Deliver an answer to something the window asked just now.
+    pub fn reply(&mut self, op: Op, r: Result<Value, String>) {
+        let shown = self.ui.app.shown();
+        self.ui.send(Msg::Reply(shown, op, r));
     }
     /// Deliver a message and every answer it leads to.
     pub fn send(&mut self, msg: Msg) {

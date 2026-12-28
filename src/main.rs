@@ -108,6 +108,17 @@ struct Connection {
     /// computer is paired again, whatever the dashboard later changes.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     temporary: bool,
+    /// The dashboard on this computer also answers https at localhost, as it said when it last connected. Only for
+    /// showing its address as Remote Server does: the link itself stays on `origin`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    https_here: bool,
+}
+
+impl Connection {
+    /// The address people know the dashboard by, where Remote Server shows the same.
+    fn shown(&self) -> String {
+        dashboard::shown(&self.origin, self.https_here)
+    }
 }
 
 /// A pairing link that arrived (at launch or from a second launch, tray.rs) and waits for the window to show it.
@@ -151,7 +162,7 @@ struct Status {
     #[serde(flatten)]
     link: bridge::LinkState,
     availability_seconds: Option<u64>,
-    /// The dashboard origin, or None until one is set or found.
+    /// The dashboard's address as people know it (dashboard::shown), or None until one is set or found.
     dashboard: Option<String>,
     /// True when REMOTE_ORIGIN sets the dashboard, so the app cannot change it.
     dashboard_fixed: bool,
@@ -249,7 +260,7 @@ impl Host {
         // A fixed origin (REMOTE_ORIGIN) keeps the saved pairing's temporary flag: a temporary pairing always asks first.
         let saved_temporary = || file.as_ref().and_then(|f| fs::read_to_string(f.with_file_name("connection.json")).ok())
             .and_then(|raw| serde_json::from_str::<Connection>(&raw).ok()).is_some_and(|c| c.temporary);
-        let connection = fixed_origin().map(|origin| Connection { origin, pin: None, temporary: saved_temporary() }).or_else(|| {
+        let connection = fixed_origin().map(|origin| Connection { origin, pin: None, temporary: saved_temporary(), https_here: false }).or_else(|| {
             let path = file.as_ref()?.with_file_name("connection.json");
             let raw = fs::read_to_string(&path).ok()?;
             let mut saved = serde_json::from_str::<Connection>(&raw).ok()?;
@@ -422,7 +433,7 @@ impl Host {
 
     fn status(&self) -> Status {
         let host = self.bridge.lock().unwrap();
-        let dashboard = self.connection.lock().unwrap().as_ref().map(|c| c.origin.clone());
+        let dashboard = self.connection.lock().unwrap().as_ref().map(Connection::shown);
         let ask_first = self.policy().ask_first;
         let held = host.as_ref().is_some_and(|b| b.held()) || self.paused.load(Ordering::SeqCst) || settings::locked();
         drop(host);
@@ -557,7 +568,7 @@ fn unpair(host: &Host) -> Result<Status, String> {
         *slot = Some(Arc::new(host.new_bridge(&origin)?));
         origin
     };
-    host.save_connection(Connection { origin, pin: None, temporary: false })?;
+    host.save_connection(Connection { origin, pin: None, temporary: false, https_here: false })?;
     Ok(host.status())
 }
 
@@ -768,6 +779,33 @@ fn sync_identity(data: &serde_json::Value) {
     }
 }
 
+/// What the dashboard at `origin` said about https at localhost when it connected.
+fn note_https_here(origin: &str, https_here: bool) {
+    let Some(host) = host() else { return };
+    let next = {
+        let current = host.connection.lock().unwrap();
+        let Some(c) = current.as_ref().filter(|c| c.origin == origin && c.https_here != https_here) else { return };
+        Connection { https_here, ..c.clone() }
+    };
+    if host.save_connection(next).is_ok() { changed(); }
+}
+
+/// Opens the paired dashboard in the default browser. The window can't name another address.
+fn open_dashboard(host: &Host) -> Result<(), String> {
+    if !host.link().paired { return Err("This computer isn't paired.".into()); }
+    let origin = host.connection.lock().unwrap().as_ref().map(|c| c.origin.clone()).ok_or("This computer isn't paired.")?;
+    // Over http at localhost: the page moves itself to https in a browser that accepts the certificate.
+    open_in_browser(&dashboard::shown(&origin, false))
+}
+
+fn open_in_browser(url: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    std::process::Command::new("explorer").arg(url).spawn().map_err(|e| format!("Couldn't open the browser: {e}"))?;
+    #[cfg(not(windows))]
+    let _ = url;
+    Ok(())
+}
+
 /// Whether this unpaired computer may move to `origin`: false when it is already there.
 fn may_switch(host: &Host, origin: &str) -> Result<bool, String> {
     if fixed_origin().is_some_and(|fixed| fixed != origin) {
@@ -787,7 +825,7 @@ fn may_switch(host: &Host, origin: &str) -> Result<bool, String> {
 fn switch_to(host: &Host, next: Arc<Bridge>, pin: Option<String>, temporary: bool) -> Result<(), String> {
     let origin = next.origin().to_owned();
     *host.bridge.lock().unwrap() = Some(next.clone());
-    host.save_connection(Connection { origin, pin, temporary })?;
+    host.save_connection(Connection { origin, pin, temporary, https_here: false })?;
     // A temporary pairing asks first from its very first connection.
     next.set_policy(host.policy());
     Ok(())
@@ -829,7 +867,7 @@ async fn pair_with_code(host: &Host, confirmation: String) -> Result<Status, Str
     } else {
         let bridge = host.current().ok_or("Choose a dashboard first.")?;
         let enrolled = bridge.pair_with_code(&device.name, &device.kind, &code).await?;
-        if let Err(error) = host.save_connection(Connection { origin: bridge.origin().to_owned(), pin: code.pin.clone(), temporary: enrolled.temporary }) {
+        if let Err(error) = host.save_connection(Connection { origin: bridge.origin().to_owned(), pin: code.pin.clone(), temporary: enrolled.temporary, https_here: false }) {
             let _ = bridge.unpair();
             return Err(format!("Paired, but could not save it, so the pairing was removed: {error}"));
         }
@@ -954,7 +992,7 @@ async fn write_machine_level(level: level::Level) -> Result<(), String> {
 /// Run tests: the dashboard checks (network, off the main thread) and this computer's own.
 async fn run_checks(host: &Host) -> Result<Vec<checks::Check>, String> {
     let status = host.status();
-    let origin = status.dashboard.clone();
+    let origin = host.connection.lock().unwrap().as_ref().map(|c| c.origin.clone());
     let pin = origin.as_deref().and_then(tls::pin_for);
     let (mut found, reach) = checks::dashboard(origin.as_deref(), pin.as_deref(), status.link.paired).await;
     if status.link.paired && !status.held && reach == checks::Reach::Unreachable
@@ -1001,7 +1039,7 @@ async fn apply_fix(host: &Host, id: String) -> Result<Status, String> {
             tls::set_pin(&origin, None)?;
             *slot = Some(Arc::new(host.new_bridge(&origin)?));
             drop(slot);
-            host.save_connection(Connection { origin, pin: None, temporary: false })?;
+            host.save_connection(Connection { origin, pin: None, temporary: false, https_here: false })?;
         }
         "unlock" => host.unlock()?,
         _ => return Err("Unknown repair.".into()),
@@ -1315,9 +1353,7 @@ fn open_release(host: &Host, url: String) -> Result<(), String> {
     if !host.verified.lock().unwrap().installers.iter().any(|i| i.page == url) {
         return Err("That isn't a release from the last update check.".into());
     }
-    #[cfg(windows)]
-    std::process::Command::new("explorer").arg(&url).spawn().map_err(|e| format!("Couldn't open the browser: {e}"))?;
-    Ok(())
+    open_in_browser(&url)
 }
 
 /// The notification shown once at launch when the terminal or a power action is allowed. The opt-in files are read
@@ -1466,6 +1502,7 @@ fn dispatch(host: &'static Host, cmd: &str, a: Value) -> Result<Value, String> {
         "check_update" => reply(rt::block_on(check_update(host))),
         "install_update" => reply(rt::block_on(install_update(host, arg(&a, "version")?, arg(&a, "check")?))),
         "open_release" => reply(open_release(host, arg(&a, "url")?)),
+        "open_dashboard" => reply(open_dashboard(host)),
         "consent_answer" => reply(consent::consent_answer(arg(&a, "id")?, arg(&a, "allow")?, arg(&a, "clipboard")?, arg(&a, "elevated")?)),
         "vdd_status" => ok(json!(vdd::vdd_status())),
         "vdd_install" => rt::block_on(vdd::vdd_install(host)),

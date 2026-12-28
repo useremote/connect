@@ -21,6 +21,15 @@ pub fn runtime(value: Option<&str>) -> Option<String> {
     normalize(value?).ok()
 }
 
+/// An address as people know it. The link to a dashboard on this computer is http://127.0.0.1:<port>, which Remote
+/// Server shows as localhost, over https when it has a certificate for it.
+pub fn shown(origin: &str, https_here: bool) -> String {
+    let port = reqwest::Url::parse(origin).ok().filter(|u| u.scheme() == "http" && u.host_str() == Some("127.0.0.1")).and_then(|u| u.port_or_known_default());
+    let Some(port) = port else { return origin.to_owned() };
+    let scheme = if https_here { "https" } else { "http" };
+    reqwest::Url::parse(&format!("{scheme}://localhost:{port}")).map_or_else(|_| origin.to_owned(), |u| u.origin().ascii_serialization())
+}
+
 /// The status file is only a hint. It may suggest a port on IPv4 loopback for the
 /// exact unpinned proxy origin. Both proofs and the confirmation use the new address.
 pub fn on_this_pc(code: PairingCode) -> PairingCode {
@@ -91,6 +100,18 @@ mod tests {
         info["listen"] = "127.0.0.1:5391".into();
         info["origin"] = "https://other.example.com".into();
         assert!(local_code(&code, &info).is_none());
+    }
+
+    #[test]
+    fn shows_the_address_remote_server_shows() {
+        assert_eq!(shown("http://127.0.0.1:5173", true), "https://localhost:5173");
+        assert_eq!(shown("http://127.0.0.1:5173", false), "http://localhost:5173");
+        // Browsers leave out only the scheme's own port.
+        assert_eq!(shown("http://127.0.0.1", true), "https://localhost:80");
+        assert_eq!(shown("http://127.0.0.1:443", true), "https://localhost");
+        // Any other address is what it is, whatever a dashboard says about localhost.
+        assert_eq!(shown("https://remote.example.com", true), "https://remote.example.com");
+        assert_eq!(shown("https://192.168.1.5:5173", true), "https://192.168.1.5:5173");
     }
 
     #[test]

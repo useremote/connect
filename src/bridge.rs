@@ -1129,6 +1129,7 @@ async fn session(origin: &str, credential: &DeviceCredential, state: &Shared, ho
                                 deadline = tokio::time::Instant::now() + SILENCE;
                                 // Dashboards from before the field speak protocol 1.
                                 let protocol = data["protocol"].as_u64().map_or(Some(1), |p| u32::try_from(p).ok());
+                                crate::note_https_here(origin, data["localHttps"] == true);
                                 set(state, |s| {
                                     s.dashboard_protocol = protocol;
                                     s.connected = true;
