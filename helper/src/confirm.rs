@@ -10,14 +10,14 @@
 use crate::observation::{input_desktop, locked_console};
 use std::{io, ptr::null_mut, thread, time::Duration};
 use windows_sys::Win32::{
-    Foundation::{ERROR_ALREADY_EXISTS, GetLastError, LocalFree, SetLastError},
+    Foundation::{ERROR_FILE_NOT_FOUND, GetLastError, LocalFree},
     Security::{
         Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1},
         SECURITY_ATTRIBUTES,
     },
     System::StationsAndDesktops::{
-        CloseDesktop, CreateDesktopW, DESKTOP_SWITCHDESKTOP, HDESK, OpenInputDesktop,
-        SetThreadDesktop, SwitchDesktop,
+        CloseDesktop, CreateDesktopW, DESKTOP_READOBJECTS, DESKTOP_SWITCHDESKTOP, HDESK,
+        OpenDesktopW, OpenInputDesktop, SetThreadDesktop, SwitchDesktop,
     },
     UI::WindowsAndMessaging::{
         IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MessageBoxW,
@@ -56,6 +56,20 @@ impl Private {
 
     fn named(name: String, access: &str) -> io::Result<Self> {
         let (sddl, wide_name) = (wide(access), wide(&name));
+        // CreateDesktopW opens one that exists for whoever may, and doesn't always say so. Between this and creating it,
+        // only the name protects: nobody can guess it.
+        // SAFETY: a NUL terminated name, and a handle closed once.
+        unsafe {
+            let other = OpenDesktopW(wide_name.as_ptr(), 0, 0, DESKTOP_READOBJECTS);
+            let error = GetLastError();
+            if !other.is_null() {
+                CloseDesktop(other);
+                return Err(io::ErrorKind::AlreadyExists.into());
+            }
+            if error != ERROR_FILE_NOT_FOUND {
+                return Err(io::Error::from_raw_os_error(error as i32));
+            }
+        }
         let mut descriptor = null_mut();
         // SAFETY: both strings are NUL terminated. Windows allocates the descriptor, and LocalFree ends it.
         unsafe {
@@ -73,7 +87,6 @@ impl Private {
                 lpSecurityDescriptor: descriptor,
                 bInheritHandle: 0,
             };
-            SetLastError(0);
             let desktop = CreateDesktopW(
                 wide_name.as_ptr(),
                 null_mut(),
@@ -87,11 +100,7 @@ impl Private {
             if desktop.is_null() {
                 return Err(io::Error::from_raw_os_error(error as i32));
             }
-            let private = Self { desktop, name };
-            if error == ERROR_ALREADY_EXISTS {
-                return Err(io::ErrorKind::AlreadyExists.into());
-            }
-            Ok(private)
+            Ok(Self { desktop, name })
         }
     }
 }
@@ -164,7 +173,6 @@ pub fn run() -> io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows_sys::Win32::System::StationsAndDesktops::{DESKTOP_READOBJECTS, OpenDesktopW};
 
     fn opens(name: &str) -> bool {
         let name = wide(name);
@@ -189,6 +197,15 @@ mod tests {
     }
 
     /// These desktops are never put in front.
+    #[test]
+    fn a_desktop_that_exists_is_refused_also_to_somebody_who_may_open_it() {
+        let everyone = "D:(A;;GA;;;WD)";
+        let first = Private::new(everyone).unwrap();
+        assert!(opens(&first.name));
+        let again = Private::named(first.name.clone(), everyone).map(|_| ());
+        assert_eq!(again.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+    }
+
     #[test]
     fn only_administrators_can_open_the_desktop_of_the_question() {
         // Without administrator rights a program may not make somebody else the owner, so this test leaves that out.
