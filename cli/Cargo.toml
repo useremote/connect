@@ -16,6 +16,8 @@ path = "src/main.rs"
 [build-dependencies]
 # Reads the version from ../tauri.conf.json (build.rs).
 serde_json = "1"
+# Who made it and its version (../version.rc).
+embed-resource = "3"
 
 [dependencies]
 serde_json = "1"

@@ -73,7 +73,7 @@ A dropped connection comes back by itself. The installer registers `remote-host:
 | `src/rt.rs` | The async runtime |
 | `installer.nsi`, `installer-hooks.nsh` | The installer |
 | `installer-level.ps1`, `installer-vdd.ps1` | Scripts of the administrator steps, compiled into the app |
-| `build.rs`, `app.rc`, `app.manifest` | Version, app id, icon and Windows manifest |
+| `build.rs`, `app.rc`, `version.rc`, `app.manifest` | Version, app id, publisher, icon and Windows manifest |
 | `tauri.conf.json`, `tauri.installer.conf.json` | Version, app id and installer settings |
 
 ## Shared sessions

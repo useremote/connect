@@ -2131,6 +2131,7 @@ dependencies = [
 name = "remote-connect-cli"
 version = "0.1.0"
 dependencies = [
+ "embed-resource",
  "serde_json",
  "windows-sys 0.61.2",
 ]
