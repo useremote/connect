@@ -116,6 +116,10 @@ pub struct Settings {
     pub allow: Permissions,
     /// Ask me before each connection (consent.rs). A temporary pairing asks whatever this says.
     pub ask_before_connect: bool,
+    /// Let the dashboard end or pause a session here after its time without input or with the viewer's tab hidden.
+    pub auto_disconnect: bool,
+    /// Let the dashboard lower the picture quality while the viewer's tab is hidden.
+    pub lower_hidden: bool,
     /// Look for updates at start and once a day (view/). They are never installed without asking.
     pub check_updates: bool,
     /// The window's theme. Only a look, so it isn't part of what `narrows_to` weighs, and the dashboard never sees it.
@@ -143,6 +147,8 @@ impl Default for Settings {
             wake_others: true,
             allow: Permissions::ALL,
             ask_before_connect: false,
+            auto_disconnect: true,
+            lower_hidden: true,
             check_updates: true,
             appearance: Appearance::System,
         }
@@ -160,6 +166,8 @@ impl Settings {
         wake_others: false,
         allow: Permissions { input: false, elevated: false, displays: false, clipboard: false, files: false, audio: false },
         ask_before_connect: true,
+        auto_disconnect: true,
+        lower_hidden: true,
         check_updates: true,
         appearance: Appearance::System,
     };
@@ -173,6 +181,7 @@ impl Settings {
     pub fn narrows_to(&self, next: &Self) -> bool {
         self.allow.intersect(next.allow) == next.allow
             && next.ask_before_connect >= self.ask_before_connect
+            && next.auto_disconnect >= self.auto_disconnect
             && next.notify_viewers >= self.notify_viewers
             && next.share_health <= self.share_health
             && next.wake_others <= self.wake_others
@@ -261,7 +270,7 @@ mod tests {
         assert_eq!(Settings::load(path.as_deref()).0, mine);
         fs::write(path.as_ref().unwrap(), r#"{"autoEngine":false,"keepInTray":false}"#).unwrap();
         let older = Settings::load(path.as_deref()).0;
-        assert!(!older.allow_connections && older.notify_viewers && older.allow == Permissions::ALL, "missing fields take defaults");
+        assert!(!older.allow_connections && older.notify_viewers && older.auto_disconnect && older.lower_hidden && older.allow == Permissions::ALL, "missing fields take defaults");
         fs::write(path.as_ref().unwrap(), "{not json").unwrap();
         let (damaged, problem) = Settings::load(path.as_deref());
         assert_eq!(damaged, Settings::RESTRICTED);
@@ -281,7 +290,9 @@ mod tests {
             assert!(now.narrows_to(&next), "{next:?}");
             if next.keep_awake == now.keep_awake { assert!(!next.narrows_to(&now), "and back again gives more: {next:?}"); }
         }
-        let others: [fn(&mut Settings); 3] = [|s| s.notify_viewers = false, |s| s.stop_shortcut = Some("Ctrl+Alt+L".into()), |s| s.check_updates = false];
+        let others: [fn(&mut Settings); 4] = [|s| s.auto_disconnect = false, |s| s.notify_viewers = false, |s| s.stop_shortcut = Some("Ctrl+Alt+L".into()), |s| s.check_updates = false];
+        assert!(off(|s| s.auto_disconnect = false).narrows_to(&now), "ending inactive sessions again gives nobody more");
+        for change in [true, false] { assert!(now.narrows_to(&Settings { lower_hidden: change, ..now.clone() }), "only the picture"); }
         for change in others { assert!(!now.narrows_to(&off(change))); }
         assert!(!now.narrows_to(&off(|s| { s.allow.audio = false; s.notify_viewers = false; })), "one narrower choice doesn't carry another");
     }

@@ -421,6 +421,10 @@ fn settings(v: &HostView, cx: &mut Cx<Msg>) -> Vec<Node> {
         s.temporary.then_some("Always on while this computer is paired for a limited time."),
         Msg::AskFirst,
     ));
+    people.push(toggle(v, cx, "auto-disconnect", "Disconnect inactive people", st.auto_disconnect, false, None, Msg::AutoDisconnect));
+    // Only the picture, so it may change while someone is connected.
+    let row = setting_row(cx, "lower-hidden", "Lower quality in hidden tabs", None, st.lower_hidden, None, Msg::LowerHidden);
+    people.push(about(cx, "lower-hidden", row));
     let other = |now: &str| if now == "off" { "both" } else { "off" };
     people.push(toggle(v, cx, "clipboard", "Copy and paste", clipboard != "off" && !view_only, true, off, Msg::Clipboard(other(clipboard))));
     people.push(toggle(v, cx, "files", "Send and receive files", files != "off" && !view_only, true, off, Msg::Files(other(files))));

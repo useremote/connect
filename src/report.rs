@@ -68,6 +68,7 @@ pub fn markdown(s: &Status, checks: &[Check], log: &[String]) -> String {
     if s.level_saved != s.level { out.push_str(&format!("- After a restart: {}\n", s.level_saved.name())); }
     for (name, on) in [
         ("Start with Windows", s.startup), ("Ask before each connection", s.ask_first),
+        ("Disconnect inactive people", set.auto_disconnect), ("Lower quality in hidden tabs", set.lower_hidden),
         ("Keyboard and mouse", set.allow.input), ("Administrator windows", set.allow.elevated),
         ("Switch displays", set.allow.displays), ("Sound", set.allow.audio),
         ("Clipboard to this computer", files.clipboard_in), ("Clipboard from this computer", files.clipboard_out),

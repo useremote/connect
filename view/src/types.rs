@@ -33,6 +33,8 @@ pub struct Settings {
     pub keep_awake: bool,
     pub notify_viewers: bool,
     pub ask_before_connect: bool,
+    pub auto_disconnect: bool,
+    pub lower_hidden: bool,
     pub share_health: bool,
     pub wake_others: bool,
     pub allow: Permissions,

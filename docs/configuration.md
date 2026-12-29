@@ -31,6 +31,8 @@ Changes apply at once, unless the table says otherwise. While someone is connect
 | **Answer Windows permission prompts remotely** | Off | See [permission prompts](uac.md). Shown at the Administrative level only |
 | **Use the lock screen remotely** | Off | See [the lock screen](uac.md#use-the-lock-screen). Shown once permission prompts are on |
 | **Ask me before each connection** | Off | Each session waits up to 60 seconds for your answer. The dashboard can't turn it off. While it's on, the terminal, file manager, power actions and wake requests are off. Always on for a PC paired for a limited time |
+| **Disconnect inactive people** | On | The dashboard ends a session after a time without input, and pauses one whose browser tab stays hidden. Its settings hold the times. Switched off, neither happens on this PC. You can't switch it off while someone is connected |
+| **Lower quality in hidden tabs** | On | The dashboard lowers the picture while the viewer's browser tab is hidden |
 | **Copy and paste** | On | Text, up to 64 KB |
 | **Send and receive files** | On | Files up to 256 MB, and the dashboard's Files tab |
 | **Automatically check for updates** | On | Looks for a newer version at start and about once a day. It never installs one by itself. Switched off, only **Check for updates** looks. You can't switch it off while someone is connected |

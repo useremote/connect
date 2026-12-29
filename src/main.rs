@@ -342,7 +342,7 @@ impl Host {
         let s = self.settings.lock().unwrap();
         let mut allow = level::current().clamp(s.allow);
         allow.elevated &= elevation::admin_input();
-        Policy { allow, share_health: s.share_health, ask_first: s.ask_before_connect || temporary, accept: s.allow_connections }
+        Policy { allow, share_health: s.share_health, ask_first: s.ask_before_connect || temporary, auto_disconnect: s.auto_disconnect, lower_hidden: s.lower_hidden, accept: s.allow_connections }
     }
 
     /// A temporary pairing (Connection::temporary), which always asks before each connection.

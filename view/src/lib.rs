@@ -194,6 +194,8 @@ pub enum Msg {
     Terminal,
     Power,
     WakeOthers,
+    AutoDisconnect,
+    LowerHidden,
     /// Start or stop waiting for the keys of the shortcut.
     ShortcutRecord(bool),
     Shortcut(Option<String>),
@@ -1431,6 +1433,8 @@ impl HostView {
             Msg::Sound => self.change_settings(|s| s.allow.audio = !s.allow.audio),
             Msg::Displays => self.change_settings(|s| s.allow.displays = !s.allow.displays),
             Msg::ShareHealth => self.change_settings(|s| s.share_health = !s.share_health),
+            Msg::AutoDisconnect => self.change_settings(|s| s.auto_disconnect = !s.auto_disconnect),
+            Msg::LowerHidden => self.change_settings(|s| s.lower_hidden = !s.lower_hidden),
             Msg::WakeOthers => self.change_settings(|s| s.wake_others = !s.wake_others),
             Msg::Clipboard(way) => self.change_transfer(|t| (t.clipboard_in, t.clipboard_out) = ways(way)),
             Msg::Files(way) => self.change_transfer(|t| (t.files_in, t.files_out) = ways(way)),

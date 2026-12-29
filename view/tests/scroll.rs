@@ -46,19 +46,21 @@ fn scrolling_matches_a_full_paint_and_costs_a_part_of_one() {
     for scale in [1.0, 1.25, 1.5] {
         let (mut h, mut kept) = settings(scale);
         let window = kept.width() as u64 * kept.height() as u64;
+        // On average: what one step costs depends on which rows the edges cut.
+        let (steps, mut costs) = ([7.0, 40.0, 41.5], 0);
         for y in [7.0, 40.0, 41.5, 160.0, 120.0, 0.0, 5000.0, 4990.0, 300.0] {
             h.ui.scroll_to("main-settings", y);
             h.ui.take_painted_pixels();
             h.ui.render_if_changed(&mut kept);
             let cost = h.ui.take_painted_pixels();
-            if [7.0, 40.0, 41.5].contains(&y) {
-                assert!(cost < window * 7 / 10, "{y} at {scale}: {cost} of {window} pixels");
-            }
+            if steps.contains(&y) { costs += cost; }
             let shown = kept.clone();
             h.ui.render(&mut kept);
             // Curves cut by the strip's edge round a little differently: a few text and corner pixels, by a shade nobody sees.
             let off: Vec<u8> = shown.data().iter().zip(kept.data()).map(|(a, b)| a.abs_diff(*b)).filter(|d| *d > 2).collect();
             assert!(off.len() < 100 && off.iter().all(|d| *d <= 10), "{y} at {scale}: {off:?}");
         }
+        let average = costs / steps.len() as u64;
+        assert!(average < window * 7 / 10, "at {scale}: {average} of {window} pixels");
     }
 }

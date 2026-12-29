@@ -725,7 +725,7 @@ mod tests {
             std::fs::write(&engine, script).unwrap();
             ENGINE.with(|e| *e.borrow_mut() = Some(engine));
             let state = Shared::default();
-            { let mut s = state.lock().unwrap(); s.policy = Policy { allow: Permissions::ALL, share_health: false, ask_first: false, accept: true }; s.set_running(true); }
+            { let mut s = state.lock().unwrap(); s.policy = Policy { allow: Permissions::ALL, share_health: false, ask_first: false, accept: true, ..Policy::default() }; s.set_running(true); }
             let (hold, held) = watch::channel(false);
             let desktop = Fake::new();
             Self { stream: Stream::new(state.clone(), held, mpsc::unbounded_channel().0, desktop.clone()), state, desktop, dir, _hold: hold }

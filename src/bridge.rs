@@ -227,13 +227,16 @@ pub struct Policy {
     pub share_health: bool,
     /// Ask the person here before each stream (consent.rs): their setting, or always for a temporary pairing.
     pub ask_first: bool,
+    /// The dashboard may end or pause a session here after a time without activity, and lower one in a hidden tab.
+    pub auto_disconnect: bool,
+    pub lower_hidden: bool,
     /// Start and Stop. Starts sharing when the dashboard confirms this computer, after a launch, or Reconnect.
     pub accept: bool,
 }
 
 impl Default for Policy {
     fn default() -> Self {
-        Self { allow: Permissions::NONE, share_health: false, ask_first: true, accept: false }
+        Self { allow: Permissions::NONE, share_health: false, ask_first: true, auto_disconnect: true, lower_hidden: true, accept: false }
     }
 }
 
@@ -403,8 +406,11 @@ impl Bridge {
     pub fn set_policy(&self, policy: Policy) {
         set(&self.state, |s| {
             let narrowed = s.policy.allow.intersect(policy.allow) != s.policy.allow;
+            let limits = |p: &Policy| (p.auto_disconnect, p.lower_hidden);
+            let told = limits(&s.policy) != limits(&policy);
             s.policy = policy;
-            if let (true, Some(tx)) = (narrowed, &s.control) { let _ = tx.send(Control::Narrowed); }
+            // The dashboard keeps these times, so it hears at once and not at the next heartbeat.
+            if let (true, Some(tx)) = (narrowed || told, &s.control) { let _ = tx.send(if narrowed { Control::Narrowed } else { Control::Refresh }); }
         });
     }
 
@@ -782,6 +788,9 @@ fn health(enabled: bool, state: &Shared) -> Message {
     report["liveAccess"] = json!(true);
     // The dashboard asks this computer before each stream (consent.rs), and can't start one without its answer.
     report["askFirst"] = json!(policy.ask_first);
+    // Off keeps the dashboard from ending, pausing or lowering a session here by time alone.
+    report["autoDisconnect"] = json!(policy.auto_disconnect);
+    report["lowerHidden"] = json!(policy.lower_hidden);
     // This app and its engine take `tune` (bridge.rs tune_line): bitrate, frame rate and picture size change on a
     // running stream. Dashboards use it, instead of reconnecting, to adapt to the connection and to a hidden tab.
     report["liveTune"] = json!(true);
@@ -1667,7 +1676,7 @@ pub(crate) mod tests {
             ENGINE.with(|e| *e.borrow_mut() = Some(engine));
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let origin = format!("http://{}", listener.local_addr().unwrap());
-            { let mut s = state.lock().unwrap(); s.policy = Policy { allow: Permissions::ALL, share_health: false, ask_first: false, accept: true }; s.set_running(true); }
+            { let mut s = state.lock().unwrap(); s.policy = Policy { allow: Permissions::ALL, share_health: false, ask_first: false, accept: true, ..Policy::default() }; s.set_running(true); }
             let credential = DeviceCredential { device_id: "a".repeat(32), credential: "b".repeat(43) };
             let (_hold, mut held) = watch::channel(false);
             let dashboard = async {
@@ -1793,6 +1802,11 @@ pub(crate) mod tests {
             let Message::Text(report) = health(true, &state) else { panic!() };
             let report: Value = serde_json::from_str(&report).unwrap();
             assert_eq!((report["secureDesktop"].as_str(), report["adminInput"].as_bool()), (Some("uac"), Some(false)));
+            assert_eq!((&report["autoDisconnect"], &report["lowerHidden"]), (&json!(true), &json!(true)));
+            { let mut s = state.lock().unwrap(); s.policy.auto_disconnect = false; s.policy.lower_hidden = false; }
+            let Message::Text(report) = health(true, &state) else { panic!() };
+            let report: Value = serde_json::from_str(&report).unwrap();
+            assert_eq!((&report["autoDisconnect"], &report["lowerHidden"]), (&json!(false), &json!(false)));
             server.send(input("down 65")).await.unwrap();
             sleep(Duration::from_millis(100)).await;
             desktop.show(Look::Default);
@@ -1937,7 +1951,7 @@ pub(crate) mod tests {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let origin = format!("http://{}", listener.local_addr().unwrap());
             let state = Shared::default();
-            state.lock().unwrap().policy = Policy { allow: Permissions::ALL, share_health: true, ask_first: false, accept: true };
+            state.lock().unwrap().policy = Policy { allow: Permissions::ALL, share_health: true, ask_first: false, accept: true, ..Policy::default() };
             let shared = state.clone();
             let task = tokio::spawn(async move {
                 let credential = DeviceCredential {

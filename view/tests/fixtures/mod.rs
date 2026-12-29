@@ -73,7 +73,7 @@ impl Fixture {
             "occupied": has("streaming") || has("consent"),
             "prompt": if has("consent") { json!({ "id": "c1", "viewer": "Ada Lovelace", "access": "control", "clipboard": true, "elevated": true, "expiresAt": self.unix_time() + 28.0 }) } else { Value::Null },
             "settings": {
-                "stopShortcut": if has("bare") { Value::Null } else { json!("Ctrl+Alt+Shift+L") }, "allowConnections": !has("closed"), "keepAwake": false, "notifyViewers": true, "askBeforeConnect": false, "shareHealth": true,
+                "stopShortcut": if has("bare") { Value::Null } else { json!("Ctrl+Alt+Shift+L") }, "allowConnections": !has("closed"), "keepAwake": false, "notifyViewers": true, "askBeforeConnect": false, "autoDisconnect": true, "lowerHidden": true, "shareHealth": true,
                 "wakeOthers": true, "allow": { "input": !has("narrowed"), "elevated": true, "displays": true, "clipboard": true, "files": true, "audio": true }, "checkUpdates": !has("manual-updates")
             },
             "settingsProblem": null,

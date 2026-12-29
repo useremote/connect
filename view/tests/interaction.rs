@@ -177,7 +177,23 @@ fn while_someone_is_connected_only_what_allows_less_can_be_switched() {
     // Back on, or not asking any more, would allow more.
     click(&mut h, "sound");
     click(&mut h, "ask-first");
+    // Nor can someone here keep their own session from ending.
+    click(&mut h, "auto-disconnect");
     assert_eq!(calls(&h, "save_settings").len(), before);
+    // The quality of a hidden tab is only a look.
+    click(&mut h, "lower-hidden");
+    assert!(!h.ui.app.status.as_ref().unwrap().settings.lower_hidden);
+    assert_eq!(calls(&h, "save_settings").len(), before + 1);
+}
+
+#[test]
+fn ending_inactive_sessions_and_lowering_hidden_tabs_can_be_switched_off() {
+    let mut h = Harness::new("settings");
+    click(&mut h, "auto-disconnect");
+    click(&mut h, "lower-hidden");
+    let saved = calls(&h, "save_settings");
+    let last = &saved.last().unwrap()["settings"];
+    assert_eq!((&last["autoDisconnect"], &last["lowerHidden"]), (&serde_json::json!(false), &serde_json::json!(false)));
 }
 
 #[test]
